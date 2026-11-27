@@ -1,0 +1,5 @@
+{
+  "extends":"./tsconfig.json",
+  "compilerOptions":{"rootDir":"packages","outDir":"dist/foundry-sdk","declaration":true},
+  "include":["packages/sdk/index.ts"]
+}

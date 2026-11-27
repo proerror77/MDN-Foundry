@@ -1,0 +1,13 @@
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+const dir = resolve('dist/packs'); mkdirSync(dir,{recursive:true});
+const {name,version,dependencies,engines} = JSON.parse(readFileSync('package.json'));
+writeFileSync('dist/engine/package.json',JSON.stringify({name,version,type:'module',dependencies,engines})+'\n');
+const artifacts = {};
+for(const cwd of ['dist/engine','dist/foundry-sdk']){
+  const file=execFileSync('npm',['pack','--silent','--ignore-scripts','--pack-destination',dir],{cwd,encoding:'utf8'}).trim();
+  artifacts[file]=createHash('sha256').update(readFileSync(resolve(dir,file))).digest('hex');
+}
+writeFileSync(resolve(dir,'manifest.json'),JSON.stringify({version,source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),artifacts},null,2)+'\n');

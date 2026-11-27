@@ -1,0 +1,211 @@
+import { Conflict, FunctionFailed, InvalidInput, NotFound, ServiceUnavailable, SourceReadFailure, digest, type Principal, type ExecutionActor } from '../core/identity.js';
+import type { ComponentFunctions } from './component-functions.js';
+import type { ProviderBudgets } from './provider-budgets.js';
+import { timeOperation } from '../core/operation-timing.js';
+import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
+import { validator, type Ontology } from '../ontology/model.js';
+import { Objects } from './objects.js';
+import type { Tasks, Task } from './tasks.js';
+import { objectRefSchema, type ObjectRef, type OntologyDocument } from '../ontology/schema.js';
+import { legacySourceEvidence } from '../ontology/source-evidence.js';
+import type { PublishedOntology } from './metadata.js';
+import type { Sql } from './database.js';
+import type { Access } from './access.js';
+import type { ActionEffect } from './effects.js';
+
+export type ScenarioEvaluation = { client: Sql; evaluatedAt: number };
+
+export interface FunctionContext {
+  scenarioEvaluation?: ScenarioEvaluation;
+  principal: Principal; objects: Pick<Objects, 'model' | 'access' | 'read' | 'query' | 'follow' | 'matchesSource'>; signal: AbortSignal; taskId?: string;
+  execution?: { task: Task; tasks: Tasks; executor?: ExecutionActor };
+  operationId?: string;
+  directAction?: boolean;
+  validateScenarioAction?: (live: Objects, action: string, input: Record<string, unknown>) => Promise<void>;
+  assertCurrent?: (client?: Sql) => Promise<void>;
+  /** An existing provider operation must persist its dispatch claim in this transaction. */
+  assertDispatch?: (client: Sql) => Promise<void>;
+  /** Queue a declared effect with the Action's eventual atomic commit. */
+  deferEffect?: (effect: ActionEffect) => void;
+  /**
+   * Stages the edits of an Action's edit Function, which `write` applies in the Action's commit. A `write` that returns
+   * a reference decides the Action's result there, as a component Function does once it has run.
+   */
+  edit?: (result: ObjectRef, write: (objects: Objects) => Promise<void | ObjectRef>) => ObjectRef;
+}
+export type FunctionHandler = ((input: Record<string, unknown>, context: FunctionContext) => unknown | Promise<unknown>)
+  & { scenarioPARead?: true; scenarioEvaluation?: true };
+export const withScenarioPARead = (handler: FunctionHandler): FunctionHandler =>
+  Object.assign(handler, { scenarioPARead: true as const });
+export const withScenarioEvaluation = (handler: FunctionHandler): FunctionHandler =>
+  Object.assign(handler, { scenarioEvaluation: true as const });
+type Definition = OntologyDocument['functionTypes'][number];
+export interface VersionedFunction {
+  definition: Definition & { version: string };
+  /** Immutable build/artifact identity. A changed implementation requires a new version. */
+  implementationId: string;
+  handler: FunctionHandler;
+}
+const contract = ({ parameters, returns, source, edits, dependencies }: Definition) => digest({ parameters, returns, source, edits, ...(dependencies?{dependencies}:{}) });
+const key = (definition: Definition) => JSON.stringify([definition.apiName, definition.version ?? null]);
+/** The result an Action's component edit Function stages before it runs; its commit replaces it with the real one. */
+const pendingResult: ObjectRef = { type: 'PendingFunctionResult', id: 'pending' };
+/** A component Function's binding follows from its definition, so every runtime with a function host agrees on it. */
+const componentBinding = (definition: Definition, sourceBinding?: string) =>
+  digest({ contract: contract(definition), version: definition.version, implementation: definition.implementation,
+    ...(sourceBinding ? { sourceBinding } : {}) });
+export class Functions {
+  private readonly registered = new Map<string, { contract: string; binding: string; handler: FunctionHandler; legacy?: string }>();
+  constructor(handlers: ReadonlyMap<string, FunctionHandler>, definitions: OntologyDocument['functionTypes'], versions: readonly VersionedFunction[] = [],
+    private readonly components?: ComponentFunctions, private readonly budgets?: ProviderBudgets,
+    private readonly invocations?: FunctionInvocations) {
+    for (const definition of definitions) {
+      if (definition.version) continue;
+      const handler = handlers.get(definition.apiName);
+      if (handler) {
+        const current = contract(definition), legacyReturns = legacySourceEvidence(definition.returns);
+        this.registered.set(key(definition), { contract: current, binding: current, handler,
+          ...(legacyReturns !== definition.returns ? { legacy: contract({ ...definition, returns: legacyReturns }) } : {}) });
+      }
+    }
+    for (const entry of versions) {
+      const identity = key(entry.definition);
+      if (!entry.implementationId || this.registered.has(identity)) throw new Error('Function versions require unique immutable implementation identities');
+      this.registered.set(identity, { contract: contract(entry.definition), binding: digest({ contract: contract(entry.definition), version: entry.definition.version, implementation: entry.implementationId }), handler: entry.handler });
+    }
+  }
+  versions() {
+    return [...this.registered].map(([identity, entry]) => {
+      const [name, version] = JSON.parse(identity) as [string, string | null];
+      return { name, version, binding: entry.binding };
+    });
+  }
+  bindings(model: Ontology): Record<string, string> {
+    return Object.fromEntries(model.resolvedDocument.functionTypes.map(fn => {
+      if (fn.implementation) {
+        const sourceBinding = fn.source ? this.componentSourceBinding(fn.source) : undefined;
+        return [fn.apiName, componentBinding(fn, sourceBinding)];
+      }
+      const entry = this.registered.get(key(fn));
+      const reply = contract(fn);
+      if (!entry || entry.contract !== reply && entry.legacy !== reply) throw new Error(`Function implementation is unavailable or incompatible: ${fn.apiName}`);
+      return [fn.apiName, entry.legacy === reply ? reply : entry.binding];
+    }));
+  }
+  /** Checks a release's component Functions before it is prepared. */
+  async checkRelease(model: Ontology) {
+    if (!model.resolvedDocument.functionTypes.some(fn => fn.implementation)) return;
+    if (!this.components) throw new Conflict('Component Functions are unavailable in this runtime');
+    await this.components.check(model);
+  }
+  async formatWebhook(model: PublishedOntology, name: string, input: Record<string, unknown>, access: Access, signal: AbortSignal) {
+    access.function(model, name);
+    const definition = model.functions.get(name);
+    if (!this.components || !definition?.implementation || definition.source || definition.edits ||
+        model.bindings.functions[name] !== componentBinding(definition))
+      throw new Conflict('Published webhook formatter is unavailable');
+    const parameters = validator(definition.parameters).parse(input) as Record<string, unknown>;
+    // A formatter receives only the Action's mapped input. There is no callback session.
+    const output = await this.components.invoke(name, definition.implementation, parameters, signal);
+    signal.throwIfAborted();
+    return validator(definition.returns).parse(output);
+  }
+  supportsScenarioEvaluation(model: PublishedOntology, name: string) {
+    const definition = model.functions.get(name);
+    // A component Function reads its input and, through its call's own Objects, the evaluated Scenario.
+    if (definition?.implementation) return !definition.source;
+    return Boolean(definition && !definition.source && this.registered.get(key(definition))?.handler.scenarioEvaluation);
+  }
+  requireScenarioEvaluation(model: PublishedOntology, name: string) {
+    if (!this.supportsScenarioEvaluation(model, name))
+      throw new Conflict(`Function is unavailable for offline Scenario evaluation: ${name}`);
+  }
+  async invoke(model: PublishedOntology, name: string, input: Record<string, unknown>, context: FunctionContext) {
+    const access = context.objects.access;
+    access.function(model, name);
+    const definition = model.functions.get(name), entry = definition && this.registered.get(key(definition));
+    if (!definition) throw new NotFound(`Function is unavailable: ${name}`);
+    if (definition.implementation) return await this.invokeComponent(model, definition, input, context);
+    if (!entry) throw new Error(`Published Function implementation is unavailable: ${name}`);
+    const reply = contract(definition), binding = entry.legacy === reply ? reply : entry.binding;
+    if ((!definition.version && model.runtimeId !== access.runtimeId) || model.bindings.functions[name] !== binding ||
+        reply !== entry.contract && reply !== entry.legacy) throw new Conflict('Historical Function implementation is unavailable in this runtime');
+    if (context.scenarioEvaluation) this.requireScenarioEvaluation(model, name);
+    if (model.scenario && definition.source && !(entry.handler.scenarioPARead && definition.edits && context.edit &&
+      context.execution?.task.cognitive_context?.scenarioId === model.scenario))
+      throw new Conflict('Read external sources before opening a scenario; scenario Functions only use Ontology data');
+    if (definition.edits && !context.edit) throw new InvalidInput('Ontology edit Functions must be invoked through an Action');
+    if (definition.source) {
+      await access.refresh(); access.source(model, definition.source);
+    }
+    context.signal.throwIfAborted();
+    const parameters = validator(definition.parameters).parse(input) as Record<string, unknown>;
+    if (definition.source && this.budgets) {
+      await this.budgets.take(access.principal.owner, definition.source);
+      context.signal.throwIfAborted();
+    }
+    return this.measure(model, definition, context, async () => {
+      const output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? context : {
+        ...context, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
+      }), name);
+      context.signal.throwIfAborted();
+      await access.refresh(context.scenarioEvaluation?.client);
+      const result = validator(definition.returns).safeParse(output);
+      if (result.success) return result.data;
+      if (definition.source) throw new SourceReadFailure('Source result does not match its published contract', { cause: result.error });
+      throw new Error('Function result does not match its published contract', { cause: result.error });
+    });
+  }
+
+  private measure<T>(model: PublishedOntology, definition: Definition, context: FunctionContext,
+    run: (metrics?: FunctionInvocationMetrics) => Promise<T>) {
+    return this.invocations
+      ? this.invocations.measure(model, definition.apiName, definition.version, context.objects.access.principal, context.signal, run)
+      : run();
+  }
+
+  private componentSourceBinding(source: string) {
+    if (!this.components) throw new ServiceUnavailable('Component HTTP Sources are unavailable');
+    return this.components.sourceBinding(source);
+  }
+
+  /** A Function implemented by a WebAssembly component: the function host runs it on the validated parameters. */
+  private async invokeComponent(model: PublishedOntology, definition: Definition, input: Record<string, unknown>, context: FunctionContext) {
+    const name = definition.apiName;
+    const source = definition.source ? { name: definition.source, binding: this.componentSourceBinding(definition.source) } : undefined;
+    if (model.bindings.functions[name] !== componentBinding(definition, source?.binding))
+      throw new Conflict('Historical Function implementation is unavailable in this runtime');
+    if (!this.components) throw new ServiceUnavailable(`Component Functions are unavailable in this runtime: ${name}`);
+    if (definition.edits && !context.edit) throw new InvalidInput('Ontology edit Functions must be invoked through an Action');
+    context.signal.throwIfAborted();
+    const parameters = validator(definition.parameters).parse(input) as Record<string, unknown>;
+    if (definition.edits) {
+      // As Palantir's staged writes: the Function runs inside the Action's commit, so its reads, queries and aggregations
+      // see its own edits, and all of them commit with the Action or not at all.
+      return context.edit!(pendingResult, objects => this.measure(model, definition, context, async metrics => {
+        const output = await timeOperation('function', () => this.components!.invoke(name, definition.implementation!, parameters, context.signal,
+          { ...context, objects }, { writer: objects, metrics }), name);
+        const result = validator(definition.returns).safeParse(output);
+        if (!result.success) throw new FunctionFailed(`${name} returned a result that does not match its published contract`, 'contract', { cause: result.error });
+        return objectRefSchema.parse(result.data);
+      }));
+    }
+    if (source) {
+      if (model.scenario || context.scenarioEvaluation) throw new Conflict('Read external sources before opening a scenario');
+      const access = context.objects.access;
+      await access.refresh();
+      access.source(model, source.name);
+      await this.budgets?.take(access.principal.owner, source.name);
+      context.signal.throwIfAborted();
+    }
+    return this.measure(model, definition, context, async metrics => {
+      const output = await timeOperation('function', () => this.components!.invoke(name, definition.implementation!, parameters, context.signal,
+        context, { source, metrics }), name);
+      context.signal.throwIfAborted();
+      await context.objects.access.refresh(context.scenarioEvaluation?.client);
+      const result = validator(definition.returns).safeParse(output);
+      if (result.success) return result.data;
+      throw new FunctionFailed(`${name} returned a result that does not match its published contract`, 'contract', { cause: result.error });
+    });
+  }
+}

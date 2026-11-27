@@ -1,0 +1,34 @@
+{
+  "name": "@mdn-foundry/engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MDN Man Do Nothing Foundry \u2014 ontology, governed execution and agent runtime",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc && node scripts/build-engine.mjs && node scripts/build-sdk.mjs",
+    "test": "node scripts/test.mjs --e2e",
+    "pack:release": "node scripts/pack-release.mjs"
+  },
+  "dependencies": {
+    "@a2a-js/sdk": "1.3.0",
+    "@modelcontextprotocol/client": "2.3.1",
+    "@modelcontextprotocol/node": "2.1.1",
+    "@modelcontextprotocol/server": "2.3.1",
+    "express": "5.3.0",
+    "jose": "6.2.12",
+    "pg": "8.23.1",
+    "quickjs-emscripten": "0.32.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "22.20.5",
+    "@types/pg": "8.23.1",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}

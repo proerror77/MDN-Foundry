@@ -1,0 +1,43 @@
+# Dependencies and generated builds
+node_modules
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local configuration and runtime data
+.env
+.env.*
+!.env.example
+data/
+*.sqlite*
+/output/
+/logs/
+/tmp/
+/temp/
+/artifacts/
+/test-results/
+/playwright-report/
+*.log
+
+# Local tool caches and Python environments
+.tgrep/
+.cache/
+.eslintcache
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS and editor temporary files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Internal plans, research and raw verification material stay in local archives.
+/internal/
+/docs/evidence/
+/docs/research/
+/docs/design/
+/docs/*-20??-??-??.*
+.worktrees
