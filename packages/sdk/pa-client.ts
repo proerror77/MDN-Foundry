@@ -37,14 +37,14 @@ export class PersonalAgentClient<B extends OntologyBindingsForPA = OntologyBindi
     return this.send(messageId,contextId,[{data:{action,read}}],undefined,signal);
   }
   get<T=unknown>(id:string, signal?:AbortSignal) { return this.rpc<AgentTask<T>>('GetTask',{id},signal); }
-  respond(task:Pick<AgentTask,'id'|'contextId'>, messageId:string, requestId:string, response:Record<string,unknown>, signal?:AbortSignal) {
-    return this.send(messageId,task.contextId,[{data:{paResponse:{requestId,response}}}],task.id,signal);
+  respond(task:Pick<AgentTask,'id'|'contextId'>, messageId:string, requestId:string, response:Record<string,unknown>, signal?:AbortSignal, dispatchToken?:string) {
+    return this.send(messageId,task.contextId,[{data:{paResponse:{requestId,response,dispatchToken}}}],task.id,signal);
   }
   cancel(id:string, signal?:AbortSignal) { return this.rpc<AgentTask>('CancelTask',{id},signal); }
 
   /** Member credentials use the permission-filtered MCP surface for Ontology reads. */
   async query<K extends keyof B['objects'] & string>(type:K, where:Record<string,string|number|boolean|null> = {}) {
-    const mcp = new Client({name:'mdn-foundry-sdk',version:'0.1.0'});
+    const mcp = new Client({name:'mdn-foundry-sdk',version:'0.1.1'});
     const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
     try {
       await mcp.connect(new StreamableHTTPClientTransport(new URL('mcp', this.options.baseUrl.replace(/\/?$/, '/')), {

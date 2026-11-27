@@ -51,16 +51,29 @@ function inputType(schema: Schema) {
 }
 
 /** Emit TypeScript from describe()'s permission-filtered published definition. */
-export function generateOntologyTypes(document: OntologyDocument): string {
+export interface SDKSelection {
+  objects: readonly string[];
+  actions: readonly string[];
+  functions: readonly string[];
+}
+/** Select resources from an already authorized definition. Keep the server's access check on every call. */
+export function generateOntologyTypes(document: OntologyDocument, selection?: SDKSelection): string {
   const { id, version, objectTypes, actionTypes, functionTypes } = document;
-  const objects = objectTypes.map(type => {
+  const selected = <T extends {apiName:string}>(resources: T[], names?: readonly string[]) => {
+    if (!names) return resources;
+    const allowed = new Set(names);
+    const result = resources.filter(resource => allowed.has(resource.apiName));
+    if (result.length !== allowed.size) throw new Error('Requested SDK resource is unavailable');
+    return result;
+  };
+  const objects = selected(objectTypes,selection?.objects).map(type => {
     const members = Object.fromEntries(Object.entries(type.properties).map(([key, value]) =>
       [key, { type: schemaType(value.schema), required: value.required }]));
     return `${JSON.stringify(type.apiName)}: { ${fields(members)} };`;
   });
-  const actions = actionTypes.map(action =>
+  const actions = selected(actionTypes,selection?.actions).map(action =>
     `${JSON.stringify(action.apiName)}: ${inputType(action.parameters)};`);
-  const functions = functionTypes.filter(fn => !fn.edits).map(fn =>
+  const functions = selected(functionTypes.filter(fn => !fn.edits),selection?.functions).map(fn =>
     `${JSON.stringify(fn.apiName)}: { input: ${inputType(fn.parameters)}; result: ${schemaType(fn.returns)} };`);
   const group = (name: string, entries: string[]) =>
     [`  ${name}: {`, ...entries.sort().map(entry => `    ${entry}`), '  };'];
