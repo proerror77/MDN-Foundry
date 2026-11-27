@@ -10,4 +10,7 @@ for(const cwd of ['dist/engine','dist/foundry-sdk']){
   const file=execFileSync('npm',['pack','--silent','--ignore-scripts','--pack-destination',dir],{cwd,encoding:'utf8'}).trim();
   artifacts[file]=createHash('sha256').update(readFileSync(resolve(dir,file))).digest('hex');
 }
+const native = 'mdn-foundry-native-src-'+version+'.tar.gz';
+execFileSync('git',['archive','--format=tar.gz','--output',resolve(dir,native),'HEAD','kernel','function-host']);
+artifacts[native]=createHash('sha256').update(readFileSync(resolve(dir,native))).digest('hex');
 writeFileSync(resolve(dir,'manifest.json'),JSON.stringify({version,source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),artifacts},null,2)+'\n');
