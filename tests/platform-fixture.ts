@@ -26,7 +26,8 @@ export async function fixture() {
   const url=process.env.EIGOS_TEST_DATABASE_URL!;
   assert.equal(new URL(url).hostname,'127.0.0.1');
   assert.equal(new URL(url).password,'synthetic-only');
-  const db=new Database(url,'eigos_platform_'+randomUUID().replaceAll('-',''));
+  const schema='eigos_platform_'+randomUUID().replaceAll('-','');
+  const db=new Database(url,schema);
   const close=async()=>{try{await db.query('DROP SCHEMA IF EXISTS '+db.schema+' CASCADE');}finally{await db.close();}};
   try {
     await db.initialize();
@@ -36,6 +37,6 @@ export async function fixture() {
     const model=await metadata.publish(definition,capabilities,publisher);
     await setGrants(db,principal.owner,businessGrants(model));
     const access=await Access.load(db,principal);
-    return {db,metadata,capabilities,publisher,model,access,close};
+    return {db,schema,metadata,capabilities,publisher,model,access,close};
   }catch(error){await close();throw error;}
 }

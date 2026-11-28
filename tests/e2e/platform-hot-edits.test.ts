@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Objects } from '../../packages/runtime/objects.js';
-import { fixture, principal } from '../platform-fixture.js';
+import { Database } from '../../packages/runtime/database.js';
+import { Metadata } from '../../packages/runtime/metadata.js';
+import { fixture, platformRuntime, principal } from '../platform-fixture.js';
 
 test('a contended object batches compatible edits and keeps each authorization, revision and receipt', async () => {
   const f = await fixture();
@@ -83,26 +85,37 @@ test('a contended object batches compatible edits and keeps each authorization, 
     assert.equal(retained.properties.field3,1);
     if (process.env.EIGOS_BENCH_HOT_EDITS === '1') {
       const values: number[] = fields.map(field => field === 'field2' || field === 'field4' ? 2 : 1);
-      const callers = await Promise.all(fields.map(() => Access.load(f.db,principal)));
-      // Warm the connection, statements and process before the three balanced rounds.
-      const warmRevision = (await graph.read(ref)).revision;
-      await Promise.all(fields.map((_,index)=>{
-        const before=values[index]!;
-        values[index]=before+1;
-        return submit(index,before,before+1,warmRevision,'warm-'+index,callers[index]);
-      }));
-      for (const concurrency of [1,4,16,4,16,1,16,1,4]) {
-        const start=performance.now();
-        const base=(await graph.read(ref)).revision;
-        for(let offset=0;offset<64;offset+=concurrency) {
-          await Promise.all(Array.from({length:concurrency},(_,n)=>{
-            const index=(offset+n)%fields.length,old=values[index]!;
-            values[index]=old+1;
-            return submit(index,old,old+1,base,'bench-'+base+'-'+(offset+n),callers[n]);
-          }));
+      const instances = Number(process.env.MDN_BENCH_INSTANCES ?? 1);
+      assert(instances===1 || instances===2);
+      const second = instances===2 ? new Database(process.env.EIGOS_TEST_DATABASE_URL!,f.schema) : undefined;
+      try {
+        const replica = second && {db:second,model:await new Metadata(second,model.document.id).get(model.release),actions:platformRuntime(second).actions};
+        const runtimes = [{db:f.db,model,actions:f.capabilities.actions},...(replica?[replica]:[])];
+        const callers = await Promise.all(fields.map(async(_,i)=>{
+          const runtime=runtimes[i % runtimes.length]!;
+          const caller=await Access.load(runtime.db,principal);
+          return (index:number,before:number,after:number,revision:number,id:string) =>
+            runtime.actions.apply(caller,runtime.model,'Edit'+fields[index],{record:ref,before,after,revision},id);
+        }));
+        const warmRevision = (await graph.read(ref)).revision;
+        await Promise.all(fields.map((_,index)=>{
+          const before=values[index]!;
+          values[index]=before+1;
+          return callers[index]!(index,before,before+1,warmRevision,'warm-'+index);
+        }));
+        for (const concurrency of [1,4,16,4,16,1,16,1,4]) {
+          const start=performance.now();
+          const base=(await graph.read(ref)).revision;
+          for(let offset=0;offset<64;offset+=concurrency) {
+            await Promise.all(Array.from({length:concurrency},(_,n)=>{
+              const index=(offset+n)%fields.length,old=values[index]!;
+              values[index]=old+1;
+              return callers[n]!(index,old,old+1,base,'bench-'+base+'-'+(offset+n));
+            }));
+          }
+          console.log(JSON.stringify({evidence:'synthetic',concurrency,instances,successful:64,perSecond:Math.round(64000/(performance.now()-start))}));
         }
-        console.log(JSON.stringify({evidence:'synthetic',concurrency,successful:64,perSecond:Math.round(64000/(performance.now()-start))}));
-      }
+      } finally { await second?.close(); }
     }
   } finally { await f.close(); }
 });
