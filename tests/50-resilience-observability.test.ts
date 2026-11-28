@@ -1,0 +1,609 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { InvalidInput, PermissionDenied, SourceReadFailure } from '../packages/core/identity.js';
+import {
+  PROMETHEUS_CONTENT_TYPE,
+  InMemorySpanRecorder,
+  MetricsRegistry,
+  createMetricsHandler,
+  metrics,
+  metricsTextResponse,
+  registerSpanRecorder,
+  runtimeMetrics,
+} from '../packages/core/metrics.js';
+import { recordOperationEvent, timeOperation, withOperationTiming } from '../packages/core/operation-timing.js';
+import {
+  ProviderBudgetExceeded,
+  ProviderResilience,
+  configuredProviderResilience,
+  parseRetryAfterMs,
+} from '../packages/runtime/provider-budgets.js';
+import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
+import { Functions } from '../packages/runtime/functions.js';
+import { Sources } from '../packages/runtime/sources.js';
+import { fixture } from './platform-fixture.js';
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('unconfigured provider resilience keeps default unlimited pass-through behavior', async () => {
+  const prev = process.env.EIGOS_PROVIDER_RESILIENCE;
+  delete process.env.EIGOS_PROVIDER_RESILIENCE;
+  try {
+    assert.deepEqual(configuredProviderResilience(), {});
+    const resilience = new ProviderResilience();
+    assert.equal(resilience.hasPolicy('ProviderA'), false);
+
+    // Repeated 429s and concurrent calls pass through freely when unconfigured.
+    for (let i = 0; i < 10; i++) {
+      await assert.rejects(
+        resilience.execute('ProviderA', { owner: 'owner-1' }, async () => {
+          throw Object.assign(new SourceReadFailure('rate limited'), { status: 429, retryAfter: '60' });
+        }),
+        SourceReadFailure,
+      );
+    }
+    const ok = await resilience.execute('ProviderA', { owner: 'owner-1' }, async () => 'still-allowed');
+    assert.equal(ok, 'still-allowed');
+  } finally {
+    if (prev !== undefined) process.env.EIGOS_PROVIDER_RESILIENCE = prev;
+  }
+});
+
+test('Provider A 429/timeout/disconnect trips circuit with Retry-After, isolates Provider B, allows read-reconcile, and recovers via half-open probe', async () => {
+  let clock = 1_700_000_000_000;
+  const registry = new MetricsRegistry();
+  const resilience = new ProviderResilience(
+    {
+      ProviderA: {
+        maxConcurrent: 4,
+        concurrencyBackoffMs: 500,
+        circuitBreaker: {
+          failureThreshold: 3,
+          cooldownMs: 10_000,
+          maxRetryAfterMs: 120_000,
+          halfOpenMaxConcurrent: 1,
+          halfOpenSuccessThreshold: 3,
+          halfOpenRampStep: 1,
+          allowReadReconcile: true,
+        },
+      },
+      ProviderB: {
+        maxConcurrent: 4,
+        circuitBreaker: {
+          failureThreshold: 3,
+          cooldownMs: 10_000,
+        },
+      },
+    },
+    { now: () => clock, registry, emitEvents: false },
+  );
+
+  // Client errors and caller aborts must never trip the circuit breaker.
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => { throw new InvalidInput('bad query'); }),
+    InvalidInput,
+  );
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => { throw new PermissionDenied('forbidden'); }),
+    PermissionDenied,
+  );
+  const callerAbort = new AbortController();
+  callerAbort.abort(new Error('caller canceled'));
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => { throw callerAbort.signal.reason; }, callerAbort.signal),
+    /caller canceled/,
+  );
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state ?? 'closed', 'closed');
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.consecutiveFailures ?? 0, 0);
+
+  // Inject timeout, connection drop (ECONNRESET), and 429 with Retry-After: 45s (> cooldownMs 10s).
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => {
+      throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+    }),
+  );
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => {
+      throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    }),
+  );
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state, 'closed');
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.consecutiveFailures, 2);
+
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => {
+      throw Object.assign(new SourceReadFailure('429'), { status: 429, headers: { 'retry-after': '45' } });
+    }),
+  );
+
+  const openSnap = resilience.snapshot('ProviderA');
+  assert.equal(openSnap.providerCircuit?.state, 'open');
+  assert.equal(openSnap.providerCircuit?.openedUntil, clock + 45_000);
+
+  // New normal dispatches to Provider A are immediately rejected honoring Retry-After (45s).
+  let rejectedErr: unknown;
+  try {
+    await resilience.execute('ProviderA', { owner: 'alice' }, async () => 'should-not-run');
+  } catch (err) {
+    rejectedErr = err;
+  }
+  assert(rejectedErr instanceof ProviderBudgetExceeded);
+  assert.equal(rejectedErr.provider, 'ProviderA');
+  assert.equal(rejectedErr.reason, 'circuit_open');
+  assert.equal(Date.parse(rejectedErr.until), clock + 45_000);
+
+  // Provider B remains completely unaffected while Provider A is open.
+  const bRes = await resilience.execute('ProviderB', { owner: 'alice' }, async () => 'provider-b-healthy');
+  assert.equal(bRes, 'provider-b-healthy');
+  assert.equal(resilience.snapshot('ProviderB').providerCircuit?.state, 'closed');
+
+  // Read-only reconciliation bypasses Provider A's open circuit during cooldown without prematurely closing it.
+  const reconcileRes = await resilience.execute(
+    'ProviderA',
+    { owner: 'alice', allowReadReconcile: true },
+    async permit => {
+      assert.equal(permit.mode, 'reconcile');
+      return 'reconciled-order-123';
+    },
+  );
+  assert.equal(reconcileRes, 'reconciled-order-123');
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state, 'open');
+
+  // Even after cooldownMs (10s), Retry-After (45s) is still strictly enforced.
+  clock += 20_000;
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => 'too-early'),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open',
+  );
+
+  // Advance past Retry-After (45s total) -> enters half_open with bounded probe concurrency = 1.
+  clock += 25_000;
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state, 'half_open');
+
+  const probe1Gate = deferred<string>();
+  const probe1 = resilience.execute('ProviderA', { owner: 'alice' }, async permit => {
+    assert.equal(permit.mode, 'probe');
+    return probe1Gate.promise;
+  });
+
+  // Second concurrent dispatch during half-open probe is rejected with half_open_limit.
+  await assert.rejects(
+    resilience.execute('ProviderA', { owner: 'alice' }, async () => 'blocked-concurrent-probe'),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'half_open_limit',
+  );
+
+  // If the probe fails, the breaker immediately re-opens!
+  probe1Gate.reject(Object.assign(new SourceReadFailure('503'), { status: 503, retryAfter: new Date(clock + 15_000).toUTCString() }));
+  await assert.rejects(probe1, SourceReadFailure);
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state, 'open');
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.openedUntil, clock + 15_000);
+
+  // Advance past HTTP-date Retry-After (15s) -> half-open probe succeeds 3 times with gradual concurrency ramp (1 -> 2 -> closed).
+  clock += 15_000;
+  assert.equal(
+    await resilience.execute('ProviderA', { owner: 'alice' }, async permit => {
+      assert.equal(permit.mode, 'probe');
+      return 'ok-1';
+    }),
+    'ok-1',
+  );
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state, 'half_open');
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.halfOpenAllowedConcurrency, 2);
+
+  // Now 2 concurrent half-open probes are allowed (gradual ramp-up!).
+  const p2 = deferred<string>();
+  const p3 = deferred<string>();
+  const run2 = resilience.execute('ProviderA', { owner: 'alice' }, async () => p2.promise);
+  const run3 = resilience.execute('ProviderA', { owner: 'alice' }, async () => p3.promise);
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.halfOpenInFlight, 2);
+  p2.resolve('ok-2');
+  p3.resolve('ok-3');
+  assert.deepEqual(await Promise.all([run2, run3]), ['ok-2', 'ok-3']);
+
+  assert.equal(resilience.snapshot('ProviderA').providerCircuit?.state, 'closed');
+  assert.equal(resilience.snapshot('ProviderA').inflight, 0);
+
+  // Verify Prometheus text rendered for this isolated registry.
+  const prom = registry.renderPrometheus();
+  assert.match(prom, /eigos_provider_circuit_state\{provider="ProviderA",scope="provider"\} 0/);
+  assert.match(prom, /eigos_provider_resilience_rejections_total\{provider="ProviderA",scope="provider",reason="circuit_open"\} 2/);
+  assert.match(prom, /eigos_provider_resilience_rejections_total\{provider="ProviderA",scope="provider",reason="half_open_limit"\} 1/);
+  assert.match(prom, /eigos_provider_circuit_transitions_total\{provider="ProviderA",scope="provider",from="closed",to="open"\} 1/);
+  assert.match(prom, /eigos_provider_circuit_transitions_total\{provider="ProviderA",scope="provider",from="half_open",to="closed"\} 1/);
+
+  // Verify parseRetryAfterMs parses both delay-seconds and HTTP-date and clamps maxMs.
+  assert.equal(parseRetryAfterMs('12', 1000, 60_000), 12_000);
+  assert.equal(parseRetryAfterMs('999', 1000, 60_000), 60_000);
+  assert.equal(parseRetryAfterMs(new Date(20_000).toUTCString(), 5_000, 60_000), 15_000);
+  assert.equal(parseRetryAfterMs('invalid-date', 5_000, 60_000), undefined);
+});
+
+test('bulkhead concurrency limits and owner-isolated circuit breaker prevent noisy neighbor impact without high-cardinality labels', async () => {
+  let clock = 1_700_000_000_000;
+  const registry = new MetricsRegistry();
+  const resilience = new ProviderResilience(
+    {
+      SharedProvider: {
+        maxConcurrent: 3,
+        maxConcurrentPerOwner: 1,
+        concurrencyBackoffMs: 250,
+        ownerCircuitBreaker: {
+          failureThreshold: 2,
+          cooldownMs: 5_000,
+          halfOpenMaxConcurrent: 1,
+          halfOpenSuccessThreshold: 1,
+        },
+      },
+      FastProvider: {
+        maxConcurrent: 2,
+      },
+    },
+    { now: () => clock, registry, emitEvents: false },
+  );
+
+  // Per-owner concurrency bulkhead: owner-1 holds 1 slot, 2nd call for owner-1 deferred, owner-2 proceeds!
+  const owner1Gate = deferred<string>();
+  const owner1Run = resilience.execute('SharedProvider', { owner: 'owner-1' }, () => owner1Gate.promise);
+
+  await assert.rejects(
+    resilience.execute('SharedProvider', { owner: 'owner-1' }, async () => 'blocked'),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'concurrency' && Date.parse(err.until) === clock + 250,
+  );
+
+  const owner2Gate = deferred<string>();
+  const owner2Run = resilience.execute('SharedProvider', { owner: 'owner-2' }, () => owner2Gate.promise);
+  const owner3Gate = deferred<string>();
+  const owner3Run = resilience.execute('SharedProvider', { owner: 'owner-3' }, () => owner3Gate.promise);
+
+  // Now provider-wide maxConcurrent=3 is saturated: owner-4 is deferred, while FastProvider still works!
+  await assert.rejects(
+    resilience.execute('SharedProvider', { owner: 'owner-4' }, async () => 'provider-saturated'),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'concurrency',
+  );
+  assert.equal(await resilience.execute('FastProvider', { owner: 'owner-4' }, async () => 'fast-ok'), 'fast-ok');
+
+  owner1Gate.resolve('o1');
+  owner2Gate.resolve('o2');
+  owner3Gate.resolve('o3');
+  assert.deepEqual(await Promise.all([owner1Run, owner2Run, owner3Run]), ['o1', 'o2', 'o3']);
+  assert.equal(resilience.snapshot('SharedProvider').inflight, 0);
+
+  // Owner-isolated circuit breaker: owner-1 trips its own circuit; owner-2 is completely unaffected!
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(
+      resilience.execute('SharedProvider', { owner: 'owner-1' }, async () => {
+        throw Object.assign(new SourceReadFailure('429'), { status: 429 });
+      }),
+    );
+  }
+  assert.equal(resilience.snapshot('SharedProvider', 'owner-1').ownerCircuit?.state, 'open');
+  assert.equal(resilience.snapshot('SharedProvider', 'owner-1').openOwnerCircuits, 1);
+
+  await assert.rejects(
+    resilience.execute('SharedProvider', { owner: 'owner-1' }, async () => 'blocked'),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open',
+  );
+  assert.equal(
+    await resilience.execute('SharedProvider', { owner: 'owner-2' }, async () => 'owner-2-ok'),
+    'owner-2-ok',
+  );
+
+  // Ensure owner IDs never appear in Prometheus output (aggregate gauge only).
+  const prom = registry.renderPrometheus();
+  assert(!prom.includes('owner-1'), 'Prometheus metrics must never leak raw owner identifiers');
+  assert(!prom.includes('owner-2'), 'Prometheus metrics must never leak raw owner identifiers');
+  assert.match(prom, /eigos_provider_owner_circuits_open\{provider="SharedProvider"\} 1/);
+});
+
+test('ComponentSourceEgress integrates circuit breaker, Retry-After, read-reconcile exemption, and blocks effect bypass', async () => {
+  let clock = 1_700_000_000_000;
+  const registry = new MetricsRegistry();
+  const resilience = new ProviderResilience(
+    {
+      AlphaApi: {
+        maxConcurrent: 2,
+        circuitBreaker: {
+          failureThreshold: 2,
+          cooldownMs: 5_000,
+          halfOpenMaxConcurrent: 1,
+          halfOpenSuccessThreshold: 1,
+          allowReadReconcile: true,
+        },
+      },
+      BetaApi: {
+        maxConcurrent: 2,
+        circuitBreaker: { failureThreshold: 2, cooldownMs: 5_000 },
+      },
+    },
+    { now: () => clock, registry, emitEvents: false },
+  );
+
+  let alphaMode: '429' | 'ok' = '429';
+  let transportCalls = 0;
+  const egress = new ComponentSourceEgress(
+    {
+      AlphaApi: {
+        baseUrl: 'https://alpha.example.test/v1/',
+        methods: ['GET', 'POST'],
+        webhooks: [{ method: 'POST', path: '/v1/orders', clearance: { sensitivity: 'PUBLIC', compartments: [] } }],
+      },
+      BetaApi: {
+        baseUrl: 'https://beta.example.test/v1/',
+        methods: ['GET'],
+      },
+    },
+    async url => {
+      transportCalls++;
+      if (url.hostname === 'alpha.example.test') {
+        if (alphaMode === '429') {
+          return { status: 429, contentType: 'application/json', body: '{"error":"slow down"}', retryAfter: '30' };
+        }
+        return { status: 200, contentType: 'application/json', body: '{"status":"confirmed"}' };
+      }
+      return { status: 200, contentType: 'application/json', body: '{"beta":"ok"}' };
+    },
+    () => {},
+    undefined,
+    resilience,
+  );
+
+  const alphaBinding = egress.binding('AlphaApi');
+  const betaBinding = egress.binding('BetaApi');
+  const baseCtx = {
+    mode: 'read' as const,
+    owner: 'tenant-1',
+    signal: AbortSignal.timeout(5000),
+    authorize: async () => {},
+    secret: async () => '',
+  };
+
+  // Two 429 responses trip AlphaApi's circuit breaker with Retry-After: 30s.
+  const r1 = await egress.send('AlphaApi', alphaBinding, { method: 'GET', path: '/v1/items' }, baseCtx);
+  assert.equal(r1.status, 429);
+  const r2 = await egress.send('AlphaApi', alphaBinding, { method: 'GET', path: '/v1/items' }, baseCtx);
+  assert.equal(r2.status, 429);
+  assert.equal(resilience.snapshot('AlphaApi').providerCircuit?.state, 'open');
+
+  // Normal read to AlphaApi is rejected BEFORE hitting transport, propagating ProviderBudgetExceeded with 30s Retry-After.
+  const callsBeforeReject = transportCalls;
+  await assert.rejects(
+    egress.send('AlphaApi', alphaBinding, { method: 'GET', path: '/v1/items' }, baseCtx),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open' && Date.parse(err.until) === clock + 30_000,
+  );
+  assert.equal(transportCalls, callsBeforeReject);
+
+  // BetaApi continues serving normally.
+  const betaRes = await egress.send('BetaApi', betaBinding, { method: 'GET', path: '/v1/ping' }, baseCtx);
+  assert.equal(betaRes.status, 200);
+
+  // Mutating webhook effect cannot use allowReadReconcile to bypass an open circuit!
+  await assert.rejects(
+    egress.send('AlphaApi', alphaBinding, { method: 'POST', path: '/v1/orders', body: '{}' }, {
+      mode: 'effect',
+      idempotencyKey: 'a'.repeat(64),
+      classification: { sensitivity: 'PUBLIC', compartments: [] },
+      owner: 'tenant-1',
+      allowReadReconcile: true,
+      signal: AbortSignal.timeout(5000),
+      authorize: async () => {},
+      secret: async () => '',
+    }),
+    err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open',
+  );
+
+  // Read-only reconciliation call IS allowed through while circuit is open!
+  alphaMode = 'ok';
+  const reconcile = await egress.send(
+    'AlphaApi',
+    alphaBinding,
+    { method: 'GET', path: '/v1/orders/ord-1' },
+    { ...baseCtx, allowReadReconcile: true },
+  );
+  assert.equal(reconcile.status, 200);
+  assert.equal(resilience.snapshot('AlphaApi').providerCircuit?.state, 'open');
+
+  // After 30s Retry-After expires, half-open probe succeeds and closes the circuit.
+  clock += 30_000;
+  const recovered = await egress.send('AlphaApi', alphaBinding, { method: 'GET', path: '/v1/items' }, baseCtx);
+  assert.equal(recovered.status, 200);
+  assert.equal(resilience.snapshot('AlphaApi').providerCircuit?.state, 'closed');
+});
+
+test('Sources integrates ProviderResilience with read-reconcile exemption and failure rate threshold', async () => {
+  const f = await fixture();
+  let clock = 1_700_000_000_000;
+  const registry = new MetricsRegistry();
+  try {
+    let failNext = true;
+    const resilience = new ProviderResilience(
+      {
+        TestInventory: {
+          circuitBreaker: {
+            failureRateThreshold: 0.5,
+            minSamples: 4,
+            windowMs: 60_000,
+            cooldownMs: 10_000,
+            halfOpenMaxConcurrent: 1,
+            halfOpenSuccessThreshold: 1,
+            allowReadReconcile: true,
+          },
+        },
+      },
+      { now: () => clock, registry, emitEvents: false },
+    );
+
+    const functions = new Functions(
+      new Map([
+        ['ReadInventory', async (input: Record<string, unknown>) => {
+          if (input.reconcile) return { reconciled: true };
+          if (failNext) throw Object.assign(new SourceReadFailure('upstream 503'), { status: 503 });
+          return { ok: true };
+        }],
+      ]),
+      f.model.document.functionTypes,
+    );
+    const projections = new Map([
+      ['TestInventory', { async assertCurrent() {}, async apply() { throw new Error('unused'); } }],
+    ]);
+    const sources = new Sources(f.db, functions, projections, resilience);
+    const signal = AbortSignal.timeout(5000);
+
+    // 2 successes + 2 failures = 4 samples with 50% failure rate -> trips circuit open.
+    failNext = false;
+    await sources.read(f.model, 'TestInventory', {}, f.access, undefined, undefined, signal);
+    await sources.read(f.model, 'TestInventory', {}, f.access, undefined, undefined, signal);
+    failNext = true;
+    await assert.rejects(sources.read(f.model, 'TestInventory', {}, f.access, undefined, undefined, signal), SourceReadFailure);
+    assert.equal(resilience.snapshot('TestInventory').providerCircuit?.state, 'closed');
+    await assert.rejects(sources.read(f.model, 'TestInventory', {}, f.access, undefined, undefined, signal), SourceReadFailure);
+    assert.equal(resilience.snapshot('TestInventory').providerCircuit?.state, 'open');
+
+    // Normal read rejected while open; read-reconcile passes through.
+    await assert.rejects(
+      sources.read(f.model, 'TestInventory', {}, f.access, undefined, undefined, signal),
+      err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open',
+    );
+    const reconciled = await sources.read(
+      f.model,
+      'TestInventory',
+      { reconcile: true },
+      f.access,
+      undefined,
+      undefined,
+      signal,
+      { allowReadReconcile: true },
+    );
+    assert.deepEqual(reconciled, { reconciled: true });
+
+    // Cooldown elapses -> half-open probe succeeds -> closes circuit.
+    clock += 10_000;
+    failNext = false;
+    assert.deepEqual(await sources.read(f.model, 'TestInventory', {}, f.access, undefined, undefined, signal), { ok: true });
+    assert.equal(resilience.snapshot('TestInventory').providerCircuit?.state, 'closed');
+  } finally {
+    await f.close();
+  }
+});
+
+test('Prometheus 0.0.4 exposition, operation-timing bridge, OTel SpanRecorder hooks, and cardinality cap', async () => {
+  metrics.reset();
+  const recorder = new InMemorySpanRecorder();
+  const unregister = registerSpanRecorder(recorder);
+  try {
+    // 1. Timed operations (both correlated and direct) + error counting + OTel spans.
+    await withOperationTiming({ mcpRequestId: 'req-obs-1' }, async () => {
+      const value = await timeOperation('function', async () => 'done', 'SearchTrips');
+      assert.equal(value, 'done');
+      await assert.rejects(
+        timeOperation('action_apply', async () => { throw new Error('boom'); }, 'BookTrip'),
+        /boom/,
+      );
+    });
+    assert.equal(await timeOperation('result_read', async () => 42, 'CheckReceipt'), 42);
+
+    // 2. Runtime operation event bridging.
+    recordOperationEvent('hot_edit_batch', { requests: 5 });
+    recordOperationEvent('commit_fallback', { operation: 'BookTrip', reason: 'deadlock', code: '40P01' });
+    recordOperationEvent('object_lock_wait', { objectKey: 'high-card-secret-key-999999', mode: 'exclusive', waitMs: 37 });
+    recordOperationEvent('provider_circuit_transition', { provider: 'MapApi', scope: 'provider', from: 'closed', to: 'open' });
+    recordOperationEvent('provider_resilience_rejected', { provider: 'MapApi', scope: 'provider', reason: 'circuit_open' });
+
+    // 3. HTTP response helper & Express/Node handler factory.
+    const textResp = metricsTextResponse();
+    assert.equal(textResp.status, 200);
+    assert.equal(textResp.contentType, PROMETHEUS_CONTENT_TYPE);
+    assert.equal(textResp.headers['content-type'], PROMETHEUS_CONTENT_TYPE);
+    assert.equal(textResp.headers['cache-control'], 'no-store');
+
+    let handledStatus = 0;
+    let handledHeaders: Record<string, string> = {};
+    let handledBody = '';
+    const handler = createMetricsHandler();
+    handler({}, {
+      status(code) { handledStatus = code; return this; },
+      set(headers) { handledHeaders = headers; return this; },
+      send(body) { handledBody = body; },
+    });
+    assert.equal(handledStatus, 200);
+    assert.equal(handledHeaders['content-type'], PROMETHEUS_CONTENT_TYPE);
+    assert.equal(handledBody, textResp.body);
+
+    const prom = textResp.body;
+    // Validate Prometheus 0.0.4 structure & contents.
+    assert.match(prom, /^# HELP eigos_operation_duration_ms /m);
+    assert.match(prom, /^# TYPE eigos_operation_duration_ms histogram$/m);
+    assert.match(prom, /eigos_operations_total\{stage="function",operation="SearchTrips",outcome="returned"\} 1/);
+    assert.match(prom, /eigos_operations_total\{stage="action_apply",operation="BookTrip",outcome="threw"\} 1/);
+    assert.match(prom, /eigos_operation_errors_total\{stage="action_apply",operation="BookTrip"\} 1/);
+    assert.match(prom, /eigos_operation_duration_ms_bucket\{stage="function",operation="SearchTrips",outcome="returned",le="\+Inf"\} 1/);
+    assert.match(prom, /eigos_operation_duration_ms_count\{stage="function",operation="SearchTrips",outcome="returned"\} 1/);
+    assert.match(prom, /eigos_hot_edit_batches_total 1/);
+    assert.match(prom, /eigos_hot_edit_batch_size_sum 5/);
+    assert.match(prom, /eigos_commit_fallbacks_total\{operation="BookTrip",reason="deadlock"\} 1/);
+    assert.match(prom, /eigos_object_lock_waits_total\{mode="exclusive"\} 1/);
+    assert.match(prom, /eigos_object_lock_wait_ms_sum\{mode="exclusive"\} 37/);
+    assert.match(prom, /eigos_provider_circuit_state\{provider="MapApi",scope="provider"\} 2/);
+    assert.match(prom, /eigos_provider_circuit_transitions_total\{provider="MapApi",scope="provider",from="closed",to="open"\} 1/);
+    assert.match(prom, /eigos_provider_resilience_rejections_total\{provider="MapApi",scope="provider",reason="circuit_open"\} 1/);
+    assert(!prom.includes('high-card-secret-key-999999'), 'objectKey must never appear in Prometheus output');
+    assert(!prom.includes('req-obs-1'), 'correlation IDs must never appear in Prometheus output');
+
+    // Verify OTel SpanRecorder received all 3 spans with proper statuses and attributes.
+    assert.equal(recorder.spans.length, 3);
+    assert.equal(recorder.spans[0]!.name, 'eigos.function');
+    assert.equal(recorder.spans[0]!.status, 'ok');
+    assert.equal(recorder.spans[0]!.attributes['eigos.operation'], 'SearchTrips');
+    assert.equal(recorder.spans[1]!.name, 'eigos.action_apply');
+    assert.equal(recorder.spans[1]!.status, 'error');
+    assert.equal(recorder.spans[1]!.events.some(e => e.name === 'exception'), true);
+    assert.equal(recorder.spans[2]!.name, 'eigos.result_read');
+    assert.equal(recorder.spans[2]!.status, 'ok');
+
+    // 4. Verify strict cardinality protection & Prometheus label escaping on a dedicated registry.
+    const bounded = new MetricsRegistry({ defaultMaxSeries: 3 });
+    const boundedCounter = bounded.counter({
+      name: 'test_bounded_requests_total',
+      help: 'Help with "quotes"\nand \\slash',
+      labelNames: ['route'],
+      maxSeries: 3,
+    });
+    for (let i = 0; i < 20; i++) {
+      // Undeclared high-cardinality label `userId` must be ignored; >3 distinct routes fold into __overflow__.
+      boundedCounter.inc({ route: `/item/${i}`, userId: `user-${i}` } as Record<string, string>);
+    }
+    assert.equal(boundedCounter.seriesCount, 4); // 3 normal + 1 __overflow__
+    assert.equal(boundedCounter.overflowCount, 17);
+    const boundedText = bounded.renderPrometheus();
+    assert(!boundedText.includes('user-0'));
+    assert.match(boundedText, /test_bounded_requests_total\{route="__overflow__"\} 17/);
+    assert.match(boundedText, /# HELP test_bounded_requests_total Help with "quotes"\\nand \\\\slash/);
+
+    // Verify histogram bucket monotonicity & escaping.
+    const hist = bounded.histogram({
+      name: 'test_latency_ms',
+      help: 'Latency',
+      labelNames: ['tag'],
+      buckets: [10, 50, 100],
+    });
+    hist.observe(5, { tag: 'a"b\\c' });
+    hist.observe(25, { tag: 'a"b\\c' });
+    hist.observe(250, { tag: 'a"b\\c' });
+    const hText = bounded.renderPrometheus();
+    assert.match(hText, /test_latency_ms_bucket\{tag="a\\"b\\\\c",le="10"\} 1/);
+    assert.match(hText, /test_latency_ms_bucket\{tag="a\\"b\\\\c",le="50"\} 2/);
+    assert.match(hText, /test_latency_ms_bucket\{tag="a\\"b\\\\c",le="100"\} 2/);
+    assert.match(hText, /test_latency_ms_bucket\{tag="a\\"b\\\\c",le="\+Inf"\} 3/);
+    assert.match(hText, /test_latency_ms_sum\{tag="a\\"b\\\\c"\} 280/);
+    assert.match(hText, /test_latency_ms_count\{tag="a\\"b\\\\c"\} 3/);
+  } finally {
+    unregister();
+    metrics.reset();
+    // Touch runtimeMetrics to verify reset cleared series cleanly.
+    assert.equal(runtimeMetrics.hotEditBatchesTotal.get(), 0);
+  }
+});
