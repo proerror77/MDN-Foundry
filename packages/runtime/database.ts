@@ -52,6 +52,34 @@ const ontologyData = /\.(?:objects|links|source_values|object_edits|edit_history
 
 /** Connections a process keeps to PostgreSQL. A Worker needs about one per slot and two more. */
 const poolSize = () => Math.min(100, Math.max(2, Number(process.env.EIGOS_DB_POOL_MAX ?? 8) || 8));
+/** Session default lock_timeout (ms) so write transactions avoid an extra SET LOCAL lock_timeout round trip. */
+const defaultLockTimeoutMs = () => Math.max(100, Number(process.env.EIGOS_DB_LOCK_TIMEOUT_MS ?? 2000) || 2000);
+const DEFAULT_WATERMARK_TTL_MS = 30_000;
+const MAX_WATERMARK_ENTRIES = 4096;
+const REPLICA_IDENTITY_TTL_MS = 60_000;
+const GLOBAL_WATERMARK_KEY = '\0global';
+const WRITE_STATEMENT = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|COPY)\b/i;
+
+function parseLsn(lsn: string): bigint {
+  const slash = lsn.indexOf('/');
+  if (slash <= 0) return 0n;
+  try {
+    return (BigInt('0x' + lsn.slice(0, slash)) << 32n) | BigInt('0x' + lsn.slice(slash + 1));
+  } catch {
+    return 0n;
+  }
+}
+
+function maxLsn(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return parseLsn(a) >= parseLsn(b) ? a : b;
+}
+
+export interface ReadQueryOptions {
+  consistency?: 'causal' | 'strong';
+  minLsn?: string;
+}
 
 export class Database {
   readonly pool: pg.Pool;
@@ -60,18 +88,31 @@ export class Database {
   queries = 0;
   private readonly ownerContext = new AsyncLocalStorage<string>();
   private readonly transactionOwners = new WeakMap<Sql, string>();
+  private readonly transactionMutated = new WeakSet<Sql>();
+  private readonly transactionTouchedOwners = new WeakMap<Sql, Set<string>>();
   private readonly editLocks = new WeakMap<Sql, { since: number; profiles: readonly DatabaseProfile[] }>();
   private readonly sharedEditLocks = new WeakSet<Sql>();
   private readonly objectScopes = new WeakMap<Sql, ObjectScope>();
   private readonly objectAccess = new AsyncLocalStorage<true>();
   private readonly objectLockReportMs = Number(process.env.EIGOS_OBJECT_LOCK_REPORT_MS ?? 0);
+  private storageIdentityId?: string;
+  private storageIdentityPending?: Promise<string>;
+  private readonly verifiedReplicaClients = new WeakMap<PoolClient, { id: string; verifiedAt: number }>();
+  private readonly writeWatermarks = new Map<string, { position: string | null; expiresAt: number }>();
   constructor(connectionString: string, schema = 'eigos', readonly runtimeId = implementationDigest(),
     queryConnectionString?: string, readonly ownerIsolation = process.env.EIGOS_ENFORCE_OWNER_RLS === 'true',
     readonly sandboxEnabled = developmentSandboxEnabled()) {
     if (!/^eigos(?:_[a-z0-9]+)*$/.test(schema)) throw new Error('Invalid schema');
     this.schema = `"${schema}"`;
     // Each process sizes its own pool (runtime budget 06.3): EIGOS_DB_POOL_MAX, 8 by default.
-    this.pool = new pg.Pool({ connectionString, max: poolSize(), connectionTimeoutMillis: 5000, statement_timeout: 10000 });
+    // Session lock_timeout matches the 2s write-transaction budget so transaction() needs no extra SET LOCAL RTT.
+    this.pool = new pg.Pool({
+      connectionString,
+      max: poolSize(),
+      connectionTimeoutMillis: 5000,
+      statement_timeout: 10000,
+      lock_timeout: defaultLockTimeoutMs(),
+    });
     if (queryConnectionString) {
       this.queryPool = new pg.Pool({connectionString:queryConnectionString,max:8,connectionTimeoutMillis:1000,statement_timeout:10000,options:'-c default_transaction_read_only=on'});
       this.queryPool.on('error',()=>{});
@@ -84,9 +125,19 @@ export class Database {
     }
     if (this.objectScopes.has(client) && !this.objectAccess.getStore() && ontologyData.test(text))
       this.requireExclusive(client, 'unlocked Ontology data statement');
+    const isWrite = Boolean(this.queryPool) && WRITE_STATEMENT.test(text);
+    if (isWrite && client !== this.pool && client !== this.queryPool) {
+      this.transactionMutated.add(client);
+    }
     this.queries++;
     const profiles = activeProfiles(), started = performance.now();
-    try { return await client.query<T>(text, values); }
+    try {
+      const result = await client.query<T>(text, values);
+      if (isWrite && client === this.pool) {
+        this.recordWriteWatermark(null, this.ownerIsolation ? this.ownerContext.getStore() : undefined);
+      }
+      return result;
+    }
     catch (error) {
       if ((error as { code?: unknown } | null)?.code === '55P03') chargeProfiles(profiles, 'lockTimeouts', 1);
       throw error;
@@ -114,11 +165,21 @@ export class Database {
    * the owner's context. Readers that bypass row security, such as the query kernel, answer only where this holds.
    */
   readsAsOwner(owner: string) { return !this.ownerIsolation || this.ownerContext.getStore() === owner; }
+  private recordTouchedOwner(client: Sql, owner: string) {
+    if (!owner) return;
+    let touched = this.transactionTouchedOwners.get(client);
+    if (!touched) {
+      touched = new Set();
+      this.transactionTouchedOwners.set(client, touched);
+    }
+    touched.add(owner);
+  }
   async setOwner(client: Sql, owner: string) {
     if (!this.ownerIsolation) return;
     if (client === this.pool || client === this.queryPool) throw new Error('Owner context requires a database transaction');
     await this.query(`SET LOCAL eigos.owner TO ${pg.escapeLiteral(owner)}`, [], client);
     this.transactionOwners.set(client, owner);
+    this.recordTouchedOwner(client, owner);
   }
   async withTransactionOwner<T>(client: Sql, owner: string, operation: () => Promise<T>): Promise<T> {
     if (!this.ownerIsolation) return operation();
@@ -235,15 +296,88 @@ export class Database {
       }
     }
   }
+  /** Records a causal write watermark for read-replica routing (bounded LRU with TTL). */
+  recordWriteWatermark(position: string | null, owner?: string, ttlMs = DEFAULT_WATERMARK_TTL_MS) {
+    const key = owner ?? GLOBAL_WATERMARK_KEY;
+    const now = Date.now();
+    const expiresAt = now + Math.max(1, ttlMs);
+    const existing = this.writeWatermarks.get(key);
+    let nextPosition: string | null;
+    if (existing && existing.expiresAt > now) {
+      nextPosition = position === null || existing.position === null ? null : maxLsn(existing.position, position)!;
+    } else {
+      nextPosition = position;
+    }
+    this.writeWatermarks.delete(key);
+    this.writeWatermarks.set(key, { position: nextPosition, expiresAt });
+    while (this.writeWatermarks.size > MAX_WATERMARK_ENTRIES) {
+      const oldest = this.writeWatermarks.keys().next().value;
+      if (oldest === undefined) break;
+      this.writeWatermarks.delete(oldest);
+    }
+  }
+  private readActiveWatermark(key: string, now: number): { position: string | null; expiresAt: number } | undefined {
+    const entry = this.writeWatermarks.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= now) {
+      this.writeWatermarks.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+  private resolvePendingWatermark(key: string, original: { position: string | null; expiresAt: number }, position: string) {
+    const current = this.writeWatermarks.get(key);
+    if (current === original && current.position === null) {
+      current.position = position;
+    }
+  }
+  private clearSatisfiedWatermarks(satisfiedLsn: string, owner?: string) {
+    const satisfied = parseLsn(satisfiedLsn);
+    const keys = owner ? [owner, GLOBAL_WATERMARK_KEY] : [GLOBAL_WATERMARK_KEY];
+    for (const key of keys) {
+      const entry = this.writeWatermarks.get(key);
+      if (entry && entry.position !== null && parseLsn(entry.position) <= satisfied) {
+        this.writeWatermarks.delete(key);
+      }
+    }
+  }
+  private async getStorageIdentityId(): Promise<string> {
+    if (this.storageIdentityId) return this.storageIdentityId;
+    if (!this.storageIdentityPending) {
+      this.storageIdentityPending = (async () => {
+        const row = (await this.query<{ id: string }>(`SELECT id::text AS id FROM ${this.schema}.storage_identity WHERE singleton=true`)).rows[0];
+        if (!row?.id) throw new Error('Storage identity is unavailable');
+        this.storageIdentityId = row.id;
+        return row.id;
+      })().finally(() => { this.storageIdentityPending = undefined; });
+    }
+    return this.storageIdentityPending;
+  }
   async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     try {
-      await this.query('BEGIN', [], client);
-      await this.query("SET LOCAL lock_timeout='2s'", [], client);
-      const owner = this.ownerContext.getStore();
-      if (owner) await this.setOwner(client, owner);
+      const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
+      if (owner) {
+        await this.query(`BEGIN; SET LOCAL eigos.owner TO ${pg.escapeLiteral(owner)}`, [], client);
+        this.transactionOwners.set(client, owner);
+        this.recordTouchedOwner(client, owner);
+      } else {
+        await this.query('BEGIN', [], client);
+      }
       const result = await action(client);
-      await this.query('COMMIT', [], client);
+      if (this.queryPool && this.transactionMutated.has(client)) {
+        const committed = await this.query<{ position: string }>('COMMIT; SELECT pg_current_wal_lsn()::text AS position', [], client);
+        const results = Array.isArray(committed) ? committed : [committed];
+        const position = results.at(-1)?.rows?.[0]?.position ?? null;
+        const owners = this.transactionTouchedOwners.get(client);
+        if (owners && owners.size > 0) {
+          for (const touched of owners) this.recordWriteWatermark(position, touched);
+        } else {
+          this.recordWriteWatermark(position, undefined);
+        }
+      } else {
+        await this.query('COMMIT', [], client);
+      }
       return result;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
@@ -254,44 +388,92 @@ export class Database {
         chargeProfiles(held.profiles, 'editLockHoldMs', performance.now() - held.since);
         this.editLocks.delete(client);
       }
-      this.transactionOwners.delete(client); client.release();
+      this.transactionMutated.delete(client);
+      this.transactionTouchedOwners.delete(client);
+      this.transactionOwners.delete(client);
+      client.release();
     }
   }
-  private async readTransaction<T extends QueryResultRow>(pool: pg.Pool, text: string, values: unknown[], authority?: {id:string;position:string}) {
+  private async readTransaction<T extends QueryResultRow>(pool: pg.Pool, text: string, values: unknown[], authority?: { id: string; position?: string }) {
     const connection = await pool.connect();
     try {
-      await connection.query('BEGIN READ ONLY');
-      const owner = this.ownerContext.getStore();
-      if (owner) await this.setOwner(connection, owner);
+      const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
+      if (owner) {
+        await connection.query(`BEGIN READ ONLY; SET LOCAL eigos.owner TO ${pg.escapeLiteral(owner)}`);
+        this.transactionOwners.set(connection, owner);
+      } else {
+        await connection.query('BEGIN READ ONLY');
+      }
       if (authority) {
-        const replica=(await connection.query(`SELECT id,NOT pg_is_in_recovery() OR pg_last_wal_replay_lsn()>=$1::pg_lsn AS current FROM ${this.schema}.storage_identity`,[authority.position])).rows[0];
-        if (replica?.id !== authority.id || !replica.current) {
-          await connection.query('ROLLBACK');
-          return undefined;
+        const verified = this.verifiedReplicaClients.get(connection);
+        const now = Date.now();
+        const identityFresh = Boolean(verified && verified.id === authority.id && now - verified.verifiedAt < REPLICA_IDENTITY_TTL_MS);
+        if (authority.position) {
+          const replica = (await connection.query<{ id: string; current: boolean }>(
+            `SELECT id::text AS id, NOT pg_is_in_recovery() OR pg_last_wal_replay_lsn()>=$1::pg_lsn AS current FROM ${this.schema}.storage_identity`,
+            [authority.position],
+          )).rows[0];
+          if (replica?.id !== authority.id || !replica.current) {
+            if (replica?.id !== authority.id) this.verifiedReplicaClients.delete(connection);
+            await connection.query('ROLLBACK');
+            return undefined;
+          }
+          this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
+        } else if (!identityFresh) {
+          const replica = (await connection.query<{ id: string }>(
+            `SELECT id::text AS id FROM ${this.schema}.storage_identity`,
+          )).rows[0];
+          if (replica?.id !== authority.id) {
+            this.verifiedReplicaClients.delete(connection);
+            await connection.query('ROLLBACK');
+            return undefined;
+          }
+          this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
         }
       }
-      const result=await this.query<T>(text,values,connection);
+      const result = await this.query<T>(text, values, connection);
       await connection.query('COMMIT');
       return result;
-    } catch(error) {
-      await connection.query('ROLLBACK').catch(()=>{});
+    } catch (error) {
+      await connection.query('ROLLBACK').catch(() => {});
       throw error;
     } finally { this.transactionOwners.delete(connection); connection.release(); }
   }
-  async readQuery<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool) {
-    if (!this.queryPool || client !== this.pool) return this.query<T>(text,values,client);
-    const primary=(await this.query<{id:string;position:string}>(`SELECT id,pg_current_wal_lsn()::text AS position FROM ${this.schema}.storage_identity`)).rows[0];
-    if (!primary) throw new Error('Storage identity is unavailable');
+  async readQuery<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool, options?: ReadQueryOptions) {
+    if (!this.queryPool || client !== this.pool) return this.query<T>(text, values, client);
+    if (options?.consistency === 'strong') {
+      return (await this.readTransaction<T>(this.pool, text, values))!;
+    }
+    const expectedId = await this.getStorageIdentityId();
+    const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
+    const now = Date.now();
+    const ownerEntry = owner ? this.readActiveWatermark(owner, now) : undefined;
+    const globalEntry = this.readActiveWatermark(GLOBAL_WATERMARK_KEY, now);
+    let requiredLsn = options?.minLsn;
+    if ((ownerEntry && ownerEntry.position === null) || (globalEntry && globalEntry.position === null)) {
+      const current = (await this.query<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0]?.position;
+      if (current) {
+        if (ownerEntry && ownerEntry.position === null && owner) this.resolvePendingWatermark(owner, ownerEntry, current);
+        if (globalEntry && globalEntry.position === null) this.resolvePendingWatermark(GLOBAL_WATERMARK_KEY, globalEntry, current);
+        requiredLsn = maxLsn(requiredLsn, current);
+      }
+    }
+    requiredLsn = maxLsn(requiredLsn, maxLsn(ownerEntry?.position ?? undefined, globalEntry?.position ?? undefined));
     try {
-      const result=await this.readTransaction<T>(this.queryPool,text,values,primary);
-      if(result)return result;
-    } catch(error) {
-      if ((error as {code?:string}).code==='25006') throw error;
+      const result = await this.readTransaction<T>(this.queryPool, text, values, { id: expectedId, position: requiredLsn });
+      if (result) {
+        if (requiredLsn) this.clearSatisfiedWatermarks(requiredLsn, owner);
+        return result;
+      }
+    } catch (error) {
+      if ((error as { code?: string }).code === '25006') throw error;
       // A pooler may ignore startup options. Both paths use explicit read-only transactions.
     }
-    return (await this.readTransaction<T>(this.pool,text,values))!;
+    return (await this.readTransaction<T>(this.pool, text, values))!;
   }
   async close() {
+    this.writeWatermarks.clear();
+    this.storageIdentityId = undefined;
     await flushFunctionInvocations(this);
     await this.queryPool?.end();
     await this.pool.end();
@@ -339,6 +521,8 @@ export class Database {
       ALTER TABLE ${s}.tasks ADD COLUMN IF NOT EXISTS conversation_batch bigint;
       ALTER TABLE ${s}.tasks ADD COLUMN IF NOT EXISTS message_count integer NOT NULL DEFAULT 1;
       CREATE INDEX IF NOT EXISTS tasks_queue ON ${s}.tasks(state,created_at);
+      CREATE INDEX IF NOT EXISTS tasks_submitted_available ON ${s}.tasks(available_at,created_at) WHERE state='submitted';
+      CREATE INDEX IF NOT EXISTS tasks_working_lease ON ${s}.tasks(lease_until) WHERE state='working';
       CREATE UNIQUE INDEX IF NOT EXISTS tasks_conversation_batch ON ${s}.tasks(owner,conversation_id,conversation_batch) WHERE conversation_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS tasks_conversation_pending ON ${s}.tasks(owner,conversation_id,conversation_batch)
         WHERE conversation_id IS NOT NULL AND state IN('submitted','working','input-required');
