@@ -10,7 +10,7 @@ Publish a Function with `kind: "model"` and run it through a Function-backed Act
 
 ## Review and merge
 
-Submit, approve and reject use published Actions and inspect the same normalized metadata and exact revision. The reviewer must be invited and separate from the owner. Each decision records the reviewer and snapshot. An installation can supply a `scenarioDecisions` adapter in its runtime extensions. Its optional `parseDecision` validates installation-specific structured data before capture. The original SDK decision shape remains supported for existing adapters without a parser.
+Submit, approve and reject use published Actions and inspect the same normalized metadata and exact revision. The reviewer must be invited and separate from the owner. Each decision records the reviewer and snapshot. An installation can supply a `scenarioDecisions` adapter in its runtime extensions. Its `parseDecision` validates installation-specific structured data before capture. Approvals without a decision need no adapter. A caller can select the memory type with `inspectReview<Memory>()`.
 
 For an atomic approval and merge, the owner calls `SubmitScenarioReviewForMerge` with the reviewers and the exact published merge Action and inputs for the revision created by that submission. The authorized merge has a single `applyScenario` rule and no external effects. The reviewer calls `ApproveAndMergeScenarioReview` with the inspected revision and snapshot. The runtime rechecks the owner's current authority and source state. The approval, live changes and separate Action receipts commit together. A failed merge rolls back approval, and repeating a successful request returns its existing receipt. Ordinary resubmission clears prior merge authorization.
 

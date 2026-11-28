@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, digest, type Principal } from '../core/identity.js';
 import { objectRefSchema, type LinkData, type ObjectRef } from '../ontology/schema.js';
-import { scenarioDecisionApprovalSchema, type ScenarioDecision, type ScenarioDecisionMemory } from '../ontology/scenario-decision.js';
 import { Access, PermissionDenied, type Requirement } from './access.js';
 import { Database, type Sql } from './database.js';
 import { Metadata, PublishedOntology } from './metadata.js';
@@ -47,7 +46,7 @@ export interface ScenarioDecisionContext {
   };
 }
 /** Installations can validate their own optional decision payload and expose their own decision memory. */
-export interface ScenarioDecisionSupport<Decision extends Record<string,unknown> = ScenarioDecision, Memory = ScenarioDecisionMemory> {
+export interface ScenarioDecisionSupport<Decision extends Record<string,unknown> = Record<string,unknown>, Memory = unknown> {
   parseDecision?(input: Record<string,unknown>): Decision;
   inspect(context: ScenarioDecisionContext): Promise<Memory | undefined>;
   capture(context: ScenarioDecisionContext, decision: Decision, approvedAt?: Date): Promise<void>;
@@ -141,7 +140,7 @@ export async function initializeScenarioLifecycle(db: Database) {
 type LinkChange = {type:string;from_type:string;from_id:string;to_type:string;to_id:string};
 const linkKey = (link: LinkChange) => JSON.stringify([link.type,link.from_type,link.from_id,link.to_type,link.to_id]);
 
-export class Scenarios<Memory = ScenarioDecisionMemory> {
+export class Scenarios<Memory = unknown> {
   constructor(private readonly db: Database, private readonly decisions?: ScenarioDecisionSupport<Record<string,unknown>,Memory>) {}
   async openSession(access: Access, ttlSeconds=3600, client?: Sql) {
     z.number().int().min(1).max(86400).parse(ttlSeconds);
@@ -280,8 +279,8 @@ export class Scenarios<Memory = ScenarioDecisionMemory> {
       if (decision) {
         if (!this.decisions) throw new Conflict('Decision capture is unavailable for this review');
         const support = this.decisions;
-        // Older installed decision adapters predate the parser hook and use the original SDK decision contract.
-        const parsed = support.parseDecision ? support.parseDecision(decision) : scenarioDecisionApprovalSchema.parse(decision);
+        if (!support.parseDecision) throw new Conflict('The installation must validate its review decision before capture');
+        const parsed = support.parseDecision(decision);
         await this.db.withTransactionOwner(client, row.owner, () => support.capture(
           { model, owner: row.owner, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
       }
