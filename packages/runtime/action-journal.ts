@@ -1,3 +1,4 @@
+import { HotEditBuffer } from './hot-edit-buffer.js';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { LinkData, ObjectRef } from '../ontology/schema.js';
 import type { Database } from './database.js';
@@ -31,6 +32,8 @@ export class JournalObjects extends Objects {
   private readonly beforeObjects = new Map<string, { ref: ObjectRef; before: Snapshot }>();
   private readonly beforeLinks = new Map<string, { edge: LinkData; before: boolean }>();
   private async snapshot(ref: ObjectRef): Promise<Snapshot> {
+    const buffered=HotEditBuffer.for(this.client,this.model,this.owner,ref);
+    if (buffered) return buffered.snapshot();
     const row = (
       await this.db.query(
         `SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
@@ -115,12 +118,11 @@ export class JournalObjects extends Objects {
       links: LinkChange[] = [];
     for (const item of this.beforeObjects.values()) {
       const after = await this.snapshot(item.ref);
-      if (digest(item.before) !== digest(after))
-        objects.push({
-          ...item,
-          after,
-          afterLinks: await objectLinks(this.db, this.model, this.owner, item.ref, this.client),
-        });
+      if (digest(item.before) !== digest(after)) {
+        const readLinks=()=>objectLinks(this.db,this.model,this.owner,item.ref,this.client);
+        const buffered=HotEditBuffer.for(this.client,this.model,this.owner,item.ref);
+        objects.push({...item,after,afterLinks:await (buffered ? buffered.links(readLinks) : readLinks())});
+      }
     }
     for (const item of this.beforeLinks.values()) {
       const after = await this.linkPresent(item.edge);

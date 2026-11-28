@@ -1,3 +1,7 @@
+import { HotEditBuffer } from './hot-edit-buffer.js';
+import { compileMachineryExecution, processLogTarget } from '../ontology/process-definition.js';
+import { documentChunkType } from '../ontology/documents.js';
+import { scenarioMetadataType } from './scenario-metadata.js';
 import { HotEdits, type PriorEdits } from './hot-edits.js';
 import { ResourceReservations } from './resource-reservations.js';
 import { requireMachineryTransition } from './machinery-execution.js';
@@ -139,11 +143,19 @@ export class Actions {
       const rule = action?.rules?.length === 1 ? action.rules[0] : undefined;
       if (!action || rule?.op !== 'editObject' || model.scenario || model.evaluation ||
           scenarioEvaluation || capturingDecisionReads() || action.reservation || action.function || action.effects?.length || action.submissionCriteria.length) return run();
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return run();
       const target = objectRefSchema.safeParse(evaluate(rule.object, raw));
-      if (!target.success) return run();
+      if (!target.success || !model.objects.has(target.data.type)) return run();
       const ref = target.data, key = this.db.lockKey('object', model.projection, access.principal.owner, ref.type, ref.id);
       const verify = async (client: Sql) => { signal.throwIfAborted(); await beforeCommit?.(client); };
-      const edit = { run, verify, access, requestId, signal, revision: Number(evaluate(rule.expectedRevision, raw)), fields: Object.keys(rule.properties) };
+      const buffered = !beforeCommit && !execution && ref.type!==documentChunkType && ref.type!==scenarioMetadataType &&
+        !processLogTarget(model,ref.type) && !compileMachineryExecution(model).byAction.has(actionName) &&
+        !Object.values(model.object(ref.type).properties).some(property=>property.derived) &&
+        Object.keys(action.objectParameters).every(parameter=>{
+          const argument=objectRefSchema.safeParse(raw[parameter]);
+          return argument.success && argument.data.type===ref.type && argument.data.id===ref.id;
+        });
+      const edit = { run, verify, buffered, access, requestId, signal, revision: Number(evaluate(rule.expectedRevision, raw)), fields: Object.keys(rule.properties) };
       return this.hotEdits.submit(key, edit, items => this.db.objectScopedTransaction(async client => {
         const ids = [...new Set(items.map(item => item.requestId))].sort();
         const owner = access.principal.owner;
@@ -157,8 +169,13 @@ export class Actions {
         const saved = await this.db.query<{request_id:string;digest:string;result:ObjectRef}>(`SELECT request_id,digest,result
           FROM ${this.db.schema}.actions WHERE owner=$1 AND request_id=ANY($2::text[])`,[owner,ids],client);
         const prior: PriorEdits = new Map(saved.rows.map(row => [row.request_id,row]));
-        const results = [];
-        for (const item of items) results.push(await item.run(client,prior));
+        const apply = async () => {
+          const results = [];
+          for (const item of items) results.push(await item.run(client,prior));
+          return results;
+        };
+        const results = items.every(item=>item.buffered)
+          ? await HotEditBuffer.run(this.db,client,model,owner,ref,apply) : await apply();
         await Access.refreshGroup(principals,client);
         for (const item of items) await item.verify(client);
         return results;
@@ -274,8 +291,9 @@ export class Actions {
         }
       }
       const result = write ? objectRefSchema.parse(await write(objects)) : ref(action.result!);
+      const buffer=HotEditBuffer.for(client,model,principal.owner);
       if (model.scenario) await recordScenarioAction(objects, actionName, input, result, requestId);
-      else await this.db.query(
+      else if (!buffer) await this.db.query(
         `INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [principal.owner, requestId, fingerprint, actionName, model.release, result, actor.kind, actor.id, change.taskId ?? null], client);
       hotPrior?.set(requestId, {digest:fingerprint,result});
@@ -286,7 +304,8 @@ export class Actions {
           changes.objects.map(({ ref, before, after }) => ({ ref, before: before?.properties ?? null, after: after?.properties ?? null })),
           changes.links.map(({ edge, after }) => ({ edge, removed: !after })),
         )) throw new Conflict('The committed changes differ from the reviewed Scenario delta');
-        await this.db.query(`INSERT INTO ${this.db.schema}.action_changes(owner,request_id,release,action,result,objects,links) VALUES($1,$2,$3,$4,$5,$6,$7)`,[principal.owner,requestId,model.release,actionName,result,JSON.stringify(changes.objects),JSON.stringify(changes.links)],client);
+        if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links);
+        else await this.db.query(`INSERT INTO ${this.db.schema}.action_changes(owner,request_id,release,action,result,objects,links) VALUES($1,$2,$3,$4,$5,$6,$7)`,[principal.owner,requestId,model.release,actionName,result,JSON.stringify(changes.objects),JSON.stringify(changes.links)],client);
         if(this.committedEffects) pendingEffects.push(...await this.committedEffects(model, principal.owner, changes.objects));
       }
       if (!model.scenario) {
@@ -294,6 +313,7 @@ export class Actions {
           throw new Conflict('Workflow merge cannot dispatch effects outside the reviewed declaration');
         pendingEffects.push(...actionEffects(model, actionName, input));
         if (pendingEffects.length) {
+          if (buffer) throw new Conflict('Retry the original Action with its committed effect');
           if (!this.effects) throw new Error('Action effects require a configured dispatcher');
           await this.effects.enqueue(client, access, model, actionName, requestId, pendingEffects);
         }

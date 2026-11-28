@@ -1,3 +1,4 @@
+import { HotEditBuffer } from './hot-edit-buffer.js';
 import type { CognitiveStep } from './cognitive-workflow.js';
 import { scenarioMetadataRead, scenarioMetadataQuery, scenarioMetadataType } from './scenario-metadata.js';
 import { capturingDecisionReads, observeDecisionRead, observedObject, observedObjects, observedPage } from './decision-evidence.js';
@@ -90,6 +91,7 @@ export class Objects {
   private writeReady?: Promise<void>;
   async lockWrites() { await this.prepareWrite(); }
   private prepareWrite() {
+    if (HotEditBuffer.for(this.client,this.model,this.owner)) return Promise.resolve();
     return this.writeReady ??= (async () => {
       await lockEdits(this.db, this.model, this.owner, this.client);
       await checkScenario(this.db, this.model, this.owner, this.client, true);
@@ -124,6 +126,8 @@ export class Objects {
   }
   private async stored(input: ObjectRef): Promise<ObjectData> {
     const ref = objectRefSchema.parse(input);
+    const buffered=HotEditBuffer.for(this.client,this.model,this.owner,ref);
+    if (buffered) return this.row({ ...ref, ...buffered.snapshot() });
     if (processLogTarget(this.model, ref.type)) this.requireExclusive('process log read');
     await this.lockObjects([ref], 'shared');
     await checkScenario(this.db, this.model, this.owner, this.client);
@@ -991,6 +995,8 @@ export class Objects {
     if (this.model.scenario) {
       await stageObject(this.db, this.model, this.owner, ref, revision + 1, properties, this.client, Object.keys(fields), { op: 'edit', journal: this.change?.scenarioEdits }); return;
     }
+    const buffered=HotEditBuffer.for(this.client,this.model,this.owner,ref);
+    if (buffered) { buffered.edit(revision,properties,fields); return; }
     const result = await this.db.query(`UPDATE ${this.db.schema}.objects SET properties=$4,revision=revision+1 WHERE owner=$1 AND type=$2 AND id=$3 AND revision=$5 AND projection=$6`, [this.owner, ref.type, ref.id, properties, revision, this.model.projection], this.client);
     if (!result.rowCount) throw new Conflict('Object revision changed');
     await recordObjectEdit(this,ref,old.properties,properties,fields,'edit');

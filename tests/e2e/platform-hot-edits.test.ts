@@ -1,3 +1,4 @@
+import { profileDatabase } from '../../packages/core/database-profile.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
@@ -46,6 +47,13 @@ test('a contended object batches compatible edits and keeps each authorization, 
     assert.equal(evidence.rows[0]!.receipts,fields.length);
     assert(evidence.rows[0]!.commits < fields.length);
     assert.equal((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.actions WHERE request_id LIKE 'first-%'`)).rows[0]!.n,fields.length);
+    const journal = await f.db.query(`SELECT (objects->0->'before'->>'revision')::int AS before,(objects->0->'after'->>'revision')::int AS after
+      FROM ${f.db.schema}.action_changes WHERE owner=$1 AND request_id LIKE 'first-%' ORDER BY after`,[principal.owner]);
+    assert.deepEqual(journal.rows,fields.map((_,i)=>({before:i+1,after:i+2})));
+    const overrides=(await f.db.query(`SELECT overrides,created FROM ${f.db.schema}.object_edits
+      WHERE owner=$1 AND projection=$2 AND type=$3 AND id=$4`,[principal.owner,model.projection,ref.type,ref.id])).rows[0]!;
+    assert(overrides.created);
+    assert(fields.every(field=>overrides.overrides[field].value===1 && Number.isFinite(Date.parse(overrides.overrides[field].at))));
     assert.deepEqual(await submit(0,0,1,1,'first-0'),ref);
     await assert.rejects(submit(0,0,2,1,'stale'),/properties changed/);
     const mixed = await Promise.allSettled([
@@ -103,17 +111,30 @@ test('a contended object batches compatible edits and keeps each authorization, 
           values[index]=before+1;
           return callers[index]!(index,before,before+1,warmRevision,'warm-'+index);
         }));
+        const successful=Number(process.env.MDN_BENCH_WRITES ?? 64);
+        assert(Number.isInteger(successful) && successful>0 && successful<=4096 && successful%16===0);
         for (const concurrency of [1,4,16,4,16,1,16,1,4]) {
-          const start=performance.now();
           const base=(await graph.read(ref)).revision;
-          for(let offset=0;offset<64;offset+=concurrency) {
-            await Promise.all(Array.from({length:concurrency},(_,n)=>{
-              const index=(offset+n)%fields.length,old=values[index]!;
-              values[index]=old+1;
-              return callers[n]!(index,old,old+1,base,'bench-'+base+'-'+(offset+n));
-            }));
-          }
-          console.log(JSON.stringify({evidence:'synthetic',concurrency,instances,successful:64,perSecond:Math.round(64000/(performance.now()-start))}));
+          const started=performance.now();
+          const profile=await profileDatabase(async counts=>{
+            for(let offset=0;offset<successful;offset+=concurrency) {
+              await Promise.all(Array.from({length:concurrency},(_,n)=>{
+                const index=(offset+n)%fields.length,old=values[index]!;
+                values[index]=old+1;
+                return callers[n]!(index,old,old+1,base,'bench-'+base+'-'+(offset+n));
+              }));
+            }
+            return counts;
+          });
+          const elapsed=performance.now()-started;
+          const batches=await f.db.query(`SELECT members,count(*)::int AS batches FROM (
+            SELECT count(*)::int AS members FROM ${f.db.schema}.edit_history
+            WHERE owner=$1 AND request_id LIKE $2 GROUP BY xact) sizes GROUP BY members ORDER BY members`,[principal.owner,'bench-'+base+'-%']);
+          assert.equal(batches.rows.reduce((n,r)=>n+r.members*r.batches,0),successful);
+          console.log(JSON.stringify({evidence:'synthetic',concurrency,instances,successful,perSecond:Math.round(successful*1000/elapsed),
+            elapsedMs:Math.round(elapsed),batchSizes:Object.fromEntries(batches.rows.map(r=>[r.members,r.batches])),
+            sqlStatements:profile.statements,sqlMs:Math.round(profile.durationMs),lockWaitMs:Math.round(profile.editLockWaitMs),
+            lockHoldMs:Math.round(profile.editLockHoldMs),commitFallbacks:profile.commitFallbacks}));
         }
       } finally { await second?.close(); }
     }
