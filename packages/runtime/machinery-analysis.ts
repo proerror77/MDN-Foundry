@@ -468,6 +468,423 @@ function mine(summary: ReturnType<typeof summarize>, reference: MachineryModel |
   return { states: observedStates.map(state => ({ name: state.name, cases: state.ever })), transitions: observedOnly };
 }
 
+type SqlStateDurationRow = {
+  state: string;
+  closed_count: number; closed_total_ms: number | string;
+  closed_p50_ms: number | string | null; closed_p95_ms: number | string | null; closed_max_ms: number | string | null;
+  closed_b0: number; closed_b1: number; closed_b2: number; closed_b3: number; closed_b4: number; closed_b5: number;
+  open_count: number; open_total_ms: number | string;
+  open_p50_ms: number | string | null; open_p95_ms: number | string | null; open_max_ms: number | string | null;
+  open_b0: number; open_b1: number; open_b2: number; open_b3: number; open_b4: number; open_b5: number;
+  unknown_duration: number; prior_to_window: number; breaches: number;
+};
+type SqlTransitionRow = {
+  from: string | null; to: string | null; count: number; cases: number; last: number;
+  observedActions: Record<string, number>; observedSources: Record<string, number>;
+};
+type SqlCaseSummaryRow = {
+  caseId: string; states: string[]; partial: boolean; incomplete: boolean;
+  current: string | null; transitions: number; deviates: boolean; candidateDeviates: boolean;
+};
+
+const durationRanges = [60000, 300000, 1800000, 3600000, 86400000];
+const toNum = (v: number | string | null | undefined): number | null => (v === null || v === undefined ? null : Number(v));
+
+function buildDistribution(
+  count: number, totalMs: number | string, p50Ms: number | string | null, p95Ms: number | string | null,
+  maxMs: number | string | null, buckets: number[],
+) {
+  return {
+    count,
+    totalMs: Number(totalMs),
+    p50Ms: toNum(p50Ms),
+    p95Ms: toNum(p95Ms),
+    maxMs: toNum(maxMs),
+    distribution: buckets.map((c, index) => ({
+      fromMs: durationRanges[index - 1] ?? 0,
+      toMs: durationRanges[index] ?? null,
+      count: c,
+    })),
+  };
+}
+
+function emptyDistribution() {
+  return buildDistribution(0, 0, null, null, null, [0, 0, 0, 0, 0, 0]);
+}
+
+async function aggregateInSql(
+  db: Database, client: Sql, access: Access, model: PublishedOntology, target: ProcessLogTarget,
+  input: Input, ids: string[] | undefined, fromMs: number, endMs: number,
+  baseline: MachineryModel | undefined, reference: ReturnType<typeof readableModel>,
+) {
+  const endIso = new Date(endMs).toISOString();
+  let prefixSql: string;
+  let values: unknown[];
+  if (input.externalSource) {
+    const owner = access.principal.owner;
+    access.source(model, input.externalSource);
+    values = [model.document.id, owner, target.type, input.externalSource, target.objectType, target.property,
+      model.projection, input.from, endIso, ids ?? null, input.includeIdle];
+    const visible = (column: string) => access.rowSql(model, target.objectType, values, column) + ' AND ' + access.cellSql(model, target.objectType, target.property, values, column);
+    const current = visible('o.properties');
+    const before = visible("jsonb_set(o.properties, ARRAY[h.property], COALESCE(to_jsonb(h.previous_state),'null'::jsonb))");
+    const after = visible("jsonb_set(o.properties, ARRAY[h.property], COALESCE(to_jsonb(h.next_state),'null'::jsonb))");
+    const fields = ['id', 'processId', 'oldState', 'newState', 'sequence', 'recordedAt', 'source', 'timestamp'];
+    if (access.hasObjectPolicy(model, target.type) || fields.some(field =>
+      !access.property(model, target.type, field) || !access.canSeeModelData(model.object(target.type).properties[field]?.classification)))
+      throw new Conflict('External process history requires readable log fields without a log-specific row policy');
+    prefixSql = `WITH events AS (
+        SELECT h.*, h.observed_at < $8::timestamptz AS prior, (${before}) AND (${after}) AS visible
+        FROM ${db.schema}.machinery_history h
+        JOIN ${db.schema}.objects o ON o.projection=$7 AND o.owner=h.owner AND o.type=h.object_type AND o.id=h.object_id
+        WHERE h.ontology=$1 AND h.owner=$2 AND h.type=$3 AND h.source=$4 AND h.object_type=$5 AND h.property=$6
+          AND h.observed_at < $9::timestamptz AND ($10::text[] IS NULL OR h.object_id=ANY($10)) AND (${current})
+      ), history AS (
+        SELECT * FROM events WHERE NOT prior
+        UNION ALL (SELECT DISTINCT ON(object_id) * FROM events e WHERE prior
+          AND ($11::boolean OR EXISTS(SELECT 1 FROM events observed WHERE observed.object_id=e.object_id AND NOT observed.prior))
+          ORDER BY object_id, observed_at DESC)
+      ), complete AS (SELECT object_id FROM history GROUP BY object_id HAVING bool_and(COALESCE(visible, false))),
+      scoped_events AS (
+        SELECT h.object_id AS case_id, h.previous_state AS from_state, h.next_state AS to_state,
+          h.observed_at::text AS recorded_at, h.observed_at::text AS observed_at,
+          NULL::text AS action, h.source, h.prior,
+          ROW_NUMBER() OVER (PARTITION BY h.object_id ORDER BY h.observed_at, h.id) AS rn,
+          COUNT(*) OVER (PARTITION BY h.object_id) AS case_len
+        FROM history h JOIN complete USING (object_id)
+      )`;
+  } else {
+    values = [input.from, endIso, ids ?? null, input.includeIdle];
+    const base = { prefix: '', objects: db.schema + '.objects', links: db.schema + '.links' };
+    const view = processLogTables(db, model, access.principal.owner, values, base, [target.type], {
+      before: '$2', ids: '$3',
+    });
+    const row = access.rowSql(model, target.type, values, 'o.properties');
+    const cell = (field: string) => access.cellSql(model, target.type, field, values, 'o.properties');
+    const required = ['id', 'processId', 'oldState', 'newState', 'sequence', 'recordedAt'].map(cell).join(' AND ');
+    const optional = (field: string) => `CASE WHEN ${cell(field)} THEN o.properties->>'${field}' END AS "${field}"`;
+    prefixSql = `${view.prefix.trimEnd()}, window_events AS (
+        SELECT * FROM process_log_rows WHERE recorded_at >= $1::timestamptz
+      ), baseline AS (
+        SELECT DISTINCT ON (process_id) * FROM process_log_rows
+          WHERE recorded_at < $1::timestamptz
+          AND ($4::boolean OR EXISTS (SELECT 1 FROM window_events w WHERE w.process_id=process_log_rows.process_id))
+        ORDER BY process_id, sequence DESC
+      ), history AS (
+        SELECT *, false AS prior FROM window_events UNION ALL SELECT *, true FROM baseline
+      ), checked AS MATERIALIZED (
+        SELECT o.*, (${row} AND ${required}) AS readable,
+          ${optional('timestamp')}, ${optional('action')}, ${optional('source')}
+        FROM history o
+      ), complete AS (
+        SELECT process_id FROM checked GROUP BY process_id HAVING bool_and(COALESCE(readable, false))
+      ), scoped_events AS (
+        SELECT o.process_id AS case_id, o.properties->>'oldState' AS from_state, o.properties->>'newState' AS to_state,
+          o.properties->>'recordedAt' AS recorded_at, o.timestamp AS observed_at,
+          o.action, o.source, o.prior,
+          ROW_NUMBER() OVER (PARTITION BY o.process_id ORDER BY o.sequence) AS rn,
+          COUNT(*) OVER (PARTITION BY o.process_id) AS case_len
+        FROM checked o JOIN complete USING (process_id)
+      )`;
+  }
+
+  const bind = (val: unknown) => { values.push(val); return '$' + values.length; };
+  const fromMsParam = bind(fromMs);
+  const endMsParam = bind(endMs);
+  const dwellTargets = (reference?.states ?? [])
+    .filter(s => s.dwellSeconds !== undefined)
+    .map(s => ({ state: s.name, dwell_ms: 1000 * s.dwellSeconds! }));
+  const dwellParam = bind(JSON.stringify(dwellTargets));
+  const baselineEdgesParam = bind(baseline ? JSON.stringify(baseline.transitions.map(e => ({ f: e.from, t: e.to }))) : null);
+  const candidateEdgesParam = bind(input.candidate ? JSON.stringify(input.candidate.transitions.map(e => ({ f: e.from, t: e.to }))) : null);
+  const clockExpr = input.durationClock === 'observedAt' ? 'observed_at' : 'recorded_at';
+
+  const sql = `${prefixSql},
+    event_count AS (
+      SELECT COUNT(*)::int AS total FROM scoped_events
+    ),
+    ordered AS (
+      SELECT
+        case_id, from_state, to_state, action, source, prior, rn, case_len,
+        CASE WHEN ${clockExpr} IS NOT NULL THEN FLOOR(EXTRACT(EPOCH FROM (${clockExpr})::timestamptz) * 1000)::bigint END AS clock_ms,
+        LAG(to_state) OVER (PARTITION BY case_id ORDER BY rn) AS prev_to,
+        LAG(CASE WHEN ${clockExpr} IS NOT NULL THEN FLOOR(EXTRACT(EPOCH FROM (${clockExpr})::timestamptz) * 1000)::bigint END)
+          OVER (PARTITION BY case_id ORDER BY rn) AS prev_ms
+      FROM scoped_events
+    ),
+    episodes AS (
+      SELECT from_state AS state, NULL::bigint AS duration_ms, false AS is_open, true AS clipped
+      FROM ordered
+      WHERE NOT prior AND prev_to IS DISTINCT FROM from_state AND from_state IS NOT NULL
+      UNION ALL
+      SELECT prev_to AS state,
+        CASE WHEN clock_ms IS NOT NULL AND prev_ms IS NOT NULL AND clock_ms >= prev_ms THEN clock_ms - prev_ms END AS duration_ms,
+        false AS is_open,
+        (prev_ms IS NOT NULL AND prev_ms < ${fromMsParam}::bigint) AS clipped
+      FROM ordered
+      WHERE NOT (NOT prior AND prev_to IS DISTINCT FROM from_state) AND prev_to IS NOT NULL
+      UNION ALL
+      SELECT to_state AS state,
+        CASE WHEN clock_ms IS NOT NULL AND ${endMsParam}::bigint >= clock_ms THEN ${endMsParam}::bigint - clock_ms END AS duration_ms,
+        true AS is_open,
+        (clock_ms IS NOT NULL AND clock_ms < ${fromMsParam}::bigint) AS clipped
+      FROM ordered
+      WHERE rn = case_len AND to_state IS NOT NULL
+    ),
+    dwell_targets AS (
+      SELECT state, dwell_ms FROM jsonb_to_recordset(${dwellParam}::jsonb) AS t(state text, dwell_ms bigint)
+    ),
+    state_durations AS (
+      SELECT
+        e.state,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL)::int AS closed_count,
+        COALESCE(SUM(e.duration_ms) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL), 0)::bigint AS closed_total_ms,
+        (percentile_disc(0.5) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL))::bigint AS closed_p50_ms,
+        (percentile_disc(0.95) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL))::bigint AS closed_p95_ms,
+        MAX(e.duration_ms) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL)::bigint AS closed_max_ms,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms < 60000)::int AS closed_b0,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 60000 AND e.duration_ms < 300000)::int AS closed_b1,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 300000 AND e.duration_ms < 1800000)::int AS closed_b2,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 1800000 AND e.duration_ms < 3600000)::int AS closed_b3,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 3600000 AND e.duration_ms < 86400000)::int AS closed_b4,
+        COUNT(*) FILTER (WHERE NOT e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 86400000)::int AS closed_b5,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL)::int AS open_count,
+        COALESCE(SUM(e.duration_ms) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL), 0)::bigint AS open_total_ms,
+        (percentile_disc(0.5) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL))::bigint AS open_p50_ms,
+        (percentile_disc(0.95) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL))::bigint AS open_p95_ms,
+        MAX(e.duration_ms) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL)::bigint AS open_max_ms,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms < 60000)::int AS open_b0,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 60000 AND e.duration_ms < 300000)::int AS open_b1,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 300000 AND e.duration_ms < 1800000)::int AS open_b2,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 1800000 AND e.duration_ms < 3600000)::int AS open_b3,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 3600000 AND e.duration_ms < 86400000)::int AS open_b4,
+        COUNT(*) FILTER (WHERE e.is_open AND e.duration_ms IS NOT NULL AND e.duration_ms >= 86400000)::int AS open_b5,
+        COUNT(*) FILTER (WHERE e.duration_ms IS NULL)::int AS unknown_duration,
+        COUNT(*) FILTER (WHERE e.duration_ms IS NOT NULL AND e.clipped)::int AS prior_to_window,
+        COUNT(*) FILTER (WHERE e.duration_ms IS NOT NULL AND dt.dwell_ms IS NOT NULL AND e.duration_ms > dt.dwell_ms)::int AS breaches
+      FROM episodes e
+      LEFT JOIN dwell_targets dt ON dt.state = e.state
+      GROUP BY e.state
+    ),
+    transition_base AS (
+      SELECT from_state, to_state, COUNT(*)::int AS count, COUNT(DISTINCT case_id)::int AS cases,
+        COUNT(*) FILTER (WHERE rn = case_len)::int AS last,
+        MIN(case_id) AS first_case, MIN(rn) AS first_rn
+      FROM ordered WHERE NOT prior
+      GROUP BY from_state, to_state
+    ),
+    transition_actions AS (
+      SELECT from_state, to_state, jsonb_object_agg(action, cnt) AS observed_actions
+      FROM (
+        SELECT from_state, to_state, action, COUNT(*)::int AS cnt
+        FROM ordered WHERE NOT prior AND action IS NOT NULL
+        GROUP BY from_state, to_state, action
+      ) a GROUP BY from_state, to_state
+    ),
+    transition_sources AS (
+      SELECT from_state, to_state, jsonb_object_agg(source, cnt) AS observed_sources
+      FROM (
+        SELECT from_state, to_state, source, COUNT(*)::int AS cnt
+        FROM ordered WHERE NOT prior AND source IS NOT NULL
+        GROUP BY from_state, to_state, source
+      ) s GROUP BY from_state, to_state
+    ),
+    transition_aggs AS (
+      SELECT b.from_state AS "from", b.to_state AS "to", b.count, b.cases, b.last, b.first_case, b.first_rn,
+        COALESCE(a.observed_actions, '{}'::jsonb) AS "observedActions",
+        COALESCE(s.observed_sources, '{}'::jsonb) AS "observedSources"
+      FROM transition_base b
+      LEFT JOIN transition_actions a ON a.from_state IS NOT DISTINCT FROM b.from_state AND a.to_state IS NOT DISTINCT FROM b.to_state
+      LEFT JOIN transition_sources s ON s.from_state IS NOT DISTINCT FROM b.from_state AND s.to_state IS NOT DISTINCT FROM b.to_state
+    ),
+    baseline_edges AS (
+      SELECT f, t FROM jsonb_to_recordset(COALESCE(${baselineEdgesParam}::jsonb, '[]'::jsonb)) AS e(f text, t text)
+    ),
+    candidate_edges AS (
+      SELECT f, t FROM jsonb_to_recordset(COALESCE(${candidateEdgesParam}::jsonb, '[]'::jsonb)) AS e(f text, t text)
+    ),
+    state_tokens AS (
+      SELECT o.case_id, o.rn, tok.ord, tok.state_name, tok.is_gap_state
+      FROM ordered o
+      CROSS JOIN LATERAL (
+        VALUES
+          (1, CASE WHEN NOT o.prior AND o.prev_to IS DISTINCT FROM o.from_state THEN o.from_state END, true),
+          (2, o.to_state, false)
+      ) AS tok(ord, state_name, is_gap_state)
+      WHERE tok.state_name IS NOT NULL
+    ),
+    state_tokens_dedup AS (
+      SELECT case_id, rn, ord, state_name, is_gap_state,
+        LAG(state_name) OVER (PARTITION BY case_id ORDER BY rn, ord) AS prev_emitted
+      FROM state_tokens
+    ),
+    case_states AS (
+      SELECT case_id, array_agg(state_name ORDER BY rn, ord) AS states
+      FROM state_tokens_dedup
+      WHERE NOT (is_gap_state AND prev_emitted IS NOT DISTINCT FROM state_name)
+      GROUP BY case_id
+    ),
+    case_summaries AS (
+      SELECT
+        o.case_id AS "caseId",
+        COALESCE(cs.states, ARRAY[]::text[]) AS states,
+        bool_or((o.rn = 1 AND (o.prior OR o.from_state IS NOT NULL)) OR (NOT o.prior AND o.prev_to IS DISTINCT FROM o.from_state)) AS partial,
+        bool_or((o.rn = 1 AND NOT o.prior AND o.from_state IS NOT NULL) OR (NOT o.prior AND o.prev_to IS DISTINCT FROM o.from_state)) AS incomplete,
+        MAX(CASE WHEN o.rn = o.case_len THEN o.to_state END) AS current,
+        COUNT(*) FILTER (WHERE NOT o.prior)::int AS transitions,
+        CASE WHEN ${baselineEdgesParam}::jsonb IS NULL THEN false
+          ELSE bool_or(NOT o.prior AND NOT EXISTS (
+            SELECT 1 FROM baseline_edges be WHERE be.f IS NOT DISTINCT FROM o.from_state AND be.t IS NOT DISTINCT FROM o.to_state
+          ))
+        END AS deviates,
+        CASE WHEN ${candidateEdgesParam}::jsonb IS NULL THEN false
+          ELSE bool_or(NOT o.prior AND NOT EXISTS (
+            SELECT 1 FROM candidate_edges ce WHERE ce.f IS NOT DISTINCT FROM o.from_state AND ce.t IS NOT DISTINCT FROM o.to_state
+          ))
+        END AS "candidateDeviates"
+      FROM ordered o
+      LEFT JOIN case_states cs ON cs.case_id = o.case_id
+      GROUP BY o.case_id, cs.states
+    )
+    SELECT
+      (SELECT total FROM event_count) AS "totalEvents",
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('from', t."from", 'to', t."to", 'count', t.count, 'cases', t.cases, 'last', t.last, 'observedActions', t."observedActions", 'observedSources', t."observedSources") ORDER BY t.count DESC, t.first_case, t.first_rn) FROM transition_aggs t), '[]'::jsonb) AS transitions,
+      COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM state_durations s), '[]'::jsonb) AS "stateDurations",
+      COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c."caseId") FROM case_summaries c), '[]'::jsonb) AS cases`;
+
+  const row = (await db.query<{
+    totalEvents: number;
+    transitions: SqlTransitionRow[];
+    stateDurations: SqlStateDurationRow[];
+    cases: SqlCaseSummaryRow[];
+  }>(sql, values, client)).rows[0]!;
+
+  if (row.totalEvents > input.eventLimit) {
+    throw new Conflict(input.externalSource
+      ? 'Narrow the external history window before analyzing'
+      : 'Process analysis exceeds the event limit. Narrow the date range or focus on a process object.');
+  }
+  return row;
+}
+
+function summarizeFromSql(
+  sqlResult: Awaited<ReturnType<typeof aggregateInSql>>,
+  target: ProcessLogTarget,
+  baseline: MachineryModel | undefined,
+  reference: ReturnType<typeof readableModel>,
+  candidate: MachineryModel | undefined,
+) {
+  const durationsByState = new Map(sqlResult.stateDurations.map(row => [row.state, row]));
+  const stateEver = new Map<string, number>();
+  const stateCurrent = new Map<string, number>();
+  const stateOrder = new Set<string>((reference?.states ?? []).map(s => s.name));
+  const paths = new Map<string, { id: string; states: string[]; partial: boolean; count: number }>();
+  const conformance = { conforming: 0, deviation: 0, unknown: 0 };
+  const candidateConformance = { conforming: 0, deviation: 0, unknown: 0 };
+
+  const caseItems = sqlResult.cases.map(item => {
+    const path = digest([item.partial, item.states]);
+    const conf: Conformance = item.deviates ? 'deviation' : !baseline || item.incomplete || !item.transitions ? 'unknown' : 'conforming';
+    conformance[conf]++;
+    if (candidate) {
+      const candConf: Conformance = item.candidateDeviates ? 'deviation' : item.incomplete || !item.transitions ? 'unknown' : 'conforming';
+      candidateConformance[candConf]++;
+    }
+    if (item.transitions) {
+      if (!paths.has(path)) paths.set(path, { id: path, states: item.states, partial: item.partial, count: 0 });
+      paths.get(path)!.count++;
+    }
+    for (const s of new Set(item.states)) {
+      stateOrder.add(s);
+      stateEver.set(s, (stateEver.get(s) ?? 0) + 1);
+    }
+    if (item.current !== null) {
+      stateOrder.add(item.current);
+      stateCurrent.set(item.current, (stateCurrent.get(item.current) ?? 0) + 1);
+    }
+    return {
+      object: { type: target.objectType, id: item.caseId },
+      states: item.states,
+      path,
+      partial: item.partial,
+      current: item.current,
+      conformance: conf,
+      transitions: item.transitions,
+    };
+  });
+  for (const s of durationsByState.keys()) stateOrder.add(s);
+
+  const stateRows = [...stateOrder].map(name => {
+    const def = reference?.states.find(s => s.name === name);
+    const dur = durationsByState.get(name);
+    return {
+      name,
+      ever: stateEver.get(name) ?? 0,
+      current: stateCurrent.get(name) ?? 0,
+      historical: dur
+        ? buildDistribution(dur.closed_count, dur.closed_total_ms, dur.closed_p50_ms, dur.closed_p95_ms, dur.closed_max_ms,
+          [dur.closed_b0, dur.closed_b1, dur.closed_b2, dur.closed_b3, dur.closed_b4, dur.closed_b5])
+        : emptyDistribution(),
+      currentDuration: dur
+        ? buildDistribution(dur.open_count, dur.open_total_ms, dur.open_p50_ms, dur.open_p95_ms, dur.open_max_ms,
+          [dur.open_b0, dur.open_b1, dur.open_b2, dur.open_b3, dur.open_b4, dur.open_b5])
+        : emptyDistribution(),
+      unknownDuration: dur?.unknown_duration ?? 0,
+      priorToWindow: dur?.prior_to_window ?? 0,
+      dwellSeconds: def?.dwellSeconds ?? null,
+      breaches: dur?.breaches ?? 0,
+      terminal: def?.terminal ?? false,
+    };
+  });
+
+  const transitions = new Map<string, {
+    from: string | null; to: string | null; count: number; cases: number; last: number;
+    expected: boolean | null; action?: string; observedActions: Record<string, number>; observedSources: Record<string, number>;
+  }>();
+  for (const edge of reference?.transitions ?? []) {
+    transitions.set(edgeKey(edge.from, edge.to), {
+      ...edge, count: 0, cases: 0, last: 0, expected: true, observedActions: Object.create(null), observedSources: Object.create(null),
+    });
+  }
+  for (const observed of sqlResult.transitions) {
+    const key = edgeKey(observed.from, observed.to);
+    const existing = transitions.get(key);
+    const observedActions = Object.assign(Object.create(null), observed.observedActions);
+    const observedSources = Object.assign(Object.create(null), observed.observedSources);
+    if (existing) {
+      existing.count = observed.count;
+      existing.cases = observed.cases;
+      existing.last = observed.last;
+      existing.observedActions = observedActions;
+      existing.observedSources = observedSources;
+    } else {
+      transitions.set(key, {
+        from: observed.from, to: observed.to, count: observed.count, cases: observed.cases, last: observed.last,
+        expected: reference ? false : null, observedActions, observedSources,
+      });
+    }
+  }
+  const edgeRows = [...transitions.values()].sort((a, b) => b.count - a.count);
+  const summary = {
+    states: stateRows,
+    transitions: edgeRows,
+    paths: [...paths.values()].sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)).slice(0, 100),
+    pathsTotal: paths.size,
+    conformance,
+    findings: {
+      bottlenecks: stateRows.filter(row => !row.terminal && (row.historical.count || row.currentDuration.count))
+        .sort((a, b) => b.historical.totalMs + b.currentDuration.totalMs - a.historical.totalMs - a.currentDuration.totalMs)
+        .map(row => ({
+          state: row.name, totalMs: row.historical.totalMs + row.currentDuration.totalMs,
+          completedP95Ms: row.historical.p95Ms, currentMaxMs: row.currentDuration.maxMs, breaches: row.breaches,
+        })),
+      observedOnly: edgeRows.filter(edge => edge.expected === false),
+      expectedOnly: edgeRows.filter(edge => edge.expected === true && !edge.count),
+    },
+  };
+  return { summary, caseItems, candidateConformance };
+}
+
 export async function analyzeMachinery(db: Database, access: Access, model: PublishedOntology, input: Input, collectMembers = false) {
   const from = Date.parse(input.from), to = Date.parse(input.to);
   if (to <= from || to - from > maxWindowMs) throw new Conflict('Select a positive process analysis window of at most 366 days');
@@ -513,6 +930,50 @@ export async function analyzeMachinery(db: Database, access: Access, model: Publ
     }
     const baseline = input.reference ?? model.object(target.type).machinery;
     const reference = readableModel(access, model, target, baseline);
+    const { offset, limit } = input;
+    const useSqlFastPath = !input.filter && !baseline?.parallel?.length && !baseline?.subprocesses?.length
+      && !baseline?.metrics?.node && !baseline?.metrics?.edge && input.view?.scope !== 'current';
+    if (useSqlFastPath) {
+      const sqlAgg = await aggregateInSql(db, client, access, model, target, input, ids, from, end, baseline, reference);
+      const idsInHistory = sqlAgg.cases.map(item => item.caseId);
+      if (idsInHistory.length) {
+        const snapshots = await db.query<{ properties: Record<string, unknown> }>(
+          `SELECT properties FROM ${db.schema}.objects WHERE owner=$1 AND projection=$2 AND type=$3 AND id=ANY($4::text[])`,
+          [access.principal.owner, model.projection, target.objectType, idsInHistory], client);
+        for (const { properties } of snapshots.rows) {
+          access.readRow(model, target.objectType, properties, true);
+          access.cell(model, target.objectType, target.property, properties);
+        }
+      }
+      const { summary, caseItems, candidateConformance } = summarizeFromSql(sqlAgg, target, baseline, reference, input.candidate);
+      let singleDetail: { timeline: Event[]; episodes: Episode[] } | undefined;
+      if (input.object && caseItems.length) {
+        const singleEvents = await (input.externalSource ? readExternalEvents : readEvents)(
+          db, client, access, model, target, { ...input, to: new Date(end).toISOString() }, [input.object.id]);
+        if (singleEvents.length) {
+          const singleTrace = trace(target, singleEvents, from, end, baseline, input.durationClock);
+          singleDetail = { timeline: singleTrace.events, episodes: singleTrace.episodes };
+        }
+      }
+      const comparison = input.candidate ? {
+        baseline: summary.conformance,
+        candidate: candidateConformance,
+        evidence: 'observed-transitions',
+      } : undefined;
+      const result = {
+        release: model.release, type: target.type, objectType: target.objectType,
+        from: new Date(from).toISOString(), to: new Date(end).toISOString(),
+        windowClock: input.externalSource ? 'observedAt' : 'recordedAt', durationClock: input.durationClock,
+        ...(collectMembers ? { members: caseItems.map(item => item.object) } : {}),
+        reference, ...summary, mined: mine(summary, baseline, input.mining), comparison,
+        casesTotal: caseItems.length, nextOffset: offset + limit < caseItems.length ? offset + limit : null,
+        cases: caseItems.slice(offset, offset + limit).map(item => ({
+          ...item,
+          ...(singleDetail ? singleDetail : {}),
+        })),
+      };
+      return { result: { ...result, ...(input.view ? { view: view(summary, input.view) } : {}) }, cases: [] as ProcessCase[], summary, metrics: undefined };
+    }
     const events = await (input.externalSource ? readExternalEvents : readEvents)(db, client, access, model, target, { ...input, to: new Date(end).toISOString() }, ids);
     const idsInHistory = [...new Set(events.map(event => event.caseId))];
     const current = new Map<string, Record<string, unknown>>();
@@ -535,7 +996,6 @@ export async function analyzeMachinery(db: Database, access: Access, model: Publ
     const traces = [...groups.values()].map(history => ({ history, item: trace(target, history, from, end, baseline, input.durationClock) }))
       .filter(({ item }) => matches(item, input.filter));
     const cases = traces.map(({ item }) => item);
-    const { offset, limit } = input;
     const summary = summarize(cases, reference);
     const parallel = parallelStates(access, model, target, baseline, cases, current);
     const alignment = await alignSubprocesses(db, client, access, model, target, reference, cases);

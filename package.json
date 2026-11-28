@@ -1,6 +1,6 @@
 {
   "name": "@mdn-foundry/engine",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "MDN Man Do Nothing Foundry \u2014 ontology, governed execution and agent runtime",
@@ -10,7 +10,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "tsc && node scripts/build-engine.mjs && node scripts/build-sdk.mjs",
-    "test": "node scripts/test.mjs --e2e",
+    "test": "node scripts/test.mjs --all",
     "pack:release": "node scripts/pack-release.mjs"
   },
   "dependencies": {

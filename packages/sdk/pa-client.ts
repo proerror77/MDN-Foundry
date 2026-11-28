@@ -44,7 +44,7 @@ export class PersonalAgentClient<B extends OntologyBindingsForPA = OntologyBindi
 
   /** Member credentials use the permission-filtered MCP surface for Ontology reads. */
   async query<K extends keyof B['objects'] & string>(type:K, where:Record<string,string|number|boolean|null> = {}) {
-    const mcp = new Client({name:'mdn-foundry-sdk',version:'0.2.0'});
+    const mcp = new Client({name:'mdn-foundry-sdk',version:'0.3.0'});
     const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
     try {
       await mcp.connect(new StreamableHTTPClientTransport(new URL('mcp', this.options.baseUrl.replace(/\/?$/, '/')), {

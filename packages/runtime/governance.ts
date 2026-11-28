@@ -43,6 +43,107 @@ const resources = (document: OntologyDocument) => {
   for(const imported of document.imports??[])entries.push([resource(document.id,'import',imported.namespace),digest(imported)]);
   return new Map(entries);
 };
+
+const sameValue = (a: unknown, b: unknown) => digest(a ?? null) === digest(b ?? null);
+
+function mergeRecord3Way<V>(
+  base: Record<string, V> | undefined,
+  live: Record<string, V> | undefined,
+  draft: Record<string, V> | undefined,
+  conflictPrefix: string,
+  nestedMerge?: (key: string, b: V, l: V, d: V) => V,
+): Record<string, V> {
+  const b = base ?? {}, l = live ?? {}, d = draft ?? {};
+  const result: Record<string, V> = {};
+  for (const key of new Set([...Object.keys(b), ...Object.keys(l), ...Object.keys(d)])) {
+    const hasB = Object.hasOwn(b, key), hasL = Object.hasOwn(l, key), hasD = Object.hasOwn(d, key);
+    const bv = hasB ? b[key] : undefined, lv = hasL ? l[key] : undefined, dv = hasD ? d[key] : undefined;
+    if (sameValue(bv, dv)) {
+      if (hasL) result[key] = structuredClone(lv!);
+    } else if (sameValue(bv, lv)) {
+      if (hasD) result[key] = structuredClone(dv!);
+    } else if (sameValue(lv, dv)) {
+      if (hasL) result[key] = structuredClone(lv!);
+    } else if (nestedMerge && hasB && hasL && hasD) {
+      result[key] = nestedMerge(key, bv!, lv!, dv!);
+    } else {
+      throw new Conflict(`Ontology rebase conflict: ${conflictPrefix}.${key}`);
+    }
+  }
+  return result;
+}
+
+function mergeStringSet3Way(base: readonly string[], live: readonly string[], draft: readonly string[]): string[] {
+  const result = new Set(live);
+  const baseSet = new Set(base), draftSet = new Set(draft);
+  for (const item of baseSet) if (!draftSet.has(item)) result.delete(item);
+  for (const item of draftSet) if (!baseSet.has(item)) result.add(item);
+  return [...result];
+}
+
+function mergeScalarFields3Way<T extends Record<string, unknown>>(
+  base: T,
+  live: T,
+  draft: T,
+  skip: ReadonlySet<string>,
+  conflictPrefix: string,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const key of new Set([...Object.keys(base), ...Object.keys(live), ...Object.keys(draft)])) {
+    if (skip.has(key)) continue;
+    const bv = Object.hasOwn(base, key) ? base[key] : undefined;
+    const lv = Object.hasOwn(live, key) ? live[key] : undefined;
+    const dv = Object.hasOwn(draft, key) ? draft[key] : undefined;
+    let chosen: unknown;
+    if (sameValue(bv, dv)) chosen = lv;
+    else if (sameValue(bv, lv)) chosen = dv;
+    else if (sameValue(lv, dv)) chosen = lv;
+    else throw new Conflict(`Ontology rebase conflict: ${conflictPrefix}.${key}`);
+    if (chosen !== undefined) result[key] = structuredClone(chosen);
+  }
+  return result;
+}
+
+type ObjectTypeDef = OntologyDocument['objectTypes'][number];
+type InterfaceTypeDef = OntologyDocument['interfaceTypes'][number];
+
+function mergeObjectType3Way(base: ObjectTypeDef, live: ObjectTypeDef, draft: ObjectTypeDef, conflictPrefix: string): ObjectTypeDef {
+  const merged = mergeScalarFields3Way(
+    base as Record<string, unknown>,
+    live as Record<string, unknown>,
+    draft as Record<string, unknown>,
+    new Set(['properties', 'interfaces']),
+    conflictPrefix,
+  );
+  merged.properties = mergeRecord3Way(base.properties, live.properties, draft.properties, `${conflictPrefix}.properties`);
+  merged.interfaces = mergeRecord3Way(
+    base.interfaces,
+    live.interfaces,
+    draft.interfaces,
+    `${conflictPrefix}.interfaces`,
+    (ifaceName, bMap, lMap, dMap) => ({
+      properties: mergeRecord3Way(bMap.properties, lMap.properties, dMap.properties, `${conflictPrefix}.interfaces.${ifaceName}.properties`),
+      links: mergeRecord3Way(bMap.links, lMap.links, dMap.links, `${conflictPrefix}.interfaces.${ifaceName}.links`),
+      actions: mergeRecord3Way(bMap.actions, lMap.actions, dMap.actions, `${conflictPrefix}.interfaces.${ifaceName}.actions`),
+    }),
+  );
+  return merged as ObjectTypeDef;
+}
+
+function mergeInterfaceType3Way(base: InterfaceTypeDef, live: InterfaceTypeDef, draft: InterfaceTypeDef, conflictPrefix: string): InterfaceTypeDef {
+  const merged = mergeScalarFields3Way(
+    base as Record<string, unknown>,
+    live as Record<string, unknown>,
+    draft as Record<string, unknown>,
+    new Set(['properties', 'links', 'actions', 'optionalProperties']),
+    conflictPrefix,
+  );
+  merged.properties = mergeRecord3Way(base.properties, live.properties, draft.properties, `${conflictPrefix}.properties`);
+  merged.links = mergeRecord3Way(base.links, live.links, draft.links, `${conflictPrefix}.links`);
+  merged.actions = mergeRecord3Way(base.actions, live.actions, draft.actions, `${conflictPrefix}.actions`);
+  merged.optionalProperties = mergeStringSet3Way(base.optionalProperties, live.optionalProperties, draft.optionalProperties);
+  return merged as InterfaceTypeDef;
+}
 export class Governance {
   constructor(private readonly db: Database, private readonly metadata: Metadata, private readonly bindings: Bindings & { independentDefinitionReview?: boolean }) {}
   private authorize(access: Access, branch: Pick<Branch, 'ontology' | 'project'>, permission: Permission) {
@@ -177,8 +278,35 @@ export class Governance {
         throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const old = await this.metadata.get(row.base_release,client), current = await this.metadata.active(row.ontology,client);
       const oldResources=resources(old.document), liveResources=resources(current.document), draftResources=resources(row.body);
+      const oldObjects = new Map(old.document.objectTypes.map(item => [item.apiName, item]));
+      const liveObjects = new Map(current.document.objectTypes.map(item => [item.apiName, item]));
+      const draftObjects = new Map(row.body.objectTypes.map(item => [item.apiName, item]));
+      const oldInterfaces = new Map(old.document.interfaceTypes.map(item => [item.apiName, item]));
+      const liveInterfaces = new Map(current.document.interfaceTypes.map(item => [item.apiName, item]));
+      const draftInterfaces = new Map(row.body.interfaceTypes.map(item => [item.apiName, item]));
+      const mergedObjects = new Map<string, ObjectTypeDef>();
+      const mergedInterfaces = new Map<string, InterfaceTypeDef>();
+      const objectPrefix = resource(row.ontology, 'object', '');
+      const interfacePrefix = resource(row.ontology, 'interface', '');
       for(const name of new Set([...oldResources.keys(),...liveResources.keys(),...draftResources.keys()])) {
-        if(oldResources.get(name)!==draftResources.get(name) && oldResources.get(name)!==liveResources.get(name) && draftResources.get(name)!==liveResources.get(name)) throw new Conflict(`Ontology rebase conflict: ${name}`);
+        if(oldResources.get(name)!==draftResources.get(name) && oldResources.get(name)!==liveResources.get(name) && draftResources.get(name)!==liveResources.get(name)) {
+          if (name.startsWith(objectPrefix)) {
+            const apiName = name.slice(objectPrefix.length);
+            const b = oldObjects.get(apiName), l = liveObjects.get(apiName), d = draftObjects.get(apiName);
+            if (b && l && d) {
+              mergedObjects.set(apiName, mergeObjectType3Way(b, l, d, name));
+              continue;
+            }
+          } else if (name.startsWith(interfacePrefix)) {
+            const apiName = name.slice(interfacePrefix.length);
+            const b = oldInterfaces.get(apiName), l = liveInterfaces.get(apiName), d = draftInterfaces.get(apiName);
+            if (b && l && d) {
+              mergedInterfaces.set(apiName, mergeInterfaceType3Way(b, l, d, name));
+              continue;
+            }
+          }
+          throw new Conflict(`Ontology rebase conflict: ${name}`);
+        }
       }
       const body=structuredClone(current.document);
       for(const field of Object.values(resourceGroups)) {
@@ -186,7 +314,13 @@ export class Governance {
         const drafts=new Map((row.body[field]??[]).map(item=>[item.apiName+('version'in item?'@'+item.version:''),item]));
         const merged=new Map((body[field]??[]).map(item=>[item.apiName+('version'in item?'@'+item.version:''),item]));
         for(const name of new Set([...oldEntries.keys(),...drafts.keys()])) if(oldEntries.get(name)!==(drafts.has(name)?digest(drafts.get(name)):undefined)) {
-          const draft=drafts.get(name); if(draft)merged.set(name,draft); else merged.delete(name);
+          if (field === 'objectTypes' && mergedObjects.has(name)) {
+            merged.set(name, mergedObjects.get(name) as never);
+          } else if (field === 'interfaceTypes' && mergedInterfaces.has(name)) {
+            merged.set(name, mergedInterfaces.get(name) as never);
+          } else {
+            const draft=drafts.get(name); if(draft)merged.set(name,draft); else merged.delete(name);
+          }
         }
         (body[field] as unknown[])=[...merged.values()];
       }

@@ -152,6 +152,49 @@ export class ScenarioEvaluations {
     }));
   }
 
+  /**
+   * Runs an offline trial inside a REPEATABLE READ snapshot without holding the exclusive owner write lock
+   * (`lockEdits`). Every variant executes inside a SAVEPOINT that is always rolled back, so concurrent live
+   * owner writes proceed unblocked while the trial observes a consistent point-in-time snapshot.
+   */
+  private async trialSnapshot<T>(access: Access, model: PublishedOntology, evaluate: (client: Sql, at: Date, signal: AbortSignal, model:PublishedOntology) => Promise<T>,candidateBase?:string) {
+    if (model.scenario) throw new Conflict('Select the current Ontology publication');
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const result = await this.db.withOwner(access.principal.owner, () => this.db.transaction(async rawClient => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], rawClient);
+      const ownerLockKey = this.db.lockKey('objects', model.release, access.principal.owner);
+      const client: Sql = {
+        query: ((text: string, values?: unknown[]) => {
+          if (typeof text === 'string' && text.includes('pg_advisory_xact_lock(') && Array.isArray(values) && values[0] === ownerLockKey) {
+            return Promise.resolve({ rows: [], rowCount: 1, command: 'SELECT', oid: 0, fields: [] } as never);
+          }
+          return rawClient.query(text, values);
+        }) as Sql['query'],
+      };
+      const scoped = candidateBase ? model.scoped(undefined, { base: candidateBase, client }) : model;
+      if (scoped.evaluation) {
+        const ready = await this.db.query(`SELECT 1 FROM ${this.db.schema}.ontology o JOIN ${this.db.schema}.releases r ON r.digest=$3
+          WHERE o.id=$1 AND o.release=$2 AND r.prepared_from=o.release AND r.state='prepared' AND r.body->>'id'=o.id`,
+          [scoped.document.id, scoped.evaluation.base, scoped.release], client);
+        if (!ready.rowCount) throw new Conflict('Prepare the candidate against the current publication before evaluation');
+      } else {
+        const head = (await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`, [scoped.document.id], client)).rows[0]?.release;
+        if (head !== scoped.release) throw new Conflict('Historical and prepared projections are read-only');
+      }
+      await access.refresh(client);
+      const at = (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at', [], client)).rows[0]!.at;
+      const signal = AbortSignal.timeout(15_000);
+      const evaluated = await evaluate(client, at, signal, scoped);
+      signal.throwIfAborted();
+      await access.refresh(client);
+      return evaluated;
+    }));
+    // Revalidate accumulated permission requirements outside the REPEATABLE READ snapshot
+    // so concurrent grant revocations or policy tightenings are always observed before returning.
+    await this.db.withOwner(access.principal.owner, () => access.refresh());
+    return result;
+  }
+
   private requireMetric(model: PublishedOntology, functionName: string) {
     if (model.functions.get(functionName)?.edits) throw new Conflict('Scenario metrics must use a read-only Function');
     this.functions.requireScenarioEvaluation(model, functionName);
@@ -224,7 +267,7 @@ export class ScenarioEvaluations {
         for (const criterion of action.submissionCriteria) this.requireMetric(model, criterion.function);
       }
     }
-    return this.snapshot(access, model, async (client, at, signal, model) => {
+    return this.trialSnapshot(access, model, async (client, at, signal, model) => {
       const cases: {
         name: string; evidence: z.output<typeof objectVersion>[]; evaluatedAt: string; inputDigest: string;
         variants: Awaited<ReturnType<ScenarioEvaluations['runVariant']>>[];

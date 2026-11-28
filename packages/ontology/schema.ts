@@ -171,6 +171,7 @@ export const ontologySchema = z.strictObject({
     apiName: name, description: z.string().min(1),...metadata,
     from: z.strictObject({ type: name, name, cardinality: z.enum(['one', 'many']) }),
     to: z.strictObject({ type: name, name, cardinality: z.enum(['one', 'many']) }),
+    properties: properties.optional(),
   })),
   functionTypes: z.array(z.strictObject({
     apiName: name, description: z.string().min(1), parameters: jsonSchema, returns: jsonSchema,

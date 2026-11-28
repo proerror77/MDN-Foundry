@@ -49,7 +49,8 @@ function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputS
   const type = model.object(source.objectType);
   const rows = input.rows.map(row => {
     const properties = Object.fromEntries(Object.entries(source.properties).map(([field,path]) => [field,path.split('.').reduce<unknown>((value,key) => value && typeof value === 'object' ? Reflect.get(value,key) : undefined,row)]));
-    const id = properties[type.primaryKey];
+    const rawId = properties[type.primaryKey];
+    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (typeof id !== 'string' || !id) throw new Conflict('Datasource row requires its declared primary key');
     const ref = {type:type.apiName,id};
     return {ref,properties:model.parseObject(ref,properties)};
@@ -134,7 +135,7 @@ export class Indexing {
     let selected: string | undefined, source: string | undefined, objects: number | undefined, state = 'applied';
     const started = performance.now();
     try {
-      return await this.db.transaction(async client => {
+      return await this.db.objectScopedTransaction(async client => {
         const row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
           JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
           WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
@@ -148,18 +149,18 @@ export class Indexing {
           return true;
         }
         await this.db.setOwner(client, String(row.owner));
-        const model=await this.metadata.get(row.release,client), access=await Access.load(this.db,{owner:row.owner,scopes:row.scopes},client);
+        const model=await this.metadata.get(row.release,client), access=await Access.load(this.db,{owner:row.owner,scopes:row.scopes},client,[String(row.ontology)]);
         const input=indexingInputSchema.parse(row.input); authorize(access,model,input.source);
         const graph=new Objects(this.db,model,access,client,{requestId:String(row.id),executor:{kind:'indexer',id:'eigos-indexer'}});
         await graph.lockWrites();
         // Objects resolves source values with user edits and journals changes in this transaction.
         const batch=mapRows(model,input); objects=batch.length;
         await graph.ingestBatch(batch,input.source,input.observedAt);
-        await access.refresh(client);
+        await access.refresh(client,[String(row.ontology)]);
         await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
         await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,applied_at=now() WHERE id=$1`,[row.id],client);
         return true;
-      });
+      }, 'indexing.apply');
     } catch (error) {
       if (!selected) throw error;
       state='failed';

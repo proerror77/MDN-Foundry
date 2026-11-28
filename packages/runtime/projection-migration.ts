@@ -2,32 +2,16 @@ import { Conflict, digest } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
+import { resolveObjectState, type EditState, type ResolvedSourcePolicy, type SourceBaseline } from './edit-history.js';
 import type { ProjectionTransform } from './metadata.js';
 
 type Properties = Record<string, unknown>;
 type Override = { value: unknown; at: string };
 type Overrides = Record<string, Override>;
-interface Source { source: string; properties: Properties | null; observed_at: Date | number }
-interface EditState { overrides: Overrides; deleted: boolean; created: boolean }
+interface Source extends SourceBaseline { observed_at: Date | number }
 
-function resolve(sources: Source[], edits: EditState, policy: string): Properties | null {
-  if (edits.deleted) return null;
-  let result: Properties | null = null;
-  const times = new Map<string, number>();
-  for (const source of sources) {
-    if (!source.properties) continue;
-    result ??= {};
-    const time = source.observed_at instanceof Date ? source.observed_at.getTime() : source.observed_at;
-    for (const [name, value] of Object.entries(source.properties)) {
-      result[name] = value;
-      times.set(name, time);
-    }
-  }
-  if (edits.created) result ??= {};
-  if (result) for (const [name, edit] of Object.entries(edits.overrides)) {
-    if (policy === 'user_wins' || !times.has(name) || Date.parse(edit.at) > times.get(name)!) result[name] = edit.value;
-  }
-  return result;
+function resolve(sources: Source[], edits: EditState, config: ResolvedSourcePolicy): Properties | null {
+  return resolveObjectState(sources, edits, config).value;
 }
 
 /** Migrate the reconstructable source/edit layers, then verify they reproduce the prepared object. */
@@ -51,9 +35,15 @@ export async function migrateProjectionState(db: Database, from: string, to: str
     const edits: EditState = editRow ?? { overrides: {}, deleted: false, created: false };
     const target = (await db.query(`SELECT properties FROM ${db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`, key, client)).rows[0]?.properties as Properties | undefined;
     const sourceObject = (await db.query(`SELECT properties FROM ${db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`, [from, ...key.slice(1)], client)).rows[0]?.properties as Properties | undefined;
+    const policyRow = (await db.query(`SELECT policy,property_policies,source_priorities FROM ${db.schema}.edit_policies WHERE ontology=$1 AND type=$2`, [model.document.id, ref.type], client)).rows[0];
+    const policyConfig: ResolvedSourcePolicy = {
+      policy: (policyRow?.policy ?? 'user_wins') as ResolvedSourcePolicy['policy'],
+      propertyPolicies: (policyRow?.property_policies ?? {}) as Record<string, ResolvedSourcePolicy['policy']>,
+      sourcePriorities: (policyRow?.source_priorities ?? {}) as Record<string, string[]>,
+    };
     const migratedSources = sourceRows.map(source => ({ ...source, properties: source.properties && apply(source.properties) }));
     const migratedOverrides: Overrides = {};
-    const baseline = resolve(sourceRows, { overrides: {}, deleted: false, created: edits.created }, 'user_wins') ?? {};
+    const baseline = resolve(sourceRows, { overrides: {}, deleted: false, created: edits.created }, { policy: 'user_wins', sourcePriorities: policyConfig.sourcePriorities }) ?? {};
     const allEdits = { ...baseline, ...Object.fromEntries(Object.entries(edits.overrides).map(([name, edit]) => [name, edit.value])) };
     const transformedEdits = Object.keys(edits.overrides).length ? apply(allEdits) : {};
     for (const [name, edit] of Object.entries(edits.overrides)) {
@@ -79,8 +69,7 @@ export async function migrateProjectionState(db: Database, from: string, to: str
     // Pre-history objects have no layers. Preserve their migrated state as the legacy source baseline.
     if (!sourceRows.length && !editRow && sourceObject && target) migratedSources.push({ source: '__legacy__', properties: target, observed_at: -Infinity });
     const migratedEdits = { ...edits, overrides: migratedOverrides };
-    const policy = (await db.query(`SELECT policy FROM ${db.schema}.edit_policies WHERE ontology=$1 AND type=$2`, [model.document.id, ref.type], client)).rows[0]?.policy ?? 'user_wins';
-    const resolved = resolve(migratedSources, migratedEdits, policy);
+    const resolved = resolve(migratedSources, migratedEdits, policyConfig);
     if (digest(resolved) !== digest(target ?? null)) throw new Conflict('Transformed source and edit state does not reconstruct the candidate object');
     for (const source of migratedSources) {
       const at = source.observed_at === -Infinity ? '-infinity' : source.observed_at;

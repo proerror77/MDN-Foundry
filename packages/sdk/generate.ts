@@ -50,6 +50,12 @@ function inputType(schema: Schema) {
   return `Arguments<${schemaType(schema)}>`;
 }
 
+function whereFields(props: OntologyDocument['objectTypes'][number]['properties']): string {
+  const members = Object.fromEntries(Object.entries(props).map(([key, value]) =>
+    [key, { type: `WhereValue<${schemaType(value.schema)}>`, required: false }]));
+  return `{ ${fields(members)} }`;
+}
+
 /** Emit TypeScript from describe()'s permission-filtered published definition. */
 export interface SDKSelection {
   objects: readonly string[];
@@ -58,7 +64,7 @@ export interface SDKSelection {
 }
 /** Select resources from an already authorized definition. Keep the server's access check on every call. */
 export function generateOntologyTypes(document: OntologyDocument, selection?: SDKSelection): string {
-  const { id, version, objectTypes, actionTypes, functionTypes } = document;
+  const { id, version, objectTypes, interfaceTypes, linkTypes, actionTypes, functionTypes } = document;
   const selected = <T extends {apiName:string}>(resources: T[], names?: readonly string[]) => {
     if (!names) return resources;
     const allowed = new Set(names);
@@ -66,12 +72,58 @@ export function generateOntologyTypes(document: OntologyDocument, selection?: SD
     if (result.length !== allowed.size) throw new Error('Requested SDK resource is unavailable');
     return result;
   };
-  const objects = selected(objectTypes,selection?.objects).map(type => {
+  const chosenObjects = selected(objectTypes, selection?.objects);
+  const chosenObjectNames = new Set(chosenObjects.map(type => type.apiName));
+  const objects = chosenObjects.map(type => {
     const members = Object.fromEntries(Object.entries(type.properties).map(([key, value]) =>
       [key, { type: schemaType(value.schema), required: value.required }]));
     return `${JSON.stringify(type.apiName)}: { ${fields(members)} };`;
   });
-  const actions = selected(actionTypes,selection?.actions).map(action =>
+  const interfaces = interfaceTypes.map(iface => {
+    const optional = new Set(iface.optionalProperties);
+    const propMembers = Object.fromEntries(Object.entries(iface.properties).map(([key, value]) =>
+      [key, { type: schemaType(value.schema), required: value.required && !optional.has(key) }]));
+    const actionMembers = Object.entries(iface.actions).sort(([a], [b]) => a.localeCompare(b)).map(([alias, constraint]) =>
+      `${JSON.stringify(alias)}: ${inputType(constraint.parameters)};`).join(' ');
+    const linkMembers = Object.entries(iface.links).sort(([a], [b]) => a.localeCompare(b)).map(([alias, constraint]) =>
+      `${JSON.stringify(alias)}: { target: ${JSON.stringify(constraint.target)}; cardinality: ${JSON.stringify(constraint.cardinality)}; };`).join(' ');
+    return `${JSON.stringify(iface.apiName)}: { properties: { ${fields(propMembers)} }; actions: { ${actionMembers} }; links: { ${linkMembers} }; };`;
+  });
+  const linkMap = new Map<string, string[]>();
+  const targetMap: Record<string, Record<string, string>> = {};
+  const addLink = (source: string, relName: string, entry: string, target: string) => {
+    const list = linkMap.get(source) ?? [];
+    list.push(`${JSON.stringify(relName)}: ${entry};`);
+    linkMap.set(source, list);
+    (targetMap[source] ??= {})[relName] = target;
+  };
+  for (const link of linkTypes) {
+    if (selection && (!chosenObjectNames.has(link.from.type) || !chosenObjectNames.has(link.to.type))) continue;
+    addLink(
+      link.from.type,
+      link.from.name,
+      `{ link: ${JSON.stringify(link.apiName)}; target: ${JSON.stringify(link.to.type)}; cardinality: ${JSON.stringify(link.from.cardinality)}; direction: "forward" }`,
+      link.to.type,
+    );
+    addLink(
+      link.to.type,
+      link.to.name,
+      `{ link: ${JSON.stringify(link.apiName)}; target: ${JSON.stringify(link.from.type)}; cardinality: ${JSON.stringify(link.to.cardinality)}; direction: "reverse" }`,
+      link.from.type,
+    );
+  }
+  const links = [...linkMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([source, entries]) =>
+    `${JSON.stringify(source)}: { ${entries.sort().join(' ')} };`);
+  const sortedTargetMap = Object.fromEntries(
+    Object.entries(targetMap)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([source, rels]) => [source, Object.fromEntries(Object.entries(rels).sort(([a], [b]) => a.localeCompare(b)))]),
+  );
+  const where = [
+    ...chosenObjects.map(type => `${JSON.stringify(type.apiName)}: ${whereFields(type.properties)};`),
+    ...interfaceTypes.map(iface => `${JSON.stringify(iface.apiName)}: ${whereFields(iface.properties)};`),
+  ];
+  const actions = selected(actionTypes, selection?.actions).map(action =>
     `${JSON.stringify(action.apiName)}: ${inputType(action.parameters)};`);
   const functions = selected(functionTypes.filter(fn => !fn.edits),selection?.functions).map(fn =>
     `${JSON.stringify(fn.apiName)}: { input: ${inputType(fn.parameters)}; result: ${schemaType(fn.returns)} };`);
@@ -80,9 +132,15 @@ export function generateOntologyTypes(document: OntologyDocument, selection?: SD
   return [
     '// Generated from a published Ontology definition.',
     `export const publication = ${JSON.stringify({ id, version })} as const;`,
+    `export const linkTargets = ${JSON.stringify(sortedTargetMap)} as const;`,
     'type Arguments<T> = T extends Record<string, unknown> ? T : Record<string, unknown>;',
+    'type Scalar = string | number | boolean | null;',
+    'type WhereValue<T> = Extract<T, Scalar> | null;',
     'export type Bindings = {',
     ...group('objects', objects),
+    ...group('interfaces', interfaces),
+    ...group('links', links),
+    ...group('where', where),
     ...group('actions', actions),
     ...group('functions', functions),
     '};',

@@ -4,7 +4,7 @@ import { withOperationTiming } from '../core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import type { QueryResultRow } from 'pg';
 import { z } from 'zod';
-import { Conflict, NotFound, digest, requireScope } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, digest, requireScope, type Principal } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { ontologyName, objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, type Requirement } from './access.js';
@@ -14,6 +14,7 @@ import type { Actions } from './actions.js';
 import { Objects, querySchema } from './objects.js';
 import { matchingTransition, processRelatedPath, relatedProcessObjects, processRuleSchema, processStatusSchema, processTarget, processTriggerSchema, readProcessStatus } from './process-automation.js';
 import { processLogTarget } from '../ontology/process-definition.js';
+import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
 import { processStart, readCommittedTransitions, readProcessTransitions, type ProcessPosition } from './process-logs.js';
 import { notifySchema, queueNotification } from './process-notifications.js';
@@ -23,6 +24,18 @@ import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
 import { appendTrace } from './execution-trace.js';
 import { insertWorkflowRecord, readWorkflowRecord } from './workflow-records.js';
+import { errorDiagnostic, isTransientError, retryBackoffSeconds } from './effects.js';
+
+const MAX_TRIGGER_DEPTH = 8;
+const RULE_FAILURE_THRESHOLD = 5;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const storedPrincipalSchema = z.object({ scopes: z.array(z.string()), memberAccess: z.literal(true).optional() });
+const encodePrincipalScopes = (principal: Principal) =>
+  JSON.stringify(principal.memberAccess ? { scopes: principal.scopes, memberAccess: true } : principal.scopes);
+const decodePrincipal = (owner: string, raw: unknown): Principal => {
+  const identity = storedPrincipalSchema.parse(Array.isArray(raw) ? { scopes: raw } : raw);
+  return { owner, ...identity };
+};
 
 const binding = z.union([
   z.strictObject({ literal: z.unknown() }),
@@ -91,7 +104,7 @@ const onModified = z.strictObject({
   })).min(1).max(12),
   includeAdded: z.boolean().default(false),
 });
-const objectRule = baseRule.extend({ query: ruleQuerySchema, onModified: onModified.optional() });
+const objectRule = baseRule.extend({ query: ruleQuerySchema, onModified: onModified.optional(), onRemoved: z.boolean().optional() });
 const processRule = z.union([
   baseRule.extend({ process: processRuleSchema }),
   baseRule.omit({ workflow:true }).extend({ process:processRuleSchema, effect:singleAction, replayFrom: z.string().regex(/^\d{1,19}$/).optional() }),
@@ -101,7 +114,7 @@ const processRule = z.union([
 const ruleSchema = z.union([objectRule, processRule]);
 export const saveRuleSchema = baseRule.extend({
   workflow: z.uuid().optional(), effect: singleAction.optional(), notify: notifySchema.optional(),
-  query: ruleQuerySchema.optional(), onModified: onModified.optional(), replayFrom: z.string().regex(/^\d{1,19}$/).optional(),
+  query: ruleQuerySchema.optional(), onModified: onModified.optional(), onRemoved: z.boolean().optional(), replayFrom: z.string().regex(/^\d{1,19}$/).optional(),
   process: processRuleSchema.optional(),
 }).refine(rule => Boolean(rule.query) !== Boolean(rule.process), 'Select one object query or process transition condition')
   .refine(rule => !rule.notify || !rule.workflow && !rule.effect && !!rule.process,
@@ -109,7 +122,8 @@ export const saveRuleSchema = baseRule.extend({
   .refine(rule => !!rule.notify || Boolean(rule.workflow) !== Boolean(rule.effect) && (!rule.effect || !!rule.process),
     'Select a saved workflow or a single Action for a process trigger')
   .refine(rule => rule.replayFrom === undefined || !!rule.effect?.related, 'Replay requires a related-object Action')
-  .refine(rule => rule.onModified === undefined || !!rule.query, 'Field changes require an object-set rule');
+  .refine(rule => rule.onModified === undefined || !!rule.query, 'Field changes require an object-set rule')
+  .refine(rule => rule.onRemoved === undefined || !!rule.query, 'Object removal triggers require an object-set rule');
 export const processBindingsSchema = z.strictObject({
   type: ontologyName, cursor: z.uuid().optional(),
 });
@@ -201,6 +215,7 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_release text;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_visibility text;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_reconciled_at timestamptz;
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0;
     UPDATE ${db.schema}.object_rules SET enabled=false,error='Re-save the rule to record its original authorization scopes' WHERE scopes IS NULL AND enabled;
     CREATE TABLE IF NOT EXISTS ${db.schema}.rule_matches(rule_id uuid NOT NULL REFERENCES ${db.schema}.object_rules(id),type text NOT NULL,id text NOT NULL,matched boolean NOT NULL,revision bigint NOT NULL,PRIMARY KEY(rule_id,type,id));
     ALTER TABLE ${db.schema}.rule_matches ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 0;
@@ -212,14 +227,20 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS proposal_task uuid;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS proposal_scenario uuid;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS proposal_deadline timestamptz;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS trigger_depth integer NOT NULL DEFAULT 0;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_context jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_evidence jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_tool_calls integer NOT NULL DEFAULT 0;
+    ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+    ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3;
     CREATE TABLE IF NOT EXISTS ${db.schema}.workflow_steps(run_id uuid NOT NULL REFERENCES ${db.schema}.workflow_runs(id),position integer NOT NULL,
       action text NOT NULL,input jsonb NOT NULL,requirements jsonb NOT NULL,request_id text NOT NULL,result jsonb,completed_at timestamptz,
       PRIMARY KEY(run_id,position));
     ALTER TABLE ${db.schema}.workflow_steps ADD COLUMN IF NOT EXISTS read_markings jsonb;
     CREATE INDEX IF NOT EXISTS workflow_runs_queue ON ${db.schema}.workflow_runs(state,created_at);
+    CREATE INDEX IF NOT EXISTS workflow_runs_owner_fairness ON ${db.schema}.workflow_runs(owner,updated_at DESC) WHERE attempts>0;
     CREATE INDEX IF NOT EXISTS workflow_runs_process_rule ON ${db.schema}.workflow_runs
       (owner,ontology,(process_trigger->>'ruleId'),(process_trigger->>'revision'),created_at DESC,id DESC)
       WHERE process_trigger IS NOT NULL;
@@ -374,7 +395,7 @@ export class Automation {
       }
       const result = input.id
         ? await this.db.query(
-            `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,revision=revision+1,error=NULL,scopes=$8,last_scan=NULL,process_cursor=NULL,process_commit=0,
+            `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,revision=revision+1,error=NULL,consecutive_failures=0,scopes=$8,last_scan=NULL,process_cursor=NULL,process_commit=0,
               match_commit=NULL,match_release=NULL,match_visibility=NULL,match_reconciled_at=NULL WHERE id=$1 AND owner=$2 AND revision=$6 AND ontology=$7 AND NOT (body ? 'machineryReview') RETURNING revision`,
             [
               id,
@@ -384,7 +405,7 @@ export class Automation {
               input.enabled,
               input.revision,
               model.document.id,
-              JSON.stringify(access.principal.scopes),
+              encodePrincipalScopes(access.principal),
             ],
             client,
           )
@@ -397,7 +418,7 @@ export class Automation {
               input.name,
               input,
               input.enabled,
-              JSON.stringify(access.principal.scopes),
+              encodePrincipalScopes(access.principal),
             ],
             client,
           );
@@ -561,7 +582,8 @@ export class Automation {
       const rule=(await this.db.query(`SELECT body,scopes,enabled,revision,effect_release FROM ${this.db.schema}.object_rules
         WHERE id=$1 AND owner=$2 AND ontology=$3 FOR SHARE`,[input.rule,owner,model.document.id],client)).rows[0];
       if(!rule||Number(rule.revision)!==input.revision)throw new Conflict('Automation revision changed or is unavailable');
-      const savedScopes = z.array(z.string()).parse(rule.scopes??[]);
+      const savedIdentity = decodePrincipal(owner, rule.scopes ?? []);
+      const savedScopes = savedIdentity.scopes;
       if(!savedScopes.includes('ontology:write'))throw new PermissionDenied('Save the rule with current write permission before previewing');
       const configuration=ruleSchema.parse(rule.body);
       if ('effect' in configuration && configuration.effect.related)
@@ -571,7 +593,8 @@ export class Automation {
       await lockEdits(this.db,model,owner,client);
       await access.refresh(client);
       this.authorize(access,model,definition.steps);
-      const runnerPrincipal={...access.principal,scopes:access.principal.scopes.filter(scope=>savedScopes.includes(scope))};
+      const runnerPrincipal={...access.principal,scopes:access.principal.scopes.filter(scope=>savedScopes.includes(scope)),
+        ...(savedIdentity.memberAccess || access.principal.memberAccess ? { memberAccess: true as const } : {})};
       const evaluatedAt=Date.now()+input.elapsedSeconds*1000, signal=AbortSignal.timeout(15_000);
       const scenarios=new Scenarios(this.db), reports=[];
       const live=new Objects(this.db,model,access,client);
@@ -580,11 +603,14 @@ export class Automation {
         if(page.cursor||page.items.length>100)throw new Conflict('Narrow conditions to at most 100 matching objects before previewing');
         return page.items;
       };
-      const baseline = new Map<string, string | undefined>();
+      const baseline = new Map<string, { ref: ObjectRef; observed: string | undefined }>();
       if ('query' in configuration) {
         for (const item of await match(live, configuration.query)) {
-          baseline.set(digest(item.ref), configuration.onModified
-            ? await fieldWatchDigest(live, item, configuration.onModified.watch) : undefined);
+          baseline.set(digest(item.ref), {
+            ref: item.ref,
+            observed: configuration.onModified
+              ? await fieldWatchDigest(live, item, configuration.onModified.watch) : undefined,
+          });
         }
       }
       for(const selected of input.scenarios){
@@ -598,12 +624,19 @@ export class Automation {
         let entered:ObjectRef[];
         if('query' in configuration){
           entered = [];
+          const currentKeys = new Set<string>();
           for (const item of await match(graph, configuration.query)) {
             const key = digest(item.ref);
+            currentKeys.add(key);
             const watched = configuration.onModified;
             if (!baseline.has(key) ? !watched || watched.includeAdded
-              : watched && baseline.get(key) !== await fieldWatchDigest(graph, item, watched.watch)) {
+              : watched && baseline.get(key)!.observed !== await fieldWatchDigest(graph, item, watched.watch)) {
               entered.push(item.ref);
+            }
+          }
+          if (configuration.onRemoved) {
+            for (const [key, entry] of baseline) {
+              if (!currentKeys.has(key)) entered.push(entry.ref);
             }
           }
         }else{
@@ -779,8 +812,8 @@ export class Automation {
         ...(publishedRevision===undefined?{}:{published:true}),
         release: model.release,
       });
-      await this.db.query(
-        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(owner,request_id) DO NOTHING`,
+      const inserted = await this.db.query(
+        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
         [
           randomUUID(),
           access.principal.owner,
@@ -791,10 +824,11 @@ export class Automation {
           input.workflow,
           workflow.body,
           input.object,
-          JSON.stringify(access.principal.scopes),
+          encodePrincipalScopes(access.principal),
         ],
         client,
       );
+      if (inserted.rowCount) await this.db.query("SELECT pg_notify('eigos_automation','run')", [], client);
       const row = (
         await this.db.query(
           `SELECT id,state,digest FROM ${this.db.schema}.workflow_runs WHERE owner=$1 AND request_id=$2`,
@@ -816,6 +850,40 @@ export class Automation {
   scanObjectRules(): Promise<boolean> { return this.scanRule(false); }
   /** Scans one due process rule, reporting whether one was due. */
   scanProcessRules(): Promise<boolean> { return this.scanRule(true); }
+  private async resolveTriggerDepth(client: Sql, owner: string, ref: ObjectRef, sequence?: string): Promise<{ depth: number; parentRunId?: string }> {
+    let executorKind: string | null = null;
+    let executorId: string | null = null;
+    if (sequence !== undefined) {
+      const edit = (await this.db.query<{ executor_kind: string | null; executor_id: string | null }>(
+        `SELECT executor_kind,executor_id FROM ${this.db.schema}.edit_history
+          WHERE owner=$1 AND type=$2 AND id=$3 AND sequence=$4`,
+        [owner, ref.type, ref.id, sequence], client,
+      )).rows[0];
+      executorKind = edit?.executor_kind ?? null;
+      executorId = edit?.executor_id ?? null;
+    } else {
+      const edit = (await this.db.query<{ executor_kind: string | null; executor_id: string | null; happened_at: Date }>(
+        `SELECT executor_kind,executor_id,happened_at FROM ${this.db.schema}.edit_history
+          WHERE owner=$1 AND type=$2 AND id=$3 ORDER BY sequence DESC LIMIT 1`,
+        [owner, ref.type, ref.id], client,
+      )).rows[0];
+      const link = (await this.db.query<{ executor_kind: string | null; executor_id: string | null; happened_at: Date }>(
+        `SELECT executor_kind,executor_id,happened_at FROM ${this.db.schema}.link_history
+          WHERE owner=$1 AND ((from_type=$2 AND from_id=$3) OR (to_type=$2 AND to_id=$3))
+          ORDER BY sequence DESC LIMIT 1`,
+        [owner, ref.type, ref.id], client,
+      )).rows[0];
+      const latest = !edit ? link : !link ? edit : (link.happened_at.getTime() > edit.happened_at.getTime() ? link : edit);
+      executorKind = latest?.executor_kind ?? null;
+      executorId = latest?.executor_id ?? null;
+    }
+    if (executorKind !== 'workflow' || !executorId || !uuidPattern.test(executorId)) return { depth: 0 };
+    const parent = (await this.db.query<{ trigger_depth: number }>(
+      `SELECT trigger_depth FROM ${this.db.schema}.workflow_runs WHERE id=$1 AND owner=$2`,
+      [executorId, owner], client,
+    )).rows[0];
+    return { depth: Number(parent?.trigger_depth ?? 0) + 1, parentRunId: executorId };
+  }
   private async scanRule(process: boolean): Promise<boolean> {
     return this.db.transaction(async (client) => {
       if (!process) await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
@@ -837,8 +905,7 @@ export class Automation {
       );
       await this.db.query('SAVEPOINT rule_scan', [], client);
       try {
-        const scopes = z.array(z.string()).parse(rule.scopes),
-          principal = { owner: String(rule.owner), scopes };
+        const principal = decodePrincipal(String(rule.owner), rule.scopes);
         requireScope(principal, 'ontology:write');
         const model = await this.metadata.active(rule.ontology, client, true),
           access = await Access.load(this.db, principal, client);
@@ -854,17 +921,44 @@ export class Automation {
           await this.scanMatches(graph, rule, input, body);
         }
         await access.refresh(client);
-        await this.db.query('RELEASE SAVEPOINT rule_scan', [], client);
-      } catch (error) {
-        await this.db.query('ROLLBACK TO SAVEPOINT rule_scan', [], client);
-        const code = (error as {code?: string})?.code;
-        // A lock timeout, serialization failure or deadlock leaves the rule as it was for a later scan.
-        if (code === '55P03' || code === '40001' || code === '40P01') return true;
         await this.db.query(
-          `UPDATE ${this.db.schema}.object_rules SET enabled=false,error='Rule scan failed; review permissions, publication and trigger before enabling it again' WHERE id=$1`,
+          `UPDATE ${this.db.schema}.object_rules SET consecutive_failures=0,error=NULL WHERE id=$1`,
           [rule.id],
           client,
         );
+        await this.db.query('RELEASE SAVEPOINT rule_scan', [], client);
+      } catch (error) {
+        await this.db.query('ROLLBACK TO SAVEPOINT rule_scan', [], client);
+        const diag = errorDiagnostic(error);
+        const code = (error as {code?: string})?.code;
+        const retryableConflict = code === '55P03' || code === '40001' || code === '40P01';
+        console.error(JSON.stringify({
+          event: 'rule_scan_error', ruleId: String(rule.id), owner: String(rule.owner),
+          ontology: String(rule.ontology), process, retryableConflict,
+          consecutiveFailures: Number(rule.consecutive_failures ?? 0),
+          errorName: diag.name, errorCode: diag.code, message: diag.message,
+        }));
+        if (retryableConflict) return true;
+        const permanent = error instanceof PermissionDenied || error instanceof Conflict || error instanceof NotFound
+          || error instanceof InvalidInput || error instanceof z.ZodError;
+        const storedError = `Rule scan failed; review permissions, publication and trigger before enabling it again [${diag.summary}]`;
+        if (permanent) {
+          await this.db.query(
+            `UPDATE ${this.db.schema}.object_rules SET enabled=false,consecutive_failures=consecutive_failures+1,error=$2 WHERE id=$1`,
+            [rule.id, storedError],
+            client,
+          );
+        } else {
+          await this.db.query(
+            `UPDATE ${this.db.schema}.object_rules
+              SET consecutive_failures=consecutive_failures+1,
+                  enabled=CASE WHEN consecutive_failures+1>=$3 THEN false ELSE enabled END,
+                  error=$2
+              WHERE id=$1`,
+            [rule.id, storedError, RULE_FAILURE_THRESHOLD],
+            client,
+          );
+        }
       }
       return true;
     });
@@ -937,6 +1031,7 @@ export class Automation {
           [ruleId, candidates.map(ref => ref.type), candidates.map(ref => ref.id)], client)
       : await this.db.query(`SELECT * FROM ${this.db.schema}.rule_matches WHERE rule_id=$1`, [ruleId], client)).rows;
     const prior = new Map(previous.map((item) => [digest({ type: item.type, id: item.id }), item]));
+    let enqueued = false;
     for (const [key, item] of matched) {
       const before = prior.get(key);
       const observed = input.onModified ? await fieldWatchDigest(graph, item, input.onModified.watch) : null;
@@ -945,24 +1040,34 @@ export class Automation {
       const generation = Number(before?.generation ?? 0) + (triggered ? 1 : 0);
       if (!triggered && before?.matched && Number(before.revision) === item.revision && (before.observed_digest ?? null) === observed) continue;
       if (triggered) {
-        const fingerprint = digest([ruleId, revision, item.ref, generation]);
-        const requestId = 'rule:' + fingerprint;
-        await this.db.query(
-          `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(owner,request_id) DO NOTHING`,
-          [
-            randomUUID(),
-            owner,
-            model.document.id,
-            model.release,
-            requestId,
-            fingerprint,
-            input.workflow,
-            body,
-            item.ref,
-            JSON.stringify(access.principal.scopes),
-          ],
-          client,
-        );
+        const { depth, parentRunId } = await this.resolveTriggerDepth(client, owner, item.ref);
+        if (depth > MAX_TRIGGER_DEPTH) {
+          console.error(JSON.stringify({
+            event: 'automation_recursion_limit', ruleId, owner, ontology: model.document.id,
+            objectRef: item.ref, parentWorkflowRunId: parentRunId, triggerDepth: depth, maxTriggerDepth: MAX_TRIGGER_DEPTH,
+          }));
+        } else {
+          const fingerprint = digest([ruleId, revision, item.ref, generation]);
+          const requestId = 'rule:' + fingerprint;
+          const inserted = await this.db.query(
+            `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,trigger_depth) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+            [
+              randomUUID(),
+              owner,
+              model.document.id,
+              model.release,
+              requestId,
+              fingerprint,
+              input.workflow,
+              body,
+              item.ref,
+              encodePrincipalScopes(access.principal),
+              depth,
+            ],
+            client,
+          );
+          if (inserted.rowCount) enqueued = true;
+        }
       }
       await this.db.query(
         `INSERT INTO ${this.db.schema}.rule_matches(rule_id,type,id,matched,revision,generation,observed_digest)
@@ -972,18 +1077,59 @@ export class Automation {
         client,
       );
     }
-    for (const [key, item] of prior)
-      if (!matched.has(key) && item.matched)
+    for (const [key, item] of prior) {
+      if (matched.has(key)) continue;
+      if (item.matched && input.onRemoved) {
+        const ref: ObjectRef = { type: String(item.type), id: String(item.id) };
+        const generation = Number(item.generation ?? 0) + 1;
+        const { depth, parentRunId } = await this.resolveTriggerDepth(client, owner, ref);
+        if (depth > MAX_TRIGGER_DEPTH) {
+          console.error(JSON.stringify({
+            event: 'automation_recursion_limit', ruleId, owner, ontology: model.document.id,
+            objectRef: ref, parentWorkflowRunId: parentRunId, triggerDepth: depth, maxTriggerDepth: MAX_TRIGGER_DEPTH,
+            trigger: 'onRemoved',
+          }));
+        } else {
+          const fingerprint = digest([ruleId, revision, ref, generation, 'removed']);
+          const requestId = 'rule:' + fingerprint;
+          const inserted = await this.db.query(
+            `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,trigger_depth) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+            [
+              randomUUID(),
+              owner,
+              model.document.id,
+              model.release,
+              requestId,
+              fingerprint,
+              input.workflow,
+              body,
+              ref,
+              encodePrincipalScopes(access.principal),
+              depth,
+            ],
+            client,
+          );
+          if (inserted.rowCount) enqueued = true;
+        }
+        await this.db.query(
+          `UPDATE ${this.db.schema}.rule_matches SET matched=false,generation=$4 WHERE rule_id=$1 AND type=$2 AND id=$3`,
+          [ruleId, item.type, item.id, generation],
+          client,
+        );
+      } else if (item.matched) {
         await this.db.query(
           `UPDATE ${this.db.schema}.rule_matches SET matched=false WHERE rule_id=$1 AND type=$2 AND id=$3`,
           [ruleId, item.type, item.id],
           client,
         );
+      }
+    }
     if (candidates && matched.size) {
       const { rows: [count] } = await this.db.query(`SELECT count(*)::int AS n FROM ${this.db.schema}.rule_matches WHERE rule_id=$1 AND matched`,
         [ruleId], client);
       if (count!.n > limit) throw new Conflict('Rule matches more than ' + limit + ' objects');
     }
+    if (enqueued) await this.db.query("SELECT pg_notify('eigos_automation','run')", [], client);
   }
   private async visibleProcessRun(graph: Objects, object: ObjectRef, trigger: ProcessTrigger) {
     const log = await matchingTransition(graph, trigger.process, trigger.sequence);
@@ -1008,10 +1154,20 @@ export class Automation {
     const related = 'effect' in input ? input.effect.related : undefined;
     if ('effect' in input && related)
       this.relatedContract(graph, target.objectType, target.type, input.effect.action, related, input.effect.input);
+    let enqueued = false;
     for (const item of page) {
       const log = await matchingTransition(graph, input.process, item.sequence);
       if (!log) continue;
       const source = { type: target.objectType, id: item.objectId };
+      const { depth, parentRunId } = await this.resolveTriggerDepth(client, owner, source, item.sequence);
+      if (depth > MAX_TRIGGER_DEPTH) {
+        console.error(JSON.stringify({
+          event: 'automation_recursion_limit', ruleId, owner, ontology: model.document.id,
+          objectRef: source, sequence: item.sequence, parentWorkflowRunId: parentRunId,
+          triggerDepth: depth, maxTriggerDepth: MAX_TRIGGER_DEPTH,
+        }));
+        continue;
+      }
       const trigger: ProcessTrigger = {
         ruleId, revision, sequence: item.sequence, process: input.process,
         ...(related ? { relatedPath: related.path } : {}),
@@ -1043,13 +1199,15 @@ export class Automation {
             },
           }],
         } : body;
-        await this.db.query(
-          `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(owner,request_id) DO NOTHING`,
+        const inserted = await this.db.query(
+          `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
           [randomUUID(), owner, model.document.id, model.release, 'process-rule:' + fingerprint, fingerprint, 'workflow' in input ? input.workflow : null,
-            bound, object, JSON.stringify(access.principal.scopes), availableAt, trigger], client);
+            bound, object, encodePrincipalScopes(access.principal), availableAt, trigger, depth], client);
+        if (inserted.rowCount) enqueued = true;
       }
     }
+    if (enqueued) await this.db.query("SELECT pg_notify('eigos_automation','run')", [], client);
     if (next.commit !== position.commit || next.sequence !== position.sequence)
       await this.db.query(`UPDATE ${this.db.schema}.object_rules SET process_commit=$2,process_cursor=$3 WHERE id=$1`,
         [ruleId, next.commit, next.sequence], client);
@@ -1092,25 +1250,57 @@ export class Automation {
     signal.throwIfAborted();
     const token = randomUUID();
     const claim = await this.db.transaction(async (client) => {
+      const deadLettered = await this.db.query<{ id: string; owner: string; ontology: string; proposal_task: string | null }>(
+        `WITH dead AS (
+          SELECT id FROM ${this.db.schema}.workflow_runs
+          WHERE state='working' AND lease_until<now() AND attempts>=max_attempts
+          FOR UPDATE SKIP LOCKED LIMIT 100
+        )
+        UPDATE ${this.db.schema}.workflow_runs r
+        SET state='failed',
+            error='Workflow run exceeded max attempts after lease expiration (dead-lettered)',
+            token=NULL,lease_until=NULL,updated_at=now()
+        FROM dead WHERE r.id=dead.id
+        RETURNING r.id,r.owner,r.ontology,r.proposal_task`,
+        [],
+        client,
+      );
+      for (const dead of deadLettered.rows) {
+        if (dead.proposal_task) await this.cancelProposalTask(client, dead.owner, dead.proposal_task);
+        console.error(JSON.stringify({
+          event: 'workflow_run_dead_letter', workflowRunId: dead.id, owner: dead.owner,
+          ontology: dead.ontology, reason: 'max_attempts_exceeded_after_lease_expiration',
+        }));
+      }
       const found = (
         await this.db.query(
-          `SELECT * FROM ${this.db.schema}.workflow_runs WHERE (state='pending' AND available_at<=now()) OR(state='working' AND lease_until<now())
-            OR (state='waiting-proposal' AND EXISTS (
-              SELECT 1 FROM ${this.db.schema}.tasks task WHERE task.id=proposal_task
-              AND task.state IN ('completed','failed','canceled')))
-            OR (state IN ('waiting-proposal','waiting-approval') AND proposal_deadline<=now())
-            ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`,
+          `SELECT r.* FROM ${this.db.schema}.workflow_runs r
+            WHERE (r.state='pending' AND r.available_at<=now())
+              OR (r.state='working' AND r.lease_until<now() AND r.attempts<r.max_attempts)
+              OR (r.state='waiting-proposal' AND EXISTS (
+                SELECT 1 FROM ${this.db.schema}.tasks task WHERE task.id=r.proposal_task
+                AND task.state IN ('completed','failed','canceled')))
+              OR (r.state IN ('waiting-proposal','waiting-approval') AND r.proposal_deadline<=now())
+            ORDER BY
+              (SELECT count(*) FROM ${this.db.schema}.workflow_runs active WHERE active.owner=r.owner AND active.state='working' AND active.lease_until>=now()),
+              COALESCE((SELECT max(recent.updated_at) FROM ${this.db.schema}.workflow_runs recent WHERE recent.owner=r.owner AND recent.attempts>0), '-infinity'::timestamptz),
+              r.created_at,r.id
+            FOR UPDATE OF r SKIP LOCKED LIMIT 1`,
           [],
           client,
         )
       ).rows[0];
       if (!found) return undefined;
-      const claimed = (await this.db.query<{ updated_at: Date }>(
-        `UPDATE ${this.db.schema}.workflow_runs SET state='working',token=$2,lease_until=now()+interval '150 seconds',updated_at=now() WHERE id=$1 RETURNING updated_at`,
+      const claimed = (await this.db.query<{ updated_at: Date; attempts: number; max_attempts: number }>(
+        `UPDATE ${this.db.schema}.workflow_runs
+          SET state='working',token=$2,lease_until=now()+interval '150 seconds',
+              attempts=CASE WHEN state IN ('pending','working') THEN attempts+1 ELSE attempts END,
+              updated_at=clock_timestamp()
+          WHERE id=$1 RETURNING updated_at,attempts,max_attempts`,
         [found.id, token],
         client,
       )).rows[0]!;
-      return { row: found, claimedAt: claimed.updated_at };
+      return { row: { ...found, attempts: claimed.attempts, max_attempts: claimed.max_attempts } as QueryResultRow, claimedAt: claimed.updated_at };
     });
     if (!claim) return false;
     const { row, claimedAt } = claim, correlation = { workflowRunId: String(row.id), attemptId: token };
@@ -1149,8 +1339,11 @@ export class Automation {
         throw new Conflict('Workflow execution lease ended');
     };
     try {
+      if (Number(row.trigger_depth ?? 0) > MAX_TRIGGER_DEPTH) {
+        throw new Conflict(`Workflow recursion limit exceeded (depth ${Number(row.trigger_depth)} > ${MAX_TRIGGER_DEPTH})`);
+      }
       const model = await this.metadata.get(row.release),
-        access = await Access.load(this.db, { owner: row.owner, scopes: row.scopes });
+        access = await Access.load(this.db, decodePrincipal(String(row.owner), row.scopes));
       requireScope(access.principal, 'ontology:write');
       const { steps, proposal } = workflowSchema.parse(row.body);
       const trigger = row.process_trigger ? processTriggerSchema.parse(row.process_trigger) : undefined;
@@ -1171,7 +1364,53 @@ export class Automation {
           ).rows[0];
           if (prior) return prior;
           const graph = new Objects(this.db, model, access, client);
-          const object = await graph.read(triggeringObject);
+          let object: ObjectData;
+          try {
+            object = await graph.read(triggeringObject);
+          } catch (error) {
+            if (
+              !(error instanceof NotFound) ||
+              trigger ||
+              triggeringObject.type === documentChunkType ||
+              processLogTarget(model, triggeringObject.type)
+            ) {
+              throw error;
+            }
+            access.read(model, triggeringObject.type);
+            const tombstone = (
+              await this.db.query(
+                `SELECT h.before_values,h.after_values
+                  FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+                  WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+                  ORDER BY h.sequence DESC LIMIT 1`,
+                [model.document.id, row.owner, triggeringObject.type, triggeringObject.id],
+                client,
+              )
+            ).rows[0];
+            if (!tombstone || tombstone.after_values !== null) throw error;
+            let lastProperties = tombstone.before_values as Record<string, unknown> | null;
+            if (!lastProperties) {
+              const priorSnapshot = (
+                await this.db.query(
+                  `SELECT COALESCE(h.after_values,h.before_values) AS snapshot
+                    FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+                    WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+                      AND (h.after_values IS NOT NULL OR h.before_values IS NOT NULL)
+                    ORDER BY h.sequence DESC LIMIT 1`,
+                  [model.document.id, row.owner, triggeringObject.type, triggeringObject.id],
+                  client,
+                )
+              ).rows[0];
+              lastProperties = (priorSnapshot?.snapshot as Record<string, unknown> | null) ?? null;
+            }
+            let properties: Record<string, unknown> = {};
+            if (lastProperties) {
+              const masked = access.maskHistoricalSnapshot(model, triggeringObject.type, lastProperties);
+              if (!masked) throw new PermissionDenied('Object policy denied access');
+              properties = masked;
+            }
+            object = { ref: triggeringObject, revision: 0, properties };
+          }
           this.authorize(access, model, [item]);
           const previousResults = new Map<string, ObjectRef>();
           for (const binding of Object.values(item.input)) {
@@ -1319,12 +1558,37 @@ export class Automation {
         );
       });
     } catch (error) {
+      const diag = errorDiagnostic(error);
+      const attempts = Number(row.attempts ?? 1);
+      const maxAttempts = Number(row.max_attempts ?? 3);
+      const transient = !signal.aborted && isTransientError(error)
+        && !(error instanceof ProcessTriggerInactive)
+        && !(error instanceof MissingFrozenSecurityContext);
+      const willRetry = transient && attempts < maxAttempts;
+      console.error(JSON.stringify({
+        event: 'workflow_run_error', workflowRunId: String(row.id), attemptId: token,
+        owner: String(row.owner), ontology: String(row.ontology), step: Number(row.step ?? 0),
+        attempts, maxAttempts, transient, willRetry,
+        errorName: diag.name, errorCode: diag.code, message: diag.message,
+      }));
+      const storedError = error instanceof ProcessTriggerInactive || error instanceof MissingFrozenSecurityContext
+        ? error.message : `${failureMessage} [${diag.summary}]`;
       await this.db.transaction(async client => {
+        if (willRetry) {
+          const backoffSeconds = retryBackoffSeconds(attempts);
+          await this.db.query(
+            `UPDATE ${this.db.schema}.workflow_runs
+              SET state='pending',available_at=now()+$3::int*interval '1 second',error=$4,token=NULL,lease_until=NULL,updated_at=now()
+              WHERE id=$1 AND token=$2 AND state='working'`,
+            [row.id, token, backoffSeconds, storedError],
+            client,
+          );
+          return;
+        }
         const ended = (await this.db.query<{ owner: string; proposal_task: string | null }>(
           `UPDATE ${this.db.schema}.workflow_runs SET state=$3,error=$4,token=NULL,lease_until=NULL,updated_at=now()
             WHERE id=$1 AND token=$2 AND state='working' RETURNING owner,proposal_task`,
-          [row.id, token, error instanceof ProcessTriggerInactive ? 'canceled' : 'failed',
-            error instanceof ProcessTriggerInactive || error instanceof MissingFrozenSecurityContext ? error.message : failureMessage],
+          [row.id, token, error instanceof ProcessTriggerInactive ? 'canceled' : 'failed', storedError],
           client,
         )).rows[0];
         if (ended?.proposal_task) await this.cancelProposalTask(client, ended.owner, ended.proposal_task);
@@ -1365,7 +1629,7 @@ export class Automation {
         const context = cognitiveContextSchema.parse({
           ...manifest, runId: row.id, scenarioId: scenario.id, object, revision: input.revision,
         });
-        const taskInput = { requestId, message: proposal.goal };
+        const taskInput = { requestId, message: proposal.goal, ...(access.principal.memberAccess ? { memberAccess: true } : {}) };
         await this.db.query(
           `INSERT INTO ${this.db.schema}.tasks(id,owner,request_id,input_digest,input,release,scopes,cognitive_context,cognitive_evidence)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]'::jsonb)`,
@@ -1429,10 +1693,11 @@ export class Automation {
       this.authorize(access, model, workflowSchema.parse(row.body).steps.slice(Number(row.step)));
       await access.refresh(client);
       await this.db.query(
-        `UPDATE ${this.db.schema}.workflow_runs SET state='pending',error=NULL,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+        `UPDATE ${this.db.schema}.workflow_runs SET state='pending',attempts=0,available_at=now(),error=NULL,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
         [id],
         client,
       );
+      await this.db.query("SELECT pg_notify('eigos_automation','run')", [], client);
       return { id, state: 'pending' };
     });
   }

@@ -51,7 +51,8 @@ export type RowRule =
 export class Access {
   private policies = new Map<string, ObjectPolicy>();
   private security: SecurityContext = { subject: '', groups: [], markings: [] };
-  private securityDigest = '';
+  private securityDigests = new Map<string, string>();
+  private ontologyScope?: Set<string>;
   private readMarkings = new Set<string>();
   private grants = new Set<string>();
   private properties = new Set<string>();
@@ -60,8 +61,18 @@ export class Access {
   private observedClassification: Classification | undefined;
   private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
   readonly principal: Principal;
-  private constructor(private readonly db: Database, principal: Principal, private readonly inheritedClearance?: Classification) {
+  private constructor(private readonly db: Database, principal: Principal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
     this.principal = Object.freeze({ owner: principal.owner, scopes: Object.freeze([...principal.scopes]), clientId: principal.clientId, memberAccess: principal.memberAccess });
+    if (ontologies?.length) this.ontologyScope = new Set(ontologies);
+  }
+  private securityDigestFor(ontology: string): string {
+    let cached = this.securityDigests.get(ontology);
+    if (!cached) {
+      const prefix = ontology + '/';
+      cached = digest({ policies: [...this.policies].filter(([key]) => key.startsWith(prefix)).sort(), security: this.security });
+      this.securityDigests.set(ontology, cached);
+    }
+    return cached;
   }
   observeClassification(label?: Classification) {
     if (!label) return;
@@ -76,7 +87,7 @@ export class Access {
   }
   private modelClearance() { return this.egress.getStore()?.clearance ?? this.inheritedClearance; }
   async fork(client?: Sql) {
-    const child = new Access(this.db, this.principal, this.modelClearance());
+    const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     await child.refresh(client);
     return child;
   }
@@ -132,16 +143,16 @@ export class Access {
     return clauses.join(' AND ') || 'TRUE';
   }
   get runtimeId() { return this.db.runtimeId; }
-  static async load(db: Database, principal: Principal, client?: Sql) {
+  static async load(db: Database, principal: Principal, client?: Sql, ontologies?: readonly string[]) {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
-    const access = new Access(db, principal); await access.refresh(client); return access;
+    const access = new Access(db, principal, undefined, ontologies); await access.refresh(client, ontologies); return access;
   }
   /** A shared transaction can load one current permission snapshot per identical principal.
    * Recorded dependencies and model clearance remain on each request's Access instance. */
   static async refreshGroup(requests: readonly Access[], client: Sql) {
     const snapshots = new Map<string, Access>();
     for (const access of new Set(requests)) {
-      const key = digest(access.principal);
+      const key = digest({ principal: access.principal, scope: access.ontologyScope ? [...access.ontologyScope].sort() : null });
       const previous = snapshots.get(key);
       if (!previous) {
         await access.refresh(client);
@@ -153,27 +164,57 @@ export class Access {
       access.properties = previous.properties;
       access.policies = previous.policies;
       access.security = previous.security;
-      access.securityDigest = previous.securityDigest;
+      access.securityDigests = new Map(previous.securityDigests);
       access.checkRequired();
     }
   }
   private checkRequired() {
     for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
   }
-  async refresh(client?: Sql) {
+  async refresh(client?: Sql, ontologies?: readonly string[]) {
     const grantSubject = this.principal.memberAccess
       ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
       : `(subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))`;
     const defaultGroup = 'group:' + accountGroup;
-    const subjects = this.principal.memberAccess
+    const subjects: unknown[] = this.principal.memberAccess
       ? [this.principal.owner, defaultGroup, 'group:' + accountActionsGroup, 'account-actions:' + this.principal.owner] : [this.principal.owner];
-    const result = await this.db.query(`SELECT
-      (SELECT coalesce(jsonb_agg(jsonb_build_object('resource',resource,'permission',permission,'subject',subject)),'[]')
-        FROM ${this.db.schema}.resource_grants WHERE ${grantSubject}) AS grants,
-      (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security) AS properties,
-      (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies) AS policies,
-      (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
-      (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects) AS projects`, subjects, client);
+    if (this.ontologyScope && ontologies?.length) {
+      for (const ont of ontologies) this.ontologyScope.add(ont);
+    }
+    const requiredOntologies = [...new Set([...this.required.values(), ...this.data.values()].map(r => r.ontology))];
+    const explicitScope = this.principal.memberAccess
+      ? [...new Set([businessOntology, ...(ontologies ?? []), ...(this.ontologyScope ?? []), ...requiredOntologies])]
+      : (ontologies?.length || this.ontologyScope?.size)
+        ? [...new Set([...(ontologies ?? []), ...(this.ontologyScope ?? []), ...requiredOntologies])]
+        : undefined;
+    let queryText: string;
+    if (explicitScope) {
+      subjects.push(explicitScope);
+      const scopeParam = '$' + subjects.length;
+      queryText = `SELECT
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('resource',resource,'permission',permission,'subject',subject)),'[]')
+          FROM ${this.db.schema}.resource_grants WHERE ${grantSubject}) AS grants,
+        (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology=ANY(${scopeParam}::text[])) AS properties,
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology=ANY(${scopeParam}::text[])) AS policies,
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology=ANY(${scopeParam}::text[])) AS projects`;
+    } else {
+      subjects.push(requiredOntologies);
+      const reqParam = '$' + subjects.length;
+      queryText = `WITH subject_grants AS (
+          SELECT resource,permission,subject FROM ${this.db.schema}.resource_grants WHERE ${grantSubject}
+        ), relevant_ontologies AS (
+          SELECT DISTINCT split_part(resource,'/',1) AS ontology FROM subject_grants
+          UNION SELECT unnest(${reqParam}::text[]) AS ontology
+        )
+        SELECT
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('resource',resource,'permission',permission,'subject',subject)),'[]') FROM subject_grants) AS grants,
+          (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS properties,
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS policies,
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects`;
+    }
+    const result = await this.db.query(queryText, subjects, client);
     const grants = result.rows[0]!.grants as (Grant & { subject: string })[];
     this.grants = new Set(grants.filter(grant => !this.principal.memberAccess || (grant.subject === defaultGroup
       ? accountGrantKeys.has(grantKey(grant))
@@ -187,11 +228,11 @@ export class Access {
     this.policies = new Map(result.rows[0]!.policies.map((p: {ontology:string;type:string;policy:ObjectPolicy}) => [p.ontology+'/'+p.type,p.policy]));
     const memberships = result.rows[0]!.memberships as {kind:string;name:string}[];
     this.security = { subject: this.principal.owner, groups: memberships.filter(m=>m.kind==='group').map(m=>m.name).sort(), markings: memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort() };
-    this.securityDigest = digest({ policies: [...this.policies].sort(), security: this.security });
+    this.securityDigests.clear();
     this.checkRequired();
   }
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
-    if (security && security !== this.securityDigest) return false;
+    if (security && security !== this.securityDigestFor(ontology)) return false;
     if (permission === 'view_property' && !this.properties.has(target)) return true;
     const permissions: Permission[] = permission === 'view_definition' ? ['view_definition', 'edit_definition', 'manage_definition']
       : permission === 'edit_definition' ? ['edit_definition', 'manage_definition'] : [permission];
@@ -211,7 +252,7 @@ export class Access {
    * grants, property security, object policies and security memberships. It changes whenever visibility can change.
    */
   get visibilityDigest() {
-    return digest({ grants: [...this.grants].sort(), properties: [...this.properties].sort(), security: this.securityDigest });
+    return digest({ grants: [...this.grants].sort(), properties: [...this.properties].sort(), policies: [...this.policies].sort(), security: this.security });
   }
   canDefine(model: Ontology, kind: string, name: string) { return this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, kind, name) }); }
   private available(model: Ontology, kind: string, name: string) {
@@ -318,7 +359,7 @@ export class Access {
     if (markings.length) this.observeClassification(marksClassification(markings));
   }
   private trackSecurity(model: Ontology, type: string) {
-    const r: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id,'object',type), security: this.securityDigest };
+    const r: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id,'object',type), security: this.securityDigestFor(model.document.id) };
     this.required.set('security:'+r.resource,r); this.recordData('security:'+r.resource,r);
   }
   private trackRow(model: Ontology, type: string, properties: Record<string, unknown>, field?: string, force = false) {
@@ -326,7 +367,8 @@ export class Access {
     if (processLogTarget(model,type)) return;
     const publication = model as Ontology & { projection?: string; scenario?: string };
     if (!force && !this.policies.has(model.document.id+'/'+type) && !publication.scenario && type!=='OntologyScenario') return;
-    const id = properties[model.object(type).primaryKey];
+    const rawId = properties[model.object(type).primaryKey];
+    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (!publication.projection || typeof id !== 'string') throw new PermissionDenied('A published object identity is required for policy evaluation');
     const key = 'row:' + digest([model.document.id, publication.projection, publication.scenario, type, id]);
     const previous = this.data.get(key)?.row;
@@ -519,9 +561,10 @@ export class Access {
     return this.requirementsAfterMerges(this.requirements(),client);
   }
   async canReturn(requirements: Requirement[], client?: Sql): Promise<boolean> {
-    try { await this.refresh(client); }
+    const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+    try { await this.refresh(client, ontologies.length ? ontologies : undefined); }
     catch (error) { if (error instanceof PermissionDenied) return false; throw error; }
-    const evidencedResources = new Set(requirements.filter(requirement => requirement.security === this.securityDigest).map(requirement => requirement.resource));
+    const evidencedResources = new Set(requirements.filter(requirement => requirement.security === this.securityDigestFor(requirement.ontology)).map(requirement => requirement.resource));
     const grantsAllowed = requirements.every(requirement => {
       if (!this.allows(requirement)) return false;
       if (requirement.permission !== 'view_objects') return true;
