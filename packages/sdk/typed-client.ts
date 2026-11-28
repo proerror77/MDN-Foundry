@@ -1,10 +1,28 @@
 import type { ObjectRef } from '../ontology/schema.js';
-import type { OntologyClient } from './client.js';
+import type { OntologyClient, QueryResult } from './client.js';
+
+export type ScalarValue = string | number | boolean | null;
+
+export type LinkBinding = {
+  link: string;
+  target: string;
+  cardinality: 'one' | 'many';
+  direction: 'forward' | 'reverse';
+};
+
+export type InterfaceBinding = {
+  properties: Record<string, unknown>;
+  actions?: Record<string, Record<string, unknown>>;
+  links?: Record<string, { target: string; cardinality: 'one' | 'many' }>;
+};
 
 export type OntologyBindings = {
   objects: Record<string, Record<string, unknown>>;
   actions: Record<string, Record<string, unknown>>;
   functions: Record<string, { input: Record<string, unknown>; result: unknown }>;
+  interfaces?: Record<string, InterfaceBinding>;
+  links?: Record<string, Record<string, LinkBinding>>;
+  where?: Record<string, Record<string, ScalarValue | undefined>>;
 };
 
 type Name<T> = Extract<keyof T, string>;
@@ -14,16 +32,158 @@ type BatchAction<Actions> = {
 type Query = Parameters<OntologyClient['query']>[0];
 type QueryOptions = Parameters<OntologyClient['query']>[1];
 
+export type TypedObject<Props extends Record<string, unknown>> = {
+  ref: ObjectRef;
+  revision: number;
+  properties: { [P in keyof Props]?: Props[P] | null };
+};
+
+type DefaultWhere<Props extends Record<string, unknown>> = {
+  [P in keyof Props]?: Extract<Props[P], ScalarValue> | null;
+};
+
+type WhereFor<T extends OntologyBindings, K extends string> =
+  T['where'] extends Record<string, Record<string, ScalarValue | undefined>>
+    ? K extends keyof T['where']
+      ? T['where'][K]
+      : K extends keyof T['objects']
+        ? DefaultWhere<T['objects'][K]>
+        : Record<string, ScalarValue>
+    : K extends keyof T['objects']
+      ? DefaultWhere<T['objects'][K]>
+      : Record<string, ScalarValue>;
+
+type InterfacesOf<T extends OntologyBindings> =
+  T['interfaces'] extends Record<string, InterfaceBinding> ? T['interfaces'] : Record<string, never>;
+
+type InterfaceActionsOf<I> =
+  I extends { actions: infer A extends Record<string, Record<string, unknown>> } ? A : Record<string, never>;
+
+type LinksOf<T extends OntologyBindings, K extends string> =
+  T['links'] extends Record<string, Record<string, LinkBinding>>
+    ? K extends keyof T['links']
+      ? T['links'][K]
+      : Record<string, never>
+    : Record<string, never>;
+
+type InterfaceActionTarget<T extends OntologyBindings, I extends string, A extends string> =
+  ({ object: ObjectRef } | { implementation: Name<T['objects']> }) & { type: I; action: A };
+
+/** Fluent, immutable typed ObjectSet query builder over OntologyClient.query(). */
+export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['objects']>> {
+  constructor(
+    private readonly client: OntologyClient,
+    private readonly spec: Omit<Query, 'type'> & { type: K },
+  ) {}
+
+  where(where: WhereFor<T, K>): TypedObjectSet<T, K> {
+    const merged: Record<string, ScalarValue> = { ...(this.spec.where ?? {}) };
+    for (const [key, value] of Object.entries(where as Record<string, ScalarValue | undefined>)) {
+      if (value !== undefined) merged[key] = value;
+    }
+    return new TypedObjectSet(this.client, { ...this.spec, where: merged });
+  }
+
+  filter(filter: NonNullable<Query['filter']>): TypedObjectSet<T, K> {
+    return new TypedObjectSet(this.client, { ...this.spec, filter });
+  }
+
+  orderBy(orderBy: NonNullable<Query['orderBy']>): TypedObjectSet<T, K> {
+    return new TypedObjectSet(this.client, { ...this.spec, orderBy });
+  }
+
+  select(select: (Name<T['objects'][K]> | (string & {}))[]): TypedObjectSet<T, K> {
+    return new TypedObjectSet(this.client, { ...this.spec, select });
+  }
+
+  limit(limit: number): TypedObjectSet<T, K> {
+    return new TypedObjectSet(this.client, { ...this.spec, limit });
+  }
+
+  cursor(cursor: string): TypedObjectSet<T, K> {
+    return new TypedObjectSet(this.client, { ...this.spec, cursor });
+  }
+
+  from(object: ObjectRef, link: string, as?: string): TypedObjectSet<T, K> {
+    return new TypedObjectSet(this.client, {
+      ...this.spec,
+      from: { object, link, ...(as ? { as } : {}) },
+    });
+  }
+
+  fetch(options?: QueryOptions): Promise<QueryResult<TypedObject<T['objects'][K]>>> {
+    return this.client.query<TypedObject<T['objects'][K]>>(this.spec, options);
+  }
+
+  async all(options?: QueryOptions): Promise<TypedObject<T['objects'][K]>[]> {
+    const items: TypedObject<T['objects'][K]>[] = [];
+    let cursor = this.spec.cursor;
+    for (;;) {
+      const page = await this.client.query<TypedObject<T['objects'][K]>>(
+        cursor === undefined ? this.spec : { ...this.spec, cursor },
+        options,
+      );
+      items.push(...page.items);
+      if (!page.cursor) return items;
+      cursor = page.cursor;
+    }
+  }
+}
+
 /** A TypeScript view of the existing client, parameterized by a published definition's generated types. */
 export class TypedOntologyClient<T extends OntologyBindings> {
-  constructor(private readonly client: OntologyClient) {}
+  constructor(
+    private readonly client: OntologyClient,
+    private readonly linkTargets?: Record<string, Record<string, string>>,
+  ) {}
 
-  query<K extends Name<T['objects']>>(query: Omit<Query, 'type'> & { type: K }, options?: QueryOptions) {
-    return this.client.query<{
-      ref: ObjectRef;
-      revision: number;
-      properties: { [P in keyof T['objects'][K]]?: T['objects'][K][P] | null };
-    }>(query, options);
+  query<K extends Name<T['objects']>>(
+    query: Omit<Query, 'type' | 'where'> & { type: K; where?: WhereFor<T, K> },
+    options?: QueryOptions,
+  ) {
+    return this.client.query<TypedObject<T['objects'][K]>>(query as Query, options);
+  }
+
+  objectSet<K extends Name<T['objects']>>(type: K): TypedObjectSet<T, K> {
+    return new TypedObjectSet<T, K>(this.client, { type });
+  }
+
+  follow<
+    K extends Name<T['objects']>,
+    L extends Name<LinksOf<T, K>>,
+    Target extends Name<T['objects']> = Extract<LinksOf<T, K>[L]['target'], Name<T['objects']>>,
+  >(
+    from: { type: K; id: string },
+    link: L,
+    query: Omit<Query, 'type' | 'from' | 'where'> & { type?: Target; as?: string; where?: WhereFor<T, Target> } = {},
+    options?: QueryOptions,
+  ): Promise<QueryResult<TypedObject<T['objects'][Target]>>> {
+    const targetType = query.type ?? this.linkTargets?.[from.type]?.[link];
+    if (!targetType) throw new Error(`Target type is required to follow ${from.type}.${link}`);
+    const { type: _type, as, ...rest } = query;
+    return this.client.query<TypedObject<T['objects'][Target]>>(
+      { ...rest, type: targetType, from: { object: from, link, ...(as ? { as } : {}) } } as Query,
+      options,
+    );
+  }
+
+  queryInterface<I extends Name<InterfacesOf<T>>>(
+    query: Omit<Query, 'type' | 'where'> & { type: I; where?: WhereFor<T, I> | DefaultWhere<InterfacesOf<T>[I]['properties']> },
+    options?: QueryOptions,
+  ): Promise<QueryResult<TypedObject<InterfacesOf<T>[I]['properties']>>> {
+    return this.client.query<TypedObject<InterfacesOf<T>[I]['properties']>>(query as Query, options);
+  }
+
+  applyInterfaceAction<
+    I extends Name<InterfacesOf<T>>,
+    A extends Name<InterfaceActionsOf<InterfacesOf<T>[I]>>,
+  >(
+    target: InterfaceActionTarget<T, I, A>,
+    input: InterfaceActionsOf<InterfacesOf<T>[I]>[NoInfer<A>],
+    requestId: string,
+    options?: Parameters<OntologyClient['apply']>[1],
+  ) {
+    return this.client.apply({ interface: target, input, requestId }, options);
   }
 
   evaluate<K extends Name<T['functions']>>(name: K, input: T['functions'][NoInfer<K>]['input'], options?: QueryOptions) {

@@ -2,7 +2,9 @@ import pg from 'pg';
 import { join } from 'node:path';
 import { configuredArchive } from './log-retention.js';
 import { z } from 'zod';
-import { Conflict, digest } from '../core/identity.js';
+import { Conflict, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import { documentChunkType } from '../ontology/documents.js';
+import { processLogTarget } from '../ontology/process-definition.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
 import type { Objects } from './objects.js';
@@ -10,9 +12,72 @@ import type { Access } from './access.js';
 import type { PublishedOntology } from './metadata.js';
 
 export const conflictPolicySchema = z.enum(['user_wins', 'latest_value']);
+export type ConflictPolicy = z.infer<typeof conflictPolicySchema>;
+export const propertyPoliciesSchema = z.record(z.string().min(1), conflictPolicySchema);
+export const sourcePrioritiesSchema = z.record(z.string().min(1), z.array(z.string().min(1)).max(100));
+export interface ResolvedSourcePolicy {
+  policy: ConflictPolicy;
+  propertyPolicies?: Record<string, ConflictPolicy>;
+  sourcePriorities?: Record<string, string[]>;
+}
 type Properties = Record<string, unknown>;
 type Override = { value: unknown; at: string };
-interface EditState { overrides: Record<string, Override>; deleted: boolean; created: boolean }
+export interface EditState { overrides: Record<string, Override>; deleted: boolean; created: boolean }
+export interface SourceBaseline { source: string; properties: Properties | null; observed_at: unknown }
+
+export function resolveObjectState(
+  sources: readonly SourceBaseline[],
+  edits: EditState,
+  config: ResolvedSourcePolicy,
+  allowedFields?: Record<string, unknown>,
+): { value: Properties | null; winningSources: Record<string, string> } {
+  if (edits.deleted) return { value: null, winningSources: {} };
+  let resolved: Properties | null = null;
+  const times = new Map<string, number>();
+  const bestRank = new Map<string, number>();
+  const winningSources: Record<string, string> = {};
+  for (const row of sources) {
+    if (row.properties === null) continue;
+    resolved ??= {};
+    const ts = row.observed_at instanceof Date
+      ? row.observed_at.getTime()
+      : typeof row.observed_at === 'number'
+        ? row.observed_at
+        : new Date(row.observed_at as string).getTime();
+    const time = Number.isFinite(ts) ? ts : -Infinity;
+    for (const [field, value] of Object.entries(row.properties)) {
+      if (allowedFields && !allowedFields[field]) continue;
+      const priorityList = config.sourcePriorities?.[field];
+      if (priorityList && priorityList.length > 0) {
+        const idx = priorityList.indexOf(row.source);
+        const rank = idx === -1 ? Infinity : idx;
+        const prevRank = bestRank.get(field);
+        if (prevRank === undefined || rank <= prevRank) {
+          resolved[field] = value;
+          times.set(field, time);
+          bestRank.set(field, rank);
+          winningSources[field] = row.source;
+        }
+      } else {
+        resolved[field] = value;
+        times.set(field, time);
+        winningSources[field] = row.source;
+      }
+    }
+  }
+  if (edits.created) resolved ??= {};
+  if (resolved) {
+    for (const [field, edit] of Object.entries(edits.overrides)) {
+      if (allowedFields && !allowedFields[field]) continue;
+      const fieldPolicy = config.propertyPolicies?.[field] ?? config.policy;
+      if (fieldPolicy === 'user_wins' || !times.has(field) || Date.parse(edit.at) > times.get(field)!) {
+        resolved[field] = edit.value;
+        winningSources[field] = '__user__';
+      }
+    }
+  }
+  return { value: resolved, winningSources };
+}
 
 export async function initializeEditHistory(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.source_values (
@@ -26,6 +91,8 @@ export async function initializeEditHistory(db: Database) {
     CREATE TABLE IF NOT EXISTS ${db.schema}.edit_policies (
       ontology text NOT NULL, type text NOT NULL, policy text NOT NULL CHECK(policy IN('user_wins','latest_value')),
       PRIMARY KEY(ontology,type));
+    ALTER TABLE ${db.schema}.edit_policies ADD COLUMN IF NOT EXISTS property_policies jsonb NOT NULL DEFAULT '{}';
+    ALTER TABLE ${db.schema}.edit_policies ADD COLUMN IF NOT EXISTS source_priorities jsonb NOT NULL DEFAULT '{}';
     CREATE TABLE IF NOT EXISTS ${db.schema}.edit_history (
       sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, projection text NOT NULL, release text NOT NULL,
       owner text NOT NULL, type text NOT NULL, id text NOT NULL, operation text NOT NULL,
@@ -37,6 +104,8 @@ export async function initializeEditHistory(db: Database) {
     ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS observed_at timestamptz;
     ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS executor_kind text;
     ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS executor_id text;
+    ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS index_tx text;
+    ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS winning_sources jsonb;
     CREATE INDEX IF NOT EXISTS edit_history_object ON ${db.schema}.edit_history(owner,type,id,sequence);
     CREATE INDEX IF NOT EXISTS edit_history_process_cursor ON ${db.schema}.edit_history(owner,type,sequence);`);
   await initializeChangeJournal(db);
@@ -120,16 +189,34 @@ export function journalLinks(graph: Objects, operation: 'link' | 'unlink', rows:
       ${bind(change?.executor?.kind ?? null)},${bind(change?.executor?.id ?? null)} FROM ${rows}`;
 }
 
-export async function setConflictPolicy(db: Database, access: Access, model: PublishedOntology, type: string, policy: unknown) {
-  model.object(type);
-  await access.refresh();
+export async function setConflictPolicy(
+  db: Database,
+  access: Access,
+  model: PublishedOntology,
+  type: string,
+  policy: unknown,
+  options?: { propertyPolicies?: Record<string, ConflictPolicy>; sourcePriorities?: Record<string, string[]> },
+) {
+  const objectDef = model.object(type);
+  const parsedPolicy = conflictPolicySchema.parse(policy);
+  const parsedPropertyPolicies = options?.propertyPolicies ? propertyPoliciesSchema.parse(options.propertyPolicies) : {};
+  const parsedSourcePriorities = options?.sourcePriorities ? sourcePrioritiesSchema.parse(options.sourcePriorities) : {};
+  for (const prop of [...Object.keys(parsedPropertyPolicies), ...Object.keys(parsedSourcePriorities)]) {
+    if (!objectDef.properties[prop]) throw new Conflict(`Unknown property "${prop}" on object type "${type}"`);
+  }
+  await access.refresh(undefined, [model.document.id]);
   access.require(model.document.id, 'manage_definition', model.document.id);
   await db.transaction(async client => {
-    await access.refresh(client);
-    await db.query(`INSERT INTO ${db.schema}.edit_policies(ontology,type,policy) VALUES($1,$2,$3)
-      ON CONFLICT(ontology,type) DO UPDATE SET policy=excluded.policy`, [model.document.id,type,conflictPolicySchema.parse(policy)],client);
+    await access.refresh(client, [model.document.id]);
+    await db.query(`INSERT INTO ${db.schema}.edit_policies(ontology,type,policy,property_policies,source_priorities) VALUES($1,$2,$3,$4,$5)
+      ON CONFLICT(ontology,type) DO UPDATE SET policy=excluded.policy,property_policies=excluded.property_policies,source_priorities=excluded.source_priorities`,
+      [model.document.id, type, parsedPolicy, JSON.stringify(parsedPropertyPolicies), JSON.stringify(parsedSourcePriorities)], client);
   });
-  return { type, policy };
+  return {
+    type,
+    policy: parsedPolicy,
+    ...(options ? { propertyPolicies: parsedPropertyPolicies, sourcePriorities: parsedSourcePriorities } : {}),
+  };
 }
 
 function requireTransaction(graph: Objects) {
@@ -263,40 +350,37 @@ export async function resolveSourceEdits(graph: Objects, observations: readonly 
   const merged = resolving.length ? group((await db.query(`SELECT s.type,s.id,s.properties,s.observed_at,s.source FROM ${db.schema}.source_values s ${matching('s')}
     ORDER BY s.type,s.id,s.observed_at,s.source`, [...scope, keyRows(resolving.map(plan => plan.item.ref))], client)).rows as (Baseline & { type: string; id: string })[]) : new Map<string, Baseline[]>();
   const types = [...new Set(resolving.map(plan => plan.item.ref.type))];
-  const policies = new Map(types.length ? (await db.query(`SELECT type,policy FROM ${db.schema}.edit_policies WHERE ontology=$1 AND type=ANY($2::text[])`,
-    [model.document.id, types], client)).rows.map(row => [String(row.type), String(row.policy)]) : []);
-  const history: { position: number; type: string; id: string; before_values: Properties | null; after_values: Properties | null; observed_at: string }[] = [];
+  const policies = new Map<string, ResolvedSourcePolicy>(types.length ? (await db.query(
+    `SELECT type,policy,property_policies,source_priorities FROM ${db.schema}.edit_policies WHERE ontology=$1 AND type=ANY($2::text[])`,
+    [model.document.id, types], client)).rows.map(row => [String(row.type), {
+      policy: String(row.policy) as ConflictPolicy,
+      propertyPolicies: (row.property_policies ?? {}) as Record<string, ConflictPolicy>,
+      sourcePriorities: (row.source_priorities ?? {}) as Record<string, string[]>,
+    }]) : []);
+  const indexTx = change?.executor?.kind === 'indexer' ? change.requestId ?? null : null;
+  const history: {
+    position: number; type: string; id: string; before_values: Properties | null; after_values: Properties | null;
+    observed_at: string; index_tx: string | null; winning_sources: Record<string, string> | null;
+  }[] = [];
   const results = plans.map(({ item, key, observed, state, stale }): ResolvedSource => {
     if (stale) return { value: item.before, current: false };
     const { ref } = item, fields = model.object(ref.type).properties;
-    let resolved: Properties | null = null;
-    if (!state.deleted) {
-      const times = new Map<string,number>();
-      for (const row of merged.get(key) ?? []) {
-        if (row.properties === null) continue;
-        resolved ??= {};
-        for (const [field, value] of Object.entries(row.properties)) {
-          if(!fields[field])continue;
-          resolved[field] = value;
-          const timestamp=new Date(row.observed_at as string).getTime();
-          times.set(field,Number.isFinite(timestamp)?timestamp:-Infinity);
-        }
-      }
-      if (state.created) resolved ??= {};
-      const policy = policies.get(ref.type) ?? 'user_wins';
-      if (resolved) for (const [field, edit] of Object.entries(state.overrides)) {
-        if(!fields[field])continue;
-        if (policy === 'user_wins' || !times.has(field) || Date.parse(edit.at) > times.get(field)!) resolved[field] = edit.value;
-      }
+    const policyConfig: ResolvedSourcePolicy = policies.get(ref.type) ?? { policy: 'user_wins' };
+    const outcome = resolveObjectState(merged.get(key) ?? [], state, policyConfig, fields);
+    let resolved = outcome.value;
+    if (resolved) resolved = model.parseObject(ref, resolved);
+    if (digest(item.before) !== digest(resolved)) {
+      history.push({
+        position: history.length, type: ref.type, id: ref.id,
+        before_values: item.before, after_values: resolved, observed_at: observed,
+        index_tx: indexTx, winning_sources: resolved ? outcome.winningSources : null,
+      });
     }
-    if (resolved) resolved = model.parseObject(ref,resolved);
-    if (digest(item.before) !== digest(resolved))
-      history.push({ position: history.length, type: ref.type, id: ref.id, before_values: item.before, after_values: resolved, observed_at: observed });
     return { value: resolved, current: true };
   });
-  if (history.length) await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,source,before_values,after_values,actor,action,request_id,task_id,observed_at,executor_kind,executor_id)
-    SELECT $1,$2,h.type,h.id,$3,'source',$4,h.before_values,h.after_values,$5,$6,$7,$8,h.observed_at,$9,$10
-    FROM jsonb_to_recordset($11::jsonb) AS h(position integer,type text,id text,before_values jsonb,after_values jsonb,observed_at timestamptz) ORDER BY h.position`,
+  if (history.length) await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,source,before_values,after_values,actor,action,request_id,task_id,observed_at,executor_kind,executor_id,index_tx,winning_sources)
+    SELECT $1,$2,h.type,h.id,$3,'source',$4,h.before_values,h.after_values,$5,$6,$7,$8,h.observed_at,$9,$10,h.index_tx,h.winning_sources
+    FROM jsonb_to_recordset($11::jsonb) AS h(position integer,type text,id text,before_values jsonb,after_values jsonb,observed_at timestamptz,index_tx text,winning_sources jsonb) ORDER BY h.position`,
     [...scope, model.release, source, graph.access.principal.owner, change?.action ?? null, change?.requestId ?? null, change?.taskId ?? null,
       change?.executor?.kind ?? null, change?.executor?.id ?? null, JSON.stringify(history)], client);
   return results;
@@ -304,26 +388,59 @@ export async function resolveSourceEdits(graph: Objects, observations: readonly 
 
 type HistoryRow = { sequence: string; operation: string; source: string | null; before_values: Properties | null; after_values: Properties | null;
   actor: string; happened_at: Date; release: string; action: string | null; request_id: string | null; task_id: string | null;
-  observed_at: Date | null; executor_kind: string | null; executor_id: string | null };
+  observed_at: Date | null; executor_kind: string | null; executor_id: string | null; index_tx?: string | null; winning_sources?: Record<string, string> | null };
 
 export class EditHistory {
   /** `archive` reads history that commit log retention archived; without it, only the tables' history is read. */
   constructor(private readonly db: Database, private readonly archive = configuredArchive()) {}
   async read(graph: Objects, ref: ObjectRef, after = '0', limit = 100) {
     z.string().regex(/^\d+$/).parse(after); z.number().int().min(1).max(100).parse(limit);
-    // Current object visibility governs historical data too. Deleted instances cannot be loaded through this endpoint.
-    await graph.read(ref);
-    const live = (await this.db.query<HistoryRow>(`SELECT h.sequence::text,h.operation,h.source,h.before_values,h.after_values,h.actor,h.happened_at,h.release,h.action,h.request_id,h.task_id,h.observed_at,h.executor_kind,h.executor_id
+    let deleted = false;
+    try {
+      await graph.read(ref);
+    } catch (error) {
+      if (!(error instanceof NotFound)) throw error;
+      if (ref.type === documentChunkType || processLogTarget(graph.model, ref.type)) throw error;
+      graph.access.read(graph.model, ref.type);
+      const tombstone = (await this.db.query(`SELECT h.operation,h.before_values,h.after_values
+        FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+        WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+        ORDER BY h.sequence DESC LIMIT 1`,
+        [graph.model.document.id, graph.owner, ref.type, ref.id], graph.client)).rows[0];
+      if (!tombstone || tombstone.after_values !== null) throw error;
+      let lastProperties = tombstone.before_values as Properties | null;
+      if (!lastProperties) {
+        const prior = (await this.db.query(`SELECT COALESCE(h.after_values,h.before_values) AS snapshot
+          FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+          WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+            AND (h.after_values IS NOT NULL OR h.before_values IS NOT NULL)
+          ORDER BY h.sequence DESC LIMIT 1`,
+          [graph.model.document.id, graph.owner, ref.type, ref.id], graph.client)).rows[0];
+        lastProperties = (prior?.snapshot as Properties | null) ?? null;
+      }
+      if (lastProperties) {
+        if (!graph.access.rowAllowed(graph.model, ref.type, lastProperties)) {
+          throw new PermissionDenied('Object policy denied access');
+        }
+        graph.access.maskHistoricalSnapshot(graph.model, ref.type, lastProperties);
+      }
+      deleted = true;
+    }
+    const live = (await this.db.query<HistoryRow>(`SELECT h.sequence::text,h.operation,h.source,h.before_values,h.after_values,h.actor,h.happened_at,h.release,h.action,h.request_id,h.task_id,h.observed_at,h.executor_kind,h.executor_id,h.index_tx,h.winning_sources
       FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
       WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.sequence>$5::bigint ORDER BY h.sequence LIMIT $6`,[graph.model.document.id,graph.owner,ref.type,ref.id,after,limit+1],graph.client)).rows;
     const { rows: archived, unavailable } = await this.archived(graph, ref, after, limit + 1);
     // Archived and kept rows can interleave at a month's edge, so the page takes the lowest sequences of both.
     const rows = [...archived, ...live].sort((a, b) => Number(BigInt(a.sequence) - BigInt(b.sequence))).slice(0, limit + 1);
-    const mask = (properties: Properties | null) => properties && graph.maskSnapshot(ref,properties);
+    const mask = (properties: Properties | null) => properties
+      ? (deleted ? graph.access.maskHistoricalSnapshot(graph.model, ref.type, properties) : graph.maskSnapshot(ref, properties))
+      : null;
     const items = rows.slice(0,limit).map(row => ({ sequence: row.sequence, operation: row.operation, source: row.source, before: mask(row.before_values), after: mask(row.after_values), actor: row.actor, at: row.happened_at, release: row.release,
       action: row.action, requestId: row.request_id, taskId: row.task_id, observedAt: row.observed_at,
+      indexTx: row.index_tx ?? (row.executor_kind === 'indexer' ? row.request_id : null),
+      winningSources: row.winning_sources ?? null,
       executor: row.executor_kind && row.executor_id ? { kind: row.executor_kind, id: row.executor_id } : null }));
-    await graph.access.refresh(graph.client);
+    await graph.access.refresh(graph.client, [graph.model.document.id]);
     return { items, cursor: rows.length > limit ? items.at(-1)!.sequence : undefined, ...(unavailable ? { archive: 'unavailable' as const } : {}) };
   }
 

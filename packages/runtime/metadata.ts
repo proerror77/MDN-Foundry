@@ -5,7 +5,7 @@ import { copyEditState } from './edit-history.js';
 import { copySemanticIndexes, semanticFingerprint } from './semantic-publication.js';
 import { migrateProjectionState } from './projection-migration.js';
 import { checkSavedObjectSets } from './object-set-compatibility.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { digest, Conflict, NotFound } from '../core/identity.js';
 import { Ontology, validator } from '../ontology/model.js';
 import type { ObjectRef } from '../ontology/schema.js';
@@ -35,19 +35,79 @@ export class PublishedOntology extends Ontology {
 }
 export type ProjectionTransform = (ref: ObjectRef, properties: Record<string, unknown>) => Record<string, unknown>;
 
+const DEFAULT_FINGERPRINT_PAGE_SIZE = 1000;
+
+async function hashOrderedTable(
+  db: Database,
+  client: Sql,
+  table: string,
+  filterColumn: string,
+  filterValue: string | null,
+  keyColumns: readonly string[],
+  rowExpression: string,
+  pageSize = DEFAULT_FINGERPRINT_PAGE_SIZE,
+): Promise<string> {
+  const hash = createHash('sha256');
+  if (filterValue === null) return hash.digest('hex');
+  const limit = Math.max(1, Math.trunc(pageSize));
+  const keyList = keyColumns.join(',');
+  const cursorParams = keyColumns.map((_, i) => `$${i + 3}`).join(',');
+  let cursor: string[] | null = null;
+  for (;;) {
+    const query: string = cursor
+      ? `SELECT ${keyList}, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
+         FROM ${db.schema}.${table}
+         WHERE ${filterColumn}=$1 AND (${keyList}) > (${cursorParams})
+         ORDER BY ${keyList} LIMIT $2`
+      : `SELECT ${keyList}, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
+         FROM ${db.schema}.${table}
+         WHERE ${filterColumn}=$1
+         ORDER BY ${keyList} LIMIT $2`;
+    const params: unknown[] = cursor ? [filterValue, limit, ...cursor] : [filterValue, limit];
+    const rows: Record<string, string>[] = (await db.query<Record<string, string>>(query, params, client)).rows;
+    if (!rows.length) break;
+    for (const row of rows) {
+      hash.update(row.row_hash!);
+      hash.update('\n');
+    }
+    if (rows.length < limit) break;
+    const last: Record<string, string> = rows.at(-1)!;
+    cursor = keyColumns.map((col): string => String(last[col]));
+  }
+  return hash.digest('hex');
+}
+
 export class Metadata {
   private readonly models = new Map<string, PublishedOntology>();
   private readonly transforms = new Map<string, ProjectionTransform>();
   constructor(private readonly db: Database, readonly ontologyId = 'Eigos') {}
-  async fingerprint(projection: string, client: Sql = this.db.pool, ontology?: string): Promise<string> {
-    const row = (await this.db.query(`SELECT
-      (SELECT md5(coalesce(string_agg(md5(row(owner,type,id,revision,properties)::text),'' ORDER BY owner,type,id),'')) FROM ${this.db.schema}.objects WHERE projection=$1) AS objects,
-      (SELECT md5(coalesce(string_agg(md5(row(owner,type,from_type,from_id,to_type,to_id,single_from,single_to)::text),'' ORDER BY owner,type,from_type,from_id,to_type,to_id),'')) FROM ${this.db.schema}.links WHERE projection=$1) AS links`, [projection], client)).rows[0]!;
-    const edits = (await this.db.query(`SELECT
-      (SELECT md5(coalesce(string_agg(md5(row(owner,type,id,source,properties,observed_at)::text),'' ORDER BY owner,type,id,source),'')) FROM ${this.db.schema}.source_values WHERE projection=$1) AS sources,
-      (SELECT md5(coalesce(string_agg(md5(row(owner,type,id,overrides,deleted,created)::text),'' ORDER BY owner,type,id),'')) FROM ${this.db.schema}.object_edits WHERE projection=$1) AS edits,
-      (SELECT md5(coalesce(string_agg(row(ontology,type,policy)::text,'' ORDER BY ontology,type),'')) FROM ${this.db.schema}.edit_policies WHERE ontology=$2) AS policies`,[projection,ontology??null],client)).rows[0];
-    return digest({row,edits,semantic:await semanticFingerprint(this.db,projection,client)});
+  async fingerprint(projection: string, client: Sql = this.db.pool, ontology?: string, pageSize = DEFAULT_FINGERPRINT_PAGE_SIZE): Promise<string> {
+    const objects = await hashOrderedTable(
+      this.db, client, 'objects', 'projection', projection,
+      ['owner', 'type', 'id'], 'row(owner,type,id,revision,properties)::text', pageSize,
+    );
+    const links = await hashOrderedTable(
+      this.db, client, 'links', 'projection', projection,
+      ['owner', 'type', 'from_type', 'from_id', 'to_type', 'to_id'],
+      'row(owner,type,from_type,from_id,to_type,to_id,single_from,single_to)::text', pageSize,
+    );
+    const sources = await hashOrderedTable(
+      this.db, client, 'source_values', 'projection', projection,
+      ['owner', 'type', 'id', 'source'], 'row(owner,type,id,source,properties,observed_at)::text', pageSize,
+    );
+    const edits = await hashOrderedTable(
+      this.db, client, 'object_edits', 'projection', projection,
+      ['owner', 'type', 'id'], 'row(owner,type,id,overrides,deleted,created)::text', pageSize,
+    );
+    const policies = await hashOrderedTable(
+      this.db, client, 'edit_policies', 'ontology', ontology ?? null,
+      ['ontology', 'type'], 'row(ontology,type,policy)::text', pageSize,
+    );
+    return digest({
+      row: { objects, links },
+      edits: { sources, edits, policies },
+      semantic: await semanticFingerprint(this.db, projection, client),
+    });
   }
   private async validateEditState(model: PublishedOntology | Ontology, projection: string, client: Sql) {
     const sources = (await this.db.query(`SELECT type,properties FROM ${this.db.schema}.source_values WHERE projection=$1 AND properties IS NOT NULL`,[projection],client)).rows;
@@ -227,8 +287,29 @@ export class Metadata {
     return transaction ? synchronize(transaction) : this.db.transaction(synchronize);
   }
   async publish(input: unknown, bindings: Bindings, access: Access, transform?: ProjectionTransform) { return this.activate((await this.prepare(input, bindings, access, transform)).release, bindings, access); }
-  checkBindings(model: PublishedOntology, bindings: Bindings) {
-    if (model.runtimeId !== this.db.runtimeId || digest(model.bindings) !== digest(bindings.describe(model))) throw new Conflict('The publication does not match this runtime implementation');
+  async prepareRollback(targetRelease: string, bindings: Bindings, access: Access, transform?: ProjectionTransform, permissionTarget?: string): Promise<PublishedOntology> {
+    const row = (await this.db.query<{ digest: string; state: string | null }>(`SELECT digest,state FROM ${this.db.schema}.releases WHERE digest=$1`, [targetRelease])).rows[0];
+    if (!row) throw new NotFound('Ontology release is unavailable');
+    if (row.state === 'active') throw new Conflict('Target release is already active');
+    if (row.state !== 'retired') throw new Conflict('Rollback requires a previously active retired release');
+    const target = await this.get(targetRelease);
+    const current = await this.active(target.document.id);
+    if (current.release === targetRelease) throw new Conflict('Target release is already active');
+    return this.prepare(target.document, bindings, access, transform, permissionTarget);
+  }
+  async rollback(targetRelease: string, bindings: Bindings, access: Access, options?: { transform?: ProjectionTransform; permissionTarget?: string }): Promise<PublishedOntology> {
+    const prepared = await this.prepareRollback(targetRelease, bindings, access, options?.transform, options?.permissionTarget);
+    return this.activate(prepared.release, bindings, access);
+  }
+  compatibilityDigest(model: PublishedOntology, bindings?: Bindings): string {
+    return digest({ definition: model.digest, bindings: bindings ? bindings.describe(model) : model.bindings });
+  }
+  isContractCompatible(model: PublishedOntology, bindings: Bindings): boolean {
+    return this.compatibilityDigest(model) === this.compatibilityDigest(model, bindings);
+  }
+  checkBindings(model: PublishedOntology, bindings: Bindings, options?: { allowCompatibleRuntime?: boolean }) {
+    const runtimeMismatch = !options?.allowCompatibleRuntime && model.runtimeId !== this.db.runtimeId;
+    if (runtimeMismatch || !this.isContractCompatible(model, bindings)) throw new Conflict('The publication does not match this runtime implementation');
   }
   async active(id = this.ontologyId, client?: Sql, lock = false): Promise<PublishedOntology> {
     if (lock) await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [this.db.lockKey('publication', id)], client);

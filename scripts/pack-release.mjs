@@ -4,6 +4,10 @@ import {cpSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 const dir = resolve('dist/packs'); mkdirSync(dir,{recursive:true});
 const {name,version,dependencies,engines} = JSON.parse(readFileSync('package.json'));
+const sdkPackage = JSON.parse(readFileSync('packages/sdk/package.json'));
+if (sdkPackage.version !== version) {
+  throw new Error(`Version mismatch: root package.json is ${version} but packages/sdk/package.json is ${sdkPackage.version}`);
+}
 writeFileSync('dist/engine/package.json',JSON.stringify({name,version,type:'module',dependencies,engines})+'\n');
 mkdirSync('dist/engine/deployment', {recursive:true});
 for (const file of ['deploy.mjs','eigos-ssh','eigos-rollout','config.example.json']) {

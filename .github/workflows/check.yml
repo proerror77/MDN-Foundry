@@ -32,6 +32,11 @@ jobs:
           name: foundry-release-packs
           path: dist/packs/
           if-no-files-found: error
+  native-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: cargo check --locked --manifest-path kernel/Cargo.toml && cargo check --locked --manifest-path function-host/Cargo.toml
   kubernetes:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -40,10 +45,11 @@ jobs:
       - run: bash tests/deployment/kubernetes.sh
   verify:
     if: always()
-    needs: [engine-and-vm, kubernetes]
+    needs: [engine-and-vm, native-check, kubernetes]
     runs-on: ubuntu-24.04
     steps:
       - env:
           ENGINE_VM: ${{ needs.engine-and-vm.result }}
+          NATIVE: ${{ needs.native-check.result }}
           KUBERNETES: ${{ needs.kubernetes.result }}
-        run: test "$ENGINE_VM" = success && test "$KUBERNETES" = success
+        run: test "$ENGINE_VM" = success && test "$NATIVE" = success && test "$KUBERNETES" = success

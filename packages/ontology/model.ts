@@ -81,9 +81,12 @@ export class Ontology {
       schemaSubset(supplied, accepted) || options.published === true && digest(supplied.type ?? null) === digest(accepted.type ?? null);
     for (const type of this.objects.values()) {
       if (this.interfaces.has(type.apiName)) throw new Error('Object and interface names must be distinct');
-      for (const key of [type.primaryKey, type.titleProperty]) {
-        if (type.properties[key]?.derived || type.properties[key]?.schema.type !== 'string' || !type.properties[key]?.required) throw new Error(`Missing required string key on ${type.apiName}`);
-      }
+      const pk = type.properties[type.primaryKey];
+      if (pk?.derived || (pk?.schema.type !== 'string' && pk?.schema.type !== 'integer') || !pk?.required)
+        throw new Error(`Missing required string or integer primaryKey on ${type.apiName}`);
+      const title = type.properties[type.titleProperty];
+      if (title?.derived || title?.schema.type !== 'string' || !title?.required)
+        throw new Error(`Missing required string key on ${type.apiName}`);
       if (type.classificationProperty && (!type.properties[type.classificationProperty]
           || type.properties[type.classificationProperty]?.derived)) throw new Error(`Missing stored classification property on ${type.apiName}`);
       this.objectValidators.set(type.apiName, z.strictObject(Object.fromEntries(Object.entries(type.properties).filter(([,property])=>!property.derived)
@@ -94,6 +97,10 @@ export class Ontology {
       for (const side of [link.from, link.to]) {
         const same = [...this.links.values()].flatMap(item => [item.from, item.to]).filter(item => item.type === side.type && item.name === side.name);
         if (same.length !== 1) throw new Error(`Ambiguous relationship ${side.type}.${side.name}`);
+      }
+      for (const [propName, prop] of Object.entries(link.properties ?? {})) {
+        if (prop.derived) throw new Error(`Link property ${link.apiName}.${propName} cannot be derived`);
+        validator(prop.schema);
       }
     }
     for (const type of this.objects.values()) for (const [name, mapping] of Object.entries(type.interfaces)) {
@@ -246,7 +253,13 @@ export class Ontology {
     return schema;
   }
   parseObject(ref: ObjectRef, properties: Record<string, unknown>): Record<string, unknown> {
-    if (properties[this.object(ref.type).primaryKey] !== ref.id) throw new Error('Primary key differs from object reference');
+    const objectDef = this.object(ref.type);
+    const pkValue = properties[objectDef.primaryKey];
+    const pkType = objectDef.properties[objectDef.primaryKey]?.schema.type;
+    const pkMatches = pkType === 'integer'
+      ? (typeof pkValue === 'number' && Number.isInteger(pkValue) && String(pkValue) === ref.id)
+      : pkValue === ref.id;
+    if (!pkMatches) throw new Error('Primary key differs from object reference');
     const value = this.objectValidators.get(ref.type)!.parse(properties) as Record<string, unknown>;
     for (const [name, mapping] of Object.entries(this.object(ref.type).interfaces)) {
       for (const [alias, local] of Object.entries(mapping.properties)) {

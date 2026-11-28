@@ -169,7 +169,7 @@ export class Tasks {
       await recordActionConfirmation(this.db, model, access, task, client, continuation, 'confirmed');
     }
     const changed = await this.db.query<Task>(`UPDATE ${this.db.schema}.tasks SET input=$2::jsonb,
-      state='submitted',error=NULL,result=NULL,result_permissions=NULL,execution_step=execution_step+1,
+      state='submitted',error=NULL,result=NULL,result_permissions=NULL,execution_step=execution_step+1,attempts=0,
       available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
       [task.id, JSON.stringify(nextInput)], client);
     await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
@@ -210,11 +210,32 @@ export class Tasks {
       AND w.lease_until>=clock_timestamp() AND NOT (w.input ? 'scheduledAction'))`;
     const withinShare = lane === 'scheduled' ? '' : ` AND ((${scheduled}) OR ${running('t.owner')}<$1)`;
     return this.db.transaction(async client => {
+      const deadLettered = await this.db.query<{ id: string; owner: string; conversation_id: string | null }>(
+        `WITH dead AS (
+          SELECT t.id FROM ${table} t
+          WHERE t.state='working' AND t.lease_until<now() AND t.attempts>=t.max_attempts${kind}
+          FOR UPDATE OF t SKIP LOCKED LIMIT 100
+        )
+        UPDATE ${table} t
+        SET state='failed',
+            error='Task exceeded max attempts after lease expiration (dead-lettered)',
+            token=NULL,lease_until=NULL,updated_at=clock_timestamp()
+        FROM dead WHERE t.id=dead.id
+        RETURNING t.id,t.owner,t.conversation_id`, [], client);
+      for (const dead of deadLettered.rows) {
+        console.error(JSON.stringify({
+          event: 'task_dead_letter', taskId: dead.id, owner: dead.owner,
+          reason: 'max_attempts_exceeded_after_lease_expiration',
+        }));
+      }
+      if (deadLettered.rows.some(dead => dead.conversation_id)) {
+        await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
+      }
       // Owners take turns (06.2). Only interactive tasks are subject to the per-owner slot limit (06.1).
       const candidate = (await this.db.query<Pick<Task, 'id' | 'owner' | 'conversation_id'> & { scheduled: boolean; turn_served_at: string | null }>(
         `SELECT t.id,t.owner,t.conversation_id,(${scheduled}) AS scheduled,turn.served_at::text AS turn_served_at
         FROM ${table} t LEFT JOIN ${this.db.schema}.task_turns turn ON turn.owner=t.owner
-        WHERE ((t.state='submitted' AND t.available_at<=now()) OR (t.state='working' AND t.lease_until<now()))
+        WHERE ((t.state='submitted' AND t.available_at<=now()) OR (t.state='working' AND t.lease_until<now() AND t.attempts<t.max_attempts))
           AND ${atHead}${kind}${withinShare}
         ORDER BY coalesce(turn.served_at,'-infinity'::timestamptz),t.available_at,t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
         lane === 'scheduled' ? [] : [this.ownerSlots], client)).rows[0];
@@ -237,7 +258,7 @@ export class Tasks {
       }
       // Recheck in a fresh statement after taking the conversation lock.
       const result = await this.db.query<Task>(`UPDATE ${table} t SET state='working',token=$2,
-        lease_until=clock_timestamp()+interval '30 seconds',updated_at=clock_timestamp()
+        lease_until=clock_timestamp()+interval '30 seconds',attempts=attempts+1,updated_at=clock_timestamp()
         WHERE t.id=$1 AND ${atHead} RETURNING t.*`, [candidate.id, randomUUID()], client);
       if (result.rows[0]) await this.db.query(`INSERT INTO ${this.db.schema}.task_turns(owner,served_at) VALUES($1,clock_timestamp())
         ON CONFLICT (owner) DO UPDATE SET served_at=excluded.served_at`, [candidate.owner], client);
@@ -263,7 +284,7 @@ export class Tasks {
     if(!task.input.scheduledAction||Date.parse(until)<=Date.now()||Date.parse(until)>=Date.parse(task.input.scheduledAction.deadline))throw new Conflict('Invalid scheduled continuation');
     await this.db.transaction(async client=>{
       await this.current(task,client,true);
-      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,execution_step=execution_step+1,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,[task.id,until],client);
+      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,execution_step=execution_step+1,attempts=0,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,[task.id,until],client);
       await this.db.query(`UPDATE ${this.db.schema}.scheduled_actions SET continue_at=NULL WHERE owner=$1 AND id=$2 AND task_id=$3`,[task.owner,task.input.scheduledAction!.scheduleId,task.id],client);
     });
   }

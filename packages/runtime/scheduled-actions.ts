@@ -170,12 +170,11 @@ export class ScheduledActions {
       };
       const notify = async (job: TerminalJob, state: 'expired' | 'failed') => this.terminalHandlers.get(job.body.action)?.(
         this.db, await activeFor(job.body.plannedRelease), client, job.owner, job.id, job.body, state, job.task_id ?? undefined);
-      const terminalActions = [...this.terminalHandlers.keys()];
       const failed = await this.db.query<TerminalJob>(
         `UPDATE ${this.db.schema}.scheduled_actions s SET state='blocked',error='Scheduled Action failed'
-          WHERE s.state='started' AND s.deadline>now() AND s.body->>'action'=ANY($1::text[])
+          WHERE s.state='started' AND s.deadline>now()
             AND EXISTS (SELECT 1 FROM ${this.db.schema}.tasks t WHERE t.id=s.task_id AND t.owner=s.owner AND t.state='failed')
-          RETURNING owner,id,body,task_id`, [terminalActions], client,
+          RETURNING owner,id,body,task_id`, [], client,
       );
       const expired = await this.db.query(
         `WITH due AS(SELECT t.id FROM ${this.db.schema}.tasks t JOIN ${this.db.schema}.scheduled_actions s ON s.task_id=t.id AND s.owner=t.owner
@@ -192,10 +191,10 @@ export class ScheduledActions {
       const unstartedExpired = await this.db.query<TerminalJob>(
         `UPDATE ${this.db.schema}.scheduled_actions SET state='expired',error='Execution window expired'
         WHERE deadline<=now() AND (state='scheduled' OR
-          state='started' AND body->>'action'=ANY($1::text[]) AND EXISTS (
+          state='started' AND EXISTS (
             SELECT 1 FROM ${this.db.schema}.tasks t WHERE t.id=task_id AND t.state IN ('completed','failed','canceled')))
         RETURNING owner,id,body,task_id`,
-        [terminalActions], client,
+        [], client,
       );
       const terminalJobs = [
         ...[...(startedExpired?.rows ?? []), ...unstartedExpired.rows].map(job => ({ job, state: 'expired' as const })),

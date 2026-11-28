@@ -1,12 +1,66 @@
 import { ResourceReservations } from './resource-reservations.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, digest, type Principal } from '../core/identity.js';
-import { Access, type Requirement } from './access.js';
+import { Conflict, InvalidInput, NotFound, digest, type Principal } from '../core/identity.js';
+import { Access, PermissionDenied, type Requirement } from './access.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { isWebhookHandler, type ActionSourceWebhooks } from './action-webhooks.js';
 import { ActionWriteBudgets, ProviderBudgetExceeded } from './provider-budgets.js';
+
+const TRANSIENT_PG_CODES = new Set([
+  '40001', '40P01', '55P03', '57014', '53300', '57P01', '57P02', '57P03',
+  '08000', '08001', '08003', '08004', '08006',
+]);
+const TRANSIENT_NET_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND',
+  'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+export function isTransientError(error: unknown): boolean {
+  if (
+    error instanceof Conflict ||
+    error instanceof PermissionDenied ||
+    error instanceof NotFound ||
+    error instanceof InvalidInput ||
+    error instanceof z.ZodError
+  ) return false;
+  const candidates = [error, (error as { cause?: unknown } | null)?.cause];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const record = candidate as { code?: unknown; retryable?: unknown; status?: unknown; statusCode?: unknown; name?: unknown };
+    if (record.retryable === true) return true;
+    if (typeof record.code === 'string' && (TRANSIENT_PG_CODES.has(record.code) || TRANSIENT_NET_CODES.has(record.code))) return true;
+    const status = typeof record.status === 'number' ? record.status : typeof record.statusCode === 'number' ? record.statusCode : undefined;
+    if (status !== undefined && TRANSIENT_HTTP_STATUSES.has(status)) return true;
+    if (record.name === 'TimeoutError') return true;
+  }
+  return false;
+}
+
+export function sanitizeErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : 'Unknown error';
+  return raw
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(postgres(?:ql)?|https?):\/\/[^\s'"]+@[^\s'"]+/gi, '$1://[REDACTED]')
+    .replace(/\b(password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*[^\s,;'"&]+/gi, '$1=[REDACTED]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .slice(0, 240);
+}
+
+export function errorDiagnostic(error: unknown): { name: string; code?: string; summary: string; message: string } {
+  const name = error instanceof Error ? error.name : 'Error';
+  const rawCode = (error as { code?: unknown } | null)?.code ?? ((error as { cause?: { code?: unknown } } | null)?.cause?.code);
+  const code = typeof rawCode === 'string' && /^[A-Za-z0-9_:-]{1,48}$/.test(rawCode) ? rawCode : undefined;
+  const summary = code ? `${name}:${code}` : name;
+  return { name, code, summary, message: sanitizeErrorMessage(error) };
+}
+
+export function retryBackoffSeconds(attempts: number): number {
+  return Math.min(300, 2 * (2 ** Math.max(0, attempts - 1)));
+}
 
 export async function initializeEffects(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.action_effects (
@@ -17,7 +71,10 @@ export async function initializeEffects(db: Database) {
     created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
     UNIQUE(owner,request_id,name));
     ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS confirms_reservation boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3;
+    ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS last_claimed_at timestamptz;
     CREATE INDEX IF NOT EXISTS action_effects_queue ON ${db.schema}.action_effects(state,available_at);
+    CREATE INDEX IF NOT EXISTS action_effects_owner_fairness ON ${db.schema}.action_effects(owner,last_claimed_at DESC) WHERE last_claimed_at IS NOT NULL;
     DO $$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='${db.schema}.action_effects'::regclass
         AND conname='action_effects_committed_action_fkey') THEN
@@ -56,6 +113,7 @@ export class Effects {
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [id, access.principal.owner, requestId, model.release, model.document.id, action, effect.name, effect.handler, effect.payload, JSON.stringify(requirements),
         JSON.stringify(access.principal.memberAccess ? { scopes: access.principal.scopes, memberAccess: true } : access.principal.scopes), model.action(action).reservation?.confirmationEffect===effect.name], client);
     }
+    await this.db.query("SELECT pg_notify('eigos_automation','effect')", [], client);
   }
   async status(access: Access, requestId: string) {
     z.string().min(1).max(128).parse(requestId);
@@ -72,7 +130,8 @@ export class Effects {
       if (!await access.canReturn(row.requirements,client)) throw new Error('Effect data permissions changed');
       for (const requirement of row.requirements as Requirement[]) access.require(requirement.ontology, requirement.permission, requirement.resource);
       await access.refresh(client);
-      await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='pending',available_at=now(),error=NULL WHERE id=$1`, [id], client);
+      await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='pending',attempts=0,available_at=now(),error=NULL WHERE id=$1`, [id], client);
+      await this.db.query("SELECT pg_notify('eigos_automation','effect')", [], client);
       return { id, state: 'pending' };
     });
   }
@@ -80,13 +139,37 @@ export class Effects {
     signal.throwIfAborted();
     const token = randomUUID();
     const claim = await this.db.transaction(async client => {
-      const selected = (await this.db.query<{ id: string; owner: string }>(`SELECT id,owner FROM ${this.db.schema}.action_effects
-        WHERE (state='pending' AND available_at<=now()) OR (state='working' AND lease_until<now())
-        ORDER BY available_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, [], client)).rows[0];
+      const deadLettered = await this.db.query<{ id: string; owner: string; ontology: string; action: string; handler: string }>(
+        `WITH dead AS (
+          SELECT id,owner FROM ${this.db.schema}.action_effects
+          WHERE state='working' AND lease_until<now() AND attempts>=max_attempts
+          FOR UPDATE SKIP LOCKED LIMIT 100
+        )
+        UPDATE ${this.db.schema}.action_effects e
+        SET state='failed',
+            error='Effect delivery exceeded max attempts after lease expiration (dead-lettered)',
+            token=NULL,lease_until=NULL
+        FROM dead WHERE e.id=dead.id AND e.owner=dead.owner
+        RETURNING e.id,e.owner,e.ontology,e.action,e.handler`, [], client);
+      for (const dead of deadLettered.rows) {
+        console.error(JSON.stringify({
+          event: 'effect_dead_letter', effectId: dead.id, owner: dead.owner, ontology: dead.ontology,
+          action: dead.action, handler: dead.handler, reason: 'max_attempts_exceeded_after_lease_expiration',
+        }));
+      }
+      const selected = (await this.db.query<{ id: string; owner: string }>(`SELECT e.id,e.owner FROM ${this.db.schema}.action_effects e
+        WHERE (e.state='pending' AND e.available_at<=now()) OR (e.state='working' AND e.lease_until<now() AND e.attempts<e.max_attempts)
+        ORDER BY
+          (SELECT count(*) FROM ${this.db.schema}.action_effects active WHERE active.owner=e.owner AND active.state='working' AND active.lease_until>=now()),
+          COALESCE((SELECT max(recent.last_claimed_at) FROM ${this.db.schema}.action_effects recent WHERE recent.owner=e.owner), '-infinity'::timestamptz),
+          e.available_at,e.id
+        FOR UPDATE OF e SKIP LOCKED LIMIT 1`, [], client)).rows[0];
       if (!selected) return undefined;
-      await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='working',token=$3,lease_until=now()+interval '60 seconds',attempts=attempts+1
-        WHERE id=$1 AND owner=$2`, [selected.id, selected.owner, token], client);
-      return selected;
+      const updated = (await this.db.query<{
+        id: string; owner: string; ontology: string; action: string; handler: string; attempts: number; max_attempts: number;
+      }>(`UPDATE ${this.db.schema}.action_effects SET state='working',token=$3,lease_until=now()+interval '60 seconds',attempts=attempts+1,last_claimed_at=clock_timestamp()
+        WHERE id=$1 AND owner=$2 RETURNING id,owner,ontology,action,handler,attempts,max_attempts`, [selected.id, selected.owner, token], client)).rows[0]!;
+      return updated;
     });
     if (!claim) return false;
     const lease = [claim.id, claim.owner, token];
@@ -154,10 +237,26 @@ export class Effects {
           });
         } else await mark(this.db.pool);
       });
-    } catch {
+    } catch (error) {
       // A handler can have completed remotely before a local failure. Retries always retain its idempotency key.
-      await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='failed',lease_until=NULL,token=NULL,error='Effect delivery failed; inspect the configured handler before retrying'
-        WHERE id=$1 AND owner=$2 AND token=$3`, lease);
+      const diag = errorDiagnostic(error);
+      const transient = !signal.aborted && isTransientError(error);
+      const willRetry = transient && Number(claim.attempts) < Number(claim.max_attempts);
+      console.error(JSON.stringify({
+        event: 'effect_delivery_error', effectId: claim.id, attemptId: token, owner: claim.owner,
+        ontology: claim.ontology, action: claim.action, handler: claim.handler,
+        attempts: Number(claim.attempts), maxAttempts: Number(claim.max_attempts),
+        transient, willRetry, errorName: diag.name, errorCode: diag.code, message: diag.message,
+      }));
+      const storedError = `Effect delivery failed; inspect the configured handler before retrying [${diag.summary}]`;
+      if (willRetry) {
+        const backoffSeconds = retryBackoffSeconds(Number(claim.attempts));
+        await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='pending',available_at=now()+$4::int*interval '1 second',lease_until=NULL,token=NULL,error=$5
+          WHERE id=$1 AND owner=$2 AND token=$3`, [...lease, backoffSeconds, storedError]);
+      } else {
+        await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='failed',lease_until=NULL,token=NULL,error=$4
+          WHERE id=$1 AND owner=$2 AND token=$3`, [...lease, storedError]);
+      }
     } finally { clearInterval(timer); await renew; }
     return true;
   }

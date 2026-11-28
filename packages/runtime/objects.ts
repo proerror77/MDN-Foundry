@@ -146,6 +146,62 @@ export class Objects {
     return observeDecisionRead(this, { kind: 'stored', ref: objectRefSchema.parse(input) },
       () => this.loadStored(input), observedObject);
   }
+  /**
+   * Batch live visibility and permission check for a list of object references, deduplicating
+   * inputs and issuing a single SQL query for regular stored types instead of N+1 `read()` calls.
+   * Returns a Set of `JSON.stringify([ref.type, ref.id])` keys for objects that currently exist
+   * and are readable; throws PermissionDenied if an existing object is denied by policy.
+   */
+  async batchCheckLiveReadable(refs: readonly ObjectRef[]): Promise<Set<string>> {
+    const accessible = new Set<string>();
+    const unique = new Map<string, ObjectRef>();
+    for (const raw of refs) {
+      const ref = objectRefSchema.parse(raw);
+      unique.set(JSON.stringify([ref.type, ref.id]), ref);
+    }
+    if (!unique.size) return accessible;
+    const regular: ObjectRef[] = [];
+    const special: ObjectRef[] = [];
+    for (const ref of unique.values()) {
+      if (ref.type === scenarioMetadataType || ref.type === documentChunkType || processLogTarget(this.model, ref.type)) {
+        special.push(ref);
+      } else {
+        regular.push(ref);
+      }
+    }
+    for (const ref of special) {
+      try {
+        await this.readStored(ref);
+        accessible.add(JSON.stringify([ref.type, ref.id]));
+      } catch (error) {
+        if (error instanceof NotFound) continue;
+        throw error;
+      }
+    }
+    if (regular.length) {
+      const types = [...new Set(regular.map(ref => ref.type))];
+      for (const type of types) this.access.read(this.model, type);
+      await this.lockObjects(regular, 'shared');
+      await checkScenario(this.db, this.model, this.owner, this.client);
+      const values: unknown[] = [this.owner, this.model.projection, JSON.stringify(regular.map(({ type, id }) => ({ type, id })))];
+      const tables = viewTables(this.db, this.model, this.owner, values, types);
+      const { rows } = await this.db.readQuery(`${tables.prefix}SELECT o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
+        JOIN jsonb_to_recordset($3::jsonb) AS k(type text,id text) ON o.type=k.type AND o.id=k.id
+        WHERE o.owner=$1 AND o.projection=$2`, values, this.client);
+      for (const row of rows) {
+        const object = this.row(row);
+        this.visible(object);
+        accessible.add(JSON.stringify([object.ref.type, object.ref.id]));
+      }
+    }
+    return accessible;
+  }
+  /** Hydrate raw stored rows returned by an already-authorized SQL query, running linked security checks and property masking. */
+  async hydrateStoredRows(rows: readonly Record<string, unknown>[]): Promise<ObjectData[]> {
+    const records = rows.map(row => this.row(row));
+    await this.linkedSecurityReads(records);
+    return records.map(record => this.visible(record));
+  }
   private async loadStored(input: ObjectRef): Promise<ObjectData> {
     if(input.type===scenarioMetadataType)return scenarioMetadataRead(this,input);
     this.access.read(this.model, input.type);
