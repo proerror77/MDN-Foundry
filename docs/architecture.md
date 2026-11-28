@@ -24,7 +24,7 @@ flowchart LR
 
 | Palantir 的参考能力 | 本产品的落点 | 所属制品与验收 |
 | --- | --- | --- |
-| Ontology 与 Object Backend | Object、Property、Link、Interface、Object Set，定义准备（键集分页流式拷贝）与激活，权限过滤（`security_epoch` 版本化快照缓存）、因果一致只读副本路由与投影查询 | Engine 和 [Query Kernel](query-frontiers.md)。模块化 Rust 内核（`kernel/src/`）按 owner 分区存储、直接读取 Arrow 列并维护有界 PG 连接池与内存预算。[Object Backend](https://www.palantir.com/docs/foundry/object-backend/overview/) |
+| Ontology 与 Object Backend | Object、Property、Link、Interface、Object Set，定义准备（键集分页流式拷贝）与激活，权限过滤（`security_epoch` 版本化快照缓存）、默认强一致跨进程新鲜度只读副本路由（可选 `causal` 因果水位模式）与投影查询 | Engine 和 [Query Kernel](query-frontiers.md)。模块化 Rust 内核（`kernel/src/`）按 owner 分区存储、直接读取 Arrow 列并维护有界 PG 连接池与内存预算。[Object Backend](https://www.palantir.com/docs/foundry/object-backend/overview/) |
 | Functions 与 Action Types | 带版本和资源限制的异步 WASM 计算（计算槽与回调 I/O 解耦、Keep-Alive 回调池与 LRU/Singleflight 缓存）、Action 提交条件、原子业务编辑、外部操作身份、供应商韧性治理与回读 | Engine 和 Function Host（`function-host/src/`）。连接器及具体业务规则由业务包实现。[Action Types](https://www.palantir.com/docs/foundry/action-types/overview/) |
 | Automate、Machinery、Scenario | 已提交变化唤醒、流程状态及转换、隔离拟议编辑和审阅 | Engine。规则和流程定义随客户 Ontology 发布。任务、观察游标、候选变更均在客户环境内。[Automate](https://www.palantir.com/docs/foundry/automate/overview/) · [Machinery](https://www.palantir.com/docs/foundry/machinery/overview/) · [Scenario](https://www.palantir.com/docs/foundry/ontology/overview-ontology-scenario/) |
 | AIP 的受治理工具访问 | AgentDriver 在同一 Principal 和数据可见范围内调用查询、Function 和 Action。确定性调用可跳过模型 | Agent、Worker 与 Gateway 属于 Engine。模型供应商、账号和业务提示由安装或业务包提供。[AIP](https://www.palantir.com/docs/foundry/aip/overview/) |
@@ -55,6 +55,7 @@ SDK 版本、业务定义摘要和安装的活动发布分别记录。同一业�
 | `EIGOS_KERNEL_MAX_BYTES` | 无上限 | Query Kernel 内存预算上限（字节），超限按 `/load` `507`、`catch_up` `409`、`overlay` `422` 保护并在 `/health` 暴露 `overBudget` |
 | `EIGOS_KERNEL_PG_POOL_MAX` | `8` | Query Kernel 异步 PostgreSQL 连接池上限 |
 | `EIGOS_DB_LOCK_TIMEOUT_MS` | `2000` | PostgreSQL 会话级默认 `lock_timeout`（毫秒），省去事务内 `SET LOCAL` RTT |
+| `EIGOS_READ_REPLICA_CONSISTENCY` | `strong` | 只读副本一致性级别：默认 `strong`（查主库 `pg_current_wal_lsn()` 保证跨进程新鲜度并缓存 `storage_identity`）；设为 `causal` 时显式启用免主库探测的进程内按 owner 因果写水位路由 |
 | `EIGOS_TASK_REAP_INTERVAL_MS` | `5000` | Worker 后台独立回收 dead-letter 任务的轮询间隔（毫秒） |
 | `EIGOS_SEMANTIC_INDEX_CONCURRENCY` | `6` | `SemanticSearch` 并发嵌入上限（最大 `16`） |
 | `EIGOS_PROVIDER_RESILIENCE` | 空（不限流/不熔断） | JSON 配置按供应商/租户隔离的 Bulkhead 并发上限、断路器、`Retry-After` 与只读对账豁免 |

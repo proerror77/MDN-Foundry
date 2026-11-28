@@ -596,6 +596,26 @@ test('EIGOS_KERNEL_MAX_BYTES prevents OOM on load and catch_up while exposing ov
     assert.equal(growthHealth.maxBytes, ceiling);
     assert(growthHealth.stale! >= 1);
     assert(growthHealth.queries! >= 1);
+    await growthKernel.stop();
+    growthKernel = undefined;
+
+    // 3. Multi-tenant small-batch load (200 distinct owners * 5 rows each << BATCH 65536):
+    //    unfinished owner builders must count incrementally toward EIGOS_KERNEL_MAX_BYTES and return 507 immediately!
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.objects(projection, owner, type, id, revision, properties)
+       SELECT $1, 'small-tenant-' || o, 'Item', 'it-' || r, 1,
+              jsonb_build_object('id', 'it-' || r, 'name', repeat('m', 400), 'score', r)
+       FROM generate_series(1, 200) o, generate_series(1, 5) r`,
+      [f.model.projection],
+    );
+    tightKernel = await KernelClient.start(binary!, { EIGOS_KERNEL_MAX_BYTES: '65536', EIGOS_KERNEL_POLL_MS: '0' });
+    await assert.rejects(
+      tightKernel.load(f.db, f.model, f.url),
+      (err: unknown) => err instanceof KernelFailed && /507/.test(err.message),
+    );
+    const multiTenantHealth = await tightKernel.health();
+    assert.equal(multiTenantHealth.loaded, false);
+    assert.equal(multiTenantHealth.overBudget, true);
   } finally {
     await tightKernel?.stop();
     await growthKernel?.stop();

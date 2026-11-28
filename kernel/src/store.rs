@@ -12,7 +12,7 @@ use futures_util::{pin_mut, TryStreamExt};
 use serde_json::Value;
 use tokio_postgres::IsolationLevel;
 
-use crate::arrow_util::{empty_table, strings_table, table_of, ObjectBuilder};
+use crate::arrow_util::{empty_table, strings_table, table_of, ObjectBuilder, BUILDER_BASE_OVERHEAD};
 use crate::pg::{PgOpError, PgPool};
 use crate::types::{
   edge_schema, internal, invalid, object_schema, over_budget, partitions, quote, strings_schema, Failure, Kind,
@@ -322,6 +322,213 @@ pub fn check_budget(bytes: usize, limit: Option<usize>) -> Result<(), Failure> {
   Ok(())
 }
 
+/// Incrementally accumulates streamed object rows into per-owner builders while accounting for
+/// ALL unfinished builder allocations against `EIGOS_KERNEL_MAX_BYTES` on every row.
+pub struct ObjectLoadAccumulator<'a> {
+  def: &'a TypeDef,
+  schema: SchemaRef,
+  by_owner: HashMap<String, (ObjectBuilder, Vec<RecordBatch>, usize, usize, usize)>,
+  pending_bytes: usize,
+  pub rows: usize,
+}
+
+impl<'a> ObjectLoadAccumulator<'a> {
+  pub fn new(def: &'a TypeDef, schema: SchemaRef) -> Self {
+    Self { def, schema, by_owner: HashMap::new(), pending_bytes: 0, rows: 0 }
+  }
+
+  #[cfg(test)]
+  pub fn pending_bytes(&self) -> usize { self.pending_bytes }
+
+  pub fn push(
+    &mut self,
+    owner: &str,
+    id: &str,
+    properties: &Value,
+    ranks: &HashMap<String, i64>,
+    committed_bytes: &mut usize,
+    budget: Option<usize>,
+  ) -> Result<(), Failure> {
+    let entry = match self.by_owner.get_mut(owner) {
+      Some(existing) => existing,
+      None => {
+        self.by_owner.insert(owner.to_string(), (ObjectBuilder::new(self.def), Vec::new(), 0, 0, 0));
+        self.by_owner.get_mut(owner).unwrap()
+      }
+    };
+    if entry.0.len == 0 {
+      entry.4 = entry.4.saturating_add(BUILDER_BASE_OVERHEAD);
+      self.pending_bytes = self.pending_bytes.saturating_add(BUILDER_BASE_OVERHEAD);
+    }
+    let delta = entry.0.push(self.def, id, properties, ranks);
+    entry.4 = entry.4.saturating_add(delta);
+    self.pending_bytes = self.pending_bytes.saturating_add(delta);
+    self.rows += 1;
+    check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
+    if entry.0.len == BATCH {
+      let est = entry.4;
+      entry.4 = 0;
+      self.pending_bytes = self.pending_bytes.saturating_sub(est);
+      let batch = std::mem::replace(&mut entry.0, ObjectBuilder::new(self.def)).finish(self.schema.clone())?;
+      let batch_bytes = batch.get_array_memory_size();
+      let batch_rows = batch.num_rows();
+      *committed_bytes = committed_bytes.saturating_add(batch_bytes);
+      check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
+      entry.2 += batch_rows;
+      entry.3 += batch_bytes;
+      entry.1.push(batch);
+    }
+    Ok(())
+  }
+
+  pub fn finish(
+    mut self,
+    committed_bytes: &mut usize,
+    budget: Option<usize>,
+  ) -> Result<HashMap<String, OwnerTypeStore>, Failure> {
+    let mut owner_stores = HashMap::with_capacity(self.by_owner.len());
+    for (owner, (builder, mut batches, mut base_rows, mut base_bytes, pending_est)) in self.by_owner {
+      self.pending_bytes = self.pending_bytes.saturating_sub(pending_est);
+      if builder.len > 0 {
+        let batch = builder.finish(self.schema.clone())?;
+        let batch_bytes = batch.get_array_memory_size();
+        let batch_rows = batch.num_rows();
+        *committed_bytes = committed_bytes.saturating_add(batch_bytes);
+        check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
+        base_rows += batch_rows;
+        base_bytes += batch_bytes;
+        batches.push(batch);
+      }
+      if base_rows > 0 {
+        owner_stores.insert(owner, OwnerTypeStore {
+          base: table_of(self.schema.clone(), batches)?,
+          base_rows,
+          base_bytes,
+          changed: Arc::default(),
+          overlay: None,
+          overlay_bytes: 0,
+        });
+      }
+    }
+    Ok(owner_stores)
+  }
+}
+
+/// Incrementally accumulates streamed link edges into per-(link, owner) builders while accounting
+/// for ALL unfinished builder allocations against `EIGOS_KERNEL_MAX_BYTES` on every edge.
+pub struct LinkLoadAccumulator {
+  schema: SchemaRef,
+  by_link: HashMap<String, HashMap<String, (StringBuilder, StringBuilder, Vec<RecordBatch>, usize, usize, usize, usize)>>,
+  pending_bytes: usize,
+  pub edges: usize,
+}
+
+impl LinkLoadAccumulator {
+  pub fn new(links: &[String], schema: SchemaRef) -> Self {
+    let mut by_link = HashMap::with_capacity(links.len());
+    for link in links {
+      by_link.insert(link.clone(), HashMap::new());
+    }
+    Self { schema, by_link, pending_bytes: 0, edges: 0 }
+  }
+
+  #[cfg(test)]
+  pub fn pending_bytes(&self) -> usize { self.pending_bytes }
+
+  pub fn push(
+    &mut self,
+    link: &str,
+    owner: &str,
+    from_id: &str,
+    to_id: &str,
+    committed_bytes: &mut usize,
+    budget: Option<usize>,
+  ) -> Result<(), Failure> {
+    let Some(link_owners) = self.by_link.get_mut(link) else { return Ok(()) };
+    let entry = match link_owners.get_mut(owner) {
+      Some(existing) => existing,
+      None => {
+        link_owners.insert(owner.to_string(), (StringBuilder::new(), StringBuilder::new(), Vec::new(), 0, 0, 0, 0));
+        link_owners.get_mut(owner).unwrap()
+      }
+    };
+    if entry.3 == 0 {
+      entry.6 = entry.6.saturating_add(BUILDER_BASE_OVERHEAD);
+      self.pending_bytes = self.pending_bytes.saturating_add(BUILDER_BASE_OVERHEAD);
+    }
+    entry.0.append_value(from_id);
+    entry.1.append_value(to_id);
+    entry.3 += 1;
+    let delta = 8usize.saturating_add(from_id.len()).saturating_add(to_id.len());
+    entry.6 = entry.6.saturating_add(delta);
+    self.pending_bytes = self.pending_bytes.saturating_add(delta);
+    self.edges += 1;
+    check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
+    if entry.3 == BATCH {
+      let est = entry.6;
+      entry.6 = 0;
+      self.pending_bytes = self.pending_bytes.saturating_sub(est);
+      let batch = RecordBatch::try_new(
+        self.schema.clone(),
+        vec![Arc::new(entry.0.finish()) as ArrayRef, Arc::new(entry.1.finish())],
+      )
+      .map_err(internal)?;
+      let batch_bytes = batch.get_array_memory_size();
+      let batch_rows = batch.num_rows();
+      *committed_bytes = committed_bytes.saturating_add(batch_bytes);
+      check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
+      entry.4 += batch_rows;
+      entry.5 += batch_bytes;
+      entry.2.push(batch);
+      entry.3 = 0;
+    }
+    Ok(())
+  }
+
+  pub fn finish(
+    mut self,
+    committed_bytes: &mut usize,
+    budget: Option<usize>,
+  ) -> Result<HashMap<String, Arc<LinkStore>>, Failure> {
+    let mut edges = HashMap::with_capacity(self.by_link.len());
+    for (link, link_owners) in self.by_link {
+      let mut owner_stores = HashMap::with_capacity(link_owners.len());
+      for (owner, (mut froms, mut tos, mut batches, pending, mut base_rows, mut base_bytes, pending_est)) in link_owners {
+        self.pending_bytes = self.pending_bytes.saturating_sub(pending_est);
+        if pending > 0 {
+          let batch = RecordBatch::try_new(
+            self.schema.clone(),
+            vec![Arc::new(froms.finish()) as ArrayRef, Arc::new(tos.finish())],
+          )
+          .map_err(internal)?;
+          let batch_bytes = batch.get_array_memory_size();
+          let batch_rows = batch.num_rows();
+          *committed_bytes = committed_bytes.saturating_add(batch_bytes);
+          check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
+          base_rows += batch_rows;
+          base_bytes += batch_bytes;
+          batches.push(batch);
+        }
+        if base_rows > 0 {
+          owner_stores.insert(owner, OwnerLinkStore {
+            base: table_of(self.schema.clone(), batches)?,
+            base_rows,
+            base_bytes,
+            changed: Arc::default(),
+            overlay: None,
+            overlay_bytes: 0,
+          });
+        }
+      }
+      edges.insert(
+        link,
+        Arc::new(LinkStore { empty: empty_table(self.schema.clone())?, owners: owner_stores }),
+      );
+    }
+    Ok(edges)
+  }
+}
+
 /// Loads a projection and its commit positions from one RepeatableRead snapshot of PostgreSQL,
 /// bucketing rows directly into per-owner partitions.
 pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, Failure> {
@@ -342,7 +549,7 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(parts));
         let schema = quote(&req.schema);
         let (mut kinds, mut classified, mut types) = (HashMap::new(), HashSet::new(), HashMap::new());
-        let (mut objects, mut edge_count, mut bytes) = (0usize, 0usize, 0usize);
+        let (mut objects, mut bytes) = (0usize, 0usize);
 
         for def in &req.types {
           let table = object_schema(def);
@@ -350,48 +557,15 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name];
           let rows = tx.query_raw(sql.as_str(), params).await?;
           pin_mut!(rows);
-          let mut by_owner: HashMap<String, (ObjectBuilder, Vec<RecordBatch>, usize, usize)> = HashMap::new();
+          let mut acc = ObjectLoadAccumulator::new(def, table.clone());
           while let Some(row) = rows.try_next().await? {
             let owner: &str = row.get(0);
             let id: &str = row.get(1);
             let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
-            let entry = by_owner.entry(owner.to_string()).or_insert_with(|| (ObjectBuilder::new(def), Vec::new(), 0, 0));
-            entry.0.push(def, id, &properties, &req.ranks);
-            objects += 1;
-            if entry.0.len == BATCH {
-              let batch = std::mem::replace(&mut entry.0, ObjectBuilder::new(def)).finish(table.clone())?;
-              let batch_bytes = batch.get_array_memory_size();
-              let batch_rows = batch.num_rows();
-              bytes = bytes.saturating_add(batch_bytes);
-              check_budget(bytes, budget)?;
-              entry.2 += batch_rows;
-              entry.3 += batch_bytes;
-              entry.1.push(batch);
-            }
+            acc.push(owner, id, &properties, &req.ranks, &mut bytes, budget)?;
           }
-          let mut owner_stores = HashMap::with_capacity(by_owner.len());
-          for (owner, (builder, mut batches, mut base_rows, mut base_bytes)) in by_owner {
-            if builder.len > 0 {
-              let batch = builder.finish(table.clone())?;
-              let batch_bytes = batch.get_array_memory_size();
-              let batch_rows = batch.num_rows();
-              bytes = bytes.saturating_add(batch_bytes);
-              check_budget(bytes, budget)?;
-              base_rows += batch_rows;
-              base_bytes += batch_bytes;
-              batches.push(batch);
-            }
-            if base_rows > 0 {
-              owner_stores.insert(owner, OwnerTypeStore {
-                base: table_of(table.clone(), batches)?,
-                base_rows,
-                base_bytes,
-                changed: Arc::default(),
-                overlay: None,
-                overlay_bytes: 0,
-              });
-            }
-          }
+          objects += acc.rows;
+          let owner_stores = acc.finish(&mut bytes, budget)?;
           if def.classification.is_some() { classified.insert(def.name.clone()); }
           kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
           types.insert(
@@ -406,74 +580,20 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
         }
 
         let e_schema = edge_schema();
-        let mut by_link: HashMap<String, HashMap<String, (StringBuilder, StringBuilder, Vec<RecordBatch>, usize, usize, usize)>> =
-          HashMap::new();
-        for link in &req.links { by_link.insert(link.clone(), HashMap::new()); }
+        let mut link_acc = LinkLoadAccumulator::new(&req.links, e_schema);
         let sql = format!("SELECT owner, type, from_id, to_id FROM {schema}.links WHERE projection::text=$1");
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection];
         let rows = tx.query_raw(sql.as_str(), params).await?;
         pin_mut!(rows);
         while let Some(row) = rows.try_next().await? {
-          let link: &str = row.get(1);
-          let Some(link_owners) = by_link.get_mut(link) else { continue };
           let owner: &str = row.get(0);
-          let entry = link_owners
-            .entry(owner.to_string())
-            .or_insert_with(|| (StringBuilder::new(), StringBuilder::new(), Vec::new(), 0, 0, 0));
-          entry.0.append_value(row.get::<_, &str>(2));
-          entry.1.append_value(row.get::<_, &str>(3));
-          entry.3 += 1;
-          edge_count += 1;
-          if entry.3 == BATCH {
-            let batch = RecordBatch::try_new(
-              e_schema.clone(),
-              vec![Arc::new(entry.0.finish()) as ArrayRef, Arc::new(entry.1.finish())],
-            )
-            .map_err(internal)?;
-            let batch_bytes = batch.get_array_memory_size();
-            let batch_rows = batch.num_rows();
-            bytes = bytes.saturating_add(batch_bytes);
-            check_budget(bytes, budget)?;
-            entry.4 += batch_rows;
-            entry.5 += batch_bytes;
-            entry.2.push(batch);
-            entry.3 = 0;
-          }
+          let link: &str = row.get(1);
+          let from_id: &str = row.get(2);
+          let to_id: &str = row.get(3);
+          link_acc.push(link, owner, from_id, to_id, &mut bytes, budget)?;
         }
-        let mut edges = HashMap::with_capacity(by_link.len());
-        for (link, link_owners) in by_link {
-          let mut owner_stores = HashMap::with_capacity(link_owners.len());
-          for (owner, (mut froms, mut tos, mut batches, pending, mut base_rows, mut base_bytes)) in link_owners {
-            if pending > 0 {
-              let batch = RecordBatch::try_new(
-                e_schema.clone(),
-                vec![Arc::new(froms.finish()) as ArrayRef, Arc::new(tos.finish())],
-              )
-              .map_err(internal)?;
-              let batch_bytes = batch.get_array_memory_size();
-              let batch_rows = batch.num_rows();
-              bytes = bytes.saturating_add(batch_bytes);
-              check_budget(bytes, budget)?;
-              base_rows += batch_rows;
-              base_bytes += batch_bytes;
-              batches.push(batch);
-            }
-            if base_rows > 0 {
-              owner_stores.insert(owner, OwnerLinkStore {
-                base: table_of(e_schema.clone(), batches)?,
-                base_rows,
-                base_bytes,
-                changed: Arc::default(),
-                overlay: None,
-                overlay_bytes: 0,
-              });
-            }
-          }
-          edges.insert(
-            link,
-            Arc::new(LinkStore { empty: empty_table(e_schema.clone())?, owners: owner_stores }),
-          );
-        }
+        let edge_count = link_acc.edges;
+        let edges = link_acc.finish(&mut bytes, budget)?;
 
         // Each owner's commits become visible in commit order, so the latest one this snapshot sees marks every change it holds.
         let positions = tx

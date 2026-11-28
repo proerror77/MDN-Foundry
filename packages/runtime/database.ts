@@ -76,10 +76,22 @@ function maxLsn(a: string | undefined, b: string | undefined): string | undefine
   return parseLsn(a) >= parseLsn(b) ? a : b;
 }
 
+export type ReadReplicaConsistency = 'strong' | 'causal';
+
 export interface ReadQueryOptions {
-  consistency?: 'causal' | 'strong';
+  /**
+   * Read-replica freshness guarantee:
+   * - `'strong'` (default): obtains the primary's current WAL LSN (`pg_current_wal_lsn()`) before
+   *   routing to `queryPool`, preserving cross-process freshness across Worker and Gateway instances.
+   * - `'causal'`: explicit opt-in that avoids per-read primary LSN probes by tracking in-process
+   *   per-owner write watermarks (plus any caller-supplied `minLsn`).
+   */
+  consistency?: ReadReplicaConsistency;
   minLsn?: string;
 }
+
+const defaultReadReplicaConsistency = (): ReadReplicaConsistency =>
+  process.env.EIGOS_READ_REPLICA_CONSISTENCY === 'causal' ? 'causal' : 'strong';
 
 export class Database {
   readonly pool: pg.Pool;
@@ -101,7 +113,8 @@ export class Database {
   private readonly writeWatermarks = new Map<string, { position: string | null; expiresAt: number }>();
   constructor(connectionString: string, schema = 'eigos', readonly runtimeId = implementationDigest(),
     queryConnectionString?: string, readonly ownerIsolation = process.env.EIGOS_ENFORCE_OWNER_RLS === 'true',
-    readonly sandboxEnabled = developmentSandboxEnabled()) {
+    readonly sandboxEnabled = developmentSandboxEnabled(),
+    readonly readReplicaConsistency: ReadReplicaConsistency = defaultReadReplicaConsistency()) {
     if (!/^eigos(?:_[a-z0-9]+)*$/.test(schema)) throw new Error('Invalid schema');
     this.schema = `"${schema}"`;
     // Each process sizes its own pool (runtime budget 06.3): EIGOS_DB_POOL_MAX, 8 by default.
@@ -341,17 +354,40 @@ export class Database {
       }
     }
   }
+  private async queryPrimaryMetadata<T extends QueryResultRow>(text: string): Promise<pg.QueryResult<T>> {
+    this.queries++;
+    const profiles = activeProfiles(), started = performance.now();
+    try {
+      return await this.pool.query<T>(text);
+    } finally {
+      chargeProfiles(profiles, 'statements', 1);
+      chargeProfiles(profiles, 'durationMs', performance.now() - started);
+    }
+  }
   private async getStorageIdentityId(): Promise<string> {
     if (this.storageIdentityId) return this.storageIdentityId;
     if (!this.storageIdentityPending) {
       this.storageIdentityPending = (async () => {
-        const row = (await this.query<{ id: string }>(`SELECT id::text AS id FROM ${this.schema}.storage_identity WHERE singleton=true`)).rows[0];
+        const row = (await this.queryPrimaryMetadata<{ id: string }>(`SELECT id::text AS id FROM ${this.schema}.storage_identity WHERE singleton=true`)).rows[0];
         if (!row?.id) throw new Error('Storage identity is unavailable');
         this.storageIdentityId = row.id;
         return row.id;
       })().finally(() => { this.storageIdentityPending = undefined; });
     }
     return this.storageIdentityPending;
+  }
+  private async getPrimaryFreshness(): Promise<{ id: string; position: string }> {
+    if (this.storageIdentityId) {
+      const row = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0];
+      if (!row?.position) throw new Error('Storage identity is unavailable');
+      return { id: this.storageIdentityId, position: row.position };
+    }
+    const row = (await this.queryPrimaryMetadata<{ id: string; position: string }>(
+      `SELECT id::text AS id, pg_current_wal_lsn()::text AS position FROM ${this.schema}.storage_identity WHERE singleton=true`,
+    )).rows[0];
+    if (!row?.id || !row?.position) throw new Error('Storage identity is unavailable');
+    this.storageIdentityId = row.id;
+    return row;
   }
   async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
@@ -409,17 +445,28 @@ export class Database {
         const now = Date.now();
         const identityFresh = Boolean(verified && verified.id === authority.id && now - verified.verifiedAt < REPLICA_IDENTITY_TTL_MS);
         if (authority.position) {
-          const replica = (await connection.query<{ id: string; current: boolean }>(
-            `SELECT id::text AS id, NOT pg_is_in_recovery() OR pg_last_wal_replay_lsn()>=$1::pg_lsn AS current FROM ${this.schema}.storage_identity`,
-            [authority.position],
-          )).rows[0];
-          if (replica?.id !== authority.id || !replica.current) {
-            const fallback = replica?.id !== authority.id ? 'identity_mismatch' : 'replica_lag';
-            if (replica?.id !== authority.id) this.verifiedReplicaClients.delete(connection);
-            await connection.query('ROLLBACK');
-            return { fallback };
+          if (identityFresh) {
+            const replica = (await connection.query<{ current: boolean }>(
+              `SELECT NOT pg_is_in_recovery() OR pg_last_wal_replay_lsn()>=$1::pg_lsn AS current`,
+              [authority.position],
+            )).rows[0];
+            if (!replica?.current) {
+              await connection.query('ROLLBACK');
+              return { fallback: 'replica_lag' };
+            }
+          } else {
+            const replica = (await connection.query<{ id: string; current: boolean }>(
+              `SELECT id::text AS id, NOT pg_is_in_recovery() OR pg_last_wal_replay_lsn()>=$1::pg_lsn AS current FROM ${this.schema}.storage_identity`,
+              [authority.position],
+            )).rows[0];
+            if (replica?.id !== authority.id || !replica.current) {
+              const fallback = replica?.id !== authority.id ? 'identity_mismatch' : 'replica_lag';
+              if (replica?.id !== authority.id) this.verifiedReplicaClients.delete(connection);
+              await connection.query('ROLLBACK');
+              return { fallback };
+            }
+            this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
           }
-          this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
         } else if (!identityFresh) {
           const replica = (await connection.query<{ id: string }>(
             `SELECT id::text AS id FROM ${this.schema}.storage_identity`,
@@ -442,24 +489,35 @@ export class Database {
   }
   async readQuery<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool, options?: ReadQueryOptions) {
     if (!this.queryPool || client !== this.pool) return this.query<T>(text, values, client);
-    if (options?.consistency === 'strong') {
-      return (await this.readTransaction<T>(this.pool, text, values)).result!;
-    }
-    const expectedId = await this.getStorageIdentityId();
+    const consistency = options?.consistency ?? this.readReplicaConsistency;
     const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
-    const now = Date.now();
-    const ownerEntry = owner ? this.readActiveWatermark(owner, now) : undefined;
-    const globalEntry = this.readActiveWatermark(GLOBAL_WATERMARK_KEY, now);
-    let requiredLsn = options?.minLsn;
-    if ((ownerEntry && ownerEntry.position === null) || (globalEntry && globalEntry.position === null)) {
-      const current = (await this.query<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0]?.position;
-      if (current) {
-        if (ownerEntry && ownerEntry.position === null && owner) this.resolvePendingWatermark(owner, ownerEntry, current);
-        if (globalEntry && globalEntry.position === null) this.resolvePendingWatermark(GLOBAL_WATERMARK_KEY, globalEntry, current);
-        requiredLsn = maxLsn(requiredLsn, current);
+    let expectedId: string;
+    let requiredLsn: string | undefined = options?.minLsn;
+
+    if (consistency === 'strong') {
+      // Default cross-process freshness barrier: read primary's current WAL LSN so writes committed by
+      // other processes (e.g. Worker -> Gateway) are always observed or safely fall back to primary.
+      const primary = await this.getPrimaryFreshness();
+      expectedId = primary.id;
+      requiredLsn = maxLsn(primary.position, requiredLsn);
+    } else {
+      // Explicit opt-in causal mode: avoids per-read primary LSN probes using cached storage_identity
+      // plus bounded in-process per-owner write watermarks (and any caller-supplied minLsn).
+      expectedId = await this.getStorageIdentityId();
+      const now = Date.now();
+      const ownerEntry = owner ? this.readActiveWatermark(owner, now) : undefined;
+      const globalEntry = this.readActiveWatermark(GLOBAL_WATERMARK_KEY, now);
+      if ((ownerEntry && ownerEntry.position === null) || (globalEntry && globalEntry.position === null)) {
+        const current = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0]?.position;
+        if (current) {
+          if (ownerEntry && ownerEntry.position === null && owner) this.resolvePendingWatermark(owner, ownerEntry, current);
+          if (globalEntry && globalEntry.position === null) this.resolvePendingWatermark(GLOBAL_WATERMARK_KEY, globalEntry, current);
+          requiredLsn = maxLsn(requiredLsn, current);
+        }
       }
+      requiredLsn = maxLsn(requiredLsn, maxLsn(ownerEntry?.position ?? undefined, globalEntry?.position ?? undefined));
     }
-    requiredLsn = maxLsn(requiredLsn, maxLsn(ownerEntry?.position ?? undefined, globalEntry?.position ?? undefined));
+
     let fallbackReason: 'identity_mismatch' | 'replica_lag' | 'replica_error' = 'replica_error';
     try {
       const attempt = await this.readTransaction<T>(this.queryPool, text, values, { id: expectedId, position: requiredLsn });

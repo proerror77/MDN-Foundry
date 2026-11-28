@@ -76,7 +76,7 @@ export class ActionSourceWebhooks {
     }
     const response = await this.sources.egress.send(definition.source, binding,
       { method: definition.method, path: definition.path, body }, {
-        mode: 'effect', signal, idempotencyKey: id, classification: delivery.classification, authorize: check,
+        mode: 'effect', owner: access.principal.owner, signal, idempotencyKey: id, classification: delivery.classification, authorize: check,
         secret: name => {
           if (!this.sources.secrets) throw new PermissionDenied('Source credential is unavailable');
           return this.sources.secrets.get(name);

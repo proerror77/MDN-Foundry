@@ -12,8 +12,9 @@ import {
   withConsistentSnapshot,
 } from '../packages/runtime/online-partition.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { Database } from '../packages/runtime/database.js';
 import { Objects } from '../packages/runtime/objects.js';
-import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { fixture } from './platform-fixture.js';
 
 test('online-partition rejects tables whose unique constraints or unique indexes omit the partition key', async () => {
@@ -386,6 +387,258 @@ test('online-partition supports exported consistent snapshot backfill via withCo
 
     const cut = await cutoverShadow(f.db, plan);
     assert.equal(cut.status, 'cutover');
+  } finally {
+    await f.close();
+  }
+});
+
+test('online-partition enforces RLS on child partitions and never grants direct child-partition access to runtime roles', async () => {
+  const f = await fixture();
+  const role = 'eigos_part_rls_' + f.schema.slice(-24);
+  let rlsDb: Database | undefined;
+  try {
+    const s = f.db.schema;
+    const projection = f.model.projection;
+
+    await f.db.query(`
+      CREATE ROLE "${role}" LOGIN PASSWORD 'synthetic-only';
+      GRANT USAGE ON SCHEMA ${s} TO "${role}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${s} TO "${role}";
+      GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${s} TO "${role}";
+    `);
+    await installOwnerIsolation(f.db);
+
+    for (const owner of ['owner-alpha', 'owner-beta', 'owner-gamma']) {
+      for (let i = 0; i < 4; i++) {
+        const id = `rls-${owner}-${i}`;
+        await f.db.query(
+          `INSERT INTO ${s}.objects(projection, owner, type, id, revision, properties)
+           VALUES ($1, $2, 'TestRecord', $3, 1, $4::jsonb)`,
+          [projection, owner, id, JSON.stringify({ id, name: `Secret ${owner} #${i}` })],
+        );
+      }
+    }
+
+    const plan = { table: 'objects', partitionKey: 'owner', partitions: 4 };
+    const created = await createShadowHashPartitions(f.db, plan);
+    await installChangeCapture(f.db, plan);
+    for (;;) {
+      const chunk = await backfillChunk(f.db, { ...plan, chunkSize: 10 });
+      if (chunk.done) break;
+    }
+    await replayChanges(f.db, plan);
+
+    const roleUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    roleUrl.username = role;
+    const rls = new Database(roleUrl.href, f.schema, f.db.runtimeId, undefined, true);
+    rlsDb = rls;
+
+    // 1. Before cutover: runtime role MUST be denied direct access to every shadow child partition!
+    for (const part of created.partitions) {
+      await assert.rejects(
+        rls.query(`SELECT owner, id FROM ${s}."${part}"`),
+        (err: { code?: string }) => err.code === '42501',
+        `Restricted role must not have direct SELECT on child partition ${part}`,
+      );
+    }
+
+    // 2. Cutover and verify parent RLS + assertOwnerIsolation pass seamlessly.
+    const cut = await cutoverShadow(f.db, plan);
+    assert.equal(cut.status, 'cutover');
+    await assertOwnerIsolation(rls);
+
+    // Querying parent `objects` as owner-alpha returns ONLY owner-alpha's 4 rows.
+    const parentAlpha = await rls.withOwner('owner-alpha', () =>
+      rls.query<{ owner: string; id: string }>(`SELECT owner, id FROM ${s}.objects WHERE projection = $1 ORDER BY id`, [projection]),
+    );
+    assert.equal(parentAlpha.rows.length, 4);
+    assert(parentAlpha.rows.every(r => r.owner === 'owner-alpha'));
+
+    // Querying parent `objects` without an owner context returns 0 rows.
+    const parentNone = await rls.query<{ owner: string }>(`SELECT owner FROM ${s}.objects WHERE projection = $1`, [projection]);
+    assert.equal(parentNone.rows.length, 0);
+
+    // Direct child queries are still permission-denied after cutover.
+    for (const part of created.partitions) {
+      await assert.rejects(
+        rls.withOwner('owner-alpha', () => rls.query(`SELECT owner, id FROM ${s}."${part}"`)),
+        (err: { code?: string }) => err.code === '42501',
+        `Restricted role must not have direct access to child partition ${part} after cutover`,
+      );
+    }
+
+    // 3. Defense-in-depth: even if an admin later runs broad GRANT ALL TABLES IN SCHEMA to the runtime role,
+    // child partitions STILL have RLS + restrictive policies installed and NEVER leak other owners' rows!
+    await f.db.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${s} TO "${role}"`);
+
+    const childRowsWithoutOwner: string[] = [];
+    const childAlphaRows: Array<{ owner: string; id: string }> = [];
+    for (const part of created.partitions) {
+      const noOwnerRes = await rls.query<{ owner: string }>(`SELECT owner FROM ${s}."${part}"`);
+      for (const r of noOwnerRes.rows) childRowsWithoutOwner.push(r.owner);
+
+      const alphaRes = await rls.withOwner('owner-alpha', () =>
+        rls.query<{ owner: string; id: string }>(`SELECT owner, id FROM ${s}."${part}"`),
+      );
+      for (const r of alphaRes.rows) childAlphaRows.push(r);
+
+      // Cross-owner UPDATE / DELETE through child partition must affect 0 rows.
+      const crossDel = await rls.withOwner('owner-alpha', () =>
+        rls.query(`DELETE FROM ${s}."${part}" WHERE owner = 'owner-beta'`),
+      );
+      assert.equal(crossDel.rowCount, 0);
+    }
+    assert.equal(childRowsWithoutOwner.length, 0, 'Direct child query without eigos.owner must return 0 rows');
+    assert.equal(childAlphaRows.length, 4, 'Direct child queries with owner-alpha must see only owner-alpha rows');
+    assert(childAlphaRows.every(r => r.owner === 'owner-alpha'), 'Child RLS must never leak another owner');
+
+    // Cross-owner INSERT directly into the child partition matching owner-beta must fail RLS WITH CHECK (42501).
+    const betaPart = (await f.db.query<{ part: string }>(
+      `SELECT tableoid::regclass::text AS part FROM ${s}.objects WHERE owner = 'owner-beta' LIMIT 1`,
+    )).rows[0]!.part;
+    await assert.rejects(
+      rls.withOwner('owner-alpha', () =>
+        rls.query(
+          `INSERT INTO ${betaPart}(projection, owner, type, id, revision, properties)
+           VALUES ($1, 'owner-beta', 'TestRecord', 'forged', 1, '{"id":"forged","name":"Forged"}'::jsonb)`,
+          [projection],
+        ),
+      ),
+      (err: { code?: string }) => err.code === '42501',
+    );
+  } finally {
+    await rlsDb?.close();
+    await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE IF EXISTS "${role}"`).catch(() => {});
+    await f.close();
+  }
+});
+
+test('online-partition preserves GENERATED ALWAYS AS IDENTITY values and sequence monotonicity on change_commits across backfill, snapshot, replay, cutover, and rollback', async () => {
+  const f = await fixture();
+  try {
+    const s = f.db.schema;
+
+    // Seed real `change_commits` rows (commit_seq bigint GENERATED ALWAYS AS IDENTITY, PK (owner, xact)).
+    const initialOwners = ['owner-a', 'owner-b', 'owner-c'];
+    for (let round = 0; round < 3; round++) {
+      for (const owner of initialOwners) {
+        await f.db.transaction(async client => {
+          await client.query(`INSERT INTO ${s}.change_commits(owner, xact) VALUES ($1, pg_current_xact_id())`, [owner]);
+        });
+      }
+    }
+
+    const beforeRows = (await f.db.query<{ owner: string; xact: string; commit_seq: string }>(
+      `SELECT owner, xact::text, commit_seq::text FROM ${s}.change_commits ORDER BY commit_seq ASC`,
+    )).rows;
+    assert.equal(beforeRows.length, 9);
+
+    const plan = { table: 'change_commits', partitionKey: 'owner', partitions: 4 };
+    await createShadowHashPartitions(f.db, plan);
+    await installChangeCapture(f.db, plan);
+
+    // Single-transaction chunked backfill with concurrent insert/update/delete on GENERATED ALWAYS AS IDENTITY table.
+    let chunks = 0;
+    let mutated = false;
+    for (;;) {
+      const res = await backfillChunk(f.db, { ...plan, chunkSize: 4 });
+      chunks++;
+      if (chunks === 1 && !mutated) {
+        mutated = true;
+        // Insert new row during backfill.
+        await f.db.transaction(async client => {
+          await client.query(`INSERT INTO ${s}.change_commits(owner, xact) VALUES ('owner-0-early', pg_current_xact_id())`);
+        });
+        // Update timestamp on an already-copied row (exercises ON CONFLICT DO UPDATE with GENERATED ALWAYS AS IDENTITY).
+        await f.db.query(
+          `UPDATE ${s}.change_commits SET committed_at = committed_at + interval '1 second'
+           WHERE owner = $1 AND xact = $2::xid8`,
+          [beforeRows[0]!.owner, beforeRows[0]!.xact],
+        );
+        // Delete one row to exercise replay DELETE.
+        await f.db.query(
+          `DELETE FROM ${s}.change_commits WHERE owner = $1 AND xact = $2::xid8`,
+          [beforeRows[1]!.owner, beforeRows[1]!.xact],
+        );
+      }
+      if (res.done) break;
+    }
+
+    const rep = await replayChanges(f.db, plan);
+    assert(rep.processedEvents >= 3);
+    assert.equal(rep.deleted, 1);
+
+    const rec = await reconcileShadow(f.db, plan);
+    assert.equal(rec.matched, true, JSON.stringify(rec));
+
+    // Verify exact commit_seq numbers were preserved (not renumbered!).
+    const srcSeqs = (await f.db.query<{ owner: string; xact: string; commit_seq: string }>(
+      `SELECT owner, xact::text, commit_seq::text FROM ${s}.change_commits ORDER BY owner, xact`,
+    )).rows;
+    const shdSeqs = (await f.db.query<{ owner: string; xact: string; commit_seq: string }>(
+      `SELECT owner, xact::text, commit_seq::text FROM ${s}.change_commits_shadow ORDER BY owner, xact`,
+    )).rows;
+    assert.deepEqual(shdSeqs, srcSeqs);
+    const maxSeqBeforeCutover = Math.max(...srcSeqs.map(r => Number(r.commit_seq)));
+
+    // Cutover to partitioned `change_commits` and verify post-cutover inserts advance commit_seq monotonically!
+    const cut = await cutoverShadow(f.db, plan);
+    assert.equal(cut.status, 'cutover');
+
+    const postCutoverSeq = await f.db.transaction(async client => {
+      const r = await client.query<{ commit_seq: string }>(
+        `INSERT INTO ${s}.change_commits(owner, xact) VALUES ('owner-a', pg_current_xact_id()) RETURNING commit_seq::text`,
+      );
+      return Number(r.rows[0]!.commit_seq);
+    });
+    assert(
+      postCutoverSeq > maxSeqBeforeCutover,
+      `Expected post-cutover commit_seq (${postCutoverSeq}) > max pre-cutover (${maxSeqBeforeCutover})`,
+    );
+
+    // Reverse sync + rollback preserves post-cutover identity value and keeps legacy sequence monotonic!
+    const rev = await syncReverseChanges(f.db, plan);
+    assert(rev.processedEvents >= 1);
+    const rolled = await rollbackCutover(f.db, plan);
+    assert.equal(rolled.status, 'rolled_back');
+
+    const postRollbackSeq = await f.db.transaction(async client => {
+      const r = await client.query<{ commit_seq: string }>(
+        `INSERT INTO ${s}.change_commits(owner, xact) VALUES ('owner-a', pg_current_xact_id()) RETURNING commit_seq::text`,
+      );
+      return Number(r.rows[0]!.commit_seq);
+    });
+    assert(
+      postRollbackSeq > postCutoverSeq,
+      `Expected post-rollback commit_seq (${postRollbackSeq}) > post-cutover (${postCutoverSeq})`,
+    );
+
+    // Also verify exported consistent snapshot backfill path on a table with GENERATED ALWAYS AS IDENTITY!
+    await f.db.query(`
+      CREATE TABLE ${s}.identity_snap (
+        owner text NOT NULL,
+        id bigint GENERATED ALWAYS AS IDENTITY,
+        label text NOT NULL,
+        PRIMARY KEY (owner, id)
+      )
+    `);
+    for (let i = 0; i < 10; i++) {
+      await f.db.query(`INSERT INTO ${s}.identity_snap(owner, label) VALUES ($1, $2)`, [`owner-${i % 3}`, `row-${i}`]);
+    }
+    const snapPlan = { table: 'identity_snap', partitionKey: 'owner', partitions: 4 };
+    await createShadowHashPartitions(f.db, snapPlan);
+    await installChangeCapture(f.db, snapPlan);
+    await withConsistentSnapshot(f.db, async snapshotId => {
+      await f.db.query(`INSERT INTO ${s}.identity_snap(owner, label) VALUES ('owner-0', 'after-snap')`);
+      for (;;) {
+        const res = await backfillChunk(f.db, { ...snapPlan, chunkSize: 3, snapshotId });
+        if (res.done) break;
+      }
+    });
+    await replayChanges(f.db, snapPlan);
+    const snapRec = await reconcileShadow(f.db, snapPlan);
+    assert.equal(snapRec.matched, true, JSON.stringify(snapRec));
+    assert.equal(snapRec.sourceRows, 11);
   } finally {
     await f.close();
   }

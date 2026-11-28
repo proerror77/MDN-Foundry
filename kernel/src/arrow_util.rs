@@ -58,12 +58,18 @@ enum ValueBuilder {
   Strings(ListBuilder<StringBuilder>),
 }
 
+/// Conservative lower-bound overhead (bytes) for an active per-owner builder before flushing to a RecordBatch.
+/// Strictly smaller than Arrow's minimum 64-byte-aligned 2-column batch allocation (256 bytes), while
+/// ensuring many small owners still count toward `EIGOS_KERNEL_MAX_BYTES` during streaming loads.
+pub const BUILDER_BASE_OVERHEAD: usize = 128;
+
 pub struct ObjectBuilder {
   id: StringBuilder,
   key: StringBuilder,
   values: Vec<ValueBuilder>,
   label: Option<(Int64Builder, ListBuilder<StringBuilder>)>,
   pub len: usize,
+  pub estimated_bytes: usize,
 }
 
 impl ObjectBuilder {
@@ -81,37 +87,65 @@ impl ObjectBuilder {
       values,
       label: def.classification.is_some().then(|| (Int64Builder::new(), ListBuilder::new(StringBuilder::new()))),
       len: 0,
+      estimated_bytes: 0,
     }
   }
 
-  pub fn push(&mut self, def: &TypeDef, id: &str, properties: &Value, ranks: &HashMap<String, i64>) {
+  /// Appends one row and returns the incremental estimated Arrow payload bytes added by this row.
+  pub fn push(&mut self, def: &TypeDef, id: &str, properties: &Value, ranks: &HashMap<String, i64>) -> usize {
+    let key = ref_key(&def.name, id);
+    let mut row_bytes = 8usize.saturating_add(id.len()).saturating_add(key.len());
     self.id.append_value(id);
-    self.key.append_value(ref_key(&def.name, id));
+    self.key.append_value(&key);
     for (builder, c) in self.values.iter_mut().zip(&def.columns) {
       let value = properties.get(&c.name);
       // The published schema validated stored values, so a value of another kind cannot occur; it reads as null.
       match builder {
-        ValueBuilder::String(b) => b.append_option(value.and_then(Value::as_str)),
-        ValueBuilder::Integer(b) => b.append_option(value.and_then(Value::as_i64)),
-        ValueBuilder::Number(b) => b.append_option(value.and_then(Value::as_f64)),
-        ValueBuilder::Boolean(b) => b.append_option(value.and_then(Value::as_bool)),
-        ValueBuilder::Strings(b) => match value.and_then(Value::as_array) {
-          Some(items) => {
-            for item in items { b.values().append_option(item.as_str()); }
-            b.append(true);
+        ValueBuilder::String(b) => {
+          let s = value.and_then(Value::as_str);
+          row_bytes = row_bytes.saturating_add(4).saturating_add(s.map_or(0, str::len));
+          b.append_option(s);
+        }
+        ValueBuilder::Integer(b) => {
+          row_bytes = row_bytes.saturating_add(8);
+          b.append_option(value.and_then(Value::as_i64));
+        }
+        ValueBuilder::Number(b) => {
+          row_bytes = row_bytes.saturating_add(8);
+          b.append_option(value.and_then(Value::as_f64));
+        }
+        ValueBuilder::Boolean(b) => {
+          row_bytes = row_bytes.saturating_add(1);
+          b.append_option(value.and_then(Value::as_bool));
+        }
+        ValueBuilder::Strings(b) => {
+          row_bytes = row_bytes.saturating_add(4);
+          match value.and_then(Value::as_array) {
+            Some(items) => {
+              for item in items {
+                let s = item.as_str();
+                row_bytes = row_bytes.saturating_add(4).saturating_add(s.map_or(0, str::len));
+                b.values().append_option(s);
+              }
+              b.append(true);
+            }
+            None => b.append(false),
           }
-          None => b.append(false),
-        },
+        }
       }
     }
     if let (Some((rank, compartments)), Some(name)) = (self.label.as_mut(), def.classification.as_deref()) {
       // A row classification is `{sensitivity, compartments}`; a missing one adds nothing to the observed label.
       let label = properties.get(name).filter(|v| !v.is_null());
+      row_bytes = row_bytes.saturating_add(12);
       rank.append_option(label.and_then(|l| l.get("sensitivity")).and_then(Value::as_str).and_then(|s| ranks.get(s).copied()));
       match label {
         Some(l) => {
           if let Some(items) = l.get("compartments").and_then(Value::as_array) {
-            for tag in items.iter().filter_map(Value::as_str) { compartments.values().append_value(tag); }
+            for tag in items.iter().filter_map(Value::as_str) {
+              row_bytes = row_bytes.saturating_add(4).saturating_add(tag.len());
+              compartments.values().append_value(tag);
+            }
           }
           compartments.append(true);
         }
@@ -119,6 +153,8 @@ impl ObjectBuilder {
       }
     }
     self.len += 1;
+    self.estimated_bytes = self.estimated_bytes.saturating_add(row_bytes);
+    row_bytes
   }
 
   pub fn finish(mut self, schema: SchemaRef) -> Result<RecordBatch, Failure> {

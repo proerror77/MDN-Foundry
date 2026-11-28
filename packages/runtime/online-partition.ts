@@ -458,36 +458,43 @@ export async function createShadowHashPartitions(
       copiedIndexes.push(shadowIdxName);
     }
 
-    // Copy RLS settings and policies.
+    // Copy RLS settings and policies onto BOTH the shadow parent and every child partition.
+    // Parent RLS does not protect direct queries against child partitions, so installing RLS
+    // on every child ensures defense-in-depth even if broad schema grants are issued later.
     const copiedPolicies: string[] = [];
-    if (meta.relrowsecurity) {
-      await client.query(`ALTER TABLE ${s}.${q(plan.shadowTable)} ENABLE ROW LEVEL SECURITY`);
-    }
-    if (meta.relforcerowsecurity) {
-      await client.query(`ALTER TABLE ${s}.${q(plan.shadowTable)} FORCE ROW LEVEL SECURITY`);
+    const rlsTargets = [plan.shadowTable, ...partitions];
+    for (const target of rlsTargets) {
+      if (meta.relrowsecurity) {
+        await client.query(`ALTER TABLE ${s}.${q(target)} ENABLE ROW LEVEL SECURITY`);
+      }
+      if (meta.relforcerowsecurity) {
+        await client.query(`ALTER TABLE ${s}.${q(target)} FORCE ROW LEVEL SECURITY`);
+      }
+      for (const pol of meta.policies) {
+        const kind = pol.polpermissive ? 'PERMISSIVE' : 'RESTRICTIVE';
+        const cmd = policyCommandSql(pol.polcmd);
+        const roles = pol.roles.length ? pol.roles.map(q).join(', ') : 'PUBLIC';
+        const usingSql = pol.using_expr ? ` USING (${pol.using_expr})` : '';
+        const checkSql = pol.check_expr ? ` WITH CHECK (${pol.check_expr})` : '';
+        await client.query(
+          `CREATE POLICY ${q(pol.polname)} ON ${s}.${q(target)} AS ${kind} FOR ${cmd} TO ${roles}${usingSql}${checkSql}`,
+        );
+      }
     }
     for (const pol of meta.policies) {
-      const kind = pol.polpermissive ? 'PERMISSIVE' : 'RESTRICTIVE';
-      const cmd = policyCommandSql(pol.polcmd);
-      const roles = pol.roles.length ? pol.roles.map(q).join(', ') : 'PUBLIC';
-      const usingSql = pol.using_expr ? ` USING (${pol.using_expr})` : '';
-      const checkSql = pol.check_expr ? ` WITH CHECK (${pol.check_expr})` : '';
-      await client.query(
-        `CREATE POLICY ${q(pol.polname)} ON ${s}.${q(plan.shadowTable)} AS ${kind} FOR ${cmd} TO ${roles}${usingSql}${checkSql}`,
-      );
       copiedPolicies.push(pol.polname);
     }
 
-    // Copy table privileges onto shadow parent (and child partitions for visibility parity).
+    // Copy table privileges onto the shadow parent ONLY.
+    // PostgreSQL enforces table privileges on the partitioned parent when routing queries through it;
+    // never granting direct privileges on child partitions prevents non-owner roles from querying
+    // child partitions directly to bypass parent-table RLS.
     const currentUser = (await client.query<{ current_user: string }>('SELECT current_user')).rows[0]?.current_user;
     for (const grant of meta.grants) {
       if (grant.grantee === currentUser) continue;
       const granteeSql = grant.grantee === 'PUBLIC' ? 'PUBLIC' : q(grant.grantee);
       const optionSql = grant.is_grantable === 'YES' ? ' WITH GRANT OPTION' : '';
       await client.query(`GRANT ${grant.privilege_type} ON ${s}.${q(plan.shadowTable)} TO ${granteeSql}${optionSql}`);
-      for (const part of partitions) {
-        await client.query(`GRANT ${grant.privilege_type} ON ${s}.${q(part)} TO ${granteeSql}${optionSql}`);
-      }
     }
 
     // Persist migration metadata and progress tracking table.
@@ -737,6 +744,7 @@ export async function backfillChunk(
     const pkCols = meta.primaryKeyColumns;
     const writeCols = meta.writableColumns;
     const writeColList = writeCols.map(c => q(c.attname)).join(', ');
+    const overridingSql = writeCols.some(c => c.attidentity === 'a') ? ' OVERRIDING SYSTEM VALUE' : '';
     const pkColList = pkCols.map(c => q(c.attname)).join(', ');
     const pkOrderAsc = pkCols.map(c => `${q(c.attname)} ASC`).join(', ');
     const pkOrderDesc = pkCols.map(c => `${q(c.attname)} DESC`).join(', ');
@@ -789,7 +797,7 @@ export async function backfillChunk(
       if (scanned > 0) {
         const ins = await client.query<{ copied: number }>(
           `WITH inserted AS (
-             INSERT INTO ${s}.${q(plan.shadowTable)} (${writeColList})
+             INSERT INTO ${s}.${q(plan.shadowTable)} (${writeColList})${overridingSql}
              SELECT ${writeColList}
              FROM pg_catalog.jsonb_populate_recordset(NULL::${s}.${q(plan.shadowTable)}, $1::jsonb)
              ON CONFLICT (${pkColList}) DO NOTHING
@@ -850,6 +858,7 @@ export async function backfillChunk(
     const pkCols = meta.primaryKeyColumns;
     const writeCols = meta.writableColumns;
     const writeColList = writeCols.map(c => q(c.attname)).join(', ');
+    const overridingSql = writeCols.some(c => c.attidentity === 'a') ? ' OVERRIDING SYSTEM VALUE' : '';
     const pkColList = pkCols.map(c => q(c.attname)).join(', ');
     const pkOrderAsc = pkCols.map(c => `${q(c.attname)} ASC`).join(', ');
     const pkOrderDesc = pkCols.map(c => `${q(c.attname)} DESC`).join(', ');
@@ -874,7 +883,7 @@ export async function backfillChunk(
          LIMIT ${limitParam}
        ),
        inserted AS (
-         INSERT INTO ${s}.${q(plan.shadowTable)} (${writeColList})
+         INSERT INTO ${s}.${q(plan.shadowTable)} (${writeColList})${overridingSql}
          SELECT ${writeColList} FROM chunk
          ON CONFLICT (${pkColList}) DO NOTHING
          RETURNING 1
@@ -953,6 +962,8 @@ async function replayBatchInTransaction(
   const writeCols = meta.writableColumns;
   const pkNameSet = new Set(pkCols.map(c => c.attname));
   const nonPkWriteCols = writeCols.filter(c => !pkNameSet.has(c.attname));
+  const nonPkAlwaysIdentityCols = nonPkWriteCols.filter(c => c.attidentity === 'a');
+  const updatableNonPkCols = nonPkWriteCols.filter(c => c.attidentity !== 'a');
 
   const seqs: string[] = [];
   const uniqueMap = new Map<string, Record<string, unknown>>();
@@ -965,16 +976,37 @@ async function replayBatchInTransaction(
     if (!uniqueMap.has(keyTuple)) uniqueMap.set(keyTuple, row.pk);
   }
   const uniquePks = [...uniqueMap.values()];
+  const uniquePksJson = JSON.stringify(uniquePks);
 
   const writeColList = writeCols.map(c => q(c.attname)).join(', ');
+  const overridingSql = writeCols.some(c => c.attidentity === 'a') ? ' OVERRIDING SYSTEM VALUE' : '';
   const selectLiveCols = writeCols.map(c => `s.${q(c.attname)}`).join(', ');
   const pkColList = pkCols.map(c => q(c.attname)).join(', ');
   const joinSource = pkCols.map(c => `s.${q(c.attname)} = k.${q(c.attname)}`).join(' AND ');
   const joinTarget = pkCols.map(c => `t.${q(c.attname)} = k.${q(c.attname)}`).join(' AND ');
   const joinLive = pkCols.map(c => `l.${q(c.attname)} = k.${q(c.attname)}`).join(' AND ');
-  const conflictClause = nonPkWriteCols.length
-    ? `ON CONFLICT (${pkColList}) DO UPDATE SET ${nonPkWriteCols.map(c => `${q(c.attname)} = EXCLUDED.${q(c.attname)}`).join(', ')}`
+  const conflictClause = updatableNonPkCols.length
+    ? `ON CONFLICT (${pkColList}) DO UPDATE SET ${updatableNonPkCols.map(c => `${q(c.attname)} = EXCLUDED.${q(c.attname)}`).join(', ')}`
     : `ON CONFLICT (${pkColList}) DO NOTHING`;
+
+  // PostgreSQL rejects updating GENERATED ALWAYS AS IDENTITY columns to arbitrary values (428C9).
+  // If an always-identity non-PK column diverged (e.g., UPDATE ... SET col = DEFAULT), delete the
+  // stale target row first so the subsequent INSERT ... OVERRIDING SYSTEM VALUE re-inserts it verbatim.
+  if (nonPkAlwaysIdentityCols.length > 0) {
+    const identityDiff = nonPkAlwaysIdentityCols
+      .map(c => `t.${q(c.attname)} IS DISTINCT FROM s.${q(c.attname)}`)
+      .join(' OR ');
+    await client.query(
+      `WITH batch_keys AS (
+         SELECT DISTINCT ${pkColList}
+         FROM pg_catalog.jsonb_populate_recordset(NULL::${schemaSql}.${q(sourceTable)}, $1::jsonb)
+       )
+       DELETE FROM ${schemaSql}.${q(targetTable)} t
+       USING batch_keys k, ${schemaSql}.${q(sourceTable)} s
+       WHERE ${joinTarget} AND ${joinSource} AND (${identityDiff})`,
+      [uniquePksJson],
+    );
+  }
 
   // Single-statement CTE guarantees `live`, `upserted`, and `deleted` share one atomic MVCC snapshot.
   const applyRes = await client.query<{ upserted: number; deleted: number }>(
@@ -988,7 +1020,7 @@ async function replayBatchInTransaction(
        JOIN batch_keys k ON ${joinSource}
      ),
      upserted AS (
-       INSERT INTO ${schemaSql}.${q(targetTable)} (${writeColList})
+       INSERT INTO ${schemaSql}.${q(targetTable)} (${writeColList})${overridingSql}
        SELECT ${writeColList} FROM live
        ${conflictClause}
        RETURNING 1
@@ -1003,7 +1035,7 @@ async function replayBatchInTransaction(
      SELECT
        (SELECT count(*)::int FROM upserted) AS upserted,
        (SELECT count(*)::int FROM deleted) AS deleted`,
-    [JSON.stringify(uniquePks)],
+    [uniquePksJson],
   );
 
   await client.query(
@@ -1450,6 +1482,58 @@ export async function reconcileShadow(
 // --- 6. cutoverShadow, syncReverseChanges & rollbackCutover ---
 
 /**
+ * Advances identity/serial sequences on `targetTable` to at least `max(sourceSequence, max(targetTable.col))`
+ * so inserts after cutover or rollback never collide with copied identity values or regress ordering.
+ */
+async function syncIdentitySequences(
+  client: PoolClient,
+  schemaSql: string,
+  sourceTable: string,
+  targetTable: string,
+  columns: readonly ColumnMeta[],
+) {
+  const sourceRef = `${schemaSql}.${q(sourceTable)}`;
+  const targetRef = `${schemaSql}.${q(targetTable)}`;
+  for (const col of columns) {
+    const hasSeq = col.attidentity === 'a' || col.attidentity === 'd' || Boolean(col.default_expr?.includes('nextval('));
+    if (!hasSeq) continue;
+    const seqRes = await client.query<{ src_seq: string | null; dst_seq: string | null }>(
+      `SELECT pg_catalog.pg_get_serial_sequence($1, $3) AS src_seq,
+              pg_catalog.pg_get_serial_sequence($2, $3) AS dst_seq`,
+      [sourceRef, targetRef, col.attname],
+    );
+    const dstSeq = seqRes.rows[0]?.dst_seq;
+    const srcSeq = seqRes.rows[0]?.src_seq;
+    if (!dstSeq || dstSeq === srcSeq) continue;
+
+    let targetVal: bigint | null = null;
+    const maxRes = await client.query<{ max_val: string | null }>(
+      `SELECT max(${q(col.attname)})::bigint::text AS max_val FROM ${targetRef}`,
+    );
+    if (maxRes.rows[0]?.max_val !== null && maxRes.rows[0]?.max_val !== undefined) {
+      targetVal = BigInt(maxRes.rows[0].max_val);
+    }
+    if (srcSeq) {
+      const lastRes = await client.query<{ last_val: string | null }>(
+        `SELECT ps.last_value::text AS last_val
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_catalog.pg_sequences ps ON ps.schemaname = n.nspname AND ps.sequencename = c.relname
+         WHERE c.oid = $1::regclass`,
+        [srcSeq],
+      );
+      if (lastRes.rows[0]?.last_val !== null && lastRes.rows[0]?.last_val !== undefined) {
+        const srcLast = BigInt(lastRes.rows[0].last_val);
+        if (targetVal === null || srcLast > targetVal) targetVal = srcLast;
+      }
+    }
+    if (targetVal !== null) {
+      await client.query(`SELECT pg_catalog.setval($1::regclass, $2::bigint, true)`, [dstSeq, targetVal.toString()]);
+    }
+  }
+}
+
+/**
  * In PostgreSQL 17, row triggers attached to a partitioned parent table execute on the routed child
  * partition, so `TG_TABLE_NAME` is the child partition name rather than the parent table name.
  * If a schema-local trigger function compares `TG_TABLE_NAME = '<table>'`, widen that predicate to
@@ -1595,6 +1679,9 @@ export async function cutoverShadow(
         );
       }
     }
+
+    // Sync identity/serial sequences on the shadow table before cutover so post-cutover inserts stay monotonic.
+    await syncIdentitySequences(client, s, plan.table, plan.shadowTable, meta.writableColumns);
 
     // Remove forward change-capture trigger from the outgoing table.
     await client.query(`DROP TRIGGER IF EXISTS ${q(plan.captureTrigger)} ON ${s}.${q(plan.table)}`);
@@ -1811,6 +1898,9 @@ export async function rollbackCutover(
         );
       }
     }
+
+    // Sync identity/serial sequences back onto the legacy table so post-rollback inserts stay monotonic.
+    await syncIdentitySequences(client, s, plan.table, plan.legacyTable, meta.writableColumns);
 
     await client.query(`DROP TRIGGER IF EXISTS ${q(plan.reverseCaptureTrigger)} ON ${s}.${q(plan.table)}`);
 

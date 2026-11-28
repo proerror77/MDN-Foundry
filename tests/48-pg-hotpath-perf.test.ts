@@ -136,16 +136,101 @@ test('Database.transaction compresses handshake RTT, preserves lock_timeout and 
   }
 });
 
-test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS, and safely falls back on lagging or mismatched replicas', async () => {
+test('Database.readQuery defaults to strong cross-process freshness and supports explicit causal opt-in with safe replica fallback', async () => {
   const f = await fixture();
   const role = 'eigos_rq_role_' + f.schema.slice(-24);
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
-  const db = new Database(url, f.schema, f.db.runtimeId, url, false);
+  const strongDb = new Database(url, f.schema, f.db.runtimeId, url, false);
+  const prevConsistency = process.env.EIGOS_READ_REPLICA_CONSISTENCY;
+  let causalEnvDb: Database | undefined;
   let rlsDb: Database | undefined;
   try {
     await new Objects(f.db, f.model, f.access).create({ type: 'TestRecord', id: 'seed-1' }, { id: 'seed-1', name: 'Seed' });
 
-    // Track primary pool vs replica pool SQL calls
+    // --- Part A: Default strong cross-process freshness (Worker writes -> Gateway reads on replica) ---
+    assert.equal(strongDb.readReplicaConsistency, 'strong');
+    let strongPrimaryQueries = 0;
+    let strongPrimaryIdentityReads = 0;
+    let strongPrimaryLsnReads = 0;
+    const origStrongPoolQuery = strongDb.pool.query.bind(strongDb.pool);
+    (strongDb.pool as any).query = (...args: any[]) => {
+      const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
+      strongPrimaryQueries++;
+      if (text.includes('storage_identity')) strongPrimaryIdentityReads++;
+      if (text.includes('pg_current_wal_lsn')) strongPrimaryLsnReads++;
+      return (origStrongPoolQuery as any)(...args);
+    };
+
+    // 1. First default readQuery fetches (id, pg_current_wal_lsn) once and caches storage_identity.id
+    const sFirst = await strongDb.readQuery<{ id: string }>(`SELECT id FROM ${strongDb.schema}.objects WHERE projection=$1 AND type='TestRecord'`, [f.model.projection]);
+    assert.deepEqual(sFirst.rows.map(r => r.id), ['seed-1']);
+    assert.equal(strongPrimaryIdentityReads, 1);
+    assert.equal(strongPrimaryLsnReads, 1);
+
+    // 2. Subsequent default readQuery calls query ONLY pg_current_wal_lsn() on primary (no storage_identity table scan!)
+    strongPrimaryQueries = 0;
+    strongPrimaryIdentityReads = 0;
+    strongPrimaryLsnReads = 0;
+    for (let i = 0; i < 3; i++) {
+      const res = await strongDb.readQuery<{ id: string }>(`SELECT id FROM ${strongDb.schema}.objects WHERE projection=$1 AND type='TestRecord'`, [f.model.projection]);
+      assert.equal(res.rows.length, 1);
+    }
+    assert.equal(strongPrimaryIdentityReads, 0, 'Cached storage_identity.id must avoid repeated primary storage_identity table reads');
+    assert.equal(strongPrimaryLsnReads, 3, 'Default strong mode must read primary WAL LSN for cross-process freshness');
+
+    // 3. Separate process (f.db = Worker) commits a write; strongDb (= Gateway, empty local watermarks) sees lagging replica and falls back to primary!
+    await new Objects(f.db, f.model, f.access).create({ type: 'TestRecord', id: 'worker-written-1' }, { id: 'worker-written-1', name: 'Worker Write' });
+    let strongLagFallbacks = 0;
+    const origStrongPrimaryConnect = strongDb.pool.connect.bind(strongDb.pool);
+    (strongDb.pool as any).connect = (...args: any[]) => {
+      if (args.length === 0) strongLagFallbacks++;
+      return (origStrongPrimaryConnect as any)(...args);
+    };
+    const origStrongReplicaConnect = strongDb.queryPool!.connect.bind(strongDb.queryPool!);
+    (strongDb.queryPool as any).connect = async () => {
+      const client = await origStrongReplicaConnect();
+      const origQ = client.query.bind(client);
+      (client as any).query = (...args: any[]) => {
+        const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
+        if (text.includes('pg_last_wal_replay_lsn')) {
+          return Promise.resolve({ rows: [{ id: 'ignored', current: false }], rowCount: 1 });
+        }
+        return (origQ as any)(...args);
+      };
+      const origR = client.release.bind(client);
+      client.release = (...args: any[]) => { client.query = origQ; client.release = origR; return origR(...args); };
+      return client;
+    };
+    try {
+      const crossProcRes = await strongDb.readQuery<{ id: string; ro: string }>(
+        `SELECT id, current_setting('transaction_read_only') AS ro FROM ${strongDb.schema}.objects WHERE projection=$1 AND id='worker-written-1'`,
+        [f.model.projection],
+      );
+      assert.equal(crossProcRes.rows.length, 1);
+      assert.equal(crossProcRes.rows[0]!.ro, 'on');
+      assert.equal(strongLagFallbacks, 1, 'Default strong mode must detect lagging replica after cross-process write and fall back to primary');
+    } finally {
+      (strongDb.pool as any).connect = origStrongPrimaryConnect;
+      (strongDb.queryPool as any).connect = origStrongReplicaConnect;
+    }
+
+    // 4. Per-call explicit opt-in { consistency: 'causal' } on a default strong Database hits ZERO primary queries!
+    strongPrimaryQueries = 0;
+    const optInCausalRes = await strongDb.readQuery<{ id: string }>(
+      `SELECT id FROM ${strongDb.schema}.objects WHERE projection=$1 AND id='worker-written-1'`,
+      [f.model.projection],
+      strongDb.pool,
+      { consistency: 'causal' },
+    );
+    assert.equal(optInCausalRes.rows[0]!.id, 'worker-written-1');
+    assert.equal(strongPrimaryQueries, 0, 'Explicit { consistency: "causal" } must skip primary LSN probe');
+
+    // --- Part B: Explicit EIGOS_READ_REPLICA_CONSISTENCY=causal mode ---
+    process.env.EIGOS_READ_REPLICA_CONSISTENCY = 'causal';
+    causalEnvDb = new Database(url, f.schema, f.db.runtimeId, url, false);
+    assert.equal(causalEnvDb.readReplicaConsistency, 'causal');
+    const db = causalEnvDb;
+
     let primaryPoolQueries = 0;
     let primaryStorageIdentityChecks = 0;
     const origPoolQuery = db.pool.query.bind(db.pool);
@@ -156,33 +241,33 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
       return (origPoolQuery as any)(...args);
     };
 
-    // 1. First readQuery caches storage_identity.id from primary once
-    const firstRead = await db.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND type='TestRecord'`, [f.model.projection]);
-    assert.deepEqual(firstRead.rows.map(r => r.id), ['seed-1']);
+    // 1. First causal readQuery caches storage_identity.id from primary once
+    const firstRead = await db.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND type='TestRecord' ORDER BY id`, [f.model.projection]);
+    assert.deepEqual(firstRead.rows.map(r => r.id), ['seed-1', 'worker-written-1']);
     assert.equal(primaryStorageIdentityChecks, 1);
 
-    // 2. Subsequent readQuery calls hit ZERO primary queries (100% offloaded to replica!)
+    // 2. Subsequent causal readQuery calls hit ZERO primary queries (100% offloaded to replica!)
     primaryPoolQueries = 0;
     for (let i = 0; i < 5; i++) {
       const res = await db.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND type='TestRecord'`, [f.model.projection]);
-      assert.equal(res.rows.length, 1);
+      assert.equal(res.rows.length, 2);
     }
-    assert.equal(primaryPoolQueries, 0, 'Steady-state reads must not query the primary pool');
+    assert.equal(primaryPoolQueries, 0, 'Steady-state causal reads must not query the primary pool');
 
-    // 3. Write transaction captures post-commit LSN in the same COMMIT RTT; readQuery verifies on replica with 0 primary queries
+    // 3. Write transaction captures post-commit LSN in the same COMMIT RTT; causal readQuery verifies on replica with 0 primary queries
     const graph = new Objects(db, f.model, await Access.load(db, principal));
     await graph.create({ type: 'TestRecord', id: 'written-1' }, { id: 'written-1', name: 'Written' });
     primaryPoolQueries = 0;
     let replicaLsnChecks = 0;
     const origQueryConnect = db.queryPool!.connect.bind(db.queryPool!);
-    const wrapReplicaConnect = (overrideReplica?: (sql: string) => { id: string; current?: boolean } | undefined) => {
+    const wrapReplicaConnect = (overrideReplica?: (sql: string) => { id?: string; current?: boolean } | undefined) => {
       (db.queryPool as any).connect = async () => {
         const client = await origQueryConnect();
         const origClientQuery = client.query.bind(client);
         (client as any).query = (...args: any[]) => {
           const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
           if (text.includes('pg_last_wal_replay_lsn')) replicaLsnChecks++;
-          if (overrideReplica && text.includes('storage_identity')) {
+          if (overrideReplica && (text.includes('storage_identity') || text.includes('pg_last_wal_replay_lsn'))) {
             const fake = overrideReplica(text);
             if (fake) return Promise.resolve({ rows: [fake], rowCount: 1 });
           }
@@ -203,7 +288,7 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
         `SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND type='TestRecord' ORDER BY id`,
         [f.model.projection],
       );
-      assert.deepEqual(afterWrite.rows.map(r => r.id), ['seed-1', 'written-1']);
+      assert.deepEqual(afterWrite.rows.map(r => r.id), ['seed-1', 'worker-written-1', 'written-1']);
       assert.equal(primaryPoolQueries, 0, 'Causal watermark check must run on replica without hitting primary');
       assert.equal(replicaLsnChecks, 1, 'First read after write verifies replica WAL replay LSN');
 
@@ -212,7 +297,7 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
         `SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND type='TestRecord' ORDER BY id`,
         [f.model.projection],
       );
-      assert.deepEqual(secondAfterWrite.rows.map(r => r.id), ['seed-1', 'written-1']);
+      assert.deepEqual(secondAfterWrite.rows.map(r => r.id), ['seed-1', 'worker-written-1', 'written-1']);
       assert.equal(replicaLsnChecks, 1, 'Cleared watermark should not trigger redundant LSN checks');
 
       // 4. Simulated lagging replica (current: false) transparently falls back to primary read-only tx
@@ -236,21 +321,35 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
         (db.pool as any).connect = origPrimaryConnect;
       }
 
-      // 5. Simulated storage_identity mismatch falls back to primary
-      wrapReplicaConnect(() => ({ id: '00000000-0000-0000-0000-000000000000', current: true }));
+      // 5. Simulated storage_identity mismatch on a fresh Database falls back to primary
+      const mismatchDb = new Database(url, f.schema, f.db.runtimeId, url, false, undefined, 'causal');
       let mismatchFallbacks = 0;
-      const origPrimaryConnect2 = db.pool.connect.bind(db.pool);
-      (db.pool as any).connect = async () => {
-        mismatchFallbacks++;
-        return origPrimaryConnect2();
+      const origMismatchPrimaryConnect = mismatchDb.pool.connect.bind(mismatchDb.pool);
+      const origMismatchReplicaConnect = mismatchDb.queryPool!.connect.bind(mismatchDb.queryPool!);
+      (mismatchDb.pool as any).connect = (...args: any[]) => {
+        if (args.length === 0) mismatchFallbacks++;
+        return (origMismatchPrimaryConnect as any)(...args);
+      };
+      (mismatchDb.queryPool as any).connect = async () => {
+        const client = await origMismatchReplicaConnect();
+        const origQ = client.query.bind(client);
+        (client as any).query = (...args: any[]) => {
+          const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
+          if (text.includes('storage_identity')) {
+            return Promise.resolve({ rows: [{ id: '00000000-0000-0000-0000-000000000000', current: true }], rowCount: 1 });
+          }
+          return (origQ as any)(...args);
+        };
+        const origR = client.release.bind(client);
+        client.release = (...args: any[]) => { client.query = origQ; client.release = origR; return origR(...args); };
+        return client;
       };
       try {
-        db.recordWriteWatermark('0/1');
-        const res = await db.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND id='seed-1'`, [f.model.projection]);
+        const res = await mismatchDb.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND id='seed-1'`, [f.model.projection]);
         assert.equal(res.rows[0]!.id, 'seed-1');
         assert.equal(mismatchFallbacks, 1, 'Storage identity mismatch must fall back to primary');
       } finally {
-        (db.pool as any).connect = origPrimaryConnect2;
+        await mismatchDb.close();
       }
     } finally {
       (db.queryPool as any).connect = origQueryConnect;
@@ -261,7 +360,7 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
     assert.equal((await db.readQuery<{ v: string }>("SELECT current_setting('transaction_read_only') AS v")).rows[0]!.v, 'on');
     await assert.rejects(db.readQuery(`DELETE FROM ${db.schema}.objects`), /read-only/);
 
-    // Direct non-tx write sets pending watermark, resolved cleanly on next readQuery
+    // Direct non-tx write sets pending watermark, resolved cleanly on next causal readQuery
     await db.query(
       `INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties) VALUES($1,$2,'TestRecord','direct-1',$3)`,
       [f.model.projection, principal.owner, { id: 'direct-1', name: 'Direct' }],
@@ -269,9 +368,11 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
     const afterDirect = await db.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND id='direct-1'`, [f.model.projection]);
     assert.equal(afterDirect.rows[0]!.id, 'direct-1');
 
-    // Explicit strong consistency reads primary read-only
+    // Explicit { consistency: 'strong' } overrides causal env default and checks primary WAL LSN
+    primaryPoolQueries = 0;
     const strongRes = await db.readQuery<{ ro: string }>("SELECT current_setting('transaction_read_only') AS ro", [], db.pool, { consistency: 'strong' });
     assert.equal(strongRes.rows[0]!.ro, 'on');
+    assert.equal(primaryPoolQueries, 1, 'Explicit strong override on causal Database must check primary WAL LSN');
 
     // 7. Per-owner causal isolation under ownerIsolation: Owner A write does not force Owner B replica LSN check
     await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'synthetic-only';
@@ -281,7 +382,7 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
     await installOwnerIsolation(f.db);
     const roleUrl = new URL(url);
     roleUrl.username = role;
-    rlsDb = new Database(roleUrl.href, f.schema, f.db.runtimeId, roleUrl.href, true);
+    rlsDb = new Database(roleUrl.href, f.schema, f.db.runtimeId, roleUrl.href, true, undefined, 'causal');
     await assertOwnerIsolation(rlsDb);
 
     const ownerB = { ...principal, owner: 'owner-b-causal' };
@@ -291,7 +392,7 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
       // Warm replica identity + clear owner B's watermark
       await rlsDb!.readQuery(`SELECT id FROM ${rlsDb!.schema}.objects WHERE projection=$1`, [f.model.projection]);
     });
-    // Now Owner A writes; Owner B's readQuery should NOT trigger pg_last_wal_replay_lsn check!
+    // Now Owner A writes; Owner B's causal readQuery should NOT trigger pg_last_wal_replay_lsn check!
     await rlsDb.withOwner(principal.owner, async () => {
       await new Objects(rlsDb!, f.model, await Access.load(rlsDb!, principal)).create({ type: 'TestRecord', id: 'a-1' }, { id: 'a-1', name: 'A1' });
     });
@@ -333,8 +434,11 @@ test('Database.readQuery uses causal per-owner watermarks, offloads primary QPS,
     assert.equal((await db.readQuery<{ id: string }>(`SELECT id FROM ${db.schema}.objects WHERE projection=$1 AND id='seed-1'`, [f.model.projection])).rows[0]!.id, 'seed-1');
     await assert.rejects(db.readQuery(`DELETE FROM ${db.schema}.objects`), /read-only/);
   } finally {
+    if (prevConsistency === undefined) delete process.env.EIGOS_READ_REPLICA_CONSISTENCY;
+    else process.env.EIGOS_READ_REPLICA_CONSISTENCY = prevConsistency;
     await rlsDb?.close();
-    await db.pool.end().catch(() => {});
+    await causalEnvDb?.pool.end().catch(() => {});
+    await strongDb.close().catch(() => {});
     await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE IF EXISTS "${role}"`).catch(() => {});
     await f.close();
   }

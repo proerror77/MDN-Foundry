@@ -14,11 +14,15 @@ use serde_json::{json, Value};
 use crate::arrow_util::{
   array_value_to_json, batches_to_json_rows, empty_table, table_of, ObjectBuilder,
 };
-use crate::checkpoint::{read_matching_manifest, restore_from_dir, write_checkpoint_files, Manifest, Position, FORMAT};
+use crate::checkpoint::{
+  read_matching_manifest, restore_from_dir, restore_from_dir_with_budget, write_checkpoint_files, Manifest, Position,
+  FORMAT,
+};
 use crate::overlay::Overlay;
 use crate::query::query;
 use crate::store::{
-  check_budget, compact_link_owner, compact_type_owner, LinkStore, OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
+  check_budget, compact_link_owner, compact_type_owner, LinkLoadAccumulator, LinkStore, ObjectLoadAccumulator,
+  OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
 };
 use crate::types::{
   edge_schema, object_schema, scenario_link_schema, strings_schema, ColumnDef, Kind, LoadRequest, MemberSpec, Metric,
@@ -645,4 +649,73 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
   .await
   .unwrap_err();
   assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn incremental_multi_owner_load_and_restore_enforce_memory_budget_before_batch_flush() {
+  let def = sample_def();
+  let schema = object_schema(&def);
+  let ranks = HashMap::from([("PUBLIC".into(), 0)]);
+
+  // 1. Many small owners (< BATCH each): ObjectLoadAccumulator MUST reject mid-stream with 507
+  //    well before finishing all 500 owners * 5 rows (2,500 rows).
+  let mut obj_acc = ObjectLoadAccumulator::new(&def, schema.clone());
+  let mut committed = 0usize;
+  let budget = Some(16 * 1024usize);
+  let payload = json!({ "name": "x".repeat(300), "score": 42 });
+  let mut failed_at = None;
+  'outer_obj: for o in 0..500usize {
+    let owner = format!("tenant-{o:04}");
+    for r in 0..5usize {
+      let id = format!("row-{r}");
+      if let Err(err) = obj_acc.push(&owner, &id, &payload, &ranks, &mut committed, budget) {
+        assert_eq!(err.0, axum::http::StatusCode::INSUFFICIENT_STORAGE);
+        failed_at = Some(obj_acc.rows);
+        break 'outer_obj;
+      }
+    }
+  }
+  let stopped_rows = failed_at.expect("multi-owner object load must abort early on EIGOS_KERNEL_MAX_BYTES");
+  assert!(stopped_rows < 200, "expected mid-stream rejection far before 2500 rows, stopped at {stopped_rows}");
+  assert!(obj_acc.pending_bytes() > 16 * 1024);
+
+  // 2. Many small owners (< BATCH each) on LinkLoadAccumulator MUST also reject mid-stream with 507.
+  let mut link_acc = LinkLoadAccumulator::new(&["Rel".into()], edge_schema());
+  let mut link_committed = 0usize;
+  let mut link_failed_at = None;
+  'outer_link: for o in 0..500usize {
+    let owner = format!("tenant-{o:04}");
+    for r in 0..5usize {
+      let from_id = format!("from-{o:04}-{r:04}-{}", "a".repeat(64));
+      let to_id = format!("to-{o:04}-{r:04}-{}", "b".repeat(64));
+      if let Err(err) = link_acc.push("Rel", &owner, &from_id, &to_id, &mut link_committed, budget) {
+        assert_eq!(err.0, axum::http::StatusCode::INSUFFICIENT_STORAGE);
+        link_failed_at = Some(link_acc.edges);
+        break 'outer_link;
+      }
+    }
+  }
+  let stopped_edges = link_failed_at.expect("multi-owner link load must abort early on EIGOS_KERNEL_MAX_BYTES");
+  assert!(stopped_edges < 200, "expected mid-stream link rejection far before 2500 edges, stopped at {stopped_edges}");
+  assert!(link_acc.pending_bytes() > 16 * 1024);
+
+  // 3. Checkpoint Parquet restore MUST also propagate 507 INSUFFICIENT_STORAGE under a tight budget
+  //    (instead of swallowing budget failure as Ok(None)).
+  let mut owners_data: HashMap<&str, Vec<(&str, Value)>> = HashMap::new();
+  let big_name = "z".repeat(400);
+  let owned_keys: Vec<String> = (0..20).map(|i| format!("o-{i:02}")).collect();
+  for k in &owned_keys {
+    owners_data.insert(k.as_str(), vec![("r1", json!({"name": big_name, "score": 1})), ("r2", json!({"name": big_name, "score": 2}))]);
+  }
+  let snap = build_snapshot(owners_data, HashMap::new());
+  let dir = std::env::temp_dir().join(format!("eigos-kernel-budget-restore-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  write_checkpoint_files(&snap, &dir, vec![], Instant::now()).await.unwrap();
+  let (ckpt_dir, manifest) = read_matching_manifest(&snap.request, &dir).unwrap();
+  let restore_err = match restore_from_dir_with_budget(&snap.request, &ckpt_dir, manifest, Some(1024)).await {
+    Err(err) => err,
+    Ok(_) => panic!("expected restore_from_dir_with_budget to fail with 507 INSUFFICIENT_STORAGE"),
+  };
+  assert_eq!(restore_err.0, axum::http::StatusCode::INSUFFICIENT_STORAGE);
+  let _ = std::fs::remove_dir_all(&dir);
 }

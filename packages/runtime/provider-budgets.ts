@@ -289,6 +289,7 @@ export function classifyProviderFailure(error: unknown, callerSignal?: AbortSign
 
 interface BreakerRecord {
   state: CircuitState;
+  generation: number;
   consecutiveFailures: number;
   samples: Array<{ at: number; failed: boolean }>;
   openedUntil: number;
@@ -356,6 +357,7 @@ const MAX_OWNER_CIRCUITS_PER_PROVIDER = 4096;
 function createBreakerRecord(cfg: CircuitBreakerConfig): BreakerRecord {
   return {
     state: 'closed',
+    generation: 0,
     consecutiveFailures: 0,
     samples: [],
     openedUntil: 0,
@@ -462,6 +464,10 @@ export class ProviderResilience {
     const from = breaker.state;
     if (from === to) return;
     breaker.state = to;
+    breaker.generation += 1;
+    if (from === 'half_open') {
+      breaker.halfOpenInFlight = 0;
+    }
     this.providerMetrics.providerCircuitTransitionsTotal.inc({ provider, scope, from, to });
     if (scope === 'provider') {
       this.providerMetrics.providerCircuitState.set(CIRCUIT_STATE_NUM[to], { provider, scope: 'provider' });
@@ -592,12 +598,14 @@ export class ProviderResilience {
       }
     }
 
-    // All gates admitted: reserve slots atomically.
+    // All gates admitted: reserve slots atomically and capture breaker generations to isolate stale permits.
     bucket.inflight += 1;
     if (mode === 'reconcile') bucket.reconcileInflight += 1;
     if (owner) bucket.ownerInflight.set(owner, (bucket.ownerInflight.get(owner) ?? 0) + 1);
     const providerProbe = providerGate?.mode === 'probe' && providerBreaker !== undefined;
     const ownerProbe = ownerGate?.mode === 'probe' && ownerBreaker !== undefined;
+    const providerGeneration = providerBreaker?.generation;
+    const ownerGeneration = ownerBreaker?.generation;
     if (providerProbe) providerBreaker!.halfOpenInFlight += 1;
     if (ownerProbe) ownerBreaker!.halfOpenInFlight += 1;
     this.providerMetrics.providerInflight.set(bucket.inflight, { provider });
@@ -618,11 +626,13 @@ export class ProviderResilience {
       scope: 'provider' | 'owner',
       breaker: BreakerRecord,
       cfg: CircuitBreakerConfig,
+      permitGeneration: number,
       wasProbe: boolean,
       wasReconcile: boolean,
       at: number,
     ) => {
       if (wasReconcile) return;
+      if (permitGeneration !== breaker.generation) return;
       if (breaker.state === 'half_open' && wasProbe) {
         breaker.halfOpenSuccesses += 1;
         if (breaker.halfOpenSuccesses >= cfg.halfOpenSuccessThreshold) {
@@ -650,7 +660,9 @@ export class ProviderResilience {
       scope: 'provider' | 'owner',
       breaker: BreakerRecord,
       cfg: CircuitBreakerConfig,
+      permitGeneration: number,
       wasProbe: boolean,
+      wasReconcile: boolean,
       failure: { kind: ProviderFailureKind; retryAfterMs?: number },
       at: number,
     ) => {
@@ -659,8 +671,17 @@ export class ProviderResilience {
         : undefined;
       const effectiveCooldown = Math.max(cfg.cooldownMs, clampedRetryAfter ?? 0);
 
+      if (permitGeneration !== breaker.generation) {
+        // Stale probes or outcomes from prior generations must never mutate the current recovery cycle.
+        // Only an in-flight normal call from the immediately preceding closed epoch may extend Retry-After while still open.
+        if (!wasProbe && !wasReconcile && breaker.state === 'open' && permitGeneration + 1 === breaker.generation && clampedRetryAfter !== undefined) {
+          breaker.openedUntil = Math.max(breaker.openedUntil, at + clampedRetryAfter);
+        }
+        return;
+      }
+
       if (breaker.state === 'open') {
-        // Respect a fresher Retry-After even while already open (e.g., concurrent in-flight or reconcile).
+        // Respect a fresher Retry-After even while already open (e.g., reconcile).
         if (clampedRetryAfter !== undefined) {
           breaker.openedUntil = Math.max(breaker.openedUntil, at + clampedRetryAfter);
         }
@@ -714,10 +735,10 @@ export class ProviderResilience {
         recorded = true;
         const at = this.now();
         if (ownerBreaker && rule.ownerCircuitBreaker) {
-          applySuccessToBreaker('owner', ownerBreaker, rule.ownerCircuitBreaker, ownerProbe, ownerGate?.mode === 'reconcile', at);
+          applySuccessToBreaker('owner', ownerBreaker, rule.ownerCircuitBreaker, ownerGeneration!, ownerProbe, ownerGate?.mode === 'reconcile', at);
         }
         if (providerBreaker && rule.circuitBreaker) {
-          applySuccessToBreaker('provider', providerBreaker, rule.circuitBreaker, providerProbe, providerGate?.mode === 'reconcile', at);
+          applySuccessToBreaker('provider', providerBreaker, rule.circuitBreaker, providerGeneration!, providerProbe, providerGate?.mode === 'reconcile', at);
         }
         recordOutcomeMetrics('success');
       },
@@ -749,10 +770,10 @@ export class ProviderResilience {
           : parseRetryAfterMs(failure.retryAfter, at, 3_600_000);
         if (failure.kind !== 'client_error' && failure.kind !== 'aborted') {
           if (ownerBreaker && rule.ownerCircuitBreaker) {
-            applyFailureToBreaker('owner', ownerBreaker, rule.ownerCircuitBreaker, ownerProbe, { kind: failure.kind, retryAfterMs }, at);
+            applyFailureToBreaker('owner', ownerBreaker, rule.ownerCircuitBreaker, ownerGeneration!, ownerProbe, ownerGate?.mode === 'reconcile', { kind: failure.kind, retryAfterMs }, at);
           }
           if (providerBreaker && rule.circuitBreaker) {
-            applyFailureToBreaker('provider', providerBreaker, rule.circuitBreaker, providerProbe, { kind: failure.kind, retryAfterMs }, at);
+            applyFailureToBreaker('provider', providerBreaker, rule.circuitBreaker, providerGeneration!, providerProbe, providerGate?.mode === 'reconcile', { kind: failure.kind, retryAfterMs }, at);
           }
         }
         recordOutcomeMetrics(failure.kind);
@@ -781,10 +802,10 @@ export class ProviderResilience {
           if (next <= 0) bucket.ownerInflight.delete(owner);
           else bucket.ownerInflight.set(owner, next);
         }
-        if (providerProbe && providerBreaker) {
+        if (providerProbe && providerBreaker && providerGeneration === providerBreaker.generation && providerBreaker.state === 'half_open') {
           providerBreaker.halfOpenInFlight = Math.max(0, providerBreaker.halfOpenInFlight - 1);
         }
-        if (ownerProbe && ownerBreaker) {
+        if (ownerProbe && ownerBreaker && ownerGeneration === ownerBreaker.generation && ownerBreaker.state === 'half_open') {
           ownerBreaker.halfOpenInFlight = Math.max(0, ownerBreaker.halfOpenInFlight - 1);
         }
         this.providerMetrics.providerInflight.set(bucket.inflight, { provider });

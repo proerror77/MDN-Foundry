@@ -71,6 +71,7 @@ export const configSchema = z.object({
   OAUTH_TENANT_CLAIM: z.string().min(1).default('tenant_id'),
   EIGOS_SIGNUP: z.enum(['open', 'invite', 'closed']).default('invite'),
   EIGOS_ENFORCE_OWNER_RLS: z.enum(['true', 'false']).optional(),
+  EIGOS_READ_REPLICA_CONSISTENCY: z.enum(['strong', 'causal']).optional(),
   EIGOS_PORTAL_SECRET: z.string().min(32).optional(), EIGOS_ACCOUNT_LINK_SECRET: z.string().min(32).optional(),
   EIGOS_TRUST_PROXY: z.string().refine(trustedProxies,
     'Use a hop count such as 1, or a comma-separated list of proxy addresses, CIDRs and the presets loopback, linklocal and uniquelocal').optional(),

@@ -12,6 +12,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -205,35 +206,49 @@ pub async fn write_checkpoint(pool: &Arc<PgPool>, snapshot: &Snapshot) -> Result
   write_checkpoint_to(pool, snapshot, &root).await
 }
 
-/// Reads a Parquet file into batches of the expected schema; `None` when missing, unreadable, or schema mismatches.
-async fn read_rows(ctx: &SessionContext, file: &Path, schema: &SchemaRef) -> Result<Option<Vec<RecordBatch>>, Failure> {
-  let read = async {
-    ctx.read_parquet(file.to_string_lossy().as_ref(), ParquetReadOptions::default().schema(schema.as_ref())).await?.collect().await
-  };
-  let Ok(batches) = read.await else { return Ok(None) };
-  let same = |found: &Schema| {
-    found.fields().len() == schema.fields().len()
-      && found.fields().iter().zip(schema.fields().iter()).all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
-  };
-  if batches.iter().any(|batch| !same(&batch.schema())) { return Ok(None); }
-  Ok(Some(
-    batches
-      .into_iter()
-      .map(|batch| RecordBatch::try_new(schema.clone(), batch.columns().to_vec()))
-      .collect::<Result<_, _>>()
-      .map_err(internal)?,
-  ))
-}
-
-/// Splits owner-prepended checkpoint batches into per-owner batches without `$owner`, isolating memory buffers per tenant.
-fn partition_batches_by_owner(
-  batches: Vec<RecordBatch>,
+/// Streams a Parquet file batch-by-batch, stripping `$owner` into per-owner batches while enforcing
+/// `EIGOS_KERNEL_MAX_BYTES` incrementally so restore never materializes an unbounded file before budget checks.
+/// Returns `Ok(None)` when the file is missing, unreadable, or schema-mismatched (falling back to PG load);
+/// returns `Err(507)` immediately if the configured memory budget is exceeded.
+async fn read_and_partition_parquet(
+  ctx: &SessionContext,
+  file: &Path,
+  ckpt_schema: &SchemaRef,
   inner_schema: &SchemaRef,
   bytes: &mut usize,
   budget: Option<usize>,
-) -> Result<HashMap<String, (Vec<RecordBatch>, usize, usize)>, Failure> {
+) -> Result<Option<HashMap<String, (Vec<RecordBatch>, usize, usize)>>, Failure> {
+  let df = match ctx
+    .read_parquet(file.to_string_lossy().as_ref(), ParquetReadOptions::default().schema(ckpt_schema.as_ref()))
+    .await
+  {
+    Ok(df) => df,
+    Err(_) => return Ok(None),
+  };
+  let mut stream = match df.execute_stream().await {
+    Ok(s) => s,
+    Err(_) => return Ok(None),
+  };
+  let same = |found: &Schema| {
+    found.fields().len() == ckpt_schema.fields().len()
+      && found
+        .fields()
+        .iter()
+        .zip(ckpt_schema.fields().iter())
+        .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
+  };
+
   let mut by_owner: HashMap<String, (Vec<RecordBatch>, usize, usize)> = HashMap::new();
-  for batch in batches {
+  loop {
+    let batch = match stream.try_next().await {
+      Ok(Some(batch)) => batch,
+      Ok(None) => break,
+      Err(_) => return Ok(None),
+    };
+    if !same(&batch.schema()) {
+      return Ok(None);
+    }
+    let batch = RecordBatch::try_new(ckpt_schema.clone(), batch.columns().to_vec()).map_err(internal)?;
     let n = batch.num_rows();
     if n == 0 { continue; }
     let owner_col = batch.column(0).as_ref();
@@ -262,12 +277,20 @@ fn partition_batches_by_owner(
       start = end;
     }
   }
-  Ok(by_owner)
+  Ok(Some(by_owner))
 }
 
 /// Restores a snapshot from checkpoint files in `dir` after verifying manifest compatibility (without PG check, for tests & `restore`).
 pub async fn restore_from_dir(request: &LoadRequest, dir: &Path, manifest: Manifest) -> Result<Option<Snapshot>, Failure> {
-  let budget = max_bytes();
+  restore_from_dir_with_budget(request, dir, manifest, max_bytes()).await
+}
+
+pub async fn restore_from_dir_with_budget(
+  request: &LoadRequest,
+  dir: &Path,
+  manifest: Manifest,
+  budget: Option<usize>,
+) -> Result<Option<Snapshot>, Failure> {
   let parts = partitions();
   let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(parts));
   let (mut kinds, mut classified, mut types, mut edges) = (HashMap::new(), HashSet::new(), HashMap::new(), HashMap::new());
@@ -276,10 +299,12 @@ pub async fn restore_from_dir(request: &LoadRequest, dir: &Path, manifest: Manif
   for (i, def) in request.types.iter().enumerate() {
     let ckpt_schema = checkpoint_object_schema(def);
     let table_schema = object_schema(def);
-    let Some(batches) = read_rows(&ctx, &dir.join(format!("t{i}.parquet")), &ckpt_schema).await? else {
+    let Some(partitioned) =
+      read_and_partition_parquet(&ctx, &dir.join(format!("t{i}.parquet")), &ckpt_schema, &table_schema, &mut bytes, budget)
+        .await?
+    else {
       return Ok(None);
     };
-    let partitioned = partition_batches_by_owner(batches, &table_schema, &mut bytes, budget)?;
     let mut owner_stores = HashMap::with_capacity(partitioned.len());
     for (owner, (owner_batches, base_rows, base_bytes)) in partitioned {
       objects += base_rows;
@@ -308,10 +333,12 @@ pub async fn restore_from_dir(request: &LoadRequest, dir: &Path, manifest: Manif
   let ckpt_edge_schema = checkpoint_edge_schema();
   let e_schema = edge_schema();
   for (i, link) in request.links.iter().enumerate() {
-    let Some(batches) = read_rows(&ctx, &dir.join(format!("l{i}.parquet")), &ckpt_edge_schema).await? else {
+    let Some(partitioned) =
+      read_and_partition_parquet(&ctx, &dir.join(format!("l{i}.parquet")), &ckpt_edge_schema, &e_schema, &mut bytes, budget)
+        .await?
+    else {
       return Ok(None);
     };
-    let partitioned = partition_batches_by_owner(batches, &e_schema, &mut bytes, budget)?;
     let mut owner_stores = HashMap::with_capacity(partitioned.len());
     for (owner, (owner_batches, base_rows, base_bytes)) in partitioned {
       edge_count += base_rows;

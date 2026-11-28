@@ -23,12 +23,15 @@ import {
   configuredProviderResilience,
   parseRetryAfterMs,
 } from '../packages/runtime/provider-budgets.js';
-import { Access } from '../packages/runtime/access.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { ActionSourceWebhooks } from '../packages/runtime/action-webhooks.js';
+import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
 import { Database } from '../packages/runtime/database.js';
 import { Functions } from '../packages/runtime/functions.js';
 import { KernelFailed } from '../packages/runtime/kernel/client.js';
 import { kernelAnswer } from '../packages/runtime/kernel/routing.js';
+import { Objects } from '../packages/runtime/objects.js';
 import { Sources } from '../packages/runtime/sources.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -307,6 +310,361 @@ test('bulkhead concurrency limits and owner-isolated circuit breaker prevent noi
   assert(!prom.includes('owner-1'), 'Prometheus metrics must never leak raw owner identifiers');
   assert(!prom.includes('owner-2'), 'Prometheus metrics must never leak raw owner identifiers');
   assert.match(prom, /eigos_provider_owner_circuits_open\{provider="SharedProvider"\} 1/);
+});
+
+test('ProviderResilience isolates half-open probe outcomes and releases by recovery generation', async () => {
+  let clock = 1_700_000_000_000;
+  const registry = new MetricsRegistry();
+  const resilience = new ProviderResilience(
+    {
+      GenProvider: {
+        maxConcurrent: 4,
+        circuitBreaker: {
+          failureThreshold: 1,
+          cooldownMs: 5_000,
+          halfOpenMaxConcurrent: 2,
+          halfOpenSuccessThreshold: 1,
+        },
+        ownerCircuitBreaker: {
+          failureThreshold: 1,
+          cooldownMs: 5_000,
+          halfOpenMaxConcurrent: 2,
+          halfOpenSuccessThreshold: 1,
+        },
+      },
+    },
+    { now: () => clock, registry, emitEvents: false },
+  );
+
+  // 1. Trip provider & owner breakers to open (Gen 1).
+  await assert.rejects(
+    resilience.execute('GenProvider', { owner: 'alice' }, async () => {
+      throw Object.assign(new SourceReadFailure('503'), { status: 503 });
+    }),
+    SourceReadFailure,
+  );
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.state, 'open');
+  assert.equal(resilience.snapshot('GenProvider', 'alice').ownerCircuit?.state, 'open');
+
+  // 2. Cooldown elapses -> enters half_open (Gen 2) with 2 concurrent probe slots.
+  clock += 5_000;
+  const slowProbeAGate = deferred<string>();
+  const fastFailProbeBGate = deferred<string>();
+  const slowProbeA = resilience.execute('GenProvider', { owner: 'alice' }, async permit => {
+    assert.equal(permit.mode, 'probe');
+    return slowProbeAGate.promise;
+  });
+  const fastFailProbeB = resilience.execute('GenProvider', { owner: 'alice' }, async permit => {
+    assert.equal(permit.mode, 'probe');
+    return fastFailProbeBGate.promise;
+  });
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.halfOpenInFlight, 2);
+  assert.equal(resilience.snapshot('GenProvider', 'alice').ownerCircuit?.halfOpenInFlight, 2);
+
+  // 3. fastFailProbeB fails -> immediately re-opens circuit (Gen 3), resetting halfOpenInFlight to 0.
+  fastFailProbeBGate.reject(Object.assign(new SourceReadFailure('still failing'), { status: 503 }));
+  await assert.rejects(fastFailProbeB, SourceReadFailure);
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.state, 'open');
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.halfOpenInFlight, 0);
+  assert.equal(resilience.snapshot('GenProvider', 'alice').ownerCircuit?.state, 'open');
+  assert.equal(resilience.snapshot('GenProvider', 'alice').ownerCircuit?.halfOpenInFlight, 0);
+
+  // 4. Cooldown elapses -> enters a NEW half_open generation (Gen 4) and admits probe C.
+  clock += 5_000;
+  const gen4ProbeCGate = deferred<string>();
+  const gen4ProbeC = resilience.execute('GenProvider', { owner: 'alice' }, async permit => {
+    assert.equal(permit.mode, 'probe');
+    return gen4ProbeCGate.promise;
+  });
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.state, 'half_open');
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.halfOpenInFlight, 1);
+  assert.equal(resilience.snapshot('GenProvider', 'alice').inflight, 2); // slowProbeA + gen4ProbeC
+
+  // 5. Stale Gen-2 slowProbeA finally SUCCEEDS during Gen 4:
+  //    MUST NOT close Gen-4's half_open circuit, MUST NOT decrement Gen-4's halfOpenInFlight,
+  //    but MUST release its bulkhead inflight slot!
+  slowProbeAGate.resolve('stale-success');
+  assert.equal(await slowProbeA, 'stale-success');
+  const snapAfterStaleSuccess = resilience.snapshot('GenProvider', 'alice');
+  assert.equal(snapAfterStaleSuccess.providerCircuit?.state, 'half_open', 'Stale probe success must not prematurely close circuit');
+  assert.equal(snapAfterStaleSuccess.providerCircuit?.halfOpenSuccesses, 0);
+  assert.equal(snapAfterStaleSuccess.providerCircuit?.halfOpenInFlight, 1, 'Stale probe release must not decrement Gen-4 halfOpenInFlight');
+  assert.equal(snapAfterStaleSuccess.ownerCircuit?.state, 'half_open');
+  assert.equal(snapAfterStaleSuccess.ownerCircuit?.halfOpenInFlight, 1);
+  assert.equal(snapAfterStaleSuccess.inflight, 1, 'Stale probe must still release bulkhead inflight slot');
+
+  // 6. Now also test stale Gen-4 probe FAILING during Gen 6:
+  const gen4SlowFailGate = deferred<string>();
+  const gen4SlowFail = resilience.execute('GenProvider', { owner: 'alice' }, async permit => {
+    assert.equal(permit.mode, 'probe');
+    return gen4SlowFailGate.promise;
+  });
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.halfOpenInFlight, 2);
+  // Fail gen4ProbeC -> re-opens (Gen 5)
+  gen4ProbeCGate.reject(Object.assign(new SourceReadFailure('503'), { status: 503 }));
+  await assert.rejects(gen4ProbeC, SourceReadFailure);
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.state, 'open');
+
+  // Advance cooldown -> Gen 6 half_open, admit gen6ProbeD
+  clock += 5_000;
+  const gen6ProbeDGate = deferred<string>();
+  const gen6ProbeD = resilience.execute('GenProvider', { owner: 'alice' }, async permit => {
+    assert.equal(permit.mode, 'probe');
+    return gen6ProbeDGate.promise;
+  });
+  assert.equal(resilience.snapshot('GenProvider', 'alice').providerCircuit?.halfOpenInFlight, 1);
+
+  // Stale Gen-4 probe fails during Gen 6 -> MUST NOT re-open Gen 6!
+  gen4SlowFailGate.reject(Object.assign(new SourceReadFailure('stale-503'), { status: 503 }));
+  await assert.rejects(gen4SlowFail, SourceReadFailure);
+  const snapAfterStaleFailure = resilience.snapshot('GenProvider', 'alice');
+  assert.equal(snapAfterStaleFailure.providerCircuit?.state, 'half_open', 'Stale probe failure must not trip Gen-6 half_open');
+  assert.equal(snapAfterStaleFailure.providerCircuit?.halfOpenInFlight, 1);
+  assert.equal(snapAfterStaleFailure.ownerCircuit?.state, 'half_open');
+  assert.equal(snapAfterStaleFailure.inflight, 1);
+
+  // 7. Gen-6 probe succeeds -> circuit cleanly recovers to closed with 0 inflight!
+  gen6ProbeDGate.resolve('gen6-ok');
+  assert.equal(await gen6ProbeD, 'gen6-ok');
+  const finalSnap = resilience.snapshot('GenProvider', 'alice');
+  assert.equal(finalSnap.providerCircuit?.state, 'closed');
+  assert.equal(finalSnap.ownerCircuit?.state, 'closed');
+  assert.equal(finalSnap.inflight, 0);
+  assert.equal(finalSnap.ownerInflight, 0);
+});
+
+test('ComponentFunctions and ActionSourceWebhooks pass authenticated owner into ComponentSourceEgress for per-owner concurrency and circuit breaking', async () => {
+  const f = await fixture();
+  let clock = 1_700_000_000_000;
+  const registry = new MetricsRegistry();
+  try {
+    const resilience = new ProviderResilience(
+      {
+        TenantApi: {
+          maxConcurrentPerOwner: 1,
+          concurrencyBackoffMs: 250,
+          ownerCircuitBreaker: {
+            failureThreshold: 2,
+            cooldownMs: 5_000,
+            halfOpenMaxConcurrent: 1,
+            halfOpenSuccessThreshold: 1,
+          },
+        },
+      },
+      { now: () => clock, registry, emitEvents: false },
+    );
+
+    const ownerAGate = deferred<{ status: number; contentType: string; body: string }>();
+    let holdFirstReadFor = '';
+    let holdFirstWebhookFor = '';
+    let webhookGate = deferred<{ status: number; contentType: string; body: string }>();
+    let failOwnerA = false;
+    let transportCalls = 0;
+
+    const egress = new ComponentSourceEgress(
+      {
+        TenantApi: {
+          baseUrl: 'https://tenant.example.test/v1/',
+          methods: ['GET', 'POST'],
+          webhooks: [{ method: 'POST', path: '/v1/notify', clearance: { sensitivity: 'PUBLIC', compartments: [] } }],
+        },
+      },
+      async (url, opts) => {
+        transportCalls++;
+        if (opts.method === 'GET') {
+          if (holdFirstReadFor && url.pathname.includes(holdFirstReadFor)) {
+            holdFirstReadFor = '';
+            return ownerAGate.promise;
+          }
+          if (failOwnerA && url.pathname.includes('/owner-a')) {
+            return { status: 503, contentType: 'application/json', body: '{"error":"down"}' };
+          }
+          return { status: 200, contentType: 'application/json', body: JSON.stringify({ path: url.pathname }) };
+        }
+        if (holdFirstWebhookFor && opts.body?.includes(holdFirstWebhookFor)) {
+          holdFirstWebhookFor = '';
+          return webhookGate.promise;
+        }
+        if (failOwnerA && opts.body?.includes('"owner":"owner-a"')) {
+          return { status: 503, contentType: 'application/json', body: '{"error":"webhook-down"}' };
+        }
+        return { status: 200, contentType: 'application/json', body: '{"accepted":true}' };
+      },
+      () => {},
+      undefined,
+      resilience,
+    );
+
+    const readBinding = egress.binding('TenantApi');
+    const webhookBinding = egress.webhookBinding('TenantApi', 'POST', '/v1/notify');
+
+    // Grant owner-a and owner-b access to source/action.
+    const modelWithWebhook = Object.create(f.model) as typeof f.model;
+    const baseDoc = structuredClone(f.model.document);
+    const modelAction = baseDoc.actionTypes[0]!;
+    const webhookEffectName = 'NotifyTenant';
+    const fakeModel = {
+      ...f.model,
+      bindings: { ...f.model.bindings, webhooks: { TenantApi: webhookBinding } },
+      action: (name: string) => ({
+        ...modelAction,
+        apiName: name,
+        effects: [{ name: webhookEffectName, webhook: { source: 'TenantApi', method: 'POST', path: '/v1/notify' } }],
+      }),
+    } as unknown as typeof f.model;
+
+    await setGrants(f.db, 'owner-a', [
+      ...businessGrants(f.model),
+      { resource: `${f.model.document.id}/source/TenantApi`, permission: 'read_source' },
+      { resource: `${f.model.document.id}/source/TenantApi`, permission: 'dispatch_source' },
+      { resource: `${f.model.document.id}/action/NotifyAction`, permission: 'apply_action' },
+    ]);
+    await setGrants(f.db, 'owner-b', [
+      ...businessGrants(f.model),
+      { resource: `${f.model.document.id}/source/TenantApi`, permission: 'read_source' },
+      { resource: `${f.model.document.id}/source/TenantApi`, permission: 'dispatch_source' },
+      { resource: `${f.model.document.id}/action/NotifyAction`, permission: 'apply_action' },
+    ]);
+    const accessA = await Access.load(f.db, { owner: 'owner-a', scopes: ['ontology:read', 'ontology:write'] });
+    const accessB = await Access.load(f.db, { owner: 'owner-b', scopes: ['ontology:read', 'ontology:write'] });
+
+    // --- Part 1: ComponentFunctions.invoke passes context.principal.owner to egress.send ---
+    const fakeHost = {
+      supports: async () => true,
+      health: async () => ({ maxima: { fuel: 1e9, memoryMb: 64, deadlineMs: 30_000, inputBytes: 1e6, outputBytes: 1e6 } }),
+      upload: async () => ({}),
+      invoke: async (_sha: string, inputJson: string, _limits: unknown, _signal: AbortSignal, callback?: { url: string; token: string }) => {
+        const input = JSON.parse(inputJson) as { path: string };
+        const res = await fetch(callback!.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ token: callback!.token, operation: 'outgoing', arguments: { request: { method: 'GET', path: input.path } } }),
+        });
+        const payload = await res.json() as { result?: unknown; error?: { code: string; message: string } };
+        if (payload.error) {
+          return { output: '', fuelUsed: 1, ms: 1, error: { kind: 'failure' as const, code: payload.error.code, message: payload.error.message } };
+        }
+        return { output: JSON.stringify(payload.result), fuelUsed: 1, ms: 1 };
+      },
+    };
+    const components = new ComponentFunctions(f.db, async () => fakeHost as any, { egress });
+    const impl = { kind: 'component' as const, sha256: 'a'.repeat(64), limits: { fuel: 1_000_000, memoryMb: 32, deadlineMs: 5000 } };
+    const ctxFor = (access: Access) => ({
+      principal: access.principal,
+      objects: new Objects(f.db, f.model, access),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    // Per-owner maxConcurrentPerOwner=1 via ComponentFunctions: owner-a blocked, owner-b succeeds!
+    holdFirstReadFor = '/owner-a-slow';
+    const slowA = components.invoke('FetchTenant', impl, { path: '/v1/owner-a-slow' }, AbortSignal.timeout(5000), ctxFor(accessA), {
+      source: { name: 'TenantApi', binding: readBinding },
+    });
+    // Wait a tick for callback to acquire owner-a's bulkhead slot.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await assert.rejects(
+      components.invoke('FetchTenant', impl, { path: '/v1/owner-a-2' }, AbortSignal.timeout(5000), ctxFor(accessA), {
+        source: { name: 'TenantApi', binding: readBinding },
+      }),
+      /concurrency limit is reached/,
+    );
+    const okB = await components.invoke('FetchTenant', impl, { path: '/v1/owner-b' }, AbortSignal.timeout(5000), ctxFor(accessB), {
+      source: { name: 'TenantApi', binding: readBinding },
+    }) as { status: number };
+    assert.equal(okB.status, 200);
+    ownerAGate.resolve({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    assert.equal(((await slowA) as { status: number }).status, 200);
+
+    // Per-owner ownerCircuitBreaker via ComponentFunctions: 2x 503 trips owner-a, owner-b stays unaffected!
+    failOwnerA = true;
+    assert.equal(((await components.invoke('FetchTenant', impl, { path: '/v1/owner-a' }, AbortSignal.timeout(5000), ctxFor(accessA), {
+      source: { name: 'TenantApi', binding: readBinding },
+    })) as { status: number }).status, 503);
+    assert.equal(((await components.invoke('FetchTenant', impl, { path: '/v1/owner-a' }, AbortSignal.timeout(5000), ctxFor(accessA), {
+      source: { name: 'TenantApi', binding: readBinding },
+    })) as { status: number }).status, 503);
+    assert.equal(resilience.snapshot('TenantApi', 'owner-a').ownerCircuit?.state, 'open');
+
+    const callsBeforeOpen = transportCalls;
+    await assert.rejects(
+      components.invoke('FetchTenant', impl, { path: '/v1/owner-a' }, AbortSignal.timeout(5000), ctxFor(accessA), {
+        source: { name: 'TenantApi', binding: readBinding },
+      }),
+      /circuit breaker is open/,
+    );
+    assert.equal(transportCalls, callsBeforeOpen, 'Open owner circuit must reject ComponentFunctions call before transport');
+    assert.equal(((await components.invoke('FetchTenant', impl, { path: '/v1/owner-b' }, AbortSignal.timeout(5000), ctxFor(accessB), {
+      source: { name: 'TenantApi', binding: readBinding },
+    })) as { status: number }).status, 200);
+
+    // Reset circuit for Part 2.
+    resilience.reset();
+    failOwnerA = false;
+
+    // --- Part 2: ActionSourceWebhooks.deliver passes access.principal.owner to egress.send ---
+    const webhooks = new ActionSourceWebhooks({ egress }, new Functions(new Map(), []));
+    const makePayload = (owner: string, tag: string) => ({
+      input: { owner, tag },
+      classification: { sensitivity: 'PUBLIC', compartments: [] },
+    });
+
+    // Per-owner maxConcurrentPerOwner=1 via ActionSourceWebhooks: owner-a blocked, owner-b succeeds!
+    holdFirstWebhookFor = 'slow-wh-a';
+    webhookGate = deferred();
+    const slowWhA = webhooks.deliver(
+      fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-a', 'slow-wh-a'),
+      accessA, '1'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+    );
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await assert.rejects(
+      webhooks.deliver(
+        fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-a', 'second-wh-a'),
+        accessA, '2'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+      ),
+      err => err instanceof ProviderBudgetExceeded && err.reason === 'concurrency',
+    );
+    await webhooks.deliver(
+      fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-b', 'wh-b'),
+      accessB, '3'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+    );
+    webhookGate.resolve({ status: 200, contentType: 'application/json', body: '{"accepted":true}' });
+    await slowWhA;
+
+    // Per-owner ownerCircuitBreaker via ActionSourceWebhooks: 2x 503 trips owner-a, owner-b succeeds!
+    failOwnerA = true;
+    await assert.rejects(
+      webhooks.deliver(
+        fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-a', 'fail-1'),
+        accessA, '4'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+      ),
+      /not accepted/,
+    );
+    await assert.rejects(
+      webhooks.deliver(
+        fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-a', 'fail-2'),
+        accessA, '5'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+      ),
+      /not accepted/,
+    );
+    assert.equal(resilience.snapshot('TenantApi', 'owner-a').ownerCircuit?.state, 'open');
+
+    const whCallsBeforeOpen = transportCalls;
+    await assert.rejects(
+      webhooks.deliver(
+        fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-a', 'blocked-3'),
+        accessA, '6'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+      ),
+      err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open',
+    );
+    assert.equal(transportCalls, whCallsBeforeOpen, 'Open owner circuit must reject webhook delivery before transport');
+    await webhooks.deliver(
+      fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-b', 'ok-b'),
+      accessB, '7'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
+    );
+    void modelWithWebhook;
+  } finally {
+    await f.close();
+  }
 });
 
 test('ComponentSourceEgress integrates circuit breaker, Retry-After, read-reconcile exemption, and blocks effect bypass', async () => {
