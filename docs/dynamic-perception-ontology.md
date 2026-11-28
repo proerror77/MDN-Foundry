@@ -1,0 +1,37 @@
+# MDN Foundry 动态感知本体架构蓝图（P1–P5）
+
+本文记录 MDN Man Do Nothing Foundry 在 `0.3.0` 基线（已完成查询内核 C1–C6、Wasm 函数宿主 F1–F5、Scenarios S1–S4、Machinery M1–M3 与 Funnel 05.4/05.5）之上，对标 Palantir Foundry + AIP 动态感知本体范式的 5 根平台演进支柱与分期发版计划。
+
+所有演进遵守单权威约束：复用同一 PostgreSQL Schema、发布治理（分支→候选准备→审阅→原子激活）、`change_commits` 提交序号、RLS 与行/列权限策略、Action Engine、Query Kernel 与 Wasm Function Host，不新增平行引擎。
+
+## Palantir 概念与平台落点
+
+| 支柱 | Palantir 官方依据 | Foundry 通用引擎落点 | 目标版本 |
+| --- | --- | --- | --- |
+| **P2 感知与索引中枢统一** | [Automate 对象集条件](https://www.palantir.com/docs/foundry/automate/condition-objects) · [Object Backend](https://www.palantir.com/docs/foundry/object-backend/overview/) | `record_change_commit()` 发出 `pg_notify('eigos_changes')`；`ObservationInterests` 通过 `watch_commit` 接入提交日志增量唤醒；新增 `SemanticIndexer` 按 `change_commits` 自动维护 `semantic_vectors`；消费滞后指标与 09.3 事件合并 | `0.4.0`（Wave 1） |
+| **P5A DataFusion 内核覆盖收尾** | [OSS Limitations](https://www.palantir.com/docs/foundry/ontologies/oss-limitations) · [Object Security Policies](https://www.palantir.com/docs/foundry/object-permissioning/object-security-policies/) | 查询内核 Protocol v3：行内 `$present_classified` 支持属性级分级标签、派生字段单元格策略/隐藏列下推、父对象半连接下推（`BusinessDocumentChunk` 与无行策略 `ProcessLog`） | `0.4.0`（Wave 1） |
+| **P1 入站实时推送感知** | [Push-based Ingestion & Listeners](https://www.palantir.com/docs/foundry/data-connection/push-based-ingestion) · [Streaming Keys](https://www.palantir.com/docs/foundry/building-pipelines/streaming-keys) | `inbound_listeners` / `inbound_deliveries`、`hmac_sha256`（5 分钟防重放窗口）+ `bearer_token` 认证、强制有效期与令牌桶限流、独立 `ingest_listener` 权限、可选无网络 Wasm 归一化组件、事务内递增 offset 进入既有 `Indexing` | `0.5.0`（Wave 2） |
+| **P3 决策闭环平台化** | [Action Log](https://www.palantir.com/docs/foundry/action-types/action-log/index.html) · [Submission Criteria](https://www.palantir.com/docs/foundry/action-types/submission-criteria) · [Ontology Scenario](https://www.palantir.com/docs/foundry/ontology/overview-ontology-scenario/) | 内置 `DecisionRecord` / `DecisionOutcomeObservation` Interface 与 `decisionPolicies` 发布定义；基于既有 `ScenarioDecisionSupport` 实现通用 `DecisionLoopEngine`，审批原子落录并挂载到期 `ObservationInterest` | `0.5.0`（Wave 2） |
+| **P4 时空与双时态感知引擎** | [Time Series Sync](https://www.palantir.com/docs/foundry/time-series/overview) · [Geospatial Properties](https://www.palantir.com/docs/foundry/geospatial/overview) · [Geotemporal Series](https://www.palantir.com/docs/foundry/geospatial/geotemporal-series) · [Object Edit History](https://www.palantir.com/docs/foundry/object-edits/how-edits-applied) | 独立 `time_series_points` + `eigos-timeseries-ref` 与内核窗口算子；`geopoint` / `geoshape` / `GTSR`（在 Rust DataFusion `kernel/` 内置纯 Rust 空间引擎 `geo` + `rstar`，不强依赖 PostGIS）；按 Object Type 显式声明 `bitemporal: true` 支持 `valid_from`/`valid_to` 与全图 `asOf(validAt, knowledgeAt)` | `0.6.0`（Wave 3） |
+| **P5B 多方网络协议扩展** | [Interface Action Constraints](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints) | A2A Agent Card 契约声明、规范化 `termsDigest`、JWS/Ed25519 回执验签、补齐 06.3 累计配额与 Action 外部写入预算 | `0.7.0`（Wave 4） |
+
+## 已确认的架构决策（2026-11-28）
+
+1. **空间查询引擎（P4B）**：优先在 Rust DataFusion `kernel/` 内置纯 Rust 空间索引与谓词引擎，PostgreSQL 参考实现提供精确回退，不强依赖客户 PostgreSQL 安装 PostGIS 扩展。
+2. **双时态粒度（P4C）**：按 Object Type 显式声明 `bitemporal: true` 开启业务生效时间（`valid_from`/`valid_to`），其余类型维持轻量单时态历史。
+3. **入站推送安全基线（P1）**：首批支持 `hmac_sha256`（5 分钟防重放窗口）与 `bearer_token`，强制配置 `expires_at`、单 Listener 限流与独立管理授权 `ingest_listener`。
+4. **交付顺序**：Wave 1（P2 + P5A）→ Wave 2（P1 + P3）→ Wave 3（P4A–C）→ Wave 4（P5B）。
+
+## Wave 1（0.4.0）实现边界与验收
+
+### P2：统一 Funnel 05.4 感知神经中枢
+- **变更通知**：`edit-history.ts` 的 `record_change_commit()` 在写入 `change_commits` 时发出 `pg_notify('eigos_changes', 'ready')`；`dispatchAutomation` 监听 `eigos_changes` 立即唤醒变更消费扫描（保留原有轮询兜底）。
+- **持续关注收口**：`observation_interests` 新增 `watch_commit bigint`；`ObservationInterests.scanCommittedChanges()` 消费已提交窗口，仅在原对象、已交接目标对象或交接 Link 发生变更时立刻把 `next_scan` 提前到 `now()`，未命中时仅推进游标。`LogRetention.boundary()` 纳入活跃 `observation_interests.watch_commit`。
+- **增量语义索引**：新增 `semantic_index_cursors` 表与 `SemanticIndexer`；用户通过 `enableAutoIndex` / `disableAutoIndex` 启用后，Indexer 按 owner 提交顺序消费目标类型变更，仅在字段 `text_digest` 变化时重新计算嵌入向量，对象删除或字段清空时自动删除陈旧向量。`LogRetention.boundary()` 纳入活跃 `semantic_index_cursors.position`。
+- **消费滞后可观测性**：提供统一 `consumerLag()` 查询，返回订阅、持续关注、增量语义索引与对象规则相对于最新 `change_commits` 的滞后提交数与最老未消费时间。
+
+### P5A：Rust DataFusion Query Kernel Protocol v3
+- **属性级分级标签**：`LoadRequest` 携带 `classifiedFields`，对象行内维护 `$present_classified` 列（检查点格式升级至 `FORMAT = 2`）；`read_stats` 对读到的行按可见性及单元格策略汇总命中的分级字段，规划层解除带属性级分级类型及 Interface 视图的整体回退。
+- **派生字段单元格策略与隐藏列**：`DerivedSpec` 支持 `hidden` 与 `policy`；隐藏列直接输出类型化 `NULL` 且不触发关联读取；带单元格策略的派生字段仅在策略成立的行上求值、校验错误并记录关联读取。
+- **文档分块与过程日志下推**：`QueryRequest` 增加 `parentFilters` 半连接过滤，并将读到的父对象 ID 汇总回 `reads`（含强制行依赖追踪），覆盖 `BusinessDocumentChunk` 与无动态行/列策略的 `ProcessLog` 类型（`LoadRequest` 携带 `processLogs` 定义，`load()` 与 `catch_up()` 增量维护过程日志行与关系边）。
+- **严格等价原则**：严格影子模式（`EIGOS_KERNEL=shadow EIGOS_KERNEL_SHADOW_STRICT=true`）零差异；有动态行/列策略的历史快照 ProcessLog 仍安全交回参考实现。

@@ -73,7 +73,18 @@ test('bounded traversals, intersections and directional differences match the re
       assert.deepEqual(response.classification,expected.classification);
     }
     const all=querySchema.parse({type:'GuardedValue',orderBy:[{property:'id'}],limit:1});
-    assert.equal(await queryWithKernel(kernel,model,access,graph,{query:all,offset:0}),undefined);
+    for (const sensitivity of ['INTERNAL','CONFIDENTIAL'] as const) {
+      const clearance={sensitivity,compartments:['FIXTURE']};
+      const observed=await Access.load(db,principal);
+      const response=await observed.measureEgress(async ()=>
+        queryWithKernel(kernel!,model,observed,new Objects(db,model,observed),{query:all,offset:0}),clearance);
+      const reference=await Access.load(db,principal);
+      const expected=await reference.measureEgress(async ()=>(await new Objects(db,model,reference).query(all)).items,clearance);
+      assert(response.result,'protocol v3 serves partial pages of classified types directly');
+      assert.equal(response.result.total,2);
+      assert.deepEqual(response.result.items,expected.result);
+      assert.deepEqual(response.classification,expected.classification);
+    }
     const protectedFields = ['sortKey','textKey'].map(field => `${model.document.id}/property/GuardedValue/${field}`);
     const baseGrants = businessGrants(model).filter(g=>!protectedFields.includes(g.resource));
     await db.query(`INSERT INTO ${db.schema}.property_security(ontology,type,property)

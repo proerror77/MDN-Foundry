@@ -41,9 +41,18 @@ enum Kind { String, Integer, Number, Boolean, Strings }
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 struct ColumnDef { name: String, kind: Kind }
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
-struct TypeDef { name: String, columns: Vec<ColumnDef>, classification: Option<String> }
+struct TypeDef {
+  name: String, columns: Vec<ColumnDef>, classification: Option<String>,
+  #[serde(default, rename = "classifiedFields")] classified_fields: Vec<String>,
+}
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ProcessLogDef { name: String, object_type: String, property: String, link: String, release: String }
 #[derive(Deserialize, Clone)]
-struct LoadRequest { database: String, schema: String, projection: String, types: Vec<TypeDef>, links: Vec<String>, ranks: HashMap<String, i64> }
+struct LoadRequest {
+  database: String, schema: String, projection: String, types: Vec<TypeDef>, links: Vec<String>, ranks: HashMap<String, i64>,
+  #[serde(default, rename = "processLogs")] process_logs: Vec<ProcessLogDef>,
+}
 
 /// One type's rows: the rows loaded or last compacted, and every row changed since, by (owner, id); a changed row of
 /// `None` was deleted. Reads see the base rows other than the changed ones, and the changed rows that exist.
@@ -69,7 +78,8 @@ struct LinkStore {
 #[derive(Clone)]
 struct Snapshot {
   ctx: SessionContext, request: Arc<LoadRequest>,
-  kinds: HashMap<String, HashMap<String, Kind>>, classified: HashSet<String>, links: Vec<String>,
+  kinds: HashMap<String, HashMap<String, Kind>>, classified: HashSet<String>, classified_fields: HashSet<String>,
+  links: Vec<String>, process_logs: Vec<(ProcessLogDef, HashSet<String>)>,
   types: HashMap<String, TypeStore>, edges: HashMap<String, LinkStore>,
   /// The last commit applied for each owner: the rows reflect it and every earlier commit of that owner.
   applied: HashMap<String, i64>,
@@ -119,6 +129,9 @@ fn object_schema(def: &TypeDef) -> SchemaRef {
     fields.push(Field::new("$rank", DataType::Int64, true));
     fields.push(Field::new("$compartments", data_type(Kind::Strings), true));
   }
+  if !def.classified_fields.is_empty() {
+    fields.push(Field::new("$present_classified", data_type(Kind::Strings), true));
+  }
   Arc::new(Schema::new(fields))
 }
 fn strings_schema(names: &[&str]) -> SchemaRef { Arc::new(Schema::new(names.iter().map(|name| Field::new(*name, DataType::Utf8, false)).collect::<Vec<_>>())) }
@@ -142,6 +155,15 @@ async fn connect(database: &str) -> Result<Client, Failure> {
   Ok(client)
 }
 
+async fn ancestor_releases(client: &impl tokio_postgres::GenericClient, schema: &str, release: &str) -> Result<HashSet<String>, Failure> {
+  let sql = format!("WITH RECURSIVE process_releases AS (
+      SELECT digest, prepared_from FROM {schema}.releases WHERE digest=$1
+      UNION ALL SELECT r.digest, r.prepared_from FROM {schema}.releases r JOIN process_releases p ON r.digest=p.prepared_from
+    ) SELECT digest FROM process_releases");
+  let rows = client.query(sql.as_str(), &[&release]).await.map_err(internal)?;
+  Ok(rows.into_iter().map(|row| row.get::<_, String>(0)).collect())
+}
+
 /// Loads a projection, and the commits it reflects, from one snapshot of the database.
 async fn load(request: LoadRequest) -> Result<Snapshot, Failure> {
   let mut client = connect(&request.database).await?;
@@ -149,29 +171,22 @@ async fn load(request: LoadRequest) -> Result<Snapshot, Failure> {
   let parts = partitions();
   let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(parts));
   let schema = quote(&request.schema);
-  let (mut kinds, mut classified, mut types) = (HashMap::new(), HashSet::new(), HashMap::new());
+  let (mut kinds, mut classified, mut classified_fields, mut types) = (HashMap::new(), HashSet::new(), HashSet::new(), HashMap::new());
   let (mut objects, mut edge_count, mut bytes) = (0, 0, 0usize);
-  for def in &request.types {
-    let table = object_schema(def);
-    let sql = format!("SELECT owner, id, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
-    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&request.projection, &def.name];
-    let rows = tx.query_raw(sql.as_str(), params).await.map_err(internal)?;
-    pin_mut!(rows);
-    let mut batches = Vec::new();
-    let mut builder = ObjectBuilder::new(def);
-    while let Some(row) = rows.try_next().await.map_err(internal)? {
-      let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
-      builder.push(def, row.get(0), row.get(1), &properties, &request.ranks);
-      objects += 1;
-      if builder.len == BATCH { batches.push(builder.finish(table.clone())?); builder = ObjectBuilder::new(def); }
-    }
-    if builder.len > 0 { batches.push(builder.finish(table.clone())?); }
-    bytes += batches.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
-    let base_rows = batches.iter().map(RecordBatch::num_rows).sum();
-    if def.classification.is_some() { classified.insert(def.name.clone()); }
-    kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
-    types.insert(def.name.clone(), TypeStore { def: Arc::new(def.clone()), schema: table.clone(), base: table_of(table, batches)?, base_rows,
-      changed: Arc::default(), overlay: None });
+  let mut release_cache: HashMap<String, HashSet<String>> = HashMap::new();
+  let mut process_logs: Vec<(ProcessLogDef, HashSet<String>)> = Vec::new();
+  let mut process_log_by_name: HashMap<String, (ProcessLogDef, Vec<String>)> = HashMap::new();
+  for pl in &request.process_logs {
+    let ancestors = match release_cache.get(&pl.release) {
+      Some(known) => known.clone(),
+      None => {
+        let fetched = ancestor_releases(&tx, &schema, &pl.release).await?;
+        release_cache.insert(pl.release.clone(), fetched.clone());
+        fetched
+      }
+    };
+    process_log_by_name.insert(pl.name.clone(), (pl.clone(), ancestors.iter().cloned().collect()));
+    process_logs.push((pl.clone(), ancestors));
   }
   let mut by_link: HashMap<String, (StringBuilder, StringBuilder, StringBuilder, Vec<RecordBatch>, usize)> = HashMap::new();
   for link in &request.links { by_link.insert(link.clone(), (StringBuilder::new(), StringBuilder::new(), StringBuilder::new(), Vec::new(), 0)); }
@@ -181,6 +196,75 @@ async fn load(request: LoadRequest) -> Result<Snapshot, Failure> {
     entry.4 = 0;
     Ok(())
   };
+  for def in &request.types {
+    let table = object_schema(def);
+    let mut batches = Vec::new();
+    let mut builder = ObjectBuilder::new(def);
+    if let Some((pl, ancestor_list)) = process_log_by_name.get(&def.name) {
+      let sql = format!("SELECT h.owner, lpad(h.sequence::text,20,'0') AS id, h.id AS process_id,
+          jsonb_build_object(
+            'id', lpad(h.sequence::text,20,'0'),
+            'name', $2::text||'.'||$3::text||' · '||h.sequence,
+            'processId', h.id,
+            'property', $3::text,
+            'oldState', h.before_values->$3::text,
+            'newState', h.after_values->$3::text,
+            'timestamp', coalesce(h.observed_at,h.happened_at),
+            'recordedAt', h.happened_at,
+            'sequence', h.sequence::text,
+            'action', h.action,
+            'requestId', h.request_id,
+            'taskId', h.task_id,
+            'source', h.source,
+            'actor', h.actor,
+            'release', h.release
+          )::text AS properties
+        FROM {schema}.edit_history h
+        WHERE h.release=ANY($1::text[]) AND h.type=$2
+          AND (h.before_values->$3::text) IS DISTINCT FROM (h.after_values->$3::text)
+          AND (h.before_values->$3::text IS NULL OR jsonb_typeof(h.before_values->$3::text) IN ('string','null'))
+          AND (h.after_values->$3::text IS NULL OR jsonb_typeof(h.after_values->$3::text) IN ('string','null'))");
+      let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![ancestor_list, &pl.object_type, &pl.property];
+      let rows = tx.query_raw(sql.as_str(), params).await.map_err(internal)?;
+      pin_mut!(rows);
+      while let Some(row) = rows.try_next().await.map_err(internal)? {
+        let row_owner: &str = row.get(0);
+        let row_id: &str = row.get(1);
+        let process_id: &str = row.get(2);
+        let properties: Value = serde_json::from_str(row.get::<_, &str>(3)).map_err(internal)?;
+        builder.push(def, row_owner, row_id, &properties, &request.ranks);
+        objects += 1;
+        if builder.len == BATCH { batches.push(builder.finish(table.clone())?); builder = ObjectBuilder::new(def); }
+        if let Some(entry) = by_link.get_mut(&pl.link) {
+          entry.0.append_value(row_owner);
+          entry.1.append_value(row_id);
+          entry.2.append_value(process_id);
+          entry.4 += 1;
+          edge_count += 1;
+          if entry.4 == BATCH { flush(entry)?; }
+        }
+      }
+    } else {
+      let sql = format!("SELECT owner, id, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
+      let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&request.projection, &def.name];
+      let rows = tx.query_raw(sql.as_str(), params).await.map_err(internal)?;
+      pin_mut!(rows);
+      while let Some(row) = rows.try_next().await.map_err(internal)? {
+        let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
+        builder.push(def, row.get(0), row.get(1), &properties, &request.ranks);
+        objects += 1;
+        if builder.len == BATCH { batches.push(builder.finish(table.clone())?); builder = ObjectBuilder::new(def); }
+      }
+    }
+    if builder.len > 0 { batches.push(builder.finish(table.clone())?); }
+    bytes += batches.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
+    let base_rows = batches.iter().map(RecordBatch::num_rows).sum();
+    if def.classification.is_some() { classified.insert(def.name.clone()); }
+    if !def.classified_fields.is_empty() { classified_fields.insert(def.name.clone()); }
+    kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
+    types.insert(def.name.clone(), TypeStore { def: Arc::new(def.clone()), schema: table.clone(), base: table_of(table, batches)?, base_rows,
+      changed: Arc::default(), overlay: None });
+  }
   let sql = format!("SELECT owner, type, from_id, to_id FROM {schema}.links WHERE projection::text=$1");
   let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&request.projection];
   let rows = tx.query_raw(sql.as_str(), params).await.map_err(internal)?;
@@ -207,7 +291,7 @@ async fn load(request: LoadRequest) -> Result<Snapshot, Failure> {
   let applied = positions.iter().map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1))).collect();
   tx.commit().await.map_err(internal)?;
   let links = request.links.clone();
-  Ok(Snapshot { ctx, request: Arc::new(request), kinds, classified, links, types, edges, applied, objects, edge_count, bytes })
+  Ok(Snapshot { ctx, request: Arc::new(request), kinds, classified, classified_fields, links, process_logs, types, edges, applied, objects, edge_count, bytes })
 }
 
 impl Snapshot {
@@ -296,9 +380,16 @@ async fn compact_link(snapshot: &mut Snapshot, link: &str) -> Result<(), Failure
   Ok(())
 }
 
+struct ProcessLogEdit {
+  object_type: String, id: String, sequence: i64, release: String,
+  before: Option<String>, after: Option<String>, source: Option<String>, actor: String,
+  action: Option<String>, request_id: Option<String>, task_id: Option<String>,
+  timestamp: String, recorded_at: String,
+}
+
 /// One owner's commits after `applied`: the latest commit, and in commit order each object's stored value after an edit
-/// (none when deleted) and each link change.
-struct Commits { latest: i64, edits: Vec<(String, String, Option<String>)>, links: Vec<(String, String, String, String)> }
+/// (none when deleted), each link change, and edit-history transitions for loaded ProcessLog projections.
+struct Commits { latest: i64, edits: Vec<(String, String, Option<String>)>, links: Vec<(String, String, String, String)>, pl_edits: Vec<ProcessLogEdit> }
 
 async fn read_commits(client: &mut Client, snapshot: &Snapshot, owner: &str, applied: i64) -> Result<Commits, Failure> {
   let schema = quote(&snapshot.request.schema);
@@ -309,7 +400,7 @@ async fn read_commits(client: &mut Client, snapshot: &Snapshot, owner: &str, app
     .await.map_err(internal)?.get(0);
   if latest <= applied {
     tx.commit().await.map_err(internal)?;
-    return Ok(Commits { latest, edits: Vec::new(), links: Vec::new() });
+    return Ok(Commits { latest, edits: Vec::new(), links: Vec::new(), pl_edits: Vec::new() });
   }
   let projection = &snapshot.request.projection;
   let edits = tx.query(format!("SELECT h.type, h.id, h.after_values::text FROM {schema}.change_commits c
@@ -322,8 +413,48 @@ async fn read_commits(client: &mut Client, snapshot: &Snapshot, owner: &str, app
       WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND l.projection::text=$4 ORDER BY c.commit_seq, l.sequence").as_str(),
       &[&owner, &applied, &latest, projection]).await.map_err(internal)?
     .into_iter().map(|row| (row.get(0), row.get(1), row.get(2), row.get(3))).collect();
+  let pl_edits = if snapshot.process_logs.is_empty() {
+    Vec::new()
+  } else {
+    let source_types: Vec<String> = snapshot.process_logs.iter().map(|(pl, _)| pl.object_type.clone()).collect::<HashSet<_>>().into_iter().collect();
+    tx.query(format!("SELECT h.type, h.id, h.sequence, h.release, h.before_values::text, h.after_values::text,
+        h.source, h.actor, h.action, h.request_id, h.task_id,
+        (jsonb_build_object('t', coalesce(h.observed_at, h.happened_at))->>'t') AS ts,
+        (jsonb_build_object('r', h.happened_at)->>'r') AS rec
+      FROM {schema}.change_commits c
+      JOIN {schema}.edit_history h ON h.xact=c.xact AND h.owner=c.owner
+      WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND h.type=ANY($4::text[])
+      ORDER BY c.commit_seq, h.sequence").as_str(),
+      &[&owner, &applied, &latest, &source_types]).await.map_err(internal)?
+      .into_iter().map(|row| ProcessLogEdit {
+        object_type: row.get(0), id: row.get(1), sequence: row.get(2), release: row.get(3),
+        before: row.get(4), after: row.get(5), source: row.get(6), actor: row.get(7),
+        action: row.get(8), request_id: row.get(9), task_id: row.get(10),
+        timestamp: row.get(11), recorded_at: row.get(12),
+      }).collect()
+  };
   tx.commit().await.map_err(internal)?;
-  Ok(Commits { latest, edits, links })
+  Ok(Commits { latest, edits, links, pl_edits })
+}
+
+#[derive(PartialEq)]
+enum StateVal<'a> { Absent, Null, Str(&'a str) }
+
+fn state_prop<'a>(v: &'a Option<Value>, prop: &str) -> Option<StateVal<'a>> {
+  let Some(obj) = v.as_ref().and_then(Value::as_object) else { return Some(StateVal::Absent); };
+  match obj.get(prop) {
+    None => Some(StateVal::Absent),
+    Some(Value::Null) => Some(StateVal::Null),
+    Some(Value::String(s)) => Some(StateVal::Str(s.as_str())),
+    _ => None,
+  }
+}
+
+fn state_json(val: &StateVal<'_>) -> Value {
+  match val {
+    StateVal::Absent | StateVal::Null => Value::Null,
+    StateVal::Str(s) => Value::String((*s).to_string()),
+  }
 }
 
 /// Applies an owner's commits after the last one applied, up to its latest committed one, as a new snapshot version.
@@ -349,6 +480,41 @@ async fn catch_up(state: &AppState, owner: &str) -> Result<(), Failure> {
     let Some(store) = next.edges.get_mut(&link) else { continue };
     Arc::make_mut(&mut store.changed).insert((owner.to_string(), from, to), operation == "link");
     links.insert(link);
+  }
+  for edit in commits.pl_edits {
+    let before = edit.before.as_deref().map(serde_json::from_str::<Value>).transpose().map_err(internal)?;
+    let after = edit.after.as_deref().map(serde_json::from_str::<Value>).transpose().map_err(internal)?;
+    for (pl, ancestors) in &current.process_logs {
+      if pl.object_type != edit.object_type || !ancestors.contains(&edit.release) { continue; }
+      let (Some(old_state), Some(new_state)) = (state_prop(&before, &pl.property), state_prop(&after, &pl.property)) else { continue };
+      if old_state == new_state { continue; }
+      let log_id = format!("{:020}", edit.sequence);
+      let row = json!({
+        "id": log_id,
+        "name": format!("{}.{} · {}", pl.object_type, pl.property, edit.sequence),
+        "processId": edit.id,
+        "property": pl.property,
+        "oldState": state_json(&old_state),
+        "newState": state_json(&new_state),
+        "timestamp": edit.timestamp,
+        "recordedAt": edit.recorded_at,
+        "sequence": edit.sequence.to_string(),
+        "action": edit.action,
+        "requestId": edit.request_id,
+        "taskId": edit.task_id,
+        "source": edit.source,
+        "actor": edit.actor,
+        "release": edit.release,
+      });
+      if let Some(store) = next.types.get_mut(&pl.name) {
+        Arc::make_mut(&mut store.changed).insert((owner.to_string(), log_id.clone()), Some(row));
+        types.insert(pl.name.clone());
+      }
+      if let Some(store) = next.edges.get_mut(&pl.link) {
+        Arc::make_mut(&mut store.changed).insert((owner.to_string(), log_id, edit.id.clone()), true);
+        links.insert(pl.link.clone());
+      }
+    }
   }
   let ranks = next.request.ranks.clone();
   for kind in &types { next.types.get_mut(kind).unwrap().refresh(&ranks)?; compact_type(&mut next, kind).await?; }
@@ -405,9 +571,10 @@ struct Position { owner: String, commit: i64, xact: String }
 #[derive(Serialize, Deserialize)]
 struct Manifest {
   format: u32, schema: String, projection: String, types: Vec<TypeDef>, links: Vec<String>, ranks: HashMap<String, i64>,
+  #[serde(default, rename = "processLogs")] process_logs: Vec<ProcessLogDef>,
   positions: Vec<Position>, objects: usize, edges: usize,
 }
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The transactions of the given positions, as change_commits records them.
 async fn positions_of(client: &Client, schema: &str, applied: &HashMap<String, i64>) -> Result<Vec<Position>, Failure> {
@@ -440,7 +607,8 @@ async fn write_checkpoint(snapshot: &Snapshot) -> Result<Value, Failure> {
   }
   let request = &snapshot.request;
   let manifest = Manifest { format: FORMAT, schema: request.schema.clone(), projection: request.projection.clone(), types: request.types.clone(),
-    links: request.links.clone(), ranks: request.ranks.clone(), positions, objects: snapshot.objects, edges: snapshot.edge_count };
+    links: request.links.clone(), ranks: request.ranks.clone(), process_logs: request.process_logs.clone(),
+    positions, objects: snapshot.objects, edges: snapshot.edge_count };
   std::fs::write(staging.join("manifest.json"), serde_json::to_vec(&manifest).map_err(internal)?).map_err(io)?;
   std::fs::rename(&staging, root.join(&id)).map_err(io)?;
   std::fs::write(root.join(".current"), &id).map_err(io)?;
@@ -472,7 +640,7 @@ async fn restore(request: &LoadRequest) -> Result<Option<Snapshot>, Failure> {
   let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else { return Ok(None) };
   let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else { return Ok(None) };
   if manifest.format != FORMAT || manifest.schema != request.schema || manifest.projection != request.projection || manifest.types != request.types
-    || manifest.links != request.links || manifest.ranks != request.ranks { return Ok(None); }
+    || manifest.links != request.links || manifest.ranks != request.ranks || manifest.process_logs != request.process_logs { return Ok(None); }
   let client = connect(&request.database).await?;
   let schema = quote(&request.schema);
   let owners: Vec<String> = manifest.positions.iter().map(|p| p.owner.clone()).collect();
@@ -482,9 +650,22 @@ async fn restore(request: &LoadRequest) -> Result<Option<Snapshot>, Failure> {
       JOIN unnest($1::text[], $2::bigint[], $3::text[]) AS p(owner, commit_seq, xact) ON c.owner=p.owner AND c.commit_seq=p.commit_seq AND c.xact::text=p.xact").as_str(),
       &[&owners, &commits, &xacts]).await.map_err(internal)?.get(0);
   if found as usize != manifest.positions.len() { return Ok(None); }
+  let mut release_cache: HashMap<String, HashSet<String>> = HashMap::new();
+  let mut process_logs: Vec<(ProcessLogDef, HashSet<String>)> = Vec::new();
+  for pl in &request.process_logs {
+    let ancestors = match release_cache.get(&pl.release) {
+      Some(known) => known.clone(),
+      None => {
+        let fetched = ancestor_releases(&client, &schema, &pl.release).await?;
+        release_cache.insert(pl.release.clone(), fetched.clone());
+        fetched
+      }
+    };
+    process_logs.push((pl.clone(), ancestors));
+  }
   let parts = partitions();
   let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(parts));
-  let (mut kinds, mut classified, mut types, mut edges) = (HashMap::new(), HashSet::new(), HashMap::new(), HashMap::new());
+  let (mut kinds, mut classified, mut classified_fields, mut types, mut edges) = (HashMap::new(), HashSet::new(), HashSet::new(), HashMap::new(), HashMap::new());
   let mut bytes = 0usize;
   for (i, def) in request.types.iter().enumerate() {
     let table = object_schema(def);
@@ -492,6 +673,7 @@ async fn restore(request: &LoadRequest) -> Result<Option<Snapshot>, Failure> {
     bytes += batches.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
     let base_rows = batches.iter().map(RecordBatch::num_rows).sum();
     if def.classification.is_some() { classified.insert(def.name.clone()); }
+    if !def.classified_fields.is_empty() { classified_fields.insert(def.name.clone()); }
     kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
     types.insert(def.name.clone(), TypeStore { def: Arc::new(def.clone()), schema: table.clone(), base: table_of(table, batches)?, base_rows,
       changed: Arc::default(), overlay: None });
@@ -505,7 +687,7 @@ async fn restore(request: &LoadRequest) -> Result<Option<Snapshot>, Failure> {
   let objects = types.values().map(|t: &TypeStore| t.base_rows).sum();
   let edge_count = edges.values().map(|l: &LinkStore| l.base_rows).sum();
   let applied = manifest.positions.into_iter().map(|p| (p.owner, p.commit)).collect();
-  Ok(Some(Snapshot { ctx, request: Arc::new(request.clone()), kinds, classified, links: request.links.clone(), types, edges, applied, objects, edge_count, bytes }))
+  Ok(Some(Snapshot { ctx, request: Arc::new(request.clone()), kinds, classified, classified_fields, links: request.links.clone(), process_logs, types, edges, applied, objects, edge_count, bytes }))
 }
 
 /// Writes a checkpoint of each new version every EIGOS_KERNEL_CHECKPOINT_S seconds.
@@ -529,7 +711,7 @@ async fn checkpoint(state: &AppState, snapshot: &Arc<Snapshot>) -> Result<Value,
 enum ValueBuilder { String(StringBuilder), Integer(Int64Builder), Number(Float64Builder), Boolean(BooleanBuilder), Strings(ListBuilder<StringBuilder>) }
 
 struct ObjectBuilder { owner: StringBuilder, id: StringBuilder, key: StringBuilder, values: Vec<ValueBuilder>,
-  label: Option<(Int64Builder, ListBuilder<StringBuilder>)>, len: usize }
+  label: Option<(Int64Builder, ListBuilder<StringBuilder>)>, present_classified: Option<ListBuilder<StringBuilder>>, len: usize }
 
 impl ObjectBuilder {
   fn new(def: &TypeDef) -> Self {
@@ -539,7 +721,8 @@ impl ObjectBuilder {
       Kind::Strings => ValueBuilder::Strings(ListBuilder::new(StringBuilder::new())),
     }).collect();
     Self { owner: StringBuilder::new(), id: StringBuilder::new(), key: StringBuilder::new(), values,
-      label: def.classification.is_some().then(|| (Int64Builder::new(), ListBuilder::new(StringBuilder::new()))), len: 0 }
+      label: def.classification.is_some().then(|| (Int64Builder::new(), ListBuilder::new(StringBuilder::new()))),
+      present_classified: (!def.classified_fields.is_empty()).then(|| ListBuilder::new(StringBuilder::new())), len: 0 }
   }
   fn push(&mut self, def: &TypeDef, owner: &str, id: &str, properties: &Value, ranks: &HashMap<String, i64>) {
     self.owner.append_value(owner);
@@ -573,6 +756,14 @@ impl ObjectBuilder {
         None => compartments.append(false),
       }
     }
+    if let Some(present) = self.present_classified.as_mut() {
+      if let Some(map) = properties.as_object() {
+        for field in &def.classified_fields {
+          if map.contains_key(field) { present.values().append_value(field); }
+        }
+      }
+      present.append(true);
+    }
     self.len += 1;
   }
   fn finish(mut self, schema: SchemaRef) -> Result<RecordBatch, Failure> {
@@ -587,6 +778,9 @@ impl ObjectBuilder {
     if let Some((rank, compartments)) = self.label.as_mut() {
       arrays.push(Arc::new(rank.finish()));
       arrays.push(Arc::new(compartments.finish()));
+    }
+    if let Some(present) = self.present_classified.as_mut() {
+      arrays.push(Arc::new(present.finish()));
     }
     RecordBatch::try_new(schema, arrays).map_err(internal)
   }
@@ -667,10 +861,21 @@ enum Output {
   Aggregate { parts: Vec<Part>, kinds: HashMap<String, Kind>, group_by: Vec<String>, metrics: Vec<Metric> },
 }
 
-/// How to report one type the evaluation reads: the ids of every row read when its rows are tracked, and the markings
-/// property its rows carry.
 #[derive(Deserialize)]
-struct MemberSpec { r#type: String, #[serde(default)] track: bool, markings: Option<String> }
+struct ClassifiedFieldSpec { name: String, policy: Option<Predicate> }
+
+/// How to report one type the evaluation reads: the ids of every row read when its rows are tracked, the markings
+/// property its rows carry, and the visible classified properties whose presence must be reported.
+#[derive(Deserialize)]
+struct MemberSpec {
+  r#type: String, #[serde(default)] track: bool, markings: Option<String>,
+  #[serde(default, rename = "classifiedFields")] classified_fields: Vec<ClassifiedFieldSpec>,
+}
+
+/// Parent-object visibility semi-join (used for `BusinessDocumentChunk` and `ProcessLog`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParentFilter { key_column: String, parent_type: String, parent_predicate: Option<Predicate> }
 
 /// Unknown fields are refused (422, so the client answers from the reference): a field this kernel does not know could
 /// change the answer, as a Scenario does.
@@ -678,6 +883,7 @@ struct MemberSpec { r#type: String, #[serde(default)] track: bool, markings: Opt
 #[serde(deny_unknown_fields)]
 struct QueryRequest { owner: String, set: SetNode, output: Output, #[serde(default)] members: Vec<MemberSpec>,
   #[serde(default)] rows: HashMap<String, Predicate>, #[serde(default)] derived: HashMap<String, Vec<DerivedSpec>>,
+  #[serde(default, rename = "parentFilters")] parent_filters: HashMap<String, ParentFilter>,
   /// The projection the planner compiled for; a kernel holding another one leaves the query to the reference.
   projection: Option<String>,
   /// The owner's latest commit when the query started: the kernel answers only from a version that includes it.
@@ -705,6 +911,7 @@ struct Read { kind: String, ids: DataFrame, enrich: bool }
 /// derived columns each type's reads carry, each derived column once computed, and the row sets read so far.
 struct Ctx {
   owner: String, rows: HashMap<String, Predicate>, derived: HashMap<String, Vec<DerivedSpec>>,
+  parent_filters: HashMap<String, ParentFilter>,
   columns: tokio::sync::Mutex<HashMap<(String, String), DataFrame>>,
   reads: std::sync::Mutex<Vec<Read>>,
   /// The Scenario the query reads, with the single-valued ends of each link.
@@ -734,10 +941,11 @@ enum Derived {
 /// One step of a derived relationship path. A step whose link the principal may not see reaches nothing.
 #[derive(Deserialize)]
 struct LinkStep { link: String, forward: bool, target: String, #[serde(default = "yes")] visible: bool }
-/// A derived column and the bounds its property schema puts on its numbers.
+/// A derived column and the bounds its property schema puts on its numbers, plus optional cell visibility.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DerivedSpec { column: String, kind: Kind, expr: Derived,
+  #[serde(default)] hidden: bool, policy: Option<Predicate>,
   minimum: Option<f64>, maximum: Option<f64>, exclusive_minimum: Option<f64>, exclusive_maximum: Option<f64> }
 
 /// The reference fails these evaluations; the kernel returns `fallback` so the caller runs the reference.
@@ -810,17 +1018,29 @@ fn refs_frame(ctx: &SessionContext, refs: &[(String, String)]) -> Result<DataFra
   ctx.read_batch(batch).map_err(internal)
 }
 
-/// The rows of a type the query may read: the owner's rows under the type's row predicate, without derived columns.
-async fn base(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<DataFrame, Failure> {
-  let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
-  let mut frame = snapshot.object_rows(kind)?.filter(column("$owner").eq(lit(owner.owner.clone()))).map_err(internal)?;
-  // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist.
-  if let Some((changed, staged)) = owner.scenario.as_ref().and_then(|(overlay, _)| overlay.objects.get(kind)) {
-    frame = frame.join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None).map_err(internal)?
-      .union(snapshot.ctx.read_table(staged.clone()).map_err(internal)?).map_err(internal)?;
-  }
-  if let Some(rows) = owner.rows.get(kind) { frame = frame.filter(predicate(rows, kinds)?).map_err(internal)?; }
-  Ok(frame)
+/// The rows of a type the query may read: the owner's rows under the type's row predicate and optional parent-object
+/// semi-join filter, without derived columns.
+fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> futures_util::future::BoxFuture<'a, Result<DataFrame, Failure>> {
+  Box::pin(async move {
+    let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+    let mut frame = snapshot.object_rows(kind)?.filter(column("$owner").eq(lit(owner.owner.clone()))).map_err(internal)?;
+    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist.
+    if let Some((changed, staged)) = owner.scenario.as_ref().and_then(|(overlay, _)| overlay.objects.get(kind)) {
+      frame = frame.join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None).map_err(internal)?
+        .union(snapshot.ctx.read_table(staged.clone()).map_err(internal)?).map_err(internal)?;
+    }
+    if let Some(rows) = owner.rows.get(kind) { frame = frame.filter(predicate(rows, kinds)?).map_err(internal)?; }
+    if let Some(pf) = owner.parent_filters.get(kind) {
+      let mut parents = base(snapshot, owner, &pf.parent_type).await?;
+      if let Some(pp) = &pf.parent_predicate {
+        let parent_kinds = snapshot.kinds.get(&pf.parent_type).ok_or_else(|| invalid(format!("Type {} is not loaded", pf.parent_type)))?;
+        parents = parents.filter(predicate(pp, parent_kinds)?).map_err(internal)?;
+      }
+      let parent_ids = parents.select(vec![column("$id").alias("$pid")]).map_err(internal)?;
+      frame = frame.join_on(parent_ids, JoinType::LeftSemi, [column(&pf.key_column).eq(column("$pid"))]).map_err(internal)?;
+    }
+    Ok(frame)
+  })
 }
 
 /// A link's edges of the query's owner. In a Scenario, as its view: the live edges other than those it stages and those
@@ -943,11 +1163,21 @@ fn derived_column<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str, nam
     let spec = owner.derived.get(kind).into_iter().flatten().find(|s| s.column == name)
       .ok_or_else(|| invalid(format!("Derived column {name} of {kind} is not defined")))?;
     let mut frame = base(snapshot, owner, kind).await?;
-    let mut joined = 0usize;
-    let (value, failed) = derived_expr(snapshot, owner, kind, &spec.expr, &mut frame, &mut joined).await?;
-    let (typed, rejected) = typed_value(spec, value)?;
-    let computed = frame.select(vec![column("$id").alias("$did"), typed.alias("$value"), failed.or(rejected).alias("$err")]).map_err(internal)?
-      .cache().await.map_err(internal)?;
+    let computed = if spec.hidden {
+      let null = ScalarValue::try_from(&data_type(spec.kind)).map(lit).map_err(internal)?;
+      frame.select(vec![column("$id").alias("$did"), null.alias("$value"), lit(false).alias("$err")]).map_err(internal)?
+        .cache().await.map_err(internal)?
+    } else {
+      if let Some(cell_policy) = &spec.policy {
+        let stored_kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+        frame = frame.filter(predicate(cell_policy, stored_kinds)?).map_err(internal)?;
+      }
+      let mut joined = 0usize;
+      let (value, failed) = derived_expr(snapshot, owner, kind, &spec.expr, &mut frame, &mut joined).await?;
+      let (typed, rejected) = typed_value(spec, value)?;
+      frame.select(vec![column("$id").alias("$did"), typed.alias("$value"), failed.or(rejected).alias("$err")]).map_err(internal)?
+        .cache().await.map_err(internal)?
+    };
     owner.columns.lock().await.insert(key, computed.clone());
     Ok(computed)
   })
@@ -1236,13 +1466,23 @@ async fn enrich(snapshot: &Snapshot, owner: &Ctx) -> Result<(), Failure> {
   let enriched: Vec<(String, DataFrame)> = owner.reads.lock().unwrap().iter()
     .filter(|read| read.enrich && owner.derived.contains_key(&read.kind)).map(|read| (read.kind.clone(), read.ids.clone())).collect();
   for (kind, ids) in enriched {
-    let wanted = ids.clone().select(vec![column("$id").alias("$rid")]).map_err(internal)?;
+    let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
     for spec in owner.derived.get(&kind).into_iter().flatten() {
+      if spec.hidden { continue; }
+      let active_ids = match &spec.policy {
+        Some(cell_policy) => {
+          let permitted = base(snapshot, owner, &kind).await?.filter(predicate(cell_policy, stored_kinds)?).map_err(internal)?
+            .select(vec![column("$id").alias("$pid")]).map_err(internal)?;
+          ids.clone().join(permitted, JoinType::LeftSemi, &["$id"], &["$pid"], None).map_err(internal)?
+        }
+        None => ids.clone(),
+      };
+      let wanted = active_ids.clone().select(vec![column("$id").alias("$rid")]).map_err(internal)?;
       let failed = derived_column(snapshot, owner, &kind, &spec.column).await?.filter(column("$err")).map_err(internal)?
-        .join(wanted.clone(), JoinType::LeftSemi, &["$did"], &["$rid"], None).map_err(internal)?
+        .join(wanted, JoinType::LeftSemi, &["$did"], &["$rid"], None).map_err(internal)?
         .limit(0, Some(1)).map_err(internal)?.count().await.map_err(internal)?;
       if failed > 0 { return Err(fallback(&format!("the reference fails to evaluate {kind}.{}", spec.column))); }
-      expression_reads(snapshot, owner, &kind, &spec.expr, ids.clone()).await?;
+      expression_reads(snapshot, owner, &kind, &spec.expr, active_ids).await?;
     }
   }
   Ok(())
@@ -1258,7 +1498,17 @@ fn expression_reads<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str, e
       Derived::Derived { column: name } => {
         let spec = owner.derived.get(kind).into_iter().flatten().find(|s| &s.column == name)
           .ok_or_else(|| invalid(format!("Derived column {name} is not defined")))?;
-        expression_reads(snapshot, owner, kind, &spec.expr, ids).await
+        if spec.hidden { return Ok(()); }
+        let active_ids = match &spec.policy {
+          Some(cell_policy) => {
+            let stored_kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+            let permitted = base(snapshot, owner, kind).await?.filter(predicate(cell_policy, stored_kinds)?).map_err(internal)?
+              .select(vec![column("$id").alias("$pid")]).map_err(internal)?;
+            ids.join(permitted, JoinType::LeftSemi, &["$id"], &["$pid"], None).map_err(internal)?
+          }
+          None => ids,
+        };
+        expression_reads(snapshot, owner, kind, &spec.expr, active_ids).await
       }
       Derived::Arith { left, right, .. } => {
         expression_reads(snapshot, owner, kind, left, ids.clone()).await?;
@@ -1353,14 +1603,80 @@ async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> R
     }
     if let Some(name) = &spec.markings {
       if snapshot.kinds.get(&kind).and_then(|k| k.get(name)) != Some(&Kind::Strings) { return Err(invalid(format!("{name} is not a string list"))); }
-      entry.insert("markings".into(), json!(distinct_strings(rows_frame, name).await?));
+      entry.insert("markings".into(), json!(distinct_strings(rows_frame.clone(), name).await?));
+    }
+    if !spec.classified_fields.is_empty() && snapshot.classified_fields.contains(&kind) {
+      let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+      let mut observed = Vec::new();
+      let plain: HashSet<&str> = spec.classified_fields.iter().filter(|cf| cf.policy.is_none()).map(|cf| cf.name.as_str()).collect();
+      if !plain.is_empty() {
+        for name in distinct_strings(rows_frame.clone(), "$present_classified").await? {
+          if plain.contains(name.as_str()) { observed.push(name); }
+        }
+      }
+      for cf in spec.classified_fields.iter().filter(|cf| cf.policy.is_some()) {
+        let p = cf.policy.as_ref().unwrap();
+        let has_field = coalesce(vec![array_has_any(column("$present_classified"), string_list(&[cf.name.clone()])), lit(false)]);
+        let matched = rows_frame.clone().filter(predicate(p, stored_kinds)?.and(has_field)).map_err(internal)?
+          .limit(0, Some(1)).map_err(internal)?.count().await.map_err(internal)?;
+        if matched > 0 { observed.push(cf.name.clone()); }
+      }
+      observed.sort();
+      observed.dedup();
+      if !observed.is_empty() { entry.insert("classifiedFields".into(), json!(observed)); }
+    }
+    if let Some(pf) = owner.parent_filters.get(&kind) {
+      let parent_spec = specs.iter().find(|s| s.r#type == pf.parent_type)
+        .ok_or_else(|| invalid(format!("The planner did not describe {}", pf.parent_type)))?;
+      let parent_ids = rows_frame.clone().select(vec![column(&pf.key_column).alias("$pid")]).map_err(internal)?.distinct().map_err(internal)?;
+      let parent_rows = base(snapshot, owner, &pf.parent_type).await?.join(parent_ids, JoinType::LeftSemi, &["$id"], &["$pid"], None).map_err(internal)?;
+      let mut parent_entry = serde_json::Map::new();
+      let parent_total = if snapshot.classified.contains(&pf.parent_type) {
+        let summary = rows(parent_rows.clone().aggregate(vec![], vec![count(lit(1i64)).alias("count"), max(column("$rank")).alias("rank")]).map_err(internal)?).await?;
+        let ptotal = summary.first().and_then(|row| row["count"].as_i64()).unwrap_or(0) as usize;
+        parent_entry.insert("rank".into(), summary.first().and_then(|row| row.get("rank").cloned()).unwrap_or(Value::Null));
+        parent_entry.insert("compartments".into(), json!(distinct_strings(parent_rows.clone(), "$compartments").await?));
+        ptotal
+      } else {
+        parent_rows.clone().count().await.map_err(internal)?
+      };
+      if parent_total > 0 {
+        parent_entry.insert("type".into(), json!(pf.parent_type));
+        parent_entry.insert("count".into(), json!(parent_total));
+        if parent_total > TRACKED { parent_entry.insert("overLimit".into(), json!(true)); }
+        else {
+          let listed = rows(parent_rows.clone().select(vec![column("$id")]).map_err(internal)?).await?;
+          parent_entry.insert("ids".into(), json!(listed.iter().filter_map(|row| row["$id"].as_str()).collect::<Vec<_>>()));
+        }
+        if let Some(name) = &parent_spec.markings {
+          if snapshot.kinds.get(&pf.parent_type).and_then(|k| k.get(name)) != Some(&Kind::Strings) { return Err(invalid(format!("{name} is not a string list"))); }
+          parent_entry.insert("markings".into(), json!(distinct_strings(parent_rows.clone(), name).await?));
+        }
+        entry.insert("parentRead".into(), Value::Object(parent_entry));
+      }
     }
     // Whether the reference reads some of these rows with their derived values, and so checks their visibility.
     if owner.derived.contains_key(&kind) && !enriched.is_empty() {
       let mut iter = enriched.into_iter();
       let first = iter.next().ok_or_else(|| invalid("No reads"))?;
-      let any = iter.try_fold(first, |acc, next| acc.union(next)).map_err(internal)?.limit(0, Some(1)).map_err(internal)?.count().await.map_err(internal)?;
-      if any > 0 { entry.insert("enriched".into(), json!(true)); }
+      let enriched_union = iter.try_fold(first, |acc, next| acc.union(next)).map_err(internal)?;
+      let any = enriched_union.clone().limit(0, Some(1)).map_err(internal)?.count().await.map_err(internal)?;
+      if any > 0 {
+        entry.insert("enriched".into(), json!(true));
+        let guarded: Vec<&DerivedSpec> = owner.derived.get(&kind).into_iter().flatten().filter(|s| !s.hidden && s.policy.is_some()).collect();
+        if !guarded.is_empty() {
+          let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+          let eids = enriched_union.select(vec![column("$id").alias("$eid")]).map_err(internal)?;
+          let erows = base(snapshot, owner, &kind).await?.join(eids, JoinType::LeftSemi, &["$id"], &["$eid"], None).map_err(internal)?;
+          let mut derived_seen = Vec::new();
+          for dspec in guarded {
+            let matched = erows.clone().filter(predicate(dspec.policy.as_ref().unwrap(), stored_kinds)?).map_err(internal)?
+              .limit(0, Some(1)).map_err(internal)?.count().await.map_err(internal)?;
+            if matched > 0 { derived_seen.push(dspec.column.clone()); }
+          }
+          if !derived_seen.is_empty() { entry.insert("enrichedDerived".into(), json!(derived_seen)); }
+        }
+      }
     }
     out.push(Value::Object(entry));
   }
@@ -1442,7 +1758,8 @@ async fn part_frame(snapshot: &Snapshot, owner: &Ctx, set: &DataFrame, part: &Pa
 
 async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<Overlay>>) -> Result<Value, Failure> {
   let started = Instant::now();
-  let owner = Ctx { owner: request.owner.clone(), rows: request.rows, derived: request.derived, columns: Default::default(), reads: Default::default(),
+  let owner = Ctx { owner: request.owner.clone(), rows: request.rows, derived: request.derived, parent_filters: request.parent_filters,
+    columns: Default::default(), reads: Default::default(),
     scenario: overlay.map(|overlay| (overlay, request.scenario.map(|s| s.single).unwrap_or_default())) };
   // The set is computed once and reused by the page, the total and the read statistics.
   let set = set_frame(snapshot, &owner, &request.set).await?.cache().await.map_err(internal)?;
@@ -1539,8 +1856,9 @@ async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<O
   }
 }
 
-/// What this kernel answers: 1, Object Set pages and aggregations; 2, also query pages (C4b) and Scenario overlays (C5a).
-const PROTOCOL: u32 = 2;
+/// What this kernel answers: 1, Object Set pages and aggregations; 2, also query pages (C4b) and Scenario overlays (C5a);
+/// 3, also attribute-level classifications, derived cell policies/hidden columns, and parent-filtered document chunks/ProcessLogs.
+const PROTOCOL: u32 = 3;
 
 async fn health(State(state): State<Shared>) -> Json<Value> {
   let snapshot = state.snapshot.read().await.clone();

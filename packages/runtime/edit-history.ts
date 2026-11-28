@@ -158,6 +158,7 @@ async function initializeChangeJournal(db: Database) {
         -- Held until the transaction ends, so this owner's next commit is numbered after this one is visible.
         PERFORM pg_advisory_xact_lock(hashtextextended(${lockPrefix} || to_json(NEW.owner)::text || ']', 0));
         INSERT INTO ${s}.change_commits(owner,xact) VALUES (NEW.owner,NEW.xact);
+        PERFORM pg_notify('eigos_changes', to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
       END IF;
       PERFORM set_config('eigos.owner', coalesce(prior, ''), true);
       RETURN NULL;

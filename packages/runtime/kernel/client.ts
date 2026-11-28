@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
 import { combineClassification, marksClassification, sensitivityRank, type Classification } from '../../ontology/classification.js';
+import { processLogTarget } from '../../ontology/process-definition.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
 import { latestCommit } from '../change-feed.js';
@@ -13,12 +14,19 @@ import type { Objects } from '../objects.js';
 import type { z } from 'zod';
 import { nestedValue } from '../query-filter.js';
 import type { querySchema } from '../objects.js';
-import { compileAggregate, compileFollow, compileQueryOrder, compileSet, loadedColumns, showsType, type KernelPlan } from './plan.js';
+import { compileAggregate, compileFollow, compileQueryOrder, compileSet, loadedColumns, showsType, storedPushdown, type KernelPlan } from './plan.js';
 
+type ParentRead = { type: string; count: number; rank?: number | null; compartments?: string[]; ids?: string[]; overLimit?: true; markings?: string[] };
 /** What the kernel read of one type: the rows the reference reads to evaluate the same set. */
 type Reads = { type: string; count: number; rank?: number | null; compartments?: string[]; ids?: string[]; overLimit?: true; markings?: string[];
+  /** Stored classified properties present and visible on at least one read row. */
+  classifiedFields?: string[];
   /** Some rows read are rows the reference reads with their derived values. */
-  enriched?: true }[];
+  enriched?: true;
+  /** Policy-guarded derived properties permitted on at least one enriched row. */
+  enrichedDerived?: string[];
+  /** Linked parent rows read via `parentFilters` (`BusinessDocumentChunk` -> `BusinessDocument`, `ProcessLog` -> parent). */
+  parentRead?: ParentRead }[];
 /** `commit` is the owner's last commit the answer reflects. */
 /** `membership` digests the members, so a cursor can tell whether they changed between pages. */
 type PageResponse = { total: number; refs: ObjectRef[]; types: string[]; membership: string; reads: Reads; commit: number; elapsedMs: number };
@@ -44,16 +52,44 @@ export type KernelVersion = { projection: string; minCommit: number; waitMs?: nu
  */
 function observeReads(access: Access, model: PublishedOntology, plan: KernelPlan, reads: Reads) {
   if (reads.some(read => read.count && plan.members.get(read.type)?.track && (read.overLimit || !read.ids))) return false;
+  if (reads.some(read => read.parentRead?.count && (read.parentRead.overLimit || !read.parentRead.ids))) return false;
   const labels = Object.entries(sensitivityRank) as [Classification['sensitivity'], number][];
+  const rowLabel = (rank?: number | null, compartments?: string[]) => {
+    const sensitivity = rank === null || rank === undefined ? undefined : labels.find(([, value]) => value === rank)?.[0];
+    return sensitivity || compartments?.length ? { sensitivity: sensitivity ?? 'PUBLIC', compartments: compartments ?? [] } : undefined;
+  };
   for (const read of reads) {
     if (!read.count) continue;
     if (plan.members.get(read.type)?.track) access.trackRows(model, read.type, read.ids!);
     if (read.markings?.length) access.observeReadMarkings(read.markings);
-    const sensitivity = read.rank === null || read.rank === undefined ? undefined : labels.find(([, rank]) => rank === read.rank)?.[0];
-    const row = sensitivity || read.compartments?.length ? { sensitivity: sensitivity ?? 'PUBLIC', compartments: read.compartments ?? [] } : undefined;
-    access.observeClassification(combineClassification(model.document.classification, model.object(read.type).classification, row,
-      read.markings?.length ? marksClassification(read.markings) : undefined));
-    if (read.enriched) for (const name of plan.enriched.get(read.type) ?? []) access.cellRule(model, read.type, name);
+    access.observeClassification(combineClassification(model.document.classification, model.object(read.type).classification,
+      rowLabel(read.rank, read.compartments), read.markings?.length ? marksClassification(read.markings) : undefined));
+    for (const field of read.classifiedFields ?? []) {
+      access.property(model, read.type, field);
+      access.observeClassification(model.object(read.type).properties[field]?.classification);
+    }
+    if (read.parentRead?.count) {
+      const pr = read.parentRead;
+      access.trackRows(model, pr.type, pr.ids!, true);
+      const pf = plan.parentFields.get(read.type);
+      if (pf) access.trackRows(model, pf.parentType, pr.ids!, false, pf.field);
+      if (pr.markings?.length) access.observeReadMarkings(pr.markings);
+      access.observeClassification(combineClassification(model.document.classification, model.object(pr.type).classification,
+        rowLabel(pr.rank, pr.compartments), pr.markings?.length ? marksClassification(pr.markings) : undefined));
+    }
+    if (read.enriched) {
+      const specs = plan.derived[read.type] ?? [];
+      for (const name of plan.enriched.get(read.type) ?? []) {
+        const spec = specs.find(item => item.column === name);
+        if (spec?.hidden) continue;
+        if (spec?.policy) {
+          access.property(model, read.type, name);
+          if (read.enrichedDerived?.includes(name)) access.observeClassification(model.object(read.type).properties[name]?.classification);
+        } else {
+          access.cellRule(model, read.type, name);
+        }
+      }
+    }
   }
   return true;
 }
@@ -145,25 +181,36 @@ export class KernelClient {
    * checkpoint of it when that belongs to the database; `restored` says which.
    */
   async load(db: Database, model: PublishedOntology, database: string) {
+    const v3 = await this.supports(3);
+    const processLogs = v3 ? [...model.objects.keys()].flatMap(name => {
+      const target = processLogTarget(model, name);
+      return target ? [{ name, objectType: target.objectType, property: target.property, link: target.link, release: model.release }] : [];
+    }) : [];
     const loaded = await this.post<{ objects: number; edges: number; bytes: number; restored: boolean; elapsedMs: number }>('/load', {
       database, schema: db.schema.replaceAll('"', ''), projection: model.projection,
-      types: [...model.objects.keys()].map(name => ({ name, columns: loadedColumns(model, name), classification: model.object(name).classificationProperty })),
+      types: [...model.objects.keys()].map(name => {
+        const object = model.object(name);
+        const classifiedFields = v3 ? Object.entries(object.properties).filter(([, p]) => !p.derived && Boolean(p.classification)).map(([k]) => k).sort() : [];
+        return { name, columns: loadedColumns(model, name), classification: object.classificationProperty, ...(classifiedFields.length ? { classifiedFields } : {}) };
+      }),
       links: [...model.links.keys()], ranks: sensitivityRank,
+      ...(processLogs.length ? { processLogs } : {}),
     });
     if (!loaded) throw new Error('Kernel load failed');
     return loaded;
   }
+  private planBody(owner: string, plan: KernelPlan, output: unknown, version?: KernelVersion) {
+    const parentFilters = Object.keys(plan.parentFilters).length ? { parentFilters: plan.parentFilters } : {};
+    return { owner, set: plan.set, rows: plan.rows, derived: plan.derived, members: [...plan.members.values()], ...parentFilters, output, ...version };
+  }
   page(owner: string, plan: KernelPlan, offset: number, limit: number, version?: KernelVersion) {
-    return this.post<PageResponse>('/query', { owner, set: plan.set, rows: plan.rows, derived: plan.derived, members: [...plan.members.values()],
-      output: { kind: 'page', offset, limit }, ...version });
+    return this.post<PageResponse>('/query', this.planBody(owner, plan, { kind: 'page', offset, limit }, version));
   }
   aggregate(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileAggregate>>, version?: KernelVersion) {
-    return this.post<AggregateResponse>('/query', { owner, set: plan.set, rows: plan.rows, derived: plan.derived, members: [...plan.members.values()],
-      output, ...version });
+    return this.post<AggregateResponse>('/query', this.planBody(owner, plan, output, version));
   }
   query(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileQueryOrder>>, version?: KernelVersion) {
-    return this.post<QueryResponse>('/query', { owner, set: plan.set, rows: plan.rows, derived: plan.derived, members: [...plan.members.values()],
-      output, ...version });
+    return this.post<QueryResponse>('/query', this.planBody(owner, plan, output, version));
   }
   async health() {
     return await (await fetch(this.url + '/health')).json() as { loaded: boolean; protocol?: number; loads?: number; projection?: string; objects?: number; edges?: number; changed?: number };
@@ -184,18 +231,27 @@ export class KernelClient {
  * reports an error or the kernel path does not cover the view: an Interface with labelled properties, whose labels the
  * reference observes on each object it projects.
  */
-function viewShown(access: Access, model: PublishedOntology, view: string) {
+function viewShown(access: Access, model: PublishedOntology, view: string, protocol = 2) {
   const contract = model.interfaces.get(view);
   try { access.definition(model, contract ? 'interface' : 'object', view); }
   catch (error) {
     if (error instanceof PermissionDenied || error instanceof NotFound || error instanceof InvalidInput) return undefined;
     throw error;
   }
-  if (contract && Object.values(contract.properties).some(property => property.classification)) return undefined;
+  if (protocol < 3 && contract && Object.values(contract.properties).some(property => property.classification)) return undefined;
   const label = (contract ?? model.objects.get(view))?.classification;
   if (!access.canSeeModelData(label)) return false;
   access.observeClassification(label);
   return true;
+}
+
+/** Observes the labels of an Interface's visible properties as `projectView` does when at least one object is projected. */
+function observeInterfaceView(access: Access, model: PublishedOntology, view: string | undefined) {
+  const contract = view ? model.interfaces.get(view) : undefined;
+  if (!contract) return;
+  for (const property of Object.values(contract.properties)) {
+    if (access.canSeeModelData(property.classification)) access.observeClassification(property.classification);
+  }
 }
 
 /**
@@ -205,17 +261,21 @@ function viewShown(access: Access, model: PublishedOntology, view: string) {
  */
 export async function evaluateWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
   input: { set: Parameters<typeof compileSet>[3]; view?: string; offset?: number; limit: number }) {
-  const shown = input.view ? viewShown(access, model, input.view) : true;
+  const protocol = await kernel.supports(3) ? 3 : 2;
+  const shown = input.view ? viewShown(access, model, input.view, protocol) : true;
   if (shown === undefined) return undefined;
   if (!shown) return { items: [] as ObjectData[], total: 0, elapsedMs: 0 };
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
-  const plan = await compileSet(model, access, graph, input.set);
+  const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set) : undefined;
+  const hydrateClassified = pushdown?.readStored ? new Set([pushdown.targetType]) : true;
+  const plan = await compileSet(model, access, graph, input.set, undefined, { protocol, hydrateClassified });
   if (!plan) return undefined;
   const response = await kernel.page(access.principal.owner, plan, input.offset ?? 0, input.limit, version);
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   // The reference shows every member in the view, and fails for a member of a type the view cannot show.
   if (input.view && response.types.some(type => !showsType(model, input.view!, type))) return undefined;
+  if (protocol >= 3 && response.total > 0) observeInterfaceView(access, model, input.view);
   const objects = await hydrate(graph, response.refs);
   // A member deleted or hidden since the kernel answered, or a Scenario edited since, leaves the page to the reference.
   if (!objects || !await unchangedSince(graph, model, access.principal.owner, version)) return undefined;
@@ -262,7 +322,8 @@ async function unchangedSince(graph: Objects, model: PublishedOntology, owner: s
 /** Aggregates an Object Set with the kernel. Undefined means the reference aggregates it, as for `evaluateWithKernel`. */
 export async function aggregateWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
   input: { set: Parameters<typeof compileSet>[3] } & Parameters<typeof compileAggregate>[3]) {
-  const shown = input.view ? viewShown(access, model, input.view) : true;
+  const protocol = await kernel.supports(3) ? 3 : 2;
+  const shown = input.view ? viewShown(access, model, input.view, protocol) : true;
   if (shown === undefined) return undefined;
   if (!shown) {
     // The reference aggregates no members, after it checks the fields against the view.
@@ -273,11 +334,21 @@ export async function aggregateWithKernel(kernel: KernelClient, model: Published
   }
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
-  const plan = await compileSet(model, access, graph, input.set);
-  const output = plan && compileAggregate(model, access, plan, input);
+  const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set, input) : undefined;
+  const aggregateStored = Boolean(pushdown?.aggregateStored);
+  const plan = await compileSet(model, access, graph, input.set, undefined, { protocol, hydrateClassified: !aggregateStored, skipEnrich: aggregateStored });
+  const output = plan && compileAggregate(model, access, plan, input, { recordFields: protocol < 3 || aggregateStored });
   if (!plan || !output) return undefined;
   const response = await kernel.aggregate(access.principal.owner, plan, output, version);
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
+  if (protocol >= 3 && !aggregateStored && response.count > 0) {
+    observeInterfaceView(access, model, input.view);
+    const readTypes = new Set(response.reads.filter(r => r.count > 0).map(r => r.type));
+    for (const part of output.parts) {
+      if (!readTypes.has(part.type)) continue;
+      for (const field of part.fields) if (field.column && !field.hidden) access.property(model, part.type, field.column);
+    }
+  }
   for (const item of response.items)
     for (const value of Object.values(item.metrics))
       if (typeof value === 'number' && !Number.isFinite(value)) throw new Conflict('Numeric aggregation overflow');
@@ -297,24 +368,34 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
   const { limit, cursor: _cursor, select, ...members } = query;
   try { for (const field of select ?? []) model.propertyPath(query.type, field); }
   catch (error) { if (error instanceof InvalidInput || error instanceof NotFound) return undefined; throw error; }
+  const protocol = await kernel.supports(3) ? 3 : 2;
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
-  // A classified field may be observed only on a row that actually has a visible value.
-  // The ordinary row hydrator records that evidence if the first page contains every match.
+  // On protocol < 3, a classified field may be observed only via hydrating the complete first page.
   const properties = model.objects.get(query.type)?.properties;
   const keys = [...Object.keys(query.where ?? {}), ...(query.orderBy ?? []).map(order => order.property)];
-  const completePage = properties && Boolean(query.orderBy?.length) && input.offset === 0 && !query.from && !query.filter && !query.intervalOverlap && !select &&
-    Object.values(properties).some(property => property.classification) && !Object.values(properties).some(property => property.derived) &&
-    keys.every(key => !key.includes('.') && properties[key] && !properties[key].classification);
-  const plan = await compileSet(model, access, graph, { op: 'query', query: members }, completePage ? query.type : undefined);
+  const completePage = protocol < 3 && Boolean(properties && query.orderBy?.length && input.offset === 0 && !query.from && !query.filter && !query.intervalOverlap && !select
+    && Object.values(properties).some(property => property.classification) && !Object.values(properties).some(property => property.derived)
+    && keys.every(key => !key.includes('.') && properties[key] && !properties[key].classification));
+  const plan = await compileSet(model, access, graph, { op: 'query', query: members }, completePage ? query.type : undefined, { protocol, hydrateClassified: true });
   const output = plan && compileQueryOrder(model, access, plan, query, input.offset, limit, graph.recordsStoredOrderFields(query));
   if (!plan || !output) return undefined;
   const response = await kernel.query(access.principal.owner, plan, output, version);
   if (completePage && response && response.total !== response.refs.length) return undefined;
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
+  const contract = model.interfaces.get(query.type);
+  if (protocol >= 3 && contract) {
+    for (const read of response.reads) {
+      if (!read.count || !showsType(model, query.type, read.type)) continue;
+      for (const field of Object.keys(contract.properties)) {
+        if (!model.propertyName(read.type, query.type, field)) continue;
+        const label = contract.properties[field]?.classification;
+        if (access.canSeeModelData(label)) access.observeClassification(label);
+      }
+    }
+  }
   const objects = await hydrate(graph, response.refs);
   if (!objects || !await unchangedSince(graph, model, access.principal.owner, version, response.commit)) return undefined;
-  const contract = model.interfaces.get(query.type);
   const definitions = contract?.properties ?? model.object(query.type).properties;
   const items = objects.map(object => {
     // As the reference projects each match: every field of the query's type, null where the type maps none.
@@ -338,9 +419,10 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
  */
 export async function followWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
   input: { ref: ObjectRef; link: string; view: string; maximum: number }) {
+  const protocol = await kernel.supports(3) ? 3 : 2;
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
-  const plan = await compileFollow(model, access, graph, input.ref, input.link, input.view);
+  const plan = await compileFollow(model, access, graph, input.ref, input.link, input.view, protocol);
   if (!plan) return undefined;
   // One source and a single-valued link already bound the frontier by construction.
   const many = model.navigation(input.ref.type,input.link,input.view).cardinality === 'many';

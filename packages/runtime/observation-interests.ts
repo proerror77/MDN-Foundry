@@ -4,6 +4,7 @@ import { Conflict, digest, NotFound, PermissionDenied, requireScope } from '../c
 import { ontologyName, objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { validator } from '../ontology/model.js';
 import { Access, type Requirement } from './access.js';
+import { latestCommit, objectsOrLinksTouched } from './change-feed.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -77,6 +78,7 @@ type Row = {
   last_observed_at: Date | null;
   last_state: string | null;
   deadline: Date;
+  watch_commit: string | null;
 };
 export async function initializeObservationInterests(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.observation_interests(
@@ -86,7 +88,10 @@ export async function initializeObservationInterests(db: Database) {
     attached jsonb,attached_schedule text,attempt integer NOT NULL DEFAULT 0,next_scan timestamptz NOT NULL DEFAULT now(),
     phase_started_at timestamptz NOT NULL DEFAULT clock_timestamp(),last_sequence bigint,
     evidence_requirements jsonb NOT NULL DEFAULT '[]',evidence_markings jsonb NOT NULL DEFAULT '[]',last_observed_at timestamptz,last_state text,deadline timestamptz NOT NULL,UNIQUE(owner,request_id));
+    ALTER TABLE ${db.schema}.observation_interests ADD COLUMN IF NOT EXISTS watch_commit bigint;
+    ALTER TABLE ${db.schema}.observation_interests ADD COLUMN IF NOT EXISTS watch_scan timestamptz;
     CREATE INDEX IF NOT EXISTS observation_interests_due ON ${db.schema}.observation_interests(next_scan,id) WHERE state='watching';
+    CREATE INDEX IF NOT EXISTS observation_interests_watch ON ${db.schema}.observation_interests(watch_scan NULLS FIRST,id) WHERE state='watching';
     CREATE INDEX IF NOT EXISTS observation_interests_object ON ${db.schema}.observation_interests(owner,ontology,((plan->'object')::text));
     CREATE INDEX IF NOT EXISTS observation_interests_check ON ${db.schema}.observation_interests(owner,schedule_id);`);
 }
@@ -213,10 +218,11 @@ export class ObservationInterests {
         }
         const remaining = Date.parse(plan.deadline) - Date.now();
         if (remaining <= 1000) throw new Conflict('Select a finite future observation horizon');
+        const watchCommit = await latestCommit(this.db, graph.owner, client);
         const row = (
           await this.db.query<Row>(
-            `INSERT INTO ${this.db.schema}.observation_interests(id,owner,ontology,release,request_id,digest,plan,scopes,deadline)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+            `INSERT INTO ${this.db.schema}.observation_interests(id,owner,ontology,release,request_id,digest,plan,scopes,deadline,watch_commit)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::bigint) RETURNING *`,
             [
               randomUUID(),
               graph.owner,
@@ -227,6 +233,7 @@ export class ObservationInterests {
               plan,
               JSON.stringify(access.principal.scopes),
               plan.deadline,
+              watchCommit,
             ],
             client,
           )
@@ -516,10 +523,11 @@ export class ObservationInterests {
       object = row.attached ?? row.plan.object;
     const { state, at, sequence } = await this.stateEvidence(graph, object, condition);
     const requirements = await graph.access.finalDataRequirements(client);
+    const commit = await latestCommit(this.db, row.owner, client);
     await this.db.query(
       `UPDATE ${this.db.schema}.observation_interests SET last_state=$2,last_observed_at=$3,last_sequence=$4,
-      evidence_requirements=$5,evidence_markings=$6 WHERE id=$1`,
-      [row.id, state, at, sequence, JSON.stringify(requirements), JSON.stringify(graph.access.readMarkingsSnapshot())],
+      evidence_requirements=$5,evidence_markings=$6,watch_commit=GREATEST(COALESCE(watch_commit,0),$7::bigint) WHERE id=$1`,
+      [row.id, state, at, sequence, JSON.stringify(requirements), JSON.stringify(graph.access.readMarkingsSnapshot()), commit],
       client,
     );
     if (!phase.wait && at && at.getTime() > Date.now()) {
@@ -627,6 +635,70 @@ export class ObservationInterests {
       [row.id],
       client,
     );
+  }
+  /**
+   * Funnel 05.4 change-commit consumer for active observation interests: checks bounded windows of committed edits and
+   * links touching the watched object or handoff target, advancing `watch_commit` immediately and accelerating
+   * `next_scan` to `now()` only when a relevant change occurred.
+   */
+  async scanCommittedChanges(wake?: Date | string | boolean): Promise<boolean> {
+    const s = this.db.schema;
+    const force = wake === true;
+    const notifiedAt = typeof wake === 'string' || wake instanceof Date ? wake : null;
+    return this.db.transaction(async (client) => {
+      const row = (
+        await this.db.query<Row>(
+          `SELECT i.* FROM ${s}.observation_interests i
+           WHERE i.state='watching'
+             AND ($1 OR i.watch_scan IS NULL
+               OR i.watch_scan <= GREATEST(now() - interval '1 second', COALESCE($2::timestamptz, '-infinity'::timestamptz)))
+           ORDER BY i.watch_scan NULLS FIRST, i.id
+           FOR UPDATE OF i SKIP LOCKED LIMIT 1`,
+          [force, notifiedAt],
+          client,
+        )
+      ).rows[0];
+      if (!row) return false;
+      await this.db.query(`UPDATE ${s}.observation_interests SET watch_scan=now() WHERE id=$1`, [row.id], client);
+      await this.db.setOwner(client, row.owner);
+      const through = await latestCommit(this.db, row.owner, client);
+      if (row.watch_commit === null) {
+        await this.db.query(`UPDATE ${s}.observation_interests SET watch_commit=$2::bigint WHERE id=$1`, [row.id, through], client);
+        return true;
+      }
+      if (BigInt(through) <= BigInt(row.watch_commit)) return false;
+      const phase = row.plan.phases[row.phase];
+      const refs: ObjectRef[] = [row.plan.object, ...(row.attached ? [row.attached] : [])];
+      const links: string[] = [];
+      if (phase?.attach) {
+        try {
+          const model = await this.metadata.active(row.ontology, client);
+          links.push(model.navigation(row.plan.object.type, phase.attach.link).link);
+        } catch {
+          // Publication may have moved; the regular scan validates contract compatibility.
+        }
+      }
+      const { touched, end } = await objectsOrLinksTouched(this.db, row.owner, refs, links, client, row.watch_commit, through);
+      const drained = end === through;
+      if (touched) {
+        await this.db.query(
+          `UPDATE ${s}.observation_interests
+           SET watch_commit=$2::bigint, next_scan=LEAST(next_scan, now()), watch_scan=CASE WHEN $3 THEN watch_scan ELSE NULL END
+           WHERE id=$1`,
+          [row.id, end, drained],
+          client,
+        );
+      } else {
+        await this.db.query(
+          `UPDATE ${s}.observation_interests
+           SET watch_commit=$2::bigint, watch_scan=CASE WHEN $3 THEN watch_scan ELSE NULL END
+           WHERE id=$1`,
+          [row.id, end, drained],
+          client,
+        );
+      }
+      return true;
+    });
   }
   async scanOne() {
     return this.db.transaction(async (client) => {

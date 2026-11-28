@@ -47,6 +47,7 @@ export async function copySemanticIndexes(db: Database, from: string, model: Ont
       throw new Conflict(`Semantic index ${index.name} requires a compatible stored property and embedding Function before publication`);
     }
   }
+  await db.query(`DELETE FROM ${db.schema}.semantic_index_cursors WHERE release=$1`, [target.release], client);
   await db.query(`DELETE FROM ${db.schema}.semantic_vectors WHERE release=$1`, [target.release], client);
   await db.query(`DELETE FROM ${db.schema}.semantic_indexes WHERE release=$1`, [target.release], client);
   await db.query(`INSERT INTO ${db.schema}.semantic_indexes(ontology,release,name,type,property,embedding_function,embedding_version,binding,dimensions)
@@ -56,6 +57,9 @@ export async function copySemanticIndexes(db: Database, from: string, model: Ont
   await db.query(`INSERT INTO ${db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector,indexed_at)
     SELECT ontology,$2,name,owner,type,id,revision,text_digest,binding,dimensions,vector,indexed_at
     FROM ${db.schema}.semantic_vectors WHERE release=$1`, [from, target.release], client);
+  await db.query(`INSERT INTO ${db.schema}.semantic_index_cursors(ontology,release,name,owner,principal,position,backfill_pending,backfill_cursor,state,error,last_scan,updated_at)
+    SELECT ontology,$2,name,owner,principal,position,backfill_pending,backfill_cursor,state,error,last_scan,updated_at
+    FROM ${db.schema}.semantic_index_cursors WHERE release=$1`, [from, target.release], client);
 }
 
 export async function semanticFingerprint(db: Database, projection: string, client: Sql) {

@@ -21,11 +21,14 @@ import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js'
 import { processStatusSchema } from './process-automation.js';
 import {
   SemanticSearch,
+  semanticAutoIndexSchema,
   semanticConfigureSchema,
+  semanticDisableAutoIndexSchema,
   semanticIndexSchema,
   semanticSearchSchema,
   semanticStatusSchema,
 } from './semantic.js';
+import { consumerLag } from './change-feed.js';
 import {
   OntologyPackages,
   exportPackageSchema,
@@ -467,6 +470,31 @@ export function ontologyServices(
     semanticStatusSchema.extend({ scenarioId: z.uuid().optional() }),
     false,
     async (a, { scenarioId, name }) => semantic.status(a, await view(a, scenarioId), name),
+  );
+  register(
+    'semantic_enable_auto_index',
+    'Enable incremental Funnel 05.4 semantic vector maintenance for the caller’s authorized objects.',
+    semanticAutoIndexSchema,
+    true,
+    async (a, input) => semantic.enableAutoIndex(a, await active(), input),
+  );
+  register(
+    'semantic_disable_auto_index',
+    'Pause incremental Funnel 05.4 semantic vector maintenance for the caller.',
+    semanticDisableAutoIndexSchema,
+    true,
+    async (a, input) => semantic.disableAutoIndex(a, await active(), input),
+  );
+  register(
+    'change_consumer_lag',
+    'Inspect this owner’s commit-log lag across change subscriptions, observations, incremental semantic indexes and object rules.',
+    z.strictObject({}),
+    false,
+    async (a) => {
+      const model = await active();
+      a.require(model.document.id, 'view_definition', model.document.id);
+      return db.withOwner(a.principal.owner, () => consumerLag(db, a.principal.owner));
+    },
   );
   register(
     'export_package',

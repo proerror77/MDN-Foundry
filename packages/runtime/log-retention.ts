@@ -147,6 +147,8 @@ export class LogRetention {
         coalesce((SELECT min(commit_seq) FROM ${s}.change_commits WHERE owner=$1 AND committed_at>=$2),
           (SELECT coalesce(max(commit_seq),0)+1 FROM ${s}.change_commits WHERE owner=$1)),
         coalesce((SELECT min(position) FROM ${s}.change_subscriptions WHERE owner=$1 AND cancelled_at IS NULL),$3::bigint),
+        coalesce((SELECT min(watch_commit) FROM ${s}.observation_interests WHERE owner=$1 AND state='watching' AND watch_commit IS NOT NULL),$3::bigint),
+        coalesce((SELECT min(position) FROM ${s}.semantic_index_cursors WHERE owner=$1 AND state='active'),$3::bigint),
         coalesce((SELECT min(sync_position) FROM ${s}.scenarios WHERE owner=$1 AND kind='persisted' AND state='open'
           AND sync_position IS NOT NULL),$3::bigint),
         coalesce((SELECT min(CASE WHEN process_cursor IS NOT NULL THEN process_commit ELSE match_commit END) FROM ${s}.object_rules

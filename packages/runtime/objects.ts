@@ -722,7 +722,9 @@ export class Objects {
     const fields = args.select ?? Object.keys(this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties).filter(field=>types.some(type=>{const local=this.model.propertyName(type,args.type,field);return local&&!this.model.object(type).properties[local]?.derived;}));
     const items = records.map(object => { this.access.readRow(this.model,object.ref.type,object.properties); return { ...object, properties: Object.fromEntries(fields.flatMap(field => {
       const local = this.model.propertyName(object.ref.type, args.type, field);
-      return local === undefined ? [] : [[field, this.visibleViewField(args.type, field) && this.access.cell(this.model, object.ref.type, local, object.properties) ? object.properties[local] : null]];
+      if (local === undefined) return [];
+      const shown = this.visibleViewField(args.type, field);
+      return [[field, !shown ? null : !Object.hasOwn(object.properties, local) ? undefined : this.access.cell(this.model, object.ref.type, local, object.properties) ? object.properties[local] : null]];
     })) }; });
     const last = records.at(-1)?.ref;
     return { items, cursor: result.rows.length > args.limit && last ? Buffer.from(JSON.stringify({ query: queryDigest, ...last })).toString('base64url') : undefined };

@@ -2,9 +2,10 @@ import { documentChunkType, documentType } from '../ontology/documents.js';
 import { isProtected } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { z } from 'zod';
-import { Conflict, digest, NotFound } from '../core/identity.js';
-import { objectRefSchema, type ObjectData } from '../ontology/schema.js';
+import { Conflict, digest, NotFound, PermissionDenied } from '../core/identity.js';
+import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
+import { latestCommit } from './change-feed.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 import { Functions } from './functions.js';
@@ -38,11 +39,17 @@ export const semanticSearchSchema = z.strictObject({
 });
 export const semanticSearchViewSchema = semanticSearchSchema.extend({ scenarioId: z.uuid().optional() });
 export const semanticStatusSchema = z.strictObject({ name: indexName });
-type Configuration = z.output<typeof semanticConfigureSchema> & {
+export const semanticAutoIndexSchema = z.strictObject({
+  name: indexName,
+  backfill: z.boolean().default(false),
+});
+export const semanticDisableAutoIndexSchema = z.strictObject({ name: indexName });
+export type SemanticConfiguration = z.output<typeof semanticConfigureSchema> & {
   release: string;
   binding: string;
   modelVersion: string;
 };
+type Configuration = SemanticConfiguration;
 export async function initializeSemantic(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.semantic_indexes (
     ontology text NOT NULL,release text NOT NULL REFERENCES ${db.schema}.releases(digest),name text NOT NULL,
@@ -53,7 +60,18 @@ export async function initializeSemantic(db: Database) {
       ontology text NOT NULL,release text NOT NULL,name text NOT NULL,owner text NOT NULL,type text NOT NULL,id text NOT NULL,
       revision bigint NOT NULL,text_digest text NOT NULL,binding text NOT NULL,dimensions integer NOT NULL,vector jsonb NOT NULL,
       indexed_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(ontology,release,name,owner,type,id),
-      FOREIGN KEY(ontology,release,name) REFERENCES ${db.schema}.semantic_indexes(ontology,release,name));`);
+      FOREIGN KEY(ontology,release,name) REFERENCES ${db.schema}.semantic_indexes(ontology,release,name));
+    CREATE TABLE IF NOT EXISTS ${db.schema}.semantic_index_cursors (
+      ontology text NOT NULL,release text NOT NULL REFERENCES ${db.schema}.releases(digest),name text NOT NULL,
+      owner text NOT NULL,principal jsonb NOT NULL,position bigint NOT NULL DEFAULT 0,
+      backfill_pending boolean NOT NULL DEFAULT false,backfill_cursor text,
+      state text NOT NULL DEFAULT 'active' CHECK (state IN ('active','paused','error')),
+      error text,last_scan timestamptz,updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY(ontology,release,name,owner),
+      FOREIGN KEY(ontology,release,name) REFERENCES ${db.schema}.semantic_indexes(ontology,release,name));
+    ALTER TABLE ${db.schema}.semantic_index_cursors ADD COLUMN IF NOT EXISTS backfill_pending boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${db.schema}.semantic_index_cursors ADD COLUMN IF NOT EXISTS backfill_cursor text;
+    CREATE INDEX IF NOT EXISTS semantic_index_cursors_due ON ${db.schema}.semantic_index_cursors(last_scan NULLS FIRST, owner) WHERE state='active';`);
 }
 function chunkCitation(object: ObjectData) {
   const { documentId, index, startOffset, endOffset, page, paragraph } = object.properties;
@@ -244,6 +262,172 @@ export class SemanticSearch {
       binding: configuration.binding,
       modelVersion: configuration.modelVersion,
     };
+  }
+  /** Load a validated live semantic index configuration for incremental indexing. */
+  configurationFor(access: Access, model: PublishedOntology, name: string): Promise<SemanticConfiguration> {
+    return this.configuration(access, model, name);
+  }
+  /** Enable Funnel 05.4 incremental vector maintenance for the caller's authorized objects in this live release. */
+  async enableAutoIndex(access: Access, model: PublishedOntology, raw: unknown) {
+    const input = semanticAutoIndexSchema.parse(raw);
+    if (model.scenario) throw new Conflict('Auto-indexing requires a published live Ontology');
+    const configuration = await this.configuration(access, model, input.name);
+    const owner = access.principal.owner;
+    const storedPrincipal = {
+      owner,
+      scopes: [...access.principal.scopes],
+      ...(access.principal.memberAccess ? { memberAccess: true as const } : {}),
+      ...(access.principal.clientId ? { clientId: access.principal.clientId } : {}),
+    };
+    return this.db.withOwner(owner, () =>
+      this.db.transaction(async (client) => {
+        const startPosition = await latestCommit(this.db, owner, client);
+        const row = (
+          await this.db.query<{ position: string; state: string; backfill_pending: boolean; updated_at: Date }>(
+            `INSERT INTO ${this.db.schema}.semantic_index_cursors(ontology,release,name,owner,principal,position,backfill_pending,backfill_cursor,state,error,last_scan,updated_at)
+             VALUES($1,$2,$3,$4,$5,$6::bigint,$7,NULL,'active',NULL,NULL,now())
+             ON CONFLICT(ontology,release,name,owner) DO UPDATE SET
+               principal=excluded.principal,
+               position=LEAST(semantic_index_cursors.position, excluded.position),
+               backfill_pending=semantic_index_cursors.backfill_pending OR excluded.backfill_pending,
+               backfill_cursor=CASE WHEN excluded.backfill_pending THEN NULL ELSE semantic_index_cursors.backfill_cursor END,
+               state='active',
+               error=NULL,
+               last_scan=NULL,
+               updated_at=now()
+             RETURNING position::text, state, backfill_pending, updated_at`,
+            [model.document.id, model.release, configuration.name, owner, storedPrincipal, startPosition, input.backfill],
+            client,
+          )
+        ).rows[0]!;
+        return {
+          name: configuration.name,
+          release: model.release,
+          owner,
+          position: row.position,
+          backfillPending: row.backfill_pending,
+          state: row.state,
+          updatedAt: row.updated_at,
+        };
+      }),
+    );
+  }
+  /** Pause incremental semantic indexing for this owner without deleting existing vectors. */
+  async disableAutoIndex(access: Access, model: PublishedOntology, raw: unknown) {
+    const input = semanticDisableAutoIndexSchema.parse(raw);
+    if (model.scenario) throw new Conflict('Auto-indexing requires a published live Ontology');
+    await this.configuration(access, model, input.name);
+    const { rowCount } = await this.db.query(
+      `UPDATE ${this.db.schema}.semantic_index_cursors SET state='paused', updated_at=now()
+       WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4`,
+      [model.document.id, model.release, input.name, access.principal.owner],
+    );
+    if (!rowCount) throw new NotFound('Auto-index subscription is unavailable');
+    return { name: input.name, release: model.release, state: 'paused' as const };
+  }
+  /**
+   * Incrementally synchronize one object's vector under the caller's current permissions:
+   * skips unchanged text digests, upserts newly embedded vectors, and deletes stale vectors for deleted, hidden,
+   * protected-egress-blocked, or non-string objects.
+   */
+  async syncObject(access: Access, model: PublishedOntology, configuration: SemanticConfiguration, ref: ObjectRef): Promise<'updated' | 'unchanged' | 'deleted' | 'skipped'> {
+    if (ref.type !== configuration.type) return 'skipped';
+    const removeVector = async (client?: Sql) => {
+      const result = await this.db.query(
+        `DELETE FROM ${this.db.schema}.semantic_vectors
+         WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6`,
+        [model.document.id, model.release, configuration.name, access.principal.owner, ref.type, ref.id],
+        client,
+      );
+      return (result.rowCount ?? 0) > 0 ? ('deleted' as const) : ('unchanged' as const);
+    };
+    let object: ObjectData;
+    let protectedInput = false;
+    try {
+      const graph = new Objects(this.db, model, access);
+      const scoped = await access.measureEgress(() => graph.readStored(ref));
+      object = scoped.result;
+      protectedInput = isProtected(scoped.classification);
+    } catch (error) {
+      if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector();
+      throw error;
+    }
+    if (protectedInput && configuration.embeddingFunction !== 'embedTextLocal') return removeVector();
+    const text = nestedValue(object.properties, configuration.property);
+    if (typeof text !== 'string' || !text.length || text.length > 32000) return removeVector();
+    const textDigest = digest(text);
+    const existing = (
+      await this.db.query<{ revision: string; text_digest: string }>(
+        `SELECT revision::text, text_digest FROM ${this.db.schema}.semantic_vectors
+         WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6 AND binding=$7 AND dimensions=$8`,
+        [model.document.id, model.release, configuration.name, access.principal.owner, ref.type, ref.id, configuration.binding, configuration.dimensions],
+      )
+    ).rows[0];
+    if (existing && Number(existing.revision) === object.revision && existing.text_digest === textDigest) return 'unchanged';
+    if (existing && existing.text_digest === textDigest) {
+      return this.db.objectScopedTransaction(async (client) => {
+        const currentGraph = new Objects(this.db, model, access, client);
+        await currentGraph.lockWrites();
+        let current: ObjectData;
+        try {
+          current = await currentGraph.readStored(ref);
+        } catch (error) {
+          if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector(client);
+          throw error;
+        }
+        if (current.revision !== object.revision || digest(nestedValue(current.properties, configuration.property)) !== textDigest) {
+          return 'skipped' as const;
+        }
+        if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client)))) {
+          return removeVector(client);
+        }
+        await this.db.query(
+          `UPDATE ${this.db.schema}.semantic_vectors SET revision=$7, indexed_at=now()
+           WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6 AND text_digest=$8`,
+          [model.document.id, model.release, configuration.name, access.principal.owner, ref.type, ref.id, current.revision, textDigest],
+          client,
+        );
+        return 'unchanged' as const;
+      }, 'semantic.index');
+    }
+    const vector = await this.embed(access, model, configuration, text);
+    return this.db.objectScopedTransaction(async (client) => {
+      const currentGraph = new Objects(this.db, model, access, client);
+      await currentGraph.lockWrites();
+      let current: ObjectData;
+      try {
+        current = await currentGraph.readStored(ref);
+      } catch (error) {
+        if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector(client);
+        throw error;
+      }
+      if (current.revision !== object.revision || digest(nestedValue(current.properties, configuration.property)) !== textDigest) {
+        return 'skipped' as const;
+      }
+      if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client)))) {
+        return removeVector(client);
+      }
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(ontology,release,name,owner,type,id)
+         DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
+        [
+          model.document.id,
+          model.release,
+          configuration.name,
+          access.principal.owner,
+          ref.type,
+          ref.id,
+          current.revision,
+          textDigest,
+          configuration.binding,
+          configuration.dimensions,
+          JSON.stringify(vector),
+        ],
+        client,
+      );
+      return 'updated' as const;
+    }, 'semantic.sync');
   }
   private async documentChunks(graph: Objects, from: DocumentScope) {
     if (graph.model.navigation(from.object.type, from.link, from.as).target !== documentType) {
