@@ -712,7 +712,7 @@ export function compileAggregate(model: Ontology, access: Access, plan: KernelPl
  * fields, lists and fields whose kinds differ across member types, other than integers with numbers, stay on the
  * reference, which compares them itself. Ordering reads nothing beyond the members, so it records nothing either.
  */
-export function compileQueryOrder(model: Ontology, access: Access, plan: KernelPlan, query: Pick<Query, 'type' | 'orderBy'>, offset: number, limit: number) {
+export function compileQueryOrder(model: Ontology, access: Access, plan: KernelPlan, query: Pick<Query, 'type' | 'orderBy'>, offset: number, limit: number, recordSortFields = false) {
   const scope = scopes.get(plan);
   if (!scope || scope.model !== model || scope.access !== access) return undefined;
   try {
@@ -727,7 +727,7 @@ export function compileQueryOrder(model: Ontology, access: Access, plan: KernelP
         if (field.includes('.')) return undefined;
         const column = localField(model, type, view, field);
         if (column === undefined) { partFields.push({ name: field }); continue; }
-        const cell = scope.cell(type, column, false), kind = scope.kind(type, column);
+        const cell = scope.cell(type, column, recordSortFields), kind = scope.kind(type, column);
         if (!cell || !kind || kind === 'strings') return undefined;
         const merged = mergeKinds(kinds[field], kind);
         if (!merged) return undefined;
