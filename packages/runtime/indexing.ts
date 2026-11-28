@@ -49,7 +49,8 @@ function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputS
   const type = model.object(source.objectType);
   const rows = input.rows.map(row => {
     const properties = Object.fromEntries(Object.entries(source.properties).map(([field,path]) => [field,path.split('.').reduce<unknown>((value,key) => value && typeof value === 'object' ? Reflect.get(value,key) : undefined,row)]));
-    const id = properties[type.primaryKey];
+    const rawId = properties[type.primaryKey];
+    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (typeof id !== 'string' || !id) throw new Conflict('Datasource row requires its declared primary key');
     const ref = {type:type.apiName,id};
     return {ref,properties:model.parseObject(ref,properties)};
