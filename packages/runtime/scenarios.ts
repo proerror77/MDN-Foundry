@@ -1,13 +1,14 @@
 import { ResourceReservations } from './resource-reservations.js';
+import { documentChunkType } from '../ontology/documents.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, digest, type Principal } from '../core/identity.js';
 import { objectRefSchema, type LinkData, type ObjectRef } from '../ontology/schema.js';
-import type { ScenarioDecision, ScenarioDecisionMemory } from '../ontology/scenario-decision.js';
+import { scenarioDecisionApprovalSchema, type ScenarioDecision, type ScenarioDecisionMemory } from '../ontology/scenario-decision.js';
 import { Access, PermissionDenied, type Requirement } from './access.js';
 import { Database, type Sql } from './database.js';
 import { Metadata, PublishedOntology } from './metadata.js';
-import { Objects, querySchema } from './objects.js';
+import { Objects, type ScenarioObjectWrite, querySchema } from './objects.js';
 import { ObjectSets } from './object-sets.js';
 import { decisionEvidenceSchema, replayRead, type DecisionObservation } from './decision-evidence.js';
 import { bumpScenario, checkScenario, lockEdits, objectLinks, recordScenarioAction, type ScenarioMutation } from './scenario-store.js';
@@ -23,7 +24,7 @@ type ScenarioObjectEdit = {
   base_links: unknown; properties: Properties | null; edited_fields: string[] | null;
 };
 type LiveObject = { revision: string; properties: Properties };
-type ReviewableScenario = { id: string; owner: string; name: string; revision: string; reviewers: string[]; journal_steps: number; workflow_run_id: string | null };
+type ReviewableScenario = { id: string; owner: string; name: string; revision: string; reviewers: string[]; journal_steps: number; workflow_run_id: string | null; review_status: 'approved' | 'rejected' | null; reviewed_revision: string | null };
 type ContinuationRow = ReviewableScenario & {
   release: string; kind: string; expires_at: Date; action_count: number; complete_actions: number; has_changes: boolean;
 };
@@ -45,9 +46,11 @@ export interface ScenarioDecisionContext {
     links: { type: string; from: ObjectRef; to: ObjectRef; removed: boolean }[];
   };
 }
-export interface ScenarioDecisionSupport {
-  inspect(context: ScenarioDecisionContext): Promise<ScenarioDecisionMemory | undefined>;
-  capture(context: ScenarioDecisionContext, decision: ScenarioDecision, approvedAt?: Date): Promise<void>;
+/** Installations can validate their own optional decision payload and expose their own decision memory. */
+export interface ScenarioDecisionSupport<Decision extends Record<string,unknown> = ScenarioDecision, Memory = ScenarioDecisionMemory> {
+  parseDecision?(input: Record<string,unknown>): Decision;
+  inspect(context: ScenarioDecisionContext): Promise<Memory | undefined>;
+  capture(context: ScenarioDecisionContext, decision: Decision, approvedAt?: Date): Promise<void>;
   validateApproval(context: ScenarioDecisionContext): Promise<boolean>;
 }
 
@@ -88,6 +91,7 @@ export async function initializeScenarioLifecycle(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.scenario_sessions(
     id uuid PRIMARY KEY,owner text NOT NULL,expires_at timestamptz NOT NULL,closed_at timestamptz);
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'persisted';
+    ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS review_merge_authorization jsonb;
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS readers jsonb NOT NULL DEFAULT '[]';
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS session_id uuid REFERENCES ${db.schema}.scenario_sessions(id);
@@ -95,6 +99,8 @@ export async function initializeScenarioLifecycle(db: Database) {
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS reviewers jsonb NOT NULL DEFAULT '[]';
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS workflow_run_id uuid;
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS journal_steps integer NOT NULL DEFAULT 0;
+    ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS review_status text CHECK (review_status IN ('approved','rejected'));
+    ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS reviewed_revision bigint;
     -- S1 automatic sync: the creator's principal, the owner's last commit the Scenario was synced with, and its state.
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS principal jsonb;
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS sync_position bigint;
@@ -115,6 +121,11 @@ export async function initializeScenarioLifecycle(db: Database) {
       owner text NOT NULL, revision bigint NOT NULL, reviewer text NOT NULL, snapshot text NOT NULL,
       approved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
       PRIMARY KEY(scenario_id,revision,reviewer));
+    ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision text NOT NULL DEFAULT 'approved'
+      CHECK (decision IN ('approved','rejected'));
+    UPDATE ${db.schema}.scenarios s SET review_status='approved',reviewed_revision=s.revision
+      WHERE s.review_status IS NULL AND EXISTS (SELECT 1 FROM ${db.schema}.scenario_approvals a
+        WHERE a.owner=s.owner AND a.scenario_id=s.id AND a.revision=s.revision AND a.decision='approved');
     CREATE INDEX IF NOT EXISTS objects_scenario_metadata ON ${db.schema}.objects(id,projection,owner) WHERE type='OntologyScenario';`);
   const releases=(await db.query(`SELECT DISTINCT r.* FROM ${db.schema}.releases r JOIN ${db.schema}.scenarios s ON s.release=r.digest
     WHERE s.kind='persisted' AND s.expires_at>now() AND r.projection IS NOT NULL
@@ -127,8 +138,11 @@ export async function initializeScenarioLifecycle(db: Database) {
     });
   }
 }
-export class Scenarios {
-  constructor(private readonly db: Database, private readonly decisions?: ScenarioDecisionSupport) {}
+type LinkChange = {type:string;from_type:string;from_id:string;to_type:string;to_id:string};
+const linkKey = (link: LinkChange) => JSON.stringify([link.type,link.from_type,link.from_id,link.to_type,link.to_id]);
+
+export class Scenarios<Memory = ScenarioDecisionMemory> {
+  constructor(private readonly db: Database, private readonly decisions?: ScenarioDecisionSupport<Record<string,unknown>,Memory>) {}
   async openSession(access: Access, ttlSeconds=3600, client?: Sql) {
     z.number().int().min(1).max(86400).parse(ttlSeconds);
     const id=randomUUID();
@@ -193,7 +207,7 @@ export class Scenarios {
       await lockEdits(this.db, model, owner, client);
       const view = await this.view(access, model, id, client);
       await checkScenario(this.db, view, owner, client, true);
-      const result = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET reviewers=$4,revision=revision+1
+      const result = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET reviewers=$4,review_merge_authorization=NULL,revision=revision+1
         WHERE id=$1 AND owner=$2 AND revision=$3 AND kind='persisted' AND workflow_run_id IS NULL RETURNING revision`, [id, owner, revision, JSON.stringify(allowed)], client);
       if (!result.rowCount) throw new Conflict('Scenario revision changed or proposal is temporary');
       await syncScenarioMetadata(this.db, model, id, client);
@@ -224,7 +238,7 @@ export class Scenarios {
           const { name, revision, conflicts, evidenceChanged, snapshot } = await this.reviewDiff(model, row, reviewer, client);
           const approval = await this.db.withTransactionOwner(client, row.owner, () => this.db.query(
             `SELECT 1 FROM ${this.db.schema}.scenario_approvals
-              WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=$4 AND snapshot=$5`,
+              WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=$4 AND snapshot=$5 AND decision='approved'`,
             [row.owner, id, revision, reviewer, snapshot], client,
           ));
           return { id, name, revision, conflicts, evidenceChanged, approved: !conflicts && Boolean(approval.rowCount) };
@@ -247,13 +261,15 @@ export class Scenarios {
       return { ...review, ...(decisionMemory ? { decisionMemory } : {}) };
     });
   }
-  async approveReview(access: Access, model: PublishedOntology, id: string, revision: number, snapshot: string, decision?: ScenarioDecision) {
-    return this.db.transaction(async client => {
+  async approveReview(access: Access, model: PublishedOntology, id: string, revision: number, snapshot: string, decision?: Record<string,unknown>, existing?: Sql) {
+    const approve = async (client: Sql) => {
       const row = await this.lockReview(access, model, id, client);
       const review = await this.reviewDiff(model, row, access.principal.owner, client);
       if (review.revision !== revision || review.snapshot !== snapshot || review.conflicts) {
         throw new Conflict('Scenario review changed or has conflicts');
       }
+      if (row.review_status === 'rejected' && Number(row.reviewed_revision) === revision)
+        throw new Conflict('A rejected Scenario revision must be submitted again before approval');
       const reviewer = access.principal.owner;
       const inserted = await this.db.withTransactionOwner(client, row.owner, () => this.db.query<{ approved_at: Date }>(
         `INSERT INTO ${this.db.schema}.scenario_approvals(scenario_id,owner,revision,reviewer,snapshot) VALUES($1,$2,$3,$4,$5)
@@ -264,32 +280,81 @@ export class Scenarios {
       if (decision) {
         if (!this.decisions) throw new Conflict('Decision capture is unavailable for this review');
         const support = this.decisions;
+        // Older installed decision adapters predate the parser hook and use the original SDK decision contract.
+        const parsed = support.parseDecision ? support.parseDecision(decision) : scenarioDecisionApprovalSchema.parse(decision);
         await this.db.withTransactionOwner(client, row.owner, () => support.capture(
-          { model, owner: row.owner, reviewer: access, client, review }, decision, inserted.rows[0]?.approved_at));
+          { model, owner: row.owner, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
       }
+      await this.setReviewStatus(model, row, revision, 'approved', client);
       if (inserted.rowCount) await appendTrace(this.db, {
         owner: row.owner, release: model.release, projection: model.projection, scenarioId: id,
       }, { kind: 'approval', revision, snapshot, reviewer }, client);
       await access.refresh(client);
       return { id, revision, reviewer: access.principal.owner, approved: true as const };
-    });
+    };
+    return existing ? approve(existing) : this.db.transaction(approve);
   }
-  private async lockReview(access: Access, model: PublishedOntology, id: string, client: Sql) {
+
+  async rejectReview(access: Access, model: PublishedOntology, id: string, revision: number, snapshot: string, client: Sql) {
+    const row = await this.lockReview(access, model, id, client);
+    const reviewer = access.principal.owner;
+    const review = await this.reviewDiff(model, row, reviewer, client);
+    if (review.revision !== revision || review.snapshot !== snapshot) throw new Conflict('Scenario review changed');
+    if (Number(row.reviewed_revision) === revision) throw new Conflict('This Scenario revision already has a review decision');
+    await this.db.withTransactionOwner(client, row.owner, () => this.db.query(`INSERT INTO ${this.db.schema}.scenario_approvals
+      (scenario_id,owner,revision,reviewer,snapshot,decision) VALUES($1,$2,$3,$4,$5,'rejected')`, [id,row.owner,revision,reviewer,snapshot],client));
+    await this.setReviewStatus(model, row, revision, 'rejected', client);
+    await appendTrace(this.db, { owner: row.owner, release: model.release, projection: model.projection, scenarioId: id },
+      { kind: 'approval', revision, snapshot, reviewer, decision: 'rejected' }, client);
+    await access.refresh(client);
+  }
+
+  private async setReviewStatus(model: PublishedOntology, row: ReviewableScenario, revision: number,
+    state: 'approved' | 'rejected', client: Sql) {
+    await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_status=$4,reviewed_revision=$3
+      WHERE id=$1 AND owner=$2 AND revision=$3`, [row.id,row.owner,revision,state],client);
+    await syncScenarioMetadata(this.db, model, row.id, client);
+  }
+
+  async reviewActionOwner(access: Access, model: PublishedOntology, id: string, revision: number,
+    kind: 'submit' | 'approve' | 'reject', client: Sql) {
+    if (model.scenario || model.evaluation) throw new Conflict('Scenario review requires a formal live Action');
+    z.uuid().parse(id); z.number().int().positive().parse(revision);
+    let owner = access.principal.owner;
+    if (kind === 'submit') {
+      access.require(model.document.id, 'view_definition', model.document.id);
+      const found = await this.db.query(`SELECT 1 FROM ${this.db.schema}.scenarios
+        WHERE id=$1 AND owner=$2 AND release=$3 AND revision=$4 AND kind='persisted'
+          AND state='open' AND expires_at>clock_timestamp() AND workflow_run_id IS NULL`,[id,owner,model.release,revision],client);
+      if (!found.rowCount) throw new Conflict('Owned Scenario revision has changed or is unavailable for review');
+    } else {
+      const row = await this.reviewOffer(access, model, id, client);
+      if (Number(row.revision) !== revision) throw new Conflict('Scenario review changed');
+      if (Number(row.reviewed_revision) === revision && (row.review_status === 'rejected' || kind === 'reject'))
+        throw new Conflict('This Scenario revision already has a review decision');
+      owner = row.owner;
+    }
+    return owner;
+  }
+
+  private async reviewOffer(access: Access, model: PublishedOntology, id: string, client: Sql, lock = false) {
     z.uuid().parse(id);
     await access.refresh(client);
     access.require(model.document.id, 'view_definition', model.document.id);
     const values = [id, model.release, access.principal.owner];
-    const lookup = `SELECT id,owner,name,revision,reviewers,journal_steps,workflow_run_id FROM ${this.db.schema}.scenarios
+    const lookup = `SELECT id,owner,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios
       WHERE id=$1 AND release=$2 AND reviewers ? $3 AND kind='persisted' AND state='open' AND expires_at>clock_timestamp()
       AND (workflow_run_id IS NULL OR EXISTS (
         SELECT 1 FROM ${this.db.schema}.workflow_runs run
         WHERE run.id=workflow_run_id AND run.state='waiting-approval'))`;
-    const offered = (await this.db.query<ReviewableScenario>(lookup, values, client)).rows[0];
-    if (!offered) throw new NotFound('Scenario review is unavailable');
-    await lockEdits(this.db, model, offered.owner, client);
-    const row = (await this.db.query<ReviewableScenario>(lookup + ' FOR UPDATE', values, client)).rows[0];
+    const row = (await this.db.query<ReviewableScenario>(lookup + (lock ? ' FOR UPDATE' : ''), values, client)).rows[0];
     if (!row) throw new NotFound('Scenario review is unavailable');
     return row;
+  }
+  private async lockReview(access: Access, model: PublishedOntology, id: string, client: Sql) {
+    const offered = await this.reviewOffer(access, model, id, client);
+    await lockEdits(this.db, model, offered.owner, client);
+    return this.reviewOffer(access, model, id, client, true);
   }
   private async reviewDiff(model: PublishedOntology, row: ReviewableScenario, reviewer: string, client: Sql, verifyEvidence = true) {
     return this.db.withTransactionOwner(client, row.owner, async () => {
@@ -307,18 +372,34 @@ export class Scenarios {
         `SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
         [model.projection, row.owner, ref.type, ref.id], client,
       )).rows[0];
-      const changes = await this.changes(row.owner, row.id, client);
+      const changes = { objects: await this.objectChangesWithLive(model,row.owner,row.id,client),
+        links: await this.changedLinks(row.owner,row.id,client) };
+      const conflicts = await this.conflictingLinks(model,row.owner,changes.links,client);
+      const endpoints = new Map<string,ObjectRef>();
+      for (const edge of changes.links) {
+        for (const ref of [{type:edge.from_type,id:edge.from_id},{type:edge.to_type,id:edge.to_id}]) endpoints.set(digest(ref),ref);
+      }
+      const liveEndpoints = new Map<string,Properties>();
+      if (endpoints.size) {
+        const result = await this.db.query<{type:string;id:string;properties:Properties}>(`SELECT r.type,r.id,o.properties
+          FROM jsonb_to_recordset($1::jsonb) r(type text,id text) CROSS JOIN LATERAL (
+            SELECT properties FROM ${this.db.schema}.objects o WHERE o.projection=$2 AND o.owner=$3 AND o.type=r.type AND o.id=r.id LIMIT 1
+          ) o`,[JSON.stringify([...endpoints.values()]),model.projection,row.owner],client);
+        for (const row of result.rows) liveEndpoints.set(digest({type:row.type,id:row.id}),row.properties);
+      }
       const objects = [];
       for (const item of changes.objects) {
-        const ref = { type: item.type, id: item.id }, live = await current(ref), fields = editedFields(item);
+        const ref = { type: item.type, id: item.id }, fields = editedFields(item);
+        const live = item.live_revision && item.live_properties ? { revision:item.live_revision, properties:item.live_properties } : undefined;
         if (live) check(ref.type, live.properties);
         const visible = (properties: Properties | null) => {
           if (!properties) return null;
           check(ref.type, properties, fields);
           return Object.fromEntries(fields.filter(field => Object.hasOwn(properties, field)).map(field => [field, properties[field]]));
         };
+        if ((item.live_links?.length ?? 0) > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
         const conflict = objectConflict(item, live, row.journal_steps > 0)
-          || item.properties === null && digest(await objectLinks(this.db, model, row.owner, ref, client)) !== digest(item.base_links);
+          || item.properties === null && digest(item.live_links) !== digest(item.base_links);
         objects.push({ ref, before: visible(item.base_properties), after: visible(item.properties), editedFields: fields, conflict });
       }
       const links = [], staged = new Map(changes.objects.map(item => [digest({ type: item.type, id: item.id }), item.properties]));
@@ -326,13 +407,13 @@ export class Scenarios {
         for (const access of [author, approver]) access.definition(model, 'link', item.type);
         const from = { type: String(item.from_type), id: String(item.from_id) }, to = { type: String(item.to_type), id: String(item.to_id) };
         for (const ref of [from, to]) {
-          const live = await current(ref);
+          const live = liveEndpoints.get(digest(ref));
           const proposed = staged.get(digest(ref));
           if (!live && !proposed) throw new NotFound('Scenario review endpoint is unavailable');
-          if (live) check(ref.type, live.properties);
+          if (live) check(ref.type, live);
           if (proposed) check(ref.type, proposed);
         }
-        links.push({ type: String(item.type), from, to, removed: Boolean(item.removed), conflict: await this.linkConflict(model, row.owner, item, client) });
+        links.push({ type: String(item.type), from, to, removed: Boolean(item.removed), conflict: conflicts.has(linkKey(item)) });
       }
       await author.refresh(client);
       await approver.refresh(client);
@@ -644,11 +725,43 @@ export class Scenarios {
     }));
   }
 
+  private async changedLinks(owner: string, id: string, client: Sql) {
+    return (await this.db.query<LinkChange & {removed:boolean;base_present:boolean;scenario_id:string}>(`SELECT * FROM ${this.db.schema}.scenario_links
+      WHERE owner=$1 AND scenario_id=$2 AND (NOT removed) IS DISTINCT FROM base_present ORDER BY type,from_id,to_id`,
+    [owner, id], client)).rows;
+  }
+
+  /** Compare staged rows with one snapshot of their live objects. Deleted objects carry bounded, ordered link snapshots. */
+  private async objectChangesWithLive(model: PublishedOntology, owner: string, id: string, client: Sql) {
+    const s = this.db.schema;
+    // Keep the live probe on the whole primary key even before PostgreSQL has sampled a newly filled projection.
+    return (await this.db.query<ScenarioObjectEdit & {
+      live_revision: string | null; live_properties: Properties | null; live_links: unknown[] | null;
+    }>(`SELECT d.*,o.revision AS live_revision,o.properties AS live_properties,
+      CASE WHEN d.properties IS NULL THEN (
+        SELECT coalesce(jsonb_agg(edge ORDER BY edge.type,edge.from_type,edge.from_id,edge.to_type,edge.to_id),'[]'::jsonb)
+        FROM (
+          SELECT type,from_type,from_id,to_type,to_id FROM ${s}.links
+            WHERE projection=$3 AND owner=$1 AND from_type=d.type AND from_id=d.id
+          UNION SELECT type,from_type,from_id,to_type,to_id FROM ${s}.links
+            WHERE projection=$3 AND owner=$1 AND to_type=d.type AND to_id=d.id
+          ORDER BY type,from_type,from_id,to_type,to_id LIMIT 10001
+        ) edge
+      ) END AS live_links
+      FROM ${s}.scenario_objects d LEFT JOIN LATERAL (
+        SELECT live.revision,live.properties FROM ${s}.objects live
+          WHERE live.projection=$3 AND live.owner=d.owner AND live.type=d.type AND live.id=d.id LIMIT 1
+      ) o ON true
+      WHERE d.owner=$1 AND d.scenario_id=$2
+        AND (d.properties IS DISTINCT FROM d.base_properties OR (d.properties IS NOT NULL AND jsonb_array_length(d.edited_fields)>0))
+      ORDER BY d.type,d.id`, [owner,id,model.projection], client)).rows;
+  }
+
   private async changes(owner: string, id: string, client: Sql) {
     const objects = (await this.db.query<ScenarioObjectEdit>(`SELECT * FROM ${this.db.schema}.scenario_objects WHERE owner=$1 AND scenario_id=$2
       AND (properties IS DISTINCT FROM base_properties OR (properties IS NOT NULL AND jsonb_array_length(edited_fields) > 0))
       ORDER BY type,id`, [owner, id], client)).rows;
-    const links = (await this.db.query(`SELECT * FROM ${this.db.schema}.scenario_links WHERE owner=$1 AND scenario_id=$2 AND (NOT removed) IS DISTINCT FROM base_present ORDER BY type,from_id,to_id`, [owner, id], client)).rows;
+    const links = await this.changedLinks(owner, id, client);
     return { objects, links };
   }
   private async steps(owner: string, id: string, client: Sql) {
@@ -924,17 +1037,16 @@ export class Scenarios {
       await checkScenario(this.db, view, owner, client, true);
       const row = (await this.db.query(`SELECT revision FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
       if (Number(row.revision) !== revision) throw new Conflict('Scenario changed after review');
-      const changes = await this.changes(owner, id, client);
-      let rebased = false;
-      for (const item of changes.objects) {
+      const objects = await this.objectChangesWithLive(model, owner, id, client);
+      const merged: { type: string; id: string; revision: string; base: Properties; properties: Properties; fields: string[] }[] = [];
+      for (const item of objects) {
         const ref = { type: item.type, id: item.id };
         for (const snapshot of [item.base_properties, item.properties]) if (snapshot) access.readRow(model, item.type, snapshot);
-        const current = (await this.db.query<{ revision: string; properties: Properties }>(
-          `SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
-          [model.projection, owner, item.type, item.id], client,
-        )).rows[0];
+        const current = item.live_revision && item.live_properties
+          ? { revision: item.live_revision, properties: item.live_properties } : undefined;
         if (current) access.readRow(model, item.type, current.properties);
-        if (item.properties === null && digest(await objectLinks(this.db, model, owner, ref, client)) !== digest(item.base_links)) {
+        if ((item.live_links?.length ?? 0) > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+        if (item.properties === null && digest(item.live_links) !== digest(item.base_links)) {
           throw new Conflict('Scenario deletion conflicts with current relationships');
         }
         if ((current?.revision ?? null) === item.base_revision && digest(current?.properties ?? null) === digest(item.base_properties)) continue;
@@ -953,17 +1065,20 @@ export class Scenarios {
           else delete next[field];
         }
         access.readRow(model, ref.type, next);
-        await this.db.query(
-          `UPDATE ${this.db.schema}.scenario_objects SET base_revision=$5,base_properties=$6,properties=$7,edited_fields=$8,revision=revision+1
-          WHERE scenario_id=$1 AND owner=$2 AND type=$3 AND id=$4`,
-          [id, owner, ref.type, ref.id, current.revision, current.properties, model.parseObject(ref, next), JSON.stringify(fields)], client,
-        );
-        rebased = true;
+        merged.push({ ...ref, revision: current.revision, base: current.properties, properties: model.parseObject(ref, next), fields });
       }
-      for (const item of changes.links) {
-        if (await this.linkConflict(model, owner, item, client)) throw new Conflict('Scenario link conflicts with current data or cardinality');
+      if ((await this.conflictingLinks(model, owner, await this.changedLinks(owner,id,client), client)).size) throw new Conflict('Scenario link conflicts with current data or cardinality');
+      if (merged.length) {
+        // Resolve each changed primary key once under the Scenario edit lock, then update that exact tuple.
+        const written = await this.db.query(`UPDATE ${this.db.schema}.scenario_objects d
+          SET base_revision=v.revision,base_properties=v.base,properties=v.properties,edited_fields=v.fields,revision=d.revision+1
+          FROM jsonb_to_recordset($3::jsonb) v(type text,id text,revision bigint,base jsonb,properties jsonb,fields jsonb)
+          CROSS JOIN LATERAL (SELECT staged.tableoid,staged.ctid FROM ${this.db.schema}.scenario_objects staged
+            WHERE staged.owner=$1 AND staged.scenario_id=$2 AND staged.type=v.type AND staged.id=v.id LIMIT 1) target
+          WHERE d.tableoid=target.tableoid AND d.ctid=target.ctid`, [owner,id,JSON.stringify(merged)],client);
+        if (written.rowCount !== merged.length) throw new Conflict('Scenario rows changed during rebase');
+        await bumpScenario(this.db, view, owner, client);
       }
-      if (rebased) await bumpScenario(this.db, view, owner, client);
       // A rebase brings the Scenario up to the owner's latest commit, and resolves a conflict that stopped automatic sync.
       // A Scenario created before automatic sync has no creator to sync as; its first explicit rebase records the author.
       const author={owner:access.principal.owner,scopes:[...access.principal.scopes],...(access.principal.memberAccess?{memberAccess:true}:{})};
@@ -971,8 +1086,65 @@ export class Scenarios {
         sync_position=(SELECT coalesce(max(commit_seq),0) FROM ${this.db.schema}.change_commits WHERE owner=$1) WHERE owner=$1 AND id=$2`,
         [owner, id, JSON.stringify(author)], client);
       await access.refresh(client);
-      return { id, revision: revision + Number(rebased) };
+      return { id, revision: revision + Number(merged.length > 0) };
     });
+  }
+  /** Read occupied single-valued endpoints in sets and probe many-to-many edits by exact key. */
+  private async conflictingLinks(model: PublishedOntology, owner: string, changes: readonly (LinkChange & {removed:boolean;base_present:boolean})[], client: Sql) {
+    const conflicts = new Set<string>();
+    if (!changes.length) return conflicts;
+    const types = new Map<string,LinkChange[]>(), removals = new Set<string>();
+    for (const change of changes) {
+      const group = types.get(change.type);
+      if (group) group.push(change); else types.set(change.type,[change]);
+      if (change.removed && change.base_present) removals.add(linkKey(change));
+    }
+    const values: unknown[] = [model.projection,owner];
+    const bind = (value: unknown) => '$' + values.push(value);
+    const predicates: string[] = [], exact: LinkChange[] = [];
+    for (const [type,group] of types) {
+      const definition = model.links.get(type);
+      if (!definition) {
+        for (const edge of group) conflicts.add(linkKey(edge));
+        continue;
+      }
+      if (definition.from.cardinality !== 'one' && definition.to.cardinality !== 'one') {
+        for (const edge of group) exact.push(edge);
+        continue;
+      }
+      const typeParam = bind(type);
+      for (const side of ['from','to'] as const) {
+        if (definition[side].cardinality !== 'one') continue;
+        const ids = [...new Set(group.map(edge=>edge[`${side}_id`]))];
+        predicates.push(`(type=${typeParam} AND ${side}_type=${bind(definition[side].type)} AND ${side}_id=ANY(${bind(ids)}::text[]))`);
+      }
+    }
+    const queries: string[] = [];
+    const fields = 'type,from_type,from_id,to_type,to_id';
+    if (predicates.length) queries.push(`SELECT ${fields} FROM ${this.db.schema}.links
+      WHERE projection=$1 AND owner=$2 AND (${predicates.join(' OR ')})`);
+    if (exact.length) queries.push(`SELECT k.* FROM jsonb_to_recordset(${bind(JSON.stringify(exact))}::jsonb)
+      k(type text,from_type text,from_id text,to_type text,to_id text)
+      CROSS JOIN LATERAL (SELECT 1 FROM ${this.db.schema}.links l WHERE l.projection=$1 AND l.owner=$2
+        AND l.type=k.type AND l.from_type=k.from_type AND l.from_id=k.from_id AND l.to_type=k.to_type AND l.to_id=k.to_id LIMIT 1) hit`);
+    if (!queries.length) return conflicts;
+    const live = await this.db.query<LinkChange>(queries.join(' UNION ALL '),values,client);
+    const present = new Set<string>(), occupiedFrom = new Set<string>(), occupiedTo = new Set<string>();
+    const endpoint = (edge: LinkChange, side: 'from' | 'to') => JSON.stringify([edge.type,edge[`${side}_type`],edge[`${side}_id`]]);
+    for (const edge of live.rows) {
+      const key = linkKey(edge);
+      present.add(key);
+      if (removals.has(key)) continue;
+      occupiedFrom.add(endpoint(edge,'from'));
+      occupiedTo.add(endpoint(edge,'to'));
+    }
+    for (const edge of changes) {
+      const key = linkKey(edge), definition = model.links.get(edge.type);
+      if (present.has(key) !== edge.base_present || !edge.removed && (
+        definition?.from.cardinality === 'one' && occupiedFrom.has(endpoint(edge,'from')) ||
+        definition?.to.cardinality === 'one' && occupiedTo.has(endpoint(edge,'to')))) conflicts.add(key);
+    }
+    return conflicts;
   }
   private async linkConflict(model: PublishedOntology, owner: string, item: Record<string, any>, client: Sql) {
     const present = (await this.db.query(`SELECT 1 FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
@@ -1016,8 +1188,17 @@ export class Scenarios {
     const { model, owner, access, client } = graph;
     await graph.lockWrites();
     const view = await this.view(access, model, id, client); await checkScenario(this.db, view, owner, client, true);
-    const row = (await this.db.query<ReviewableScenario>(`SELECT id,owner,name,revision,reviewers,journal_steps,workflow_run_id FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
+    const row = (await this.db.query<ReviewableScenario>(`SELECT id,owner,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
     if (Number(row.revision) !== revision) throw new Conflict('Scenario changed after review');
+    if (row.review_status === 'rejected' && Number(row.reviewed_revision) === revision)
+      throw new Conflict('A rejected Scenario revision must be submitted again before merge');
+    // Reject oversize work before reading full property payloads or recomputing a review.
+    const { rows: [size] } = await this.db.query(`SELECT
+      EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_objects WHERE owner=$1 AND scenario_id=$2
+        AND (properties IS DISTINCT FROM base_properties OR (properties IS NOT NULL AND jsonb_array_length(edited_fields)>0)) OFFSET 10000 LIMIT 1)
+      OR EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_links WHERE owner=$1 AND scenario_id=$2
+        AND (NOT removed) IS DISTINCT FROM base_present OFFSET 10000 LIMIT 1) AS exceeded`,[owner,id],client);
+    if (size!.exceeded) throw new Conflict('Scenario merge exceeds 10000 object or link changes');
     let proposalTask: string | undefined;
     let validateWorkflow: ((candidate: Objects) => Promise<void>) | undefined;
     let evidenceCheck: ReturnType<Scenarios['decisionCheckpoint']> | undefined;
@@ -1054,7 +1235,7 @@ export class Scenarios {
     let approvalSnapshot: string | undefined;
     if (row.reviewers.length) {
       const approvals = (await this.db.query<{ reviewer: string; snapshot: string }>(
-        `SELECT reviewer,snapshot FROM ${this.db.schema}.scenario_approvals WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=ANY($4::text[])`,
+        `SELECT reviewer,snapshot FROM ${this.db.schema}.scenario_approvals WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=ANY($4::text[]) AND decision='approved'`,
         [owner, id, revision, row.reviewers], client,
       )).rows;
       for (const approval of approvals) {
@@ -1078,7 +1259,10 @@ export class Scenarios {
       }
       if (!approvalSnapshot) throw new Conflict('Scenario requires approval from an invited reviewer for this revision');
     }
-    const changes = await this.changes(owner, id, client);
+    const changes = {
+      objects: await this.objectChangesWithLive(model, owner, id, client),
+      links: await this.changedLinks(owner, id, client),
+    };
     if (changes.objects.some(item => !scope.objects.includes(item.type)) || changes.links.some(item => !scope.links.includes(item.type))) throw new Conflict('Scenario contains edits outside this merge Action scope');
     const actions = await this.steps(owner, id, client);
     if (proposalTask && (actions.length === 0 || (await this.db.query(
@@ -1089,14 +1273,17 @@ export class Scenarios {
     const currentRevisions = new Map<ScenarioObjectEdit, number>();
     const changedLive = new Set<string>();
     for (const item of changes.objects) {
-      const live = (await this.db.query<LiveObject>(`SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`, [model.projection, owner, item.type, item.id], client)).rows[0];
+      const live = item.live_revision && item.live_properties
+        ? { revision: item.live_revision, properties: item.live_properties } : undefined;
       if (objectConflict(item, live, row.journal_steps > 0))
         throw new Conflict('Scenario object conflicts with current data; rebase or propose and review again');
       if (live) {
         currentRevisions.set(item, Number(live.revision));
         if (digest(live.properties) !== digest(item.base_properties)) changedLive.add(digest({type:item.type,id:item.id}));
       }
-      if (item.properties === null && digest(await objectLinks(this.db,model,owner,{type:item.type,id:item.id},client)) !== digest(item.base_links)) throw new Conflict('Scenario deletion conflicts with current relationships');
+      if ((item.live_links?.length ?? 0) > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+      if (item.properties === null && digest(item.live_links) !== digest(item.base_links))
+        throw new Conflict('Scenario deletion conflicts with current relationships');
     }
     const deleted = (await this.db.query(`SELECT type,id,base_revision FROM ${this.db.schema}.scenario_objects WHERE owner=$1 AND scenario_id=$2 AND properties IS NULL`, [owner,id],client)).rows;
     const deletions = new Map(deleted.map(item => [digest({type:item.type,id:item.id}),item]));
@@ -1130,26 +1317,33 @@ export class Scenarios {
     for (const item of changes.objects) { const ref={type:String(item.type),id:String(item.id)}; touched.set(digest(ref),{ref,deleted:item.properties===null}); }
     for (const item of changes.links) { const ref={type:String(item.from_type),id:String(item.from_id)}; if(!touched.has(digest(ref)))touched.set(digest(ref),{ref,deleted:false}); }
     const edge = (item: Record<string, any>): LinkData => ({ type: item.type, from: { type: item.from_type, id: item.from_id }, to: { type: item.to_type, id: item.to_id } });
-    for (const item of changes.links) if (await this.linkConflict(model, owner, item, client))
+    if ((await this.conflictingLinks(model, owner, changes.links, client)).size)
       throw new Conflict('Scenario link conflicts with current data or cardinality; rebase or propose and review again');
     await this.validateSteps(graph, view, row, actions, changes, async candidate => {
       evidenceCheck?.assertComplete();
       await validateWorkflow?.(candidate);
       await scope.validate?.(candidate, [...touched.values()], changes.links.map(edge));
     }, scope.validateAction, evidenceCheck?.check);
-    for (const item of changes.links) {
-      if (item.removed) await graph.unlink(edge(item));
-    }
+    await graph.unlinkScenarioLinks(changes.links.filter(item => item.removed).map(edge));
+    const batch: ScenarioObjectWrite[] = [];
     for (const item of changes.objects) {
       const ref: ObjectRef = { type: item.type, id: item.id };
-      if (item.properties === null) { if (item.base_revision !== null) await graph.remove(ref, currentRevisions.get(item)!); }
-      else if (item.base_revision === null) await graph.create(ref, item.properties);
-      else {
-        const fields = Object.fromEntries(editedFields(item).map(field => [field, item.properties?.[field]]));
-        await graph.edit(ref, currentRevisions.get(item)!, fields);
+      if (item.properties === null || ref.type === documentChunkType) {
+        if (batch.length) await graph.writeScenarioObjects(batch.splice(0));
+        if (item.properties === null) {
+          if (item.base_revision !== null) await graph.remove(ref, currentRevisions.get(item)!);
+        } else if (item.base_revision === null) await graph.create(ref, item.properties);
+        else await graph.edit(ref, currentRevisions.get(item)!,
+          Object.fromEntries(editedFields(item).map(field => [field, item.properties?.[field]])));
+        continue;
       }
+      batch.push(item.base_revision === null ? { ref, fields: item.properties } : {
+        ref, revision: currentRevisions.get(item)!,
+        fields: Object.fromEntries(editedFields(item).map(field => [field, item.properties?.[field]])),
+      });
     }
-    for (const item of changes.links) if (!item.removed) await graph.link(edge(item));
+    await graph.writeScenarioObjects(batch);
+    await graph.linkBatch(changes.links.filter(item => !item.removed).map(edge), true);
     for (const step of actions) if (model.action(step.action).reservation) {
       if (!step.input) throw new Conflict('A reserved Scenario Action needs its original input');
       await new ResourceReservations(this.db).forAction(graph,step.action,step.input,step.request_id,'merge');

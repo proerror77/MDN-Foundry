@@ -10,11 +10,14 @@ export type DerivedExpression =
   | { op: 'linked'; path: {link:string;as?:string}[]; aggregate: 'count'|'sum'|'min'|'max'|'avg'|'select'; property?:string }
   | { op: 'property'; property:string }
   | { op: 'literal'; value:number }
+  | { op: 'timeseries'; property: string; aggregate: 'sum' | 'avg' | 'min' | 'max'; window: { size: number; step: number } }
   | { op: 'add'|'subtract'|'multiply'|'divide'; left:DerivedExpression; right:DerivedExpression };
 export const derivedExpressionSchema: z.ZodType<DerivedExpression> = z.lazy(() => z.union([
   z.strictObject({op:z.literal('linked'),path:z.array(z.strictObject({link:name,as:name.optional()})).min(1).max(16),aggregate:z.enum(['count','sum','min','max','avg','select']),property:z.string().min(1).optional()}),
   z.strictObject({op:z.literal('property'),property:z.string().min(1)}),
   z.strictObject({op:z.literal('literal'),value:z.number()}),
+  z.strictObject({op:z.literal('timeseries'),property:z.string().min(1),aggregate:z.enum(['sum','avg','min','max']),
+    window:z.strictObject({size:z.number().int().min(1).max(10000),step:z.number().int().min(1).max(10000)})}),
   z.strictObject({op:z.enum(['add','subtract','multiply','divide']),left:derivedExpressionSchema,right:derivedExpressionSchema}),
 ]));
 export const valueTypeRefSchema = z.strictObject({name,version:z.string().min(1).max(100)});
@@ -119,6 +122,17 @@ export const agentProfileSchema = z.strictObject({
   }).refine(hint => hint.action || hint.function, 'An Agent instruction requires an Action or Function')).max(30).optional(),
 });
 
+export const scenarioReviewRule = z.strictObject({
+  op: z.literal('reviewScenario'),
+  scenario: value,
+  expectedRevision: value,
+  review: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('submit'), reviewers: value, authorizeMerge: value.optional() }),
+    z.strictObject({ kind: z.literal('approve'), snapshot: value, decision: value.optional(), applyAuthorizedMerge: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('reject'), snapshot: value }),
+  ]),
+});
+export type ScenarioReviewRule = z.infer<typeof scenarioReviewRule>;
 export const webhookMethod = z.enum(['POST', 'PUT', 'PATCH', 'DELETE']);
 export const webhookPath = z.string().startsWith('/').max(2048);
 export const actionWebhookSchema = z.strictObject({
@@ -161,6 +175,7 @@ export const ontologySchema = z.strictObject({
   functionTypes: z.array(z.strictObject({
     apiName: name, description: z.string().min(1), parameters: jsonSchema, returns: jsonSchema,
     ...metadata,source: name.optional(), edits: z.boolean().optional(), version: z.string().min(1).max(100).optional(),
+    kind: z.literal('model').optional(),
     dependencies:functionDependenciesSchema.optional(), implementation: componentImplementationSchema.optional(),
   }).refine(fn => !fn.implementation || semanticVersion.test(fn.version ?? ''), 'A component Function needs a semantic version such as 1.0.0')
     .refine(fn => !fn.edits || !(fn.implementation?.models || fn.implementation?.stream), 'Model or streaming Functions must be read-only')
@@ -183,6 +198,7 @@ export const ontologySchema = z.strictObject({
       z.strictObject({ op: z.literal('deleteObject'), object: parameter, expectedRevision: value }),
       z.strictObject({ op: z.literal('editStruct'), object: parameter, expectedRevision: value, property:name, fields:z.record(name,value) }),
       z.strictObject({ op: z.literal('applyScenario'), scenario:value, expectedRevision:value, objectTypes:z.array(name),linkTypes:z.array(name) }),
+      scenarioReviewRule,
     ])).min(1).optional(),
     result: reference.optional(), function: name.optional(), functionVersion: z.string().regex(versionRange).optional(),
     effects: z.array(actionEffectSchema).max(20).optional(),

@@ -1,19 +1,20 @@
 import { HotEdits, type PriorEdits } from './hot-edits.js';
 import { ResourceReservations } from './resource-reservations.js';
+import { z } from 'zod';
 import { requireMachineryTransition } from './machinery-execution.js';
-import { digest, Conflict, InvalidInput, PermissionDenied, NotFound, type ExecutionActor } from '../core/identity.js';
+import { digest, Conflict, InvalidInput, PermissionDenied, NotFound, requireScope, type ExecutionActor, type Principal } from '../core/identity.js';
 import { timeOperation } from '../core/operation-timing.js';
 import { validator } from '../ontology/model.js';
 import { actionBatchSchema, type ActionCall, type ActionResultRead } from '../ontology/invocation.js';
 import { PublishedOntology } from './metadata.js';
 import { Access } from './access.js';
-import { objectRefSchema, type ObjectRef, type Value } from '../ontology/schema.js';
+import { objectRefSchema, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import { Objects } from './objects.js';
 import { Functions, type FunctionContext, type ScenarioEvaluation } from './functions.js';
 import { Effects, type ActionEffect } from './effects.js';
-import { Scenarios } from './scenarios.js';
-import { checkScenario, recordScenarioAction, type ScenarioMutation } from './scenario-store.js';
+import { Scenarios, type ScenarioDecisionSupport } from './scenarios.js';
+import { checkScenario, lockEdits, recordScenarioAction, type ScenarioMutation } from './scenario-store.js';
 import { JournalObjects, compensate, type ObjectChange, type LinkChange } from './action-journal.js';
 
 import { actionEffects, changeDigest, evaluate } from './action-values.js';
@@ -27,12 +28,16 @@ import { capturingDecisionReads } from './decision-evidence.js';
 import { withActionWriteBudget } from './provider-budgets.js';
 
 type TaskExecution = NonNullable<FunctionContext['execution']>;
+const mergeReceipt = (model: PublishedOntology, id: string, revision: number) => 'scenario-approval-merge:' + digest([model.release,id,revision]);
+const reviewTarget = (rule: ScenarioReviewRule, input: Record<string, unknown>) => ({
+  id: String(evaluate(rule.scenario, input)), revision: Number(evaluate(rule.expectedRevision, input)),
+});
 
 export type CommittedEffects = (model: PublishedOntology, owner: string, changes: readonly ObjectChange[]) => Promise<ActionEffect[]>;
 export class Actions {
   private readonly hotEdits = new HotEdits();
   constructor(private readonly db: Database, private readonly functions: Functions, private readonly effects?: Effects,
-    private readonly committedEffects?: CommittedEffects) {}
+    private readonly committedEffects?: CommittedEffects, private readonly scenarioDecisions?: ScenarioDecisionSupport<Record<string,unknown>,unknown>) {}
   /**
    * `context` is where the Action takes effect: in a Scenario, or on the live data. A merge replays a Scenario's Actions
    * inside the Scenario's view, but their edits take effect on the live data, so it checks them as live.
@@ -60,6 +65,11 @@ export class Actions {
       if (!model.implements(ref.type, type)) throw new InvalidInput('Action input type does not satisfy its contract');
       await objects.read(ref);
     }
+    for (const rule of model.action(name).rules ?? []) {
+      if (rule.op !== 'reviewScenario') continue;
+      const { id, revision } = reviewTarget(rule, input);
+      await new Scenarios(this.db).reviewActionOwner(objects.access, model, id, revision, rule.review.kind, objects.client);
+    }
     await requireMachineryTransition(objects, name, input);
     await this.checkSubmission(objects, name, input, signal, scenarioEvaluation, context);
   }
@@ -77,6 +87,41 @@ export class Actions {
     if ((await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`,
       [model.document.id], client)).rows[0]?.release !== model.release)
       throw new Conflict('Historical and prepared Actions are read-only');
+  }
+  /** Pin a single live merge to the owner, publication and exact submitted revision. */
+  private async authorizeReviewMerge(access: Access, model: PublishedOntology, id: string, revision: number, raw: unknown, client: Sql) {
+    requireScope(access.principal,'ontology:write');
+    const call = z.strictObject({ action: z.string(), input: z.record(z.string(),z.unknown()) }).parse(raw);
+    const action = model.action(call.action), rule = action.rules?.[0];
+    if (action.function || action.effects?.length || action.rules?.length !== 1 || rule?.op !== 'applyScenario')
+      throw new InvalidInput('Choose a published merge Action with one applyScenario rule and no external effects');
+    access.action(model,call.action);
+    const input = validator(action.parameters).parse(call.input) as Record<string,unknown>;
+    if (evaluate(rule.scenario,input) !== id || evaluate(rule.expectedRevision,input) !== revision)
+      throw new Conflict('The authorized merge must name the submitted Scenario and its new revision');
+    const grant = { action:call.action, input, revision, principal:access.principal };
+    const saved = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_merge_authorization=$4
+      WHERE id=$1 AND owner=$2 AND revision=$3 AND release=$5 AND state='open' AND kind='persisted' AND workflow_run_id IS NULL`,
+      [id,access.principal.owner,revision,grant,model.release],client);
+    if (!saved.rowCount) throw new Conflict('Scenario changed before authorizing the merge');
+  }
+
+  private async applyAuthorizedReviewMerge(reviewer: Access, model: PublishedOntology, id: string, revision: number, client: Sql, signal: AbortSignal) {
+    const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:Principal } | null}>(
+      `SELECT owner,review_merge_authorization FROM ${this.db.schema}.scenarios WHERE id=$1 AND release=$2 AND revision=$3
+        AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4 FOR UPDATE`,
+      [id,model.release,revision,reviewer.principal.owner],client);
+    const row = result.rows[0], grant = row?.review_merge_authorization;
+    if (!row || !grant || grant.revision !== revision || grant.principal.owner !== row.owner)
+      throw new Conflict('No owner-authorized merge for this Scenario revision');
+    const requestId = mergeReceipt(model,id,revision);
+    await this.db.withOwner(row.owner, () => this.db.withTransactionOwner(client,row.owner,async () => {
+      const owner = await Access.load(this.db,grant.principal,client);
+      requireScope(owner.principal,'ontology:write');
+      await this.execute(owner,model,grant.action,grant.input,requestId,undefined,undefined,signal,
+        {kind:'client',id:reviewer.principal.clientId ?? reviewer.principal.owner},undefined,client);
+      await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_merge_authorization=NULL WHERE id=$1 AND owner=$2`,[id,row.owner],client);
+    }));
   }
   private lockRequest(client: Sql, model: PublishedOntology, owner: string, requestId: string) {
     return this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
@@ -113,8 +158,8 @@ export class Actions {
         access.action(model, action);
         if (!model.actions.has(action)) throw new NotFound('Action is unavailable');
         const definition = model.action(action);
-        if (definition.function || definition.effects?.length || definition.rules?.some(rule => rule.op === 'applyScenario'))
-          throw new Conflict('Action batches require declarative rules without declared effects or Scenario merges');
+        if (definition.function || definition.effects?.length || definition.rules?.some(rule => rule.op === 'applyScenario' || rule.op === 'reviewScenario'))
+          throw new Conflict('Action batches require declarative rules without declared effects or Scenario lifecycle changes');
         return { requestId, action, input };
       });
       // Lock every request before taking the owner write lock, including when single Actions run in parallel.
@@ -180,6 +225,8 @@ export class Actions {
         throw new Conflict('Prepared Actions require a temporary Scenario evaluation');
     } else if (!hotPrior) await this.requireActive(model, suppliedClient);
     const action = model.action(actionName), input = validator(action.parameters).parse(raw) as Record<string, unknown>;
+    const reviews = action.rules?.filter(rule => rule.op === 'reviewScenario') ?? [];
+    const scenarios = new Scenarios(this.db, this.scenarioDecisions);
     if (scenarioEvaluation && (!model.scenario || execution || action.rules?.some(rule => rule.op === 'applyScenario')))
       throw new Conflict('Scenario evaluation requires a staged Action');
     const agentWebhook = !model.scenario && action.effects?.some(effect => 'webhook' in effect) &&
@@ -207,7 +254,7 @@ export class Actions {
     const priorResult = (client: Sql = scenarioEvaluation?.client ?? this.db.pool) => this.db.query(`SELECT digest,result FROM ${this.db.schema}.${journal} WHERE owner=$1 AND request_id=$2${model.scenario ? ' AND scenario_id=$3' : ''}`, [principal.owner, requestId, ...(model.scenario ? [model.scenario] : [])], client);
     // Live commits lock only the objects they touch; one whose conflicts objects cannot bound reruns exclusively.
     // Scenario edits, merges, batches and evidence-recording reads keep the exclusive lock.
-    const shared = !suppliedClient && !model.scenario && !capturingDecisionReads() && !action.rules?.some(rule => rule.op === 'applyScenario');
+    const shared = !suppliedClient && !model.scenario && !capturingDecisionReads() && !reviews.length && !action.rules?.some(rule => rule.op === 'applyScenario');
     // A commit waiting behind a long edit lock retries within its deadline; a supplied transaction cannot rerun.
     const commitTransaction = <T>(run: (client: Sql) => Promise<T>) => suppliedClient ? transaction(run)
       : this.db.waitForLocks(() => shared ? this.db.objectScopedTransaction(run, actionName) : transaction(run), signal);
@@ -221,8 +268,21 @@ export class Actions {
           validateCognitive(this.functions, { objects, principal: access.principal, signal }, validation, object),
         scenarioEdits: model.scenario ? [] as ScenarioMutation[] : undefined };
       const objects = model.scenario ? new Objects(this.db, model, access, client,change) : new JournalObjects(this.db,model,access,client,change);
+      const previousReview = reviews.length ? await priorResult(client) : undefined;
+      if (reviews.length && !previousReview?.rowCount) {
+        // Two reviewers may review each other's Scenarios concurrently. Acquire both owner edit locks in the same order.
+        const owners = new Set([principal.owner]);
+        for (const rule of reviews) {
+          const { id, revision } = reviewTarget(rule, input);
+          const owner = await scenarios.reviewActionOwner(access, model, id, revision, rule.review.kind, client);
+          owners.add(owner);
+          if (rule.review.kind === 'approve' && rule.review.applyAuthorizedMerge)
+            await this.lockRequest(client,model,owner,mergeReceipt(model,id,revision));
+        }
+        for (const owner of [...owners].sort()) await lockEdits(this.db, model, owner, client);
+      }
       await objects.lockWrites();
-      const previous = hotPrior ? hotPrior.get(requestId) : (await priorResult(client)).rows[0];
+      const previous = hotPrior ? hotPrior.get(requestId) : (previousReview ?? await priorResult(client)).rows[0];
       if (previous) {
         if (previous.digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
         signal.throwIfAborted(); await access.refresh(client); await beforeCommit?.(client);
@@ -246,6 +306,21 @@ export class Actions {
         else if(rule.op==='removeLink')await objects.unlink({type:rule.link,from:ref(rule.from),to:ref(rule.to)});
         else if(rule.op==='deleteObject')await objects.remove(objectRefSchema.parse(evaluate(rule.object,input)),Number(evaluate(rule.expectedRevision,input)));
         else if(rule.op==='applyScenario')await new Scenarios(this.db).mergeInto(objects,String(evaluate(rule.scenario,input)),Number(evaluate(rule.expectedRevision,input)),{objects:rule.objectTypes,links:rule.linkTypes,validateAction});
+        else if (rule.op === 'reviewScenario') {
+          const { id, revision } = reviewTarget(rule, input), review = rule.review;
+          if (review.kind === 'submit') {
+            const submitted = await scenarios.inviteReviewers(access, model, id, revision, evaluate(review.reviewers, input) as string[], client);
+            if (review.authorizeMerge) await this.authorizeReviewMerge(access, model, id, submitted.revision, evaluate(review.authorizeMerge,input), client);
+          } else {
+            const snapshot = String(evaluate(review.snapshot, input));
+            if (review.kind === 'approve') {
+              const decision = review.decision && evaluate(review.decision, input);
+              await scenarios.approveReview(access, model, id, revision, snapshot,
+                z.record(z.string(),z.unknown()).optional().parse(decision), client);
+              if (review.applyAuthorizedMerge) await this.applyAuthorizedReviewMerge(access,model,id,revision,client,signal);
+            } else await scenarios.rejectReview(access, model, id, revision, snapshot, client);
+          }
+        }
         else if(rule.op==='editStruct'){
           const target=objectRefSchema.parse(evaluate(rule.object,input)),current=await objects.read(target),before=current.properties[rule.property];
           if(!before||typeof before!=='object'||Array.isArray(before))throw new Conflict('Struct property is unavailable');
@@ -425,6 +500,8 @@ export class Actions {
       if(!original)throw new Conflict('The original Action has no reversible edit journal');
       if(original.release!==model.release)throw new Conflict('Undo requires the original publication');
       access.action(model,original.action);
+      if (model.action(original.action).rules?.some(rule => rule.op === 'reviewScenario'))
+        throw new Conflict('Change a Scenario review by submitting a new revision');
       const previous=(await this.db.query(`SELECT original_request_id,result FROM ${this.db.schema}.action_undo_requests WHERE owner=$1 AND request_id=$2`,[access.principal.owner,requestId],client)).rows[0];
       if(previous){
         if(previous.original_request_id!==originalRequestId)throw new Conflict('Undo request ID has different input');
