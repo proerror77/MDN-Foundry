@@ -32,6 +32,18 @@ fn ontology(input: &str) -> Option<Result<String, Failure>> {
     for _ in 0..times {
         let answer = match op {
             "get" => eigos::function::ontology::get(&arg(0), &arg(1)),
+            "generate" => {
+                let failure = |e: eigos::models::language_model::Failure| Failure { code:e.code, message:e.message };
+                eigos::models::language_model::generate(&arg(0), &arg(1)).map_err(failure)
+                    .and_then(|_| {
+                        let mut text=String::new();
+                        while let Some(chunk)=eigos::models::language_model::next().map_err(failure)? {
+                            eigos::function::streaming::emit(&chunk)?;
+                            text.push_str(&chunk);
+                        }
+                        Ok(Some(serde_json::json!(text).to_string()))
+                    })
+            },
             "outgoing" => eigos::http::outgoing::send(&arg(0)).map(Some)
                 .map_err(|failure| Failure { code: failure.code, message: failure.message }),
             "follow" => eigos::function::ontology::follow(&arg(0), &arg(1)).map(Some),
@@ -84,11 +96,19 @@ fn script(input: &str) -> Option<Result<String, Failure>> {
     Some(Ok(value.get("return").cloned().unwrap_or(serde_json::Value::Null).to_string()))
 }
 
+/// Recognizes the semantic search fixture's text without changing the ordinary echo contract.
+fn embedding(input: &str) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_str(input).ok()?;
+    let text = value.get("text")?.as_str()?.strip_prefix("f5-vector: ")?;
+    Some(if text.contains("north") { "[1,0]" } else { "[0,1]" })
+}
+
 impl Guest for Function {
     fn invoke(input: String) -> Result<String, Failure> {
         if let Some(result) = script(&input) { return result; }
         if let Some(result) = ontology(&input) { return result; }
         if let Some(value) = answer(&input) { return Ok(value.to_string()); }
+        if let Some(vector) = embedding(&input) { return Ok(vector.to_string()); }
         if let Some(n) = number(&input, "spin") {
             let mut x: u64 = 0;
             for i in 0..n { x = x.wrapping_add(std::hint::black_box(i % 7)); }
