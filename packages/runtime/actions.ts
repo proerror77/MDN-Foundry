@@ -306,14 +306,18 @@ export class Actions {
         )) throw new Conflict('The committed changes differ from the reviewed Scenario delta');
         if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links);
         else await this.db.query(`INSERT INTO ${this.db.schema}.action_changes(owner,request_id,release,action,result,objects,links) VALUES($1,$2,$3,$4,$5,$6,$7)`,[principal.owner,requestId,model.release,actionName,result,JSON.stringify(changes.objects),JSON.stringify(changes.links)],client);
-        if(this.committedEffects) pendingEffects.push(...await this.committedEffects(model, principal.owner, changes.objects));
+        if(this.committedEffects) {
+          // Extension callbacks keep their ordinary transaction view, including the original receipt.
+          if (buffer) await buffer.flushChanges();
+          pendingEffects.push(...await this.committedEffects(model, principal.owner, changes.objects));
+        }
       }
       if (!model.scenario) {
         if (change.reviewedChangeDigest && pendingEffects.length)
           throw new Conflict('Workflow merge cannot dispatch effects outside the reviewed declaration');
         pendingEffects.push(...actionEffects(model, actionName, input));
         if (pendingEffects.length) {
-          if (buffer) throw new Conflict('Retry the original Action with its committed effect');
+          if (buffer) await buffer.flushChanges();
           if (!this.effects) throw new Error('Action effects require a configured dispatcher');
           await this.effects.enqueue(client, access, model, actionName, requestId, pendingEffects);
         }

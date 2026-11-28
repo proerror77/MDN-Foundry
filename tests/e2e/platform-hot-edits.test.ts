@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Objects } from '../../packages/runtime/objects.js';
+import { Actions } from '../../packages/runtime/actions.js';
 import { Database } from '../../packages/runtime/database.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
 import { fixture, platformRuntime, principal } from '../platform-fixture.js';
@@ -91,6 +92,18 @@ test('a contended object batches compatible edits and keeps each authorization, 
     assert.equal(retained.properties.field1,0);
     assert.equal(retained.properties.field2,0);
     assert.equal(retained.properties.field3,1);
+    const notified = {...ref,id:'notified'};
+    await graph.create(notified,{...data,id:notified.id});
+    const noticeRuntime = platformRuntime(f.db,{effects:new Map([['Notify',async()=>{}]])});
+    let notifications=0;
+    const notifying = new Actions(f.db,noticeRuntime.functions,noticeRuntime.effects,async()=>{
+      notifications++;
+      return [{name:'Notify',handler:'Notify',payload:{}}];
+    });
+    await Promise.all([0,1,2].map(i=>notifying.apply(access,model,'Edit'+fields[i],
+      {record:notified,before:0,after:1,revision:1},'notice-'+i)));
+    assert.equal(notifications,3);
+    assert.equal((await f.db.query(`SELECT count(*)::int AS total FROM ${f.db.schema}.action_effects WHERE request_id LIKE 'notice-%'`)).rows[0]!.total,3);
     if (process.env.EIGOS_BENCH_HOT_EDITS === '1') {
       const values: number[] = fields.map(field => field === 'field2' || field === 'field4' ? 2 : 1);
       const instances = Number(process.env.MDN_BENCH_INSTANCES ?? 1);
