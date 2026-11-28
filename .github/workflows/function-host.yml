@@ -1,0 +1,42 @@
+name: Native component Functions
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: native-component-functions-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  component-functions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports: [5432:5432]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      EIGOS_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+      - run: npm ci --no-audit --no-fund
+      - name: Build the actual host and wasm32-wasip2 components
+        run: |
+          rustup target add wasm32-wasip2
+          cargo build --locked --manifest-path function-host/Cargo.toml
+          function-host/fixtures/build.sh "$RUNNER_TEMP/components"
+          echo "EIGOS_FUNCTION_HOST_BIN=$PWD/function-host/target/debug/eigos-function-host" >> "$GITHUB_ENV"
+          echo "EIGOS_FUNCTION_HOST_FIXTURES=$RUNNER_TEMP/components" >> "$GITHUB_ENV"
+      - name: Verify authorized model egress, progressive SDK and MCP delivery, telemetry and both embedding backends
+        run: |
+          node scripts/build-sdk.mjs
+          export FOUNDRY_TEST_SDK_ENTRY="$PWD/dist/foundry-sdk/sdk/index.js"
+          EIGOS_TEST_PGVECTOR=true node --import tsx --test tests/e2e/component-model-streams.test.ts
+          EIGOS_TEST_PGVECTOR=false node --import tsx --test --test-name-pattern='component embedding' tests/e2e/component-model-streams.test.ts

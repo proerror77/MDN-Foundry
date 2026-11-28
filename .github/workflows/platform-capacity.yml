@@ -1,0 +1,49 @@
+name: Platform capacity
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packages/runtime/hot-edits.ts'
+      - 'packages/runtime/actions.ts'
+      - 'packages/runtime/access.ts'
+      - 'tests/e2e/platform-hot-edits.test.ts'
+      - '.github/workflows/platform-capacity.yml'
+  schedule:
+    - cron: '37 2 * * *'
+permissions:
+  contents: read
+jobs:
+  hot-writes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        instances: [1, 2]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports: [5432:5432]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      EIGOS_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+      EIGOS_BENCH_HOT_EDITS: '1'
+      MDN_BENCH_INSTANCES: ${{ matrix.instances }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Compare 1, 4 and 16 callers editing one object
+        run: |
+          node --import tsx --test tests/e2e/platform-hot-edits.test.ts | tee hot-writes.tap
+          sed -n 's/^# \({"evidence":"synthetic","concurrency".*}\)$/\1/p' hot-writes.tap | jq -s . > hot-writes.json
+          jq -e 'length == 9 and all(.successful == 64)' hot-writes.json
+          jq 'group_by(.concurrency) | map({concurrency:.[0].concurrency,medianPerSecond:(map(.perSecond)|sort|.[1])})' hot-writes.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hot-writes-${{ matrix.instances }}
+          path: hot-writes.json

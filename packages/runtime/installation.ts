@@ -24,7 +24,7 @@ export interface InstalledRuntime extends Capabilities {
   effects: ReturnType<typeof assembleRuntime>['effects'];
   projectTaskResult: TaskResultProjection;
   scheduledTerminals?: ReadonlyMap<string, ScheduleTerminal>;
-  scenarioDecisions?: ScenarioDecisionSupport;
+  scenarioDecisions?: ScenarioDecisionSupport<Record<string,unknown>,unknown>;
 }
 
 export interface Installation {
@@ -34,6 +34,7 @@ export interface Installation {
   runtimeId(core: string): string;
   assemble(db: Database): InstalledRuntime;
   afterActivation?(db: Database, model: Ontology): Promise<void>;
+  upgradeData?(db: Database, model: Ontology): Promise<void>;
   driver(): AgentDriver;
 }
 const file = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
@@ -82,6 +83,10 @@ export async function loadInstallation(path: string): Promise<Installation> {
     for (const fn of registration.functions ?? []) {
       if (typeof fn.handler !== 'function') throw new Error('Versioned Function handler is unavailable');
     }
+    const decisions = registration.scenarioDecisions;
+    if (decisions && (typeof decisions.inspect !== 'function' || typeof decisions.capture !== 'function' ||
+        typeof decisions.validateApproval !== 'function' || decisions.parseDecision !== undefined && typeof decisions.parseDecision !== 'function'))
+      throw new Error('Invalid installed Scenario decision adapter');
     if (registration.driver && typeof registration.driver !== 'function') throw new Error('Invalid AgentDriver factory');
   }
   return {
