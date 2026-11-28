@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { Conflict, digest } from '../core/identity.js';
 import { objectRefSchema } from '../ontology/schema.js';
+import type { PublishedOntology } from './metadata.js';
 import type { Objects } from './objects.js';
 import type { Database, Sql } from './database.js';
 
@@ -17,6 +18,26 @@ type Occupied = ResourceAllocation & { state: 'held' | 'committed' };
 type Dispatch = { operation: string; intent: string; before_rows: Occupied[]; confirmation_effect: string | null;
   final_rows: ResourceAllocation[]; final_state: 'held' | 'committed' };
 
+function reservationContract(model: PublishedOntology, name: string) {
+  const action=model.actions.get(name), policy=action?.reservation;
+  if (!action || !policy) return null;
+  const confirmation = action.effects?.find(effect => effect.name === policy.confirmationEffect);
+  const webhook = confirmation && 'webhook' in confirmation ? confirmation.webhook : undefined;
+  const functions=[action.function,webhook?.function,...action.submissionCriteria.map(check=>check.function)].filter((n):n is string=>!!n);
+  return digest({action,functions:functions.map(n=>({definition:model.functions.get(n),binding:model.bindings.functions[n]})),
+    source:policy.sharedSource && model.sources.get(policy.sharedSource),
+    sourceBinding:policy.sharedSource && model.bindings.sources[policy.sharedSource],
+    webhook: webhook && model.bindings.webhooks?.[webhook.source]});
+}
+
+/** An uncertain delivery may survive a release, provided its published confirmation contract still exists. */
+export async function checkPendingReservationContracts(db:Database,model:PublishedOntology,client:Sql) {
+  const pending=await db.query<{action_name:string;contract:string}>(`SELECT DISTINCT action_name,contract
+    FROM ${db.schema}.reservation_dispatches WHERE ontology=$1`,[model.document.id],client);
+  for(const row of pending.rows) if(reservationContract(model,row.action_name)!==row.contract)
+    throw new Conflict('Reconcile pending supplier reservations before changing their Action contract');
+}
+
 export async function initializeResourceReservations(db: Database) {
   await db.transaction(async client => {
     await db.query("SELECT pg_advisory_xact_lock(hashtextextended('eigos:extension:btree_gist',0))", [], client);
@@ -32,6 +53,7 @@ export async function initializeResourceReservations(db: Database) {
     );
     CREATE TABLE IF NOT EXISTS ${db.schema}.reservation_dispatches (
       owner text NOT NULL, holder text NOT NULL, operation text NOT NULL, intent text NOT NULL,
+      ontology text NOT NULL,action_name text NOT NULL,contract text NOT NULL,
       before_rows jsonb NOT NULL,confirmation_effect text,final_rows jsonb NOT NULL,final_state text NOT NULL,
       PRIMARY KEY(owner,holder), UNIQUE(owner,operation)
     );
@@ -108,7 +130,7 @@ export class ResourceReservations {
     const allocations = this.allocations(raw);
     if (graph.model.scenario) return;
     const holder = JSON.stringify([graph.model.document.id,object.type,object.id]);
-    const operation = JSON.stringify([graph.model.release,name,requestId]);
+    const operation = JSON.stringify([graph.model.document.id,name,requestId]);
     const intent = digest({allocations,state:policy.state});
     const pending = await this.lock(graph.owner,holder,graph.client);
     if (pending && (pending.operation!==operation || pending.intent!==intent)) throw new Conflict('A supplier operation still holds this reservation');
@@ -135,15 +157,15 @@ export class ResourceReservations {
     if (rows.rows.some(row=>row.overlapping)) throw new Conflict('Requested resource intervals overlap');
     await this.write(graph.owner,holder,rows.rows,'held',graph.client);
     await this.db.query(`INSERT INTO ${this.db.schema}.reservation_dispatches
-      (owner,holder,operation,intent,before_rows,confirmation_effect,final_rows,final_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      (owner,holder,operation,intent,before_rows,confirmation_effect,final_rows,final_state,ontology,action_name,contract) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
       [graph.owner,holder,operation,intent,JSON.stringify(before),policy.confirmationEffect ?? null,
-        JSON.stringify(allocations),policy.state==='held'?'held':'committed'],graph.client);
+        JSON.stringify(allocations),policy.state==='held'?'held':'committed',graph.model.document.id,name,reservationContract(graph.model,name)],graph.client);
     if (policy.confirmationEffect) await this.journal(graph.owner,holder,journalId,before,true,graph.client);
   }
 
   /** A declared outbox fulfillment becomes authoritative in the transaction that acknowledges that exact effect. */
-  async finishEffect(owner: string, release: string, action: string, request: string, effect: string, completed: boolean, client: Sql) {
-    const operation=JSON.stringify([release,action,request]);
+  async finishEffect(owner: string, ontology: string, action: string, request: string, effect: string, completed: boolean, client: Sql) {
+    const operation=JSON.stringify([ontology,action,request]);
     const match=(await this.db.query<{holder:string}>(`SELECT holder FROM ${this.db.schema}.reservation_dispatches
       WHERE owner=$1 AND operation=$2 AND confirmation_effect=$3`,[owner,operation,effect],client)).rows[0];
     if (!match) return;

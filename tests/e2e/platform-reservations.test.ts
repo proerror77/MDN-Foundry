@@ -81,9 +81,10 @@ test('a published Action and its supplier dispatch retain exclusive intervals th
       {functions:[{definition,implementationId:'synthetic',handler}],effects:new Map([['ConfirmResource',async()=>{
         if (effectFails) throw new Error('Synthetic delivery acknowledgement missing');
       }]])});
-    const model=await f.metadata.publish(doc,cap,f.publisher);
+    let model=await f.metadata.publish(doc,cap,f.publisher);
     await setGrants(f.db,principal.owner,businessGrants(model));
-    const access=await Access.load(f.db,principal), graph=new Objects(f.db,model,access);
+    const access=await Access.load(f.db,principal);
+    let graph=new Objects(f.db,model,access);
     const room={type:'TestRecord',id:'resource'}, a={type:'TestRecord',id:'holder-a'}, b={type:'TestRecord',id:'holder-b'};
     for(const ref of [room,a,b])await graph.create(ref,{id:ref.id,name:ref.id});
     const first={allocation:'one',resource:room,start:'2026-12-01T10:00:00Z',end:'2026-12-01T11:00:00Z'};
@@ -101,6 +102,12 @@ test('a published Action and its supplier dispatch retain exclusive intervals th
     await assert.rejects(call('ReleaseResource',args(a,[],2),'release-before-reconcile'),/still holds/);
     await assert.rejects(call('SupplierAllocateResource',input,'lost'),/may have been dispatched/);
     assert.equal(calls,1);
+    const incompatible=structuredClone(doc);
+    incompatible.version='2';
+    incompatible.actionTypes.find(action=>action.apiName==='SupplierAllocateResource')!.reservation!.state='held';
+    await assert.rejects(f.metadata.publish(incompatible,cap,f.publisher),/pending supplier reservations/);
+    model=await f.metadata.publish({...doc,version:'3'},cap,f.publisher);
+    graph=new Objects(f.db,model,access);
     await operations.reconcile(principal.owner,'lost',input,async()=>{},async()=>a,graph);
     await call('SupplierAllocateResource',input,'lost');
     await call('SupplierAllocateResource',input,'lost');

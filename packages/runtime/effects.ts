@@ -150,7 +150,7 @@ export class Effects {
         if (row.confirms_reservation) {
           await this.db.transaction(async client => {
             if ((await mark(client)).rowCount) await new ResourceReservations(this.db)
-              .finishEffect(claim.owner,row.release,row.action,row.request_id,row.name,completed,client);
+              .finishEffect(claim.owner,row.ontology,row.action,row.request_id,row.name,completed,client);
           });
         } else await mark(this.db.pool);
       });
