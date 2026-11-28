@@ -158,6 +158,12 @@ test('a published Action and its supplier dispatch retain exclusive intervals th
     ]);
     assert.equal(shared.filter(row=>row.status==='fulfilled').length,1);
     assert(shared.some(row=>row.status==='rejected' && /reserved/.test(String(row.reason))));
+    const winner = shared[0]!.status==='fulfilled' ? principal : peer;
+    const holder = winner===principal ? a : b;
+    await setGrants(f.db,winner.owner,grants.filter(grant=>grant.permission!=='dispatch_source'));
+    const revoked = await Access.load(f.db,winner);
+    await assert.rejects(cap.actions.undo(revoked,model,'shared','revoked-undo'),/permission/i);
+    await assert.rejects(cap.actions.apply(revoked,model,'ReleaseResource',args(holder,[],winner===principal?5:2),'revoked-release'),/permission/i);
     assert.equal((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.reservation_dispatches`)).rows[0]!.n,0);
   }finally{await f.close();}
 });
