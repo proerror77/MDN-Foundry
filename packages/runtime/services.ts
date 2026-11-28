@@ -115,7 +115,9 @@ export class OntologyServiceCache {
     private readonly build: (ontologyId: string) => OntologyServiceMap,
     maxEntries = DEFAULT_ONTOLOGY_SERVICE_CACHE_SIZE,
   ) {
-    this.maxEntries = Math.max(0, Math.trunc(maxEntries));
+    this.maxEntries = Number.isFinite(maxEntries)
+      ? Math.max(0, Math.trunc(maxEntries))
+      : DEFAULT_ONTOLOGY_SERVICE_CACHE_SIZE;
     this.defaultServices = build(defaultOntologyId);
   }
   get(ontologyId?: string): OntologyServiceMap {

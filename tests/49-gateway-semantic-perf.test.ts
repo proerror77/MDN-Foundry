@@ -170,14 +170,17 @@ test('SemanticSearch.index() batches DB reads/writes, runs bounded concurrent em
     let inFlight = 0;
     let maxInFlight = 0;
     let embedCalls = 0;
+    let totalEmbedMs = 0;
     const delayedEmbed = makeEmbedFunction('EmbedBatch', 'embed-batch-v1', async text => {
+      const callStarted = performance.now();
       embedCalls++;
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
-        await delay(35);
+        await delay(50);
         return deterministicVector(text);
       } finally {
+        totalEmbedMs += performance.now() - callStarted;
         inFlight--;
       }
     });
@@ -241,8 +244,11 @@ test('SemanticSearch.index() batches DB reads/writes, runs bounded concurrent em
     assert.equal(indexResult.indexed, totalObjects);
     assert.equal(embedCalls, totalObjects, 'Duplicate refs must be deduplicated before embedding');
     assert(maxInFlight >= 4 && maxInFlight <= 6, `Expected bounded concurrency in [4..6], got ${maxInFlight}`);
-    // Serial 36 * 35ms = 1260ms+; with concurrency 6, 6 waves * 35ms ≈ 210ms.
-    assert(elapsedMs < 1050, `Expected concurrent embedding speedup (<1050ms), took ${Math.round(elapsedMs)}ms`);
+    // Relative speedup check: serial execution would take >= totalEmbedMs; bounded concurrency (~6) finishes well under 65%.
+    assert(
+      elapsedMs < totalEmbedMs * 0.65,
+      `Expected concurrent embedding speedup (<65% of ${Math.round(totalEmbedMs)}ms cumulative embed time), took ${Math.round(elapsedMs)}ms`,
+    );
     // Single object-scoped write transaction + single bulk upsert for all 36 objects (vs 36 tx + 36 inserts before).
     assert.equal(beginCount, 1, `Expected 1 write transaction for 36 objects, got ${beginCount}`);
     assert.equal(vectorInsertCount, 1, `Expected 1 bulk semantic_vectors upsert for 36 objects, got ${vectorInsertCount}`);
@@ -638,6 +644,12 @@ test('OntologyServiceCache enforces bounded LRU, precomputes mcpInputSchema, and
     assert.strictEqual(cache.get('AlphaOntology'), alphaMap);
     assert.strictEqual(cache.get('PlatformFixture'), cache.defaultServices);
     assert.notStrictEqual(cache.get('BetaOntology'), betaMap);
+
+    // Non-finite maxEntries values safely fall back to the bounded default (32) rather than disabling eviction.
+    const nanCache = new OntologyServiceCache('PlatformFixture', () => cache.defaultServices, Number.NaN);
+    const infCache = new OntologyServiceCache('PlatformFixture', () => cache.defaultServices, Number.POSITIVE_INFINITY);
+    assert.equal(nanCache.maxEntries, 32);
+    assert.equal(infCache.maxEntries, 32);
 
     // Precomputed mcpInputSchema shares static schema instances across ontologies and isolates list_branches defaults.
     assert.strictEqual(alphaMap.get('read_object')!.mcpInputSchema, cache.defaultServices.get('read_object')!.mcpInputSchema);

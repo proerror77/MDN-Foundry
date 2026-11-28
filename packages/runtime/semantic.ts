@@ -442,9 +442,11 @@ export class SemanticSearch {
       for (let i = 0; i < prepared.length; i++) {
         const item = prepared[i]!;
         const current = currentObjects[i]!;
+        const currentText = nestedValue(current.properties, configuration.property);
         if (
           current.revision !== item.revision ||
-          digest(nestedValue(current.properties, configuration.property)) !== item.textDigest
+          typeof currentText !== 'string' ||
+          digest(currentText) !== item.textDigest
         )
           throw new Conflict('Object changed while its embedding was generated; retry indexing');
       }
