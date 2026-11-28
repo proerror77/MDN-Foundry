@@ -1,7 +1,72 @@
+import pg from 'pg';
 import { z } from 'zod';
 import { digest } from '../core/identity.js';
 import { initializeModelEgress } from './model-egress.js';
-import type { Database } from './database.js';
+import type { Database, Sql } from './database.js';
+
+const securityEpochTables = [
+  'resource_grants',
+  'property_security',
+  'object_policies',
+  'security_memberships',
+  'ontology_resource_projects',
+  'accounts',
+] as const;
+
+const localSecurityGenerations = new WeakMap<Database, number>();
+
+export function getSecurityCacheGeneration(db: Database): number {
+  return localSecurityGenerations.get(db) ?? 0;
+}
+
+export function notifySecurityCacheInvalidated(db: Database): void {
+  localSecurityGenerations.set(db, (localSecurityGenerations.get(db) ?? 0) + 1);
+}
+
+export async function attachSecurityEpochTrigger(db: Database, table: string): Promise<void> {
+  if (!/^[a-z_][a-z0-9_]*$/.test(table)) throw new Error(`Invalid table name: ${table}`);
+  const s = db.schema;
+  const rel = pg.escapeLiteral(`${s}.${table}`);
+  const fn = pg.escapeLiteral(`${s}.bump_security_epoch()`);
+  const createTrigger = pg.escapeLiteral(
+    `CREATE TRIGGER eigos_bump_security_epoch AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ${s}.${table} FOR EACH STATEMENT EXECUTE FUNCTION ${s}.bump_security_epoch()`,
+  );
+  await db.query(`DO $sec$
+  DECLARE
+    rel_oid regclass := to_regclass(${rel});
+    fn_oid regprocedure := to_regprocedure(${fn});
+  BEGIN
+    IF rel_oid IS NOT NULL AND fn_oid IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM pg_trigger
+         WHERE tgrelid = rel_oid AND tgname = 'eigos_bump_security_epoch' AND NOT tgisinternal
+       ) THEN
+      EXECUTE ${createTrigger};
+    END IF;
+  END $sec$;`);
+}
+
+export async function bumpSecurityEpoch(db: Database, client?: Sql): Promise<string> {
+  const s = db.schema;
+  const seq = pg.escapeLiteral(`${s}.security_epoch_seq`);
+  const rawSchema = pg.escapeLiteral(s.slice(1, -1));
+  const result = await db.query<{ epoch: string }>(
+    `WITH bumped AS (
+      INSERT INTO ${s}.security_epoch(singleton, epoch)
+        VALUES (true, nextval(${seq}))
+      ON CONFLICT (singleton) DO UPDATE
+        SET epoch = nextval(${seq})
+      RETURNING epoch
+    ), notified AS (
+      SELECT pg_notify('eigos_security_epoch', ${rawSchema} || ':' || epoch::text) FROM bumped
+    )
+    SELECT epoch::text AS epoch FROM bumped`,
+    [],
+    client,
+  );
+  notifySecurityCacheInvalidated(db);
+  return result.rows[0]!.epoch;
+}
 
 const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 const condition = z.discriminatedUnion('op', [
@@ -20,10 +85,39 @@ type Expression = z.infer<typeof expressionSchema>;
 export type SecurityContext = { subject: string; groups: string[]; markings: string[] };
 
 export async function initializeSecurity(db: Database) {
-  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.security_memberships (
+  const s = db.schema;
+  const seqLiteral = pg.escapeLiteral(`${s}.security_epoch_seq`);
+  const rawSchemaLiteral = pg.escapeLiteral(s.slice(1, -1));
+  await db.query(`CREATE TABLE IF NOT EXISTS ${s}.security_memberships (
     subject text NOT NULL, kind text NOT NULL CHECK(kind IN ('group','marking')), name text NOT NULL, PRIMARY KEY(subject,kind,name));
-    CREATE TABLE IF NOT EXISTS ${db.schema}.object_policies (
-    ontology text NOT NULL, type text NOT NULL, policy jsonb NOT NULL, PRIMARY KEY(ontology,type));`);
+    CREATE TABLE IF NOT EXISTS ${s}.object_policies (
+    ontology text NOT NULL, type text NOT NULL, policy jsonb NOT NULL, PRIMARY KEY(ontology,type));
+    CREATE SEQUENCE IF NOT EXISTS ${s}.security_epoch_seq START 2;
+    CREATE TABLE IF NOT EXISTS ${s}.security_epoch (
+      singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+      epoch bigint NOT NULL DEFAULT 1
+    );
+    INSERT INTO ${s}.security_epoch(singleton) VALUES (true) ON CONFLICT DO NOTHING;
+    GRANT SELECT ON ${s}.security_epoch TO PUBLIC;
+    CREATE OR REPLACE FUNCTION ${s}.bump_security_epoch() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $sec$
+    DECLARE next_epoch bigint;
+    BEGIN
+      UPDATE ${s}.security_epoch
+        SET epoch = pg_catalog.nextval(${seqLiteral})
+        WHERE singleton = true
+        RETURNING epoch INTO next_epoch;
+      IF next_epoch IS NULL THEN
+        INSERT INTO ${s}.security_epoch(singleton, epoch)
+          VALUES (true, pg_catalog.nextval(${seqLiteral}))
+          ON CONFLICT (singleton) DO UPDATE
+          SET epoch = pg_catalog.nextval(${seqLiteral})
+          RETURNING epoch INTO next_epoch;
+      END IF;
+      PERFORM pg_catalog.pg_notify('eigos_security_epoch', ${rawSchemaLiteral} || ':' || next_epoch::text);
+      RETURN NULL;
+    END $sec$;`);
+  for (const table of securityEpochTables) await attachSecurityEpochTrigger(db, table);
   await initializeModelEgress(db);
 }
 export function permits(expression: Expression | undefined, properties: Record<string, unknown>, context: SecurityContext): boolean {

@@ -14,7 +14,10 @@ export class Worker {
   private readonly controller = new AbortController();
   private readonly waiters = new Set<() => void>();
   private notifications = 0;
-  constructor(private readonly tasks: Tasks, private readonly agent: { run(task: Task, signal: AbortSignal): Promise<unknown> }, private readonly schedules?: {promoteOne():Promise<boolean>}, private readonly scheduledRunner?: {run(task:Task,signal:AbortSignal):Promise<unknown>}) {}
+  private readonly deadLetterReapIntervalMs: number;
+  constructor(private readonly tasks: Tasks, private readonly agent: { run(task: Task, signal: AbortSignal): Promise<unknown> }, private readonly schedules?: {promoteOne():Promise<boolean>}, private readonly scheduledRunner?: {run(task:Task,signal:AbortSignal):Promise<unknown>}, deadLetterReapIntervalMs = Math.max(100, Number(process.env.EIGOS_TASK_REAP_INTERVAL_MS ?? 5000) || 5000)) {
+    this.deadLetterReapIntervalMs = deadLetterReapIntervalMs;
+  }
   async runOne(lane?: TaskLane): Promise<boolean> {
     if (lane !== 'interactive') await this.schedules?.promoteOne();
     const task = await this.tasks.claim(lane);
@@ -69,6 +72,7 @@ export class Worker {
     listener.on('notification', () => this.wake());
     listener.on('error', () => this.stop());
     const consumers: Promise<void>[] = [];
+    const releaseReaper = this.tasks.registerBackgroundReaper();
     try {
       await listener.query('LISTEN eigos_tasks');
       // Each Worker runs EIGOS_WORKER_SLOTS tasks at once, 4 by default (runtime budget 06.1).
@@ -77,12 +81,35 @@ export class Worker {
         // Provider-backed scheduled Actions have a slot even when every interactive slot is busy.
         consumers.push(this.consume('scheduled'), ...Array.from({ length: slots }, () => this.consume('interactive')));
       } else consumers.push(...Array.from({ length: slots }, () => this.consume()));
+      consumers.push(this.reapDeadLettersLoop());
       await Promise.all(consumers);
     } finally {
       this.stop();
       await Promise.allSettled(consumers);
+      releaseReaper();
       await listener.query('UNLISTEN eigos_tasks').catch(() => {});
       listener.release();
+    }
+  }
+  private async reapDeadLettersLoop() {
+    while (!this.controller.signal.aborted) {
+      try {
+        await this.tasks.reapDeadLetters();
+      } catch (error) {
+        if (this.controller.signal.aborted) break;
+        console.error('Task dead-letter reaper failed', error instanceof Error ? error.message : 'Unknown error');
+      }
+      if (this.controller.signal.aborted) break;
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          this.controller.signal.removeEventListener('abort', done);
+          resolve();
+        };
+        const timer = setTimeout(done, this.deadLetterReapIntervalMs);
+        timer.unref();
+        this.controller.signal.addEventListener('abort', done, { once: true });
+      });
     }
   }
   private async consume(lane?: TaskLane) {

@@ -8,6 +8,7 @@ import { ontologySchema, type OntologyDocument } from '../ontology/schema.js';
 import { Access, resource, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type Bindings } from './metadata.js';
+import { attachSecurityEpochTrigger, notifySecurityCacheInvalidated } from './security.js';
 
 const identifier = z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/).max(80);
 export const projectSchema = z.strictObject({ ontology: identifier, id: identifier, name: z.string().min(1).max(200) });
@@ -29,6 +30,7 @@ export async function initializeGovernance(db: Database) {
       revision integer NOT NULL DEFAULT 1, state text NOT NULL DEFAULT 'draft', candidate text REFERENCES ${db.schema}.releases(digest),
       reviewer text, reviewed_digest text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
     ALTER TABLE ${db.schema}.ontology_branches ADD COLUMN IF NOT EXISTS machinery_evidence jsonb;`);
+  await attachSecurityEpochTrigger(db, 'ontology_resource_projects');
 }
 export interface Branch {
   id: string; ontology: string; project: string | null; name: string; author: string; base_release: string;
@@ -175,6 +177,7 @@ export class Governance {
       await access.refresh(client);
       for (const name of input.resources) await this.db.query(`INSERT INTO ${this.db.schema}.ontology_resource_projects(ontology,resource,project) VALUES($1,$2,$3)
         ON CONFLICT(ontology,resource) DO UPDATE SET project=excluded.project`, [input.ontology,name,input.project], client);
+      notifySecurityCacheInvalidated(this.db);
       return input;
     });
   }
@@ -394,7 +397,12 @@ export class Governance {
       await this.metadata.activate(input.release,this.bindings,access,client);
       if(row.project) {
         const base=resources((await this.metadata.get(row.base_release,client)).document);
-        for(const name of resources(row.body).keys()) if(!base.has(name))await this.db.query(`INSERT INTO ${this.db.schema}.ontology_resource_projects(ontology,resource,project) VALUES($1,$2,$3)`,[row.ontology,name,row.project],client);
+        let assigned = false;
+        for(const name of resources(row.body).keys()) if(!base.has(name)){
+          await this.db.query(`INSERT INTO ${this.db.schema}.ontology_resource_projects(ontology,resource,project) VALUES($1,$2,$3)`,[row.ontology,name,row.project],client);
+          assigned = true;
+        }
+        if (assigned) notifySecurityCacheInvalidated(this.db);
       }
       await access.refresh(client);
       await this.db.query(`UPDATE ${this.db.schema}.ontology_branches SET state='merged',revision=revision+1,updated_at=now() WHERE id=$1`,[row.id],client);
