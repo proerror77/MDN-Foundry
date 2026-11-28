@@ -307,7 +307,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
     Object.values(properties).some(property => property.classification) && !Object.values(properties).some(property => property.derived) &&
     keys.every(key => !key.includes('.') && properties[key] && !properties[key].classification);
   const plan = await compileSet(model, access, graph, { op: 'query', query: members }, completePage ? query.type : undefined);
-  const output = plan && compileQueryOrder(model, access, plan, query, input.offset, limit);
+  const output = plan && compileQueryOrder(model, access, plan, query, input.offset, limit, graph.recordsStoredOrderFields(query));
   if (!plan || !output) return undefined;
   const response = await kernel.query(access.principal.owner, plan, output, version);
   if (completePage && response && response.total !== response.refs.length) return undefined;

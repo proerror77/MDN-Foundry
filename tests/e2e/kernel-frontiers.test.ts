@@ -27,6 +27,8 @@ test('bounded traversals, intersections and directional differences match the re
     document.objectTypes.push({apiName:'GuardedValue',displayName:'Guarded value',description:'Synthetic query target',
       primaryKey:'id',titleProperty:'id',interfaces:{},properties:{
         id:{description:'ID',required:true,schema:{type:'string'}},
+        sortKey:{description:'Optional numeric sort key',required:false,schema:{type:'integer'}},
+        textKey:{description:'Optional string sort key',required:false,schema:{type:'string'}},
         detail:{description:'Classified detail',required:true,schema:{type:'string'},classification:{sensitivity:'CONFIDENTIAL',compartments:['FIXTURE']}},
       }});
     const bindings = installation.assemble(db);
@@ -72,6 +74,25 @@ test('bounded traversals, intersections and directional differences match the re
     }
     const all=querySchema.parse({type:'GuardedValue',orderBy:[{property:'id'}],limit:1});
     assert.equal(await queryWithKernel(kernel,model,access,graph,{query:all,offset:0}),undefined);
+    const protectedFields = ['sortKey','textKey'].map(field => `${model.document.id}/property/GuardedValue/${field}`);
+    const baseGrants = businessGrants(model).filter(g=>!protectedFields.includes(g.resource));
+    await db.query(`INSERT INTO ${db.schema}.property_security(ontology,type,property)
+      VALUES($1,'GuardedValue','sortKey'),($1,'GuardedValue','textKey')`, [model.document.id]);
+    for (const id of ['absent','one']) for (const field of ['sortKey','textKey']) {
+      await setGrants(db,principal.owner,[...baseGrants,...protectedFields.map(resource=>({resource,permission:'view_property' as const}))]);
+      const observed = await Access.load(db,principal), reference = await Access.load(db,principal);
+      const query = querySchema.parse({type:'GuardedValue',where:{id},orderBy:[{property:field}],limit:1});
+      const actual = await queryWithKernel(kernel,model,observed,new Objects(db,model,observed),{query,offset:0});
+      assert(actual);
+      const expected = await new Objects(db,model,reference).query(query);
+      assert.deepEqual(actual.items,expected.items);
+      const actualProof = observed.dataRequirements(), expectedProof = reference.dataRequirements();
+      await setGrants(db,principal.owner,baseGrants);
+      const revoked = await Access.load(db,principal);
+      const allowed = await revoked.canReturn(expectedProof);
+      if (field === 'sortKey') assert.equal(allowed,false,'the stored numeric order key was read even for a missing row or value');
+      assert.equal(await revoked.canReturn(actualProof),allowed);
+    }
     const overflow = {set:{op:'traverse' as const,set:narrow,path,frontierLimit:2},limit:1};
     await assert.rejects(sets.evaluate(access,model,overflow),/frontier limit/);
     assert.equal(await evaluateWithKernel(kernel,model,access,graph,overflow),undefined);

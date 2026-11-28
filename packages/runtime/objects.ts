@@ -606,16 +606,29 @@ export class Objects {
       return expression;
     };
   }
+  private supportsScalarFilter(args: z.output<typeof querySchema>, types: string[]) {
+    return supportsStoredPredicate(args.filter)
+      && this.mayUseStoredFields(args.type, types, [...Object.keys(args.where), ...predicateFields(args.filter)]);
+  }
+
+  private supportsScalarOrder(args: z.output<typeof querySchema>, types: string[]) {
+    return !args.orderBy || this.mayUseStoredFields(args.type, types, args.orderBy.map(item => item.property))
+      && args.orderBy.every(item => supportsStoredOrder(this.model.propertyPath(args.type, item.property)));
+  }
+
+  /** PostgreSQL checks each stored ORDER BY cell before it reads any rows, including for an empty result. */
+  recordsStoredOrderFields(args: z.output<typeof querySchema>) {
+    const types = this.model.concreteTypes(args.type);
+    return this.supportsScalarFilter(args, types) && this.supportsScalarOrder(args, types);
+  }
   private async scalarCandidates(args: z.output<typeof querySchema>, among?: readonly string[]) {
     const types = this.model.concreteTypes(args.type);
-    if (!supportsStoredPredicate(args.filter) ||
-      !this.mayUseStoredFields(args.type, types, [...Object.keys(args.where), ...predicateFields(args.filter)])) return undefined;
+    if (!this.supportsScalarFilter(args, types)) return undefined;
     const selection = await this.storedSelection(args, false, among);
     if (!selection) return { objects: [], ordered: true };
     const { values, bind, clauses, property, tables } = selection;
     if (args.filter) clauses.push(storedPredicate(args.filter, property, bind));
-    const ordered = !args.orderBy || this.mayUseStoredFields(args.type, types, args.orderBy.map(item => item.property))
-      && args.orderBy.every(item => supportsStoredOrder(this.model.propertyPath(args.type, item.property)));
+    const ordered = this.supportsScalarOrder(args, types);
     const order = ordered ? (args.orderBy ?? []).map(item =>
       `NULLIF(${property(item.property)},'null'::jsonb) ${item.direction.toUpperCase()} NULLS LAST`) : [];
     order.push('to_json(o.type)::text COLLATE "C"', 'to_json(o.id)::text COLLATE "C"');
