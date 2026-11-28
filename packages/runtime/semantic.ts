@@ -329,7 +329,12 @@ export class SemanticSearch {
   }
   private canPushSql(model: PublishedOntology, configuration: Configuration, from?: DocumentScope): boolean {
     if (from) return false;
-    if (configuration.type === scenarioMetadataType || processLogTarget(model, configuration.type)) return false;
+    if (
+      configuration.type === scenarioMetadataType ||
+      configuration.type === documentChunkType ||
+      processLogTarget(model, configuration.type)
+    )
+      return false;
     const [rootProp, ...nestedProps] = configuration.property.split('.');
     if (!rootProp || model.object(configuration.type).properties[rootProp]?.derived) return false;
     if (nestedProps.some(part => /^0[0-9]+$|^[0-9]{10,}$/.test(part))) return false;

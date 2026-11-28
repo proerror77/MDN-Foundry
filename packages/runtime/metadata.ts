@@ -101,7 +101,7 @@ export class Metadata {
     );
     const policies = await hashOrderedTable(
       this.db, client, 'edit_policies', 'ontology', ontology ?? null,
-      ['ontology', 'type'], 'row(ontology,type,policy)::text', pageSize,
+      ['ontology', 'type'], 'row(ontology,type,policy,property_policies,source_priorities)::text', pageSize,
     );
     return digest({
       row: { objects, links },
