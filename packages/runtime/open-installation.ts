@@ -12,7 +12,8 @@ export function openInstallation(installation: Installation) {
 
 export async function checkInstallation(installation: Installation, metadata: Metadata, runtime: InstalledRuntime) {
   const active = await metadata.active();
-  if (installation.expectedDefinition && active.digest !== installation.expectedDefinition)
+  if (installation.expectedDefinition && active.digest !== installation.expectedDefinition &&
+      !(installation.allowReviewedDefinitions && await metadata.reviewedFrom(active, installation.expectedDefinition)))
     throw new Error('Activate the definition selected in the installation manifest before starting this role');
   metadata.checkBindings(active, runtime);
 }

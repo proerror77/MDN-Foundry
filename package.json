@@ -1,6 +1,6 @@
 {
   "name": "@mdn-foundry/engine",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "MDN Man Do Nothing Foundry \u2014 ontology, governed execution and agent runtime",
@@ -28,6 +28,7 @@
     "@types/express": "5.0.6",
     "@types/node": "22.20.5",
     "@types/pg": "8.23.1",
+    "playwright-core": "1.65.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
   }

@@ -44,7 +44,7 @@ const resources = (document: OntologyDocument) => {
   return new Map(entries);
 };
 export class Governance {
-  constructor(private readonly db: Database, private readonly metadata: Metadata, private readonly bindings: Bindings) {}
+  constructor(private readonly db: Database, private readonly metadata: Metadata, private readonly bindings: Bindings & { independentDefinitionReview?: boolean }) {}
   private authorize(access: Access, branch: Pick<Branch, 'ontology' | 'project'>, permission: Permission) {
     access.require(branch.ontology, permission, branch.project ? resource(branch.ontology, 'project', branch.project) : branch.ontology);
   }
@@ -131,6 +131,8 @@ export class Governance {
     return this.db.transaction(async client => {
       const row = await this.row(input.id,client,true);
       if (row.state === 'merged' || row.revision !== input.revision) throw new Conflict('Branch is merged or its revision changed');
+      if (this.bindings.independentDefinitionReview && row.author !== access.principal.owner)
+        throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const base = await this.metadata.get(row.base_release,client);
       await this.validateChanges(access,row,base.document,input.body,client); await access.refresh(client);
       await this.db.query(`UPDATE ${this.db.schema}.ontology_branches SET body=$2,machinery_evidence=$3,revision=revision+1,state='draft',candidate=NULL,reviewer=NULL,reviewed_digest=NULL,updated_at=now() WHERE id=$1`, [input.id,input.body,recordContributor(row.machinery_evidence,access.principal.owner)], client);
@@ -171,6 +173,8 @@ export class Governance {
     return this.db.transaction(async client => {
       const row = await this.row(input.id,client,true);
       if (row.state === 'merged' || row.revision !== input.revision) throw new Conflict('Branch is merged or its revision changed');
+      if (this.bindings.independentDefinitionReview && row.author !== access.principal.owner)
+        throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const old = await this.metadata.get(row.base_release,client), current = await this.metadata.active(row.ontology,client);
       const oldResources=resources(old.document), liveResources=resources(current.document), draftResources=resources(row.body);
       for(const name of new Set([...oldResources.keys(),...liveResources.keys(),...draftResources.keys()])) {
@@ -229,6 +233,8 @@ export class Governance {
     const input=branchReviewSchema.parse(raw);
     return this.db.transaction(async client=>{
       const row=await this.row(input.id,client,true);this.authorize(access,row,'manage_definition');
+      if (this.bindings.independentDefinitionReview && row.author === access.principal.owner)
+        throw new PermissionDenied('A separate reviewer must approve this proposal');
       if(row.machinery_evidence && (row.base_release!==row.machinery_evidence.release ||
         digest(row.body.objectTypes.find(object=>object.apiName===row.machinery_evidence!.process)?.machinery ?? null)!==row.machinery_evidence.modelDigest))
         throw new Conflict('Refresh the Machinery evidence for this revision before review');
