@@ -182,6 +182,7 @@ export class KernelClient {
    */
   async load(db: Database, model: PublishedOntology, database: string) {
     const v3 = await this.supports(3);
+    const v4 = await this.supports(4);
     const processLogs = v3 ? [...model.objects.keys()].flatMap(name => {
       const target = processLogTarget(model, name);
       return target ? [{ name, objectType: target.objectType, property: target.property, link: target.link, release: model.release }] : [];
@@ -191,7 +192,8 @@ export class KernelClient {
       types: [...model.objects.keys()].map(name => {
         const object = model.object(name);
         const classifiedFields = v3 ? Object.entries(object.properties).filter(([, p]) => !p.derived && Boolean(p.classification)).map(([k]) => k).sort() : [];
-        return { name, columns: loadedColumns(model, name), classification: object.classificationProperty, ...(classifiedFields.length ? { classifiedFields } : {}) };
+        const columns = loadedColumns(model, name).filter(c => v4 || c.kind !== 'geopoint');
+        return { name, columns, classification: object.classificationProperty, ...(classifiedFields.length ? { classifiedFields } : {}) };
       }),
       links: [...model.links.keys()], ranks: sensitivityRank,
       ...(processLogs.length ? { processLogs } : {}),
@@ -211,6 +213,13 @@ export class KernelClient {
   }
   query(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileQueryOrder>>, version?: KernelVersion) {
     return this.post<QueryResponse>('/query', this.planBody(owner, plan, output, version));
+  }
+  async queryTimeSeries(request: Record<string, unknown>) {
+    if (!await this.supports(4)) return undefined;
+    return this.post<{
+      points?: { ts: string; value?: number | null; valueStr?: string | null; lat?: number | null; lng?: number | null; altitude?: number | null; speed?: number | null; crs?: 'WGS84' | 'GCJ-02' | null; observedAt?: string }[];
+      buckets?: { bucketStart: string; bucketEnd: string; value: number | null; count: number; interpolated?: boolean }[];
+    }>('/timeseries/query', request);
   }
   async health() {
     return await (await fetch(this.url + '/health')).json() as { loaded: boolean; protocol?: number; loads?: number; projection?: string; objects?: number; edges?: number; changed?: number };
@@ -261,7 +270,7 @@ function observeInterfaceView(access: Access, model: PublishedOntology, view: st
  */
 export async function evaluateWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
   input: { set: Parameters<typeof compileSet>[3]; view?: string; offset?: number; limit: number }) {
-  const protocol = await kernel.supports(3) ? 3 : 2;
+  const protocol = await kernel.supports(4) ? 4 : await kernel.supports(3) ? 3 : 2;
   const shown = input.view ? viewShown(access, model, input.view, protocol) : true;
   if (shown === undefined) return undefined;
   if (!shown) return { items: [] as ObjectData[], total: 0, elapsedMs: 0 };
@@ -322,7 +331,7 @@ async function unchangedSince(graph: Objects, model: PublishedOntology, owner: s
 /** Aggregates an Object Set with the kernel. Undefined means the reference aggregates it, as for `evaluateWithKernel`. */
 export async function aggregateWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
   input: { set: Parameters<typeof compileSet>[3] } & Parameters<typeof compileAggregate>[3]) {
-  const protocol = await kernel.supports(3) ? 3 : 2;
+  const protocol = await kernel.supports(4) ? 4 : await kernel.supports(3) ? 3 : 2;
   const shown = input.view ? viewShown(access, model, input.view, protocol) : true;
   if (shown === undefined) return undefined;
   if (!shown) {
@@ -368,7 +377,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
   const { limit, cursor: _cursor, select, ...members } = query;
   try { for (const field of select ?? []) model.propertyPath(query.type, field); }
   catch (error) { if (error instanceof InvalidInput || error instanceof NotFound) return undefined; throw error; }
-  const protocol = await kernel.supports(3) ? 3 : 2;
+  const protocol = await kernel.supports(4) ? 4 : await kernel.supports(3) ? 3 : 2;
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
   // On protocol < 3, a classified field may be observed only via hydrating the complete first page.
@@ -419,7 +428,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
  */
 export async function followWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
   input: { ref: ObjectRef; link: string; view: string; maximum: number }) {
-  const protocol = await kernel.supports(3) ? 3 : 2;
+  const protocol = await kernel.supports(4) ? 4 : await kernel.supports(3) ? 3 : 2;
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
   const plan = await compileFollow(model, access, graph, input.ref, input.link, input.view, protocol);

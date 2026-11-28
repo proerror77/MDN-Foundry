@@ -476,7 +476,7 @@ test('P5A: DataFusion Query Kernel Protocol v3 covers classified properties, gua
     };
 
     kernel = await KernelClient.start(binary!, { EIGOS_KERNEL_DATA: dataDir, EIGOS_KERNEL_POLL_MS: '0', EIGOS_KERNEL_CHECKPOINT_S: '0' });
-    assert.equal((await kernel.health()).protocol, 3, 'kernel reports protocol v3');
+    assert(((await kernel.health()).protocol ?? 0) >= 3, 'kernel reports protocol >= v3');
     await kernel.load(f.db, model, process.env.EIGOS_TEST_DATABASE_URL!);
 
     const processLogType = 'ItemStatusLog';

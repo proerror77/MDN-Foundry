@@ -29,7 +29,7 @@ export function supportsStoredPredicate(predicate?: Predicate): boolean {
   switch (predicate.op) {
     case 'all': case 'any': return predicate.predicates.every(supportsStoredPredicate);
     case 'not': return supportsStoredPredicate(predicate.predicate);
-    case 'regex': return false;
+    case 'regex': case 'withinBBox': case 'withinDistanceMeters': case 'withinPolygon': return false;
     case 'text': return isSafeTextPredicate(predicate.value);
     case 'gt': case 'gte': case 'lt': case 'lte': return typeof predicate.value === 'number' || isSafeStringRangeBound(predicate.value);
     case 'in': return predicate.values.every(isPostgresScalar);
@@ -59,6 +59,8 @@ export function storedPredicate(predicate: Predicate, property: (path: string) =
       const haystack = `lower(normalize((${field}#>>'{}'), NFKC)) COLLATE "C"`;
       return `(jsonb_typeof(${field})='string' AND ${terms.map(term => `strpos(${haystack},${bind(term)}::text)>0`).join(' AND ')})`;
     }
+    case 'withinBBox': case 'withinDistanceMeters': case 'withinPolygon':
+      throw new Error('Unsupported stored predicate');
     default: {
       const field = property(predicate.property);
       if (predicate.op === 'eq' || predicate.op === 'ne') {

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { satisfies } from './function-versions.js';
+import { geospatialFields, validateGeospatialFields } from './geospatial.js';
 import { timeSeriesFields, validateTimeSeriesFields } from './time-series.js';
 import { compileTypes } from './type-system.js';
 import { expandImports } from './resource-mapping.js';
@@ -16,8 +17,13 @@ const validators = new WeakMap<object, z.ZodType>();
 export function validator(schema: Record<string, unknown>): z.ZodType {
   let cached = validators.get(schema);
   if (!cached) {
-    const structure = z.fromJSONSchema(schema), series = timeSeriesFields(schema);
-    cached = series.length ? structure.superRefine((value, context) => validateTimeSeriesFields(series, value, context)) : structure;
+    const structure = z.fromJSONSchema(schema), series = timeSeriesFields(schema), geo = geospatialFields(schema);
+    cached = series.length || geo.length
+      ? structure.superRefine((value, context) => {
+          if (series.length) validateTimeSeriesFields(series, value, context);
+          if (geo.length) validateGeospatialFields(geo, value, context);
+        })
+      : structure;
     validators.set(schema, cached);
   }
   return cached;

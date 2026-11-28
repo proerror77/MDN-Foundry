@@ -106,8 +106,12 @@ export async function initializeEditHistory(db: Database) {
     ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS executor_id text;
     ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS index_tx text;
     ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS winning_sources jsonb;
+    ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS valid_from timestamptz;
+    ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS valid_to timestamptz;
+    ALTER TABLE ${db.schema}.edit_history ADD COLUMN IF NOT EXISTS supersedes_sequence bigint;
     CREATE INDEX IF NOT EXISTS edit_history_object ON ${db.schema}.edit_history(owner,type,id,sequence);
-    CREATE INDEX IF NOT EXISTS edit_history_process_cursor ON ${db.schema}.edit_history(owner,type,sequence);`);
+    CREATE INDEX IF NOT EXISTS edit_history_process_cursor ON ${db.schema}.edit_history(owner,type,sequence);
+    CREATE INDEX IF NOT EXISTS edit_history_bitemporal ON ${db.schema}.edit_history(owner,projection,type,id,happened_at,sequence);`);
   await initializeChangeJournal(db);
 }
 
@@ -139,6 +143,9 @@ async function initializeChangeJournal(db: Database) {
       operation text NOT NULL CHECK (operation IN ('link','unlink')), source text, actor text NOT NULL, action text,
       request_id text, task_id text, executor_kind text, executor_id text,
       happened_at timestamptz NOT NULL DEFAULT clock_timestamp(), xact xid8 NOT NULL DEFAULT pg_current_xact_id());
+    ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS valid_from timestamptz;
+    ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS valid_to timestamptz;
+    ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS supersedes_sequence bigint;
     CREATE INDEX IF NOT EXISTS link_history_from ON ${s}.link_history(owner,from_type,from_id,sequence);
     CREATE INDEX IF NOT EXISTS link_history_to ON ${s}.link_history(owner,to_type,to_id,sequence);
     CREATE INDEX IF NOT EXISTS link_history_commit ON ${s}.link_history(xact,type);
@@ -260,8 +267,10 @@ export async function recordObjectEdits(graph: Objects, edits: readonly ObjectEd
   const rows = edits.map((edit, ordinal) => {
     const value = existing.get(objectKey(edit.ref)) ?? { overrides: {}, deleted: false, created: false };
     applyObjectEdit(value, edit, at);
+    const bitemporal = Boolean(model.object(edit.ref.type).bitemporal);
     return { ...edit.ref, overrides: value.overrides, deleted: value.deleted, created: value.created,
-      before_values: edit.before, after_values: edit.after, operation: edit.kind, ordinal };
+      before_values: edit.before, after_values: edit.after, operation: edit.kind, ordinal,
+      valid_from: bitemporal ? at : null };
   });
   const values = [...scope, JSON.stringify(rows)];
   if (edits.some(edit => edit.before)) await db.query(`INSERT INTO ${db.schema}.source_values(projection,owner,type,id,source,properties,observed_at)
@@ -276,9 +285,9 @@ export async function recordObjectEdits(graph: Objects, edits: readonly ObjectEd
     ON CONFLICT(projection,owner,type,id) DO UPDATE
     SET overrides=excluded.overrides,deleted=excluded.deleted,created=excluded.created`, values, client);
   await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,
-      actor,action,request_id,task_id,executor_kind,executor_id)
-    SELECT $1,$2,type,id,$4,operation,before_values,after_values,$2,$5,$6,$7,$8,$9 FROM jsonb_to_recordset($3::jsonb)
-      AS r(type text,id text,operation text,before_values jsonb,after_values jsonb,ordinal integer)
+      actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
+    SELECT $1,$2,type,id,$4,operation,before_values,after_values,$2,$5,$6,$7,$8,$9,valid_from FROM jsonb_to_recordset($3::jsonb)
+      AS r(type text,id text,operation text,before_values jsonb,after_values jsonb,ordinal integer,valid_from timestamptz)
     ORDER BY ordinal`, [...values, model.release, change?.action ?? null, change?.requestId ?? null,
     change?.taskId ?? null, change?.executor?.kind ?? null, change?.executor?.id ?? null], client);
 }
@@ -360,28 +369,71 @@ export async function resolveSourceEdits(graph: Objects, observations: readonly 
     }]) : []);
   const indexTx = change?.executor?.kind === 'indexer' ? change.requestId ?? null : null;
   const history: {
-    position: number; type: string; id: string; before_values: Properties | null; after_values: Properties | null;
+    position: number; type: string; id: string; operation: string; before_values: Properties | null; after_values: Properties | null;
     observed_at: string; index_tx: string | null; winning_sources: Record<string, string> | null;
+    valid_from: string | null; valid_to: string | null; supersedes_sequence: string | null;
   }[] = [];
-  const results = plans.map(({ item, key, observed, state, stale }): ResolvedSource => {
-    if (stale) return { value: item.before, current: false };
-    const { ref } = item, fields = model.object(ref.type).properties;
+  const results: ResolvedSource[] = [];
+  for (const { item, key, observed, state, stale } of plans) {
+    const { ref } = item;
+    const objectDef = model.object(ref.type);
+    const bitemporal = Boolean(objectDef.bitemporal);
+    if (stale) {
+      // P4C Bi-temporal: preserve late-arriving historical evidence immutably in edit_history
+      // without overwriting newer live object state!
+      if (bitemporal) {
+        const nextRow = (await db.query<{ sequence: string; valid_from: Date | null; observed_at: Date | null; happened_at: Date }>(
+          `SELECT sequence::text, valid_from, observed_at, happened_at FROM ${db.schema}.edit_history
+            WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND coalesce(valid_from, observed_at, happened_at) > $5::timestamptz
+            ORDER BY coalesce(valid_from, observed_at, happened_at) ASC, sequence ASC LIMIT 1`,
+          [model.projection, graph.owner, ref.type, ref.id, observed],
+          client,
+        )).rows[0];
+        const prevRow = (await db.query<{ sequence: string }>(
+          `SELECT sequence::text FROM ${db.schema}.edit_history
+            WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND coalesce(valid_from, observed_at, happened_at) <= $5::timestamptz
+            ORDER BY sequence DESC LIMIT 1`,
+          [model.projection, graph.owner, ref.type, ref.id, observed],
+          client,
+        )).rows[0];
+        const nextBound = nextRow ? (nextRow.valid_from ?? nextRow.observed_at ?? nextRow.happened_at).toISOString() : null;
+        const parsedIncoming = item.incoming ? model.parseObject(ref, item.incoming) : null;
+        history.push({
+          position: history.length,
+          type: ref.type,
+          id: ref.id,
+          operation: 'bitemporal_backfill',
+          before_values: null,
+          after_values: parsedIncoming,
+          observed_at: observed,
+          index_tx: indexTx,
+          winning_sources: parsedIncoming ? Object.fromEntries(Object.keys(parsedIncoming).map(k => [k, source])) : null,
+          valid_from: observed,
+          valid_to: nextBound,
+          supersedes_sequence: prevRow?.sequence ?? null,
+        });
+      }
+      results.push({ value: item.before, current: false });
+      continue;
+    }
+    const fields = objectDef.properties;
     const policyConfig: ResolvedSourcePolicy = policies.get(ref.type) ?? { policy: 'user_wins' };
     const outcome = resolveObjectState(merged.get(key) ?? [], state, policyConfig, fields);
     let resolved = outcome.value;
     if (resolved) resolved = model.parseObject(ref, resolved);
     if (digest(item.before) !== digest(resolved)) {
       history.push({
-        position: history.length, type: ref.type, id: ref.id,
+        position: history.length, type: ref.type, id: ref.id, operation: 'source',
         before_values: item.before, after_values: resolved, observed_at: observed,
         index_tx: indexTx, winning_sources: resolved ? outcome.winningSources : null,
+        valid_from: bitemporal ? observed : null, valid_to: null, supersedes_sequence: null,
       });
     }
-    return { value: resolved, current: true };
-  });
-  if (history.length) await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,source,before_values,after_values,actor,action,request_id,task_id,observed_at,executor_kind,executor_id,index_tx,winning_sources)
-    SELECT $1,$2,h.type,h.id,$3,'source',$4,h.before_values,h.after_values,$5,$6,$7,$8,h.observed_at,$9,$10,h.index_tx,h.winning_sources
-    FROM jsonb_to_recordset($11::jsonb) AS h(position integer,type text,id text,before_values jsonb,after_values jsonb,observed_at timestamptz,index_tx text,winning_sources jsonb) ORDER BY h.position`,
+    results.push({ value: resolved, current: true });
+  }
+  if (history.length) await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,source,before_values,after_values,actor,action,request_id,task_id,observed_at,executor_kind,executor_id,index_tx,winning_sources,valid_from,valid_to,supersedes_sequence)
+    SELECT $1,$2,h.type,h.id,$3,h.operation,$4,h.before_values,h.after_values,$5,$6,$7,$8,h.observed_at,$9,$10,h.index_tx,h.winning_sources,h.valid_from,h.valid_to,h.supersedes_sequence::bigint
+    FROM jsonb_to_recordset($11::jsonb) AS h(position integer,type text,id text,operation text,before_values jsonb,after_values jsonb,observed_at timestamptz,index_tx text,winning_sources jsonb,valid_from timestamptz,valid_to timestamptz,supersedes_sequence text) ORDER BY h.position`,
     [...scope, model.release, source, graph.access.principal.owner, change?.action ?? null, change?.requestId ?? null, change?.taskId ?? null,
       change?.executor?.kind ?? null, change?.executor?.id ?? null, JSON.stringify(history)], client);
   return results;

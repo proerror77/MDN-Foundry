@@ -71,6 +71,8 @@ import {
   confirmDecisionOutcomeSchema,
   markDecisionReadySchema,
 } from './decision-loop.js';
+import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
+import { asOfSchema } from './bitemporal.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
 import { ExecutionTrace, executionTraceSchema } from './execution-trace.js';
@@ -113,6 +115,7 @@ export function ontologyServices(
     indexing = new Indexing(db, metadata),
     inboundListeners = new InboundListeners(db, metadata, functions),
     decisionLoop = new DecisionLoopEngine(db, functions),
+    timeSeries = new TimeSeriesSync(db),
     materializations = new Materializations(db),
     governance = new Governance(db, metadata, bindings);
   const idSchema = z.strictObject({ id: z.uuid() }),
@@ -288,6 +291,41 @@ export function ontologyServices(
     confirmDecisionOutcomeSchema,
     true,
     async (a, input) => decisionLoop.confirmOutcome(a, await active(), input),
+  );
+  register(
+    'ingest_time_series',
+    'Ingest numeric, string, or geotemporal (GTSR) points into time_series_points with strict CRS enforcement.',
+    ingestTimeSeriesSchema,
+    true,
+    async (a, input) => timeSeries.ingest(a, await active(), input),
+  );
+  register(
+    'read_time_series',
+    'Read and downsample an object-referenced TimeSeriesRef or GeotemporalSeriesRef via DataFusion or PostgreSQL under current permissions.',
+    readTimeSeriesSchema,
+    false,
+    async (a, input) => {
+      const model = await active();
+      const kernels = Objects.kernels();
+      const kernel = kernels.mode !== 'off' && db.readsAsOwner(a.principal.owner)
+        ? await kernels.registry.kernelFor(db, model, false)
+        : undefined;
+      return timeSeries.read(a, model, input, kernel);
+    },
+  );
+  register(
+    'read_as_of',
+    'Reconstruct an object snapshot at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate under current permissions.',
+    z.strictObject({ object: objectRefSchema, asOf: asOfSchema }),
+    false,
+    async (a, input) => new Objects(db, await active(), a).read(input.object, input.asOf),
+  );
+  register(
+    'follow_as_of',
+    'Traverse links of an object at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate under current permissions.',
+    z.strictObject({ object: objectRefSchema, link: z.string().min(1), as: z.string().min(1).optional(), asOf: asOfSchema }),
+    false,
+    async (a, input) => new Objects(db, await active(), a).follow(input.object, input.link, input.as ?? input.object.type, undefined, input.asOf),
   );
   register(
     'materialize',

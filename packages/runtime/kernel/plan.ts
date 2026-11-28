@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
 import { documentChunkType, documentType } from '../../ontology/documents.js';
 import type { Ontology } from '../../ontology/model.js';
+import { geopointFormat, type Crs, type GeoPolygonInput } from '../../ontology/geospatial.js';
 import { processLogTarget } from '../../ontology/process-definition.js';
 import { valueKinds } from '../../ontology/property-path.js';
 import type { DerivedExpression, ObjectRef } from '../../ontology/schema.js';
@@ -33,7 +34,7 @@ import { isNumeric, supportsStoredPredicate } from '../stored-query.js';
  * them; the kernel path then records at least what the reference records.
  */
 
-export type KernelKind = 'string' | 'integer' | 'number' | 'boolean' | 'strings';
+export type KernelKind = 'string' | 'integer' | 'number' | 'boolean' | 'strings' | 'geopoint';
 type Scalar = string | number | boolean | null;
 export type KernelPredicate =
   | { op: 'all' | 'any'; predicates: KernelPredicate[] }
@@ -46,7 +47,11 @@ export type KernelPredicate =
   /** Every element of a string list is one of `values`; a missing list is empty. */
   | { op: 'subset'; column: string; values: string[] }
   /** A string list holds at least one of `values`. */
-  | { op: 'hasAny'; column: string; values: string[] };
+  | { op: 'hasAny'; column: string; values: string[] }
+  /** Pure-Rust spatial engine predicates in DataFusion kernel (Protocol >= 4). */
+  | { op: 'withinBBox'; column: string; crs: Crs; minLat: number; minLng: number; maxLat: number; maxLng: number }
+  | { op: 'withinDistanceMeters'; column: string; crs: Crs; lat: number; lng: number; meters: number }
+  | { op: 'withinPolygon'; column: string; crs: Crs; polygon: GeoPolygonInput };
 /** `candidates`: the filter reads derived values, so the reference reads every candidate before it filters. */
 export type KernelMove = { source: string; link: string; forward: boolean; target: string; filter?: KernelPredicate; candidates?: true };
 export type KernelSet =
@@ -106,6 +111,7 @@ type Expression = NonNullable<ObjectPolicy['read']>;
 export function columnKind(model: Ontology, type: string, property: string): KernelKind | undefined {
   const definition = model.object(type).properties[property];
   if (!definition || definition.derived) return undefined;
+  if (definition.schema.format === geopointFormat) return 'geopoint';
   const kinds = new Set(valueKinds(definition.schema).filter(kind => kind !== 'null'));
   if (!kinds.size) return undefined;
   if ([...kinds].every(kind => kind === 'string')) return 'string';
@@ -128,7 +134,7 @@ export function loadedColumns(model: Ontology, type: string) {
 
 /** Whether a literal can equal a stored value of the kind; null matches a missing or null value of any kind. */
 const matchesKind = (kind: KernelKind, value: Scalar) => value === null || (kind === 'string' ? typeof value === 'string'
-  : kind === 'boolean' ? typeof value === 'boolean' : kind === 'strings' ? false : typeof value === 'number' && Number.isFinite(value));
+  : kind === 'boolean' ? typeof value === 'boolean' : kind === 'strings' || kind === 'geopoint' ? false : typeof value === 'number' && Number.isFinite(value));
 const constant = (value: boolean): KernelPredicate => ({ op: 'const', value });
 const conjunction = (parts: KernelPredicate[]): KernelPredicate | undefined =>
   parts.length === 0 ? undefined : parts.length === 1 ? parts[0] : { op: 'all', predicates: parts };
@@ -554,6 +560,18 @@ function compilePredicate(scope: Scope, type: string, predicate: Predicate, view
       if (kind !== 'string' || typeof predicate.value !== 'string') return undefined;
       atom = { op: 'contains', column, value: predicate.value };
       break;
+    case 'withinBBox':
+      if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
+      atom = { op: 'withinBBox', column, crs: predicate.crs, minLat: predicate.minLat, minLng: predicate.minLng, maxLat: predicate.maxLat, maxLng: predicate.maxLng };
+      break;
+    case 'withinDistanceMeters':
+      if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
+      atom = { op: 'withinDistanceMeters', column, crs: predicate.crs, lat: predicate.lat, lng: predicate.lng, meters: predicate.meters };
+      break;
+    case 'withinPolygon':
+      if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
+      atom = { op: 'withinPolygon', column, crs: predicate.crs, polygon: predicate.polygon };
+      break;
   }
   if (atom.op === 'const') return atom;
   if (cell.hidden) return constant(onNull(atom));
@@ -573,7 +591,7 @@ function prepareQuery(scope: Scope, input: Extract<SetExpression, { op: 'query' 
   const { model, access } = scope;
   const q = querySchema.parse({ ...input, limit: 100, cursor: undefined });
   const view = q.type, contract = model.interfaces.get(view);
-  if (q.intervalOverlap || !contract && !model.objects.has(view)) return undefined;
+  if (q.intervalOverlap || q.asOf || !contract && !model.objects.has(view)) return undefined;
   access.definition(model, contract ? 'interface' : 'object', view);
   if (contract) {
     // Protocol < 3 leaves Interfaces with labelled properties to the reference.

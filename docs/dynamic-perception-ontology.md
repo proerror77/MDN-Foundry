@@ -46,3 +46,18 @@
 ### P3：通用决策闭环引擎与标准 Interface
 - **标准 Interface 与声明式策略**：内置 `DecisionRecord` 与 `DecisionOutcomeObservation` Interface（`packages/ontology/decision-definition.ts`）；`ontologySchema` 支持声明 `decisionPolicies` 并在 `Ontology` 构造阶段严格校验接口实现、只读匹配/评估函数、观察 Link 与自动观察 `ProcessLog`。
 - **通用 `DecisionLoopEngine`**：自动装配到 `assembleRuntime`（可与定制 `ScenarioDecisionSupport` 适配器无冲突组合），提供审批前自动召回（逐条实时复核行/列/Link/Source 权限与 `observationRevision`/`observationDigest` 防篡改）、审批事务内原子创建 `DecisionRecord` + 挂载 P2 `ObservationInterest`、合并前教训有效性复核，以及 `mark_decision_ready` / `confirm_decision_outcome` 平台服务。
+
+## Wave 3（0.6.0）实现边界与验收
+
+### P4A：独立时序同步存储与窗口聚合（Time Series Sync & GTSR）
+- **独立分区友好表与 RLS**：新增 `time_series_points`（纳入 `owner-isolation.ts` PostgreSQL 租户 RLS），同时支撑数值/字符串时序引用（`eigos-timeseries-ref`）与时空轨迹引用（`eigos-geotemporal-series-ref`）；写入强制单序列 CRS 一致。
+- **权限与 DataFusion 算子**：读取入口 `read_time_series` 与 `Objects.readTimeSeries` 先按调用者当前权限校验宿主对象与属性，再优先走 Rust DataFusion `POST /timeseries/query` 执行 `tumbling`/`sliding` 窗口聚合（`avg`/`min`/`max`/`sum`/`first`/`last`/`count`）、`none`/`previous`/`linear` 插值与轨迹空间过滤，PostgreSQL 参考路径保持精确等价回退。
+
+### P4B：Rust DataFusion 纯 Rust 空间引擎与原生空间类型
+- **显式 CRS 类型系统**：新增 `eigos-geopoint`、`eigos-geoshape`（RFC 7946 `Polygon`/`MultiPolygon`/`LineString`）与 `eigos-geotemporal-series-ref`，所有坐标强制显式声明 `crs: 'WGS84' | 'GCJ-02'`；跨 CRS 空间比较在 Rust 与参考实现中均显式抛出 `409 Conflict` 拒绝。
+- **纯 Rust 空间内核（Protocol v4，Checkpoint `FORMAT = 3`）**：`kernel/src/spatial.rs` 零外部扩展依赖内置 STR R-tree 空间索引 + 精确球面 Haversine 距离 + 带内孔多边形射线判定 UDF（`withinBBox`、`withinDistanceMeters`、`withinPolygon`），无 PostGIS 依赖并在严格影子模式下零差异；`Automation` 对象规则与 `ChangeSubscriptions` 直接复用空间谓词实现实时地理围栏触发。
+
+### P4C：按类型显式声明双时态与全图 `asOf(validAt, knowledgeAt)`
+- **按类型 Opt-in**：`objectTypes` 支持显式声明 `bitemporal: true`；`edit_history` 与 `link_history` 新增可空列 `valid_from`、`valid_to`、`supersedes_sequence`。
+- **迟到旧证据不覆写当前状态**：对 `bitemporal: true` 类型，`resolveSourceEdits` 收到早于当前基线的迟到来源观察时不覆写权威 `objects` 表，而是写入 `operation='bitemporal_backfill'` 的不可变历史行（同时内核 `read_commits` 过滤该操作，确保实时查询不被回填覆写）。
+- **全图时间旅行与当前权限约束**：`Objects.read` / `Objects.query` / `Objects.follow` 与 `read_as_of` / `follow_as_of` 服务支持 `asOf({ knowledgeAt, commitSeq, validAt })`，无缝拼合 PostgreSQL 与 `eigos-archive` Parquet 归档，并强制用调用者**当前**行/列/Markings 策略遮罩结果。

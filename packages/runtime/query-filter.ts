@@ -1,6 +1,15 @@
 import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { canonical, Conflict } from '../core/identity.js';
+import {
+  crsSchema,
+  geoshapePolygonInputSchema,
+  pointMatchesBBox,
+  pointMatchesDistance,
+  pointMatchesPolygon,
+  type Crs,
+  type GeoPolygonInput,
+} from '../ontology/geospatial.js';
 import type { ObjectData } from '../ontology/schema.js';
 import { propertyPathSchema } from '../ontology/property-path.js';
 export { propertyPathSchema } from '../ontology/property-path.js';
@@ -15,7 +24,30 @@ export type Predicate =
       property: string;
       value: string | number | boolean | null;
     }
-  | { op: 'in'; property: string; values: (string | number | boolean | null)[] };
+  | { op: 'in'; property: string; values: (string | number | boolean | null)[] }
+  | {
+      op: 'withinBBox';
+      property: string;
+      crs: Crs;
+      minLat: number;
+      minLng: number;
+      maxLat: number;
+      maxLng: number;
+    }
+  | {
+      op: 'withinDistanceMeters';
+      property: string;
+      crs: Crs;
+      lat: number;
+      lng: number;
+      meters: number;
+    }
+  | {
+      op: 'withinPolygon';
+      property: string;
+      crs: Crs;
+      polygon: GeoPolygonInput;
+    };
 const recursivePredicate: z.ZodType<Predicate> = z.lazy(() =>
   z.discriminatedUnion('op', [
     z.strictObject({ op: z.enum(['all', 'any']), predicates: z.array(recursivePredicate).min(1).max(30) }),
@@ -33,6 +65,29 @@ const recursivePredicate: z.ZodType<Predicate> = z.lazy(() =>
     }),
     z.strictObject({ op: z.literal('regex'), property: propertyPathSchema, value: z.string().max(256) }),
     z.strictObject({ op: z.literal('in'), property: propertyPathSchema, values: z.array(scalar).max(100) }),
+    z.strictObject({
+      op: z.literal('withinBBox'),
+      property: propertyPathSchema,
+      crs: crsSchema,
+      minLat: z.number().finite().min(-90).max(90),
+      minLng: z.number().finite().min(-180).max(180),
+      maxLat: z.number().finite().min(-90).max(90),
+      maxLng: z.number().finite().min(-180).max(180),
+    }),
+    z.strictObject({
+      op: z.literal('withinDistanceMeters'),
+      property: propertyPathSchema,
+      crs: crsSchema,
+      lat: z.number().finite().min(-90).max(90),
+      lng: z.number().finite().min(-180).max(180),
+      meters: z.number().finite().min(0).max(25_000_000),
+    }),
+    z.strictObject({
+      op: z.literal('withinPolygon'),
+      property: propertyPathSchema,
+      crs: crsSchema,
+      polygon: geoshapePolygonInputSchema,
+    }),
   ]),
 );
 export const predicateSchema = z
@@ -152,6 +207,9 @@ export function matchesPredicate(
     return predicate.predicates.some((item) => matchesPredicate(item, properties, regex));
   if (predicate.op === 'not') return !matchesPredicate(predicate.predicate, properties, regex);
   const value = nestedValue(properties, predicate.property);
+  if (predicate.op === 'withinBBox') return pointMatchesBBox(value, predicate, predicate.property);
+  if (predicate.op === 'withinDistanceMeters') return pointMatchesDistance(value, predicate, predicate.property);
+  if (predicate.op === 'withinPolygon') return pointMatchesPolygon(value, predicate, predicate.property);
   if (predicate.op === 'in')
     return predicate.values.some((candidate) => canonical(value) === canonical(candidate));
   const expected = predicate.value;

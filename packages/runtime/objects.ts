@@ -4,6 +4,8 @@ import type { CognitiveStep } from './cognitive-workflow.js';
 import { scenarioMetadataRead, scenarioMetadataQuery, scenarioMetadataType } from './scenario-metadata.js';
 import { capturingDecisionReads, observeDecisionRead, observedObject, observedObjects, observedPage } from './decision-evidence.js';
 import { DerivedProperties } from './derived.js';
+import { asOfSchema, followLinksAsOf, queryObjectsAsOf, readObjectAsOf, type AsOf } from './bitemporal.js';
+import { TimeSeriesSync, type TimeSeriesQueryOptions } from './time-series-sync.js';
 import { compareValues, matchesPredicate, nestedValue, orderSchema, predicateFields, predicateSchema, regexMatches, propertyPathSchema } from './query-filter.js';
 import { journalLinks, recordObjectEdit, recordObjectEdits, resolveSourceEdits } from './edit-history.js';
 import { z } from 'zod';
@@ -32,6 +34,7 @@ const intervalOverlapSchema = z.strictObject({
 export const querySchema = z.strictObject({
   type: z.string(), where: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).default({}),
   filter: predicateSchema.optional(), orderBy: orderSchema.optional(), intervalOverlap: intervalOverlapSchema.optional(),
+  asOf: asOfSchema.optional(),
   select: z.array(propertyPathSchema).max(30).optional(), limit: z.number().int().min(1).max(100).default(50), cursor: z.string().optional(),
   from: z.strictObject({ object: objectRefSchema, link: z.string(), as: z.string().optional() }).optional(),
 });
@@ -379,8 +382,16 @@ export class Objects {
     await evaluator.prefetch(visible);
     return Promise.all(visible.map(object => evaluator.enrich(object)));
   }
-  async read(input: ObjectRef): Promise<ObjectData> {
+  async read(input: ObjectRef, asOf?: AsOf): Promise<ObjectData> {
+    if (asOf) return readObjectAsOf(this, input, asOf);
     return observeDecisionRead(this, { kind: 'object', ref: objectRefSchema.parse(input) }, () => this.readObject(input), observedObject);
+  }
+  async readTimeSeries(ref: ObjectRef, property: string, options: TimeSeriesQueryOptions = {}) {
+    const kernels = Objects.kernels();
+    const kernel = kernels.mode !== 'off' && this.client === this.db.pool && this.db.readsAsOwner(this.owner)
+      ? await kernels.registry.kernelFor(this.db, this.model, false)
+      : undefined;
+    return new TimeSeriesSync(this.db).read(this.access, this.model, { object: ref, property, ...options }, kernel);
   }
   private async readObject(input: ObjectRef): Promise<ObjectData> {
     if(this.client===this.db.pool&&Object.values(this.model.object(input.type).properties).some(property=>property.derived)) {
@@ -397,6 +408,7 @@ export class Objects {
   async query(input: Query): Promise<{ items: ObjectData[]; cursor?: string }> {
     this.requireExclusive('set query');
     const args = querySchema.parse(input);
+    if (args.asOf) return queryObjectsAsOf(this, args, args.asOf);
     return observeDecisionRead(this, { kind: 'query', input: args }, () => this.queryPage(args), observedPage);
   }
   /**
@@ -888,7 +900,8 @@ export class Objects {
     await this.linkedSecurityReads(records);
     return records.map(record => this.visible(record));
   }
-  async follow(ref: ObjectRef, link: string, view = ref.type, maximum?: number): Promise<ObjectData[]> {
+  async follow(ref: ObjectRef, link: string, view = ref.type, maximum?: number, asOf?: AsOf): Promise<ObjectData[]> {
+    if (asOf) return followLinksAsOf(this, ref, link, view, asOf);
     if (maximum !== undefined && (!Number.isInteger(maximum) || maximum < 1 || maximum > maxCompleteRelationships))
       throw new InvalidInput('Relationship read limit is out of range');
     return observeDecisionRead(this, { kind: 'follow', ref, link, as: view, ...(maximum === undefined ? {} : { maximum }) },

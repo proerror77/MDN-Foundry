@@ -6,6 +6,9 @@
 //! predicates are two-valued (a missing value is null, `ne` holds for null, `not` never sees an unknown), and sets are
 //! ordered by the canonical reference key.
 
+mod spatial;
+mod timeseries;
+
 use std::{collections::{BTreeMap, HashMap, HashSet}, net::SocketAddr, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use axum::{extract::State, http::StatusCode, routing::{get, post}, Json, Router};
@@ -36,7 +39,7 @@ fn stale(reason: &str) -> Failure { failure(StatusCode::CONFLICT, format!("stale
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
-enum Kind { String, Integer, Number, Boolean, Strings }
+enum Kind { String, Integer, Number, Boolean, Strings, Geopoint }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 struct ColumnDef { name: String, kind: Kind }
@@ -62,6 +65,8 @@ struct TypeStore {
   changed: Arc<BTreeMap<(String, String), Option<Value>>>,
   /// The changed keys (`$cowner`, `$cid`) and the changed rows that exist; none while nothing has changed.
   overlay: Option<(Arc<MemTable>, Arc<MemTable>)>,
+  /// Pure-Rust STR R-tree spatial index per `(owner, column)` over base rows for `Kind::Geopoint` columns.
+  spatial: Arc<HashMap<(String, String), spatial::SpatialTree>>,
 }
 
 /// One link's edges, kept the same way; an edge changed to `false` was removed.
@@ -100,9 +105,33 @@ type Shared = Arc<AppState>;
 fn column(name: &str) -> Expr { Expr::Column(Column::new_unqualified(name)) }
 fn data_type(kind: Kind) -> DataType {
   match kind {
-    Kind::String => DataType::Utf8, Kind::Integer => DataType::Int64, Kind::Number => DataType::Float64, Kind::Boolean => DataType::Boolean,
+    Kind::String | Kind::Geopoint => DataType::Utf8, Kind::Integer => DataType::Int64, Kind::Number => DataType::Float64, Kind::Boolean => DataType::Boolean,
     Kind::Strings => DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
   }
+}
+
+/// Builds pure-Rust STR R-tree spatial indexes per `(owner, column)` from Arrow batches for every `Kind::Geopoint` column.
+fn build_spatial_indexes(def: &TypeDef, batches: &[RecordBatch]) -> Arc<HashMap<(String, String), spatial::SpatialTree>> {
+  let geo_cols: Vec<&str> = def.columns.iter().filter(|c| c.kind == Kind::Geopoint).map(|c| c.name.as_str()).collect();
+  if geo_cols.is_empty() { return Arc::default(); }
+  let mut grouped: HashMap<(String, String), Vec<spatial::SpatialPoint>> = HashMap::new();
+  for batch in batches {
+    let owners = batch.column_by_name("$owner").and_then(|c| c.as_string_opt::<i32>());
+    let ids = batch.column_by_name("$id").and_then(|c| c.as_string_opt::<i32>());
+    let (Some(owners), Some(ids)) = (owners, ids) else { continue };
+    for col_name in &geo_cols {
+      let Some(col) = batch.column_by_name(col_name).and_then(|c| c.as_string_opt::<i32>()) else { continue };
+      for i in 0..batch.num_rows() {
+        if col.is_null(i) { continue; }
+        let Some((crs, lat, lng)) = spatial::decode_geopoint(col.value(i)) else { continue };
+        grouped
+          .entry((owners.value(i).to_string(), (*col_name).to_string()))
+          .or_default()
+          .push(spatial::SpatialPoint { id: ids.value(i).to_string(), lat, lng, crs: crs.to_string() });
+      }
+    }
+  }
+  Arc::new(grouped.into_iter().map(|(k, pts)| (k, spatial::SpatialTree::build(pts))).collect())
 }
 /// The canonical reference key: `canonical({type,id})` orders by the JSON-encoded id, then the JSON-encoded type.
 fn ref_key(kind: &str, id: &str) -> String { format!("{}{}", serde_json::to_string(id).unwrap(), serde_json::to_string(kind).unwrap()) }
@@ -262,8 +291,9 @@ async fn load(request: LoadRequest) -> Result<Snapshot, Failure> {
     if def.classification.is_some() { classified.insert(def.name.clone()); }
     if !def.classified_fields.is_empty() { classified_fields.insert(def.name.clone()); }
     kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
+    let spatial = build_spatial_indexes(def, &batches);
     types.insert(def.name.clone(), TypeStore { def: Arc::new(def.clone()), schema: table.clone(), base: table_of(table, batches)?, base_rows,
-      changed: Arc::default(), overlay: None });
+      changed: Arc::default(), overlay: None, spatial });
   }
   let sql = format!("SELECT owner, type, from_id, to_id FROM {schema}.links WHERE projection::text=$1");
   let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&request.projection];
@@ -361,6 +391,7 @@ async fn compact_type(snapshot: &mut Snapshot, kind: &str) -> Result<(), Failure
   let batches = snapshot.object_rows(kind)?.collect().await.map_err(internal)?;
   let rows = batches.iter().map(RecordBatch::num_rows).sum();
   let store = snapshot.types.get_mut(kind).unwrap();
+  store.spatial = build_spatial_indexes(&store.def, &batches);
   store.base = table_of(store.schema.clone(), batches)?;
   store.base_rows = rows;
   store.changed = Arc::default();
@@ -405,7 +436,7 @@ async fn read_commits(client: &mut Client, snapshot: &Snapshot, owner: &str, app
   let projection = &snapshot.request.projection;
   let edits = tx.query(format!("SELECT h.type, h.id, h.after_values::text FROM {schema}.change_commits c
       JOIN {schema}.edit_history h ON h.xact=c.xact AND h.owner=c.owner
-      WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND h.projection::text=$4 ORDER BY c.commit_seq, h.sequence").as_str(),
+      WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND h.projection::text=$4 AND h.operation<>'bitemporal_backfill' ORDER BY c.commit_seq, h.sequence").as_str(),
       &[&owner, &applied, &latest, projection]).await.map_err(internal)?
     .into_iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect();
   let links = tx.query(format!("SELECT l.type, l.from_id, l.to_id, l.operation FROM {schema}.change_commits c
@@ -574,7 +605,7 @@ struct Manifest {
   #[serde(default, rename = "processLogs")] process_logs: Vec<ProcessLogDef>,
   positions: Vec<Position>, objects: usize, edges: usize,
 }
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// The transactions of the given positions, as change_commits records them.
 async fn positions_of(client: &Client, schema: &str, applied: &HashMap<String, i64>) -> Result<Vec<Position>, Failure> {
@@ -675,8 +706,9 @@ async fn restore(request: &LoadRequest) -> Result<Option<Snapshot>, Failure> {
     if def.classification.is_some() { classified.insert(def.name.clone()); }
     if !def.classified_fields.is_empty() { classified_fields.insert(def.name.clone()); }
     kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
+    let spatial = build_spatial_indexes(def, &batches);
     types.insert(def.name.clone(), TypeStore { def: Arc::new(def.clone()), schema: table.clone(), base: table_of(table, batches)?, base_rows,
-      changed: Arc::default(), overlay: None });
+      changed: Arc::default(), overlay: None, spatial });
   }
   for (i, link) in request.links.iter().enumerate() {
     let Some(batches) = read_rows(&ctx, &dir.join(format!("l{i}.parquet")), &edge_schema()).await? else { return Ok(None) };
@@ -708,7 +740,7 @@ async fn checkpoint(state: &AppState, snapshot: &Arc<Snapshot>) -> Result<Value,
   Ok(written)
 }
 
-enum ValueBuilder { String(StringBuilder), Integer(Int64Builder), Number(Float64Builder), Boolean(BooleanBuilder), Strings(ListBuilder<StringBuilder>) }
+enum ValueBuilder { String(StringBuilder), Integer(Int64Builder), Number(Float64Builder), Boolean(BooleanBuilder), Strings(ListBuilder<StringBuilder>), Geopoint(StringBuilder) }
 
 struct ObjectBuilder { owner: StringBuilder, id: StringBuilder, key: StringBuilder, values: Vec<ValueBuilder>,
   label: Option<(Int64Builder, ListBuilder<StringBuilder>)>, present_classified: Option<ListBuilder<StringBuilder>>, len: usize }
@@ -719,6 +751,7 @@ impl ObjectBuilder {
       Kind::String => ValueBuilder::String(StringBuilder::new()), Kind::Integer => ValueBuilder::Integer(Int64Builder::new()),
       Kind::Number => ValueBuilder::Number(Float64Builder::new()), Kind::Boolean => ValueBuilder::Boolean(BooleanBuilder::new()),
       Kind::Strings => ValueBuilder::Strings(ListBuilder::new(StringBuilder::new())),
+      Kind::Geopoint => ValueBuilder::Geopoint(StringBuilder::new()),
     }).collect();
     Self { owner: StringBuilder::new(), id: StringBuilder::new(), key: StringBuilder::new(), values,
       label: def.classification.is_some().then(|| (Int64Builder::new(), ListBuilder::new(StringBuilder::new()))),
@@ -740,6 +773,7 @@ impl ObjectBuilder {
           Some(items) => { for item in items { b.values().append_option(item.as_str()); } b.append(true); }
           None => b.append(false),
         },
+        ValueBuilder::Geopoint(b) => b.append_option(value.and_then(spatial::encode_geopoint).as_deref()),
       }
     }
     if let (Some((rank, compartments)), Some(name)) = (self.label.as_mut(), def.classification.as_deref()) {
@@ -773,6 +807,7 @@ impl ObjectBuilder {
         ValueBuilder::String(b) => Arc::new(b.finish()), ValueBuilder::Integer(b) => Arc::new(b.finish()),
         ValueBuilder::Number(b) => Arc::new(b.finish()), ValueBuilder::Boolean(b) => Arc::new(b.finish()),
         ValueBuilder::Strings(b) => Arc::new(b.finish()),
+        ValueBuilder::Geopoint(b) => Arc::new(b.finish()),
       });
     }
     if let Some((rank, compartments)) = self.label.as_mut() {
@@ -805,6 +840,13 @@ enum Predicate {
   Subset { column: String, values: Vec<String> },
   /// A string list holds at least one of `values`.
   HasAny { column: String, values: Vec<String> },
+  /// Pure-Rust spatial predicates over `Kind::Geopoint` columns (Protocol >= 4).
+  #[serde(rename_all = "camelCase")]
+  WithinBBox { column: String, crs: String, min_lat: f64, min_lng: f64, max_lat: f64, max_lng: f64 },
+  #[serde(rename_all = "camelCase")]
+  WithinDistanceMeters { column: String, crs: String, lat: f64, lng: f64, meters: f64 },
+  #[serde(rename_all = "camelCase")]
+  WithinPolygon { column: String, crs: String, polygon: spatial::GeoPolygon },
 }
 
 #[derive(Deserialize)]
@@ -1007,7 +1049,53 @@ fn predicate(p: &Predicate, kinds: &HashMap<String, Kind>) -> Result<Expr, Failu
       if kind_of(name)? != Kind::Strings { return Err(invalid(format!("{name} is not a string list"))); }
       if values.is_empty() { lit(false) } else { coalesce(vec![array_has_any(column(name), string_list(values)), lit(false)]) }
     }
+    Predicate::WithinBBox { column: name, crs, min_lat, min_lng, max_lat, max_lng } => {
+      if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
+      let udf = spatial::within_bbox_udf(crs.clone(), *min_lat, *min_lng, *max_lat, *max_lng);
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::WithinDistanceMeters { column: name, crs, lat, lng, meters } => {
+      if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
+      let udf = spatial::within_distance_udf(crs.clone(), *lat, *lng, *meters);
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::WithinPolygon { column: name, crs, polygon } => {
+      if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
+      let udf = spatial::within_polygon_udf(crs.clone(), polygon.clone());
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
   })
+}
+
+/// Collects candidate `$id` lists from top-level / `All`-conjunct spatial predicates using the pure-Rust STR R-tree.
+fn collect_spatial_candidates(store: &TypeStore, owner: &str, p: &Predicate, out: &mut Vec<Vec<String>>) {
+  match p {
+    Predicate::All { predicates } => {
+      for q in predicates { collect_spatial_candidates(store, owner, q, out); }
+    }
+    Predicate::WithinBBox { column: name, crs, min_lat, min_lng, max_lat, max_lng } => {
+      if let Some(tree) = store.spatial.get(&(owner.to_string(), name.clone())) {
+        if tree.all_match_crs(crs) {
+          out.push(tree.candidate_ids_bbox(*min_lat, *min_lng, *max_lat, *max_lng));
+        }
+      }
+    }
+    Predicate::WithinDistanceMeters { column: name, crs, lat, lng, meters } => {
+      if let Some(tree) = store.spatial.get(&(owner.to_string(), name.clone())) {
+        if tree.all_match_crs(crs) {
+          out.push(tree.candidate_ids_distance(*lat, *lng, *meters));
+        }
+      }
+    }
+    Predicate::WithinPolygon { column: name, crs, polygon } => {
+      if let Some(tree) = store.spatial.get(&(owner.to_string(), name.clone())) {
+        if tree.all_match_crs(crs) {
+          out.push(tree.candidate_ids_polygon(polygon));
+        }
+      }
+    }
+    _ => {}
+  }
 }
 
 fn refs_frame(ctx: &SessionContext, refs: &[(String, String)]) -> Result<DataFrame, Failure> {
@@ -1138,6 +1226,22 @@ fn kinds_of(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<HashMap<Stri
 /// The readable rows of a type with its derived columns, under an optional filter.
 async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Option<&Predicate>) -> Result<DataFrame, Failure> {
   let mut frame = base(snapshot, owner, kind).await?;
+  if let Some(p) = filter {
+    if owner.scenario.is_none() {
+      if let Some(store) = snapshot.types.get(kind) {
+        if store.changed.is_empty() && !store.spatial.is_empty() {
+          let mut sets: Vec<Vec<String>> = Vec::new();
+          collect_spatial_candidates(store, &owner.owner, p, &mut sets);
+          for ids in sets {
+            let mut b = StringBuilder::new();
+            for id in ids { b.append_value(id); }
+            let tbl = strings_table(strings_schema(&["$rtree_id"]), vec![b])?;
+            frame = frame.join_on(snapshot.ctx.read_table(tbl).map_err(internal)?, JoinType::LeftSemi, [column("$id").eq(column("$rtree_id"))]).map_err(internal)?;
+          }
+        }
+      }
+    }
+  }
   for (i, spec) in owner.derived.get(kind).into_iter().flatten().enumerate() {
     let key = format!("$d{i}");
     let values = derived_column(snapshot, owner, kind, &spec.column).await?
@@ -1857,8 +1961,9 @@ async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<O
 }
 
 /// What this kernel answers: 1, Object Set pages and aggregations; 2, also query pages (C4b) and Scenario overlays (C5a);
-/// 3, also attribute-level classifications, derived cell policies/hidden columns, and parent-filtered document chunks/ProcessLogs.
-const PROTOCOL: u32 = 3;
+/// 3, also attribute-level classifications, derived cell policies/hidden columns, and parent-filtered document chunks/ProcessLogs;
+/// 4, also pure-Rust spatial engine (STR R-tree + Haversine + polygon UDFs) and Time-Series Sync windowing/interpolation.
+const PROTOCOL: u32 = 4;
 
 async fn health(State(state): State<Shared>) -> Json<Value> {
   let snapshot = state.snapshot.read().await.clone();
@@ -1935,9 +2040,28 @@ async fn query_route(State(state): State<Shared>, Json(request): Json<QueryReque
   }
   let commit = snapshot.position(&request.owner);
   let overlay = match &request.scenario { Some(scenario) => Some(overlay(&state, &snapshot, &request.owner, scenario).await?), None => None };
-  let mut value = query(&snapshot, request, overlay).await?;
+  let mut value = match query(&snapshot, request, overlay).await {
+    Ok(v) => v,
+    Err((status, Json(body))) if status == StatusCode::INTERNAL_SERVER_ERROR
+      && body.get("error").and_then(Value::as_str).is_some_and(|m| m.contains("CROSS_CRS:")) => {
+      return Err(failure(StatusCode::CONFLICT, body["error"].as_str().unwrap_or("CROSS_CRS")));
+    }
+    Err(other) => return Err(other),
+  };
   value["commit"] = json!(commit);
   Ok(Json(value))
+}
+
+async fn timeseries_route(State(state): State<Shared>, Json(request): Json<timeseries::TimeSeriesQueryRequest>) -> Result<Json<Value>, Failure> {
+  let snapshot = state.snapshot.read().await.clone().ok_or_else(|| failure(StatusCode::SERVICE_UNAVAILABLE, "No projection is loaded"))?;
+  let client = connect(&snapshot.request.database).await?;
+  let schema = quote(&snapshot.request.schema);
+  match timeseries::execute_timeseries(&client, &schema, request).await {
+    Ok(v) => Ok(Json(v)),
+    Err((409, msg)) => Err(failure(StatusCode::CONFLICT, msg)),
+    Err((400, msg)) => Err(invalid(msg)),
+    Err((_, msg)) => Err(internal(msg)),
+  }
 }
 
 #[tokio::main]
@@ -1956,6 +2080,7 @@ async fn main() {
   let every = std::env::var("EIGOS_KERNEL_CHECKPOINT_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
   if every > 0 && data_dir().is_some() { tokio::spawn(checkpoints(state.clone(), Duration::from_secs(every))); }
   let app = Router::new().route("/health", get(health)).route("/positions", get(positions)).route("/load", post(load_route)).route("/query", post(query_route))
+    .route("/timeseries/query", post(timeseries_route))
     .route("/checkpoint", post(checkpoint_route))
     .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)).with_state(state.clone());
   axum::serve(listener, app).with_graceful_shutdown(shutdown(state)).await.expect("serve");
