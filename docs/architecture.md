@@ -43,20 +43,20 @@ SDK 版本、业务定义摘要和安装的活动发布分别记录。同一业�
 
 - **可观测性（`packages/core/metrics.ts` 与 `packages/core/operation-timing.ts`）**：零依赖 Prometheus `0.0.4` 指标注册表与 OTel 风格 `SpanRecorder` 钩子，严格白名单标签与基数上限（不暴露 `owner`、`objectKey` 或关联 ID）；`timeOperation` 与 `recordOperationEvent` 自动汇聚耗时、DB 剖面、`access_cache_hit/miss`、`read_replica_fallback`、`kernel_fallback`、`hot_edit_batch`、`commit_fallback`、`object_lock_wait` 与供应商韧性事件。
 - **在线哈希分区（`packages/runtime/online-partition.ts`）**：提供影子分区建表、同事务变更捕获、一致性快照分页回填、增量重放、逐块指纹对账、有界 `lock_timeout` 切换与反向回滚的完整原语。
-- **Gateway 与语义索引**：`apps/gateway/host.ts` 与 `packages/runtime/services.ts` 对多 Ontology 服务表及 MCP Schema 实施有界 LRU 缓存与静态 Schema 复用；`packages/runtime/semantic.ts` 以三阶段并发嵌入加单批 `unnest` upsert 消除 N+1 索引写入。
+- **Gateway 与语义索引**：`apps/gateway/host.ts` 与 `packages/runtime/services.ts` 对多 Ontology 服务表及 MCP Schema 实施有界 LRU 缓存与静态 Schema 复用；`packages/runtime/semantic.ts` 以三阶段并发嵌入加单批 `jsonb_to_recordset` upsert 消除 N+1 索引写入。
 
 ### 关键运行时环境变量
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `EIGOS_FUNCTION_HOST_SLOTS` | `4` | WASM Function Host 并发 CPU 计算槽位数 |
+| `EIGOS_FUNCTION_HOST_SLOTS` | `available_parallelism()`（回退 `2`） | WASM Function Host 并发 CPU 计算槽位数 |
 | `EIGOS_FUNCTION_HOST_MAX_CALLS` | `max(slots * 16, 64)` | Function Host 允许的总在途调用数（回调等待期间释放计算槽） |
 | `EIGOS_FUNCTION_HOST_COMPONENTS` | `64` | Function Host 内存编译组件 LRU 缓存容量 |
 | `EIGOS_KERNEL_MAX_BYTES` | 无上限 | Query Kernel 内存预算上限（字节），超限按 `/load` `507`、`catch_up` `409`、`overlay` `422` 保护并在 `/health` 暴露 `overBudget` |
 | `EIGOS_KERNEL_PG_POOL_MAX` | `8` | Query Kernel 异步 PostgreSQL 连接池上限 |
 | `EIGOS_DB_LOCK_TIMEOUT_MS` | `2000` | PostgreSQL 会话级默认 `lock_timeout`（毫秒），省去事务内 `SET LOCAL` RTT |
 | `EIGOS_TASK_REAP_INTERVAL_MS` | `5000` | Worker 后台独立回收 dead-letter 任务的轮询间隔（毫秒） |
-| `EIGOS_SEMANTIC_INDEX_CONCURRENCY` | `4` | `SemanticSearch` 并发嵌入上限（最大 `32`） |
+| `EIGOS_SEMANTIC_INDEX_CONCURRENCY` | `6` | `SemanticSearch` 并发嵌入上限（最大 `16`） |
 | `EIGOS_PROVIDER_RESILIENCE` | 空（不限流/不熔断） | JSON 配置按供应商/租户隔离的 Bulkhead 并发上限、断路器、`Retry-After` 与只读对账豁免 |
 | `EIGOS_METRICS_ENABLED` | `false` | 为 `true` 时在 Gateway 挂载 Prometheus `/metrics` 端点（默认关闭） |
 | `EIGOS_METRICS_REQUIRE_AUTH` | `false` | 为 `true` 时将 `/metrics` 置于 Bearer 鉴权中间件之后 |
