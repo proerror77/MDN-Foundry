@@ -19,6 +19,11 @@ export type FunctionOutcome = ({ output: string; error?: undefined } | { output?
 export type FunctionHostHealth = {
   status: 'ok'; protocol: number; world: string; components: number; capacity: number; slots: number; persistent: boolean;
   maxima: { fuel: number; memoryMb: number; deadlineMs: number; inputBytes: number; outputBytes: number; componentBytes: number };
+  activeCalls?: number;
+  inFlightCallbacks?: number;
+  cacheHits?: number;
+  cacheMisses?: number;
+  slotWaitMsTotal?: number;
 };
 export type FunctionUpload = { sha256: string; cached: boolean; bytes?: number; precompiledBytes?: number; compileMs?: number; imports?: string[] };
 
