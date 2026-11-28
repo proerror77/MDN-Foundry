@@ -24,7 +24,7 @@ flowchart LR
 
 | Palantir 的参考能力 | 本产品的落点 | 所属制品与验收 |
 | --- | --- | --- |
-| Ontology 与 Object Backend | Object、Property、Link、Interface、Object Set，定义准备与激活，权限过滤及投影查询 | Engine 和 Query Kernel。以已发布定义查询，对象及字段受当前权限控制。[Object Backend](https://www.palantir.com/docs/foundry/object-backend/overview/) |
+| Ontology 与 Object Backend | Object、Property、Link、Interface、Object Set，定义准备与激活，权限过滤及投影查询 | Engine 和 [Query Kernel](query-frontiers.md)。以已发布定义查询，对象及字段受当前权限控制。[Object Backend](https://www.palantir.com/docs/foundry/object-backend/overview/) |
 | Functions 与 Action Types | 带版本和资源限制的计算，Action 提交条件、原子业务编辑、外部操作身份及回读 | Engine 和 Function Host。连接器及具体业务规则由业务包实现。[Action Types](https://www.palantir.com/docs/foundry/action-types/overview/) |
 | Automate、Machinery、Scenario | 已提交变化唤醒、流程状态及转换、隔离拟议编辑和审阅 | Engine。规则和流程定义随客户 Ontology 发布。任务、观察游标、候选变更均在客户环境内。[Automate](https://www.palantir.com/docs/foundry/automate/overview/) · [Machinery](https://www.palantir.com/docs/foundry/machinery/overview/) · [Scenario](https://www.palantir.com/docs/foundry/ontology/overview-ontology-scenario/) |
 | AIP 的受治理工具访问 | AgentDriver 在同一 Principal 和数据可见范围内调用查询、Function 和 Action。确定性调用可跳过模型 | Agent、Worker 与 Gateway 属于 Engine。模型供应商、账号和业务提示由安装或业务包提供。[AIP](https://www.palantir.com/docs/foundry/aip/overview/) |

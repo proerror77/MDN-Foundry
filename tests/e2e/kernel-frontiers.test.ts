@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
+import { Database } from '../../packages/runtime/database.js';
+import { loadInstallation } from '../../packages/runtime/installation.js';
+import { evaluateWithKernel, KernelClient, queryWithKernel } from '../../packages/runtime/kernel/client.js';
+import { Metadata } from '../../packages/runtime/metadata.js';
+import { ObjectSets, type SetExpression } from '../../packages/runtime/object-sets.js';
+import { Objects, querySchema } from '../../packages/runtime/objects.js';
+
+const binary = process.env.EIGOS_KERNEL_BIN;
+
+test('bounded traversals, intersections and directional differences match the reference for an installed Ontology', {skip: !binary}, async () => {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname,'127.0.0.1');
+  assert.equal(new URL(url).password,'synthetic-only');
+  const db = new Database(url,'eigos_kernel_'+randomUUID().replaceAll('-',''));
+  let kernel: KernelClient | undefined;
+  try {
+    await db.initialize();
+    const installation = await loadInstallation(resolve('tests/fixtures/installed-ontology/installation.json'));
+    const document = structuredClone(installation.model.document);
+    document.linkTypes.push({apiName:'TestRecordChildren',description:'Synthetic hierarchy',
+      from:{type:'TestRecord',name:'children',cardinality:'many'},to:{type:'TestRecord',name:'parents',cardinality:'many'}});
+    document.objectTypes.push({apiName:'GuardedValue',displayName:'Guarded value',description:'Synthetic query target',
+      primaryKey:'id',titleProperty:'id',interfaces:{},properties:{
+        id:{description:'ID',required:true,schema:{type:'string'}},
+        detail:{description:'Classified detail',required:true,schema:{type:'string'},classification:{sensitivity:'CONFIDENTIAL',compartments:['FIXTURE']}},
+      }});
+    const bindings = installation.assemble(db);
+    const metadata = new Metadata(db,document.id);
+    await setGrants(db,'publisher',[{resource:document.id,permission:'manage_definition'}]);
+    const model = await metadata.publish(document,bindings,await Access.load(db,{owner:'publisher',scopes:[]}));
+    const principal = {owner:'test-owner',scopes:['ontology:read','ontology:write']};
+    await setGrants(db,principal.owner,businessGrants(model));
+    const access = await Access.load(db,principal), graph = new Objects(db,model,access);
+    const ref = (id:string) => ({type:'TestRecord',id});
+    for (const id of ['root','a','b','c']) await graph.create(ref(id),{id,name:id,state:'open'});
+    for (const id of ['a','b','c']) await graph.link({type:'TestRecordChildren',from:ref('root'),to:ref(id)});
+    for (const id of ['one','two']) await graph.create({type:'GuardedValue',id},{id,detail:'record '+id});
+    kernel = await KernelClient.start(binary!);
+    await kernel.load(db,model,url);
+    const sets = new ObjectSets(db,10000,{mode:'off',registry:{kernelFor:async()=>undefined}});
+    const narrow: SetExpression = {op:'refs',objects:[ref('root')]};
+    const broad: SetExpression = {op:'query',query:{type:'TestRecord'}};
+    const path = [{link:'children'},{link:'parents'}];
+    const plans: SetExpression[] = [
+      {op:'intersection',sets:[broad,narrow]}, {op:'intersection',sets:[narrow,broad]},
+      {op:'difference',left:broad,right:narrow}, {op:'difference',left:narrow,right:broad},
+      {op:'traverse',set:narrow,path,frontierLimit:3},
+    ];
+    for (const set of plans) {
+      const input={set,limit:100};
+      const reference=await sets.evaluate(access,model,input);
+      const result=await evaluateWithKernel(kernel,model,access,graph,input);
+      assert(result);
+      assert.equal(result.total,reference.total);
+      assert.deepEqual(result.items.map(item=>item.ref),reference.items.map(item=>item.ref));
+    }
+    for (const sensitivity of ['INTERNAL','CONFIDENTIAL'] as const) {
+      const clearance={sensitivity,compartments:['FIXTURE']};
+      const query=querySchema.parse({type:'GuardedValue',where:{id:'one'},orderBy:[{property:'id'}],limit:1});
+      const observed=await Access.load(db,principal);
+      const response=await observed.measureEgress(async ()=>
+        (await queryWithKernel(kernel!,model,observed,new Objects(db,model,observed),{query,offset:0}))?.items,clearance);
+      const reference=await Access.load(db,principal);
+      const expected=await reference.measureEgress(async ()=>(await new Objects(db,model,reference).query(query)).items,clearance);
+      assert.deepEqual(response.result,expected.result);
+      assert.deepEqual(response.classification,expected.classification);
+    }
+    const all=querySchema.parse({type:'GuardedValue',orderBy:[{property:'id'}],limit:1});
+    assert.equal(await queryWithKernel(kernel,model,access,graph,{query:all,offset:0}),undefined);
+    const overflow = {set:{op:'traverse' as const,set:narrow,path,frontierLimit:2},limit:1};
+    await assert.rejects(sets.evaluate(access,model,overflow),/frontier limit/);
+    assert.equal(await evaluateWithKernel(kernel,model,access,graph,overflow),undefined);
+  } finally {
+    try { await kernel?.stop(); }
+    finally { await db.query('DROP SCHEMA IF EXISTS '+db.schema+' CASCADE'); await db.close(); }
+  }
+});
