@@ -5,7 +5,6 @@ import { combineClassification, marksClassification, sensitivityRank, type Class
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
 import { latestCommit } from '../change-feed.js';
-import { checkScenario } from '../scenario-store.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { projectView } from '../object-view.js';
@@ -145,7 +144,7 @@ export class KernelClient {
    * checkpoint of it when that belongs to the database; `restored` says which.
    */
   async load(db: Database, model: PublishedOntology, database: string) {
-    const loaded = await this.post<{ objects: number; edges: number; bytes: number; restored: boolean; elapsedMs: number }>('/load', {
+    const loaded = await this.post<{ objects: number; edges: number; bytes: number; owners?: number; restored: boolean; elapsedMs: number }>('/load', {
       database, schema: db.schema.replaceAll('"', ''), projection: model.projection,
       types: [...model.objects.keys()].map(name => ({ name, columns: loadedColumns(model, name), classification: model.object(name).classificationProperty })),
       links: [...model.links.keys()], ranks: sensitivityRank,
@@ -166,7 +165,12 @@ export class KernelClient {
       output, ...version });
   }
   async health() {
-    return await (await fetch(this.url + '/health')).json() as { loaded: boolean; protocol?: number; loads?: number; projection?: string; objects?: number; edges?: number; changed?: number };
+    return await (await fetch(this.url + '/health')).json() as {
+      status?: string; loaded: boolean; protocol?: number; loads?: number; projection?: string;
+      objects?: number; edges?: number; changed?: number;
+      owners?: number; bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
+      queries?: number; fallbacks?: number; stale?: number; overlays?: number; poolIdle?: number;
+    };
   }
   /** The last commit the kernel has applied for each owner. */
   async positions() { return await (await fetch(this.url + '/positions')).json() as Record<string, number>; }
@@ -231,22 +235,44 @@ async function hydrate(graph: Objects, refs: readonly ObjectRef[]): Promise<Obje
   return objects.every(Boolean) ? objects as ObjectData[] : undefined;
 }
 
-/** The version a query needs, read before it starts: every commit of the owner visible then. */
+const singleLinksCache = new WeakMap<PublishedOntology, Record<string, [boolean, boolean]>>();
+function singleLinksOf(model: PublishedOntology) {
+  let single = singleLinksCache.get(model);
+  if (!single) {
+    single = Object.fromEntries([...model.links].map(([name, link]) => [name, [link.from.cardinality === 'one', link.to.cardinality === 'one'] as [boolean, boolean]]));
+    singleLinksCache.set(model, single);
+  }
+  return single;
+}
+
 /**
  * The version a query needs, read before it starts: every commit of the owner visible then, and in a Scenario its
- * revision. Undefined for a Scenario the reference reports as unavailable, closed, expired or of another publication.
+ * revision and validity in one SQL round-trip. Undefined for a Scenario that is unavailable, closed, expired or of
+ * another publication.
  */
 async function versionOf(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects): Promise<KernelVersion | undefined> {
   if (model.scenario && !await kernel.supports(2)) return undefined;
   const owner = access.principal.owner;
-  const minCommit = Number(await latestCommit(graph.db, owner, graph.client));
-  if (!model.scenario) return { projection: model.projection, minCommit };
-  try { await checkScenario(graph.db, model, owner, graph.client); }
-  catch (error) { if (error instanceof NotFound || error instanceof Conflict) return undefined; throw error; }
-  const revision = await scenarioRevision(graph, model, owner);
-  if (revision === undefined) return undefined;
-  const single = Object.fromEntries([...model.links].map(([name, link]) => [name, [link.from.cardinality === 'one', link.to.cardinality === 'one'] as [boolean, boolean]]));
-  return { projection: model.projection, minCommit, scenario: { id: model.scenario, revision, single } };
+  if (!model.scenario) {
+    const minCommit = Number(await latestCommit(graph.db, owner, graph.client));
+    return { projection: model.projection, minCommit };
+  }
+  const { rows: [row] } = await graph.db.query<{
+    commit: string; revision: string | null; release: string | null; state: string | null; current: boolean | null;
+  }>(
+    `SELECT
+       (SELECT coalesce(max(commit_seq), 0)::text FROM ${graph.db.schema}.change_commits WHERE owner=$1) AS commit,
+       s.revision::text AS revision,
+       s.release AS release,
+       s.state AS state,
+       (s.expires_at > now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at > now()))) AS current
+     FROM (SELECT 1) AS one
+     LEFT JOIN ${graph.db.schema}.scenarios s ON s.id=$2 AND s.owner=$1
+     LEFT JOIN ${graph.db.schema}.scenario_sessions session ON session.id=s.session_id`,
+    [owner, model.scenario], graph.client,
+  );
+  if (!row || row.revision === null || row.release !== model.release || row.state !== 'open' || !row.current) return undefined;
+  return { projection: model.projection, minCommit: Number(row.commit), scenario: { id: model.scenario, revision: Number(row.revision), single: singleLinksOf(model) } };
 }
 async function scenarioRevision(graph: Objects, model: PublishedOntology, owner: string) {
   const row = (await graph.db.query<{ revision: string }>(`SELECT revision FROM ${graph.db.schema}.scenarios WHERE id=$1 AND owner=$2`,
@@ -255,6 +281,15 @@ async function scenarioRevision(graph: Objects, model: PublishedOntology, owner:
 }
 /** Whether the version a page's objects were read at is the one the kernel answered: no commit, and no Scenario edit, since. */
 async function unchangedSince(graph: Objects, model: PublishedOntology, owner: string, version: KernelVersion, commit?: number) {
+  if (commit !== undefined && version.scenario) {
+    const { rows: [row] } = await graph.db.query<{ commit: string; revision: string | null }>(
+      `SELECT
+         (SELECT coalesce(max(commit_seq), 0)::text FROM ${graph.db.schema}.change_commits WHERE owner=$1) AS commit,
+         (SELECT revision::text FROM ${graph.db.schema}.scenarios WHERE id=$2 AND owner=$1) AS revision`,
+      [owner, model.scenario], graph.client,
+    );
+    return Boolean(row) && Number(row!.commit) === commit && row!.revision !== null && Number(row!.revision) === version.scenario.revision;
+  }
   if (commit !== undefined && Number(await latestCommit(graph.db, owner, graph.client)) !== commit) return false;
   return !version.scenario || await scenarioRevision(graph, model, owner) === version.scenario.revision;
 }
@@ -313,7 +348,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
   if (completePage && response && response.total !== response.refs.length) return undefined;
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   const objects = await hydrate(graph, response.refs);
-  if (!objects || !await unchangedSince(graph, model, access.principal.owner, version, response.commit)) return undefined;
+  if (!objects || ((response.refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, access.principal.owner, version, response.commit))) return undefined;
   const contract = model.interfaces.get(query.type);
   const definitions = contract?.properties ?? model.object(query.type).properties;
   const items = objects.map(object => {
@@ -350,6 +385,6 @@ export async function followWithKernel(kernel: KernelClient, model: PublishedOnt
   if (!response || !observeReads(access, model, plan, response.reads) || response.total > input.maximum) return undefined;
   const refs = [...response.refs].sort((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)));
   const objects = await hydrate(graph, refs);
-  if (!objects || !await unchangedSince(graph, model, access.principal.owner, version, response.commit)) return undefined;
+  if (!objects || ((refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, access.principal.owner, version, response.commit))) return undefined;
   return objects;
 }

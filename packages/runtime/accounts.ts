@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { digest, InvalidInput, type Principal } from '../core/identity.js';
 import type { Database, Sql } from './database.js';
+import { attachSecurityEpochTrigger, notifySecurityCacheInvalidated } from './security.js';
 
 export const accountGroup = 'eigos-accounts';
 export const accountActionsGroup = 'eigos-account-actions';
@@ -63,6 +64,7 @@ export async function initializeAccounts(db: Database) {
       ON CONFLICT DO NOTHING;
     DELETE FROM ${s}.resource_grants WHERE subject='group:${legacyMemberGroup}';
   `);
+  await attachSecurityEpochTrigger(db, 'accounts');
 }
 
 /** Default supplier reads are available to verified, currently authorized invite recipients. */
@@ -155,6 +157,7 @@ export class Accounts {
       const existing = await this.account(owner, client);
       if (existing) return existing.status === 'active' && existing.email_hash === hash;
       await this.db.query(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2)`, [owner, hash], client);
+      notifySecurityCacheInvalidated(this.db);
       const approved = await this.db.query(`INSERT INTO ${table}(code_hash,email_hash,expires_at,automatic,applicant_owner,redeemed_by)
         VALUES($1,$2,now(),true,$3,$3)
         ON CONFLICT(code_hash) DO UPDATE SET applicant_owner=$3,redeemed_by=$3
@@ -222,9 +225,11 @@ export class Accounts {
     if (this.signup === 'invite') return 'invite_required';
     if (this.signup === 'closed') return 'signup_closed';
     // A concurrent first login or first request for the same owner converges on the same row.
-    return (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2)
+    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2)
       ON CONFLICT(owner) DO UPDATE SET email_hash=COALESCE(excluded.email_hash,accounts.email_hash)
       RETURNING ${accountColumns}`, [owner, emailHash ?? null], client)).rows[0]!;
+    notifySecurityCacheInvalidated(this.db);
+    return account;
   }
 
   async activate(session: VerifiedSession, code: string): Promise<'activated' | 'invalid' | 'operator_account'> {
@@ -243,6 +248,7 @@ export class Accounts {
       if (!invite || invite.redeemed_by && invite.redeemed_by !== owner) return 'invalid' as const;
       const inserted = await this.db.query(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2) ON CONFLICT DO NOTHING`, [owner, email_hash], client);
       if (!inserted.rowCount) return 'activated' as const;
+      notifySecurityCacheInvalidated(this.db);
       await this.db.query(`UPDATE ${s}.member_invitations SET redeemed_by=$2 WHERE code_hash=$1`, [digest(code), owner], client);
       return 'activated' as const;
     });
@@ -250,9 +256,11 @@ export class Accounts {
 
   /** Grants agent access. Approving again after a revocation starts a new grant, and `authorize` only accepts tokens issued in or after the second it started. */
   async approve(owner: string) {
-    return Boolean((await this.db.query(`UPDATE ${this.db.schema}.accounts
+    const approved = Boolean((await this.db.query(`UPDATE ${this.db.schema}.accounts
       SET approved_at=CASE WHEN approved_at IS NOT NULL AND revoked_at IS NULL THEN approved_at ELSE now() END, revoked_at=NULL
       WHERE owner=$1 AND status='active'`, [owner])).rowCount);
+    if (approved) notifySecurityCacheInvalidated(this.db);
+    return approved;
   }
 
   /** Creates or replaces the private Agent credential after the account holder consents in the portal. */
@@ -261,6 +269,7 @@ export class Accounts {
     const issued = await this.db.query(`UPDATE ${this.db.schema}.accounts
       SET agent_token_hash=$2, approved_at=CASE WHEN approved_at IS NOT NULL AND revoked_at IS NULL THEN approved_at ELSE now() END,
         revoked_at=NULL WHERE owner=$1 AND status='active'`, [owner, digest(token)]);
+    if (issued.rowCount) notifySecurityCacheInvalidated(this.db);
     return issued.rowCount ? token : undefined;
   }
 
@@ -277,20 +286,25 @@ export class Accounts {
   }
 
   async revoke(owner: string) {
-    await this.db.query(`UPDATE ${this.db.schema}.accounts SET revoked_at=COALESCE(revoked_at,now()), agent_token_hash=NULL
+    const revoked = await this.db.query(`UPDATE ${this.db.schema}.accounts SET revoked_at=COALESCE(revoked_at,now()), agent_token_hash=NULL
       WHERE owner=$1 AND approved_at IS NOT NULL`, [owner]);
+    if (revoked.rowCount) notifySecurityCacheInvalidated(this.db);
   }
 
   async suspend(owner: string, reason: string) {
     const text = reason.trim();
     if (!text || text.length > 200) throw new InvalidInput('Suspension reason must be 1 to 200 characters');
-    return Boolean((await this.db.query(`UPDATE ${this.db.schema}.accounts
+    const suspended = Boolean((await this.db.query(`UPDATE ${this.db.schema}.accounts
       SET status='suspended', suspended_at=now(), suspended_reason=$2 WHERE owner=$1 AND status='active'`, [owner, text])).rowCount);
+    if (suspended) notifySecurityCacheInvalidated(this.db);
+    return suspended;
   }
 
   async restore(owner: string) {
-    return Boolean((await this.db.query(`UPDATE ${this.db.schema}.accounts
+    const restored = Boolean((await this.db.query(`UPDATE ${this.db.schema}.accounts
       SET status='active', suspended_at=NULL, suspended_reason=NULL WHERE owner=$1 AND status='suspended'`, [owner])).rowCount);
+    if (restored) notifySecurityCacheInvalidated(this.db);
+    return restored;
   }
 
   async authorize(principal: Principal, clientId: string, legacyClientIds: readonly string[]): Promise<Authorization> {

@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import {Applications} from '../../packages/runtime/applications.js';
-import { ontologyServices } from '../../packages/runtime/services.js';
+import { ontologyServices, OntologyServiceCache } from '../../packages/runtime/services.js';
 import express, { type Request } from 'express';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
 import { actionRequestSchema as actionInput, functionRequestSchema as functionInput, completeWithActionRequestSchema, type ActionCall } from '../../packages/ontology/invocation.js';
+import { ontologyName } from '../../packages/ontology/schema.js';
 import { withoutExternalDispatch } from '../../packages/runtime/external-operations.js';
 import { Access } from '../../packages/runtime/access.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
@@ -31,11 +32,133 @@ import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
 import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
+import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
 const mcpDescription = 'Without arguments it returns a compact index of resource names by kind. Use query to find up to 16 resources by name or description, then names to read exact contracts.';
 const discoverySchema = discoveryOptions.extend({ ontology: z.string().optional() });
-const scenarioCreateInput = createScenarioSchema.safeExtend({ ontology: z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/).max(80).optional() });
+const scenarioCreateInput = createScenarioSchema.safeExtend({ ontology: ontologyName.optional() });
+const serviceRequestBody = z.record(z.string(), z.unknown());
+const scenarioDiscardBody = z.object({ revision: z.number().int().positive(), ontology: z.string().optional() });
+const executeOntologyActionInput = codeModeInput.extend({ requestId: submitSchema.shape.requestId });
+const claimTaskDispatchInput = z.strictObject({ taskId: z.uuid(), ...paDispatchClaimSchema.shape });
+const memberSubmitInput = submitSchema.pick({ requestId: true, message: true, conversationId: true });
+const genericSubmitInput = submitSchema.pick({ requestId: true, message: true, conversationId: true, classification: true });
+const memberDiscoverySchema = discoverySchema.extend({ ontology: z.literal('Eigos').optional() });
+const memberQueryInput = queryInput.pick({ query: true });
+const respondToTaskInput = z.strictObject({ taskId: z.uuid(), ...paResponseSchema.shape });
+const getTaskInput = z.strictObject({ taskId: z.uuid() });
+const listScenariosInput = z.strictObject({ ontology: z.string().optional(), cursor: z.uuid().optional() });
+const inspectScenarioInput = z.strictObject({ ontology: z.string().optional(), scenarioId: z.uuid() });
+const discardScenarioInput = z.strictObject({ ontology: z.string().optional(), scenarioId: z.uuid(), revision: z.number().int().positive() });
+
+const executeOntologyToolConfig = {
+  description: 'Run an async JavaScript function for read-only composition against the live Ontology. query accepts the inner query_ontology object directly and returns { items, cursor }. Await every query and return a compact JSON value. Supports up to 12 reads against one live release.',
+  inputSchema: codeModeInput,
+  annotations: { readOnlyHint: true, openWorldHint: false },
+};
+const executeOntologyActionToolConfig = {
+  description: 'Use async ({ query, applyAction }) => { ... } to compose reads and stage one published Action. Pass {action, input} or {interface, input} as in apply_ontology_action. Await applyAction and return a JSON value. The Action task is submitted only after the script succeeds. Keep requestId stable on retry and read task.id with get_task. Follow user confirmation outside the script.',
+  inputSchema: executeOntologyActionInput,
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+};
+const memberClaimTaskDispatchToolConfig = {
+  description: 'Claim the one-time dispatch grant for a pending authorized PA operation. Preserve the returned token privately and include it with the response for this dispatch.',
+  inputSchema: claimTaskDispatchInput,
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+};
+const memberDescribeOntologyToolConfig = {
+  description: 'Discover the published business capabilities available to this account. ' + mcpDescription,
+  inputSchema: memberDiscoverySchema,
+};
+const memberQueryOntologyToolConfig = {
+  description: 'Read authorized Eigos objects and links for this account.',
+  inputSchema: memberQueryInput,
+  annotations: { readOnlyHint: true, openWorldHint: false },
+};
+const memberApplyActionToolConfig = {
+  description: 'Start a task for a published Action. Use the returned task ID for status and authorization.',
+  inputSchema: actionInput,
+};
+const memberCompleteWithActionToolConfig = {
+  description: 'Start a task for a published Interface Action and a result Function. Use the returned task ID for status and authorization.',
+  inputSchema: completeWithActionRequestSchema,
+};
+const memberRespondToTaskToolConfig = {
+  description: 'Return the original PA response using the request ID and schema reported by get_task.',
+  inputSchema: respondToTaskInput,
+};
+const memberSubmitTaskToolConfig = {
+  description: 'Submit a business request once and preserve the returned task ID.',
+  inputSchema: memberSubmitInput,
+};
+const memberGetTaskToolConfig = {
+  description: 'Poll the same task ID for the completed result.',
+  inputSchema: getTaskInput,
+};
+const getTaskToolConfig = {
+  description: 'Read your original task, result or PA information request.',
+  inputSchema: getTaskInput,
+};
+const respondToTaskToolConfig = {
+  description: 'Supply the authenticated PA response to the original task information request. Use the responseSchema returned with that request.',
+  inputSchema: respondToTaskInput,
+};
+const listPaRequestsToolConfig = {
+  description: 'Read your pending PA requests. Preserve returned taskId and requestId when replying. Follow cursor for subsequent pages.',
+  inputSchema: paInboxSchema,
+};
+const createScenarioToolConfig = {
+  description: 'Create an isolated what-if view over the selected Ontology.',
+  inputSchema: scenarioCreateInput,
+};
+const listScenariosToolConfig = {
+  description: 'List your open scenarios in the selected Ontology; follow cursor for the next page.',
+  inputSchema: listScenariosInput,
+};
+const inspectScenarioToolConfig = {
+  description: 'Read a scenario revision, proposed object/link changes and object conflicts in the selected Ontology.',
+  inputSchema: inspectScenarioInput,
+};
+const discardScenarioToolConfig = {
+  description: 'Discard the exact reviewed scenario revision in the selected Ontology.',
+  inputSchema: discardScenarioInput,
+};
+const queryOntologyToolConfig = {
+  description: 'Query object sets using an Object Type or Interface and its property and link names.',
+  inputSchema: queryInput,
+};
+const streamFunctionToolConfig = {
+  description: 'Read an authorized streaming Function; text chunks are sent as MCP progress and the final result is returned.',
+  inputSchema: functionInput,
+};
+const evaluateOntologyToolConfig = {
+  description: 'Invoke a published Function using the declared input.',
+  inputSchema: functionInput,
+};
+const applyOntologyActionToolConfig = {
+  description: 'Submit a published Action through its declared parameters and submission criteria.',
+  inputSchema: actionInput,
+};
+const completeWithActionToolConfig = {
+  description: 'Execute a published Interface Action and return its result through a published read Function. Bind the committed reference to read.resultParameter. Retry with the same requestId to read the result afresh. Use submit_task for requests that require clarification.',
+  inputSchema: completeWithActionRequestSchema,
+};
+const describeOntologyToolConfig = {
+  description: 'Discover published Ontology resources. ' + mcpDescription,
+  inputSchema: discoverySchema,
+};
+
+export interface HostAppOptions {
+  /** Optional observability metrics handler (e.g. Prometheus text exposition). Unmounted when omitted. */
+  metricsHandler?: express.RequestHandler;
+  /** Mount path for `metricsHandler` (default: '/metrics'). Must start with '/'. */
+  metricsPath?: string;
+  /** When true, mount `metricsHandler` behind Bearer authentication instead of alongside `/health`. */
+  metricsRequireAuth?: boolean;
+  /** Maximum number of non-default ontologies cached in the per-host service LRU cache (default: 32). */
+  maxCachedOntologies?: number;
+}
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
   signup_closed: 'EIGOS sign-up is closed',
@@ -63,9 +186,21 @@ export interface BusinessAdapter {
     publicTask: (task: Task) => unknown; completeQuote: (input: z.infer<typeof completeWithActionRequestSchema>) => Promise<unknown> }): void;
 }
 export function createHostApp(config: Config, db: Database, capabilities: InstalledRuntime, ontologyId: string,
-  verify: VerifyToken = verifier({ ...config, OAUTH_MEMBER_MCP_CLIENT_ID: undefined }), business?: BusinessAdapter) {
+  verify: VerifyToken = verifier({ ...config, OAUTH_MEMBER_MCP_CLIENT_ID: undefined }), business?: BusinessAdapter,
+  options?: HostAppOptions) {
   if (db.sandboxEnabled && !developmentSandboxEnabled({ ...config, NODE_ENV: process.env.NODE_ENV }))
     throw new Error('Gateway sandbox requires explicit loopback development configuration');
+  const metricsHandler: express.RequestHandler | undefined = options?.metricsHandler
+    ?? (config.EIGOS_METRICS_ENABLED === 'true'
+      ? (() => {
+          const handler = createMetricsHandler();
+          return (req, res) => { handler(req, res as unknown as MetricsHttpResponse); };
+        })()
+      : undefined);
+  const metricsPath = options?.metricsPath ?? config.EIGOS_METRICS_PATH ?? '/metrics';
+  const metricsRequireAuth = options?.metricsRequireAuth ?? (config.EIGOS_METRICS_REQUIRE_AUTH === 'true');
+  if (metricsHandler && !metricsPath.startsWith('/'))
+    throw new InvalidInput('Metrics path must start with /');
   const app = express(), metadata = new Metadata(db, ontologyId), tasks = new Tasks(db, metadata);
   const publicTask = (task: Task) => projectTask(task, capabilities.projectTaskResult);
   const scenarios = new Scenarios(db), pa = new PARequests(tasks);
@@ -76,6 +211,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const memberClient = business && config.OAUTH_MEMBER_MCP_CLIENT_ID;
   const members = memberClient ? new Accounts(db, config.EIGOS_SIGNUP) : undefined;
   const existingClients = config.OAUTH_EXISTING_CLIENT_IDS?.split(',') ?? [];
+  const publicHostname = new URL(config.PUBLIC_URL).hostname;
   const mcpResource = config.PUBLIC_URL + '/mcp';
   const mcpMetadataPath = '/.well-known/oauth-protected-resource/mcp';
   const challenge = members
@@ -94,13 +230,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.use(express.json({ limit: '256kb' }));
   app.use((req, res, next) => {
     if (req.headers.origin && req.headers.origin !== config.PUBLIC_URL) { res.status(403).json({ error: 'Origin is not permitted' }); return; }
-    if (req.hostname !== new URL(config.PUBLIC_URL).hostname) { res.status(403).json({ error: 'Host is not configured' }); return; }
+    if (req.hostname !== publicHostname) { res.status(403).json({ error: 'Host is not configured' }); return; }
     next();
   });
   app.get('/health', async (_req, res) => {
     const model = await metadata.active(); metadata.checkBindings(model, capabilities);
     res.json({ status: 'ok', backend: 'postgres', sourceCommit: config.EIGOS_SOURCE_COMMIT, ontologyRelease: model.release, definitionDigest: model.digest, implementationDigest: db.runtimeId });
   });
+  if (metricsHandler && !metricsRequireAuth) app.get(metricsPath, metricsHandler);
   business?.profile(app);
   const card = business?.card ?? agentCard(config.PUBLIC_URL, { name: ontologyId, description: 'Published ' + ontologyId + ' services', skills: capabilities.publicSkills ?? [] });
   app.get('/.well-known/agent-card.json', (_req, res) => res.json(AgentCard.toJSON(card)));
@@ -158,13 +295,27 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (!await members!.active(principal(req).owner, client, agentTokenHashes.get(req)))
         throw new PermissionDenied('This EIGOS account is suspended or its client authorization was revoked');
     };
-  const services=ontologyServices(db,metadata,capabilities,capabilities.functions,capabilities.effects,capabilities.actions);
+  if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
+  const serviceCache = new OntologyServiceCache(
+    ontologyId,
+    name => ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, name),
+    options?.maxCachedOntologies,
+  );
+  const services = serviceCache.defaultServices;
+  const mcpServiceTools = [...services].map(([name, service]) => ({
+    name,
+    toolName: 'ontology_' + name,
+    toolConfig: { description: service.description, inputSchema: service.mcpInputSchema },
+  }));
+  const submitTaskToolConfig = {
+    description: business?.submitDescription ?? 'Submit a goal to the installed Ontology.',
+    inputSchema: business ? submitSchema : genericSubmitInput,
+  };
   const codeMode = new CodeMode();
   app.post('/ontology/services/:operation',async(req,res)=>{
-    const {_ontology,...input}=z.record(z.string(),z.unknown()).parse(req.body);
-    const name=_ontology===undefined?ontologyId:z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/).max(80).parse(_ontology);
-    const selected=name===ontologyId?services:ontologyServices(db,metadata,capabilities,capabilities.functions,capabilities.effects,capabilities.actions,name);
-    const service=selected.get(String(req.params.operation));
+    const {_ontology,...input}=serviceRequestBody.parse(req.body);
+    const name=_ontology===undefined?ontologyId:ontologyName.parse(_ontology);
+    const service=serviceCache.get(name).get(String(req.params.operation));
     if(!service)throw new NotFound('Ontology service is unavailable');
     res.json(await service.invoke(principal(req),input));
   });
@@ -225,7 +376,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.get('/ontology/scenarios', async (req,res)=>res.json(await scenarioList(principal(req),typeof req.query.cursor==='string'?req.query.cursor:undefined,typeof req.query.ontology==='string'?req.query.ontology:ontologyId)));
   app.get('/ontology/scenarios/:id', async (req,res)=>res.json(await scenarioRead(principal(req),String(req.params.id),typeof req.query.ontology==='string'?req.query.ontology:ontologyId)));
   app.post('/ontology/scenarios/:id/discard', async (req,res) => {
-    const { revision, ontology } = z.object({ revision: z.number().int().positive(), ontology: z.string().optional() }).parse(req.body);
+    const { revision, ontology } = scenarioDiscardBody.parse(req.body);
     res.json(await scenarioDiscard(principal(req), String(req.params.id), revision, ontology));
   });
   // A component for component Functions, which a definition branch then refers to by SHA-256. The function host checks it.
@@ -392,24 +543,11 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         return { value, task: publicTask(task) };
       } finally { res.removeListener('close', disconnected); }
     };
-    if (canExecuteCode) server.registerTool('execute_ontology', {
-      description: 'Run an async JavaScript function for read-only composition against the live Ontology. query accepts the inner query_ontology object directly and returns { items, cursor }. Await every query and return a compact JSON value. Supports up to 12 reads against one live release.',
-      inputSchema: codeModeInput,
-      annotations: { readOnlyHint: true, openWorldHint: false },
-    }, ({ code }) => response(() => runCode(code)));
-    if (canSubmitCode) server.registerTool('execute_ontology_action', {
-      description: 'Use async ({ query, applyAction }) => { ... } to compose reads and stage one published Action. Pass {action, input} or {interface, input} as in apply_ontology_action. Await applyAction and return a JSON value. The Action task is submitted only after the script succeeds. Keep requestId stable on retry and read task.id with get_task. Follow user confirmation outside the script.',
-      inputSchema: codeModeInput.extend({ requestId: submitSchema.shape.requestId }),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    }, ({ code, requestId }) => response(() => runCode(code, requestId)));
+    if (canExecuteCode) server.registerTool('execute_ontology', executeOntologyToolConfig, ({ code }) => response(() => runCode(code)));
+    if (canSubmitCode) server.registerTool('execute_ontology_action', executeOntologyActionToolConfig, ({ code, requestId }) => response(() => runCode(code, requestId)));
     if (member) {
-      server.registerTool('claim_task_dispatch', {
-        description: 'Claim the one-time dispatch grant for a pending authorized PA operation. Preserve the returned token privately and include it with the response for this dispatch.',
-        inputSchema: z.strictObject({ taskId: z.uuid(), ...paDispatchClaimSchema.shape }),
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-      }, ({ taskId, ...input }) => response(() =>
+      server.registerTool('claim_task_dispatch', memberClaimTaskDispatchToolConfig, ({ taskId, ...input }) => response(() =>
         pa.claimDispatch(p, taskId, input, authorizeMemberSubmission(req))));
-      const memberSubmit = submitSchema.pick({ requestId: true, message: true, conversationId: true });
       const queueAction = async (requestId: string, ontology: string | undefined, action: ActionCall,
         read?: z.infer<typeof completeWithActionRequestSchema>['read']) => {
         if (ontology && ontology !== 'Eigos' || action.scenarioId) throw new PermissionDenied('Account Actions use the live Eigos Ontology');
@@ -417,45 +555,21 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
           actionInvocation: { action, read }, authorize: authorizeMemberSubmission(req),
         }));
       };
-      server.registerTool('describe_ontology', {
-        description: 'Discover the published business capabilities available to this account. ' + mcpDescription,
-        inputSchema: discoverySchema.extend({ ontology: z.literal('Eigos').optional() }),
-      }, input => response(() => describe(input)));
-      server.registerTool('query_ontology', {
-        description: 'Read authorized Eigos objects and links for this account.',
-        inputSchema: queryInput.pick({ query: true }),
-        annotations: { readOnlyHint: true, openWorldHint: false },
-      }, input => response(() => query(p, input)));
-      server.registerTool('apply_ontology_action', {
-        description: 'Start a task for a published Action. Use the returned task ID for status and authorization.',
-        inputSchema: actionInput,
-      }, ({ requestId, ontology, ...action }) => response(() => queueAction(requestId, ontology, action)));
-      server.registerTool('complete_with_action', {
-        description: 'Start a task for a published Interface Action and a result Function. Use the returned task ID for status and authorization.',
-        inputSchema: completeWithActionRequestSchema,
-      }, ({ requestId, ontology, action, read }) => response(() => queueAction(requestId, ontology, action, read)));
-      server.registerTool('respond_to_task', {
-        description: 'Return the original PA response using the request ID and schema reported by get_task.',
-        inputSchema: z.strictObject({ taskId: z.uuid(), ...paResponseSchema.shape }),
-      }, ({ taskId, ...answer }) => response(async () => publicTask(await pa.respond(p, taskId, answer, undefined, authorizeMemberSubmission(req)))));
-      server.registerTool('submit_task', {
-        description: 'Submit a business request once and preserve the returned task ID.',
-        inputSchema: memberSubmit,
-      }, input => response(async () => publicTask(await tasks.submit(p, input, {
+      server.registerTool('describe_ontology', memberDescribeOntologyToolConfig, input => response(() => describe(input)));
+      server.registerTool('query_ontology', memberQueryOntologyToolConfig, input => response(() => query(p, input)));
+      server.registerTool('apply_ontology_action', memberApplyActionToolConfig, ({ requestId, ontology, ...action }) => response(() => queueAction(requestId, ontology, action)));
+      server.registerTool('complete_with_action', memberCompleteWithActionToolConfig, ({ requestId, ontology, action, read }) => response(() => queueAction(requestId, ontology, action, read)));
+      server.registerTool('respond_to_task', memberRespondToTaskToolConfig, ({ taskId, ...answer }) => response(async () => publicTask(await pa.respond(p, taskId, answer, undefined, authorizeMemberSubmission(req)))));
+      server.registerTool('submit_task', memberSubmitTaskToolConfig, input => response(async () => publicTask(await tasks.submit(p, input, {
         authorize: authorizeMemberSubmission(req),
       }))));
-      server.registerTool('get_task', {
-        description: 'Poll the same task ID for the completed result.', inputSchema: z.strictObject({ taskId: z.uuid() }),
-      }, input => response(async () => publicTask(await tasks.get(p, input.taskId))));
+      server.registerTool('get_task', memberGetTaskToolConfig, input => response(async () => publicTask(await tasks.get(p, input.taskId))));
       await serve(); return;
     }
-    for (const [name, service] of services) {
-      server.registerTool('ontology_' + name, {
-        description: service.description, inputSchema: (service.schema as z.ZodObject).safeExtend({ _ontology: z.string().optional() }),
-      }, input => response(() => {
+    for (const { name, toolName, toolConfig } of mcpServiceTools) {
+      server.registerTool(toolName, toolConfig, input => response(() => {
         const { _ontology, ...args } = input;
-        const selected = _ontology ? ontologyServices(db, metadata, capabilities, capabilities.functions,
-          capabilities.effects, capabilities.actions, z.string().parse(_ontology)) : services;
+        const selected = _ontology ? serviceCache.get(ontologyName.parse(_ontology)) : services;
         const operation = selected.get(name);
         if (!operation) throw new NotFound('Ontology service is unavailable');
         if (!readScope && operation.invokeForMcpOperator && matchesOperator(config.EIGOS_MCP_OPERATOR_MACHINERY))
@@ -463,16 +577,16 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         return operation.invoke(p, args);
       }));
     }
-    server.registerTool('submit_task', { description: business?.submitDescription ?? 'Submit a goal to the installed Ontology.', inputSchema: business ? submitSchema : submitSchema.pick({ requestId: true, message: true, conversationId: true, classification: true }) }, input => response(async () => publicTask(await tasks.submit(p, input))));
-    server.registerTool('get_task', { description: 'Read your original task, result or PA information request.', inputSchema: z.strictObject({ taskId: z.uuid() }) }, input => response(async () => publicTask(await tasks.get(p, input.taskId))));
-    server.registerTool('respond_to_task', { description:'Supply the authenticated PA response to the original task information request. Use the responseSchema returned with that request.',inputSchema:z.strictObject({taskId:z.uuid(),...paResponseSchema.shape}) }, input=>response(async()=>publicTask(await pa.respond(p,input.taskId,{requestId:input.requestId,response:input.response,dispatchToken:input.dispatchToken}))));
-    server.registerTool('list_pa_requests',{description:'Read your pending PA requests. Preserve returned taskId and requestId when replying. Follow cursor for subsequent pages.',inputSchema:paInboxSchema},input=>response(()=>pa.pending(p,input)));
-    server.registerTool('create_scenario', { description:'Create an isolated what-if view over the selected Ontology.',inputSchema:scenarioCreateInput }, input=>response(()=>scenarioCreate(p,input)));
-    server.registerTool('list_scenarios', { description:'List your open scenarios in the selected Ontology; follow cursor for the next page.',inputSchema:z.strictObject({ontology:z.string().optional(),cursor:z.uuid().optional()}) }, input=>response(()=>scenarioList(p,input.cursor,input.ontology)));
-    server.registerTool('inspect_scenario', { description:'Read a scenario revision, proposed object/link changes and object conflicts in the selected Ontology.',inputSchema:z.strictObject({ontology:z.string().optional(),scenarioId:z.uuid()}) }, input=>response(()=>scenarioRead(p,input.scenarioId,input.ontology)));
-    server.registerTool('discard_scenario', { description:'Discard the exact reviewed scenario revision in the selected Ontology.',inputSchema:z.strictObject({ontology:z.string().optional(),scenarioId:z.uuid(),revision:z.number().int().positive()}) }, input=>response(()=>scenarioDiscard(p,input.scenarioId,input.revision,input.ontology)));
-    server.registerTool('query_ontology', { description: 'Query object sets using an Object Type or Interface and its property and link names.', inputSchema: queryInput }, input => response(() => query(p, input)));
-    server.registerTool('stream_ontology_function', { description:'Read an authorized streaming Function; text chunks are sent as MCP progress and the final result is returned.',inputSchema:functionInput },
+    server.registerTool('submit_task', submitTaskToolConfig, input => response(async () => publicTask(await tasks.submit(p, input))));
+    server.registerTool('get_task', getTaskToolConfig, input => response(async () => publicTask(await tasks.get(p, input.taskId))));
+    server.registerTool('respond_to_task', respondToTaskToolConfig, input=>response(async()=>publicTask(await pa.respond(p,input.taskId,{requestId:input.requestId,response:input.response,dispatchToken:input.dispatchToken}))));
+    server.registerTool('list_pa_requests', listPaRequestsToolConfig, input=>response(()=>pa.pending(p,input)));
+    server.registerTool('create_scenario', createScenarioToolConfig, input=>response(()=>scenarioCreate(p,input)));
+    server.registerTool('list_scenarios', listScenariosToolConfig, input=>response(()=>scenarioList(p,input.cursor,input.ontology)));
+    server.registerTool('inspect_scenario', inspectScenarioToolConfig, input=>response(()=>scenarioRead(p,input.scenarioId,input.ontology)));
+    server.registerTool('discard_scenario', discardScenarioToolConfig, input=>response(()=>scenarioDiscard(p,input.scenarioId,input.revision,input.ontology)));
+    server.registerTool('query_ontology', queryOntologyToolConfig, input => response(() => query(p, input)));
+    server.registerTool('stream_ontology_function', streamFunctionToolConfig,
       (input,ctx) => response(async () => {
         const token=ctx.mcpReq._meta?.progressToken;
         if (typeof token!=='string' && typeof token!=='number') throw new InvalidInput('Supply an MCP progress token for streamed output');
@@ -480,16 +594,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         return evaluate(p,input,{signal:AbortSignal.any([ctx.mcpReq.signal,AbortSignal.timeout(30000)]),
           send:message=>ctx.mcpReq.notify({method:'notifications/progress',params:{progressToken:token,progress:++progress,message}})});
       }));
-    server.registerTool('evaluate_ontology', { description: 'Invoke a published Function using the declared input.', inputSchema: functionInput }, input => response(() => evaluate(p, input)));
-    server.registerTool('apply_ontology_action', { description: 'Submit a published Action through its declared parameters and submission criteria.', inputSchema: actionInput }, input => response(() => apply(p, input)));
-    if (!quoteOnly) server.registerTool('complete_with_action', {
-      description: 'Execute a published Interface Action and return its result through a published read Function. Bind the committed reference to read.resultParameter. Retry with the same requestId to read the result afresh. Use submit_task for requests that require clarification.',
-      inputSchema: completeWithActionRequestSchema,
-    }, input => response(() => completeWithAction(req, input)));
-    server.registerTool('describe_ontology', {
-      description: 'Discover published Ontology resources. ' + mcpDescription,
-      inputSchema: discoverySchema,
-    }, input => response(() => describe(input)));
+    server.registerTool('evaluate_ontology', evaluateOntologyToolConfig, input => response(() => evaluate(p, input)));
+    server.registerTool('apply_ontology_action', applyOntologyActionToolConfig, input => response(() => apply(p, input)));
+    if (!quoteOnly) server.registerTool('complete_with_action', completeWithActionToolConfig, input => response(() => completeWithAction(req, input)));
+    server.registerTool('describe_ontology', describeOntologyToolConfig, input => response(() => describe(input)));
     await serve();
   });
   app.use('/a2a', jsonRpcHandler({ requestHandler: new A2A(tasks, card, capabilities.projectTaskResult), userBuilder: async req => new AgentUser(principal(req), agentTokenHashes.has(req) ? authorizeMemberSubmission(req) : undefined) }));

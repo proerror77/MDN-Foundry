@@ -102,6 +102,7 @@ export class ComponentFunctions {
     const source = options.source, sources = this.sources;
     const outgoing = source && sources && context ? (raw: unknown) => sources.egress.send(source.name, source.binding, raw, {
       mode: 'read',
+      owner: context.principal.owner,
       signal,
       authorize: async name => {
         const access = context.objects.access;

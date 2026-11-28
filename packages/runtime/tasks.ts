@@ -47,12 +47,65 @@ export const publicTask = (task: Task, project: TaskResultProjection) => {
       ...(legacy ? { responseSchema: legacy.responseSchema } : {}) } } : {}) };
 };
 export class Tasks {
+  private lastDeadLetterReapAt = 0;
+  private backgroundReapers = 0;
+  private activeReap?: Promise<number>;
   /**
    * `ownerSlots` is how many interactive tasks of one owner may run at once across all Workers (runtime budget 06.1), from
    * EIGOS_TASK_OWNER_SLOTS, 2 by default.
    */
   constructor(readonly db: Database, private readonly metadata: Metadata,
-    private readonly ownerSlots = Math.max(1, Number(process.env.EIGOS_TASK_OWNER_SLOTS ?? 2) || 2)) {}
+    private readonly ownerSlots = Math.max(1, Number(process.env.EIGOS_TASK_OWNER_SLOTS ?? 2) || 2),
+    private readonly deadLetterReapIntervalMs = Math.max(100, Number(process.env.EIGOS_TASK_REAP_INTERVAL_MS ?? 5000) || 5000)) {}
+  /** Marks an active background dead-letter reaper (e.g. Worker.run()) so claim() skips fallback reaping. */
+  registerBackgroundReaper(): () => void {
+    this.backgroundReapers++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.backgroundReapers = Math.max(0, this.backgroundReapers - 1);
+    };
+  }
+  /** Transitions expired working tasks that exhausted max_attempts into failed (dead-lettered). */
+  async reapDeadLetters(lane?: 'scheduled' | 'interactive'): Promise<number> {
+    if (this.activeReap && !lane) return this.activeReap;
+    const run = (async () => {
+      const scheduled = "t.input ? 'scheduledAction'";
+      const kind = lane === 'scheduled' ? ` AND ${scheduled}` : lane === 'interactive' ? ` AND NOT (${scheduled})` : '';
+      const table = `${this.db.schema}.tasks`;
+      const deadLettered = await this.db.query<{ id: string; owner: string; conversation_id: string | null }>(
+        `WITH dead AS (
+          SELECT t.id FROM ${table} t
+          WHERE t.state='working' AND t.lease_until<now() AND t.attempts>=t.max_attempts${kind}
+          FOR UPDATE OF t SKIP LOCKED LIMIT 100
+        )
+        UPDATE ${table} t
+        SET state='failed',
+            error='Task exceeded max attempts after lease expiration (dead-lettered)',
+            token=NULL,lease_until=NULL,updated_at=clock_timestamp()
+        FROM dead WHERE t.id=dead.id
+        RETURNING t.id,t.owner,t.conversation_id`,
+      );
+      this.lastDeadLetterReapAt = performance.now();
+      for (const dead of deadLettered.rows) {
+        console.error(JSON.stringify({
+          event: 'task_dead_letter', taskId: dead.id, owner: dead.owner,
+          reason: 'max_attempts_exceeded_after_lease_expiration',
+        }));
+      }
+      if (deadLettered.rows.some(dead => dead.conversation_id)) {
+        await this.db.query("SELECT pg_notify('eigos_tasks','ready')");
+      }
+      return deadLettered.rows.length;
+    })();
+    if (!lane) {
+      const tracked = run.finally(() => { if (this.activeReap === tracked) this.activeReap = undefined; });
+      this.activeReap = tracked;
+      return tracked;
+    }
+    return run;
+  }
   async submit(principal: Principal, raw: unknown, { assignConversation = false, authorize, actionInvocation, expectedRelease, ontologyId = this.metadata.ontologyId, admit, transaction }: {
     assignConversation?: boolean; authorize?: (client: Sql) => Promise<void>; actionInvocation?: z.infer<typeof taskActionSchema>;
     transaction?: Sql; expectedRelease?: string; ontologyId?: string; admit?: (client: Sql, model: PublishedOntology) => Promise<void>;
@@ -194,10 +247,19 @@ export class Tasks {
   async claim(lane?: 'scheduled' | 'interactive'): Promise<Task | undefined> {
     // Concurrent claimers can each advance this owner's turn once before its share fills.
     const maxClaimAttempts = Math.max(4, this.ownerSlots);
-    for (let attempt = 0; attempt < maxClaimAttempts; attempt++) {
-      const task = await this.claimOnce(lane);
-      if (task !== claimContended) return task;
-      // Start a fresh transaction so the rejected task and its owner no longer hold locks.
+    const tryClaim = async () => {
+      for (let attempt = 0; attempt < maxClaimAttempts; attempt++) {
+        const task = await this.claimOnce(lane);
+        if (task !== claimContended) return task;
+        // Start a fresh transaction so the rejected task and its owner no longer hold locks.
+      }
+      return undefined;
+    };
+    const claimed = await tryClaim();
+    if (claimed) return claimed;
+    if (this.backgroundReapers === 0 && (this.lastDeadLetterReapAt === 0 || performance.now() - this.lastDeadLetterReapAt >= this.deadLetterReapIntervalMs)) {
+      const reaped = await this.reapDeadLetters(lane);
+      if (reaped > 0) return tryClaim();
     }
     return undefined;
   }
@@ -210,27 +272,6 @@ export class Tasks {
       AND w.lease_until>=clock_timestamp() AND NOT (w.input ? 'scheduledAction'))`;
     const withinShare = lane === 'scheduled' ? '' : ` AND ((${scheduled}) OR ${running('t.owner')}<$1)`;
     return this.db.transaction(async client => {
-      const deadLettered = await this.db.query<{ id: string; owner: string; conversation_id: string | null }>(
-        `WITH dead AS (
-          SELECT t.id FROM ${table} t
-          WHERE t.state='working' AND t.lease_until<now() AND t.attempts>=t.max_attempts${kind}
-          FOR UPDATE OF t SKIP LOCKED LIMIT 100
-        )
-        UPDATE ${table} t
-        SET state='failed',
-            error='Task exceeded max attempts after lease expiration (dead-lettered)',
-            token=NULL,lease_until=NULL,updated_at=clock_timestamp()
-        FROM dead WHERE t.id=dead.id
-        RETURNING t.id,t.owner,t.conversation_id`, [], client);
-      for (const dead of deadLettered.rows) {
-        console.error(JSON.stringify({
-          event: 'task_dead_letter', taskId: dead.id, owner: dead.owner,
-          reason: 'max_attempts_exceeded_after_lease_expiration',
-        }));
-      }
-      if (deadLettered.rows.some(dead => dead.conversation_id)) {
-        await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
-      }
       // Owners take turns (06.2). Only interactive tasks are subject to the per-owner slot limit (06.1).
       const candidate = (await this.db.query<Pick<Task, 'id' | 'owner' | 'conversation_id'> & { scheduled: boolean; turn_served_at: string | null }>(
         `SELECT t.id,t.owner,t.conversation_id,(${scheduled}) AS scheduled,turn.served_at::text AS turn_served_at
