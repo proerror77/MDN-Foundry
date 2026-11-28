@@ -11,6 +11,7 @@ export type HotEdit = {
   signal: AbortSignal;
   fields: string[];
   revision: number;
+  buffered: boolean;
   verify(client: Sql): Promise<void>;
   run(client?: Sql, prior?: PriorEdits): Promise<ObjectRef>;
 };

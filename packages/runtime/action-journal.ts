@@ -1,3 +1,4 @@
+import { HotEditBuffer } from './hot-edit-buffer.js';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { LinkData, ObjectRef } from '../ontology/schema.js';
 import type { Database } from './database.js';
@@ -31,6 +32,8 @@ export class JournalObjects extends Objects {
   private readonly beforeObjects = new Map<string, { ref: ObjectRef; before: Snapshot }>();
   private readonly beforeLinks = new Map<string, { edge: LinkData; before: boolean }>();
   private async snapshot(ref: ObjectRef): Promise<Snapshot> {
+    const buffered=HotEditBuffer.for(this.client,this.model,this.owner,ref);
+    if (buffered) return buffered.snapshot();
     const row = (
       await this.db.query(
         `SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
@@ -155,13 +158,24 @@ export class JournalObjects extends Objects {
   async changes() {
     const objects: ObjectChange[] = [],
       links: LinkChange[] = [];
-    const after = await this.liveSnapshots([...this.beforeObjects.values()].map(item => item.ref));
-    const changed = [...this.beforeObjects].flatMap(([key, item]) => {
-      const snapshot = after.get(key) ?? null;
-      return digest(item.before) === digest(snapshot) ? [] : [{ ...item, after: snapshot }];
-    });
-    const edges = await objectLinksBatch(this.db, this.model, this.owner, changed.map(item => item.ref), this.client);
-    for (const item of changed) objects.push({ ...item, afterLinks: edges.get(digest(item.ref)) ?? [] });
+    // Compatible hot edits share one unflushed row, but each original request needs its own undo snapshot.
+    const only = this.beforeObjects.size === 1 ? this.beforeObjects.values().next().value : undefined;
+    const buffer = only && HotEditBuffer.for(this.client,this.model,this.owner,only.ref);
+    if (buffer && only) {
+      const after = buffer.snapshot();
+      if (digest(only.before) !== digest(after)) {
+        const afterLinks = await buffer.links(() => objectLinks(this.db,this.model,this.owner,only.ref,this.client));
+        objects.push({...only,after,afterLinks});
+      }
+    } else {
+      const after = await this.liveSnapshots([...this.beforeObjects.values()].map(item => item.ref));
+      const changed = [...this.beforeObjects].flatMap(([key, item]) => {
+        const snapshot = after.get(key) ?? null;
+        return digest(item.before) === digest(snapshot) ? [] : [{ ...item, after: snapshot }];
+      });
+      const edges = await objectLinksBatch(this.db, this.model, this.owner, changed.map(item => item.ref), this.client);
+      for (const item of changed) objects.push({ ...item, afterLinks: edges.get(digest(item.ref)) ?? [] });
+    }
     const present = await this.liveLinks([...this.beforeLinks.values()].map(item => item.edge));
     for (const [key, item] of this.beforeLinks) {
       const after = present.has(key);

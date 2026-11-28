@@ -92,6 +92,22 @@ export class ResourceReservations {
       ORDER BY resource,allocation`,[owner,holder],client)).rows;
   }
 
+  /** Replacing or undoing an allocation can remove a shared provider's occupied range. */
+  private async authorizeOccupancy(graph: Objects, rows: readonly ResourceAllocation[], restore = false) {
+    const resources = new Set(rows.map(row=>row.resource));
+    for (const key of resources) {
+      let identity: unknown;
+      try { identity = JSON.parse(key); } catch { continue; } // Adapter-owned opaque keys have no published Source.
+      if (!Array.isArray(identity) || identity[1] !== graph.model.document.id) continue;
+      if (identity.length === 5 && identity[0] === 'source') {
+        graph.access.dispatchSource(graph.model,identity[2]);
+        if (restore) await graph.read(objectRefSchema.parse({ type:identity[3], id:identity[4] }));
+      } else if (restore && identity.length === 4 && identity[0] === graph.owner) {
+        await graph.read(objectRefSchema.parse({ type:identity[2], id:identity[3] }));
+      }
+    }
+  }
+
   private async journal(owner: string, holder: string, request: string, before: Occupied[], external: boolean, client: Sql) {
     const after=await this.snapshot(owner,holder,client);
     await this.db.query(`INSERT INTO ${this.db.schema}.resource_reservation_changes(owner,request_id,holder,before_rows,after_rows,external)
@@ -99,13 +115,15 @@ export class ResourceReservations {
       [owner,request,holder,JSON.stringify(before),JSON.stringify(after),external],client);
   }
 
-  async replace(owner: string, holder: string, raw: readonly ResourceAllocation[], state: 'held' | 'committed', client: Sql, requestId?: string) {
+  async replace(owner: string, holder: string, raw: readonly ResourceAllocation[], state: 'held' | 'committed', client: Sql, graph?: Objects) {
     const allocations = this.allocations(raw);
     z.enum(['held', 'committed']).parse(state);
     if (await this.lock(owner,holder,client)) throw new Conflict('A supplier operation still holds this reservation');
-    const before = requestId && await this.snapshot(owner,holder,client);
+    if (graph && (graph.owner !== owner || graph.client !== client || graph.db !== this.db)) throw new Conflict('Reservation authority belongs to another transaction');
+    const before = graph && await this.snapshot(owner,holder,client);
+    if (graph && before) await this.authorizeOccupancy(graph,before);
     await this.write(owner,holder,allocations,state,client);
-    if (requestId && before) await this.journal(owner,holder,requestId,before,false,client);
+    if (graph?.change?.requestId && before) await this.journal(owner,holder,graph.change.requestId,before,false,client);
   }
 
   /** Replace at Action commit; before irreversible dispatch retain both the old and proposed occupied intervals. */
@@ -136,6 +154,7 @@ export class ResourceReservations {
     if (pending && (pending.operation!==operation || pending.intent!==intent)) throw new Conflict('A supplier operation still holds this reservation');
     const journalId = graph.change?.requestId ?? requestId;
     const before = pending?.before_rows ?? await this.snapshot(graph.owner,holder,graph.client);
+    await this.authorizeOccupancy(graph,before);
     if (phase!=='dispatch' && !policy.confirmationEffect) {
       await this.write(graph.owner,holder,allocations,policy.state==='held'?'held':'committed',graph.client);
       await this.journal(graph.owner,holder,journalId,before,Boolean(pending),graph.client);
@@ -176,11 +195,14 @@ export class ResourceReservations {
     await this.db.query(`DELETE FROM ${this.db.schema}.reservation_dispatches WHERE owner=$1 AND holder=$2`,[owner,match.holder],client);
   }
 
-  async undo(owner: string, request: string, client: Sql) {
+  async undo(graph: Objects, request: string) {
+    const { owner, client } = graph;
     const changes=await this.db.query<{holder:string;before_rows:Occupied[];after_rows:Occupied[];external:boolean}>(
       `SELECT holder,before_rows,after_rows,external FROM ${this.db.schema}.resource_reservation_changes
         WHERE owner=$1 AND request_id=$2 ORDER BY holder`,[owner,request],client);
     for (const change of changes.rows) {
+      await this.authorizeOccupancy(graph,change.after_rows);
+      await this.authorizeOccupancy(graph,change.before_rows,true);
       const pending=await this.lock(owner,change.holder,client);
       let undelivered=false;
       if (pending?.confirmation_effect) {
