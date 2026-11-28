@@ -1,0 +1,22 @@
+import {createHash} from 'node:crypto';
+import {readdir,readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import assert from 'node:assert/strict';
+
+const [dir,version,source] = process.argv.slice(2);
+assert.match(version,/^\d+\.\d+\.\d+$/);
+assert.match(source,/^[a-f0-9]{40}$/);
+const manifest = JSON.parse(await readFile(join(dir,'manifest.json'),'utf8'));
+assert.equal(manifest.version,version);
+assert.equal(manifest.source,source);
+const files = [
+  `mdn-foundry-engine-${version}.tgz`,
+  `mdn-foundry-native-src-${version}.tar.gz`,
+  `mdn-foundry-sdk-${version}.tgz`,
+];
+assert.deepEqual(Object.keys(manifest.artifacts).sort(),files);
+assert.deepEqual((await readdir(dir)).sort(),['manifest.json',...files]);
+for (const file of files) {
+  const bytes = await readFile(join(dir,file));
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),manifest.artifacts[file],file);
+}
