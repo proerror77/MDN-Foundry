@@ -9,6 +9,7 @@ import { allowsClassification, classificationSchema, type Classification } from 
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 import { ComponentOAuthGrants, SourceOAuthReauthorization, SourceOAuthRejection } from './component-source-oauth.js';
 import type { Database } from './database.js';
+import { ProviderBudgetExceeded, ProviderResilience } from './provider-budgets.js';
 
 const method = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const httpsUrl = z.url().transform(value => new URL(value)).refine(url =>
@@ -53,6 +54,8 @@ const outboundRequest = z.strictObject({
 const responseLimit = 1 << 20;
 type OutboundContext = ({ mode: 'read' } | { mode: 'effect'; idempotencyKey: string; classification: Classification }) & {
   signal: AbortSignal;
+  owner?: string;
+  allowReadReconcile?: boolean;
   /** Revalidates the current source permission and, for effects, the persisted dispatch authorization. */
   authorize: (source: string, method: Method) => Promise<void>;
   secret: (name: string) => Promise<string>;
@@ -60,7 +63,7 @@ type OutboundContext = ({ mode: 'read' } | { mode: 'effect'; idempotencyKey: str
 type RequestOptions = {
   method: Method; body?: string; headers: Record<string, string>; networks?: string[]; signal: AbortSignal;
 };
-type ReadResponse = { status: number; contentType: string | null; body: string };
+type ReadResponse = { status: number; contentType: string | null; body: string; retryAfter?: string | null };
 type Transport = (url: URL, options: RequestOptions) => Promise<ReadResponse>;
 type TimedToken = { value: string; validUntil: number };
 type EgressRecord = { source: string; outcome: 'returned' | 'denied' | 'failed'; status?: number };
@@ -120,11 +123,16 @@ async function httpsTransport(url: URL, options: RequestOptions): Promise<ReadRe
         if (bytes > responseLimit) response.destroy(new SourceReadFailure('Source response is too large'));
         else chunks.push(chunk);
       });
-      response.once('end', () => resolve({
-        status: response.statusCode ?? 502,
-        contentType: response.headers['content-type'] ?? null,
-        body: Buffer.concat(chunks).toString(),
-      }));
+      response.once('end', () => {
+        const rawRetryAfter = response.headers['retry-after'];
+        const retryAfter = Array.isArray(rawRetryAfter) ? rawRetryAfter[0] ?? null : rawRetryAfter ?? null;
+        resolve({
+          status: response.statusCode ?? 502,
+          contentType: response.headers['content-type'] ?? null,
+          body: Buffer.concat(chunks).toString(),
+          ...(retryAfter !== null ? { retryAfter } : {}),
+        });
+      });
     });
     outgoing.once('error', reject);
     outgoing.end(options.body);
@@ -147,7 +155,8 @@ export class ComponentSourceEgress {
 
   constructor(configuration: unknown, private readonly transport: Transport = httpsTransport,
     private readonly audit: (entry: EgressRecord) => void = entry => { console.info(JSON.stringify({ event: 'function_source_egress', ...entry })); },
-    private readonly grants?: ComponentOAuthGrants) {
+    private readonly grants?: ComponentOAuthGrants,
+    private readonly resilience: ProviderResilience = new ProviderResilience()) {
     this.connections = componentHttpConnections.parse(configuration);
     for (const connection of Object.values(this.connections)) {
       if (connection.networks) networkList(connection.networks);
@@ -236,7 +245,10 @@ export class ComponentSourceEgress {
       const error = z.object({ error: z.string() }).safeParse(raw);
       if (reply.status >= 400 && reply.status < 500 && error.success && knownRejections.has(error.data.error))
         throw new SourceOAuthRejection();
-      throw new SourceReadFailure('Source OAuth token exchange failed');
+      throw Object.assign(new SourceReadFailure('Source OAuth token exchange failed'), {
+        status: reply.status,
+        ...(reply.retryAfter ? { retryAfter: reply.retryAfter } : {}),
+      });
     }
     const parsed = tokenResponse.safeParse(raw);
     if (!parsed.success) throw new SourceReadFailure('Source OAuth token is invalid');
@@ -264,26 +276,53 @@ export class ComponentSourceEgress {
       if (context.mode === 'effect') headers['idempotency-key'] = context.idempotencyKey;
       if (body !== undefined) headers['content-type'] = contentType;
       const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)]);
-      const oauth = connection.oauth;
-      let credential: string | undefined;
-      if (oauth) {
-        credential = oauth.grant === 'refresh_token'
-          ? await this.refreshToken(source, method, oauth, context, connection.networks, signal)
-          : (await this.clientToken(source, oauth, context, connection.networks)).value;
-      } else if (connection.bearerSecret) credential = await context.secret(connection.bearerSecret);
-      if (oauth || context.mode === 'effect') await context.authorize(source, method);
-      if ((connection.bearerSecret || connection.oauth) && (!credential || /[\r\n]/.test(credential)))
-        throw new PermissionDenied('Source credential is unavailable');
-      if (credential) headers.authorization = 'Bearer ' + credential;
-      signal.throwIfAborted();
-      const response = await this.transport(url, { method, body, headers, networks: connection.networks, signal });
-      if (response.status >= 300 && response.status < 400) throw new PermissionDenied('Source redirects are not allowed');
-      if (credential && (response.body.includes(credential) || response.contentType?.includes(credential)))
-        throw new SourceReadFailure('Source response cannot be returned');
+      const permit = this.resilience.acquire(source, {
+        owner: context.owner,
+        allowReadReconcile: context.mode === 'read' && context.allowReadReconcile === true,
+        operation: context.mode,
+      });
+      let response: ReadResponse;
+      try {
+        const oauth = connection.oauth;
+        let credential: string | undefined;
+        if (oauth) {
+          credential = oauth.grant === 'refresh_token'
+            ? await this.refreshToken(source, method, oauth, context, connection.networks, signal)
+            : (await this.clientToken(source, oauth, context, connection.networks)).value;
+        } else if (connection.bearerSecret) credential = await context.secret(connection.bearerSecret);
+        if (oauth || context.mode === 'effect') await context.authorize(source, method);
+        if ((connection.bearerSecret || connection.oauth) && (!credential || /[\r\n]/.test(credential)))
+          throw new PermissionDenied('Source credential is unavailable');
+        if (credential) headers.authorization = 'Bearer ' + credential;
+        signal.throwIfAborted();
+        response = await this.transport(url, { method, body, headers, networks: connection.networks, signal });
+        if (response.status >= 300 && response.status < 400) {
+          permit.recordNeutral();
+          throw new PermissionDenied('Source redirects are not allowed');
+        }
+        if (credential && (response.body.includes(credential) || response.contentType?.includes(credential))) {
+          permit.recordNeutral();
+          throw new SourceReadFailure('Source response cannot be returned');
+        }
+        permit.recordHttpStatus(response.status, response.retryAfter);
+      } catch (transportError) {
+        if (context.signal.aborted) {
+          permit.recordNeutral();
+        } else if (signal.aborted) {
+          permit.recordFailure({ kind: 'timeout' });
+        } else if (transportError instanceof SourceOAuthRejection || transportError instanceof SourceOAuthReauthorization) {
+          permit.recordNeutral();
+        } else {
+          permit.recordError(transportError, context.signal);
+        }
+        throw transportError;
+      } finally {
+        permit.release();
+      }
       this.audit({ source, outcome: 'returned', status: response.status });
       return response;
     } catch (error) {
-      const denied = error instanceof PermissionDenied || error instanceof InvalidInput;
+      const denied = error instanceof PermissionDenied || error instanceof InvalidInput || error instanceof ProviderBudgetExceeded;
       this.audit({ source, outcome: denied ? 'denied' : 'failed' });
       if (context.signal.aborted) throw context.signal.reason;
       if (denied || error instanceof SourceOAuthReauthorization) throw error;

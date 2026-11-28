@@ -8,6 +8,12 @@ import { Tasks, type Task } from './tasks.js';
 import { Access } from './access.js';
 import type { PublishedOntology } from './metadata.js';
 import { appendTrace } from './execution-trace.js';
+import { ProviderResilience } from './provider-budgets.js';
+
+export interface SourceReadOptions {
+  /** Allows read-only reconciliation of an existing operation even when the provider circuit is open. */
+  allowReadReconcile?: boolean;
+}
 
 /** A source projection consumes the server-held Function result, never model-supplied rows. */
 export interface SourceProjection {
@@ -15,7 +21,12 @@ export interface SourceProjection {
   apply(objects: Objects, source: string, input: Record<string, unknown>, result: unknown): Promise<{ receipt: ObjectRef; objects: ObjectRef[] }>;
 }
 export class Sources {
-  constructor(private readonly db: Database, private readonly functions: Functions, private readonly projections: ReadonlyMap<string, SourceProjection>) {}
+  constructor(
+    private readonly db: Database,
+    private readonly functions: Functions,
+    private readonly projections: ReadonlyMap<string, SourceProjection>,
+    private readonly resilience: ProviderResilience = new ProviderResilience(),
+  ) {}
   private projection(model: Ontology, name: string) {
     const mapping = model.sources.get(name), projection = mapping && this.projections.get(mapping.apiName);
     if (!mapping) throw new NotFound('Datasource is unavailable');
@@ -34,11 +45,32 @@ export class Sources {
     if (provider) access.source(model, provider);
     return binding;
   }
-  async read(model: PublishedOntology, name: string, input: Record<string, unknown>, access: Access, task: Task | undefined, tasks: Tasks | undefined, signal: AbortSignal) {
+  async read(
+    model: PublishedOntology,
+    name: string,
+    input: Record<string, unknown>,
+    access: Access,
+    task: Task | undefined,
+    tasks: Tasks | undefined,
+    signal: AbortSignal,
+    options?: SourceReadOptions,
+  ) {
     const principal = access.principal;
     const { mapping, projection } = this.checkReadAccess(model, name, access);
     await projection.assertCurrent(principal.owner);
-    const invoke = () => this.functions.invoke(model, mapping.function, input, { principal, objects: new Objects(this.db, model, access), signal, taskId: task?.id,...(task&&tasks?{execution:{task,tasks}}:{}) });
+    const provider = model.functions.get(mapping.function)?.source ?? name;
+    const invoke = () => this.resilience.execute(
+      provider,
+      { owner: principal.owner, allowReadReconcile: options?.allowReadReconcile, operation: mapping.function },
+      () => this.functions.invoke(model, mapping.function, input, {
+        principal,
+        objects: new Objects(this.db, model, access),
+        signal,
+        taskId: task?.id,
+        ...(task && tasks ? { execution: { task, tasks } } : {}),
+      }),
+      signal,
+    );
     // A new execution step can request a fresh read when a saved observation no longer qualifies.
     const result = task && tasks ? await tasks.readSource(task, digest({ source: name, input, places: task.input.places,step:task.execution_step??0 }), input, invoke) : await invoke();
     signal.throwIfAborted();
@@ -64,8 +96,18 @@ export class Sources {
     }
     return output;
   }
-  async refresh(model: PublishedOntology, name: string, input: Record<string, unknown>, access: Access, task: Task | undefined, tasks: Tasks | undefined, signal: AbortSignal, view?: { type: string; link: string }) {
-    const result = await this.read(model, name, input, access, task, tasks, signal);
+  async refresh(
+    model: PublishedOntology,
+    name: string,
+    input: Record<string, unknown>,
+    access: Access,
+    task: Task | undefined,
+    tasks: Tasks | undefined,
+    signal: AbortSignal,
+    view?: { type: string; link: string },
+    options?: SourceReadOptions,
+  ) {
+    const result = await this.read(model, name, input, access, task, tasks, signal, options);
     return this.publishRead(model, name, input, result, access, task, tasks, signal, view);
   }
   /** Commit a reading already verified against the source and its account. */
