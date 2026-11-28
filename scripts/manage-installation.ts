@@ -17,7 +17,7 @@ export async function manageInstallation(installation: Installation, [command, a
         version: model.document.version, digest: model.digest, document: model.document }) + '\n');
     } else console.log(JSON.stringify({ id: model.document.id, version: model.document.version, digest: model.digest,
       objects: model.objects.size, interfaces: model.interfaces.size, links: model.links.size, actions: model.actions.size, functions: model.functions.size }));
-  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'prepare', 'publish', 'activate'].includes(command ?? '')) {
+  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate'].includes(command ?? '')) {
     const { db, metadata } = openInstallation(installation);
     const { model } = installation;
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
@@ -28,6 +28,11 @@ export async function manageInstallation(installation: Installation, [command, a
         await setGrants(db, publisher.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
       } else if (command === 'enable-owner-isolation') {
         console.log(JSON.stringify(await installOwnerIsolation(db)));
+      } else if (command === 'grant-modeler' || command === 'grant-reviewer') {
+        if (!argument?.trim() || argument.length > 200) throw new Error('Provide the verified owner');
+        await db.query(`INSERT INTO ${db.schema}.resource_grants(subject,resource,permission)
+          VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, [argument, model.document.id,
+          command === 'grant-modeler' ? 'edit_definition' : 'manage_definition']);
       } else if (command === 'grant-business') {
         if (!argument) throw new Error('Provide the verified owner');
         await setGrants(db, argument, businessGrants(model, db.sandboxEnabled));

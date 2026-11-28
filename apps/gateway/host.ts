@@ -1,3 +1,4 @@
+import { mountOntologyWorkbench } from './ontology-workbench.js';
 import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
@@ -112,7 +113,8 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     business!.mountPortal(app, members);
     app.get('/', (_req, res) => res.redirect(302, '/account'));
   }
-  business?.mountWorkbench(app);
+  if (business) business.mountWorkbench(app);
+  else mountOntologyWorkbench(app, config, verify, ontologyId);
   app.use(async (req, res, next) => {
     const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     let verified: Principal | undefined;

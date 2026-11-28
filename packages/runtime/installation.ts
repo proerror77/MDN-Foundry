@@ -19,6 +19,7 @@ const publicSkill = z.strictObject({
   id: z.string().min(1), name: z.string().min(1), description: z.string().min(1), tags: z.array(z.string()),
 });
 export interface InstalledRuntime extends Capabilities {
+  independentDefinitionReview?: boolean;
   publicSkills?: z.infer<typeof publicSkill>[];
   registerServices?: import('./services.js').RegisterServices;
   effects: ReturnType<typeof assembleRuntime>['effects'];
@@ -30,6 +31,7 @@ export interface InstalledRuntime extends Capabilities {
 export interface Installation {
   model: Ontology;
   expectedDefinition?: string;
+  allowReviewedDefinitions?: boolean;
   /** Includes the identity of the implementation actually loaded by every role. */
   runtimeId(core: string): string;
   assemble(db: Database): InstalledRuntime;
@@ -40,6 +42,7 @@ export interface Installation {
 const file = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
 export const installationManifest = z.strictObject({
   format: z.literal('ontology-installation-v1'),
+  allowReviewedDefinitions: z.boolean().optional(),
   definition: file,
   publicSkills: z.array(publicSkill).optional(),
   definitionDigest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -90,9 +93,9 @@ export async function loadInstallation(path: string): Promise<Installation> {
     if (registration.driver && typeof registration.driver !== 'function') throw new Error('Invalid AgentDriver factory');
   }
   return {
-    model, expectedDefinition: manifest.definitionDigest, runtimeId: core => digest([core, manifest.implementation?.sha256 ?? null]),
+    model, expectedDefinition: manifest.definitionDigest, allowReviewedDefinitions: manifest.allowReviewedDefinitions, runtimeId: core => digest([core, manifest.implementation?.sha256 ?? null]),
     assemble: db => ({ ...assembleRuntime(db, model.resolvedDocument.functionTypes, registration.handlers ?? new Map(),
-      undefined, registration), publicSkills: manifest.publicSkills, agentInstructions: registration.agentInstructions, projectTaskResult: result => result }),
+      undefined, registration), independentDefinitionReview:manifest.allowReviewedDefinitions, publicSkills: manifest.publicSkills, agentInstructions: registration.agentInstructions, projectTaskResult: result => result }),
     driver: registration.driver ?? (() => deterministicDriver),
   };
 }

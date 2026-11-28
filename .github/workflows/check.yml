@@ -22,6 +22,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check && npm run build && npm test && npm run pack:release
       - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
+      - name: Verify the packed Workbench with independent identities in Chrome
+        run: WORKBENCH_CHROME="$(command -v google-chrome)" node tests/workbench-install.mjs
       - run: node --test deployment/deploy.test.mjs
       - run: sudo bash deployment/systemd-test.sh "$(command -v node)" "$(command -v npm)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

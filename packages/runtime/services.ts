@@ -144,7 +144,7 @@ export function ontologyServices(
       const model=await active(), ontology=model.document.id;
       a.require(ontology,'view_definition',ontology);
       const role=a.workbenchRole(ontology), writable=a.principal.scopes.includes('ontology:write');
-      return {role,ontology,version:model.document.version,
+      return {role,ontology,version:model.document.version,release:model.release,
         canAuthorWorkflows:writable && a.allows({ontology,resource:ontology,permission:'edit_definition'}),
         canPublishWorkflows:writable && role==='admin'};
     });

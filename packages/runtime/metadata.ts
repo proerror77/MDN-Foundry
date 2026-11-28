@@ -236,6 +236,19 @@ export class Metadata {
     if (!result.rows[0]) throw new NotFound('Published Ontology is unavailable');
     return this.get(String(result.rows[0].release), client);
   }
+  /** Permit restart from the pinned definition only through independently reviewed branch activations. */
+  async reviewedFrom(model: PublishedOntology, baseline: string) {
+    const {rows} = await this.db.query(`WITH RECURSIVE lineage(digest) AS (
+      SELECT $1::text
+      UNION
+      SELECT b.base_release FROM lineage l
+      JOIN ${this.db.schema}.ontology_branches b ON b.candidate=l.digest
+      JOIN ${this.db.schema}.releases r ON r.digest=b.candidate AND r.prepared_from=b.base_release
+      WHERE b.ontology=$2 AND b.state='merged' AND b.reviewed_digest IS NOT NULL AND b.reviewer<>b.author
+    ) SELECT 1 FROM lineage JOIN ${this.db.schema}.releases r USING(digest)
+      WHERE r.definition_digest=$3 AND r.body->>'id'=$2 LIMIT 1`, [model.release, model.document.id, baseline]);
+    return rows.length > 0;
+  }
   async findAncestor(model: PublishedOntology, identity: string, client?: Sql, match: 'definition'|'release' = 'definition') {
     const field=match==='release'?'digest':'definition_digest';
     const {rows} = await this.db.query<{digest:string}>(`WITH RECURSIVE ancestors AS (
