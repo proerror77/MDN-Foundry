@@ -7,6 +7,8 @@
   "include": [
     "apps/engine.ts",
     "apps/gateway/code-mode-worker.ts",
+    "packages/core/metrics.ts",
+    "packages/runtime/online-partition.ts",
     "scripts/generate-ontology-sdk.ts"
   ]
 }

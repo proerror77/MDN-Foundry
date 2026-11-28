@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
+import { createHostApp } from '../apps/gateway/host.js';
+import { gatewayMetricsOptions } from '../apps/gateway/start.js';
+import { readConfig } from '../packages/core/config.js';
 import { InvalidInput, PermissionDenied, SourceReadFailure } from '../packages/core/identity.js';
 import {
   PROMETHEUS_CONTENT_TYPE,
@@ -18,10 +23,14 @@ import {
   configuredProviderResilience,
   parseRetryAfterMs,
 } from '../packages/runtime/provider-budgets.js';
+import { Access } from '../packages/runtime/access.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
+import { Database } from '../packages/runtime/database.js';
 import { Functions } from '../packages/runtime/functions.js';
+import { KernelFailed } from '../packages/runtime/kernel/client.js';
+import { kernelAnswer } from '../packages/runtime/kernel/routing.js';
 import { Sources } from '../packages/runtime/sources.js';
-import { fixture } from './platform-fixture.js';
+import { fixture, principal } from './platform-fixture.js';
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -605,5 +614,97 @@ test('Prometheus 0.0.4 exposition, operation-timing bridge, OTel SpanRecorder ho
     metrics.reset();
     // Touch runtimeMetrics to verify reset cleared series cleanly.
     assert.equal(runtimeMetrics.hotEditBatchesTotal.get(), 0);
+  }
+});
+
+test('Gateway EIGOS_METRICS_ENABLED wiring and runtime event aggregation (access cache, replica & kernel fallbacks)', async () => {
+  metrics.reset();
+  const f = await fixture();
+  const servers: Array<ReturnType<ReturnType<typeof createHostApp>['app']['listen']>> = [];
+  let replicaDb: Database | undefined;
+  try {
+    const token = 'metrics-wiring-integration-token-'.repeat(2);
+    const baseEnv = {
+      DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+      EIGOS_AUTH_MODE: 'development' as const,
+      EIGOS_DEV_TOKEN: token,
+    };
+    const runtime = { ...f.capabilities, projectTaskResult: (result: unknown) => result };
+    const verify = async (t: string) => {
+      if (t !== token) throw new Error('bad token');
+      return principal;
+    };
+
+    // 1. Default config leaves metrics disabled.
+    const defaultCfg = readConfig(baseEnv);
+    assert.equal(gatewayMetricsOptions(defaultCfg), undefined);
+
+    // 2. EIGOS_METRICS_ENABLED=true mounts Prometheus /metrics via gatewayMetricsOptions & createHostApp.
+    const enabledCfg = readConfig({ ...baseEnv, EIGOS_METRICS_ENABLED: 'true' });
+    const opts = gatewayMetricsOptions(enabledCfg);
+    assert(opts?.metricsHandler);
+    assert.equal(opts.metricsRequireAuth, false);
+
+    // Trigger real runtime events: Access cache miss + hit, read-replica fallback, kernel fallback (declined + lost).
+    const secretOwner = 'owner-secret-never-in-labels';
+    const ownerPrincipal = { owner: secretOwner, scopes: ['ontology:read'] };
+    await Access.load(f.db, ownerPrincipal);
+    await Access.load(f.db, ownerPrincipal);
+
+    replicaDb = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema.replaceAll('"', ''), f.db.runtimeId, 'postgres://127.0.0.1:1/unreachable');
+    const fallbackRows = await replicaDb.readQuery<{ ok: number }>('SELECT 1 AS ok');
+    assert.equal(fallbackRows.rows[0]?.ok, 1);
+
+    let lostCount = 0;
+    const fakeRegistry = {
+      kernelFor: async () => undefined,
+      lost: () => { lostCount++; },
+    };
+    assert.equal(await kernelAnswer(f.db, fakeRegistry, f.model, async () => undefined), undefined);
+    assert.equal(await kernelAnswer(f.db, fakeRegistry, f.model, async () => { throw new KernelFailed('restarted', true); }), undefined);
+    assert.equal(lostCount, 1);
+
+    const openGateway = createHostApp(enabledCfg, f.db, runtime, f.model.document.id, verify, undefined, opts);
+    const openServer = openGateway.app.listen(0, '127.0.0.1');
+    servers.push(openServer);
+    await once(openServer, 'listening');
+    const openBase = `http://127.0.0.1:${(openServer.address() as AddressInfo).port}`;
+
+    const res = await fetch(`${openBase}/metrics`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), PROMETHEUS_CONTENT_TYPE);
+    const body = await res.text();
+    assert.match(body, /eigos_access_cache_total\{result="miss"\} [1-9]\d*/);
+    assert.match(body, /eigos_access_cache_total\{result="hit"\} [1-9]\d*/);
+    assert.match(body, /eigos_read_replica_fallbacks_total\{reason="replica_error"\} 1/);
+    assert.match(body, /eigos_kernel_fallbacks_total\{reason="declined"\} 1/);
+    assert.match(body, /eigos_kernel_fallbacks_total\{reason="lost"\} 1/);
+    assert(!body.includes(secretOwner), 'Owner must never be leaked into Prometheus labels');
+
+    // 3. EIGOS_METRICS_REQUIRE_AUTH=true + custom EIGOS_METRICS_PATH enforces Bearer auth (even when options omitted).
+    const authedCfg = readConfig({
+      ...baseEnv,
+      EIGOS_METRICS_ENABLED: 'true',
+      EIGOS_METRICS_REQUIRE_AUTH: 'true',
+      EIGOS_METRICS_PATH: '/internal/metrics',
+    });
+    const authedGateway = createHostApp(authedCfg, f.db, runtime, f.model.document.id, verify);
+    const authedServer = authedGateway.app.listen(0, '127.0.0.1');
+    servers.push(authedServer);
+    await once(authedServer, 'listening');
+    const authedBase = `http://127.0.0.1:${(authedServer.address() as AddressInfo).port}`;
+
+    assert.equal((await fetch(`${authedBase}/internal/metrics`)).status, 401);
+    const authedRes = await fetch(`${authedBase}/internal/metrics`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(authedRes.status, 200);
+    assert.match(await authedRes.text(), /eigos_kernel_fallbacks_total\{reason="lost"\} 1/);
+  } finally {
+    await Promise.all(servers.map(s => {
+      s.closeAllConnections();
+      return new Promise<void>(resolve => s.close(() => resolve()));
+    }));
+    await replicaDb?.close();
+    await f.close();
+    metrics.reset();
   }
 });

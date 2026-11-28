@@ -3,6 +3,7 @@ import { accountActionsGroup, accountGroup } from './accounts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
 import { digest, PermissionDenied, type Principal } from '../core/identity.js';
+import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
 import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
@@ -224,6 +225,7 @@ export class Access {
           const cached = cache.entries.get(cacheKey);
           if (cached && batchEpoch !== undefined && cached.epoch === batchEpoch) {
             cache.hits++;
+            recordOperationEvent('access_cache_hit', {}, { log: false });
             touchAccessSnapshot(cache, cacheKey, cached);
             access.applySnapshot(cached);
             access.checkRequired();
@@ -291,6 +293,7 @@ export class Access {
       )).rows[0]?.epoch;
       if (currentEpoch !== undefined && currentEpoch === cached.epoch) {
         cache.hits++;
+        recordOperationEvent('access_cache_hit', {}, { log: false });
         touchAccessSnapshot(cache, cacheKey, cached);
         this.applySnapshot(cached);
         this.checkRequired();
@@ -308,6 +311,7 @@ export class Access {
       }
     }
     cache.misses++;
+    recordOperationEvent('access_cache_miss', {}, { log: false });
     const grantSubject = this.principal.memberAccess
       ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
       : `(subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))`;

@@ -19,8 +19,14 @@ export function bindOperationTiming<Input, Result>(run: (input: Input) => Promis
 }
 
 /** Logs one runtime event with the current run's correlation, if any, and bridges it into Prometheus metrics. */
-export function recordOperationEvent(event: string, fields: Record<string, string | number | boolean | undefined>) {
-  console.info(JSON.stringify({ event, ...timing.getStore(), ...fields, at: new Date().toISOString() }));
+export function recordOperationEvent(
+  event: string,
+  fields: Record<string, string | number | boolean | undefined> = {},
+  options?: { log?: boolean },
+) {
+  if (options?.log !== false) {
+    console.info(JSON.stringify({ event, ...timing.getStore(), ...fields, at: new Date().toISOString() }));
+  }
   runtimeMetrics.runtimeEventsTotal.inc({ event });
 
   if (event === 'hot_edit_batch') {
@@ -36,6 +42,16 @@ export function recordOperationEvent(event: string, fields: Record<string, strin
     const mode = fields.mode === 'shared' || fields.mode === 'exclusive' ? fields.mode : 'unknown';
     runtimeMetrics.objectLockWaitsTotal.inc({ mode });
     if (typeof fields.waitMs === 'number') runtimeMetrics.objectLockWaitMs.observe(fields.waitMs, { mode });
+  } else if (event === 'access_cache_hit') {
+    runtimeMetrics.accessCacheTotal.inc({ result: 'hit' });
+  } else if (event === 'access_cache_miss') {
+    runtimeMetrics.accessCacheTotal.inc({ result: 'miss' });
+  } else if (event === 'read_replica_fallback') {
+    const reason = typeof fields.reason === 'string' && fields.reason ? fields.reason : 'unknown';
+    runtimeMetrics.readReplicaFallbacksTotal.inc({ reason });
+  } else if (event === 'kernel_fallback') {
+    const reason = typeof fields.reason === 'string' && fields.reason ? fields.reason : 'unknown';
+    runtimeMetrics.kernelFallbacksTotal.inc({ reason });
   } else if (event === 'provider_circuit_state') {
     const provider = typeof fields.provider === 'string' && fields.provider ? fields.provider : 'unknown';
     const scope = fields.scope === 'owner' ? 'owner' : 'provider';

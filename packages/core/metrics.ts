@@ -702,5 +702,23 @@ export const runtimeMetrics = {
     labelNames: ['event'],
     maxSeries: 128,
   }),
+  accessCacheTotal: metrics.counter({
+    name: 'eigos_access_cache_total',
+    help: 'Total permission snapshot cache lookups by result',
+    labelNames: ['result'],
+    maxSeries: 8,
+  }),
+  readReplicaFallbacksTotal: metrics.counter({
+    name: 'eigos_read_replica_fallbacks_total',
+    help: 'Total read-replica queries that fell back to the primary database',
+    labelNames: ['reason'],
+    maxSeries: 16,
+  }),
+  kernelFallbacksTotal: metrics.counter({
+    name: 'eigos_kernel_fallbacks_total',
+    help: 'Total query kernel evaluations that fell back to the reference engine',
+    labelNames: ['reason'],
+    maxSeries: 16,
+  }),
   ...bindProviderMetrics(metrics),
 };

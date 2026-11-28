@@ -32,6 +32,7 @@ import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
 import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
+import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
 const mcpDescription = 'Without arguments it returns a compact index of resource names by kind. Use query to find up to 16 resources by name or description, then names to read exact contracts.';
@@ -189,8 +190,16 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   options?: HostAppOptions) {
   if (db.sandboxEnabled && !developmentSandboxEnabled({ ...config, NODE_ENV: process.env.NODE_ENV }))
     throw new Error('Gateway sandbox requires explicit loopback development configuration');
-  const metricsPath = options?.metricsPath ?? '/metrics';
-  if (options?.metricsHandler && !metricsPath.startsWith('/'))
+  const metricsHandler: express.RequestHandler | undefined = options?.metricsHandler
+    ?? (config.EIGOS_METRICS_ENABLED === 'true'
+      ? (() => {
+          const handler = createMetricsHandler();
+          return (req, res) => { handler(req, res as unknown as MetricsHttpResponse); };
+        })()
+      : undefined);
+  const metricsPath = options?.metricsPath ?? config.EIGOS_METRICS_PATH ?? '/metrics';
+  const metricsRequireAuth = options?.metricsRequireAuth ?? (config.EIGOS_METRICS_REQUIRE_AUTH === 'true');
+  if (metricsHandler && !metricsPath.startsWith('/'))
     throw new InvalidInput('Metrics path must start with /');
   const app = express(), metadata = new Metadata(db, ontologyId), tasks = new Tasks(db, metadata);
   const publicTask = (task: Task) => projectTask(task, capabilities.projectTaskResult);
@@ -228,7 +237,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     const model = await metadata.active(); metadata.checkBindings(model, capabilities);
     res.json({ status: 'ok', backend: 'postgres', sourceCommit: config.EIGOS_SOURCE_COMMIT, ontologyRelease: model.release, definitionDigest: model.digest, implementationDigest: db.runtimeId });
   });
-  if (options?.metricsHandler && !options.metricsRequireAuth) app.get(metricsPath, options.metricsHandler);
+  if (metricsHandler && !metricsRequireAuth) app.get(metricsPath, metricsHandler);
   business?.profile(app);
   const card = business?.card ?? agentCard(config.PUBLIC_URL, { name: ontologyId, description: 'Published ' + ontologyId + ' services', skills: capabilities.publicSkills ?? [] });
   app.get('/.well-known/agent-card.json', (_req, res) => res.json(AgentCard.toJSON(card)));
@@ -286,7 +295,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (!await members!.active(principal(req).owner, client, agentTokenHashes.get(req)))
         throw new PermissionDenied('This EIGOS account is suspended or its client authorization was revoked');
     };
-  if (options?.metricsHandler && options.metricsRequireAuth) app.get(metricsPath, options.metricsHandler);
+  if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
   const serviceCache = new OntologyServiceCache(
     ontologyId,
     name => ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, name),

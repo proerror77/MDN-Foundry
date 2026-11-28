@@ -394,7 +394,7 @@ export class Database {
       client.release();
     }
   }
-  private async readTransaction<T extends QueryResultRow>(pool: pg.Pool, text: string, values: unknown[], authority?: { id: string; position?: string }) {
+  private async readTransaction<T extends QueryResultRow>(pool: pg.Pool, text: string, values: unknown[], authority?: { id: string; position?: string }): Promise<{ result?: pg.QueryResult<T>; fallback?: 'identity_mismatch' | 'replica_lag' }> {
     const connection = await pool.connect();
     try {
       const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
@@ -414,9 +414,10 @@ export class Database {
             [authority.position],
           )).rows[0];
           if (replica?.id !== authority.id || !replica.current) {
+            const fallback = replica?.id !== authority.id ? 'identity_mismatch' : 'replica_lag';
             if (replica?.id !== authority.id) this.verifiedReplicaClients.delete(connection);
             await connection.query('ROLLBACK');
-            return undefined;
+            return { fallback };
           }
           this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
         } else if (!identityFresh) {
@@ -426,14 +427,14 @@ export class Database {
           if (replica?.id !== authority.id) {
             this.verifiedReplicaClients.delete(connection);
             await connection.query('ROLLBACK');
-            return undefined;
+            return { fallback: 'identity_mismatch' };
           }
           this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
         }
       }
       const result = await this.query<T>(text, values, connection);
       await connection.query('COMMIT');
-      return result;
+      return { result };
     } catch (error) {
       await connection.query('ROLLBACK').catch(() => {});
       throw error;
@@ -442,7 +443,7 @@ export class Database {
   async readQuery<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool, options?: ReadQueryOptions) {
     if (!this.queryPool || client !== this.pool) return this.query<T>(text, values, client);
     if (options?.consistency === 'strong') {
-      return (await this.readTransaction<T>(this.pool, text, values))!;
+      return (await this.readTransaction<T>(this.pool, text, values)).result!;
     }
     const expectedId = await this.getStorageIdentityId();
     const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
@@ -459,17 +460,21 @@ export class Database {
       }
     }
     requiredLsn = maxLsn(requiredLsn, maxLsn(ownerEntry?.position ?? undefined, globalEntry?.position ?? undefined));
+    let fallbackReason: 'identity_mismatch' | 'replica_lag' | 'replica_error' = 'replica_error';
     try {
-      const result = await this.readTransaction<T>(this.queryPool, text, values, { id: expectedId, position: requiredLsn });
-      if (result) {
+      const attempt = await this.readTransaction<T>(this.queryPool, text, values, { id: expectedId, position: requiredLsn });
+      if (attempt.result) {
         if (requiredLsn) this.clearSatisfiedWatermarks(requiredLsn, owner);
-        return result;
+        return attempt.result;
       }
+      fallbackReason = attempt.fallback ?? 'replica_lag';
     } catch (error) {
       if ((error as { code?: string }).code === '25006') throw error;
+      fallbackReason = 'replica_error';
       // A pooler may ignore startup options. Both paths use explicit read-only transactions.
     }
-    return (await this.readTransaction<T>(this.pool, text, values))!;
+    recordOperationEvent('read_replica_fallback', { reason: fallbackReason });
+    return (await this.readTransaction<T>(this.pool, text, values)).result!;
   }
   async close() {
     this.writeWatermarks.clear();

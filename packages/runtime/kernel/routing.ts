@@ -1,5 +1,6 @@
 import { unprofiled } from '../../core/database-profile.js';
 import { canonical } from '../../core/identity.js';
+import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
 import { latestCommit } from '../change-feed.js';
@@ -149,9 +150,14 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
  * because of the kernel: a lost kernel is set aside until its registry opens it again.
  */
 export async function kernelAnswer<T>(db: Database, registry: KernelSource, model: PublishedOntology, answer: () => Promise<T | undefined>): Promise<T | undefined> {
-  try { return await answer(); } catch (error) {
+  try {
+    const result = await answer();
+    if (result === undefined) recordOperationEvent('kernel_fallback', { reason: 'declined' }, { log: false });
+    return result;
+  } catch (error) {
     if (!(error instanceof KernelFailed)) throw error;
     console.warn(`Query kernel failed, so the reference answers: ${error.message}`);
+    recordOperationEvent('kernel_fallback', { reason: error.lost ? 'lost' : 'failed' });
     if (error.lost) registry.lost?.(db, model);
     return undefined;
   }
