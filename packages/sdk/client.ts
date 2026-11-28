@@ -1,5 +1,4 @@
 import type { ObjectData, ObjectRef, OntologyDocument } from '../ontology/schema.js';
-import type { ScenarioDecisionMemory } from '../ontology/scenario-decision.js';
 import type { ActionBatchInput, ActionCall, ActionInput } from '../ontology/invocation.js';
 import type { ActionLogInput, ActionLogEntry } from './contracts.js';
 import type { Query } from './contracts.js';
@@ -51,7 +50,7 @@ export interface ScenarioInspection extends ScenarioInfo {
   }[];
   links: { type: string; from: ObjectRef; to: ObjectRef; removed: boolean; conflict: boolean }[];
 }
-export interface ScenarioReview<Memory = ScenarioDecisionMemory> extends Pick<ScenarioInspection, 'id' | 'name' | 'revision' | 'objects' | 'links'> {
+export interface ScenarioReview<Memory = unknown> extends Pick<ScenarioInspection, 'id' | 'name' | 'revision' | 'objects' | 'links'> {
   conflicts: boolean;
   snapshot: string;
   commit?: {
@@ -268,7 +267,7 @@ export class ScenarioClient {
       'invite_scenario_reviewers', { id: this.id, revision, reviewers }, signal,
     );
   }
-  inspectReview<Memory = ScenarioDecisionMemory>(signal?: AbortSignal) {
+  inspectReview<Memory = unknown>(signal?: AbortSignal) {
     return this.client.service<ScenarioReview<Memory>>('inspect_scenario_review', { id: this.id }, signal);
   }
   approveReview(revision: number, snapshot: string, options?: AbortSignal | { signal?: AbortSignal; decision: Record<string,unknown> }) {
