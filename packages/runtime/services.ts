@@ -77,6 +77,134 @@ export type ServiceRegistration = <S extends z.ZodType>(name: string, descriptio
   run: (access: Access, input: z.output<S>) => Promise<unknown>) => void;
 export type RegisterServices = (register: ServiceRegistration, db: Database, metadata: Metadata, actions: Actions) => void;
 
+const mcpOntologyExtension = { _ontology: z.string().optional() };
+function buildMcpServiceSchema(schema: z.ZodType) {
+  return (schema as z.ZodObject).safeExtend(mcpOntologyExtension);
+}
+export type McpServiceInputSchema = ReturnType<typeof buildMcpServiceSchema>;
+const mcpSchemaCache = new WeakMap<z.ZodType, McpServiceInputSchema>();
+function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
+  let extended = mcpSchemaCache.get(schema);
+  if (!extended) {
+    extended = buildMcpServiceSchema(schema);
+    mcpSchemaCache.set(schema, extended);
+  }
+  return extended;
+}
+
+export type OntologyService = {
+  schema: z.ZodType;
+  mcpInputSchema: McpServiceInputSchema;
+  description: string;
+  invoke: (principal: Principal, input: unknown) => Promise<unknown>;
+  invokeForMcpOperator?: (principal: Principal, input: unknown) => Promise<unknown>;
+};
+export type OntologyServiceMap = Map<string, OntologyService>;
+
+export const DEFAULT_ONTOLOGY_SERVICE_CACHE_SIZE = 32;
+
+/** Bounded LRU cache for non-default Ontology service maps; the default ontology stays pinned. */
+export class OntologyServiceCache {
+  readonly defaultServices: OntologyServiceMap;
+  readonly maxEntries: number;
+  private readonly entries = new Map<string, OntologyServiceMap>();
+  private hitCount = 0;
+  private missCount = 0;
+  constructor(
+    readonly defaultOntologyId: string,
+    private readonly build: (ontologyId: string) => OntologyServiceMap,
+    maxEntries = DEFAULT_ONTOLOGY_SERVICE_CACHE_SIZE,
+  ) {
+    this.maxEntries = Math.max(0, Math.trunc(maxEntries));
+    this.defaultServices = build(defaultOntologyId);
+  }
+  get(ontologyId?: string): OntologyServiceMap {
+    if (!ontologyId || ontologyId === this.defaultOntologyId) return this.defaultServices;
+    const cached = this.entries.get(ontologyId);
+    if (cached) {
+      this.hitCount++;
+      this.entries.delete(ontologyId);
+      this.entries.set(ontologyId, cached);
+      return cached;
+    }
+    this.missCount++;
+    const created = this.build(ontologyId);
+    if (this.maxEntries > 0) {
+      if (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest !== undefined) this.entries.delete(oldest);
+      }
+      this.entries.set(ontologyId, created);
+    }
+    return created;
+  }
+  get size() {
+    return this.entries.size;
+  }
+  stats() {
+    return { hits: this.hitCount, misses: this.missCount, size: this.entries.size, maxEntries: this.maxEntries };
+  }
+}
+
+const emptyObjectSchema = z.strictObject({});
+const idSchema = z.strictObject({ id: z.uuid() });
+const deleteSetSchema = idSchema.extend({ revision: z.number().int().positive() });
+const readMaterializationSchema = idSchema.extend({ cursor: z.string().optional() });
+const materializedLinksSchema = idSchema.extend({ after: z.number().int().min(0).optional() });
+const editHistorySchema = z.strictObject({
+  object: objectRefSchema,
+  after: z.string().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+const editPolicySchema = z.strictObject({ type: z.string(), policy: conflictPolicySchema });
+const effectStatusSchema = z.strictObject({ requestId: z.string().min(1).max(128) });
+const retryEffectSchema = z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/) });
+const readObjectSchema = z.strictObject({ object: objectRefSchema, scenarioId: z.uuid().optional() });
+const followLinksSchema = z.strictObject({ object: objectRefSchema, link: z.string(), scenarioId: z.uuid().optional() });
+const objectViewInputSchema = z.strictObject({ type: z.string() });
+const exploreGraphSchema = graphSchema.extend({ scenarioId: z.uuid().optional() });
+const mapObjectsSchema = mapSchema.extend({ scenarioId: z.uuid().optional() });
+const semanticSearchServiceSchema = semanticSearchSchema.extend({ scenarioId: z.uuid().optional() });
+const semanticStatusServiceSchema = semanticStatusSchema.extend({ scenarioId: z.uuid().optional() });
+const openScenarioSessionSchema = z.strictObject({ ttlSeconds: z.number().int().min(60).max(86400).optional() });
+const closeScenarioSessionSchema = z.strictObject({ sessionId: z.uuid() });
+const trialCandidateScenariosSchema = z.strictObject({
+  release: z.string().regex(/^[0-9a-f]{64}$/),
+  trial: trialScenariosSchema,
+});
+const inspectScenarioContinuationSchema = z.strictObject({ id: z.uuid(), revision: z.number().int().positive() });
+const shareScenarioSchema = z.strictObject({
+  id: z.uuid(),
+  revision: z.number().int().positive(),
+  readers: z.array(z.string()).max(100),
+});
+const undoActionSchema = z.strictObject({ originalRequestId: z.string().min(1), requestId: z.string().min(1) });
+const scenarioRevisionSchema = idSchema.extend({ revision: z.number().int().positive() });
+const inviteScenarioReviewersSchema = scenarioRevisionSchema.extend({
+  reviewers: z.array(z.string().min(1).max(200)).max(100),
+});
+const pendingScenarioReviewsSchema = z.strictObject({ page: z.number().int().min(1).max(1000).default(1) });
+const approveScenarioReviewSchema = scenarioRevisionSchema.extend({
+  snapshot: z.string().regex(/^[a-f0-9]{64}$/),
+  decision: z.record(z.string(), z.unknown()).optional(),
+});
+const rejectScenarioReviewSchema = scenarioRevisionSchema.extend({ snapshot: z.string().regex(/^[a-f0-9]{64}$/) });
+const saveMachineryCasesSchema = z.strictObject({
+  analysis: machineryAnalysisSchema,
+  name: z.string().min(1).max(200),
+  requestId: z.string().min(1).max(128),
+  mode: z.enum(['static', 'dynamic']).default('static'),
+});
+const machineryProposeModelSchema = z.strictObject({
+  type: ontologyName,
+  model: machineryModelSchema,
+  name: z.string().min(1).max(200),
+  release: z.string().regex(/^[0-9a-f]{64}$/),
+  project: ontologyName.optional(),
+  analysis: machineryAnalysisSchema.optional(),
+});
+const refreshMachineryProposalEvidenceSchema = branchRevisionSchema.extend({ analysis: machineryAnalysisSchema });
+
 export function ontologyServices(
   db: Database,
   metadata: Metadata,
@@ -85,11 +213,12 @@ export function ontologyServices(
   effects: Effects,
   actions: Actions,
   ontologyId = metadata.ontologyId,
-) {
+): OntologyServiceMap {
   const active = () => metadata.active(ontologyId);
+  const evaluations = new ScenarioEvaluations(db, actions, functions);
   const applications = new Applications(db),
     automation = new Automation(db, metadata, actions),
-    machinery = new MachineryReviews(db, metadata, new ScenarioEvaluations(db, actions, functions)),
+    machinery = new MachineryReviews(db, metadata, evaluations),
     notifications = new ProcessNotifications(db, metadata),
     semantic = new SemanticSearch(db, functions),
     packages = new OntologyPackages(db, metadata, bindings);
@@ -97,17 +226,8 @@ export function ontologyServices(
     indexing = new Indexing(db, metadata),
     materializations = new Materializations(db),
     governance = new Governance(db, metadata, bindings);
-  const idSchema = z.strictObject({ id: z.uuid() }),
-    ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
-  const services = new Map<
-    string,
-    {
-      schema: z.ZodType;
-      description: string;
-      invoke: (principal: Principal, input: unknown) => Promise<unknown>;
-      invokeForMcpOperator?: (principal: Principal, input: unknown) => Promise<unknown>;
-    }
-  >();
+  const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
+  const services: OntologyServiceMap = new Map();
   const register = <S extends z.ZodType>(
     name: string,
     description: string,
@@ -127,6 +247,7 @@ export function ontologyServices(
     };
     services.set(name, {
       schema,
+      mcpInputSchema: extendMcpServiceSchema(schema),
       description,
       invoke: (principal, raw) => invoke(principal, raw, false),
       ...(!write && options?.mcpOperatorRead && ontologyId === 'Eigos' && {
@@ -140,7 +261,7 @@ export function ontologyServices(
     return model;
   };
   register('workbench_access','Report the verified account’s Workbench role and available editing scope.',
-    z.strictObject({}),false,async a=>{
+    emptyObjectSchema,false,async a=>{
       const model=await active(), ontology=model.document.id;
       a.require(ontology,'view_definition',ontology);
       const role=a.workbenchRole(ontology), writable=a.principal.scopes.includes('ontology:write');
@@ -149,7 +270,7 @@ export function ontologyServices(
         canPublishWorkflows:writable && role==='admin'};
     });
   register('published_workflows','List compatible published Workflows the caller can use.',
-    z.strictObject({}),false,async a=>automation.listPublishedWorkflows(a,await active()));
+    emptyObjectSchema,false,async a=>automation.listPublishedWorkflows(a,await active()));
   register('publish_workflow','Publish an exact Workflow draft revision for authorized users.',
     publishWorkflowSchema,true,async(a,input)=>automation.publishWorkflow(a,await active(),input));
   register('withdraw_workflow','Withdraw an exact published Workflow revision.',
@@ -194,7 +315,7 @@ export function ontologyServices(
   register(
     'delete_set',
     'Delete an owned saved set at its reviewed revision.',
-    idSchema.extend({ revision: z.number().int().positive() }),
+    deleteSetSchema,
     true,
     async (a, input) => sets.remove(a, await active(), input.id, input.revision),
   );
@@ -232,25 +353,21 @@ export function ontologyServices(
   register(
     'read_materialization',
     'Read a captured dataset after current object and property authorization.',
-    idSchema.extend({ cursor: z.string().optional() }),
+    readMaterializationSchema,
     false,
     async (a, input) => materializations.read(a, await active(), input.id, input.cursor),
   );
   register(
     'materialized_links',
     'Read authorized relationships from a materialization.',
-    idSchema.extend({ after: z.number().int().min(0).optional() }),
+    materializedLinksSchema,
     false,
     async (a, input) => materializations.links(a, await active(), input.id, input.after),
   );
   register(
     'edit_history',
     'Read object edit history under current security policies.',
-    z.strictObject({
-      object: objectRefSchema,
-      after: z.string().optional(),
-      limit: z.number().int().min(1).max(100).optional(),
-    }),
+    editHistorySchema,
     false,
     async (a, input) =>
       new EditHistory(db).read(new Objects(db, await active(), a), input.object, input.after, input.limit),
@@ -286,7 +403,7 @@ export function ontologyServices(
   register(
     'edit_policy',
     'Configure source and user edit conflict resolution.',
-    z.strictObject({ type: z.string(), policy: conflictPolicySchema }),
+    editPolicySchema,
     true,
     async (a, input) => setConflictPolicy(db, a, await active(), input.type, input.policy),
   );
@@ -363,7 +480,7 @@ export function ontologyServices(
   register(
     'function_versions',
     'List registered function versions visible to this identity.',
-    z.strictObject({}),
+    emptyObjectSchema,
     false,
     async (a) => {
       const model = await active();
@@ -375,21 +492,21 @@ export function ontologyServices(
   register(
     'effect_status',
     'Read Action effect delivery state.',
-    z.strictObject({ requestId: z.string().min(1).max(128) }),
+    effectStatusSchema,
     false,
     (a, input) => effects.status(a, input.requestId),
   );
   register(
     'retry_effect',
     'Retry a failed Action effect using its stable idempotency key.',
-    z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/) }),
+    retryEffectSchema,
     true,
     (a, input) => effects.retry(a, input.id),
   );
   register(
     'raw_definition',
     'Read the complete definition for authorized editing.',
-    z.strictObject({}),
+    emptyObjectSchema,
     false,
     async (a) => {
       const model = await active();
@@ -401,21 +518,21 @@ export function ontologyServices(
   register(
     'read_object',
     'Read one authorized object.',
-    z.strictObject({ object: objectRefSchema, scenarioId: z.uuid().optional() }),
+    readObjectSchema,
     false,
     async (a, input) => new Objects(db, await view(a, input.scenarioId), a).read(input.object),
   );
   register(
     'follow_links',
     'Read up to 100 objects related by a published Link. Use query_ontology with from and cursor for larger relationships.',
-    z.strictObject({ object: objectRefSchema, link: z.string(), scenarioId: z.uuid().optional() }),
+    followLinksSchema,
     false,
     async (a, input) => new Objects(db, await view(a, input.scenarioId), a).follow(input.object, input.link, input.object.type, 100),
   );
   register(
     'object_view',
     'Read the configured object view.',
-    z.strictObject({ type: z.string() }),
+    objectViewInputSchema,
     false,
     async (a, input) => applications.view(a, await active(), input.type),
   );
@@ -429,14 +546,14 @@ export function ontologyServices(
   register(
     'explore_graph',
     'Expand relationships from an authorized object.',
-    graphSchema.extend({ scenarioId: z.uuid().optional() }),
+    exploreGraphSchema,
     false,
     async (a, { scenarioId, ...input }) => applications.graph(a, await view(a, scenarioId), input),
   );
   register(
     'map_objects',
     'Read authorized object coordinates.',
-    mapSchema.extend({ scenarioId: z.uuid().optional() }),
+    mapObjectsSchema,
     false,
     async (a, { scenarioId, ...input }) => applications.map(a, await view(a, scenarioId), input),
   );
@@ -457,14 +574,14 @@ export function ontologyServices(
   register(
     'semantic_search',
     'Search authorized objects by meaning in the live Ontology or a Scenario. Pass from for documents linked to a business object.',
-    semanticSearchSchema.extend({ scenarioId: z.uuid().optional() }),
+    semanticSearchServiceSchema,
     false,
     async (a, { scenarioId, ...input }) => semantic.search(a, await view(a, scenarioId), input),
   );
   register(
     'semantic_status',
     'Read semantic index coverage and model binding in the live Ontology or a Scenario.',
-    semanticStatusSchema.extend({ scenarioId: z.uuid().optional() }),
+    semanticStatusServiceSchema,
     false,
     async (a, { scenarioId, name }) => semantic.status(a, await view(a, scenarioId), name),
   );
@@ -492,20 +609,19 @@ export function ontologyServices(
   register(
     'open_scenario_session',
     'Open a session for temporary scenarios.',
-    z.strictObject({ ttlSeconds: z.number().int().min(60).max(86400).optional() }),
+    openScenarioSessionSchema,
     true,
     (a, input) => new Scenarios(db).openSession(a, input.ttlSeconds),
   );
   register(
     'close_scenario_session',
     'Close the session and clean its temporary scenarios.',
-    z.strictObject({ sessionId: z.uuid() }),
+    closeScenarioSessionSchema,
     true,
     (a, input) => new Scenarios(db).closeSession(a, input.sessionId),
   );
-  const evaluations = new ScenarioEvaluations(db, actions, functions);
   register('trial_candidate_scenarios','Run an offline trial against a prepared definition and release projection without activating it.',
-    z.strictObject({release:z.string().regex(/^[0-9a-f]{64}$/),trial:trialScenariosSchema}),true,async(a,input)=>{
+    trialCandidateScenariosSchema,true,async(a,input)=>{
       requireScope(a.principal,'ontology:read');
       const current=await active();
       a.require(current.document.id,'edit_definition',current.document.id);
@@ -515,7 +631,7 @@ export function ontologyServices(
       return evaluations.trial(a,candidate,input.trial,current.release);
     });
   register('evaluation_suites','List saved evaluation suites and run references.',
-    z.strictObject({}),false,async a=>evaluations.listSuites(a,await active()));
+    emptyObjectSchema,false,async a=>evaluations.listSuites(a,await active()));
   register('evaluation_cases_from_set','Generate trial case inputs from authorized Object Set members and their current revisions.',
     evaluationCasesFromSetSchema,false,async(a,input)=>evaluations.casesFromSet(a,await active(),input));
   register('save_evaluation_suite','Save a revisioned Scenario trial, optionally scoped to a Machinery Object Set.',
@@ -531,9 +647,9 @@ export function ontologyServices(
       return evaluations.promote(a,await active(),input);
     });
   register('scenario_continuation_sources','List owned temporary or previous-release drafts with Action-journal readiness and recovery reasons.',
-    z.strictObject({}),false,async a=>new Scenarios(db).continuationSources(a,await active()));
+    emptyObjectSchema,false,async a=>new Scenarios(db).continuationSources(a,await active()));
   register('inspect_scenario_continuation','Read an owned historical draft difference under current permissions before re-proposing its business edits.',
-    z.strictObject({id:z.uuid(),revision:z.number().int().positive()}),false,
+    inspectScenarioContinuationSchema,false,
     async(a,input)=>new Scenarios(db).inspectContinuation(a,await active(),input.id,input.revision));
   register('continue_scenario','Replay a compatible Scenario journal into a new persisted draft with fresh review.',
     continueScenarioSchema,true,async (a,input)=>new Scenarios(db).continueScenario(a,await active(),input));
@@ -542,7 +658,7 @@ export function ontologyServices(
   register(
     'scenario_trial_options',
     'List the authorized Actions and read-only Functions available for an offline Scenario trial.',
-    z.strictObject({}),
+    emptyObjectSchema,
     false,
     async (access) => evaluations.options(access, await active()),
   );
@@ -566,33 +682,28 @@ export function ontologyServices(
   register(
     'share_scenario',
     'Share persisted Scenario metadata with specific readers.',
-    z.strictObject({
-      id: z.uuid(),
-      revision: z.number().int().positive(),
-      readers: z.array(z.string()).max(100),
-    }),
+    shareScenarioSchema,
     true,
     async (a, input) => new Scenarios(db).share(a, await active(), input.id, input.revision, input.readers),
   );
   register(
     'undo_action',
     'Compensate recorded data edits after revision and permission checks.',
-    z.strictObject({ originalRequestId: z.string().min(1), requestId: z.string().min(1) }),
+    undoActionSchema,
     true,
     async (a, input) => actions.undo(a, await active(), input.originalRequestId, input.requestId),
   );
-  const scenarioRevision = idSchema.extend({ revision: z.number().int().positive() });
   register(
     'rebase_scenario',
     'Rebase an owned proposal over compatible live object changes and issue a new revision.',
-    scenarioRevision,
+    scenarioRevisionSchema,
     true,
     async (a, input) => new Scenarios(db).rebase(a, await active(), input.id, input.revision),
   );
   register(
     'invite_scenario_reviewers',
     'Require an invited separate identity to approve the exact owned proposal revision before merge.',
-    scenarioRevision.extend({ reviewers: z.array(z.string().min(1).max(200)).max(100) }),
+    inviteScenarioReviewersSchema,
     true,
     async (a, input) => {
       const model = await active();
@@ -605,7 +716,7 @@ export function ontologyServices(
   register(
     'pending_scenario_reviews',
     'List Scenario reviews invited to the authenticated account and currently visible to it.',
-    z.strictObject({ page: z.number().int().min(1).max(1000).default(1) }),
+    pendingScenarioReviewsSchema,
     false,
     async (a, { page }) => new Scenarios(db).pendingReviews(a, await active(), page),
   );
@@ -619,7 +730,7 @@ export function ontologyServices(
   register(
     'approve_scenario_review',
     'Approve the revision and snapshot returned by the invited reviewer inspection.',
-    scenarioRevision.extend({ snapshot: z.string().regex(/^[a-f0-9]{64}$/), decision: z.record(z.string(),z.unknown()).optional() }),
+    approveScenarioReviewSchema,
     true,
     async (a, input) => {
       const model = await active();
@@ -632,7 +743,7 @@ export function ontologyServices(
   register(
     'reject_scenario_review',
     'Reject the exact reviewed Scenario revision and snapshot.',
-    scenarioRevision.extend({ snapshot: z.string().regex(/^[a-f0-9]{64}$/) }),
+    rejectScenarioReviewSchema,
     true,
     async (a, input) => {
       const model = await active();
@@ -656,10 +767,10 @@ export function ontologyServices(
     true,
     async (a, input) => automation.rule(a, await define(a), input),
   );
-  register('workflows', 'List workflows.', z.strictObject({}), false, async (a) =>
+  register('workflows', 'List workflows.', emptyObjectSchema, false, async (a) =>
     automation.list(a, await define(a), 'workflows'),
   );
-  register('rules', 'List rules and monitoring state.', z.strictObject({}), false, async (a) =>
+  register('rules', 'List rules and monitoring state.', emptyObjectSchema, false, async (a) =>
     automation.list(a, await define(a), 'object_rules'),
   );
   register(
@@ -683,7 +794,7 @@ export function ontologyServices(
   register('read_process_notification','Mark one of your process rule notifications as read.',
     readNotificationSchema,true,async(a,input)=>notifications.read(a,input));
   register('machinery_processes', 'Discover authorized Ontology processes and their published reference models.',
-    z.strictObject({}), false, async a => listMachineryProcesses(a, await active()), { mcpOperatorRead: true });
+    emptyObjectSchema, false, async a => listMachineryProcesses(a, await active()), { mcpOperatorRead: true });
   register('machinery_next_actions','Read the published Action transitions available to this process object.',
     machineryNextActionsInput,false,async(a,input)=>
       new MachineryExecution(db, actions).nextActions(await active(),a,input), { mcpOperatorRead: true });
@@ -699,8 +810,7 @@ export function ontologyServices(
   register('ingest_machinery_history','Import idempotent observed transitions for an authorized history source.',
     machineryHistorySchema,true,async(a,input)=>ingestMachineryHistory(db,a,await active(),input));
   register('save_machinery_cases','Save the authorized matches of a Machinery filter as an Object Set: static keeps today\'s cases, dynamic analyzes again on each read.',
-    z.strictObject({analysis:machineryAnalysisSchema,name:z.string().min(1).max(200),requestId:z.string().min(1).max(128),
-      mode:z.enum(['static','dynamic']).default('static')}),
+    saveMachineryCasesSchema,
     true,async(a,input)=>{
       requireScope(a.principal,'ontology:read');
       const model=await active(), result=await analyzeMachinery(db,a,model,input.analysis,true);
@@ -713,8 +823,7 @@ export function ontologyServices(
       return sets.save(a,model,{requestId:input.requestId,name:input.name,mode:'static',set:{op:'refs',objects:result.members}});
     });
   register('machinery_propose_model', 'Open a definition branch for a manual or mined process model at the observed release.',
-    z.strictObject({ type: ontologyName, model: machineryModelSchema, name: z.string().min(1).max(200),
-      release: z.string().regex(/^[0-9a-f]{64}$/), project: ontologyName.optional(), analysis: machineryAnalysisSchema.optional() }), true, async (a, input) => {
+    machineryProposeModelSchema, true, async (a, input) => {
       const current = await active();
       if (current.release !== input.release) throw new Conflict('Ontology changed; refresh the process analysis');
       const body = structuredClone(current.document);
@@ -726,12 +835,12 @@ export function ontologyServices(
         body, baseRelease: current.release }, evidence);
     });
   register('refresh_machinery_proposal_evidence','Recompute the evidence for this Machinery branch revision and reopen it for review.',
-    branchRevisionSchema.extend({analysis:machineryAnalysisSchema}),true,async (a,input)=>
+    refreshMachineryProposalEvidenceSchema,true,async (a,input)=>
       governance.refreshMachineryEvidence(a,input.id,input.revision,input.analysis));
   register('save_machinery_review', 'Save or disable periodic review of an authorized Machinery process.',
     machineryReviewSchema, true, async (a, input) => machinery.save(a, await active(), input));
   register('machinery_reviews', 'List owned periodic Machinery reviews and their latest analyzed windows.',
-    z.strictObject({}), false, async a => machinery.list(a, await active()));
+    emptyObjectSchema, false, async a => machinery.list(a, await active()));
   register('machinery_review', 'Read the last analyzed window with current process permissions.',
     idSchema, false, async (a, { id }) => machinery.read(a, await active(), id, false));
   register('run_machinery_review', 'Analyze the configured process now and record the authorized analysis window.',
@@ -739,7 +848,7 @@ export function ontologyServices(
       requireScope(a.principal, 'ontology:read');
       return machinery.read(a, await active(), id, true);
     });
-  register('workflow_runs', 'List workflow execution progress.', z.strictObject({}), false, async (a) =>
+  register('workflow_runs', 'List workflow execution progress.', emptyObjectSchema, false, async (a) =>
     automation.list(a, await active(), 'workflow_runs'),
   );
   register(
@@ -756,7 +865,7 @@ export function ontologyServices(
     true,
     async (a, input) => automation.retry(a, await active(), input.id),
   );
-  register('tasks', 'Read recent owned task runs.', z.strictObject({}), false, async (a) => {
+  register('tasks', 'Read recent owned task runs.', emptyObjectSchema, false, async (a) => {
     const rows = (
       await db.query(`SELECT id FROM ${db.schema}.tasks WHERE owner=$1 AND ontology=$2 ORDER BY created_at DESC LIMIT 100`, [
         a.principal.owner, ontologyId,
