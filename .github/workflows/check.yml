@@ -3,7 +3,7 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  verify:
+  engine-and-vm:
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -36,3 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: bash tests/deployment/kubernetes.sh
+  verify:
+    if: always()
+    needs: [engine-and-vm, kubernetes]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          ENGINE_VM: ${{ needs.engine-and-vm.result }}
+          KUBERNETES: ${{ needs.kubernetes.result }}
+        run: test "$ENGINE_VM" = success && test "$KUBERNETES" = success

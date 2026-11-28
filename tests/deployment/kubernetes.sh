@@ -4,6 +4,7 @@ set -euo pipefail
 root=$PWD
 dir=$(mktemp -d)
 cd "$dir"
+trap 'kubectl -n kind-mdn-test get pods,jobs,events || true' ERR
 trap 'kind delete cluster --name mdn-test; docker rm -f mdn-test-registry; rm -rf "$dir"' EXIT
 docker run -d -p 127.0.0.1:5100:5000 --name mdn-test-registry registry:2
 kind create cluster --name mdn-test --wait 120s
@@ -30,7 +31,7 @@ spec:
 YAML
 site=/etc/mdn-deploy/kubernetes/$target
 sudo install -d -o "$USER" "$site"
-mkdir "$site/images"
+sudo install -d -o "$USER" "$site/../images"
 echo '{}' >"$site/values.yaml"
 for hook in health-check before-upgrade backup; do
   printf '#!/bin/sh\nexit 0\n' >"$site/$hook"
@@ -66,7 +67,7 @@ for action in install upgrade; do
   tag=localhost:5100/eigos:$action
   docker build -t "$tag" --build-arg NODE_IMAGE="$base" --build-arg ARCHIVE_SHA256="$digest" -f "$root/deployment/kubernetes/Dockerfile" .
   docker push "$tag"
-  docker inspect "$tag" --format '{{index .RepoDigests 0}}' >"$site/images/$digest"
+  docker inspect "$tag" --format '{{index .RepoDigests 0}}' >"$site/../images/$digest"
   adapter=$root/deployment/kubernetes/eigos-kubernetes
   "$adapter" apply "$target" "$digest" "$bundle" >result
   jq -e --arg cmd "$action" '.installation.release==$cmd' result
