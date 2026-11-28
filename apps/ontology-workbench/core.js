@@ -2376,13 +2376,54 @@ function scenarioReviews(reviews, page, refresh) {
   );
 }
 
+function inspectTask(task) {
+  const details = element('div');
+  const custom = solution.renderTaskForm?.(task, details) ?? {};
+  const body = element('div', {}, !custom.hideResult && element('p', {}, task.state + (task.error ? ' · ' + task.error : '')), details);
+  if (!custom.handledPA && task.state === 'input-required' && task.result?.kind === 'pa-request') {
+    const requestData = task.result;
+    const form = jsonSchemaForm(requestData.responseSchema);
+    body.append(
+      element('h3', {}, requestData.capability),
+      form.node,
+      button(
+        '回传原任务',
+        async () => {
+          await request('/tasks/' + task.id + '/pa-response', {
+            requestId: requestData.requestId,
+            response: form.read(),
+          });
+          $('#editor').close();
+          await renderProcesses();
+        },
+        'primary',
+      ),
+    );
+  }
+  if (task.result?.execution?.steps)
+    body.append(
+      table(
+        ['操作', '结果', '耗时'],
+        task.result.execution.steps.map((step) => [step.tool, step.outcome, step.durationMs + ' ms']),
+      ),
+    );
+  if (task.result && !custom.hideResult)
+    body.append(
+      element(
+        'details',
+        { class: 'section' },
+        element('summary', {}, '任务结果'),
+        element('pre', { class: 'code' }, JSON.stringify(task.result, null, 2)),
+      ),
+    );
+  modal('任务 ' + task.id.slice(0, 8), body);
+}
+
 async function renderProcesses(reviewPage = 1) {
   if (typeof reviewPage !== 'number') reviewPage = 1;
   const [tasks, workflows, reviews] = await Promise.all([
     service('tasks'), service('workflow_runs'), service('pending_scenario_reviews', { page: reviewPage }),
   ]);
-  const inspect = solution.inspectTask ?? (task => modal('任务 ' + task.id.slice(0, 8),
-    element('div', {}, element('p', {}, task.state), element('pre', {class: 'code'}, stringify(task.result ?? task.error)))));
   const machinery = element('div', { class: 'section' });
   const loadMachinery = async () => {
     const { renderMachinery } = await import('./machinery.js');
@@ -2394,7 +2435,7 @@ async function renderProcesses(reviewPage = 1) {
       inspectTask: async (id) => {
         const task = await request('/tasks/' + encodeURIComponent(id));
         $('#editor').close();
-        inspect(task);
+        inspectTask(task);
       },
     });
   };
@@ -2412,7 +2453,7 @@ async function renderProcesses(reviewPage = 1) {
               task.state,
               new Date(task.createdAt).toLocaleString(),
             ]),
-            (index) => inspect(tasks.items[index]),
+            (index) => inspectTask(tasks.items[index]),
           )
         : empty('当前身份没有任务。'),
     ),
