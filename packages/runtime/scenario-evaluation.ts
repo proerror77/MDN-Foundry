@@ -157,10 +157,10 @@ export class ScenarioEvaluations {
    * (`lockEdits`). Every variant executes inside a SAVEPOINT that is always rolled back, so concurrent live
    * owner writes proceed unblocked while the trial observes a consistent point-in-time snapshot.
    */
-  private trialSnapshot<T>(access: Access, model: PublishedOntology, evaluate: (client: Sql, at: Date, signal: AbortSignal, model:PublishedOntology) => Promise<T>,candidateBase?:string) {
+  private async trialSnapshot<T>(access: Access, model: PublishedOntology, evaluate: (client: Sql, at: Date, signal: AbortSignal, model:PublishedOntology) => Promise<T>,candidateBase?:string) {
     if (model.scenario) throw new Conflict('Select the current Ontology publication');
     access.require(model.document.id, 'view_definition', model.document.id);
-    return this.db.withOwner(access.principal.owner, () => this.db.transaction(async rawClient => {
+    const result = await this.db.withOwner(access.principal.owner, () => this.db.transaction(async rawClient => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], rawClient);
       const ownerLockKey = this.db.lockKey('objects', model.release, access.principal.owner);
       const client: Sql = {
@@ -184,11 +184,15 @@ export class ScenarioEvaluations {
       await access.refresh(client);
       const at = (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at', [], client)).rows[0]!.at;
       const signal = AbortSignal.timeout(15_000);
-      const result = await evaluate(client, at, signal, scoped);
+      const evaluated = await evaluate(client, at, signal, scoped);
       signal.throwIfAborted();
       await access.refresh(client);
-      return result;
+      return evaluated;
     }));
+    // Revalidate accumulated permission requirements outside the REPEATABLE READ snapshot
+    // so concurrent grant revocations or policy tightenings are always observed before returning.
+    await this.db.withOwner(access.principal.owner, () => access.refresh());
+    return result;
   }
 
   private requireMetric(model: PublishedOntology, functionName: string) {

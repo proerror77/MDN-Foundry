@@ -367,7 +367,8 @@ export class Access {
     if (processLogTarget(model,type)) return;
     const publication = model as Ontology & { projection?: string; scenario?: string };
     if (!force && !this.policies.has(model.document.id+'/'+type) && !publication.scenario && type!=='OntologyScenario') return;
-    const id = properties[model.object(type).primaryKey];
+    const rawId = properties[model.object(type).primaryKey];
+    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (!publication.projection || typeof id !== 'string') throw new PermissionDenied('A published object identity is required for policy evaluation');
     const key = 'row:' + digest([model.document.id, publication.projection, publication.scenario, type, id]);
     const previous = this.data.get(key)?.row;

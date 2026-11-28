@@ -74,7 +74,7 @@ export class Materializations {
             included.add(referenceKey(object.ref));
           }
           // Retain original policy fields even when hidden. Exports evaluate the complete historical row.
-          const args:unknown[]=[id,model.projection,access.principal.owner,JSON.stringify(page.items.map(item=>item.ref))];
+          const args:unknown[]=[id,model.projection,access.principal.owner,JSON.stringify(page.items.map(item=>item.ref)),model.document.id];
           const tables=viewTables(this.db,model,access.principal.owner,args,[type]);
           await this.db.query(`${tables.prefix}INSERT INTO ${this.db.schema}.materialized_objects(materialization_id,type,id,revision,properties,provenance)
             SELECT $1,o.type,o.id,o.revision,o.properties,
@@ -94,7 +94,8 @@ export class Materializations {
                 'release', h.release
               )) AS provenance
               FROM ${this.db.schema}.edit_history h
-              WHERE h.owner=o.owner AND h.type=o.type AND h.id=o.id
+              JOIN ${this.db.schema}.releases r ON r.digest=h.release
+              WHERE r.body->>'id'=$5 AND h.owner=o.owner AND h.type=o.type AND h.id=o.id
               ORDER BY h.sequence DESC LIMIT 1
             ) prov ON true
             WHERE o.projection=$2 AND o.owner=$3`,args,client);

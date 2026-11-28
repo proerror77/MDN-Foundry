@@ -14,6 +14,7 @@ import type { Actions } from './actions.js';
 import { Objects, querySchema } from './objects.js';
 import { matchingTransition, processRelatedPath, relatedProcessObjects, processRuleSchema, processStatusSchema, processTarget, processTriggerSchema, readProcessStatus } from './process-automation.js';
 import { processLogTarget } from '../ontology/process-definition.js';
+import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
 import { processStart, readCommittedTransitions, readProcessTransitions, type ProcessPosition } from './process-logs.js';
 import { notifySchema, queueNotification } from './process-notifications.js';
@@ -1363,7 +1364,53 @@ export class Automation {
           ).rows[0];
           if (prior) return prior;
           const graph = new Objects(this.db, model, access, client);
-          const object = await graph.read(triggeringObject);
+          let object: ObjectData;
+          try {
+            object = await graph.read(triggeringObject);
+          } catch (error) {
+            if (
+              !(error instanceof NotFound) ||
+              trigger ||
+              triggeringObject.type === documentChunkType ||
+              processLogTarget(model, triggeringObject.type)
+            ) {
+              throw error;
+            }
+            access.read(model, triggeringObject.type);
+            const tombstone = (
+              await this.db.query(
+                `SELECT h.before_values,h.after_values
+                  FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+                  WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+                  ORDER BY h.sequence DESC LIMIT 1`,
+                [model.document.id, row.owner, triggeringObject.type, triggeringObject.id],
+                client,
+              )
+            ).rows[0];
+            if (!tombstone || tombstone.after_values !== null) throw error;
+            let lastProperties = tombstone.before_values as Record<string, unknown> | null;
+            if (!lastProperties) {
+              const priorSnapshot = (
+                await this.db.query(
+                  `SELECT COALESCE(h.after_values,h.before_values) AS snapshot
+                    FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+                    WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+                      AND (h.after_values IS NOT NULL OR h.before_values IS NOT NULL)
+                    ORDER BY h.sequence DESC LIMIT 1`,
+                  [model.document.id, row.owner, triggeringObject.type, triggeringObject.id],
+                  client,
+                )
+              ).rows[0];
+              lastProperties = (priorSnapshot?.snapshot as Record<string, unknown> | null) ?? null;
+            }
+            let properties: Record<string, unknown> = {};
+            if (lastProperties) {
+              const masked = access.maskHistoricalSnapshot(model, triggeringObject.type, lastProperties);
+              if (!masked) throw new PermissionDenied('Object policy denied access');
+              properties = masked;
+            }
+            object = { ref: triggeringObject, revision: 0, properties };
+          }
           this.authorize(access, model, [item]);
           const previousResults = new Map<string, ObjectRef>();
           for (const binding of Object.values(item.input)) {
