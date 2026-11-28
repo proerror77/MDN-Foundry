@@ -98,12 +98,15 @@ function countShadow(outcome: keyof typeof shadowCounts, operation: KernelOperat
   }
 }
 
-/** The owner's latest commit and, in a Scenario, its revision: a comparison that sees either change is skipped. */
+/** The owner's latest commit and, in a Scenario, its revision in one SQL round-trip: a comparison that sees either change is skipped. */
 async function versionStamp(db: Database, model: PublishedOntology, owner: string) {
-  const commit = await latestCommit(db, owner, db.pool);
-  if (!model.scenario) return String(commit);
-  const row = (await db.query<{ revision: string }>(`SELECT revision FROM ${db.schema}.scenarios WHERE id=$1 AND owner=$2`, [model.scenario, owner])).rows[0];
-  return `${commit}:${row?.revision ?? ''}`;
+  if (!model.scenario) return String(await latestCommit(db, owner, db.pool));
+  const { rows: [row] } = await db.query<{ commit: string; revision: string | null }>(
+    `SELECT
+       (SELECT coalesce(max(commit_seq), 0)::text FROM ${db.schema}.change_commits WHERE owner=$1) AS commit,
+       (SELECT revision::text FROM ${db.schema}.scenarios WHERE id=$2 AND owner=$1) AS revision`,
+    [owner, model.scenario]);
+  return `${row!.commit}:${row!.revision ?? ''}`;
 }
 
 /**
