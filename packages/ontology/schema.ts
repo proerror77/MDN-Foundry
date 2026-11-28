@@ -174,7 +174,7 @@ export const ontologySchema = z.strictObject({
     })),
     rules: z.array(z.discriminatedUnion('op', [
       z.strictObject({ op: z.literal('createObject'), object: reference, properties: z.record(name, value) }),
-      z.strictObject({ op: z.literal('editObject'), object: parameter, expectedRevision: value, properties: z.record(name, value) }),
+      z.strictObject({ op: z.literal('editObject'), object: parameter, expectedRevision: value, properties: z.record(name, value), expectedProperties: z.record(name, value).optional() }),
       z.strictObject({ op: z.literal('addLink'), link: name, from: reference, to: reference }),
       z.strictObject({ op: z.literal('removeLink'), link: name, from: reference, to: reference }),
       z.strictObject({ op: z.literal('deleteObject'), object: parameter, expectedRevision: value }),
@@ -183,6 +183,10 @@ export const ontologySchema = z.strictObject({
     ])).min(1).optional(),
     result: reference.optional(), function: name.optional(), functionVersion: z.string().regex(versionRange).optional(),
     effects: z.array(actionEffectSchema).max(20).optional(),
+    reservation: z.strictObject({
+      holderParameter: name, allocationsParameter: name, state: z.enum(['held','committed','released']),
+      sharedSource: name.optional(), confirmationEffect: name.optional(),
+    }).optional(),
   }).refine(action => action.function ? !action.rules && !action.result : !!action.rules && !!action.result, 'Select declarative rules or an edit Function')),
   dataSources: z.array(z.strictObject({
     apiName: name, objectType: name, function: name, classification: classificationSchema.optional(),

@@ -1,0 +1,17 @@
+# Concurrent edits, resource reservations and budgets
+
+The Action runtime serializes contending single-object declarative editors per owner and projection. Requests changing disjoint fields or consecutive revisions may commit together. The batch holds the same PostgreSQL locks as individual Actions, verifies each original caller and lease, and stores each request's receipt and edit history. Cancellation before admission removes that request from the queue. A failed group transaction retries each request independently. Functions, Scenarios, reserved Actions and declared effects retain their existing execution boundaries.
+
+Revision-only `editObject` rules require the exact object revision. Publishers may instead include `expectedProperties` for every changed field, using normal Action value expressions. The runtime permits unrelated newer revisions if the values being changed still match. It checks row and property permissions before checking field values. The Platform capacity workflow measures nine PostgreSQL runs with 1, 4 and 16 concurrent callers.
+
+## Resource occupancy
+
+An Action may declare `reservation: { holderParameter: "holder", allocationsParameter: "allocations", state: "committed" }`. The holder is a typed object parameter. An allocation binds a readable resource reference, an allocation ID, and ISO `start` and `end` times. `held` and `committed` intervals exclude overlaps in PostgreSQL; adjacent half-open intervals are allowed. A release Action uses `released` and an empty list. Default IDs are owner and Ontology scoped. The optional `sharedSource` identifies genuinely shared provider resources; claiming one additionally requires dispatch access to the published Source.
+
+The original external operation guard reserves the union of old and intended capacity before supplier dispatch. Only the original operation may replace or release that outstanding claim. For a post-commit supplier, set `confirmationEffect` to its published effect name. Its acknowledged delivery and the final allocation are committed together. An ambiguous result retains both intervals, successful readback or retry uses the same operation identity, and a definitive no-dispatch cancellation restores the old allocation. Ordinary Scenario merges recheck and reserve inside the formal merge transaction. Supplier dispatch retains its explicit Action authorization. Ordinary undo compares and restores recorded occupancy; confirmed supplier changes require an authorized compensating Action.
+
+Upgrade roles install PostgreSQL's `btree_gist` extension. Runtime roles read the ledger tables, insert/update `resource_reservations` and `resource_reservation_changes`, and insert/delete `reservation_dispatches`. Installation-specific historical backfills run through `Installation.upgradeData` alongside the generic store upgrade.
+
+## Admission budgets
+
+`EIGOS_PROVIDER_RATES` caps burst and per-minute Source calls. `EIGOS_PROVIDER_QUOTAS` caps UTC day or month calls by owner and Source, for example `{"Inventory":{"period":"month","calls":1000}}`. `EIGOS_ACTION_WRITE_RATES` applies a separate token bucket to the first supplier dispatch and each outbox delivery, keyed by `Ontology/Action`. Unconfigured providers and Actions remain unlimited. Quota and rate admission is atomic where both apply. A queued effect waiting for capacity retains its intent and idempotency key. Grant runtime roles SELECT, INSERT and UPDATE on `provider_quotas` and `action_write_budgets`.
