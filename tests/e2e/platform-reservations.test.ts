@@ -163,6 +163,8 @@ test('a published Action and its supplier dispatch retain exclusive intervals th
     await setGrants(f.db,winner.owner,grants.filter(grant=>grant.permission!=='dispatch_source'));
     const revoked = await Access.load(f.db,winner);
     await assert.rejects(cap.actions.undo(revoked,model,'shared','revoked-undo'),/permission/i);
+    await assert.rejects(f.db.transaction(client=>new ResourceReservations(f.db).replace(winner.owner,
+      JSON.stringify([model.document.id,holder.type,holder.id]),[],'committed',client,new Objects(f.db,model,revoked,client))),/permission/i);
     await assert.rejects(cap.actions.apply(revoked,model,'ReleaseResource',args(holder,[],winner===principal?5:2),'revoked-release'),/permission/i);
     assert.equal((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.reservation_dispatches`)).rows[0]!.n,0);
   }finally{await f.close();}

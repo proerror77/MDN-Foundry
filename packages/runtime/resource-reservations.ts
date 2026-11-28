@@ -115,13 +115,15 @@ export class ResourceReservations {
       [owner,request,holder,JSON.stringify(before),JSON.stringify(after),external],client);
   }
 
-  async replace(owner: string, holder: string, raw: readonly ResourceAllocation[], state: 'held' | 'committed', client: Sql, requestId?: string) {
+  async replace(owner: string, holder: string, raw: readonly ResourceAllocation[], state: 'held' | 'committed', client: Sql, graph?: Objects) {
     const allocations = this.allocations(raw);
     z.enum(['held', 'committed']).parse(state);
     if (await this.lock(owner,holder,client)) throw new Conflict('A supplier operation still holds this reservation');
-    const before = requestId && await this.snapshot(owner,holder,client);
+    if (graph && (graph.owner !== owner || graph.client !== client || graph.db !== this.db)) throw new Conflict('Reservation authority belongs to another transaction');
+    const before = graph && await this.snapshot(owner,holder,client);
+    if (graph && before) await this.authorizeOccupancy(graph,before);
     await this.write(owner,holder,allocations,state,client);
-    if (requestId && before) await this.journal(owner,holder,requestId,before,false,client);
+    if (graph?.change?.requestId && before) await this.journal(owner,holder,graph.change.requestId,before,false,client);
   }
 
   /** Replace at Action commit; before irreversible dispatch retain both the old and proposed occupied intervals. */
