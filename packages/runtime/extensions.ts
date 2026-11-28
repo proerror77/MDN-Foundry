@@ -1,3 +1,4 @@
+import type { ScenarioDecisionSupport } from './scenarios.js';
 import type { ConfiguredComponentSources } from './component-source-egress.js';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +7,7 @@ import type { EffectHandler } from './effects.js';
 import type { SourceProjection } from './sources.js';
 
 export interface RuntimeExtensions {
+  scenarioDecisions?: ScenarioDecisionSupport<Record<string,unknown>,unknown>;
   functions?: readonly VersionedFunction[];
   effects?: ReadonlyMap<string, EffectHandler>;
   sources?: ReadonlyMap<string, SourceProjection>;

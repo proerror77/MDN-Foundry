@@ -28,9 +28,9 @@ export function assembleRuntime(
   const sources = new Sources(db, functions, registered);
   const webhooks = componentSources && new ActionSourceWebhooks(componentSources, functions);
   const effects = new Effects(db, extensions.effects ?? new Map(), webhooks);
-  const actions = new Actions(db, functions, effects, committedEffects);
+  const actions = new Actions(db, functions, effects, committedEffects, extensions.scenarioDecisions);
   return {
-    functions, sources, effects, actions,
+    functions, sources, effects, actions, scenarioDecisions:extensions.scenarioDecisions,
     describe(model: Ontology) {
       effects.check(model.resolvedDocument.actionTypes.flatMap(action => action.effects?.map(effectHandlerName) ?? []));
       const publishedWebhooks = webhooks?.bindings(model);

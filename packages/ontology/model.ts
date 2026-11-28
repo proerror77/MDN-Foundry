@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { satisfies } from './function-versions.js';
+import { timeSeriesFields, validateTimeSeriesFields } from './time-series.js';
 import { compileTypes } from './type-system.js';
 import { expandImports } from './resource-mapping.js';
 import { actionParametersCompatible } from './action-compatibility.js';
@@ -13,7 +14,11 @@ import { ontologySchema, type OntologyDocument, type ObjectRef } from './schema.
 const validators = new WeakMap<object, z.ZodType>();
 export function validator(schema: Record<string, unknown>): z.ZodType {
   let cached = validators.get(schema);
-  if (!cached) { cached = z.fromJSONSchema(schema); validators.set(schema, cached); }
+  if (!cached) {
+    const structure = z.fromJSONSchema(schema), series = timeSeriesFields(schema);
+    cached = series.length ? structure.superRefine((value, context) => validateTimeSeriesFields(series, value, context)) : structure;
+    validators.set(schema, cached);
+  }
   return cached;
 }
 const unique = <T extends { apiName: string }>(items: T[]): Map<string, T> => {
@@ -159,6 +164,7 @@ export class Ontology {
           if (Object.keys(rule.properties).some(name => !object.properties[name])) throw new Error('Action writes an undeclared property');
         }
         if (rule.op === 'applyScenario') { for(const name of rule.objectTypes)this.object(name);for(const name of rule.linkTypes)required(this.links,name); }
+        if (rule.op === 'reviewScenario') this.object('OntologyScenario');
         if (rule.op === 'addLink' || rule.op === 'removeLink') {
           const link = required(this.links, rule.link);
           if (rule.from.type !== link.from.type || rule.to.type !== link.to.type) throw new Error('Action link endpoints differ from the Link Type');
