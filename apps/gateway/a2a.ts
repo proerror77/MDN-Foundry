@@ -4,7 +4,14 @@ import { UnsupportedOperationError, PushNotificationNotSupportedError, ExtendedA
 import type { Principal } from '../../packages/core/identity.js';
 import { z } from 'zod';
 import { actionCallSchema, actionResultReadSchema } from '../../packages/ontology/invocation.js';
+import {
+  a2aInterfaceActionCallSchema,
+  buildOntologyContractExtension,
+  ONTOLOGY_CONTRACT_EXTENSION_URI,
+  type OntologyContractDeclaration,
+} from '../../packages/ontology/network-federation.js';
 import type { Sql } from '../../packages/runtime/database.js';
+import type { Metadata } from '../../packages/runtime/metadata.js';
 import { PARequests } from '../../packages/runtime/pa.js';
 import { Tasks, type Task, type TaskResultProjection } from '../../packages/runtime/tasks.js';
 import { publicError } from './public-error.js';
@@ -24,16 +31,59 @@ const taskView = (task: Task, projectResult: TaskResultProjection) => {
   return A2ATask.fromJSON({ id: task.id, contextId: task.conversation_id ?? task.id, status: { state: states[task.state], timestamp: task.updated_at.toISOString() },
     artifacts: result ? [{ artifactId: task.id, name: 'Task result', parts: [{ data: result, mediaType: 'application/json' }] }] : [], metadata: { error: task.error } });
 };
-export function agentCard(url: string, profile?: { name: string; description: string; skills: Pick<AgentCard['skills'][number], 'id' | 'name' | 'description' | 'tags'>[] }): AgentCard {
-  return AgentCard.fromJSON({ name: 'EIGOS', description: 'Source-backed inquiries and calendar-backed scenario scheduling through Ontology queries, functions and actions.', version: '0.2.0',
-    supportedInterfaces: [{ url: url + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }], capabilities: { streaming: false, pushNotifications: false },
-    defaultInputModes: ['text/plain', 'application/json'], defaultOutputModes: ['application/json'],
-    skills: [{ id: 'rideEstimate', name: 'Ride estimate', description: 'Find route endpoints and return provider price estimates.', tags: ['ride', 'estimate'] },{id:'calendarPlanning',name:'Calendar planning',description:'Request calendar availability from the original PA and compare scheduling scenarios without external calendar writes.',tags:['calendar','scheduling','scenario']}],
-    ...profile,
-    securitySchemes: { bearer: { httpAuthSecurityScheme: { scheme: 'Bearer' } } }, securityRequirements: [{ schemes: { bearer: { list: [] } } }] });
+export function agentCard(
+  url: string,
+  profile?: {
+    name: string;
+    description: string;
+    skills: Pick<AgentCard['skills'][number], 'id' | 'name' | 'description' | 'tags'>[];
+    ontologyContracts?: readonly OntologyContractDeclaration[];
+  },
+): AgentCard {
+  const { ontologyContracts, ...rest } = profile ?? {};
+  return AgentCard.fromJSON({
+    name: 'EIGOS',
+    description: 'Source-backed inquiries and calendar-backed scenario scheduling through Ontology queries, functions and actions.',
+    version: '0.2.0',
+    supportedInterfaces: [{ url: url + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }],
+    capabilities: {
+      streaming: false,
+      pushNotifications: false,
+      ...(ontologyContracts?.length ? { extensions: [buildOntologyContractExtension(ontologyContracts)] } : {}),
+    },
+    defaultInputModes: ['text/plain', 'application/json'],
+    defaultOutputModes: ['application/json'],
+    skills: [
+      { id: 'rideEstimate', name: 'Ride estimate', description: 'Find route endpoints and return provider price estimates.', tags: ['ride', 'estimate'] },
+      { id: 'calendarPlanning', name: 'Calendar planning', description: 'Request calendar availability from the original PA and compare scheduling scenarios without external calendar writes.', tags: ['calendar', 'scheduling', 'scenario'] },
+    ],
+    ...rest,
+    securitySchemes: { bearer: { httpAuthSecurityScheme: { scheme: 'Bearer' } } },
+    securityRequirements: [{ schemes: { bearer: { list: [] } } }],
+  });
 }
+
+/** Return an AgentCard JSON object enriched with active Ontology contract extensions when absent. */
+export function agentCardJsonWithContracts(card: AgentCard, contracts: readonly OntologyContractDeclaration[]) {
+  const json = AgentCard.toJSON(card) as Record<string, unknown>;
+  if (!contracts.length) return json;
+  const capabilities = (json.capabilities && typeof json.capabilities === 'object' ? { ...(json.capabilities as Record<string, unknown>) } : {}) as Record<string, unknown>;
+  const existing = Array.isArray(capabilities.extensions) ? [...capabilities.extensions] : [];
+  const hasContractExt = existing.some(
+    ext => ext && typeof ext === 'object' && (ext as { uri?: unknown }).uri === ONTOLOGY_CONTRACT_EXTENSION_URI,
+  );
+  if (!hasContractExt) existing.push(buildOntologyContractExtension(contracts));
+  capabilities.extensions = existing;
+  return { ...json, capabilities };
+}
+
 export class A2A implements A2ARequestHandler {
-  constructor(private readonly tasks: Tasks, private readonly card: AgentCard, private readonly projectResult: TaskResultProjection) {}
+  constructor(
+    private readonly tasks: Tasks,
+    private readonly card: AgentCard,
+    private readonly projectResult: TaskResultProjection,
+    private readonly metadata?: Metadata,
+  ) {}
   private user(context: ServerCallContext) {
     if (!(context.user instanceof AgentUser)) throw new RequestMalformedError('Authenticated user required');
     return context.user;
@@ -62,6 +112,58 @@ export class A2A implements A2ARequestHandler {
       if (message.taskId) {
         if (!data?.paResponse) throw new RequestMalformedError('Continuation requires the PA response for the original task');
         return new PARequests(this.tasks).respond(principal, message.taskId, data.paResponse, message.contextId || undefined, authorizeSubmission);
+      }
+      if (data?.kind === 'ontology.interface_action_call') {
+        if (!principal.scopes.includes('ontology:write')) {
+          throw new RequestMalformedError('ontology:write scope is required for InterfaceActionCall');
+        }
+        const parsed = a2aInterfaceActionCallSchema.safeParse(data);
+        if (!parsed.success) throw new RequestMalformedError('Invalid Ontology InterfaceActionCall payload');
+        const call = parsed.data;
+        if (call.termsDigest && call.input.approval && typeof call.input.approval === 'object') {
+          const approvalDigest = (call.input.approval as { termsDigest?: unknown }).termsDigest;
+          if (typeof approvalDigest === 'string' && approvalDigest !== call.termsDigest) {
+            throw new RequestMalformedError('InterfaceActionCall approval.termsDigest does not match termsDigest');
+          }
+        }
+        let resolvedInterface = call.interface;
+        if (this.metadata) {
+          const model = await this.metadata.active();
+          const matchedImport = (model.document.imports ?? []).find(item => item.digest === call.contractDigest);
+          if (matchedImport) {
+            const namespaced = matchedImport.namespace + call.interface;
+            if (model.interfaces.has(namespaced)) resolvedInterface = namespaced;
+            else if (!model.interfaces.has(call.interface)) {
+              throw new RequestMalformedError(`Interface ${call.interface} is not part of contract ${call.contractDigest}`);
+            }
+          } else if (call.contractDigest !== model.digest) {
+            throw new RequestMalformedError(`Unknown or mismatched Ontology contract digest: ${call.contractDigest}`);
+          } else if (!model.interfaces.has(call.interface)) {
+            throw new RequestMalformedError(`Interface ${call.interface} is not published in active Ontology`);
+          }
+        }
+        return this.tasks.submit(
+          principal,
+          {
+            requestId: message.messageId,
+            message: `Execute contract Interface Action ${resolvedInterface}.${call.action}`,
+            conversationId: message.contextId || undefined,
+          },
+          {
+            actionInvocation: {
+              action: {
+                interface: {
+                  type: resolvedInterface,
+                  action: call.action,
+                  ...(call.object ? { object: call.object } : { implementation: call.implementation! }),
+                },
+                input: call.input,
+              },
+              ...(call.read ? { read: call.read } : {}),
+            },
+            authorize: authorizeSubmission,
+          },
+        );
       }
       if (principal.memberAccess || (data?.action && principal.scopes.includes('ontology:write'))) {
         if (message.parts.length === 1 && data) {

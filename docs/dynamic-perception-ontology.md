@@ -61,3 +61,10 @@
 - **按类型 Opt-in**：`objectTypes` 支持显式声明 `bitemporal: true`；`edit_history` 与 `link_history` 新增可空列 `valid_from`、`valid_to`、`supersedes_sequence`。
 - **迟到旧证据不覆写当前状态**：对 `bitemporal: true` 类型，`resolveSourceEdits` 收到早于当前基线的迟到来源观察时不覆写权威 `objects` 表，而是写入 `operation='bitemporal_backfill'` 的不可变历史行（同时内核 `read_commits` 过滤该操作，确保实时查询不被回填覆写）。
 - **全图时间旅行与当前权限约束**：`Objects.read` / `Objects.query` / `Objects.follow` 与 `read_as_of` / `follow_as_of` 服务支持 `asOf({ knowledgeAt, commitSeq, validAt })`，无缝拼合 PostgreSQL 与 `eigos-archive` Parquet 归档，并强制用调用者**当前**行/列/Markings 策略遮罩结果。
+
+## Wave 4（0.7.0）实现边界与验收
+
+### P5B：A2A Ontology 契约扩展与 JWS/Ed25519 回执验签
+- **Agent Card 契约声明扩展**：遵循 A2A v1.0 `capabilities.extensions`（`https://eigos.ai/extensions/ontology-contract/v1`），Gateway `GET /.well-known/agent-card.json` 自动从活跃本体的固定 `imports` 导出 `ontologyContracts`（`id`、`version`、`digest`、`namespace`、`interfaces`、可选 `jwksUri`）；SDK 与 Runtime 共享 `packages/ontology/network-federation.ts` 提供 `canonicalTermsDigest`、`readAgentCardContracts` 与结构化调用契约。
+- **结构化 `InterfaceActionCall` 数据部件**：Gateway `A2A.sendMessage` 识别 `kind: 'ontology.interface_action_call'`，在提交至既有 `Tasks` / `Actions` 治理链路前强制核对 `contractDigest`（匹配已导入契约摘要或活跃本体摘要）、`approval.termsDigest` 与调用者 `ontology:write` 作用域，不新增平行执行通道。
+- **JWS/Ed25519（及 ES256）回执验签与审计溯源**：`packages/runtime/network-federation.ts` 基于既有 `jose` 依赖实现 `signCommitmentReceipt`、`verifyCommitmentReceipt`（强制校验 JWKS 公钥源、算法白名单 `EdDSA`/`ES256`、`typ: eigos-commitment-receipt+jwt`、`exp` 有效期、可选 `iss` 及外层/载荷字段与批准 `termsDigest`/`contractDigest` 一致性），并通过 `recordReceiptVerificationTrace` 写入只追加的 `execution_trace`（`kind: 'commitment-receipt'`）。

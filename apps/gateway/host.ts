@@ -17,6 +17,7 @@ import type { Config } from '../../packages/core/config.js';
 import { actionRequestSchema as actionInput, functionRequestSchema as functionInput, completeWithActionRequestSchema, type ActionCall } from '../../packages/ontology/invocation.js';
 import { withoutExternalDispatch } from '../../packages/runtime/external-operations.js';
 import { Access } from '../../packages/runtime/access.js';
+import { extractOntologyContracts } from '../../packages/runtime/network-federation.js';
 import { InboundListeners } from '../../packages/runtime/inbound-listeners.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import { Database, type Sql } from '../../packages/runtime/database.js';
@@ -27,7 +28,7 @@ import { PARequests, paDispatchClaimSchema, paResponseSchema, paInboxSchema } fr
 import { Tasks, submitSchema, routeInputSchema, publicTask as projectTask, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, type Task } from '../../packages/runtime/tasks.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { Accounts, accountTaskScopes, agentTokenPattern, type Denial } from '../../packages/runtime/accounts.js';
-import { A2A, AgentUser, agentCard } from './a2a.js';
+import { A2A, AgentUser, agentCard, agentCardJsonWithContracts } from './a2a.js';
 import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
 import { startMcpTiming } from './mcp-timing.js';
@@ -120,7 +121,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   });
   business?.profile(app);
   const card = business?.card ?? agentCard(config.PUBLIC_URL, { name: ontologyId, description: 'Published ' + ontologyId + ' services', skills: capabilities.publicSkills ?? [] });
-  app.get('/.well-known/agent-card.json', (_req, res) => res.json(AgentCard.toJSON(card)));
+  app.get('/.well-known/agent-card.json', async (_req, res) => {
+    try {
+      const model = await metadata.active();
+      res.json(agentCardJsonWithContracts(card, extractOntologyContracts(model)));
+    } catch {
+      res.json(AgentCard.toJSON(card));
+    }
+  });
   app.get('/.well-known/oauth-protected-resource', (_req, res) => res.json({ resource: config.PUBLIC_URL, authorization_servers: config.OAUTH_ISSUER ? [config.OAUTH_ISSUER] : [], bearer_methods_supported: ['header'] }));
   if (members) app.get(mcpMetadataPath, (_req, res) => res.json({
     resource: mcpResource, authorization_servers: [config.OAUTH_ISSUER],
@@ -526,7 +534,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     }, input => response(() => describe(input)));
     await serve();
   });
-  app.use('/a2a', jsonRpcHandler({ requestHandler: new A2A(tasks, card, capabilities.projectTaskResult), userBuilder: async req => new AgentUser(principal(req), agentTokenHashes.has(req) ? authorizeMemberSubmission(req) : undefined) }));
+  app.use('/a2a', jsonRpcHandler({ requestHandler: new A2A(tasks, card, capabilities.projectTaskResult, metadata), userBuilder: async req => new AgentUser(principal(req), agentTokenHashes.has(req) ? authorizeMemberSubmission(req) : undefined) }));
   app.use((error: unknown, _req: Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) return next(error);
     const { status, message, requestId, retryAfter } = publicError(error);
