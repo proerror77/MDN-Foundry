@@ -148,7 +148,20 @@ export class Ontology {
         if (!fn.implementation || fn.source || fn.edits)
           throw new Error('A webhook formatter requires a component Function without Source access or edits');
       }
+      if (action.reservation) {
+        const { holderParameter, allocationsParameter, sharedSource, confirmationEffect } = action.reservation;
+        if (!action.objectParameters[holderParameter] || !Object.hasOwn(action.parameters.properties ?? {}, allocationsParameter))
+          throw new Error('A reservation requires a typed holder and an allocations parameter');
+        if (sharedSource) required(this.sources, sharedSource);
+        if (confirmationEffect && !action.effects?.some(effect=>effect.name===confirmationEffect))
+          throw new Error('A reservation confirmation effect must belong to the published Action');
+      }
       validator(action.parameters);
+      for (const rule of action.rules ?? []) {
+        if (rule.op === 'editObject' && rule.expectedProperties &&
+            JSON.stringify(Object.keys(rule.expectedProperties).sort()) !== JSON.stringify(Object.keys(rule.properties).sort()))
+          throw new InvalidInput('An edit must compare every property it changes');
+      }
       for (const type of Object.values(action.objectParameters)) this.concreteTypes(type);
       for (const criterion of action.submissionCriteria) acceptedVersion(action.apiName, required(this.functions, criterion.function), criterion.functionVersion);
       if (action.function && !acceptedVersion(action.apiName, required(this.functions, action.function), action.functionVersion).edits)
