@@ -15,3 +15,5 @@ MDN Man Do Nothing Foundry 为客户提供可安装的 Ontology 引擎和 TypeSc
 ## 商业授权
 
 本项目采用专有授权。未经仓库所有者（proerror77）事先书面同意，禁止将本项目的自有软件用于任何商业用途，包括企业商业运营、收费产品、托管服务和客户交付。[许可声明](LICENSE) · [联系仓库所有者](https://github.com/proerror77)
+
+[Deployment controller and EIGOS systemd rollout](docs/deployment.md)
