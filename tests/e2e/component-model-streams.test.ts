@@ -60,6 +60,10 @@ test('a component embedding indexes only authorized TestRecord data', {skip}, as
     const result=await semantic.search(access,f.model,{name,text:'f5-vector: north',limit:2});
     assert.equal(result.backend,process.env.EIGOS_TEST_PGVECTOR==='true'?'pgvector':'jsonb');
     assert.deepEqual(result.items.map(item=>item.object.ref),[north,south]);
+    const other={...principal,owner:'other-fixture-user'};
+    await setGrants(f.db,other.owner,businessGrants(f.model));
+    const isolated=await semantic.search(await Access.load(f.db,other),f.model,{name,text:'f5-vector: north',limit:2});
+    assert.deepEqual(isolated.items,[]);
   } finally {await f.close();}
 });
 

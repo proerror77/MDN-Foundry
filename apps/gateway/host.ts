@@ -271,7 +271,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.get('/ontology',async(req,res)=>{const p=principal(req);requireScope(p,'ontology:read');const ontology=typeof req.query.ontology==='string'?req.query.ontology:ontologyId;res.json((await Access.load(db,p)).describe(await metadata.active(ontology)));});
   app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body)));
   app.post('/ontology/functions', async (req, res) => {
-    if (!req.get('accept')?.split(',').some(type=>type.split(';')[0]?.trim()==='text/event-stream'))
+    if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
       return res.json(await evaluate(principal(req),req.body));
     const closed=new AbortController(), signal=AbortSignal.any([closed.signal,AbortSignal.timeout(30000)]);
     res.once('close',()=>closed.abort());
