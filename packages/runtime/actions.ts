@@ -187,8 +187,8 @@ export class Actions {
       const target = objectRefSchema.safeParse(evaluate(rule.object, raw));
       if (!target.success) return run();
       const ref = target.data, key = this.db.lockKey('object', model.projection, access.principal.owner, ref.type, ref.id);
-      const verify = async (client: Sql) => { signal.throwIfAborted(); await access.refresh(client); await beforeCommit?.(client); };
-      const edit = { run, verify, requestId, signal, revision: Number(evaluate(rule.expectedRevision, raw)), fields: Object.keys(rule.properties) };
+      const verify = async (client: Sql) => { signal.throwIfAborted(); await beforeCommit?.(client); };
+      const edit = { run, verify, access, requestId, signal, revision: Number(evaluate(rule.expectedRevision, raw)), fields: Object.keys(rule.properties) };
       return this.hotEdits.submit(key, edit, items => this.db.objectScopedTransaction(async client => {
         const ids = [...new Set(items.map(item => item.requestId))].sort();
         const owner = access.principal.owner;
@@ -197,11 +197,14 @@ export class Actions {
         await new Objects(this.db, model, access, client).lockWrites();
         await this.db.lockObjects(client, [key], 'exclusive');
         await this.requireActive(model,client);
+        const principals = items.map(item => item.access);
+        await Access.refreshGroup(principals,client);
         const saved = await this.db.query<{request_id:string;digest:string;result:ObjectRef}>(`SELECT request_id,digest,result
           FROM ${this.db.schema}.actions WHERE owner=$1 AND request_id=ANY($2::text[])`,[owner,ids],client);
         const prior: PriorEdits = new Map(saved.rows.map(row => [row.request_id,row]));
         const results = [];
         for (const item of items) results.push(await item.run(client,prior));
+        await Access.refreshGroup(principals,client);
         for (const item of items) await item.verify(client);
         return results;
       }, actionName));
@@ -218,7 +221,8 @@ export class Actions {
     const suppliedClient = scenarioEvaluation?.client ?? batchClient;
     const transaction = <T>(run: (client: Sql) => Promise<T>) =>
       suppliedClient ? run(suppliedClient) : this.db.transaction(run);
-    await access.refresh(suppliedClient); access.action(model, actionName);
+    if (!hotPrior) await access.refresh(suppliedClient);
+    access.action(model, actionName);
     if (model.evaluation) {
       if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
       if (!model.scenario || scenarioEvaluation?.client !== model.evaluation.client)
@@ -285,7 +289,7 @@ export class Actions {
       const previous = hotPrior ? hotPrior.get(requestId) : (previousReview ?? await priorResult(client)).rows[0];
       if (previous) {
         if (previous.digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
-        signal.throwIfAborted(); await access.refresh(client); await beforeCommit?.(client);
+        signal.throwIfAborted(); if (!hotPrior) await access.refresh(client); await beforeCommit?.(client);
         return objectRefSchema.parse(previous.result);
       }
       if (approvedWebhook?.success && execution) {
@@ -362,7 +366,7 @@ export class Actions {
           await this.effects.enqueue(client, access, model, actionName, requestId, pendingEffects);
         }
       }
-      signal.throwIfAborted(); await access.refresh(client); await beforeCommit?.(client);
+      signal.throwIfAborted(); if (!hotPrior) await access.refresh(client); await beforeCommit?.(client);
       return result;
     });
     if (!action.function) return commit();

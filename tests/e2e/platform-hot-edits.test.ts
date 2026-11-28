@@ -83,14 +83,22 @@ test('a contended object batches compatible edits and keeps each authorization, 
     assert.equal(retained.properties.field3,1);
     if (process.env.EIGOS_BENCH_HOT_EDITS === '1') {
       const values: number[] = fields.map(field => field === 'field2' || field === 'field4' ? 2 : 1);
-      for (const concurrency of [16,1,4,4,16,1,1,4,16]) {
+      const callers = await Promise.all(fields.map(() => Access.load(f.db,principal)));
+      // Warm the connection, statements and process before the three balanced rounds.
+      const warmRevision = (await graph.read(ref)).revision;
+      await Promise.all(fields.map((_,index)=>{
+        const before=values[index]!;
+        values[index]=before+1;
+        return submit(index,before,before+1,warmRevision,'warm-'+index,callers[index]);
+      }));
+      for (const concurrency of [1,4,16,4,16,1,16,1,4]) {
         const start=performance.now();
         const base=(await graph.read(ref)).revision;
         for(let offset=0;offset<64;offset+=concurrency) {
           await Promise.all(Array.from({length:concurrency},(_,n)=>{
             const index=(offset+n)%fields.length,old=values[index]!;
             values[index]=old+1;
-            return submit(index,old,old+1,base,'bench-'+base+'-'+(offset+n));
+            return submit(index,old,old+1,base,'bench-'+base+'-'+(offset+n),callers[n]);
           }));
         }
         console.log(JSON.stringify({evidence:'synthetic',concurrency,successful:64,perSecond:Math.round(64000/(performance.now()-start))}));

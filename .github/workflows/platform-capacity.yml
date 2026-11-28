@@ -1,6 +1,13 @@
 name: Platform capacity
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packages/runtime/hot-edits.ts'
+      - 'packages/runtime/actions.ts'
+      - 'packages/runtime/access.ts'
+      - 'tests/e2e/platform-hot-edits.test.ts'
+      - '.github/workflows/platform-capacity.yml'
   schedule:
     - cron: '37 2 * * *'
 permissions:
