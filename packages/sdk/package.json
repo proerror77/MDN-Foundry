@@ -6,6 +6,10 @@
     ".": {
       "types": "./sdk/index.d.ts",
       "import": "./sdk/index.js"
+    },
+    "./function-test": {
+      "types": "./function-test/index.d.ts",
+      "import": "./function-test/index.js"
     }
   },
   "dependencies": {

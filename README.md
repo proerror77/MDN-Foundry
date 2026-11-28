@@ -9,3 +9,5 @@ MDN Man Do Nothing Foundry 为客户提供可安装的 Ontology 引擎和 TypeSc
 宿主入口是 `node dist/engine/apps/engine.js`。通过 `EIGOS_SOLUTION_MANIFEST` 选择可信安装清单，可执行 `check`、`initialize`、`publish`、`gateway`、`worker`、`indexer`。任务保存准入时的发布，客户端通过 SDK、HTTP、MCP 或 A2A 使用同一授权路径。
 
 [产品架构与 Palantir 对照](docs/architecture.md) · [EIGOS 消费项目](https://github.com/proerror77/eigos)
+
+[模型出口与流式组件验收](docs/component-functions.md)

@@ -1,3 +1,4 @@
+import { ComponentModelSession, configuredComponentModels } from './component-models.js';
 import { createHash } from 'node:crypto';
 import { Conflict, FunctionFailed, InvalidInput, PermissionDenied, ResourceExhausted, ServiceUnavailable, type Principal } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
@@ -32,7 +33,13 @@ export async function initializeFunctionArtifacts(db: Database) {
  */
 export class ComponentFunctions {
   constructor(private readonly db: Database, private readonly host: () => Promise<FunctionHostClient> | undefined = defaultFunctionHost,
-    private readonly sources?: ConfiguredComponentSources) {}
+    private readonly sources?: ConfiguredComponentSources, private readonly models = configuredComponentModels(db)) {}
+
+  modelBinding(aliases?: readonly string[]) {
+    if (!aliases) return;
+    if (!this.models) throw new ServiceUnavailable('Component model aliases are unavailable');
+    return this.models.binding(aliases);
+  }
 
   sourceBinding(source: string) {
     if (!this.sources) throw new ServiceUnavailable('Component HTTP Sources are unavailable');
@@ -64,7 +71,10 @@ export class ComponentFunctions {
     try { maxima = (await host.health()).maxima; } catch (error) { throw this.refusal(host, error); }
     if (functions.some(fn => fn.source) && !await host.supports(3))
       throw new ServiceUnavailable('Component HTTP Sources require a protocol 3 function host');
+    if (functions.some(fn => fn.implementation?.models || fn.implementation?.stream) && !await host.supports(4))
+      throw new ServiceUnavailable('Model and streaming Functions require a protocol 4 host');
     for (const fn of functions) {
+      this.modelBinding(fn.implementation?.models);
       if (fn.source) this.sourceBinding(fn.source);
       const { sha256, limits } = fn.implementation!;
       const over = (['fuel', 'memoryMb', 'deadlineMs', 'inputBytes', 'outputBytes'] as const)
@@ -106,7 +116,12 @@ export class ComponentFunctions {
     }) : undefined;
     if (source && (!outgoing || !await host.supports(3)))
       throw new ServiceUnavailable('Component HTTP Sources require a configured protocol 3 function host');
-    const session = context && await host.supports(2) ? await functionCallbacks.open(this.db, context, options.writer, { outgoing, timings: options.metrics?.callbacks }) : undefined;
+    const streams = implementation.stream || implementation.models;
+    if (streams && !await host.supports(4)) throw new ServiceUnavailable('Component needs a protocol 4 function host');
+    const modelSession = context && streams ? new ComponentModelSession(implementation, context, this.models, signal, options.metrics) : undefined;
+    const session = context && await host.supports(2) ? await functionCallbacks.open(this.db, context, options.writer, {
+      outgoing, models: modelSession, timings: options.metrics?.callbacks,
+    }) : undefined;
     let outcome: FunctionOutcome;
     try {
       try { outcome = await host.invoke(implementation.sha256, input, limits, signal, session?.callback); }
@@ -121,6 +136,7 @@ export class ComponentFunctions {
       throw this.refusal(host, error);
     } finally {
       session?.close();
+      await modelSession?.close();
     }
     if (options.metrics) {
       options.metrics.fuelUsed = outcome.fuelUsed;
