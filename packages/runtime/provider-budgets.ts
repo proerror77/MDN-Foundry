@@ -410,6 +410,11 @@ export class ProviderResilience {
     return Object.hasOwn(this.config, provider);
   }
 
+  hasOwnerPolicy(provider: string): boolean {
+    const rule = Object.hasOwn(this.config, provider) ? this.config[provider] : undefined;
+    return Boolean(rule && (rule.maxConcurrentPerOwner !== undefined || rule.ownerCircuitBreaker !== undefined));
+  }
+
   private bucket(provider: string): ProviderBucket {
     let entry = this.buckets.get(provider);
     if (!entry) {
@@ -548,6 +553,9 @@ export class ProviderResilience {
     const startedPerf = performance.now();
     const bucket = this.bucket(provider);
     const owner = options.owner;
+    if (!owner && (rule.ownerCircuitBreaker !== undefined || rule.maxConcurrentPerOwner !== undefined)) {
+      throw new PermissionDenied(`Provider ${provider} requires an authenticated owner for owner-scoped resilience policies`);
+    }
     const wantsReconcile = options.allowReadReconcile === true;
 
     let ownerBreaker: BreakerRecord | undefined;

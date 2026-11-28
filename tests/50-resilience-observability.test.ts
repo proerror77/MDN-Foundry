@@ -661,6 +661,17 @@ test('ComponentFunctions and ActionSourceWebhooks pass authenticated owner into 
       fakeModel, 'NotifyAction', webhookEffectName, makePayload('owner-b', 'ok-b'),
       accessB, '7'.repeat(64), AbortSignal.timeout(5000), async () => {}, async () => {},
     );
+
+    // Fail-closed guard: direct egress.send without owner is denied when owner-scoped resilience policy is configured.
+    await assert.rejects(
+      egress.send('TenantApi', readBinding, { method: 'GET', path: '/v1/items' }, {
+        mode: 'read',
+        signal: AbortSignal.timeout(5000),
+        authorize: async () => {},
+        secret: async () => '',
+      }),
+      PermissionDenied,
+    );
     void modelWithWebhook;
   } finally {
     await f.close();

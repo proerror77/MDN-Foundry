@@ -54,7 +54,7 @@ const outboundRequest = z.strictObject({
 const responseLimit = 1 << 20;
 type OutboundContext = ({ mode: 'read' } | { mode: 'effect'; idempotencyKey: string; classification: Classification }) & {
   signal: AbortSignal;
-  owner: string;
+  owner?: string;
   allowReadReconcile?: boolean;
   /** Revalidates the current source permission and, for effects, the persisted dispatch authorization. */
   authorize: (source: string, method: Method) => Promise<void>;
@@ -259,7 +259,6 @@ export class ComponentSourceEgress {
   async send(source: string, expectedBinding: string, raw: unknown, context: OutboundContext): Promise<ReadResponse> {
     try {
       if (this.binding(source) !== expectedBinding) throw new PermissionDenied('The published Source connection changed');
-      if (!context.owner) throw new PermissionDenied('Source request requires an authenticated owner');
       const connection = this.connections[source]!;
       const parsed = outboundRequest.safeParse(raw);
       if (!parsed.success) throw new InvalidInput('Invalid Source request');
