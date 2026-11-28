@@ -30,6 +30,36 @@ async function listen(server){
   await once(server,'listening');
   return 'http://127.0.0.1:'+server.address().port;
 }
+async function verifyCachedUpgrade(browser, gatewayUrl) {
+  let upgraded=false, legacyFetches=0;
+  const site=createServer(async(req,res)=>{
+    if(!upgraded && req.url==='/workbench/'){
+      res.setHeader('Content-Type','text/html');
+      res.setHeader('Cache-Control','no-cache');
+      res.end('<script type="module" src="/workbench/app.js"></script>');
+    }else if(!upgraded && req.url==='/workbench/app.js'){
+      legacyFetches++;
+      res.setHeader('Content-Type','text/javascript');
+      res.setHeader('Cache-Control','public, max-age=14400');
+      res.end('const $ = document.querySelector.bind(document); window.legacyWorkbench = true;');
+    }else{
+      const response=await fetch(new URL(req.url,gatewayUrl));
+      res.writeHead(response.status,{'Content-Type':response.headers.get('content-type') ?? 'text/plain'});
+      res.end(Buffer.from(await response.arrayBuffer()));
+    }
+  });
+  const origin=await listen(site), page=await browser.newPage(), errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  try {
+    await page.goto(origin+'/workbench/');
+    assert.equal(await page.evaluate(()=>window.legacyWorkbench),true);
+    upgraded=true;
+    await page.reload();
+    await page.locator('#welcome-connect').click();
+    await page.locator('#login[open]').waitFor({timeout:5000});
+    assert.equal(legacyFetches,1);assert.deepEqual(errors,[]);
+  } finally {await page.close();await new Promise(done=>site.close(done));}
+}
 async function start(){
   gateway=spawn(process.execPath,[join(engine,'apps/engine.js'),'gateway'],{cwd:root,env,stdio:['ignore','pipe','pipe']});
   let log=''; gateway.stdout.on('data',chunk=>log+=chunk); gateway.stderr.on('data',chunk=>log+=chunk);
@@ -63,6 +93,7 @@ try {
   await new Promise(resolve=>portProbe.close(resolve));
   cli('initialize');const baseline=JSON.parse(cli('publish'));await start();
   browser=await chromium.launch({executablePath:process.env.WORKBENCH_CHROME || undefined,headless:true});
+  await verifyCachedUpgrade(browser,env.PUBLIC_URL);
   const {OntologyClient}=await load(join(root,'node_modules/@mdn-foundry/sdk/sdk/index.js'));
   const errors=[];
   async function actor(name,role){
@@ -75,6 +106,14 @@ try {
     page.setDefaultTimeout(7000);page.on('pageerror',e=>errors.push(e.message));
     const sdk=new OntologyClient({baseUrl:env.PUBLIC_URL,ontology:'CustomerLab',token});
     await page.goto(env.PUBLIC_URL+'/workbench/');
+    const scripts=await page.locator('script[src]').evaluateAll(nodes=>nodes.map(n=>new URL(n.src).pathname));
+    assert.equal(scripts.length,2);
+    for (const [i,file] of ['core.js','app.js'].entries()){
+      assert.match(scripts[i],/^\/workbench\/build\/[a-f0-9]{40,64}\//);
+      const asset=await fetch(env.PUBLIC_URL+scripts[i]);
+      assert.equal(asset.status,200);
+      assert.equal(await asset.text(),await fetch(env.PUBLIC_URL+'/workbench/'+file).then(r=>r.text()));
+    }
     assert.equal(await page.locator('#ontology-name').inputValue(),'CustomerLab');
     assert.equal(await page.getByRole('button',{name:'排程',exact:true}).count(),0);
     await page.locator('#welcome-connect').click();
