@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { satisfies } from './function-versions.js';
+import { timeSeriesFields, validateTimeSeriesFields } from './time-series.js';
 import { compileTypes } from './type-system.js';
 import { expandImports } from './resource-mapping.js';
 import { actionParametersCompatible } from './action-compatibility.js';
@@ -13,7 +14,11 @@ import { ontologySchema, type OntologyDocument, type ObjectRef } from './schema.
 const validators = new WeakMap<object, z.ZodType>();
 export function validator(schema: Record<string, unknown>): z.ZodType {
   let cached = validators.get(schema);
-  if (!cached) { cached = z.fromJSONSchema(schema); validators.set(schema, cached); }
+  if (!cached) {
+    const structure = z.fromJSONSchema(schema), series = timeSeriesFields(schema);
+    cached = series.length ? structure.superRefine((value, context) => validateTimeSeriesFields(series, value, context)) : structure;
+    validators.set(schema, cached);
+  }
   return cached;
 }
 const unique = <T extends { apiName: string }>(items: T[]): Map<string, T> => {
@@ -148,7 +153,20 @@ export class Ontology {
         if (!fn.implementation || fn.source || fn.edits)
           throw new Error('A webhook formatter requires a component Function without Source access or edits');
       }
+      if (action.reservation) {
+        const { holderParameter, allocationsParameter, sharedSource, confirmationEffect } = action.reservation;
+        if (!action.objectParameters[holderParameter] || !Object.hasOwn(action.parameters.properties ?? {}, allocationsParameter))
+          throw new Error('A reservation requires a typed holder and an allocations parameter');
+        if (sharedSource) required(this.sources, sharedSource);
+        if (confirmationEffect && !action.effects?.some(effect=>effect.name===confirmationEffect))
+          throw new Error('A reservation confirmation effect must belong to the published Action');
+      }
       validator(action.parameters);
+      for (const rule of action.rules ?? []) {
+        if (rule.op === 'editObject' && rule.expectedProperties &&
+            JSON.stringify(Object.keys(rule.expectedProperties).sort()) !== JSON.stringify(Object.keys(rule.properties).sort()))
+          throw new InvalidInput('An edit must compare every property it changes');
+      }
       for (const type of Object.values(action.objectParameters)) this.concreteTypes(type);
       for (const criterion of action.submissionCriteria) acceptedVersion(action.apiName, required(this.functions, criterion.function), criterion.functionVersion);
       if (action.function && !acceptedVersion(action.apiName, required(this.functions, action.function), action.functionVersion).edits)
@@ -159,6 +177,7 @@ export class Ontology {
           if (Object.keys(rule.properties).some(name => !object.properties[name])) throw new Error('Action writes an undeclared property');
         }
         if (rule.op === 'applyScenario') { for(const name of rule.objectTypes)this.object(name);for(const name of rule.linkTypes)required(this.links,name); }
+        if (rule.op === 'reviewScenario') this.object('OntologyScenario');
         if (rule.op === 'addLink' || rule.op === 'removeLink') {
           const link = required(this.links, rule.link);
           if (rule.from.type !== link.from.type || rule.to.type !== link.to.type) throw new Error('Action link endpoints differ from the Link Type');

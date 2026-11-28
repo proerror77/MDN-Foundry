@@ -1,3 +1,4 @@
+import { checkPendingReservationContracts } from './resource-reservations.js';
 import { requireReleaseEvaluation, type ReleaseCheck } from './release-evaluation.js';
 import { versionProblem } from '../ontology/function-versions.js';
 import { copyEditState } from './edit-history.js';
@@ -141,6 +142,7 @@ export class Metadata {
       const current = (await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1 FOR UPDATE`, [model.document.id], client)).rows[0]?.release;
       const prepared = (await this.db.query(`SELECT * FROM ${this.db.schema}.releases WHERE digest=$1`, [release], client)).rows[0]!;
       if (current === release) return;
+      await checkPendingReservationContracts(this.db,model,client);
       if (prepared.state !== 'prepared' || (prepared.prepared_from ?? null) !== (current ?? null)) throw new Conflict('Prepare against the current live release before activation');
       const candidate = new Ontology(model.document);
       const running = await this.db.query(`SELECT 1 FROM ${this.db.schema}.tasks t JOIN ${this.db.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state IN('submitted','working','input-required') LIMIT 1`, [model.document.id], client);

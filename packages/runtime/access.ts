@@ -1,3 +1,4 @@
+import { isScenarioReviewAction } from '../ontology/scenario-definition.js';
 import { accountActionsGroup, accountGroup } from './accounts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
@@ -135,6 +136,30 @@ export class Access {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
     const access = new Access(db, principal); await access.refresh(client); return access;
   }
+  /** A shared transaction can load one current permission snapshot per identical principal.
+   * Recorded dependencies and model clearance remain on each request's Access instance. */
+  static async refreshGroup(requests: readonly Access[], client: Sql) {
+    const snapshots = new Map<string, Access>();
+    for (const access of new Set(requests)) {
+      const key = digest(access.principal);
+      const previous = snapshots.get(key);
+      if (!previous) {
+        await access.refresh(client);
+        snapshots.set(key, access);
+        continue;
+      }
+      if (access.db !== previous.db) throw new Error('Cannot share permission snapshots across databases');
+      access.grants = previous.grants;
+      access.properties = previous.properties;
+      access.policies = previous.policies;
+      access.security = previous.security;
+      access.securityDigest = previous.securityDigest;
+      access.checkRequired();
+    }
+  }
+  private checkRequired() {
+    for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
+  }
   async refresh(client?: Sql) {
     const grantSubject = this.principal.memberAccess
       ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
@@ -163,7 +188,7 @@ export class Access {
     const memberships = result.rows[0]!.memberships as {kind:string;name:string}[];
     this.security = { subject: this.principal.owner, groups: memberships.filter(m=>m.kind==='group').map(m=>m.name).sort(), markings: memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort() };
     this.securityDigest = digest({ policies: [...this.policies].sort(), security: this.security });
-    for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
+    this.checkRequired();
   }
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
     if (security && security !== this.securityDigest) return false;
@@ -432,6 +457,10 @@ export class Access {
     this.requireAvailable(model, 'action', name);
     const action = model.actions.get(name);
     this.useModelData(action?.classification);
+    if (!this.principal.memberAccess && action && isScenarioReviewAction(action)) {
+      this.require(model.document.id, 'view_definition', model.document.id);
+      return;
+    }
     this.definition(model, 'action', name);
     this.require(model.document.id, 'apply_action', resource(model.document.id, 'action', name), this.principal.memberAccess);
     if (this.principal.memberAccess && accountSearchActions.has(name) && (action?.function !== accountSearchActions.get(name) ||
@@ -554,7 +583,7 @@ export class Access {
         ontology: model.document.id, permission: 'dispatch_source', resource: resource(model.document.id, 'source', source),
       }));
     });
-    document.actionTypes = document.actionTypes.filter(action => include('action', action.apiName) && visibleInCatalogue('action', action.apiName) && this.canDefine(model, 'action', action.apiName) && (!executable || this.allows({ ontology: model.document.id, permission: 'apply_action', resource: resource(model.document.id, 'action', action.apiName) })) && (!action.function || functions.has(action.function)) && Object.values(action.objectParameters).every(type => objects.has(type) || interfaces.has(type)) && webhookVisible(action) && modelVisible(action));
+    document.actionTypes = document.actionTypes.filter(action => include('action', action.apiName) && visibleInCatalogue('action', action.apiName) && this.canDefine(model, 'action', action.apiName) && (!executable || !this.principal.memberAccess && isScenarioReviewAction(action) || this.allows({ ontology: model.document.id, permission: 'apply_action', resource: resource(model.document.id, 'action', action.apiName) })) && (!action.function || functions.has(action.function)) && Object.values(action.objectParameters).every(type => objects.has(type) || interfaces.has(type)) && webhookVisible(action) && modelVisible(action));
     const actions = new Set(document.actionTypes.map(action => action.apiName));
     document.dataSources = document.dataSources.filter(source => include('datasource', source.apiName) && this.canDefine(model, 'datasource', source.apiName) && objects.has(source.objectType) && functions.has(source.function) && modelVisible(source));
     if (limited) {

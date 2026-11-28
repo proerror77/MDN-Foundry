@@ -1,5 +1,5 @@
+import { sseData } from './event-stream.js';
 import type { ObjectData, ObjectRef, OntologyDocument } from '../ontology/schema.js';
-import type { ScenarioDecision, ScenarioDecisionMemory } from '../ontology/scenario-decision.js';
 import type { ActionBatchInput, ActionCall, ActionInput } from '../ontology/invocation.js';
 import type { ActionLogInput, ActionLogEntry } from './contracts.js';
 import type { Query } from './contracts.js';
@@ -51,7 +51,7 @@ export interface ScenarioInspection extends ScenarioInfo {
   }[];
   links: { type: string; from: ObjectRef; to: ObjectRef; removed: boolean; conflict: boolean }[];
 }
-export interface ScenarioReview extends Pick<ScenarioInspection, 'id' | 'name' | 'revision' | 'objects' | 'links'> {
+export interface ScenarioReview<Memory = unknown> extends Pick<ScenarioInspection, 'id' | 'name' | 'revision' | 'objects' | 'links'> {
   conflicts: boolean;
   snapshot: string;
   commit?: {
@@ -62,7 +62,7 @@ export interface ScenarioReview extends Pick<ScenarioInspection, 'id' | 'name' |
   evidence?: { ref: ObjectRef; revision: number }[];
   evidenceVersion?: string;
   evidenceChanged?: boolean;
-  decisionMemory?: ScenarioDecisionMemory;
+  decisionMemory?: Memory;
 }
 export interface ScenarioReviewItem {
   id: string;
@@ -125,6 +125,22 @@ export class OntologyClient {
   ): Promise<QueryResult<T>> {
     const { signal, ...scope } = options;
     return this.request('ontology/query', { query, ontology: this.ontology, ...scope }, signal);
+  }
+  async *evaluateStream<T>(name: string, input: Record<string, unknown>,
+    options: { scenarioId?:string; taskId?:string; signal?:AbortSignal } = {}): AsyncGenerator<{type:'chunk';text:string}|{type:'result';value:T}> {
+    const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
+    const response = await this.fetcher(new URL('ontology/functions',this.base), {
+      method:'POST',signal:options.signal,headers:{Authorization:`Bearer ${token}`,Accept:'text/event-stream','Content-Type':'application/json'},
+      body:JSON.stringify({function:name,input,ontology:this.ontology,taskId:options.taskId,scenarioId:options.scenarioId}),
+    });
+    if (!response.ok) throw new OntologyHttpError(response.status,await response.json().catch(()=>({})));
+    for await (const raw of sseData(response,16<<20)) {
+      const item=JSON.parse(raw);
+      if (item.type==='chunk' && typeof item.text==='string') yield {type:'chunk',text:item.text};
+      else if (item.type==='result' && Object.hasOwn(item,'value')) { yield {type:'result',value:item.value as T}; return; }
+      else throw new Error('Function stream failed');
+    }
+    throw new Error('Incomplete Function stream');
   }
   evaluate<T>(
     name: string,
@@ -268,15 +284,29 @@ export class ScenarioClient {
       'invite_scenario_reviewers', { id: this.id, revision, reviewers }, signal,
     );
   }
-  inspectReview(signal?: AbortSignal) {
-    return this.client.service<ScenarioReview>('inspect_scenario_review', { id: this.id }, signal);
+  inspectReview<Memory = unknown>(signal?: AbortSignal) {
+    return this.client.service<ScenarioReview<Memory>>('inspect_scenario_review', { id: this.id }, signal);
   }
-  approveReview(revision: number, snapshot: string, options?: AbortSignal | { signal?: AbortSignal; decision: ScenarioDecision }) {
-    const review: { signal?: AbortSignal; decision?: ScenarioDecision } =
+  approveReview(revision: number, snapshot: string, options?: AbortSignal | { signal?: AbortSignal; decision: Record<string,unknown> }) {
+    const review: { signal?: AbortSignal; decision?: Record<string,unknown> } =
       options && 'decision' in options ? options : { signal: options };
     return this.client.service<{ id: string; revision: number; reviewer: string; approved: true }>(
       'approve_scenario_review', { id: this.id, revision, snapshot, decision: review.decision }, review.signal,
     );
+  }
+  rejectReview(revision: number, snapshot: string, signal?: AbortSignal) {
+    return this.client.service<{ id: string; revision: number; reviewer: string; rejected: true }>(
+      'reject_scenario_review', { id: this.id, revision, snapshot }, signal,
+    );
+  }
+  /** Authorize one exact published merge. Its input must target the revision created by this submission. */
+  submitForMerge(revision: number, reviewers: string[], merge: { action:string; input:Record<string,unknown> }, requestId: string, signal?: AbortSignal) {
+    return this.client.apply({action:'SubmitScenarioReviewForMerge', requestId, input:{id:this.id,revision,reviewers,merge}}, {signal});
+  }
+  approveAndMerge(revision: number, snapshot: string, requestId: string,
+    options: { signal?: AbortSignal; decision?: Record<string,unknown> } = {}) {
+    return this.client.apply({action:'ApproveAndMergeScenarioReview', requestId,
+      input:{id:this.id,revision,snapshot,...(options.decision ? {decision:options.decision} : {})}}, {signal:options.signal});
   }
   /** Merge Actions conventionally bind scenarioId and the explicitly reviewed revision. */
   merge(
