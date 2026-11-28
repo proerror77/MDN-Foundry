@@ -1,0 +1,1032 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { test } from 'node:test';
+import { createHostApp } from '../apps/gateway/host.js';
+import { readConfig } from '../packages/core/config.js';
+import { digest } from '../packages/core/identity.js';
+import {
+  decisionInterfaces,
+  decisionOutcomeObservationInterfaceName,
+  decisionRecordInterfaceName,
+} from '../packages/ontology/decision-definition.js';
+import { Ontology } from '../packages/ontology/model.js';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
+import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Database } from '../packages/runtime/database.js';
+import type { GenericDecisionMemory } from '../packages/runtime/decision-loop.js';
+import { InboundListeners } from '../packages/runtime/inbound-listeners.js';
+import { Indexing } from '../packages/runtime/indexing.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { ObservationInterests } from '../packages/runtime/observation-interests.js';
+import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { Scenarios } from '../packages/runtime/scenarios.js';
+import { ontologyServices } from '../packages/runtime/services.js';
+import { principal } from './platform-fixture.js';
+
+const text = { type: 'string' };
+const timestamp = { type: 'string', format: 'date-time' };
+const refJson = {
+  type: 'object',
+  properties: { type: text, id: text },
+  required: ['type', 'id'],
+  additionalProperties: false,
+};
+
+function signHmac(secret: string, ts: string, rawBody: string) {
+  return 'sha256=' + createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');
+}
+
+function wave2Document(): OntologyDocument {
+  const base: OntologyDocument = {
+    id: 'WaveTwo',
+    version: '1',
+    interfaceTypes: [scenarioInterface, ...decisionInterfaces],
+    objectTypes: [
+      scenarioObjectType,
+      {
+        apiName: 'SensorReading',
+        displayName: 'Sensor Reading',
+        description: 'Telemetry reading ingested via webhook or stream proxy.',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        interfaces: {},
+        properties: {
+          id: { description: 'id', schema: text, required: true },
+          name: { description: 'name', schema: text, required: true },
+          status: { description: 'status', schema: text, required: true },
+          value: { description: 'value', schema: { type: 'number' }, required: true },
+        },
+      },
+      {
+        apiName: 'RoutePlan',
+        displayName: 'Route Plan',
+        description: 'Target object edited in a Scenario review.',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        interfaces: {},
+        properties: {
+          id: { description: 'id', schema: text, required: true },
+          name: { description: 'name', schema: text, required: true },
+          corridor: { description: 'corridor', schema: text, required: true },
+          plannedMinutes: { description: 'plannedMinutes', schema: { type: 'number' }, required: true },
+          date: { description: 'date', schema: { type: 'string', format: 'date' }, required: true },
+        },
+      },
+      {
+        apiName: 'RouteDecision',
+        displayName: 'Route Decision',
+        description: 'Declarative DecisionRecord implementation.',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        interfaces: {
+          [decisionRecordInterfaceName]: {
+            properties: {
+              id: 'id',
+              name: 'name',
+              decisionKind: 'decisionKind',
+              matchKey: 'matchKey',
+              date: 'date',
+              release: 'release',
+              scenarioId: 'scenarioId',
+              scenarioRevision: 'scenarioRevision',
+              snapshot: 'snapshot',
+              reviewer: 'reviewer',
+              approvedAt: 'approvedAt',
+              verifyBy: 'verifyBy',
+              state: 'state',
+              judgment: 'judgment',
+              adoptedLesson: 'adoptedLesson',
+              outcome: 'outcome',
+            },
+            links: { observation: 'observation', adoptedFrom: 'adoptedFrom' },
+            actions: {},
+          },
+        },
+        properties: {
+          id: { description: 'id', schema: text, required: true },
+          name: { description: 'name', schema: text, required: true },
+          decisionKind: { description: 'decisionKind', schema: text, required: true },
+          matchKey: { description: 'matchKey', schema: text, required: true },
+          date: { description: 'date', schema: { type: 'string', format: 'date' }, required: false },
+          release: { description: 'release', schema: text, required: true },
+          scenarioId: { description: 'scenarioId', schema: { type: 'string', format: 'uuid' }, required: true },
+          scenarioRevision: { description: 'scenarioRevision', schema: { type: 'integer', minimum: 1 }, required: true },
+          snapshot: { description: 'snapshot', schema: text, required: true },
+          reviewer: { description: 'reviewer', schema: text, required: true },
+          approvedAt: { description: 'approvedAt', schema: timestamp, required: true },
+          verifyBy: { description: 'verifyBy', schema: timestamp, required: true },
+          state: {
+            description: 'state',
+            schema: { type: 'string', enum: ['pending_observation', 'ready_for_review', 'verified', 'expired'] },
+            required: true,
+          },
+          judgment: {
+            description: 'judgment',
+            schema: {
+              type: 'object',
+              properties: {
+                reason: text,
+                alternative: text,
+                rejectedBecause: text,
+                assumption: text,
+                assumptions: { type: 'array', items: text },
+                expectedMetrics: { type: 'object' },
+              },
+              required: ['reason', 'alternative', 'rejectedBecause'],
+            },
+            required: true,
+          },
+          adoptedLesson: {
+            description: 'adoptedLesson',
+            schema: {
+              type: 'object',
+              properties: { decision: refJson, version: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
+              required: ['decision', 'version'],
+              additionalProperties: false,
+            },
+            required: false,
+          },
+          outcome: {
+            description: 'outcome',
+            schema: {
+              type: 'object',
+              properties: {
+                assessment: { type: 'string', enum: ['supported', 'refuted', 'insufficient'] },
+                lesson: text,
+                appliesWhen: text,
+                actualMetrics: { type: 'object' },
+                observationRevision: { type: 'integer', minimum: 1 },
+                observationDigest: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+                reviewer: text,
+                reviewedAt: timestamp,
+              },
+              required: ['assessment', 'lesson', 'appliesWhen', 'observationRevision', 'observationDigest', 'reviewer', 'reviewedAt'],
+            },
+            required: false,
+          },
+        },
+      },
+      {
+        apiName: 'RouteObservation',
+        displayName: 'Route Observation',
+        description: 'Independent telemetry observation for a RouteDecision.',
+        primaryKey: 'id',
+        titleProperty: 'id',
+        interfaces: {
+          [decisionOutcomeObservationInterfaceName]: {
+            properties: {
+              id: 'id',
+              decisionId: 'decisionId',
+              observedAt: 'observedAt',
+              evidence: 'evidence',
+              metrics: 'metrics',
+            },
+            links: {},
+            actions: {},
+          },
+        },
+        properties: {
+          id: { description: 'id', schema: text, required: true },
+          decisionId: { description: 'decisionId', schema: text, required: true },
+          observedAt: { description: 'observedAt', schema: timestamp, required: true },
+          evidence: {
+            description: 'evidence',
+            schema: { type: 'string', enum: ['live_readonly', 'provider_webhook', 'pa_reported', 'synthetic'] },
+            required: true,
+          },
+          metrics: { description: 'metrics', schema: { type: 'object' }, required: false },
+          actualMinutes: { description: 'actualMinutes', schema: { type: 'number' }, required: true },
+        },
+      },
+    ],
+    linkTypes: [
+      {
+        apiName: 'RouteDecisionPlan',
+        description: 'Links a RouteDecision to its RoutePlan.',
+        from: { type: 'RouteDecision', name: 'plan', cardinality: 'one' },
+        to: { type: 'RoutePlan', name: 'decisions', cardinality: 'many' },
+      },
+      {
+        apiName: 'RouteDecisionObservation',
+        description: 'Links a RouteDecision to its independent RouteObservation.',
+        from: { type: 'RouteDecision', name: 'observation', cardinality: 'one' },
+        to: { type: 'RouteObservation', name: 'decision', cardinality: 'one' },
+      },
+      {
+        apiName: 'RouteDecisionAdoptedFrom',
+        description: 'Links a RouteDecision to the prior verified decision whose lesson it adopted.',
+        from: { type: 'RouteDecision', name: 'adoptedFrom', cardinality: 'one' },
+        to: { type: 'RouteDecision', name: 'adoptions', cardinality: 'many' },
+      },
+    ],
+    functionTypes: [
+      {
+        apiName: 'readSensor',
+        description: 'Read sensor row.',
+        parameters: { type: 'object', properties: { id: text }, required: ['id'], additionalProperties: false },
+        returns: { type: 'object' },
+      },
+      {
+        apiName: 'normalizeSensorWebhook',
+        description: 'Normalize custom vendor webhook JSON into SensorReading rows.',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+      },
+      {
+        apiName: 'readRouteObservation',
+        description: 'Read route observation.',
+        parameters: { type: 'object', properties: { id: text }, required: ['id'], additionalProperties: false },
+        returns: { type: 'object' },
+      },
+      {
+        apiName: 'matchRouteDecision',
+        description: 'Match a RoutePlan Scenario review for the declarative DecisionLoopEngine.',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+      },
+      {
+        apiName: 'evaluateRouteOutcome',
+        description: 'Compute delta metrics comparing planned and observed minutes.',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+      },
+    ],
+    actionTypes: [
+      ...scenarioReviewDefinitions,
+      {
+        apiName: 'UpdateRoutePlan',
+        description: 'Update planned minutes on a RoutePlan.',
+        parameters: {
+          type: 'object',
+          properties: {
+            plan: refJson,
+            revision: { type: 'integer', minimum: 1 },
+            plannedMinutes: { type: 'number', minimum: 1 },
+          },
+          required: ['plan', 'revision', 'plannedMinutes'],
+          additionalProperties: false,
+        },
+        objectParameters: { plan: 'RoutePlan' },
+        submissionCriteria: [],
+        rules: [
+          {
+            op: 'editObject',
+            object: { parameter: 'plan' },
+            expectedRevision: { parameter: 'revision' },
+            properties: { plannedMinutes: { parameter: 'plannedMinutes' } },
+          },
+        ],
+        result: { type: 'RoutePlan', id: { parameter: 'plan', path: ['id'] } },
+      },
+      {
+        apiName: 'MergeRoutePlan',
+        description: 'Merge reviewed RoutePlan changes.',
+        parameters: {
+          type: 'object',
+          properties: {
+            scenario: { type: 'string', format: 'uuid' },
+            revision: { type: 'integer', minimum: 1 },
+            plan: refJson,
+          },
+          required: ['scenario', 'revision', 'plan'],
+          additionalProperties: false,
+        },
+        objectParameters: { plan: 'RoutePlan' },
+        submissionCriteria: [],
+        rules: [
+          {
+            op: 'applyScenario',
+            scenario: { parameter: 'scenario' },
+            expectedRevision: { parameter: 'revision' },
+            objectTypes: ['RoutePlan'],
+            linkTypes: [],
+          },
+        ],
+        result: { type: 'RoutePlan', id: { parameter: 'plan', path: ['id'] } },
+      },
+    ],
+    dataSources: [
+      {
+        apiName: 'SensorFeed',
+        objectType: 'SensorReading',
+        function: 'readSensor',
+        properties: { id: 'id', name: 'name', status: 'status', value: 'value' },
+      },
+      {
+        apiName: 'RouteObservationFeed',
+        objectType: 'RouteObservation',
+        function: 'readRouteObservation',
+        properties: {
+          id: 'id',
+          decisionId: 'decisionId',
+          observedAt: 'observedAt',
+          evidence: 'evidence',
+          metrics: 'metrics',
+          actualMinutes: 'actualMinutes',
+        },
+      },
+    ],
+    decisionPolicies: [
+      {
+        apiName: 'RouteTimingPolicy',
+        description: 'Declarative route timing decision loop.',
+        decisionType: 'RouteDecision',
+        observationType: 'RouteObservation',
+        observationSource: 'RouteObservationFeed',
+        observationLink: 'observation',
+        adoptedFromLink: 'adoptedFrom',
+        matchFunction: 'matchRouteDecision',
+        evaluateOutcomeFunction: 'evaluateRouteOutcome',
+        maxPriorLessons: 3,
+        verifyWindowSeconds: 7200,
+        autoObserve: {
+          process: 'RouteDecisionStateLog',
+          complete: ['ready_for_review', 'verified'],
+          stop: ['expired'],
+          maxSilenceSeconds: 3600,
+        },
+        sandboxOnly: false,
+      },
+    ],
+  };
+  addProcessLogs(base, [{ type: 'RouteDecision', property: 'state' }]);
+  const stateLog = base.objectTypes.find(t => t.apiName === 'RouteDecisionStateLog')!;
+  stateLog.machinery = {
+    states: [
+      { name: 'pending_observation' },
+      { name: 'ready_for_review' },
+      { name: 'verified', terminal: true },
+      { name: 'expired', terminal: true },
+    ],
+    transitions: [
+      { from: null, to: 'pending_observation' },
+      { from: 'pending_observation', to: 'ready_for_review' },
+      { from: 'pending_observation', to: 'verified' },
+      { from: 'ready_for_review', to: 'verified' },
+      { from: 'pending_observation', to: 'expired' },
+    ],
+  };
+  return base;
+}
+
+async function wave2Fixture() {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  const schema = 'eigos_wave2_' + randomUUID().replaceAll('-', '');
+  const db = new Database(url, schema);
+  const close = async () => {
+    try { await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE'); } finally { await db.close(); }
+  };
+  try {
+    await db.initialize();
+    const doc = wave2Document();
+    const metadata = new Metadata(db, doc.id);
+    const producerOnly = {
+      async assertCurrent() { throw new Error('Producer-fed datasource'); },
+      async apply() { throw new Error('Producer-fed datasource'); },
+    };
+    const capabilities = {
+      ...assembleRuntime(
+        db,
+        doc.functionTypes,
+        wave2Handlers(),
+        new Map([
+          ['SensorFeed', producerOnly],
+          ['RouteObservationFeed', producerOnly],
+        ]),
+      ),
+      projectTaskResult: (x: unknown) => x,
+    };
+    await setGrants(db, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(db, { owner: 'publisher', scopes: [] });
+    const model = await metadata.publish(doc, capabilities, publisher);
+    await setGrants(db, principal.owner, businessGrants(model));
+    const access = await Access.load(db, principal);
+    return { db, schema, metadata, capabilities, publisher, model, access, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+function wave2Handlers() {
+  return new Map<string, (input: Record<string, unknown>, context: { objects: Pick<Objects, 'read'> }) => unknown>([
+    ['readSensor', async input => input],
+    ['readRouteObservation', async input => input],
+    ['normalizeSensorWebhook', async input => {
+      if (input.poison === true) throw new Error('Simulated normalizer failure on poison payload');
+      const events = input.events as { id: string; label: string; reading: number }[];
+      if (!Array.isArray(events)) throw new Error('Expected events array');
+      return {
+        observedAt: typeof input.sentAt === 'string' ? input.sentAt : new Date().toISOString(),
+        rows: events.map(e => ({ id: e.id, name: e.label, status: 'live', value: e.reading })),
+        deleted: Array.isArray(input.removed) ? input.removed : [],
+      };
+    }],
+    ['matchRouteDecision', async (input, { objects }) => {
+      const review = input.review as { objects: { ref: { type: string; id: string }; after: Record<string, unknown> | null }[] };
+      const change = review.objects.find(item => item.ref.type === 'RoutePlan' && item.after);
+      if (!change) return { matched: false };
+      const plan = await objects.read(change.ref);
+      const corridor = String(plan.properties.corridor);
+      const date = String(plan.properties.date);
+      return {
+        matched: true,
+        matchKey: `corridor:${corridor}`,
+        name: `Route timing ${corridor} ${date}`,
+        date,
+        evidence: 'provider_webhook',
+        extraLinks: [{ type: 'RouteDecisionPlan', to: plan.ref }],
+        context: { corridor, plannedMinutes: change.after?.plannedMinutes ?? plan.properties.plannedMinutes },
+      };
+    }],
+    ['evaluateRouteOutcome', async input => {
+      const decision = input.decision as { judgment?: { expectedMetrics?: { expectedMinutes?: number } } };
+      const observation = input.observation as { actualMinutes: number };
+      const expected = Number(decision.judgment?.expectedMetrics?.expectedMinutes ?? 0);
+      return { actualMinutes: observation.actualMinutes, deltaMinutes: observation.actualMinutes - expected };
+    }],
+  ]);
+}
+
+test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempotency, rate limit, revocation and feeds Indexing', async () => {
+  const f = await wave2Fixture();
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: 'wave2-test-token-'.repeat(3),
+  });
+  const capabilities = f.capabilities;
+  const { app } = createHostApp(config, f.db, capabilities, 'WaveTwo', async token => {
+    if (token === 'owner-tok') return principal;
+    throw new Error('Unknown token');
+  });
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const baseGrants = businessGrants(f.model, true);
+    const ingestGrant = { resource: 'WaveTwo/datasource/SensorFeed', permission: 'ingest_source' as const };
+    const listenerGrant = { resource: 'WaveTwo/listener/SensorFeed', permission: 'ingest_listener' as const };
+
+    // Creating a listener WITHOUT ingest_listener is denied even when ingest_source is granted.
+    await setGrants(f.db, principal.owner, [...baseGrants, ingestGrant]);
+    const services = ontologyServices(f.db, new Metadata(f.db, 'WaveTwo'), capabilities, capabilities.functions, capabilities.effects, capabilities.actions, 'WaveTwo');
+    const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+    await assert.rejects(
+      services.get('create_inbound_listener')!.invoke(principal, {
+        datasource: 'SensorFeed',
+        stream: 'webhook-sensors',
+        authKind: 'hmac_sha256',
+        rateLimit: { perMinute: 60, burst: 3 },
+        expiresAt,
+      }),
+      /Permission required: ingest_listener/,
+    );
+
+    // Grant ingest_listener and reject expired listener registration.
+    await setGrants(f.db, principal.owner, [...baseGrants, ingestGrant, listenerGrant]);
+    await assert.rejects(
+      services.get('create_inbound_listener')!.invoke(principal, {
+        datasource: 'SensorFeed',
+        stream: 'webhook-sensors',
+        authKind: 'hmac_sha256',
+        rateLimit: { perMinute: 60, burst: 3 },
+        expiresAt: new Date(Date.now() - 10_000).toISOString(),
+      }),
+      /expiresAt must be in the future/,
+    );
+
+    const created = (await services.get('create_inbound_listener')!.invoke(principal, {
+      datasource: 'SensorFeed',
+      stream: 'webhook-sensors',
+      authKind: 'hmac_sha256',
+      rateLimit: { perMinute: 60, burst: 3 },
+      expiresAt,
+    })) as { id: string; secret: string; endpoint: string };
+    assert.ok(created.secret && created.secret.length === 64);
+
+    // List never leaks secret material.
+    const listed = (await services.get('list_inbound_listeners')!.invoke(principal, {})) as { items: Record<string, unknown>[] };
+    assert.equal(listed.items.length, 1);
+    assert.equal(Object.hasOwn(listed.items[0]!, 'secret'), false);
+
+    const payload = JSON.stringify({
+      observedAt: new Date().toISOString(),
+      rows: [{ id: 's-1', name: 'Temp 1', status: 'ok', value: 23.5 }],
+    });
+    const nowSec = String(Math.floor(Date.now() / 1000));
+
+    // Invalid signature -> 401
+    const badSig = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-bad-sig',
+        'x-eigos-timestamp': nowSec,
+        'x-eigos-signature': 'sha256=' + '0'.repeat(64),
+      },
+      body: payload,
+    });
+    assert.equal(badSig.status, 401);
+
+    // Expired replay timestamp (> 5 minutes old) -> 401
+    const oldTs = String(Math.floor((Date.now() - 400_000) / 1000));
+    const replayed = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-replay',
+        'x-eigos-timestamp': oldTs,
+        'x-eigos-signature': signHmac(created.secret, oldTs, payload),
+      },
+      body: payload,
+    });
+    assert.equal(replayed.status, 401);
+
+    // Valid signed webhook -> 202 enqueued
+    const okRes = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-1',
+        'x-eigos-timestamp': nowSec,
+        'x-eigos-signature': signHmac(created.secret, nowSec, payload),
+      },
+      body: payload,
+    });
+    assert.equal(okRes.status, 202);
+    const okBody = (await okRes.json()) as { state: string; duplicate: boolean; offset: number; indexTransactionId: string };
+    assert.equal(okBody.state, 'enqueued');
+    assert.equal(okBody.duplicate, false);
+    assert.equal(okBody.offset, 1);
+
+    // Duplicate delivery with identical payload -> 202 duplicate: true with same transaction
+    const dupRes = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-1',
+        'x-eigos-timestamp': nowSec,
+        'x-eigos-signature': signHmac(created.secret, nowSec, payload),
+      },
+      body: payload,
+    });
+    assert.equal(dupRes.status, 202);
+    const dupBody = (await dupRes.json()) as { duplicate: boolean; indexTransactionId: string; offset: number };
+    assert.equal(dupBody.duplicate, true);
+    assert.equal(dupBody.indexTransactionId, okBody.indexTransactionId);
+    assert.equal(dupBody.offset, 1);
+
+    // Same delivery ID with DIFFERENT payload -> 409 Conflict
+    const conflictPayload = JSON.stringify({
+      observedAt: new Date().toISOString(),
+      rows: [{ id: 's-1', name: 'Tampered', status: 'bad', value: 99 }],
+    });
+    const conflictRes = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-1',
+        'x-eigos-timestamp': nowSec,
+        'x-eigos-signature': signHmac(created.secret, nowSec, conflictPayload),
+      },
+      body: conflictPayload,
+    });
+    assert.equal(conflictRes.status, 409);
+
+    // 4th request exceeds burst=3 -> 429 with Retry-After header
+    const limitedRes = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-rate-limit',
+        'x-eigos-timestamp': nowSec,
+        'x-eigos-signature': signHmac(created.secret, nowSec, payload),
+      },
+      body: payload,
+    });
+    assert.equal(limitedRes.status, 429);
+    assert.ok(limitedRes.headers.get('retry-after'));
+
+    // Indexer applies the enqueued transaction into the single authoritative objects table + change_commits.
+    assert.equal(await new Indexing(f.db, new Metadata(f.db, 'WaveTwo')).runOne(), true);
+    const graph = new Objects(f.db, f.model, await Access.load(f.db, principal));
+    const reading = await graph.read({ type: 'SensorReading', id: 's-1' });
+    assert.equal(reading.properties.value, 23.5);
+
+    // Revoking ingest_listener permission immediately rejects deliveries with 403.
+    const listener2 = (await services.get('create_inbound_listener')!.invoke(principal, {
+      datasource: 'SensorFeed',
+      stream: 'webhook-sensors-2',
+      authKind: 'bearer_token',
+      rateLimit: { perMinute: 600, burst: 20 },
+      expiresAt,
+    })) as { id: string; secret: string; endpoint: string };
+    await setGrants(f.db, principal.owner, [...baseGrants, ingestGrant]);
+    const revokedGrantRes = await fetch(`${baseUrl}${listener2.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${listener2.secret}`,
+        'x-eigos-delivery-id': 'del-after-grant-revoke',
+      },
+      body: payload,
+    });
+    assert.equal(revokedGrantRes.status, 403);
+
+    // Restore grant, then revoke the listener itself -> immediately 401.
+    await setGrants(f.db, principal.owner, [...baseGrants, ingestGrant, listenerGrant]);
+    await services.get('revoke_inbound_listener')!.invoke(principal, { id: listener2.id });
+    const revokedListenerRes = await fetch(`${baseUrl}${listener2.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${listener2.secret}`,
+        'x-eigos-delivery-id': 'del-after-listener-revoke',
+      },
+      body: payload,
+    });
+    assert.equal(revokedListenerRes.status, 401);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+    await f.close();
+  }
+});
+
+test('P1.2: Normalizer dead-letters poison payloads without blocking stream, Stream Proxy assigns monotonic offsets, and RLS isolates owners', async () => {
+  const f = await wave2Fixture();
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: 'wave2-test-token-'.repeat(3),
+  });
+  const capabilities = f.capabilities;
+  const { app } = createHostApp(config, f.db, capabilities, 'WaveTwo', async token => {
+    if (token === 'owner-tok') return principal;
+    throw new Error('Unknown token');
+  });
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const grants = [
+      ...businessGrants(f.model, true),
+      { resource: 'WaveTwo/datasource/SensorFeed', permission: 'ingest_source' as const },
+      { resource: 'WaveTwo/listener/SensorFeed', permission: 'ingest_listener' as const },
+    ];
+    await setGrants(f.db, principal.owner, grants);
+    const services = ontologyServices(f.db, new Metadata(f.db, 'WaveTwo'), capabilities, capabilities.functions, capabilities.effects, capabilities.actions, 'WaveTwo');
+
+    const listener = (await services.get('create_inbound_listener')!.invoke(principal, {
+      datasource: 'SensorFeed',
+      stream: 'normalized-stream',
+      authKind: 'bearer_token',
+      normalizerFunction: 'normalizeSensorWebhook',
+      rateLimit: { perMinute: 600, burst: 20 },
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    })) as { id: string; secret: string; endpoint: string };
+
+    // 1. Poison payload dead-letters cleanly (422) without advancing stream offset.
+    const poisonRes = await fetch(`${baseUrl}${listener.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${listener.secret}`,
+        'x-eigos-delivery-id': 'norm-poison',
+      },
+      body: JSON.stringify({ poison: true }),
+    });
+    assert.equal(poisonRes.status, 422);
+    const poisonBody = (await poisonRes.json()) as { state: string; error: string };
+    assert.equal(poisonBody.state, 'dead_letter');
+    assert.match(poisonBody.error, /poison/i);
+
+    // 2. Subsequent valid payload normalizes and enqueues at offset 1 (unblocked!).
+    const goodRes = await fetch(`${baseUrl}${listener.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${listener.secret}`,
+        'x-eigos-delivery-id': 'norm-good',
+      },
+      body: JSON.stringify({
+        sentAt: new Date().toISOString(),
+        events: [{ id: 's-norm-1', label: 'Normalized Sensor', reading: 42 }],
+      }),
+    });
+    assert.equal(goodRes.status, 202);
+    const goodBody = (await goodRes.json()) as { state: string; offset: number };
+    assert.equal(goodBody.state, 'enqueued');
+    assert.equal(goodBody.offset, 1);
+
+    assert.equal(await new Indexing(f.db, new Metadata(f.db, 'WaveTwo')).runOne(), true);
+    const graph = new Objects(f.db, f.model, await Access.load(f.db, principal));
+    assert.equal((await graph.read({ type: 'SensorReading', id: 's-norm-1' })).properties.value, 42);
+
+    // Deliveries log shows both dead_letter and enqueued entries.
+    const deliveries = (await services.get('inbound_listener_deliveries')!.invoke(principal, {
+      listenerId: listener.id,
+    })) as { items: { deliveryId: string; state: string }[] };
+    assert.equal(deliveries.items.length, 2);
+    assert.ok(deliveries.items.some(d => d.deliveryId === 'norm-poison' && d.state === 'dead_letter'));
+    assert.ok(deliveries.items.some(d => d.deliveryId === 'norm-good' && d.state === 'enqueued'));
+
+    // 3. Authenticated Stream Proxy HTTP endpoint: auto-offset + batchId idempotency + conflict detection.
+    const batch1Payload = {
+      batchId: 'batch-1',
+      observedAt: new Date().toISOString(),
+      rows: [{ id: 's-stream-1', name: 'Stream 1', status: 'ok', value: 10 }],
+    };
+    const streamRes1 = await fetch(`${baseUrl}/ingest/streams/WaveTwo/SensorFeed/proxy-stream`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer owner-tok' },
+      body: JSON.stringify(batch1Payload),
+    });
+    assert.equal(streamRes1.status, 202);
+    const streamBody1 = (await streamRes1.json()) as { offset: number; duplicate: boolean; id: string };
+    assert.equal(streamBody1.offset, 1);
+    assert.equal(streamBody1.duplicate, false);
+
+    // Retry same batchId with same payload -> duplicate: true, same offset
+    const streamRetry = await fetch(`${baseUrl}/ingest/streams/WaveTwo/SensorFeed/proxy-stream`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer owner-tok' },
+      body: JSON.stringify(batch1Payload),
+    });
+    assert.equal(streamRetry.status, 202);
+    const retryBody = (await streamRetry.json()) as { offset: number; duplicate: boolean; id: string };
+    assert.equal(retryBody.duplicate, true);
+    assert.equal(retryBody.id, streamBody1.id);
+
+    // Same batchId with different payload -> 409 Conflict
+    const streamConflict = await fetch(`${baseUrl}/ingest/streams/WaveTwo/SensorFeed/proxy-stream`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer owner-tok' },
+      body: JSON.stringify({ ...batch1Payload, rows: [{ id: 's-stream-1', name: 'Changed', status: 'ok', value: 99 }] }),
+    });
+    assert.equal(streamConflict.status, 409);
+
+    // 4. Owner RLS verification on inbound_deliveries and inbound_stream_batches.
+    await installOwnerIsolation(f.db);
+    const role = 'rls_wave2_' + f.schema.replace(/[^a-z0-9]/g, '').slice(-12);
+    await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'secret' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
+      GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${role}";
+      GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${role}"`);
+    const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    url.username = role;
+    url.password = 'secret';
+    const isolatedDb = new Database(url.toString(), f.schema, f.db.runtimeId, undefined, true);
+    try {
+      const otherCount = await isolatedDb.withOwner('other-owner', async () => {
+        const d = await isolatedDb.query(`SELECT count(*)::int AS c FROM ${isolatedDb.schema}.inbound_deliveries`);
+        const b = await isolatedDb.query(`SELECT count(*)::int AS c FROM ${isolatedDb.schema}.inbound_stream_batches`);
+        return Number(d.rows[0]!.c) + Number(b.rows[0]!.c);
+      });
+      assert.equal(otherCount, 0);
+      const ownerCount = await isolatedDb.withOwner(principal.owner, async () => {
+        const d = await isolatedDb.query(`SELECT count(*)::int AS c FROM ${isolatedDb.schema}.inbound_deliveries`);
+        const b = await isolatedDb.query(`SELECT count(*)::int AS c FROM ${isolatedDb.schema}.inbound_stream_batches`);
+        return Number(d.rows[0]!.c) + Number(b.rows[0]!.c);
+      });
+      assert.equal(ownerCount, 3);
+    } finally {
+      await isolatedDb.close();
+      await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+    await f.close();
+  }
+});
+
+test('P3.1: Declarative DecisionPolicy closes the 4-step feedback loop with P1 webhook, P2 ObservationInterest, live permission enforcement, and tamper rejection', async () => {
+  // Model validation rejects policies whose decisionType does not implement DecisionRecord.
+  const broken = structuredClone(wave2Document());
+  broken.decisionPolicies![0]!.decisionType = 'SensorReading';
+  assert.throws(() => new Ontology(broken), /implement DecisionRecord/);
+
+  // Zero custom extensions.scenarioDecisions — purely declarative DecisionLoopEngine!
+  const f = await wave2Fixture();
+  const reviewer = { ...principal, owner: 'route-reviewer' };
+  const capabilities = f.capabilities;
+  const metadata = f.metadata;
+  const services = ontologyServices(f.db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, 'WaveTwo');
+  const scenarios = new Scenarios(f.db, capabilities.scenarioDecisions);
+  const interests = new ObservationInterests(f.db, metadata);
+  const listeners = new InboundListeners(f.db, metadata, capabilities.functions);
+
+  try {
+    const baseGrants = businessGrants(f.model, true);
+    const ownerGrants = [
+      ...baseGrants,
+      { resource: 'WaveTwo/datasource/RouteObservationFeed', permission: 'ingest_source' as const },
+      { resource: 'WaveTwo/listener/RouteObservationFeed', permission: 'ingest_listener' as const },
+    ];
+    await setGrants(f.db, principal.owner, ownerGrants);
+    await setGrants(f.db, reviewer.owner, baseGrants);
+
+    const ownerAccess = await Access.load(f.db, principal);
+    const reviewerAccess = await Access.load(f.db, reviewer);
+    const graph = new Objects(f.db, f.model, ownerAccess);
+
+    // Create two dated RoutePlans for the same corridor.
+    const plan1Ref = { type: 'RoutePlan', id: 'plan-day1' };
+    await graph.create(plan1Ref, {
+      id: 'plan-day1', name: 'Day 1 Airport Corridor', corridor: 'PVG-CBD', plannedMinutes: 30, date: '2026-12-01',
+    });
+    const plan1 = await graph.read(plan1Ref);
+    const plan2Ref = { type: 'RoutePlan', id: 'plan-day2' };
+    await graph.create(plan2Ref, {
+      id: 'plan-day2', name: 'Day 2 Airport Corridor', corridor: 'PVG-CBD', plannedMinutes: 30, date: '2026-12-02',
+    });
+    const plan2 = await graph.read(plan2Ref);
+
+    // Scenario 1: propose 25 minutes on Day 1.
+    const sc1 = await scenarios.create(await Access.load(f.db, principal), f.model, { requestId: 'sc-day1', name: 'Day 1 proposal' });
+    const view1 = await scenarios.view(await Access.load(f.db, principal), f.model, sc1.id);
+    await capabilities.actions.apply(await Access.load(f.db, principal), view1, 'UpdateRoutePlan', {
+      plan: plan1.ref, revision: plan1.revision, plannedMinutes: 25,
+    }, 'edit-day1');
+    const sc1Info = await scenarios.inspect(await Access.load(f.db, principal), f.model, sc1.id);
+    await scenarios.inviteReviewers(await Access.load(f.db, principal), f.model, sc1.id, sc1Info.revision, [reviewer.owner]);
+
+    const review1 = await scenarios.inspectReview(reviewerAccess, f.model, sc1.id) as {
+      revision: number; snapshot: string; decisionMemory?: GenericDecisionMemory;
+    };
+    assert.ok(review1.decisionMemory);
+    assert.equal(review1.decisionMemory.policy, 'RouteTimingPolicy');
+    assert.equal(review1.decisionMemory.matchKey, 'corridor:PVG-CBD');
+    assert.deepEqual(review1.decisionMemory.prior, []);
+
+    const judgment1 = {
+      reason: 'Expect light evening traffic on PVG-CBD.',
+      alternative: 'Budget 40 minutes',
+      rejectedBecause: 'Unnecessary waiting at destination',
+      assumptions: ['Clear weather'],
+      expectedMetrics: { expectedMinutes: 25 },
+    };
+    await scenarios.approveReview(reviewerAccess, f.model, sc1.id, review1.revision, review1.snapshot, judgment1);
+    // Idempotent re-approval with identical decision succeeds; different reason rejects.
+    await scenarios.approveReview(reviewerAccess, f.model, sc1.id, review1.revision, review1.snapshot, judgment1);
+    await assert.rejects(
+      scenarios.approveReview(reviewerAccess, f.model, sc1.id, review1.revision, review1.snapshot, { ...judgment1, reason: 'Changed' }),
+      /original approval/,
+    );
+
+    const [decision1] = await graph.follow(plan1.ref, 'decisions');
+    assert.ok(decision1);
+    assert.equal(decision1.ref.type, 'RouteDecision');
+    assert.equal(decision1.properties.state, 'pending_observation');
+    assert.equal(decision1.properties.decisionKind, 'RouteTimingPolicy');
+
+    // Auto-attached P2 ObservationInterest is actively waiting on the DecisionRecord!
+    const activeInterests = await interests.list(ownerAccess, f.model, { object: decision1.ref });
+    assert.equal(activeInterests.items.length, 1);
+    assert.equal(activeInterests.items[0]!.status, 'waiting');
+
+    // Merge Scenario 1 cleanly.
+    await capabilities.actions.apply(await Access.load(f.db, principal), f.model, 'MergeRoutePlan', {
+      scenario: sc1.id, revision: review1.revision, plan: plan1.ref,
+    }, 'merge-day1');
+
+    // Deliver independent RouteObservation via P1 Inbound Webhook Listener!
+    const obsListener = await listeners.create(ownerAccess, f.model, {
+      datasource: 'RouteObservationFeed',
+      stream: 'route-telemetry',
+      authKind: 'bearer_token',
+      rateLimit: { perMinute: 600, burst: 20 },
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    const observedAt = new Date(Date.parse(String(decision1.properties.approvedAt)) + 30_000).toISOString();
+    const obsPayload = Buffer.from(JSON.stringify({
+      observedAt,
+      rows: [{
+        id: 'obs-day1',
+        decisionId: decision1.ref.id,
+        observedAt,
+        evidence: 'provider_webhook',
+        actualMinutes: 38,
+      }],
+    }));
+    const webhookRes = await listeners.deliver(
+      obsListener.id,
+      { authorization: `Bearer ${obsListener.secret}`, 'x-eigos-delivery-id': 'obs-delivery-1' },
+      obsPayload,
+    );
+    assert.equal(webhookRes.status, 202);
+    assert.equal(await new Indexing(f.db, metadata).runOne(), true);
+
+    // Transition DecisionRecord to ready_for_review -> wakes & completes the auto-mounted ObservationInterest!
+    const readyDecision = (await services.get('mark_decision_ready')!.invoke(principal, {
+      decision: decision1.ref,
+      revision: decision1.revision,
+      observation: { type: 'RouteObservation', id: 'obs-day1' },
+    })) as { revision: number; properties: Record<string, unknown> };
+    assert.equal(readyDecision.properties.state, 'ready_for_review');
+    await interests.scanCommittedChanges(true);
+    await interests.scanOne();
+    const completedInterests = await interests.list(ownerAccess, f.model, { object: decision1.ref });
+    assert.equal(completedInterests.items[0]!.status, 'completed');
+
+    // Confirm retrospective outcome via generic confirm_decision_outcome service (invokes evaluateRouteOutcome).
+    const verified = (await services.get('confirm_decision_outcome')!.invoke(principal, {
+      decision: decision1.ref,
+      revision: readyDecision.revision,
+      observation: { type: 'RouteObservation', id: 'obs-day1' },
+      assessment: 'refuted',
+      lesson: 'PVG-CBD takes ~38 minutes in evening traffic; add 13 minutes buffer.',
+      appliesWhen: 'Weekday evening corridor PVG-CBD',
+    })) as { properties: { state: string; outcome: { actualMetrics: { deltaMinutes: number }; observationRevision: number; observationDigest: string } } };
+    assert.equal(verified.properties.state, 'verified');
+    assert.equal(verified.properties.outcome.actualMetrics.deltaMinutes, 13);
+
+    // Scenario 2: Day 2 proposal automatically recalls the verified lesson!
+    const sc2 = await scenarios.create(await Access.load(f.db, principal), f.model, { requestId: 'sc-day2', name: 'Day 2 proposal' });
+    const view2 = await scenarios.view(await Access.load(f.db, principal), f.model, sc2.id);
+    await capabilities.actions.apply(await Access.load(f.db, principal), view2, 'UpdateRoutePlan', {
+      plan: plan2.ref, revision: plan2.revision, plannedMinutes: 38,
+    }, 'edit-day2');
+    const sc2Info = await scenarios.inspect(await Access.load(f.db, principal), f.model, sc2.id);
+    await scenarios.inviteReviewers(await Access.load(f.db, principal), f.model, sc2.id, sc2Info.revision, [reviewer.owner]);
+
+    const review2 = await scenarios.inspectReview(reviewerAccess, f.model, sc2.id) as {
+      revision: number; snapshot: string; decisionMemory?: GenericDecisionMemory;
+    };
+    assert.equal(review2.decisionMemory?.prior.length, 1);
+    const recalled = review2.decisionMemory!.prior[0]!;
+    assert.deepEqual(recalled.decision, decision1.ref);
+    assert.equal(recalled.assessment, 'refuted');
+    assert.equal(recalled.version, digest(verified.properties.outcome));
+
+    // Security check: revoking reviewer's RouteObservation grant hides the prior lesson immediately!
+    await setGrants(f.db, reviewer.owner, baseGrants.filter(g => g.resource !== 'WaveTwo/object/RouteObservation'));
+    const hiddenReview = await scenarios.inspectReview(await Access.load(f.db, reviewer), f.model, sc2.id) as {
+      decisionMemory?: GenericDecisionMemory;
+    };
+    assert.deepEqual(hiddenReview.decisionMemory?.prior, []);
+
+    // Restore grant, adopt the lesson, and verify adoptedFrom link!
+    await setGrants(f.db, reviewer.owner, baseGrants);
+    const freshReviewer = await Access.load(f.db, reviewer);
+    await scenarios.approveReview(freshReviewer, f.model, sc2.id, review2.revision, review2.snapshot, {
+      reason: 'Adopted prior observed evening travel time.',
+      alternative: 'Keep 30 minutes',
+      rejectedBecause: 'Prior verified observation showed 13 min overrun',
+      expectedMetrics: { expectedMinutes: 38 },
+      adoptedLesson: { decision: recalled.decision, version: recalled.version },
+    });
+    const [decision2] = await graph.follow(plan2.ref, 'decisions');
+    assert.ok(decision2);
+    const [adoptedParent] = await graph.follow(decision2.ref, 'adoptedFrom');
+    assert.deepEqual(adoptedParent?.ref, decision1.ref);
+
+    // Tamper check: revoking reviewer observation access blocks merge of Scenario 2!
+    await setGrants(f.db, reviewer.owner, baseGrants.filter(g => g.resource !== 'WaveTwo/object/RouteObservation'));
+    await assert.rejects(
+      capabilities.actions.apply(await Access.load(f.db, principal), f.model, 'MergeRoutePlan', {
+        scenario: sc2.id, revision: review2.revision, plan: plan2.ref,
+      }, 'merge-day2-denied'),
+      /requires approval/i,
+    );
+
+    // Restoring access allows merge; mutating the underlying observation later invalidates recall!
+    await setGrants(f.db, reviewer.owner, baseGrants);
+    await capabilities.actions.apply(await Access.load(f.db, principal), f.model, 'MergeRoutePlan', {
+      scenario: sc2.id, revision: review2.revision, plan: plan2.ref,
+    }, 'merge-day2-ok');
+    assert.equal((await graph.read(plan2.ref)).properties.plannedMinutes, 38);
+
+    // Mutate observation (revision changes) -> recall disappears automatically on a 3rd plan!
+    const obsCurrent = await graph.read({ type: 'RouteObservation', id: 'obs-day1' });
+    await graph.edit(obsCurrent.ref, obsCurrent.revision, { actualMinutes: 45 });
+    const plan3Ref = { type: 'RoutePlan', id: 'plan-day3' };
+    await graph.create(plan3Ref, {
+      id: 'plan-day3', name: 'Day 3 Airport Corridor', corridor: 'PVG-CBD', plannedMinutes: 38, date: '2026-12-03',
+    });
+    const plan3 = await graph.read(plan3Ref);
+    const sc3 = await scenarios.create(await Access.load(f.db, principal), f.model, { requestId: 'sc-day3', name: 'Day 3 proposal' });
+    const view3 = await scenarios.view(await Access.load(f.db, principal), f.model, sc3.id);
+    await capabilities.actions.apply(await Access.load(f.db, principal), view3, 'UpdateRoutePlan', {
+      plan: plan3.ref, revision: plan3.revision, plannedMinutes: 40,
+    }, 'edit-day3');
+    const sc3Info = await scenarios.inspect(await Access.load(f.db, principal), f.model, sc3.id);
+    await scenarios.inviteReviewers(await Access.load(f.db, principal), f.model, sc3.id, sc3Info.revision, [reviewer.owner]);
+    const review3 = await scenarios.inspectReview(await Access.load(f.db, reviewer), f.model, sc3.id) as {
+      decisionMemory?: GenericDecisionMemory;
+    };
+    assert.deepEqual(review3.decisionMemory?.prior, []);
+  } finally {
+    await f.close();
+  }
+});

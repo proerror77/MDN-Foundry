@@ -203,54 +203,63 @@ export class ObservationInterests {
       this.db.transaction(async (client) => {
         const graph = new Objects(this.db, model, access, client);
         await graph.lockWrites();
-        await access.refresh(client);
-        await this.validate(graph, plan);
-        const prior = (
-          await this.db.query<Row>(
-            `SELECT * FROM ${this.db.schema}.observation_interests WHERE owner=$1 AND request_id=$2 FOR UPDATE`,
-            [graph.owner, plan.requestId],
-            client,
-          )
-        ).rows[0];
-        if (prior) {
-          if (prior.ontology !== model.document.id || prior.digest !== digest(plan)) throw new Conflict('Observation request ID belongs to another plan');
-          return this.readRow(graph, prior);
-        }
-        const remaining = Date.parse(plan.deadline) - Date.now();
-        if (remaining <= 1000) throw new Conflict('Select a finite future observation horizon');
-        const watchCommit = await latestCommit(this.db, graph.owner, client);
-        const row = (
-          await this.db.query<Row>(
-            `INSERT INTO ${this.db.schema}.observation_interests(id,owner,ontology,release,request_id,digest,plan,scopes,deadline,watch_commit)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::bigint) RETURNING *`,
-            [
-              randomUUID(),
-              graph.owner,
-              model.document.id,
-              model.release,
-              plan.requestId,
-              digest(plan),
-              plan,
-              JSON.stringify(access.principal.scopes),
-              plan.deadline,
-              watchCommit,
-            ],
-            client,
-          )
-        ).rows[0]!;
-        await this.drive(graph, row);
-        await access.refresh(client);
-        return this.readRow(
-          graph,
-          (
-            await this.db.query<Row>(
-              `SELECT * FROM ${this.db.schema}.observation_interests WHERE id=$1`,
-              [row.id],
-              client,
-            )
-          ).rows[0]!,
-        );
+        return this.startWithGraph(graph, plan);
       }),
+    );
+  }
+  /** Registers an ObservationInterest inside an already-locked owner write transaction (e.g., DecisionLoopEngine). */
+  async startWithGraph(graph: Objects, raw: unknown, options: { scopes?: readonly string[] } = {}) {
+    const plan = startInterestSchema.parse(raw);
+    const { model, access, client } = graph;
+    if (model.scenario) throw new Conflict('Observation requires the live scheduled Ontology');
+    if (JSON.stringify(plan).length > 32000) throw new Conflict('Observation phase parameters exceed their size limit');
+    await access.refresh(client);
+    await this.validate(graph, plan);
+    const prior = (
+      await this.db.query<Row>(
+        `SELECT * FROM ${this.db.schema}.observation_interests WHERE owner=$1 AND request_id=$2 FOR UPDATE`,
+        [graph.owner, plan.requestId],
+        client,
+      )
+    ).rows[0];
+    if (prior) {
+      if (prior.ontology !== model.document.id || prior.digest !== digest(plan))
+        throw new Conflict('Observation request ID belongs to another plan');
+      return this.readRow(graph, prior);
+    }
+    const remaining = Date.parse(plan.deadline) - Date.now();
+    if (remaining <= 1000) throw new Conflict('Select a finite future observation horizon');
+    const watchCommit = await latestCommit(this.db, graph.owner, client);
+    const row = (
+      await this.db.query<Row>(
+        `INSERT INTO ${this.db.schema}.observation_interests(id,owner,ontology,release,request_id,digest,plan,scopes,deadline,watch_commit)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::bigint) RETURNING *`,
+        [
+          randomUUID(),
+          graph.owner,
+          model.document.id,
+          model.release,
+          plan.requestId,
+          digest(plan),
+          plan,
+          JSON.stringify(options.scopes ?? access.principal.scopes),
+          plan.deadline,
+          watchCommit,
+        ],
+        client,
+      )
+    ).rows[0]!;
+    await this.drive(graph, row);
+    await access.refresh(client);
+    return this.readRow(
+      graph,
+      (
+        await this.db.query<Row>(
+          `SELECT * FROM ${this.db.schema}.observation_interests WHERE id=$1`,
+          [row.id],
+          client,
+        )
+      ).rows[0]!,
     );
   }
   private async schedule(row: Row, id: string | null, client: Sql) {

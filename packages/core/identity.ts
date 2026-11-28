@@ -22,6 +22,7 @@ export function requireScope(principal: Principal, scope: string): void {
 }
 
 export class InvalidInput extends Error {}
+export class Unauthorized extends Error {}
 export class PermissionDenied extends Error {}
 export class Conflict extends Error {}
 export class NotFound extends Error {}

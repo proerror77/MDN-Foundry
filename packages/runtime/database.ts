@@ -21,6 +21,7 @@ import { flushFunctionInvocations, initializeFunctionInvocations } from './funct
 import { initializeGovernance } from './governance.js';
 import { initializeEffects } from './effects.js';
 import { initializeIndexing } from './indexing.js';
+import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeEditHistory } from './edit-history.js';
 import { initializeMaterializations } from './materializations.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -430,6 +431,7 @@ export class Database {
     await initializeFunctionInvocations(this);
     await initializeExecutionTrace(this);
     await initializeIndexing(this);
+    await initializeInboundListeners(this);
     await initializeMaterializations(this);
   }
 }

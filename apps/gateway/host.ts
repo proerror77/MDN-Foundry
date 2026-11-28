@@ -17,6 +17,7 @@ import type { Config } from '../../packages/core/config.js';
 import { actionRequestSchema as actionInput, functionRequestSchema as functionInput, completeWithActionRequestSchema, type ActionCall } from '../../packages/ontology/invocation.js';
 import { withoutExternalDispatch } from '../../packages/runtime/external-operations.js';
 import { Access } from '../../packages/runtime/access.js';
+import { InboundListeners } from '../../packages/runtime/inbound-listeners.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import { Database, type Sql } from '../../packages/runtime/database.js';
 import { Metadata, type PublishedOntology } from '../../packages/runtime/metadata.js';
@@ -89,13 +90,29 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     mcpTiming.set(req, startMcpTiming(res));
     next();
   });
-  // Published domain definitions can exceed the ordinary task/query body bound.
-  app.use(['/mcp','/ontology/services'],express.json({limit:'2mb'}));
-  app.use(express.json({ limit: '256kb' }));
+  // Published domain definitions and Stream Proxy batches can exceed the ordinary task/query body bound.
+  app.use(['/mcp','/ontology/services','/ingest/streams'],express.json({limit:'2mb'}));
+  const jsonBody = express.json({ limit: '256kb' });
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/ingest/listeners/')) return next();
+    return jsonBody(req, res, next);
+  });
   app.use((req, res, next) => {
     if (req.headers.origin && req.headers.origin !== config.PUBLIC_URL) { res.status(403).json({ error: 'Origin is not permitted' }); return; }
     if (req.hostname !== new URL(config.PUBLIC_URL).hostname) { res.status(403).json({ error: 'Host is not configured' }); return; }
     next();
+  });
+  const inboundListeners = new InboundListeners(db, metadata, capabilities.functions);
+  // External webhook delivery endpoint: authenticates via listener HMAC-SHA256 (±5m replay window) or listener Bearer token.
+  app.post('/ingest/listeners/:listenerId', express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : '');
+    const result = await inboundListeners.deliver(
+      String(req.params.listenerId),
+      req.headers,
+      rawBody,
+      AbortSignal.timeout(30_000),
+    );
+    res.status(result.status).json(result.body);
   });
   app.get('/health', async (_req, res) => {
     const model = await metadata.active(); metadata.checkBindings(model, capabilities);
@@ -167,6 +184,23 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     const service=selected.get(String(req.params.operation));
     if(!service)throw new NotFound('Ontology service is unavailable');
     res.json(await service.invoke(principal(req),input));
+  });
+  // Authenticated Stream Proxy: pushes batches without caller-managed monotonic offsets, idempotent by batchId.
+  app.post('/ingest/streams/:ontology/:datasource/:stream', async (req, res) => {
+    const p = principal(req);
+    requireScope(p, 'ontology:write');
+    const ontology = z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/).max(80).parse(req.params.ontology);
+    const datasource = z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/).max(80).parse(req.params.datasource);
+    const stream = z.string().min(1).max(128).parse(req.params.stream);
+    const body = z.record(z.string(), z.unknown()).parse(req.body);
+    const access = await Access.load(db, p);
+    const model = await metadata.active(ontology);
+    const receipt = await inboundListeners.submitStreamBatch(access, model, {
+      ...body,
+      source: datasource,
+      stream,
+    });
+    res.status(202).json(receipt);
   });
   const modelFor = async (p: Principal, taskId?: string, scenarioId?: string, access?: Access, ontology = ontologyId) => {
     const task = taskId ? await tasks.get(p, taskId) : undefined;
@@ -495,8 +529,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.use('/a2a', jsonRpcHandler({ requestHandler: new A2A(tasks, card, capabilities.projectTaskResult), userBuilder: async req => new AgentUser(principal(req), agentTokenHashes.has(req) ? authorizeMemberSubmission(req) : undefined) }));
   app.use((error: unknown, _req: Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) return next(error);
-    const { status, message, requestId } = publicError(error);
-    res.status(status).json({ error: message, ...(requestId ? { requestId } : {}) });
+    const { status, message, requestId, retryAfter } = publicError(error);
+    if (retryAfter) {
+      const seconds = Math.max(1, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000));
+      res.setHeader('Retry-After', String(seconds));
+    }
+    res.status(status).json({ error: message, ...(requestId ? { requestId } : {}), ...(retryAfter ? { retryAfter } : {}) });
   });
   return { app, tasks, metadata, capabilities };
 }

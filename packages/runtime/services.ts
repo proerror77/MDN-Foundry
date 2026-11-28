@@ -58,6 +58,19 @@ import {
   listSetsSchema,
 } from './object-sets.js';
 import { Indexing, indexingInputSchema } from './indexing.js';
+import {
+  InboundListeners,
+  createInboundListenerSchema,
+  inboundDeliveriesQuerySchema,
+  listInboundListenersSchema,
+  revokeInboundListenerSchema,
+  streamBatchSchema,
+} from './inbound-listeners.js';
+import {
+  DecisionLoopEngine,
+  confirmDecisionOutcomeSchema,
+  markDecisionReadySchema,
+} from './decision-loop.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
 import { ExecutionTrace, executionTraceSchema } from './execution-trace.js';
@@ -98,6 +111,8 @@ export function ontologyServices(
     packages = new OntologyPackages(db, metadata, bindings);
   const sets = new ObjectSets(db),
     indexing = new Indexing(db, metadata),
+    inboundListeners = new InboundListeners(db, metadata, functions),
+    decisionLoop = new DecisionLoopEngine(db, functions),
     materializations = new Materializations(db),
     governance = new Governance(db, metadata, bindings);
   const idSchema = z.strictObject({ id: z.uuid() }),
@@ -224,6 +239,55 @@ export function ontologyServices(
     idSchema,
     true,
     async (a, input) => indexing.cancel(a, await active(), input.id),
+  );
+  register(
+    'create_inbound_listener',
+    'Register an expiring, rate-limited inbound webhook listener (HMAC-SHA256 or Bearer) authorized by ingest_listener.',
+    createInboundListenerSchema,
+    true,
+    async (a, input) => inboundListeners.create(a, await active(), input),
+  );
+  register(
+    'list_inbound_listeners',
+    'List owned inbound webhook listeners without returning secret material.',
+    listInboundListenersSchema,
+    false,
+    async (a, input) => inboundListeners.list(a, await active(), input),
+  );
+  register(
+    'revoke_inbound_listener',
+    'Revoke an owned inbound webhook listener immediately.',
+    revokeInboundListenerSchema,
+    true,
+    async (a, input) => inboundListeners.revoke(a, await active(), input),
+  );
+  register(
+    'inbound_listener_deliveries',
+    'Inspect recorded deliveries and dead-letter diagnostics for an owned inbound listener.',
+    inboundDeliveriesQuerySchema,
+    false,
+    async (a, input) => inboundListeners.deliveries(a, await active(), input),
+  );
+  register(
+    'submit_stream_batch',
+    'Push an idempotent Stream Proxy batch with automatic monotonic stream offset assignment.',
+    streamBatchSchema,
+    true,
+    async (a, input) => inboundListeners.submitStreamBatch(a, await active(), input),
+  );
+  register(
+    'mark_decision_ready',
+    'Transition a pending DecisionRecord to ready_for_review once its independent observation has arrived.',
+    markDecisionReadySchema,
+    true,
+    async (a, input) => decisionLoop.markReadyForReview(a, await active(), input),
+  );
+  register(
+    'confirm_decision_outcome',
+    'Verify an independent DecisionOutcomeObservation and record the reusable retrospective lesson on a DecisionRecord.',
+    confirmDecisionOutcomeSchema,
+    true,
+    async (a, input) => decisionLoop.confirmOutcome(a, await active(), input),
   );
   register(
     'materialize',

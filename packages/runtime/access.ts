@@ -13,7 +13,7 @@ import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
 import { markingsOf, permits, policySql, type ObjectPolicy, type SecurityContext } from './security.js';
 
-export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'manage_definition', 'view_objects', 'view_property', 'apply_action', 'execute_function', 'read_source', 'ingest_source', 'dispatch_source', 'migrate_objects']);
+export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'manage_definition', 'view_objects', 'view_property', 'apply_action', 'execute_function', 'read_source', 'ingest_source', 'ingest_listener', 'dispatch_source', 'migrate_objects']);
 export type Permission = z.infer<typeof permissionSchema>;
 export const grantSchema = z.strictObject({ resource: z.string().min(1).max(300), permission: permissionSchema });
 export type Grant = z.infer<typeof grantSchema>;

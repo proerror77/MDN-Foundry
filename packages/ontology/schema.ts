@@ -146,6 +146,27 @@ export const actionEffectSchema = z.union([
 export type ActionWebhook = z.infer<typeof actionWebhookSchema>;
 export type ActionEffectDefinition = z.infer<typeof actionEffectSchema>;
 
+export const decisionPolicyRefSchema = z.strictObject({
+  apiName: name,
+  description: z.string().min(1).max(500),
+  decisionType: name,
+  observationType: name,
+  observationSource: name.optional(),
+  observationLink: name.default('observation'),
+  adoptedFromLink: name.optional(),
+  matchFunction: name,
+  evaluateOutcomeFunction: name.optional(),
+  maxPriorLessons: z.number().int().min(1).max(20).default(3),
+  verifyWindowSeconds: z.number().int().min(60).max(31 * 86_400).default(3600),
+  autoObserve: z.strictObject({
+    process: name,
+    complete: z.array(z.string().min(1).max(80)).min(1).max(32),
+    stop: z.array(z.string().min(1).max(80)).max(32).default([]),
+    maxSilenceSeconds: z.number().int().min(1).max(31 * 86_400).default(3600),
+  }).optional(),
+  sandboxOnly: z.boolean().default(false),
+});
+
 export const ontologySchema = z.strictObject({
   id: name, version: z.string().min(1), classification: classificationSchema.optional(),
   sharedProperties:z.array(property.extend({apiName:name})).optional(),
@@ -153,6 +174,7 @@ export const ontologySchema = z.strictObject({
   structTypes:z.array(z.strictObject({apiName:name,description:z.string().min(1),fields:z.record(name,jsonSchema),required:z.array(name).optional(),mainField:name.optional(),...metadata})).optional(),
   typeGroups:z.array(z.strictObject({apiName:name,displayName:z.string().min(1),description:z.string().min(1),objectTypes:z.array(name)})).optional(),
   agentProfiles: z.array(agentProfileSchema).max(30).optional(),
+  decisionPolicies: z.array(decisionPolicyRefSchema).max(50).optional(),
   imports:z.array(z.strictObject({ontology:name,version:z.string().min(1),digest:z.string().regex(/^[a-f0-9]{64}$/),namespace:name,document:z.unknown()})).optional(),
   objectTypes: z.array(z.strictObject({
     apiName: name, displayName: z.string().min(1), description: z.string().min(1),

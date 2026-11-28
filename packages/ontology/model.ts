@@ -8,6 +8,7 @@ import { schemaSubset } from './schema-compatibility.js';
 import { validateDerivedProperties } from './derived-validation.js';
 import { fieldSchema, propertyPathSchema } from './property-path.js';
 import { compileMachineryExecution, processLogTarget, validateMachineryModel } from './process-definition.js';
+import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
 import { digest, InvalidInput, NotFound } from '../core/identity.js';
 import { ontologySchema, type OntologyDocument, type ObjectRef } from './schema.js';
 
@@ -49,6 +50,7 @@ export class Ontology {
   readonly functions: ReadonlyMap<string, OntologyDocument['functionTypes'][number]>;
   readonly actions: ReadonlyMap<string, OntologyDocument['actionTypes'][number]>;
   readonly sources: ReadonlyMap<string, OntologyDocument['dataSources'][number]>;
+  readonly decisionPolicies: ReadonlyMap<string, NonNullable<OntologyDocument['decisionPolicies']>[number]>;
   private readonly objectValidators = new Map<string, z.ZodType>();
 
   constructor(input: unknown, options: { published?: boolean } = {}) {
@@ -62,6 +64,7 @@ export class Ontology {
     this.functions = unique(this.resolvedDocument.functionTypes);
     this.actions = unique(this.resolvedDocument.actionTypes);
     this.sources = unique(this.resolvedDocument.dataSources);
+    this.decisionPolicies = unique(this.resolvedDocument.decisionPolicies ?? []);
     for (const profile of unique(this.resolvedDocument.agentProfiles ?? []).values()) {
       for (const name of profile.objects ?? []) required(this.objects, name);
       for (const name of profile.interfaces ?? []) required(this.interfaces, name);
@@ -221,6 +224,36 @@ export class Ontology {
         settled.add(type);
       };
       for (const type of this.objects.keys()) visit(type, new Set());
+    }
+    for (const policy of this.decisionPolicies.values()) {
+      const decisionType = this.object(policy.decisionType);
+      const observationType = this.object(policy.observationType);
+      if (!this.implements(decisionType.apiName, decisionRecordInterfaceName))
+        throw new Error(`DecisionPolicy ${policy.apiName} requires ${policy.decisionType} to implement ${decisionRecordInterfaceName}`);
+      if (!this.implements(observationType.apiName, decisionOutcomeObservationInterfaceName))
+        throw new Error(`DecisionPolicy ${policy.apiName} requires ${policy.observationType} to implement ${decisionOutcomeObservationInterfaceName}`);
+      const obsNav = this.navigation(decisionType.apiName, policy.observationLink);
+      if (obsNav.target !== observationType.apiName || obsNav.cardinality !== 'one')
+        throw new Error(`DecisionPolicy ${policy.apiName} observationLink must target ${policy.observationType} with cardinality one`);
+      if (policy.adoptedFromLink) {
+        const adoptedNav = this.navigation(decisionType.apiName, policy.adoptedFromLink);
+        if (adoptedNav.target !== decisionType.apiName || adoptedNav.cardinality !== 'one')
+          throw new Error(`DecisionPolicy ${policy.apiName} adoptedFromLink must target ${policy.decisionType} with cardinality one`);
+      }
+      const matchFn = required(this.functions, policy.matchFunction);
+      if (matchFn.edits || matchFn.source)
+        throw new Error(`DecisionPolicy ${policy.apiName} matchFunction must be read-only without external Source access`);
+      if (policy.evaluateOutcomeFunction) {
+        const evalFn = required(this.functions, policy.evaluateOutcomeFunction);
+        if (evalFn.edits || evalFn.source)
+          throw new Error(`DecisionPolicy ${policy.apiName} evaluateOutcomeFunction must be read-only without external Source access`);
+      }
+      if (policy.observationSource) required(this.sources, policy.observationSource);
+      if (policy.autoObserve) {
+        const target = processLogTarget(this, policy.autoObserve.process);
+        if (!target || target.objectType !== decisionType.apiName)
+          throw new Error(`DecisionPolicy ${policy.apiName} autoObserve.process must be a ProcessLog targeting ${policy.decisionType}`);
+      }
     }
   }
   object(name: string) {

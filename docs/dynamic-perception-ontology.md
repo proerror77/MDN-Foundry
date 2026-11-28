@@ -35,3 +35,14 @@
 - **派生字段单元格策略与隐藏列**：`DerivedSpec` 支持 `hidden` 与 `policy`；隐藏列直接输出类型化 `NULL` 且不触发关联读取；带单元格策略的派生字段仅在策略成立的行上求值、校验错误并记录关联读取。
 - **文档分块与过程日志下推**：`QueryRequest` 增加 `parentFilters` 半连接过滤，并将读到的父对象 ID 汇总回 `reads`（含强制行依赖追踪），覆盖 `BusinessDocumentChunk` 与无动态行/列策略的 `ProcessLog` 类型（`LoadRequest` 携带 `processLogs` 定义，`load()` 与 `catch_up()` 增量维护过程日志行与关系边）。
 - **严格等价原则**：严格影子模式（`EIGOS_KERNEL=shadow EIGOS_KERNEL_SHADOW_STRICT=true`）零差异；有动态行/列策略的历史快照 ProcessLog 仍安全交回参考实现。
+
+## Wave 2（0.5.0）实现边界与验收
+
+### P1：入站实时推送感知与流式代理
+- **入站 Listener 模型与安全基线**：新增 `inbound_listeners`、`inbound_listener_buckets`、`inbound_deliveries`（纳入 PostgreSQL 租户 RLS）与 `inbound_stream_batches`（纳入租户 RLS）；强制配置 `expiresAt`（最长 365 天）与单 Listener 令牌桶限流（超限返回 `429` + `Retry-After`）；支持 `hmac_sha256`（5 分钟防重放时间窗 + `timingSafeEqual`）与 `bearer_token` 认证；新增独立 `ingest_listener` 权限（`<ontology>/listener/<datasource>`），每次投递实时复核 `ingest_listener` 与 `ingest_source`，撤权立即生效。
+- **零平行写路径与死信隔离**：`Indexing.submitNext()` 在 `index_streams FOR UPDATE` 行锁下原子分配递增 offset 并写入既有 `index_transactions` + `pg_notify('eigos_indexing', 'ready')`；可选无外部 Source、只读的 `normalizerFunction`（支持 Wasm 组件或只读 Function）若执行失败或字段映射非法，仅落盘 `inbound_deliveries(state='dead_letter')` 返回 `422`，不消耗流 offset 也不阻塞同流后续合法事件。
+- **HTTP 与服务入口**：Gateway 新增 `POST /ingest/listeners/:listenerId`（原始字节验签，上限 2MB）与 `POST /ingest/streams/:ontology/:datasource/:stream`（认证 Stream Proxy，按 `batchId` 幂等）；Ontology Services 新增 `create_inbound_listener`、`list_inbound_listeners`、`revoke_inbound_listener`、`inbound_listener_deliveries`、`submit_stream_batch`。
+
+### P3：通用决策闭环引擎与标准 Interface
+- **标准 Interface 与声明式策略**：内置 `DecisionRecord` 与 `DecisionOutcomeObservation` Interface（`packages/ontology/decision-definition.ts`）；`ontologySchema` 支持声明 `decisionPolicies` 并在 `Ontology` 构造阶段严格校验接口实现、只读匹配/评估函数、观察 Link 与自动观察 `ProcessLog`。
+- **通用 `DecisionLoopEngine`**：自动装配到 `assembleRuntime`（可与定制 `ScenarioDecisionSupport` 适配器无冲突组合），提供审批前自动召回（逐条实时复核行/列/Link/Source 权限与 `observationRevision`/`observationDigest` 防篡改）、审批事务内原子创建 `DecisionRecord` + 挂载 P2 `ObservationInterest`、合并前教训有效性复核，以及 `mark_decision_ready` / `confirm_decision_outcome` 平台服务。
