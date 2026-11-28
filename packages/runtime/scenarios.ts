@@ -993,8 +993,9 @@ export class Scenarios<Memory = unknown> {
       const after = claimed.sync_position;
       // A Scenario from before automatic sync has no position, so it is rebased once to find out.
       if (after !== null && BigInt(latest) <= BigInt(after)) return;
-      if (after !== null && !(await this.stagedTouched(owner, id, after, latest))) { await record('current', null, latest); return; }
-      const model = await metadata.active();
+      const pinned = await metadata.get(claimed.release);
+      if (after !== null && !(await this.stagedTouched(owner, id, pinned.projection, after, latest))) { await record('current', null, latest); return; }
+      const model = await metadata.active(pinned.document.id);
       if (model.release !== claimed.release) { await record('conflict', 'Scenario publication changed; create a new scenario'); return; }
       try {
         await this.rebase(await Access.load(this.db, claimed.principal), model, id, Number(claimed.revision));
@@ -1012,16 +1013,16 @@ export class Scenarios<Memory = unknown> {
     return true;
   }
   /** Whether live commits after `after` through `through` touched the Scenario's staged objects or staged links' ends. */
-  private async stagedTouched(owner: string, id: string, after: string, through: string) {
+  private async stagedTouched(owner: string, id: string, projection: string, after: string, through: string) {
     const s = this.db.schema;
     const { rows: [row] } = await this.db.query<{ touched: boolean }>(`WITH commits AS (
         SELECT xact FROM ${s}.change_commits WHERE owner=$1 AND commit_seq>$2::bigint AND commit_seq<=$3::bigint)
-      SELECT EXISTS (SELECT 1 FROM commits c JOIN ${s}.edit_history h ON h.xact=c.xact AND h.owner=$1
+      SELECT EXISTS (SELECT 1 FROM commits c JOIN ${s}.edit_history h ON h.xact=c.xact AND h.owner=$1 AND h.projection=$5
           JOIN ${s}.scenario_objects d ON d.scenario_id=$4 AND d.owner=$1 AND d.type=h.type AND d.id=h.id)
-        OR EXISTS (SELECT 1 FROM commits c JOIN ${s}.link_history l ON l.xact=c.xact AND l.owner=$1
+        OR EXISTS (SELECT 1 FROM commits c JOIN ${s}.link_history l ON l.xact=c.xact AND l.owner=$1 AND l.projection=$5
           JOIN ${s}.scenario_links d ON d.scenario_id=$4 AND d.owner=$1 AND d.type=l.type
             AND ((d.from_type,d.from_id)=(l.from_type,l.from_id) OR (d.to_type,d.to_id)=(l.to_type,l.to_id))) AS touched`,
-      [owner, after, through, id]);
+      [owner, after, through, id, projection]);
     return Boolean(row?.touched);
   }
   async rebase(access: Access, model: PublishedOntology, id: string, revision: number) {
