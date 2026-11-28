@@ -135,6 +135,30 @@ export class Access {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
     const access = new Access(db, principal); await access.refresh(client); return access;
   }
+  /** A shared transaction can load one current permission snapshot per identical principal.
+   * Recorded dependencies and model clearance remain on each request's Access instance. */
+  static async refreshGroup(requests: readonly Access[], client: Sql) {
+    const snapshots = new Map<string, Access>();
+    for (const access of new Set(requests)) {
+      const key = digest(access.principal);
+      const previous = snapshots.get(key);
+      if (!previous) {
+        await access.refresh(client);
+        snapshots.set(key, access);
+        continue;
+      }
+      if (access.db !== previous.db) throw new Error('Cannot share permission snapshots across databases');
+      access.grants = previous.grants;
+      access.properties = previous.properties;
+      access.policies = previous.policies;
+      access.security = previous.security;
+      access.securityDigest = previous.securityDigest;
+      access.checkRequired();
+    }
+  }
+  private checkRequired() {
+    for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
+  }
   async refresh(client?: Sql) {
     const grantSubject = this.principal.memberAccess
       ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
@@ -163,7 +187,7 @@ export class Access {
     const memberships = result.rows[0]!.memberships as {kind:string;name:string}[];
     this.security = { subject: this.principal.owner, groups: memberships.filter(m=>m.kind==='group').map(m=>m.name).sort(), markings: memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort() };
     this.securityDigest = digest({ policies: [...this.policies].sort(), security: this.security });
-    for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
+    this.checkRequired();
   }
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
     if (security && security !== this.securityDigest) return false;

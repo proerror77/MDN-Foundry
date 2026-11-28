@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import type { ObjectRef } from '../ontology/schema.js';
+import type { Access } from './access.js';
 import type { Sql } from './database.js';
 
 export type PriorEdits = Map<string, { digest: string; result: ObjectRef }>;
 export type HotEdit = {
   requestId: string;
+  access: Access;
   signal: AbortSignal;
   fields: string[];
   revision: number;
