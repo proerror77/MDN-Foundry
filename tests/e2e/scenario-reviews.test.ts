@@ -1,3 +1,7 @@
+import { once } from 'node:events';
+import { createHostApp } from '../../apps/gateway/host.js';
+import { readConfig } from '../../packages/core/config.js';
+import { OntologyClient } from '../../packages/sdk/client.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { scenarioReviewActions } from '../../packages/ontology/scenario-definition.js';
@@ -114,10 +118,24 @@ test('reciprocal reviewer approvals acquire owner locks consistently', async () 
   } finally { await f.close(); }
 });
 
-test('approval and the exact owner-authorized merge commit or roll back together', async () => {
+test('approval and the exact owner-authorized merge commit or roll back together', async t => {
   const f = await fixture(reviewedRecordDefinition());
   try {
     const { db,model,capabilities } = f, actions = capabilities.actions;
+    const config = readConfig({ DATABASE_URL:process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE:'development', EIGOS_DEV_TOKEN:'x'.repeat(40) });
+    const gateway = createHostApp(config,db,capabilities,model.document.id,async token=>{
+      if (token==='owner-token') return principal;
+      if (token==='reviewer-token') return reviewer;
+      throw new Error('Unknown test identity');
+    });
+    const server = gateway.app.listen(0,'127.0.0.1');
+    t.after(() => new Promise<void>((done,reject)=>server.close(error=>error?reject(error):done())));
+    await once(server,'listening');
+    const address = server.address();
+    assert(address && typeof address!=='string');
+    const baseUrl = 'http://127.0.0.1:'+address.port;
+    const ownerSdk = new OntologyClient({baseUrl,token:'owner-token',ontology:model.document.id});
+    const reviewerSdk = new OntologyClient({baseUrl,token:'reviewer-token',ontology:model.document.id});
     const grants = businessGrants(model);
     await setGrants(db,reviewer.owner,grants);
     const owner = () => Access.load(db,principal), approver = () => Access.load(db,reviewer);
@@ -136,12 +154,12 @@ test('approval and the exact owner-authorized merge commit or roll back together
     const submit = {id:draft.id,revision:ordinary.revision,reviewers:[reviewer.owner],merge};
     await assert.rejects(actions.apply(await owner(),model,scenarioReviewActions.submitForMerge,
       {...submit,merge:{...merge,input:{...merge.input,revision:0}}},'wrong-authorization'),/revision|greater than/i);
-    await actions.apply(await owner(),model,scenarioReviewActions.submitForMerge,submit,'bound-invite');
+    await ownerSdk.scenario(draft.id).submitForMerge(ordinary.revision,submit.reviewers,merge,'bound-invite');
     const reviewed = review(await scenarios.inspectReview(await approver(),model,draft.id));
     const live = new Objects(db,model,await owner());
     const withoutMerge = grants.filter(g=>!(g.resource==='ScenarioFixture/action/MergeReviewedTestRecord' && g.permission==='apply_action'));
     await setGrants(db,principal.owner,withoutMerge);
-    const approve = async () => actions.apply(await approver(),model,scenarioReviewActions.approveAndMerge,reviewed,'atomic-approved');
+    const approve = () => reviewerSdk.scenario(draft.id).approveAndMerge(reviewed.revision,reviewed.snapshot,'atomic-approved');
     await assert.rejects(approve(),/Permission|unavailable/);
     assert.equal(await state(),'open');
     await assert.rejects(live.read(ref),/unavailable/);
