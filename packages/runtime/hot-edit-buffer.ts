@@ -25,7 +25,7 @@ export class HotEditBuffer {
   private snapshotBytes = 0;
   private current: Version;
   private constructor(private readonly db:Database, private readonly client:Sql, private readonly model:PublishedOntology,
-    private readonly owner:string, private readonly ref:ObjectRef, private readonly original:Version) {
+    private readonly owner:string, private readonly ref:ObjectRef, private original:Version) {
     this.current=original;
   }
 
@@ -43,7 +43,7 @@ export class HotEditBuffer {
     active.set(client,buffer);
     try {
       const result=await work();
-      await db.withObjectAccess(()=>buffer.flush());
+      await buffer.flushChanges();
       return result;
     } finally { active.delete(client); }
   }
@@ -62,6 +62,10 @@ export class HotEditBuffer {
     if (this.edits.length!==this.steps.length+1) throw new Conflict('Retry with the ordinary Action transaction');
     this.steps.push({...this.edits[this.steps.length]!,request,action,fingerprint,result,actor,task,objects,links});
   }
+  async flushChanges() {
+    await this.db.withObjectAccess(()=>this.flush());
+  }
+
   private async flush() {
     if (!this.steps.length) return;
     if (this.edits.length!==this.steps.length) throw new Conflict('Missing edit receipt');
@@ -89,5 +93,9 @@ export class HotEditBuffer {
       INSERT INTO ${s}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,actor,action,request_id,task_id,executor_kind,executor_id)
         SELECT $1,$2,$3,$4,$5,'edit',item->'before',item->'after',$2,item->>'action',item->>'request',item->>'task',item#>>'{actor,kind}',item#>>'{actor,id}'
         FROM rows ORDER BY ord`,[...base,this.model.release,packed],this.client);
+    this.original=this.current;
+    this.edits.length=0;
+    this.steps.length=0;
+    this.snapshotBytes=0;
   }
 }
