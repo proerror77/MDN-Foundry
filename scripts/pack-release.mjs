@@ -9,6 +9,7 @@ mkdirSync('dist/engine/deployment', {recursive:true});
 for (const file of ['deploy.mjs','eigos-ssh','eigos-rollout','config.example.json']) {
   cpSync('deployment/'+file, 'dist/engine/deployment/'+file);
 }
+cpSync('deployment/kubernetes','dist/engine/deployment/kubernetes',{recursive:true});
 cpSync('docs/deployment.md','dist/engine/deployment/README.md');
 const artifacts = {};
 for(const cwd of ['dist/engine','dist/foundry-sdk']){
