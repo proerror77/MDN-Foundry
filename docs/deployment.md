@@ -11,6 +11,7 @@ From Foundry source or the packaged engine use:
 ```sh
 node deployment/deploy.mjs plan config.json dev /registry/eigos-vm-linux-x64.tar.gz "$SHA256"
 node deployment/deploy.mjs apply config.json "$PLAN_ID"
+node deployment/deploy.mjs events config.json "$PLAN_ID"
 node deployment/deploy.mjs history config.json
 ```
 

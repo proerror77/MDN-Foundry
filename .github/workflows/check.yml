@@ -22,4 +22,4 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check && npm run build && npm test && npm run pack:release
       - run: node --test deployment/deploy.test.mjs
-      - run: sudo bash deployment/systemd-test.sh
+      - run: sudo bash deployment/systemd-test.sh "$(command -v node)" "$(command -v npm)"
