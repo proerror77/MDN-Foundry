@@ -17,30 +17,30 @@ export type HotEdit = {
 type Pending = HotEdit & { resolve(value: ObjectRef): void; reject(error: unknown): void; begin(): void };
 type Batch = (items: readonly HotEdit[]) => Promise<ObjectRef[]>;
 
-/** One in-flight cold edit. Concurrent edits of its object queue up for one bounded commit. */
+/** Let synchronous arrivals share the next event-loop turn, then drain bounded commits by object. */
 export class HotEdits {
   private readonly lanes = new Map<string, Pending[]>();
 
   submit(key: string, edit: HotEdit, batch: Batch): Promise<ObjectRef> {
-    const current = this.lanes.get(key);
-    if (current) {
-      const context = AsyncLocalStorage.snapshot();
-      return new Promise((resolve, reject) => {
-        edit.signal.throwIfAborted();
-        const abort = () => {
-          const index = current.indexOf(item);
-          if (index >= 0) current.splice(index,1);
-          reject(edit.signal.reason);
-        };
-        const item: Pending = { ...edit, resolve, reject, verify: client => context(edit.verify, client), run: (client, prior) => context(edit.run, client, prior),
-          begin: () => edit.signal.removeEventListener('abort',abort) };
-        current.push(item);
-        edit.signal.addEventListener('abort',abort,{once:true});
-      });
+    const existing = this.lanes.get(key), lane = existing ?? [];
+    const context = AsyncLocalStorage.snapshot();
+    const result = new Promise<ObjectRef>((resolve, reject) => {
+      edit.signal.throwIfAborted();
+      const abort = () => {
+        const index = lane.indexOf(item);
+        if (index >= 0) lane.splice(index,1);
+        reject(edit.signal.reason);
+      };
+      const item: Pending = { ...edit, resolve, reject, verify: client => context(edit.verify,client),
+        run: (client, prior) => context(edit.run,client,prior), begin: () => edit.signal.removeEventListener('abort',abort) };
+      lane.push(item);
+      edit.signal.addEventListener('abort',abort,{once:true});
+    });
+    if (!existing && lane.length) {
+      this.lanes.set(key,lane);
+      setImmediate(() => { void this.drain(key,lane,batch); });
     }
-    const lane: Pending[] = [];
-    this.lanes.set(key, lane);
-    return edit.run().finally(() => { void this.drain(key, lane, batch); });
+    return result;
   }
 
   private async drain(key: string, lane: Pending[], batch: Batch) {

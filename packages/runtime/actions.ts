@@ -226,6 +226,13 @@ export class Actions {
         scenarioEdits: model.scenario ? [] as ScenarioMutation[] : undefined };
       const objects = model.scenario ? new Objects(this.db, model, access, client,change) : new JournalObjects(this.db,model,access,client,change);
       await objects.lockWrites();
+      // Independent engines use the same lock. Taking write mode before reading the single target
+      // avoids two cold writers both trying to upgrade a shared lock.
+      const directEdit = action.rules?.length === 1 ? action.rules[0] : undefined;
+      if (!hotPrior && this.db.objectScoped(client) && directEdit?.op === 'editObject') {
+        const target = objectRefSchema.parse(evaluate(directEdit.object,input));
+        await this.db.lockObjects(client,[this.db.lockKey('object',model.projection,principal.owner,target.type,target.id)],'exclusive');
+      }
       const previous = hotPrior ? hotPrior.get(requestId) : (await priorResult(client)).rows[0];
       if (previous) {
         if (previous.digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
