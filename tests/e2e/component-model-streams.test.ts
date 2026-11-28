@@ -128,6 +128,12 @@ test('a published component streams authorized model chunks to the PA before com
     await setModelClearance(f.db,{owner:principal.owner,provider:'Synthetic',model:'fixture-v1',active:false,clearance:{sensitivity:'INTERNAL',compartments:[]}});
     releaseSecond();
     await assert.rejects(revoked.next(),/stream failed/i);
+    const interrupted = async () => (await reporter.list(access,model,functionInvocationsQuery.parse({function:'ModelWriter'})))
+      .items.find(item=>item.status==='failed' && item.modelUsage?.length);
+    let partial=await interrupted();
+    const cutoff=Date.now()+3000;
+    while (!partial && Date.now()<cutoff) {await delay(20);partial=await interrupted();}
+    assert.deepEqual(partial?.modelUsage,[{alias:'Writer',provider:'Synthetic',model:'fixture-v1',calls:1,reportedCalls:0,inputTokens:7,outputTokens:1}]);
     assert.equal(calls.length,2);
     const otherInput={ontology:{op:'generate',args:['Undeclared',[{role:'user',content:'synthetic input'}]]}};
     await assert.rejects(client.evaluateStream('ModelWriter',otherInput).next());

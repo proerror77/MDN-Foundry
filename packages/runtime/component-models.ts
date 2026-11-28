@@ -60,7 +60,10 @@ export class ComponentModels {
       });
     let reported: z.output<typeof usage> | undefined;
     for await (const data of sseData(response,4<<20)) {
-      if (data==='[DONE]') return;
+      if (data === '[DONE]') {
+        if (reported && measurement) measurement.reportedCalls++;
+        return;
+      }
       let raw: unknown;
       try { raw = JSON.parse(data); } catch { throw new ServiceUnavailable('The model returned a malformed event'); }
       const parsed = event.safeParse(raw);
@@ -70,7 +73,6 @@ export class ComponentModels {
         if (reported && (frame.usage.prompt_tokens < reported.prompt_tokens || frame.usage.completion_tokens < reported.completion_tokens))
           throw new ServiceUnavailable('The model returned inconsistent usage');
         if (measurement) {
-          if (!reported) measurement.reportedCalls++;
           measurement.inputTokens+=frame.usage.prompt_tokens-(reported?.prompt_tokens ?? 0);
           measurement.outputTokens+=frame.usage.completion_tokens-(reported?.completion_tokens ?? 0);
         }
