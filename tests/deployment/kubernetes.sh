@@ -43,6 +43,8 @@ mkdir fixture
 cat >fixture/install.mjs <<'JS'
 import {cpSync,mkdirSync,writeFileSync} from 'node:fs';
 const d=process.argv[2];
+// The EIGOS installer renames a private mkdtemp directory into place.
+mkdirSync(d,{mode:0o700});
 mkdirSync(d+'/apps',{recursive:true});
 cpSync(new URL('./app.cjs',import.meta.url),d+'/apps/eigos-vm.js');
 writeFileSync(d+'/package.json','{"name":"fixture","version":"1.0.0"}');
