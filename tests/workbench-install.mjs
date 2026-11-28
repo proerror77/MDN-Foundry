@@ -117,6 +117,15 @@ try {
   await press(review,'激活已审核发布');
   const result=await (await activation).json();assert.equal(result.state,'merged');
   await review.locator('#definition-status[data-release="'+result.release+'"]').waitFor();
+  await review.locator('#editor').getByRole('button',{name:'关闭'}).click();
+  await review.getByRole('cell',{name:'serialNumber',exact:true}).waitFor();
+  const propertyDialog = review.locator('#editor');
+  await review.getByRole('row').filter({has:review.getByRole('cell',{name:'serialNumber',exact:true})}).getByRole('button',{name:'编辑'}).click();
+  await propertyDialog.locator('textarea').fill(JSON.stringify({type:'string',pattern:'^[A-Z]+$',maxLength:30}));
+  await press(review,'应用到草稿');
+  await review.getByRole('row').filter({has:review.getByRole('cell',{name:'serialNumber',exact:true})}).getByRole('button',{name:'编辑'}).click();
+  assert.deepEqual(JSON.parse(await propertyDialog.locator('textarea').inputValue()),{type:'string',pattern:'^[A-Z]+$',maxLength:30});
+  await press(review,'应用到草稿');
   await stop();
   const installation=JSON.parse(await readFile(env.EIGOS_SOLUTION_MANIFEST,'utf8'));
   await writeFile(env.EIGOS_SOLUTION_MANIFEST,JSON.stringify({...installation,allowReviewedDefinitions:false}));

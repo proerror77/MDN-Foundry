@@ -912,6 +912,7 @@ async function renderFunctionInvocations() {
 
 async function renderModel() {
   state.raw ??= await service('raw_definition');
+  const baseRelease = state.membership.release;
   const draft = structuredClone(state.raw),
     selected = { group: 'objectTypes', index: 0 };
   const groups = [
@@ -942,7 +943,7 @@ async function renderModel() {
             const branch = await service('create_branch', {
               ontology: state.ontology,
               name: name.value,
-              baseRelease: state.membership.release,
+              baseRelease,
               body: { ...draft, version: version.value.trim() },
             });
             $('#editor').close();
@@ -1261,6 +1262,7 @@ function editProperty(owner, name, property, done) {
             ? 'derived'
             : (property.schema?.type ?? 'string'),
   );
+  const originalType = type.value;
   const required = element('input', { type: 'checkbox' });
   required.checked = property.required;
   const reference = element('input', {
@@ -1284,19 +1286,22 @@ function editProperty(owner, name, property, done) {
       button(
         '应用到草稿',
         () => {
-          const updated = { description: description.value, required: required.checked };
+          const updated = { ...property, description: description.value, required: required.checked };
+          if (type.value !== originalType) {
+            for (const field of ['sharedProperty', 'valueType', 'struct', 'derived', 'schema']) delete updated[field];
+          }
           if (type.value === 'shared') updated.sharedProperty = reference.value;
           else if (type.value === 'value')
             updated.valueType = { name: reference.value, version: version.value };
-          else if (type.value === 'struct') updated.struct = { type: reference.value };
+          else if (type.value === 'struct') updated.struct = { ...updated.struct, type: reference.value };
           else if (type.value === 'derived') {
             updated.derived = JSON.parse(advanced.value);
-            updated.schema = property.schema ?? { type: 'number' };
+            updated.schema ??= { type: 'number' };
             updated.required = false;
-          } else
-            updated.schema = ['array', 'object'].includes(type.value)
-              ? JSON.parse(advanced.value)
-              : { type: type.value };
+          } else if (type.value === originalType || ['array', 'object'].includes(type.value)) {
+            updated.schema = JSON.parse(advanced.value);
+            if (type.value !== originalType) updated.schema.type = type.value;
+          } else updated.schema = { type: type.value };
           if (name && name !== key.value) delete owner.properties[name];
           owner.properties[key.value] = updated;
           $('#editor').close();
@@ -1363,6 +1368,7 @@ async function proposalDialog(branch) {
           state.raw = null;
           state.membership = await service('workbench_access');
           displayPublication(state.membership);
+          if (state.page === 'model') await renderModel();
         },
         'primary',
       ),
