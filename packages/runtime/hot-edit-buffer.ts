@@ -79,20 +79,24 @@ export class HotEditBuffer {
         INSERT INTO ${s}.source_values(projection,owner,type,id,source,properties,observed_at)
         SELECT $1,$2,$3,$4,'__legacy__',$5,'-infinity'::timestamptz WHERE NOT EXISTS (
           SELECT 1 FROM ${s}.source_values WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4)
+          AND NOT EXISTS (
+          SELECT 1 FROM ${s}.object_edits WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND created=true)
         ON CONFLICT DO NOTHING)
       INSERT INTO ${s}.object_edits AS prior(projection,owner,type,id,overrides,deleted,created)
       SELECT $1,$2,$3,$4,coalesce(jsonb_object_agg(key,value||jsonb_build_object('at',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))),'{}'),false,false FROM jsonb_each($6::jsonb)
       ON CONFLICT(projection,owner,type,id) DO UPDATE SET overrides=prior.overrides||excluded.overrides,deleted=false`,
       [...base,this.original.properties,JSON.stringify(overrides)],this.client);
+    const bitemporal = Boolean(this.model.object(this.ref.type).bitemporal);
     const packed=JSON.stringify(this.steps);
     await this.db.query(`WITH rows AS MATERIALIZED (SELECT item,ord FROM jsonb_array_elements($6::jsonb) WITH ORDINALITY AS changes(item,ord)),
       receipts AS (INSERT INTO ${s}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id)
         SELECT $2,item->>'request',item->>'fingerprint',item->>'action',$5,item->'result',item#>>'{actor,kind}',item#>>'{actor,id}',(item->>'task')::uuid FROM rows),
       journals AS (INSERT INTO ${s}.action_changes(owner,request_id,release,action,result,objects,links)
         SELECT $2,item->>'request',$5,item->>'action',item->'result',item->'objects',item->'links' FROM rows)
-      INSERT INTO ${s}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,actor,action,request_id,task_id,executor_kind,executor_id)
-        SELECT $1,$2,$3,$4,$5,'edit',item->'before',item->'after',$2,item->>'action',item->>'request',item->>'task',item#>>'{actor,kind}',item#>>'{actor,id}'
-        FROM rows ORDER BY ord`,[...base,this.model.release,packed],this.client);
+      INSERT INTO ${s}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
+        SELECT $1,$2,$3,$4,$5,'edit',item->'before',item->'after',$2,item->>'action',item->>'request',item->>'task',item#>>'{actor,kind}',item#>>'{actor,id}',
+          CASE WHEN $7::boolean THEN clock_timestamp() ELSE NULL END
+        FROM rows ORDER BY ord`,[...base,this.model.release,packed,bitemporal],this.client);
     this.original=this.current;
     this.edits.length=0;
     this.steps.length=0;

@@ -269,6 +269,30 @@ function computeWindows(
 export class TimeSeriesSync {
   constructor(private readonly db: Database) {}
 
+  private async projectionLineage(model: PublishedOntology, client?: import('./database.js').Sql): Promise<string[]> {
+    const { rows } = await this.db.query<{ projection: string }>(
+      `WITH RECURSIVE lineage(digest, projection, prepared_from, depth) AS (
+         SELECT digest, projection, prepared_from, 0
+         FROM ${this.db.schema}.releases WHERE digest=$1
+         UNION ALL
+         SELECT r.digest, r.projection, r.prepared_from, l.depth + 1
+         FROM ${this.db.schema}.releases r JOIN lineage l ON r.digest=l.prepared_from
+         WHERE l.depth < 1024
+       )
+       SELECT projection FROM (
+         SELECT projection, min(depth) AS first_depth
+         FROM lineage
+         WHERE projection IS NOT NULL
+         GROUP BY projection
+       ) ordered
+       ORDER BY first_depth ASC`,
+      [model.release],
+      client,
+    );
+    const list = rows.map(r => r.projection);
+    return list.includes(model.projection) ? list : [model.projection, ...list];
+  }
+
   async ingest(access: Access, model: PublishedOntology, raw: unknown) {
     if (model.scenario) throw new Conflict('Time series ingestion requires a live publication');
     const input = ingestTimeSeriesSchema.parse(raw);
@@ -291,15 +315,30 @@ export class TimeSeriesSync {
     return this.db.withOwner(access.principal.owner, () =>
       this.db.transaction(async client => {
         await this.db.setOwner(client, access.principal.owner);
+        // Scope under shared publication lock so concurrent Ontology activation never orphans an in-flight batch.
+        await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [
+          this.db.lockKey('publication', model.document.id),
+        ], client);
+        const activeRelease = (
+          await this.db.query<{ release: string }>(
+            `SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`,
+            [model.document.id],
+            client,
+          )
+        ).rows[0]?.release;
+        if (activeRelease !== model.release) {
+          throw new Conflict('Time series ingestion requires the current active publication');
+        }
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
-          this.db.lockKey('time-series-crs', access.principal.owner, model.projection, input.sync, input.seriesId),
+          this.db.lockKey('time-series-crs', access.principal.owner, model.document.id, input.sync, input.seriesId),
         ], client);
         if (incomingCrs) {
+          const projections = await this.projectionLineage(model, client);
           const priorCrs = (
             await this.db.query<{ crs: string }>(
               `SELECT crs FROM ${this.db.schema}.time_series_points
-                WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4 AND crs IS NOT NULL LIMIT 1`,
-              [access.principal.owner, model.projection, input.sync, input.seriesId],
+                WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4 AND crs IS NOT NULL LIMIT 1`,
+              [access.principal.owner, projections, input.sync, input.seriesId],
               client,
             )
           ).rows[0]?.crs;
@@ -366,47 +405,99 @@ export class TimeSeriesSync {
       assertSameCrs(seriesCrs, input.spatialFilter.crs, input.property);
     }
 
+    const txClient = objects instanceof Objects && objects.client !== this.db.pool ? objects.client : undefined;
+    const projections = await this.projectionLineage(model, txClient);
+
     // Prefer Rust DataFusion kernel (Protocol >= 4) when available and owner isolation allows kernel reads!
     if (kernel && this.db.readsAsOwner(access.principal.owner) && (await kernel.supports(4))) {
-      const kernelRes = await kernel.queryTimeSeries({
-        owner: access.principal.owner,
-        projection: model.projection,
-        sync,
-        seriesId,
-        from: input.from,
-        to: input.to,
-        limit: input.limit,
-        window: input.window,
-        interpolation: input.interpolation,
-        spatialFilter: input.spatialFilter,
-      });
-      if (kernelRes) {
-        return {
+      let canUseKernel = projections.length === 1 || (await kernel.supports(5));
+      if (!canUseKernel) {
+        const hasAncestorPoints = await (txClient
+          ? this.db.query(
+              `SELECT 1 FROM ${this.db.schema}.time_series_points WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4 LIMIT 1`,
+              [access.principal.owner, projections.slice(1), sync, seriesId],
+              txClient,
+            )
+          : this.db.withOwner(access.principal.owner, () =>
+              this.db.query(
+                `SELECT 1 FROM ${this.db.schema}.time_series_points WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4 LIMIT 1`,
+                [access.principal.owner, projections.slice(1), sync, seriesId],
+              ),
+            ));
+        canUseKernel = !hasAncestorPoints.rowCount;
+      }
+      if (canUseKernel) {
+        const kernelRes = await kernel.queryTimeSeries({
+          owner: access.principal.owner,
+          projection: model.projection,
+          ...(projections.length > 1 ? { projections } : {}),
           sync,
           seriesId,
-          ...(seriesCrs ? { crs: seriesCrs } : {}),
-          engine: 'datafusion',
-          ...(kernelRes.points ? { points: kernelRes.points } : {}),
-          ...(kernelRes.buckets ? { buckets: kernelRes.buckets } : {}),
-        };
+          from: input.from,
+          to: input.to,
+          limit: input.limit,
+          window: input.window,
+          interpolation: input.interpolation,
+          spatialFilter: input.spatialFilter,
+        });
+        if (kernelRes) {
+          return {
+            sync,
+            seriesId,
+            ...(seriesCrs ? { crs: seriesCrs } : {}),
+            engine: 'datafusion',
+            ...(kernelRes.points ? { points: kernelRes.points } : {}),
+            ...(kernelRes.buckets ? { buckets: kernelRes.buckets } : {}),
+          };
+        }
       }
     }
 
-    // Exact PostgreSQL + TypeScript reference fallback.
+    // Exact PostgreSQL + TypeScript reference fallback across release/projection lineage.
     // Reuse active transaction client when inside an edit/Scenario tx; otherwise enter `withOwner` for RLS!
-    const txClient = objects instanceof Objects && objects.client !== this.db.pool ? objects.client : undefined;
     const runFallback = async () => {
-      const clauses = ['owner=$1', 'projection=$2', 'sync=$3', 'series_id=$4'];
-      const values: unknown[] = [access.principal.owner, model.projection, sync, seriesId];
-      if (input.from) {
-        values.push(input.from);
-        clauses.push(`ts>=$${values.length}::timestamptz`);
+      let sql: string;
+      let values: unknown[];
+      if (projections.length === 1) {
+        const clauses = ['owner=$1', 'projection=$2', 'sync=$3', 'series_id=$4'];
+        values = [access.principal.owner, projections[0]!, sync, seriesId];
+        if (input.from) {
+          values.push(input.from);
+          clauses.push(`ts>=$${values.length}::timestamptz`);
+        }
+        if (input.to) {
+          values.push(input.to);
+          clauses.push(`ts<$${values.length}::timestamptz`);
+        }
+        values.push(input.limit);
+        sql = `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at
+          FROM ${this.db.schema}.time_series_points
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY ts ASC LIMIT $${values.length}`;
+      } else {
+        const rangeClauses: string[] = [];
+        values = [access.principal.owner, projections, sync, seriesId];
+        if (input.from) {
+          values.push(input.from);
+          rangeClauses.push(`t.ts>=$${values.length}::timestamptz`);
+        }
+        if (input.to) {
+          values.push(input.to);
+          rangeClauses.push(`t.ts<$${values.length}::timestamptz`);
+        }
+        values.push(input.limit);
+        const extraWhere = rangeClauses.length ? `WHERE ${rangeClauses.join(' AND ')}` : '';
+        sql = `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at FROM (
+            SELECT DISTINCT ON (t.ts)
+              t.ts,t.value_num,t.value_str,t.lat,t.lng,t.altitude,t.speed,t.crs,t.observed_at
+            FROM unnest($2::text[]) WITH ORDINALITY AS p(proj, ord)
+            JOIN ${this.db.schema}.time_series_points t
+              ON t.owner=$1 AND t.projection=p.proj AND t.sync=$3 AND t.series_id=$4
+            ${extraWhere}
+            ORDER BY t.ts ASC, p.ord ASC
+          ) merged
+          ORDER BY ts ASC LIMIT $${values.length}`;
       }
-      if (input.to) {
-        values.push(input.to);
-        clauses.push(`ts<$${values.length}::timestamptz`);
-      }
-      values.push(input.limit);
       const { rows } = await this.db.query<{
         ts: Date;
         value_num: number | null;
@@ -417,14 +508,7 @@ export class TimeSeriesSync {
         speed: number | null;
         crs: Crs | null;
         observed_at: Date;
-      }>(
-        `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at
-          FROM ${this.db.schema}.time_series_points
-          WHERE ${clauses.join(' AND ')}
-          ORDER BY ts ASC LIMIT $${values.length}`,
-        values,
-        txClient,
-      );
+      }>(sql, values, txClient);
       let points: TimeSeriesPoint[] = rows.map(r => ({
         ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
         ...(r.value_num !== null ? { value: Number(r.value_num) } : {}),

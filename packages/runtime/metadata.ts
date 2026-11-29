@@ -1,19 +1,39 @@
 import { checkPendingReservationContracts } from './resource-reservations.js';
 import { requireReleaseEvaluation, type ReleaseCheck } from './release-evaluation.js';
 import { versionProblem } from '../ontology/function-versions.js';
-import { copyEditState } from './edit-history.js';
-import { copySemanticIndexes, semanticFingerprint } from './semantic-publication.js';
+import { actionParametersCompatible } from '../ontology/action-compatibility.js';
+import { schemaSubset } from '../ontology/schema-compatibility.js';
+import {
+  copyEditState,
+  resolveObjectState,
+  type EditState,
+  type ResolvedSourcePolicy,
+  type SourceBaseline,
+} from './edit-history.js';
+import {
+  copySemanticIndexes,
+  moveSemanticIndexesInPlace,
+  semanticFingerprint,
+  syncSemanticIndexesIncremental,
+  validateSemanticIndexes,
+} from './semantic-publication.js';
 import { migrateProjectionState } from './projection-migration.js';
 import { checkSavedObjectSets } from './object-set-compatibility.js';
+import { checkWorkflowDependencies } from './workflow-compatibility.js';
+import { webhookApprovalCapability } from './action-webhooks.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { digest, Conflict, NotFound } from '../core/identity.js';
 import { Ontology, validator } from '../ontology/model.js';
-import type { ObjectRef } from '../ontology/schema.js';
+import type { FunctionDependencies, ObjectRef } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import { Access } from './access.js';
 import { machineryStateContract } from './machinery-state.js';
 
-export interface BindingManifest { functions: Record<string, string>; sources: Record<string, string>; webhooks?: Record<string, string> }
+export interface BindingManifest {
+  functions: Record<string, string>;
+  sources: Record<string, string>;
+  webhooks?: Record<string, string>;
+}
 export interface Bindings {
   describe(model: Ontology): BindingManifest;
   /** Checks what `describe` cannot check offline, such as the components of component Functions, before a release is prepared. */
@@ -22,12 +42,23 @@ export interface Bindings {
 }
 const compiledReleases = new WeakMap<PublishedOntology, PublishedOntology>();
 export class PublishedOntology extends Ontology {
-  constructor(body: unknown, readonly release: string, readonly projection: string, readonly runtimeId: string, readonly bindings: BindingManifest, readonly scenario?: string, readonly evaluation?: {base:string;client:Sql}) { super(body,{published:true}); }
+  constructor(
+    body: unknown,
+    readonly release: string,
+    readonly projection: string,
+    readonly runtimeId: string,
+    readonly bindings: BindingManifest,
+    readonly scenario?: string,
+    readonly evaluation?: { base: string; client: Sql },
+  ) {
+    super(body, { published: true });
+  }
   /** The same compiled release seen through a Scenario or a candidate evaluation, without compiling it again. */
   scoped(scenario: string | undefined, evaluation: PublishedOntology['evaluation']): PublishedOntology {
     const compiled = compiledReleases.get(this) ?? this;
     const view = Object.create(compiled, {
-      scenario: { value: scenario, enumerable: true }, evaluation: { value: evaluation, enumerable: true },
+      scenario: { value: scenario, enumerable: true },
+      evaluation: { value: evaluation, enumerable: true },
     }) as PublishedOntology;
     compiledReleases.set(view, compiled);
     return view;
@@ -35,8 +66,198 @@ export class PublishedOntology extends Ontology {
 }
 export type ProjectionTransform = (ref: ObjectRef, properties: Record<string, unknown>) => Record<string, unknown>;
 
+export interface PrepareOptions {
+  /** Force staging into an isolated candidate projection even when schema changes are additive. */
+  stageCandidate?: boolean;
+  /** Optional explicit list of ObjectType API names affected by `transform` (untouched types bulk-copy in SQL). */
+  affectedTypes?: readonly string[];
+  /** Optional PostgreSQL role with catalog/BYPASSRLS privileges to assume via `SET LOCAL ROLE` inside tx. */
+  catalogRole?: string;
+}
+
+export interface PruneProjectionsResult {
+  prunedProjections: string[];
+  objectsDeleted: number;
+  linksDeleted: number;
+}
+
+const TRANSFORM_REGISTRY_KEY = Symbol.for('mdn.foundry.projectionTransforms');
+const globalTransforms: Map<string, ProjectionTransform> =
+  ((globalThis as Record<symbol, unknown>)[TRANSFORM_REGISTRY_KEY] as Map<string, ProjectionTransform> | undefined) ??
+  (((globalThis as Record<symbol, unknown>)[TRANSFORM_REGISTRY_KEY] = new Map<string, ProjectionTransform>()) as Map<
+    string,
+    ProjectionTransform
+  >);
+export function getRegisteredTransform(transformId: string | null | undefined): ProjectionTransform | undefined {
+  return transformId ? globalTransforms.get(transformId) : undefined;
+}
+
 const DEFAULT_FINGERPRINT_PAGE_SIZE = 1000;
 const DEFAULT_PROJECTION_COPY_PAGE_SIZE = 500;
+
+interface CatalogRlsState {
+  restricted: boolean;
+  currentOwner: string | null;
+}
+
+async function inspectCatalogRls(db: Database, client: Sql, catalogRole?: string): Promise<CatalogRlsState> {
+  const role = catalogRole ?? process.env.EIGOS_CATALOG_ROLE;
+  if (role && /^[A-Za-z_][A-Za-z0-9_]*$/.test(role) && client !== db.pool && client !== db.queryPool) {
+    const member = (
+      await db.query<{ allowed: boolean }>(`SELECT pg_has_role(current_user, $1, 'MEMBER') AS allowed`, [role], client)
+    ).rows[0]?.allowed;
+    if (member) {
+      await db.query(`SET LOCAL ROLE "${role}"`, [], client);
+    }
+  }
+  const row = (
+    await db.query<{ rls_active: boolean; has_restrictive: boolean; current_owner: string | null }>(
+      `SELECT
+         coalesce(row_security_active(to_regclass($1)), false) AS rls_active,
+         EXISTS (
+           SELECT 1 FROM pg_policy p WHERE p.polrelid = to_regclass($1) AND NOT p.polpermissive
+         ) AS has_restrictive,
+         nullif(current_setting('eigos.owner', true), '') AS current_owner`,
+      [`${db.schema}.objects`],
+      client,
+    )
+  ).rows[0];
+  return {
+    restricted: Boolean(row?.rls_active && row?.has_restrictive),
+    currentOwner: row?.current_owner ?? null,
+  };
+}
+
+async function assertCatalogUnrestricted(db: Database, client: Sql, operation: string, catalogRole?: string) {
+  const rls = await inspectCatalogRls(db, client, catalogRole);
+  if (rls.restricted) {
+    throw new Conflict(
+      `${operation} cannot run under restrictive owner RLS (current owner: ${rls.currentOwner ?? 'NULL'}) without a catalog/admin role; use an in-place compatible release or connect with a catalog/admin database role`,
+    );
+  }
+}
+
+/**
+ * Determines whether `candidate` is a purely additive / compatible schema evolution over `baseline`
+ * that can safely reuse `baseline.projection` in-place with zero row cloning.
+ */
+export function canReuseProjectionInPlace(
+  baseline: PublishedOntology,
+  candidate: Ontology,
+  transform?: ProjectionTransform,
+  forceStage = false,
+): boolean {
+  if (transform || forceStage) return false;
+  for (const [typeName, oldObj] of baseline.objects) {
+    if (typeName === 'OntologyScenario') continue;
+    const nextObj = candidate.objects.get(typeName);
+    if (!nextObj) return false;
+    if (oldObj.primaryKey !== nextObj.primaryKey) return false;
+    for (const [propName, oldProp] of Object.entries(oldObj.properties)) {
+      if (oldProp.derived) continue;
+      const nextProp = nextObj.properties[propName];
+      if (!nextProp || nextProp.derived) return false;
+      if (!oldProp.required && nextProp.required) return false;
+      if (!schemaSubset(oldProp.schema, nextProp.schema)) return false;
+    }
+    for (const [propName, nextProp] of Object.entries(nextObj.properties)) {
+      if (nextProp.derived || Object.hasOwn(oldObj.properties, propName)) continue;
+      if (nextProp.required) return false;
+    }
+  }
+  for (const [linkName, oldLink] of baseline.links) {
+    const nextLink = candidate.links.get(linkName);
+    if (!nextLink) return false;
+    if (oldLink.from.type !== nextLink.from.type || oldLink.to.type !== nextLink.to.type) return false;
+    if (
+      oldLink.from.cardinality !== nextLink.from.cardinality ||
+      oldLink.to.cardinality !== nextLink.to.cardinality
+    ) {
+      return false;
+    }
+  }
+  if (digest(machineryStateContract(baseline)) !== digest(machineryStateContract(candidate))) {
+    return false;
+  }
+  return true;
+}
+
+function isUntouchedObjectType(
+  baseline: PublishedOntology,
+  candidate: Ontology,
+  typeName: string,
+  affectedSet?: ReadonlySet<string>,
+): boolean {
+  if (affectedSet && affectedSet.has(typeName)) return false;
+  const oldObj = baseline.objects.get(typeName);
+  const nextObj = candidate.objects.get(typeName);
+  if (!oldObj || !nextObj || oldObj.primaryKey !== nextObj.primaryKey) return false;
+  for (const [propName, oldProp] of Object.entries(oldObj.properties)) {
+    if (oldProp.derived) continue;
+    const nextProp = nextObj.properties[propName];
+    if (!nextProp || nextProp.derived) return false;
+    if (!oldProp.required && nextProp.required) return false;
+    if (!schemaSubset(oldProp.schema, nextProp.schema)) return false;
+  }
+  for (const [propName, nextProp] of Object.entries(nextObj.properties)) {
+    if (nextProp.derived || Object.hasOwn(oldObj.properties, propName)) continue;
+    if (nextProp.required) return false;
+  }
+  if (
+    digest(machineryStateContract(baseline)[typeName] ?? null) !==
+    digest(machineryStateContract(candidate)[typeName] ?? null)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isActionContinuationCompatible(
+  previous: PublishedOntology,
+  next: PublishedOntology,
+  actionName: string,
+  storedInput?: Record<string, unknown>,
+  readFunction?: string,
+): boolean {
+  if (!previous.actions.has(actionName) || !next.actions.has(actionName)) return false;
+  const oldAction = previous.action(actionName);
+  const newAction = next.action(actionName);
+  const oldProps = (oldAction.parameters.properties as Record<string, unknown> | undefined) ?? {};
+  const identityMapping = Object.fromEntries(Object.keys(oldProps).map(k => [k, k]));
+  if (!actionParametersCompatible(oldAction.parameters, newAction.parameters, identityMapping)) {
+    return false;
+  }
+  if (storedInput !== undefined && !validator(newAction.parameters).safeParse(storedInput).success) {
+    return false;
+  }
+  const execShape = (a: typeof oldAction) => ({
+    objectParameters: a.objectParameters,
+    submissionCriteria: a.submissionCriteria,
+    rules: a.rules,
+    result: a.result,
+    function: a.function,
+    effects: a.effects,
+  });
+  if (digest(execShape(oldAction)) !== digest(execShape(newAction))) return false;
+  const objectTypes: string[] = [];
+  const interfaceTypes: string[] = [];
+  for (const paramType of Object.values(oldAction.objectParameters)) {
+    if (previous.interfaces.has(paramType)) interfaceTypes.push(paramType);
+    else objectTypes.push(paramType);
+  }
+  if (previous.objects.has('ActionConfirmation')) objectTypes.push('ActionConfirmation');
+  const functions = [
+    oldAction.function,
+    ...oldAction.submissionCriteria.map(c => c.function),
+    readFunction,
+  ].filter((fn): fn is string => Boolean(fn));
+  try {
+    checkWorkflowDependencies(previous, next, { objectTypes, interfaceTypes, functions }, new Set());
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function hashOrderedTable(
   db: Database,
@@ -47,13 +268,14 @@ async function hashOrderedTable(
   keyColumns: readonly string[],
   rowExpression: string,
   pageSize = DEFAULT_FINGERPRINT_PAGE_SIZE,
-): Promise<string> {
+): Promise<{ digest: string; count: number }> {
   const hash = createHash('sha256');
-  if (filterValue === null) return hash.digest('hex');
+  if (filterValue === null) return { digest: hash.digest('hex'), count: 0 };
   const limit = Math.max(1, Math.trunc(pageSize));
   const keyList = keyColumns.join(',');
   const cursorParams = keyColumns.map((_, i) => `$${i + 3}`).join(',');
   let cursor: string[] | null = null;
+  let count = 0;
   for (;;) {
     const query: string = cursor
       ? `SELECT ${keyList}, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
@@ -67,6 +289,7 @@ async function hashOrderedTable(
     const params: unknown[] = cursor ? [filterValue, limit, ...cursor] : [filterValue, limit];
     const rows: Record<string, string>[] = (await db.query<Record<string, string>>(query, params, client)).rows;
     if (!rows.length) break;
+    count += rows.length;
     for (const row of rows) {
       hash.update(row.row_hash!);
       hash.update('\n');
@@ -75,45 +298,235 @@ async function hashOrderedTable(
     const last: Record<string, string> = rows.at(-1)!;
     cursor = keyColumns.map((col): string => String(last[col]));
   }
-  return hash.digest('hex');
+  return { digest: hash.digest('hex'), count };
+}
+
+type Override = { value: unknown; at: string };
+type Overrides = Record<string, Override>;
+interface SourceRow extends SourceBaseline {
+  observed_at: Date | number;
+}
+
+async function migrateProjectionIdentities(
+  db: Database,
+  from: string,
+  to: string,
+  model: Ontology,
+  transform: ProjectionTransform,
+  identities: readonly { owner: string; type: string; id: string }[],
+  client: Sql,
+) {
+  for (const identity of identities) {
+    if (!model.objects.has(identity.type) || identity.type === 'OntologyScenario') continue;
+    const ref: ObjectRef = { type: identity.type, id: identity.id };
+    const key = [to, identity.owner, ref.type, ref.id];
+    const fields = model.object(ref.type).properties;
+    const apply = (properties: Record<string, unknown>) => {
+      const value = transform(ref, structuredClone(properties));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Conflict('Projection transformation must return object properties');
+      }
+      return Object.fromEntries(Object.entries(value).filter(([name]) => fields[name]));
+    };
+    const sourceRows = (
+      await db.query(
+        `SELECT source,properties,observed_at FROM ${db.schema}.source_values
+         WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 ORDER BY observed_at,source`,
+        key,
+        client,
+      )
+    ).rows as SourceRow[];
+    const editRow = (
+      await db.query(
+        `SELECT overrides,deleted,created FROM ${db.schema}.object_edits
+         WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
+        key,
+        client,
+      )
+    ).rows[0] as EditState | undefined;
+    const edits: EditState = editRow ?? { overrides: {}, deleted: false, created: false };
+    const target = (
+      await db.query(
+        `SELECT properties FROM ${db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
+        key,
+        client,
+      )
+    ).rows[0]?.properties as Record<string, unknown> | undefined;
+    const sourceObject = (
+      await db.query(
+        `SELECT properties FROM ${db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
+        [from, ...key.slice(1)],
+        client,
+      )
+    ).rows[0]?.properties as Record<string, unknown> | undefined;
+    const policyRow = (
+      await db.query(
+        `SELECT policy,property_policies,source_priorities FROM ${db.schema}.edit_policies WHERE ontology=$1 AND type=$2`,
+        [model.document.id, ref.type],
+        client,
+      )
+    ).rows[0];
+    const policyConfig: ResolvedSourcePolicy = {
+      policy: (policyRow?.policy ?? 'user_wins') as ResolvedSourcePolicy['policy'],
+      propertyPolicies: (policyRow?.property_policies ?? {}) as Record<string, ResolvedSourcePolicy['policy']>,
+      sourcePriorities: (policyRow?.source_priorities ?? {}) as Record<string, string[]>,
+    };
+    const migratedSources = sourceRows.map(source => ({
+      ...source,
+      properties: source.properties && apply(source.properties),
+    }));
+    const migratedOverrides: Overrides = {};
+    const baseline =
+      resolveObjectState(
+        sourceRows,
+        { overrides: {}, deleted: false, created: edits.created },
+        { policy: 'user_wins', sourcePriorities: policyConfig.sourcePriorities },
+      ).value ?? {};
+    const allEdits = {
+      ...baseline,
+      ...Object.fromEntries(Object.entries(edits.overrides).map(([name, edit]) => [name, edit.value])),
+    };
+    const transformedEdits = Object.keys(edits.overrides).length ? apply(allEdits) : {};
+    for (const [name, edit] of Object.entries(edits.overrides)) {
+      if (fields[name] && Object.hasOwn(transformedEdits, name)) {
+        migratedOverrides[name] = { value: transformedEdits[name], at: edit.at };
+      }
+      const without = { ...allEdits };
+      if (Object.hasOwn(baseline, name)) without[name] = baseline[name];
+      else delete without[name];
+      if (edits.created && !Object.hasOwn(baseline, name)) continue;
+      const transformedWithout = apply(without);
+      for (const [mappedName, value] of Object.entries(transformedEdits)) {
+        if (digest({ value }) === digest({ value: transformedWithout[mappedName] })) continue;
+        const previous = migratedOverrides[mappedName];
+        if (!previous || Date.parse(previous.at) < Date.parse(edit.at)) {
+          migratedOverrides[mappedName] = { value, at: edit.at };
+        }
+      }
+      if (!fields[name] && digest(transformedWithout) === digest(transformedEdits)) {
+        throw new Conflict(
+          'Projection transformation cannot infer the target of an explicit edit; provide a compatible state migration',
+        );
+      }
+    }
+    if (edits.created && Object.keys(edits.overrides).length) {
+      const creationTime = Object.values(edits.overrides)
+        .map(edit => edit.at)
+        .sort((left, right) => Date.parse(left) - Date.parse(right))[0]!;
+      for (const [name, value] of Object.entries(transformedEdits)) {
+        migratedOverrides[name] ??= { value, at: creationTime };
+      }
+    }
+    if (!sourceRows.length && !editRow && sourceObject && target) {
+      migratedSources.push({ source: '__legacy__', properties: target, observed_at: -Infinity });
+    }
+    const migratedEdits = { ...edits, overrides: migratedOverrides };
+    const resolved = resolveObjectState(migratedSources, migratedEdits, policyConfig).value;
+    if (digest(resolved) !== digest(target ?? null)) {
+      throw new Conflict('Transformed source and edit state does not reconstruct the candidate object');
+    }
+    for (const source of migratedSources) {
+      const at = source.observed_at === -Infinity ? '-infinity' : source.observed_at;
+      await db.query(
+        `INSERT INTO ${db.schema}.source_values(projection,owner,type,id,source,properties,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT(projection,owner,type,id,source) DO UPDATE SET properties=excluded.properties`,
+        [...key, source.source, source.properties, at],
+        client,
+      );
+    }
+    if (editRow) {
+      await db.query(
+        `UPDATE ${db.schema}.object_edits SET overrides=$5 WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
+        [...key, migratedOverrides],
+        client,
+      );
+    }
+  }
 }
 
 export class Metadata {
   private readonly models = new Map<string, PublishedOntology>();
   private readonly transforms = new Map<string, ProjectionTransform>();
-  constructor(private readonly db: Database, readonly ontologyId = 'Eigos') {}
-  async fingerprint(projection: string, client: Sql = this.db.pool, ontology?: string, pageSize = DEFAULT_FINGERPRINT_PAGE_SIZE): Promise<string> {
+  private readonly syncWatermarks = new Map<string, { commitSeq: bigint; affectedTypes?: ReadonlySet<string> }>();
+  private readonly inPlaceBaselines = new Map<string, { objects: number; links: number; commitSeq: bigint }>();
+
+  constructor(
+    private readonly db: Database,
+    readonly ontologyId = 'Eigos',
+    private readonly catalogDb?: Database,
+  ) {}
+
+  private get adminDb(): Database {
+    return this.catalogDb ?? this.db;
+  }
+
+  private async fingerprintWithCounts(
+    projection: string,
+    client: Sql = this.adminDb.pool,
+    ontology?: string,
+    pageSize = DEFAULT_FINGERPRINT_PAGE_SIZE,
+  ): Promise<{ fingerprint: string; objects: number; links: number }> {
+    await assertCatalogUnrestricted(this.adminDb, client, 'Metadata.fingerprint');
     const objects = await hashOrderedTable(
-      this.db, client, 'objects', 'projection', projection,
+      this.adminDb, client, 'objects', 'projection', projection,
       ['owner', 'type', 'id'], 'row(owner,type,id,revision,properties)::text', pageSize,
     );
     const links = await hashOrderedTable(
-      this.db, client, 'links', 'projection', projection,
+      this.adminDb, client, 'links', 'projection', projection,
       ['owner', 'type', 'from_type', 'from_id', 'to_type', 'to_id'],
       'row(owner,type,from_type,from_id,to_type,to_id,single_from,single_to)::text', pageSize,
     );
     const sources = await hashOrderedTable(
-      this.db, client, 'source_values', 'projection', projection,
+      this.adminDb, client, 'source_values', 'projection', projection,
       ['owner', 'type', 'id', 'source'], 'row(owner,type,id,source,properties,observed_at)::text', pageSize,
     );
     const edits = await hashOrderedTable(
-      this.db, client, 'object_edits', 'projection', projection,
+      this.adminDb, client, 'object_edits', 'projection', projection,
       ['owner', 'type', 'id'], 'row(owner,type,id,overrides,deleted,created)::text', pageSize,
     );
     const policies = await hashOrderedTable(
-      this.db, client, 'edit_policies', 'ontology', ontology ?? null,
+      this.adminDb, client, 'edit_policies', 'ontology', ontology ?? null,
       ['ontology', 'type'], 'row(ontology,type,policy,property_policies,source_priorities)::text', pageSize,
     );
-    return digest({
-      row: { objects, links },
-      edits: { sources, edits, policies },
-      semantic: await semanticFingerprint(this.db, projection, client),
-    });
+    return {
+      fingerprint: digest({
+        row: { objects: objects.digest, links: links.digest },
+        edits: { sources: sources.digest, edits: edits.digest, policies: policies.digest },
+        semantic: await semanticFingerprint(this.adminDb, projection, client, pageSize),
+      }),
+      objects: objects.count,
+      links: links.count,
+    };
   }
-  private async validateEditState(model: PublishedOntology | Ontology, projection: string, client: Sql, pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE) {
+
+  async fingerprint(
+    projection: string,
+    client: Sql = this.adminDb.pool,
+    ontology?: string,
+    pageSize = DEFAULT_FINGERPRINT_PAGE_SIZE,
+  ): Promise<string> {
+    return (await this.fingerprintWithCounts(projection, client, ontology, pageSize)).fingerprint;
+  }
+
+  private async currentCommitWatermark(db: Database, client: Sql): Promise<bigint> {
+    const row = (
+      await db.query<{ seq: string }>(`SELECT coalesce(max(commit_seq), 0)::text AS seq FROM ${db.schema}.change_commits`, [], client)
+    ).rows[0];
+    return BigInt(row?.seq ?? '0');
+  }
+
+  private async validateEditState(
+    db: Database,
+    model: PublishedOntology | Ontology,
+    projection: string,
+    client: Sql,
+    pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE,
+    onlyIdentities?: readonly { owner: string; type: string; id: string }[],
+  ) {
     const limit = Math.max(1, Math.trunc(pageSize));
     const propertyValidators = new Map<string, ReturnType<typeof validator>>();
     const validate = (type: string, values: Record<string, unknown>) => {
+      if (!model.objects.has(type) || type === 'OntologyScenario') return;
       const definition = model.object(type);
       for (const [name, value] of Object.entries(values)) {
         const property = definition.properties[name];
@@ -124,25 +537,66 @@ export class Metadata {
           check = validator(property.schema);
           propertyValidators.set(key, check);
         }
-        try { check.parse(value); }
-        catch { throw new Conflict('Candidate edit or source state needs migration for ' + type + '.' + name); }
+        try {
+          check.parse(value);
+        } catch {
+          throw new Conflict('Candidate edit or source state needs migration for ' + type + '.' + name);
+        }
       }
     };
+
+    if (onlyIdentities) {
+      if (!onlyIdentities.length) return;
+      const keysJson = JSON.stringify(onlyIdentities);
+      const sourceRows = (
+        await db.query<{ type: string; properties: Record<string, unknown> }>(
+          `SELECT s.type, s.properties
+           FROM ${db.schema}.source_values s
+           JOIN jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+             ON s.owner=k.owner AND s.type=k.type AND s.id=k.id
+           WHERE s.projection=$1 AND s.properties IS NOT NULL`,
+          [projection, keysJson],
+          client,
+        )
+      ).rows;
+      for (const row of sourceRows) validate(row.type, row.properties);
+
+      const editRows = (
+        await db.query<{ type: string; overrides: Record<string, { value: unknown }> }>(
+          `SELECT e.type, e.overrides
+           FROM ${db.schema}.object_edits e
+           JOIN jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+             ON e.owner=k.owner AND e.type=k.type AND e.id=k.id
+           WHERE e.projection=$1`,
+          [projection, keysJson],
+          client,
+        )
+      ).rows;
+      for (const row of editRows) {
+        const values: Record<string, unknown> = {};
+        for (const [name, edit] of Object.entries(row.overrides)) values[name] = edit.value;
+        validate(row.type, values);
+      }
+      return;
+    }
+
     let sourceCursor: [string, string, string, string] | null = null;
     for (;;) {
-      const rows: { owner: string; type: string; id: string; source: string; properties: Record<string, unknown> }[] = (await this.db.query<{
-        owner: string; type: string; id: string; source: string; properties: Record<string, unknown>;
-      }>(
-        sourceCursor
-          ? `SELECT owner,type,id,source,properties FROM ${this.db.schema}.source_values
-             WHERE projection=$1 AND properties IS NOT NULL AND (owner,type,id,source)>($3,$4,$5,$6)
-             ORDER BY owner,type,id,source LIMIT $2`
-          : `SELECT owner,type,id,source,properties FROM ${this.db.schema}.source_values
-             WHERE projection=$1 AND properties IS NOT NULL
-             ORDER BY owner,type,id,source LIMIT $2`,
-        sourceCursor ? [projection, limit, ...sourceCursor] : [projection, limit],
-        client,
-      )).rows;
+      const rows: { owner: string; type: string; id: string; source: string; properties: Record<string, unknown> }[] = (
+        await db.query<{
+          owner: string; type: string; id: string; source: string; properties: Record<string, unknown>;
+        }>(
+          sourceCursor
+            ? `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
+               WHERE projection=$1 AND properties IS NOT NULL AND (owner,type,id,source)>($3,$4,$5,$6)
+               ORDER BY owner,type,id,source LIMIT $2`
+            : `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
+               WHERE projection=$1 AND properties IS NOT NULL
+               ORDER BY owner,type,id,source LIMIT $2`,
+          sourceCursor ? [projection, limit, ...sourceCursor] : [projection, limit],
+          client,
+        )
+      ).rows;
       if (!rows.length) break;
       for (const row of rows) validate(row.type, row.properties);
       if (rows.length < limit) break;
@@ -151,19 +605,21 @@ export class Metadata {
     }
     let editCursor: [string, string, string] | null = null;
     for (;;) {
-      const rows: { owner: string; type: string; id: string; overrides: Record<string, { value: unknown }> }[] = (await this.db.query<{
-        owner: string; type: string; id: string; overrides: Record<string, { value: unknown }>;
-      }>(
-        editCursor
-          ? `SELECT owner,type,id,overrides FROM ${this.db.schema}.object_edits
-             WHERE projection=$1 AND (owner,type,id)>($3,$4,$5)
-             ORDER BY owner,type,id LIMIT $2`
-          : `SELECT owner,type,id,overrides FROM ${this.db.schema}.object_edits
-             WHERE projection=$1
-             ORDER BY owner,type,id LIMIT $2`,
-        editCursor ? [projection, limit, ...editCursor] : [projection, limit],
-        client,
-      )).rows;
+      const rows: { owner: string; type: string; id: string; overrides: Record<string, { value: unknown }> }[] = (
+        await db.query<{
+          owner: string; type: string; id: string; overrides: Record<string, { value: unknown }>;
+        }>(
+          editCursor
+            ? `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
+               WHERE projection=$1 AND (owner,type,id)>($3,$4,$5)
+               ORDER BY owner,type,id LIMIT $2`
+            : `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
+               WHERE projection=$1
+               ORDER BY owner,type,id LIMIT $2`,
+          editCursor ? [projection, limit, ...editCursor] : [projection, limit],
+          client,
+        )
+      ).rows;
       if (!rows.length) break;
       for (const row of rows) {
         const values: Record<string, unknown> = {};
@@ -175,79 +631,256 @@ export class Metadata {
       editCursor = [last.owner, last.type, last.id];
     }
   }
-  async prepare(input: unknown, bindings: Bindings, access: Access, transform?: ProjectionTransform, permissionTarget?: string): Promise<PublishedOntology> {
+
+  async prepare(
+    input: unknown,
+    bindings: Bindings,
+    access: Access,
+    transform?: ProjectionTransform,
+    permissionTarget?: string,
+    options?: PrepareOptions,
+  ): Promise<PublishedOntology> {
     const model = new Ontology(input);
-    await access.refresh(); access.require(model.document.id, 'edit_definition', permissionTarget ?? model.document.id);
-    const manifest = bindings.describe(model), projection = randomUUID();
+    await access.refresh();
+    access.require(model.document.id, 'edit_definition', permissionTarget ?? model.document.id);
+    const manifest = bindings.describe(model);
     await bindings.checkRelease?.(model);
     const transformId = transform ? randomUUID() : null;
-    const release = digest({ definition: model.digest, runtime: this.db.runtimeId, manifest, projection });
-    await this.db.transaction(async client => {
-      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-      const current = (await this.db.query(`SELECT r.digest,r.projection FROM ${this.db.schema}.ontology o JOIN ${this.db.schema}.releases r ON r.digest=o.release WHERE o.id=$1`, [model.document.id], client)).rows[0];
-      if(current){
-        const history=(await this.db.query(`SELECT body FROM ${this.db.schema}.releases WHERE body->>'id'=$1 AND state IN ('active','retired')`,[model.document.id],client)).rows;
-        const released=new Set<string>();
-        for(const record of history){
-          const previous=new Ontology(record.body,{published:true});
-          for(const fn of previous.resolvedDocument.functionTypes)released.add(JSON.stringify([fn.apiName,fn.version??null]));
-          for(const value of model.resourceDocument.valueTypes??[]){const old=previous.resourceDocument.valueTypes?.find(item=>item.apiName===value.apiName&&item.version===value.version);if(old&&digest(old.schema)!==digest(value.schema))throw new Conflict('Value Type constraints require a new version');}
+    const targetDb = this.adminDb;
+
+    let release = '';
+    await targetDb.transaction(async client => {
+      await targetDb.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+      const rls = await inspectCatalogRls(targetDb, client, options?.catalogRole);
+      const current = (
+        await targetDb.query<{ digest: string; projection: string | null }>(
+          `SELECT r.digest,r.projection FROM ${targetDb.schema}.ontology o JOIN ${targetDb.schema}.releases r ON r.digest=o.release WHERE o.id=$1`,
+          [model.document.id],
+          client,
+        )
+      ).rows[0];
+
+      let baseline: PublishedOntology | undefined;
+      if (current) {
+        const history = (
+          await targetDb.query(
+            `SELECT body FROM ${targetDb.schema}.releases WHERE body->>'id'=$1 AND state IN ('active','retired')`,
+            [model.document.id],
+            client,
+          )
+        ).rows;
+        const released = new Set<string>();
+        for (const record of history) {
+          const previous = new Ontology(record.body, { published: true });
+          for (const fn of previous.resolvedDocument.functionTypes) {
+            released.add(JSON.stringify([fn.apiName, fn.version ?? null]));
+          }
+          for (const value of model.resourceDocument.valueTypes ?? []) {
+            const old = previous.resourceDocument.valueTypes?.find(
+              item => item.apiName === value.apiName && item.version === value.version,
+            );
+            if (old && digest(old.schema) !== digest(value.schema)) {
+              throw new Conflict('Value Type constraints require a new version');
+            }
+          }
           // Palantir: versions of a Function are immutable once released, so a changed component Function needs a new version.
-          for(const fn of model.resolvedDocument.functionTypes){
-            const old=previous.resolvedDocument.functionTypes.find(item=>item.apiName===fn.apiName&&item.version===fn.version);
-            if(old&&(old.implementation||fn.implementation)&&digest(old)!==digest(fn))throw new Conflict(`Function versions are immutable: release ${fn.apiName} as a new version`);
+          for (const fn of model.resolvedDocument.functionTypes) {
+            const old = previous.resolvedDocument.functionTypes.find(
+              item => item.apiName === fn.apiName && item.version === fn.version,
+            );
+            if (old && (old.implementation || fn.implementation) && digest(old) !== digest(fn)) {
+              throw new Conflict(`Function versions are immutable: release ${fn.apiName} as a new version`);
+            }
           }
         }
-        // A version released before may come back unchanged. A new one follows the active release's: above it, and a new
-        // major version for a breaking change, as Palantir's function versioning asks.
-        const baseline=await this.get(current.digest,client);
-        for(const fn of model.resolvedDocument.functionTypes){
-          const old=baseline.resolvedDocument.functionTypes.find(item=>item.apiName===fn.apiName);
-          if(!old||!old.implementation&&!fn.implementation||released.has(JSON.stringify([fn.apiName,fn.version??null])))continue;
-          const problem=versionProblem(old,fn);
-          if(problem)throw new Conflict(problem);
+        baseline = await this.get(current.digest, client);
+        for (const fn of model.resolvedDocument.functionTypes) {
+          const old = baseline.resolvedDocument.functionTypes.find(item => item.apiName === fn.apiName);
+          if (!old || (!old.implementation && !fn.implementation) || released.has(JSON.stringify([fn.apiName, fn.version ?? null]))) {
+            continue;
+          }
+          const problem = versionProblem(old, fn);
+          if (problem) throw new Conflict(problem);
         }
       }
-      if (current?.projection) await checkSavedObjectSets(this.db, client, await this.get(current.digest, client), model);
+
       if (current && !current.projection) throw new Conflict('Upgrade the existing data before preparing a release');
-      const fingerprint = current ? await this.fingerprint(current.projection, client, model.document.id) : null;
-      // Bind the candidate contract before copying rows. Readers see the complete release only at commit.
-      await this.db.query(`INSERT INTO ${this.db.schema}.releases(digest,body,definition_digest,projection,runtime_id,bindings,state,prepared_from,source_fingerprint,transform_id,machinery_states)
-        VALUES($1,$2,$3,$4,$5,$6,'prepared',$7,$8,$9,$10)`, [release, model.document, model.digest, projection, this.db.runtimeId, manifest,
-        current?.digest ?? null, fingerprint, transformId, machineryStateContract(model)], client);
-      if (current) {
+      if (current?.projection && baseline) {
+        await checkSavedObjectSets(targetDb, client, baseline, model);
+      }
+
+      const inPlace = Boolean(
+        current?.projection &&
+          baseline &&
+          canReuseProjectionInPlace(baseline, model, transform, options?.stageCandidate === true),
+      );
+
+      if (!inPlace && current && rls.restricted) {
+        throw new Conflict(
+          `Candidate projection staging cannot run under restrictive owner RLS (current owner: ${rls.currentOwner ?? 'NULL'}) without a catalog/admin role; use an in-place compatible release or connect with a catalog/admin database role`,
+        );
+      }
+
+      if (rls.restricted && !rls.currentOwner && access.principal.owner) {
+        await targetDb.setOwner(client, access.principal.owner);
+      }
+
+      const projection = inPlace ? current!.projection! : randomUUID();
+      // Include prepared_from in release digest when sharing `projection` in-place so repeated compatible
+      // re-releases of the same definition shape produce distinct immutable release records.
+      release = digest(
+        inPlace && current
+          ? { definition: model.digest, runtime: targetDb.runtimeId, manifest, projection, preparedFrom: current.digest }
+          : { definition: model.digest, runtime: targetDb.runtimeId, manifest, projection },
+      );
+      if (current && release === current.digest) {
+        release = digest({ definition: model.digest, runtime: targetDb.runtimeId, manifest, projection, nonce: randomUUID() });
+      }
+
+      if (inPlace && current && baseline) {
+        await validateSemanticIndexes(targetDb, current.digest, model, manifest, client);
+        await this.validateEditState(targetDb, model, projection, client, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
+        let sourceFp: string;
+        let projFp: string;
+        if (rls.restricted) {
+          sourceFp = digest({ inPlaceRls: true, projection, ontology: model.document.id, base: current.digest });
+          projFp = digest({ inPlaceRls: true, projection, definition: model.digest });
+          const commitSeq = await this.currentCommitWatermark(targetDb, client);
+          this.inPlaceBaselines.set(release, { objects: 0, links: 0, commitSeq });
+        } else {
+          const counted = await this.fingerprintWithCounts(
+            projection,
+            client,
+            model.document.id,
+            DEFAULT_PROJECTION_COPY_PAGE_SIZE,
+          );
+          sourceFp = counted.fingerprint;
+          projFp = await this.fingerprint(projection, client, undefined, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
+          const commitSeq = await this.currentCommitWatermark(targetDb, client);
+          this.inPlaceBaselines.set(release, { objects: counted.objects, links: counted.links, commitSeq });
+        }
+        const hasProjectionMachineryContract = Boolean(
+          (
+            await targetDb.query(
+              `SELECT 1 FROM ${targetDb.schema}.releases WHERE coalesce(projection,digest)=$1 AND machinery_states IS NOT NULL LIMIT 1`,
+              [projection],
+              client,
+            )
+          ).rowCount,
+        );
+        await targetDb.query(
+          `INSERT INTO ${targetDb.schema}.releases(digest,body,definition_digest,projection,runtime_id,bindings,state,prepared_from,source_fingerprint,projection_fingerprint,transform_id,machinery_states)
+           VALUES($1,$2,$3,$4,$5,$6,'prepared',$7,$8,$9,$10,$11)`,
+          [
+            release,
+            model.document,
+            model.digest,
+            projection,
+            targetDb.runtimeId,
+            manifest,
+            current.digest,
+            sourceFp,
+            projFp,
+            null,
+            hasProjectionMachineryContract ? null : machineryStateContract(model),
+          ],
+          client,
+        );
+        if (targetDb === this.db) await access.refresh(client);
+        else await access.refresh();
+        return;
+      }
+
+      const sourceFp = current?.projection
+        ? await this.fingerprint(current.projection, client, model.document.id)
+        : null;
+
+      await targetDb.query(
+        `INSERT INTO ${targetDb.schema}.releases(digest,body,definition_digest,projection,runtime_id,bindings,state,prepared_from,source_fingerprint,transform_id,machinery_states)
+         VALUES($1,$2,$3,$4,$5,$6,'prepared',$7,$8,$9,$10)`,
+        [
+          release,
+          model.document,
+          model.digest,
+          projection,
+          targetDb.runtimeId,
+          manifest,
+          current?.digest ?? null,
+          sourceFp,
+          transformId,
+          machineryStateContract(model),
+        ],
+        client,
+      );
+
+      if (current?.projection && baseline) {
         const pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE;
-        const objectTypes = [...model.objects.keys()].filter(type => type !== 'OntologyScenario');
-        if (objectTypes.length) {
+        const allObjectTypes = [...model.objects.keys()].filter(type => type !== 'OntologyScenario');
+        const affectedSet = options?.affectedTypes ? new Set(options.affectedTypes) : undefined;
+        const untouchedTypes =
+          !transform || affectedSet
+            ? allObjectTypes.filter(type => isUntouchedObjectType(baseline!, model, type, affectedSet))
+            : [];
+        const transformedTypes = allObjectTypes.filter(type => !untouchedTypes.includes(type));
+
+        if (untouchedTypes.length) {
+          await targetDb.query(
+            `INSERT INTO ${targetDb.schema}.objects(projection,owner,type,id,revision,properties)
+             SELECT $1,owner,type,id,revision,properties
+             FROM ${targetDb.schema}.objects
+             WHERE projection=$2 AND type=ANY($3::text[])`,
+            [projection, current.projection, untouchedTypes],
+            client,
+          );
+        }
+
+        if (transformedTypes.length) {
           let objectCursor: [string, string, string] | null = null;
           for (;;) {
-            const batch: { owner: string; type: string; id: string; revision: string | number; properties: Record<string, unknown> }[] = (await this.db.query<{
-              owner: string; type: string; id: string; revision: string | number; properties: Record<string, unknown>;
-            }>(
-              objectCursor
-                ? `SELECT owner,type,id,revision,properties FROM ${this.db.schema}.objects
-                   WHERE projection=$1 AND type=ANY($2::text[]) AND (owner,type,id)>($4,$5,$6)
-                   ORDER BY owner,type,id LIMIT $3`
-                : `SELECT owner,type,id,revision,properties FROM ${this.db.schema}.objects
-                   WHERE projection=$1 AND type=ANY($2::text[])
-                   ORDER BY owner,type,id LIMIT $3`,
-              objectCursor ? [current.projection, objectTypes, pageSize, ...objectCursor] : [current.projection, objectTypes, pageSize],
-              client,
-            )).rows;
+            const batch: {
+              owner: string;
+              type: string;
+              id: string;
+              revision: string | number;
+              properties: Record<string, unknown>;
+            }[] = (
+              await targetDb.query<{
+                owner: string;
+                type: string;
+                id: string;
+                revision: string | number;
+                properties: Record<string, unknown>;
+              }>(
+                objectCursor
+                  ? `SELECT owner,type,id,revision,properties FROM ${targetDb.schema}.objects
+                     WHERE projection=$1 AND type=ANY($2::text[]) AND (owner,type,id)>($4,$5,$6)
+                     ORDER BY owner,type,id LIMIT $3`
+                  : `SELECT owner,type,id,revision,properties FROM ${targetDb.schema}.objects
+                     WHERE projection=$1 AND type=ANY($2::text[])
+                     ORDER BY owner,type,id LIMIT $3`,
+                objectCursor
+                  ? [current.projection, transformedTypes, pageSize, ...objectCursor]
+                  : [current.projection, transformedTypes, pageSize],
+                client,
+              )
+            ).rows;
             if (!batch.length) break;
             const projected = batch.map(row => {
               const allowed = model.object(row.type).properties;
-              const fields = Object.fromEntries(Object.entries(row.properties).filter(([name]) => allowed[name]));
+              const rawProps = transform
+                ? transform({ type: row.type, id: row.id }, structuredClone(row.properties))
+                : row.properties;
+              if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) {
+                throw new Conflict('Projection transformation must return object properties');
+              }
+              const fields = Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name]));
               return {
                 ...row,
-                properties: model.parseObject(
-                  { type: row.type, id: row.id },
-                  transform ? transform({ type: row.type, id: row.id }, structuredClone(row.properties)) : fields,
-                ),
+                properties: model.parseObject({ type: row.type, id: row.id }, fields),
               };
             });
-            await this.db.query(
-              `INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,revision,properties)
+            await targetDb.query(
+              `INSERT INTO ${targetDb.schema}.objects(projection,owner,type,id,revision,properties)
                SELECT $1,owner,type,id,revision,properties FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,id text,revision bigint,properties jsonb)`,
               [projection, JSON.stringify(projected)],
               client,
@@ -257,32 +890,55 @@ export class Metadata {
             objectCursor = [last.owner, last.type, last.id];
           }
         }
+
         const linkTypes = [...model.links.keys()];
         if (linkTypes.length) {
           let linkCursor: [string, string, string, string, string, string] | null = null;
           for (;;) {
-            const batch: { owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string }[] = (await this.db.query<{
-              owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string;
-            }>(
-              linkCursor
-                ? `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${this.db.schema}.links
-                   WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
-                     AND (owner,type,from_type,from_id,to_type,to_id)>($4,$5,$6,$7,$8,$9)
-                   ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`
-                : `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${this.db.schema}.links
-                   WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
-                   ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`,
-              linkCursor ? [current.projection, linkTypes, pageSize, ...linkCursor] : [current.projection, linkTypes, pageSize],
-              client,
-            )).rows;
+            const batch: {
+              owner: string;
+              type: string;
+              from_type: string;
+              from_id: string;
+              to_type: string;
+              to_id: string;
+            }[] = (
+              await targetDb.query<{
+                owner: string;
+                type: string;
+                from_type: string;
+                from_id: string;
+                to_type: string;
+                to_id: string;
+              }>(
+                linkCursor
+                  ? `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${targetDb.schema}.links
+                     WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
+                       AND (owner,type,from_type,from_id,to_type,to_id)>($4,$5,$6,$7,$8,$9)
+                     ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`
+                  : `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${targetDb.schema}.links
+                     WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
+                     ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`,
+                linkCursor
+                  ? [current.projection, linkTypes, pageSize, ...linkCursor]
+                  : [current.projection, linkTypes, pageSize],
+                client,
+              )
+            ).rows;
             if (!batch.length) break;
             const mapped = batch.map(row => {
               const link = model.links.get(row.type)!;
-              if (link.from.type !== row.from_type || link.to.type !== row.to_type) throw new Conflict('Link endpoints need a compatible source projection');
-              return { ...row, single_from: link.from.cardinality === 'one', single_to: link.to.cardinality === 'one' };
+              if (link.from.type !== row.from_type || link.to.type !== row.to_type) {
+                throw new Conflict('Link endpoints need a compatible source projection');
+              }
+              return {
+                ...row,
+                single_from: link.from.cardinality === 'one',
+                single_to: link.to.cardinality === 'one',
+              };
             });
-            await this.db.query(
-              `INSERT INTO ${this.db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+            await targetDb.query(
+              `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
                SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,
               [projection, JSON.stringify(mapped)],
               client,
@@ -292,129 +948,892 @@ export class Metadata {
             linkCursor = [last.owner, last.type, last.from_type, last.from_id, last.to_type, last.to_id];
           }
         }
+
+        await copyEditState(targetDb, current.projection, projection, client, allObjectTypes);
+        if (transform) {
+          if (affectedSet) {
+            const affectedIdentities = (
+              await targetDb.query<{ owner: string; type: string; id: string }>(
+                `SELECT owner,type,id FROM ${targetDb.schema}.objects WHERE projection=$1 AND type=ANY($2::text[])
+                 UNION SELECT owner,type,id FROM ${targetDb.schema}.source_values WHERE projection=$1 AND type=ANY($2::text[])
+                 UNION SELECT owner,type,id FROM ${targetDb.schema}.object_edits WHERE projection=$1 AND type=ANY($2::text[])`,
+                [projection, [...affectedSet]],
+                client,
+              )
+            ).rows;
+            await migrateProjectionIdentities(targetDb, current.projection, projection, model, transform, affectedIdentities, client);
+          } else {
+            await migrateProjectionState(targetDb, current.projection, projection, model, transform, client);
+          }
+        }
+        await this.validateEditState(targetDb, model, projection, client);
+        await copySemanticIndexes(targetDb, current.digest, model, { release, bindings: manifest }, client);
+        const watermark = await this.currentCommitWatermark(targetDb, client);
+        this.syncWatermarks.set(release, { commitSeq: watermark, affectedTypes: affectedSet });
       }
-      if (current) {
-        await copyEditState(this.db,current.projection,projection,client,[...model.objects.keys()]);
-        if (transform) await migrateProjectionState(this.db,current.projection,projection,model,transform,client);
-        await this.validateEditState(model,projection,client);
-        await copySemanticIndexes(this.db,current.digest,model,{release,bindings:manifest},client);
-      }
-      await access.refresh(client);
-      await this.db.query(`UPDATE ${this.db.schema}.releases SET projection_fingerprint=$2 WHERE digest=$1`,
-        [release, await this.fingerprint(projection, client)], client);
+
+      if (targetDb === this.db) await access.refresh(client);
+      else await access.refresh();
+      const projFp = rls.restricted
+        ? digest({ emptyInitialRls: true, projection, definition: model.digest })
+        : await this.fingerprint(projection, client);
+      await targetDb.query(
+        `UPDATE ${targetDb.schema}.releases SET projection_fingerprint=$2 WHERE digest=$1`,
+        [release, projFp],
+        client,
+      );
     });
-    if (transformId && transform) this.transforms.set(transformId, transform);
+
+    if (transformId && transform) {
+      this.transforms.set(transformId, transform);
+      globalTransforms.set(transformId, transform);
+    }
     return this.get(release);
   }
-  async activate(release: string, bindings: Bindings, access: Access, transaction?: Sql) {
-    const model = await this.get(release);
-    await access.refresh(); access.require(model.document.id, 'manage_definition', model.document.id);
-    this.checkBindings(model, bindings);
-    const activate = async (client: Sql) => {
-      await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('publication', model.document.id)], client);
-      const current = (await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1 FOR UPDATE`, [model.document.id], client)).rows[0]?.release;
-      const prepared = (await this.db.query(`SELECT * FROM ${this.db.schema}.releases WHERE digest=$1`, [release], client)).rows[0]!;
-      if (current === release) return;
-      await checkPendingReservationContracts(this.db,model,client);
-      if (prepared.state !== 'prepared' || (prepared.prepared_from ?? null) !== (current ?? null)) throw new Conflict('Prepare against the current live release before activation');
-      const candidate = new Ontology(model.document);
-      const running = await this.db.query(`SELECT 1 FROM ${this.db.schema}.tasks t JOIN ${this.db.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state IN('submitted','working','input-required') LIMIT 1`, [model.document.id], client);
-      if (running.rowCount) throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
-      const indexing = await this.db.query(`SELECT 1 FROM ${this.db.schema}.index_transactions WHERE ontology=$1 AND state IN ('pending','failed') LIMIT 1`,[model.document.id],client);
-      if (indexing.rowCount) throw new Conflict('Resolve pending or failed source transactions before activation');
-      const workflows=await this.db.query(`SELECT 1 FROM ${this.db.schema}.workflow_runs WHERE ontology=$1 AND state IN ('pending','working','failed','waiting-proposal','waiting-approval') LIMIT 1`,[model.document.id],client);
-      if(workflows.rowCount)throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
-      if (current) {
-        const live = await this.get(current, client);
-        if (await this.fingerprint(live.projection, client, model.document.id) !== prepared.source_fingerprint)
-          throw new Conflict('Source data changed; rebuild the candidate projection');
-        if (live.digest !== model.digest) {
-          await this.db.query(`LOCK TABLE ${this.db.schema}.object_sets IN SHARE MODE`, [], client);
-          await checkSavedObjectSets(this.db, client, live, candidate);
+
+  private async migrateCompatibleTasksAndWorkflows(
+    db: Database,
+    model: PublishedOntology,
+    release: string,
+    client: Sql,
+  ) {
+    const s = db.schema;
+    const openTasks = (
+      await db.query<{
+        id: string;
+        owner: string;
+        release: string;
+        input: Record<string, any>;
+        cognitive_context: Record<string, any> | null;
+      }>(
+        `SELECT id, owner, release, input, cognitive_context
+         FROM ${s}.tasks
+         WHERE ontology=$1 AND state='input-required'
+         FOR UPDATE`,
+        [model.document.id],
+        client,
+      )
+    ).rows;
+
+    const tasksToAdvance = new Set<string>();
+    for (const task of openTasks) {
+      if (task.release === release) continue;
+      const previous = await this.get(task.release, client);
+      const cont = task.input?.placeContinuation as
+        | {
+            action: string;
+            input: Record<string, unknown>;
+            read?: { function: string };
+            pending?: { capability?: string };
+          }
+        | undefined;
+      if (cont) {
+        if (cont.pending?.capability === webhookApprovalCapability) {
+          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+        }
+        if (!isActionContinuationCompatible(previous, model, cont.action, cont.input, cont.read?.function)) {
+          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+        }
+      } else if (task.input?.actionInvocation) {
+        const inv = task.input.actionInvocation as {
+          action: {
+            action?: string;
+            input: Record<string, unknown>;
+            interface?: { type: string; implementation?: string; object?: ObjectRef };
+          };
+          read?: { function: string };
+        };
+        let prevResolved: { action: string; input: Record<string, unknown> };
+        let nextResolved: { action: string; input: Record<string, unknown> };
+        try {
+          prevResolved = inv.action.interface
+            ? inv.action.interface.object
+              ? previous.resolveAction(inv.action.interface.object, inv.action.interface.type, (inv.action.interface as any).action, inv.action.input)
+              : previous.resolveTypeAction(inv.action.interface.implementation!, inv.action.interface.type, (inv.action.interface as any).action, inv.action.input)
+            : { action: inv.action.action!, input: inv.action.input };
+          nextResolved = inv.action.interface
+            ? inv.action.interface.object
+              ? model.resolveAction(inv.action.interface.object, inv.action.interface.type, (inv.action.interface as any).action, inv.action.input)
+              : model.resolveTypeAction(inv.action.interface.implementation!, inv.action.interface.type, (inv.action.interface as any).action, inv.action.input)
+            : { action: inv.action.action!, input: inv.action.input };
+        } catch {
+          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+        }
+        if (
+          prevResolved.action !== nextResolved.action ||
+          !isActionContinuationCompatible(previous, model, nextResolved.action, nextResolved.input, inv.read?.function)
+        ) {
+          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+        }
+      } else if (task.cognitive_context) {
+        const ctx = task.cognitive_context;
+        try {
+          checkWorkflowDependencies(
+            previous,
+            model,
+            {
+              actions: Array.isArray(ctx.allowedActions) ? ctx.allowedActions : [],
+              functions: Array.isArray(ctx.allowedFunctions) ? ctx.allowedFunctions : [],
+              objectTypes: ctx.object?.type ? [String(ctx.object.type)] : [],
+            },
+            new Set(),
+          );
+        } catch {
+          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
         }
       }
-      if (await this.fingerprint(model.projection, client) !== prepared.projection_fingerprint) throw new Conflict('Prepared projection changed');
-      await requireReleaseEvaluation(this.db, client, model, bindings, current ?? null, prepared.projection_fingerprint);
-      await access.refresh(client);
-      if (current) {
-        await this.db.query(`UPDATE ${this.db.schema}.releases SET state='retired' WHERE digest=$1`, [current], client);
-        await this.db.query(`UPDATE ${this.db.schema}.semantic_index_cursors SET state='paused', updated_at=now() WHERE ontology=$1 AND release=$2 AND state='active'`, [model.document.id, current], client);
+      tasksToAdvance.add(task.id);
+    }
+
+    const waitingRuns = (
+      await db.query<{
+        id: string;
+        owner: string;
+        release: string;
+        body: Record<string, any>;
+        object_ref: { type: string; id: string };
+        proposal_task: string | null;
+        proposal_scenario: string | null;
+      }>(
+        `SELECT id, owner, release, body, object_ref, proposal_task, proposal_scenario
+         FROM ${s}.workflow_runs
+         WHERE ontology=$1 AND state='waiting-approval'
+         FOR UPDATE`,
+        [model.document.id],
+        client,
+      )
+    ).rows;
+
+    const runsToAdvance: typeof waitingRuns = [];
+    for (const run of waitingRuns) {
+      if (run.release === release) continue;
+      const previous = await this.get(run.release, client);
+      const proposal = run.body?.proposal as Record<string, any> | undefined;
+      const stepActions = Array.isArray(run.body?.steps)
+        ? run.body.steps.map((st: { action: string }) => st.action)
+        : [];
+      const actions = new Set<string>([
+        ...stepActions,
+        ...(proposal?.mergeAction ? [String(proposal.mergeAction)] : []),
+        ...(Array.isArray(proposal?.allowedActions) ? proposal.allowedActions.map(String) : []),
+      ]);
+      const functions = new Set<string>([
+        ...(Array.isArray(proposal?.allowedFunctions) ? proposal.allowedFunctions.map(String) : []),
+        ...(proposal?.validation?.function ? [String(proposal.validation.function)] : []),
+      ]);
+      const objectTypes = new Set<string>([
+        ...(run.object_ref?.type ? [String(run.object_ref.type)] : []),
+        ...(Array.isArray(proposal?.objectTypes) ? proposal.objectTypes.map(String) : []),
+      ]);
+      const linkTypes = new Set<string>(
+        Array.isArray(proposal?.linkTypes) ? proposal.linkTypes.map(String) : [],
+      );
+
+      if (run.proposal_scenario) {
+        const scen = (
+          await db.query<{ review_status: string | null }>(
+            `SELECT review_status FROM ${s}.scenarios WHERE id=$1 AND owner=$2 FOR UPDATE`,
+            [run.proposal_scenario, run.owner],
+            client,
+          )
+        ).rows[0];
+        if (!scen || scen.review_status === 'approved') {
+          throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+        }
+        const stagedActions = (
+          await db.query<{ action: string }>(
+            `SELECT DISTINCT action FROM ${s}.scenario_actions WHERE scenario_id=$1`,
+            [run.proposal_scenario],
+            client,
+          )
+        ).rows;
+        for (const sa of stagedActions) actions.add(sa.action);
       }
-      await this.db.query(`INSERT INTO ${this.db.schema}.ontology(id,release) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET release=excluded.release`, [model.document.id, release], client);
-      await this.db.query(`UPDATE ${this.db.schema}.releases SET state='active' WHERE digest=$1`, [release], client);
+
+      if (run.proposal_task) {
+        const pTask = (
+          await db.query<{ cognitive_context: Record<string, any> | null }>(
+            `SELECT cognitive_context FROM ${s}.tasks WHERE id=$1 AND owner=$2 FOR UPDATE`,
+            [run.proposal_task, run.owner],
+            client,
+          )
+        ).rows[0];
+        if (pTask?.cognitive_context?.evidenceVersion) {
+          throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+        }
+      }
+
+      const roots: FunctionDependencies = {
+        actions: [...actions],
+        functions: [...functions],
+        objectTypes: [...objectTypes],
+        linkTypes: [...linkTypes],
+      };
+      try {
+        checkWorkflowDependencies(previous, model, roots, new Set());
+      } catch {
+        throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+      }
+      runsToAdvance.push(run);
+    }
+
+    if (tasksToAdvance.size) {
+      await db.query(
+        `UPDATE ${s}.tasks SET release=$2 WHERE id=ANY($1::uuid[])`,
+        [[...tasksToAdvance], release],
+        client,
+      );
+    }
+    void runsToAdvance;
+  }
+
+  async activate(release: string, bindings: Bindings, access: Access, transaction?: Sql) {
+    const model = await this.get(release);
+    await access.refresh();
+    access.require(model.document.id, 'manage_definition', model.document.id);
+    this.checkBindings(model, bindings);
+    const targetDb = transaction ? this.db : this.adminDb;
+    const activate = async (client: Sql) => {
+      await targetDb.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [targetDb.lockKey('publication', model.document.id)],
+        client,
+      );
+      const rls = await inspectCatalogRls(targetDb, client);
+      const current = (
+        await targetDb.query<{ release: string }>(
+          `SELECT release FROM ${targetDb.schema}.ontology WHERE id=$1 FOR UPDATE`,
+          [model.document.id],
+          client,
+        )
+      ).rows[0]?.release;
+      const prepared = (
+        await targetDb.query(`SELECT * FROM ${targetDb.schema}.releases WHERE digest=$1`, [release], client)
+      ).rows[0]!;
+      if (current === release) return;
+      await checkPendingReservationContracts(targetDb, model, client);
+      if (prepared.state !== 'prepared' || (prepared.prepared_from ?? null) !== (current ?? null)) {
+        throw new Conflict('Prepare against the current live release before activation');
+      }
+      const candidate = new Ontology(model.document);
+      const live = current ? await this.get(current, client) : undefined;
+      const inPlace = Boolean(live && model.projection === live.projection);
+
+      if (!inPlace && live && rls.restricted) {
+        throw new Conflict(
+          `Activating a staged projection cannot run under restrictive owner RLS (current owner: ${rls.currentOwner ?? 'NULL'}) without a catalog/admin role`,
+        );
+      }
+
+      if (rls.restricted && !rls.currentOwner && access.principal.owner) {
+        await targetDb.setOwner(client, access.principal.owner);
+      }
+
+      const activeTasks = await targetDb.query(
+        inPlace
+          ? `SELECT 1 FROM ${targetDb.schema}.tasks t WHERE t.ontology=$1 AND t.state IN ('submitted','working') LIMIT 1`
+          : `SELECT 1 FROM ${targetDb.schema}.tasks t JOIN ${targetDb.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state IN ('submitted','working','input-required') LIMIT 1`,
+        [model.document.id],
+        client,
+      );
+      if (activeTasks.rowCount) {
+        throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+      }
+
+      const indexing = await targetDb.query(
+        `SELECT 1 FROM ${targetDb.schema}.index_transactions WHERE ontology=$1 AND state IN ('pending','failed') LIMIT 1`,
+        [model.document.id],
+        client,
+      );
+      if (indexing.rowCount) {
+        throw new Conflict('Resolve pending or failed source transactions before activation');
+      }
+
+      const blockingWorkflowStates = inPlace
+        ? ['pending', 'working', 'failed', 'waiting-proposal']
+        : ['pending', 'working', 'failed', 'waiting-proposal', 'waiting-approval'];
+      const activeWorkflows = await targetDb.query(
+        `SELECT 1 FROM ${targetDb.schema}.workflow_runs WHERE ontology=$1 AND state = ANY($2::text[]) LIMIT 1`,
+        [model.document.id, blockingWorkflowStates],
+        client,
+      );
+      if (activeWorkflows.rowCount) {
+        throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+      }
+
+      if (live) {
+        if (!inPlace) {
+          if ((await this.fingerprint(live.projection, client, model.document.id)) !== prepared.source_fingerprint) {
+            throw new Conflict('Source data changed; rebuild the candidate projection');
+          }
+          if ((await this.fingerprint(model.projection, client)) !== prepared.projection_fingerprint) {
+            throw new Conflict('Prepared projection changed');
+          }
+        } else {
+          await validateSemanticIndexes(targetDb, live.release, model, model.bindings, client);
+        }
+        if (live.digest !== model.digest) {
+          await targetDb.query(`LOCK TABLE ${targetDb.schema}.object_sets IN SHARE MODE`, [], client);
+          await checkSavedObjectSets(targetDb, client, live, candidate);
+        }
+      } else if (!rls.restricted) {
+        if ((await this.fingerprint(model.projection, client)) !== prepared.projection_fingerprint) {
+          throw new Conflict('Prepared projection changed');
+        }
+      }
+
+      await requireReleaseEvaluation(
+        targetDb,
+        client,
+        model,
+        bindings,
+        current ?? null,
+        prepared.projection_fingerprint ?? digest({ projection: model.projection, definition: model.digest }),
+      );
+
+      if (inPlace && live) {
+        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client);
+        const knownOwners = rls.restricted
+          ? (
+              await targetDb.query<{ owner: string }>(
+                `SELECT owner FROM ${targetDb.schema}.accounts
+                 UNION SELECT subject AS owner FROM ${targetDb.schema}.resource_grants`,
+                [],
+                client,
+              )
+            ).rows.map(r => r.owner)
+          : undefined;
+        await moveSemanticIndexesInPlace(targetDb, model.document.id, live.release, release, client, {
+          rlsActive: rls.restricted,
+          owners: knownOwners ? [...knownOwners, access.principal.owner] : undefined,
+        });
+      }
+
+      if (targetDb === this.db) await access.refresh(client);
+      else await access.refresh();
+
+      if (current) {
+        await targetDb.query(`UPDATE ${targetDb.schema}.releases SET state='retired' WHERE digest=$1`, [current], client);
+        if (!inPlace) {
+          await targetDb.query(
+            `UPDATE ${targetDb.schema}.semantic_index_cursors SET state='paused', updated_at=now() WHERE ontology=$1 AND release=$2 AND state='active'`,
+            [model.document.id, current],
+            client,
+          );
+        }
+      }
+      await targetDb.query(
+        `INSERT INTO ${targetDb.schema}.ontology(id,release) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET release=excluded.release`,
+        [model.document.id, release],
+        client,
+      );
+      await targetDb.query(`UPDATE ${targetDb.schema}.releases SET state='active' WHERE digest=$1`, [release], client);
+      this.syncWatermarks.delete(release);
+      this.inPlaceBaselines.delete(release);
     };
-    if (transaction) await activate(transaction); else await this.db.transaction(activate);
+    if (transaction) await activate(transaction);
+    else await targetDb.transaction(activate);
     return model;
   }
-  async catchUp(release: string, bindings: Bindings, access: Access, permissionTarget?: string, transaction?: Sql) {
+
+  async catchUp(
+    release: string,
+    bindings: Bindings,
+    access: Access,
+    permissionTarget?: string,
+    transaction?: Sql,
+    suppliedTransform?: ProjectionTransform,
+  ) {
     const candidate = await this.get(release);
     this.checkBindings(candidate, bindings);
-    await access.refresh(); access.require(candidate.document.id, 'edit_definition', permissionTarget ?? candidate.document.id);
+    await access.refresh();
+    access.require(candidate.document.id, 'edit_definition', permissionTarget ?? candidate.document.id);
+    const targetDb = transaction ? this.db : this.adminDb;
+
     const synchronize = async (client: Sql) => {
-      await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('publication', candidate.document.id)], client);
-      const stored = (await this.db.query(`SELECT * FROM ${this.db.schema}.releases WHERE digest=$1 FOR UPDATE`, [release], client)).rows[0]!;
-      const transform = stored.transform_id ? this.transforms.get(stored.transform_id) : undefined;
-      if (stored.transform_id && !transform) throw new Conflict('Candidate transformation is unavailable; prepare it again with the original migration implementation');
+      await targetDb.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [targetDb.lockKey('publication', candidate.document.id)],
+        client,
+      );
+      const rls = await inspectCatalogRls(targetDb, client);
+      const stored = (
+        await targetDb.query(`SELECT * FROM ${targetDb.schema}.releases WHERE digest=$1 FOR UPDATE`, [release], client)
+      ).rows[0]!;
+      const transform =
+        suppliedTransform ??
+        (stored.transform_id ? this.transforms.get(stored.transform_id) ?? globalTransforms.get(stored.transform_id) : undefined);
+      if (stored.transform_id && !transform) {
+        throw new Conflict('Candidate transformation is unavailable; prepare it again with the original migration implementation');
+      }
+      if (stored.transform_id && transform) {
+        this.transforms.set(stored.transform_id, transform);
+        globalTransforms.set(stored.transform_id, transform);
+      }
+
       const live = await this.active(candidate.document.id, client);
-      if (stored.state !== 'prepared' || stored.prepared_from !== live.release) throw new Conflict('Candidate base changed; rebase before catching up');
-      if (await this.fingerprint(candidate.projection, client) !== stored.projection_fingerprint) throw new Conflict('Prepared projection changed');
-      const types = [...candidate.objects.keys()].filter(type=>type!=='OntologyScenario'), links = [...candidate.links.keys()];
-      // Remove outdated edges before objects, preserving foreign-key validity throughout catch-up.
-      await this.db.query(`DELETE FROM ${this.db.schema}.links target WHERE target.projection=$1 AND NOT EXISTS(
-        SELECT 1 FROM ${this.db.schema}.links source WHERE source.projection=$2 AND source.owner=target.owner AND source.type=target.type
-        AND source.from_type=target.from_type AND source.from_id=target.from_id AND source.to_type=target.to_type AND source.to_id=target.to_id)`, [candidate.projection,live.projection], client);
-      await this.db.query(`DELETE FROM ${this.db.schema}.objects target WHERE target.projection=$1 AND NOT EXISTS(
-        SELECT 1 FROM ${this.db.schema}.objects source WHERE source.projection=$2 AND source.owner=target.owner AND source.type=target.type AND source.id=target.id)`, [candidate.projection,live.projection], client);
+      if (stored.state !== 'prepared' || stored.prepared_from !== live.release) {
+        throw new Conflict('Candidate base changed; rebase before catching up');
+      }
+
+      const inPlace = candidate.projection === live.projection;
+      if (inPlace) {
+        if (rls.restricted && !rls.currentOwner && access.principal.owner) {
+          await targetDb.setOwner(client, access.principal.owner);
+        }
+        await validateSemanticIndexes(targetDb, live.release, candidate, candidate.bindings, client);
+        await this.validateEditState(targetDb, candidate, candidate.projection, client, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
+        const prior = this.inPlaceBaselines.get(release);
+        const nowCommit = await this.currentCommitWatermark(targetDb, client);
+        let objectsUpdated = 0;
+        let linksAdded = 0;
+        if (rls.restricted) {
+          const sourceFp = digest({ inPlaceRls: true, projection: candidate.projection, ontology: candidate.document.id, base: live.release });
+          const projFp = digest({ inPlaceRls: true, projection: candidate.projection, definition: candidate.digest });
+          await targetDb.query(
+            `UPDATE ${targetDb.schema}.releases SET source_fingerprint=$2,projection_fingerprint=$3 WHERE digest=$1`,
+            [release, sourceFp, projFp],
+            client,
+          );
+          this.inPlaceBaselines.set(release, { objects: 0, links: 0, commitSeq: nowCommit });
+        } else {
+          const counted = await this.fingerprintWithCounts(
+            live.projection,
+            client,
+            candidate.document.id,
+            DEFAULT_PROJECTION_COPY_PAGE_SIZE,
+          );
+          const projFp = await this.fingerprint(candidate.projection, client, undefined, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
+          if (prior) {
+            let committedObjs = 0;
+            let committedLinks = 0;
+            if (nowCommit > prior.commitSeq) {
+              const deltaRow = (
+                await targetDb.query<{ obj_count: number; link_count: number }>(
+                  `WITH commits AS (
+                     SELECT owner, xact FROM ${targetDb.schema}.change_commits
+                     WHERE commit_seq > $1::bigint AND commit_seq <= $2::bigint
+                   )
+                   SELECT
+                     (SELECT count(DISTINCT (h.owner, h.type, h.id))::int
+                      FROM commits c JOIN ${targetDb.schema}.edit_history h
+                        ON h.owner=c.owner AND h.xact=c.xact AND h.projection=$3) AS obj_count,
+                     (SELECT count(DISTINCT (l.owner, l.type, l.from_type, l.from_id, l.to_type, l.to_id))::int
+                      FROM commits c JOIN ${targetDb.schema}.link_history l
+                        ON l.owner=c.owner AND l.xact=c.xact AND l.projection=$3 AND l.operation='link') AS link_count`,
+                  [prior.commitSeq.toString(), nowCommit.toString(), live.projection],
+                  client,
+                )
+              ).rows[0];
+              committedObjs = deltaRow?.obj_count ?? 0;
+              committedLinks = deltaRow?.link_count ?? 0;
+            }
+            objectsUpdated = Math.max(committedObjs, Math.max(0, counted.objects - prior.objects));
+            linksAdded = Math.max(committedLinks, Math.max(0, counted.links - prior.links));
+          }
+          await targetDb.query(
+            `UPDATE ${targetDb.schema}.releases SET source_fingerprint=$2,projection_fingerprint=$3 WHERE digest=$1`,
+            [release, counted.fingerprint, projFp],
+            client,
+          );
+          this.inPlaceBaselines.set(release, { objects: counted.objects, links: counted.links, commitSeq: nowCommit });
+        }
+        if (targetDb === this.db) await access.refresh(client);
+        else await access.refresh();
+        return { release, projection: candidate.projection, objectsUpdated, linksAdded };
+      }
+
+      if (rls.restricted) {
+        throw new Conflict(
+          `Candidate catch-up cannot run under restrictive owner RLS (current owner: ${rls.currentOwner ?? 'NULL'}) without a catalog/admin role`,
+        );
+      }
+
+      if ((await this.fingerprint(candidate.projection, client)) !== stored.projection_fingerprint) {
+        throw new Conflict('Prepared projection changed');
+      }
+
+      const types = [...candidate.objects.keys()].filter(type => type !== 'OntologyScenario');
+      const links = [...candidate.links.keys()];
+      const watermarkState = this.syncWatermarks.get(release);
+      const currentWatermark = await this.currentCommitWatermark(targetDb, client);
+
+      // Fast incremental delta path via `change_commits` when commits accrued since prepare/last catch-up.
+      if (watermarkState && currentWatermark > watermarkState.commitSeq) {
+        const deltaObjects = (
+          await targetDb.query<{ owner: string; type: string; id: string }>(
+            `SELECT DISTINCT h.owner, h.type, h.id
+             FROM ${targetDb.schema}.change_commits c
+             JOIN ${targetDb.schema}.edit_history h
+               ON h.owner=c.owner AND h.xact=c.xact AND h.projection=$3
+             WHERE c.commit_seq > $1::bigint AND c.commit_seq <= $2::bigint
+               AND h.type <> 'OntologyScenario'
+             ORDER BY h.owner, h.type, h.id`,
+            [watermarkState.commitSeq.toString(), currentWatermark.toString(), live.projection],
+            client,
+          )
+        ).rows;
+
+        const deltaLinks = (
+          await targetDb.query<{
+            owner: string;
+            type: string;
+            from_type: string;
+            from_id: string;
+            to_type: string;
+            to_id: string;
+          }>(
+            `SELECT DISTINCT l.owner, l.type, l.from_type, l.from_id, l.to_type, l.to_id
+             FROM ${targetDb.schema}.change_commits c
+             JOIN ${targetDb.schema}.link_history l
+               ON l.owner=c.owner AND l.xact=c.xact AND l.projection=$3
+             WHERE c.commit_seq > $1::bigint AND c.commit_seq <= $2::bigint
+               AND l.from_type <> 'OntologyScenario' AND l.to_type <> 'OntologyScenario'
+             ORDER BY l.owner, l.type, l.from_type, l.from_id, l.to_type, l.to_id`,
+            [watermarkState.commitSeq.toString(), currentWatermark.toString(), live.projection],
+            client,
+          )
+        ).rows;
+
+        let updated = 0;
+        let linksAdded = 0;
+
+        if (deltaLinks.length) {
+          const deltaLinksJson = JSON.stringify(deltaLinks);
+          await targetDb.query(
+            `DELETE FROM ${targetDb.schema}.links target
+             USING jsonb_to_recordset($2::jsonb) AS k(owner text, type text, from_type text, from_id text, to_type text, to_id text)
+             WHERE target.projection=$1
+               AND target.owner=k.owner AND target.type=k.type
+               AND target.from_type=k.from_type AND target.from_id=k.from_id
+               AND target.to_type=k.to_type AND target.to_id=k.to_id
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${targetDb.schema}.links source
+                 WHERE source.projection=$3 AND source.owner=k.owner AND source.type=k.type
+                   AND source.from_type=k.from_type AND source.from_id=k.from_id
+                   AND source.to_type=k.to_type AND source.to_id=k.to_id
+               )`,
+            [candidate.projection, deltaLinksJson, live.projection],
+            client,
+          );
+        }
+
+        if (deltaObjects.length) {
+          const deltaObjsJson = JSON.stringify(deltaObjects);
+          // Delete incident links on objects removed in live before deleting target objects (FK safety).
+          await targetDb.query(
+            `DELETE FROM ${targetDb.schema}.links target
+             USING jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+             WHERE target.projection=$1 AND target.owner=k.owner
+               AND ((target.from_type=k.type AND target.from_id=k.id) OR (target.to_type=k.type AND target.to_id=k.id))
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${targetDb.schema}.objects source
+                 WHERE source.projection=$3 AND source.owner=k.owner AND source.type=k.type AND source.id=k.id
+               )`,
+            [candidate.projection, deltaObjsJson, live.projection],
+            client,
+          );
+          await targetDb.query(
+            `DELETE FROM ${targetDb.schema}.objects target
+             USING jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+             WHERE target.projection=$1 AND target.owner=k.owner AND target.type=k.type AND target.id=k.id
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${targetDb.schema}.objects source
+                 WHERE source.projection=$3 AND source.owner=k.owner AND source.type=k.type AND source.id=k.id
+               )`,
+            [candidate.projection, deltaObjsJson, live.projection],
+            client,
+          );
+
+          const candidateDeltaObjects = deltaObjects.filter(d => candidate.objects.has(d.type));
+          if (candidateDeltaObjects.length) {
+            const candidateDeltaJson = JSON.stringify(candidateDeltaObjects);
+            const liveRows = (
+              await targetDb.query<{
+                owner: string;
+                type: string;
+                id: string;
+                revision: string | number;
+                properties: Record<string, unknown>;
+              }>(
+                `SELECT s.owner, s.type, s.id, s.revision, s.properties
+                 FROM ${targetDb.schema}.objects s
+                 JOIN jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+                   ON s.owner=k.owner AND s.type=k.type AND s.id=k.id
+                 WHERE s.projection=$1
+                 ORDER BY s.owner, s.type, s.id`,
+                [live.projection, candidateDeltaJson],
+                client,
+              )
+            ).rows;
+            if (liveRows.length) {
+              const projected = liveRows.map(row => {
+                const allowed = candidate.object(row.type).properties;
+                const shouldTransform =
+                  transform && (!watermarkState.affectedTypes || watermarkState.affectedTypes.has(row.type));
+                const rawProps = shouldTransform
+                  ? transform({ type: row.type, id: row.id }, structuredClone(row.properties))
+                  : row.properties;
+                if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) {
+                  throw new Conflict('Projection transformation must return object properties');
+                }
+                const fields = Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name]));
+                return {
+                  ...row,
+                  properties: candidate.parseObject({ type: row.type, id: row.id }, fields),
+                };
+              });
+              await targetDb.query(
+                `INSERT INTO ${targetDb.schema}.objects(projection,owner,type,id,revision,properties)
+                 SELECT $1,owner,type,id,revision,properties
+                 FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,id text,revision bigint,properties jsonb)
+                 ON CONFLICT(projection,owner,type,id) DO UPDATE SET revision=excluded.revision,properties=excluded.properties`,
+                [candidate.projection, JSON.stringify(projected)],
+                client,
+              );
+              updated = projected.length;
+            }
+
+            // Incrementally refresh source_values & object_edits ONLY for delta objects.
+            await targetDb.query(
+              `DELETE FROM ${targetDb.schema}.source_values t
+               USING jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+               WHERE t.projection=$1 AND t.owner=k.owner AND t.type=k.type AND t.id=k.id`,
+              [candidate.projection, candidateDeltaJson],
+              client,
+            );
+            await targetDb.query(
+              `INSERT INTO ${targetDb.schema}.source_values(projection,owner,type,id,source,properties,observed_at)
+               SELECT $2,s.owner,s.type,s.id,s.source,s.properties,s.observed_at
+               FROM ${targetDb.schema}.source_values s
+               JOIN jsonb_to_recordset($3::jsonb) AS k(owner text, type text, id text)
+                 ON s.owner=k.owner AND s.type=k.type AND s.id=k.id
+               WHERE s.projection=$1`,
+              [live.projection, candidate.projection, candidateDeltaJson],
+              client,
+            );
+            await targetDb.query(
+              `DELETE FROM ${targetDb.schema}.object_edits t
+               USING jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
+               WHERE t.projection=$1 AND t.owner=k.owner AND t.type=k.type AND t.id=k.id`,
+              [candidate.projection, candidateDeltaJson],
+              client,
+            );
+            await targetDb.query(
+              `INSERT INTO ${targetDb.schema}.object_edits(projection,owner,type,id,overrides,deleted,created)
+               SELECT $2,e.owner,e.type,e.id,e.overrides,e.deleted,e.created
+               FROM ${targetDb.schema}.object_edits e
+               JOIN jsonb_to_recordset($3::jsonb) AS k(owner text, type text, id text)
+                 ON e.owner=k.owner AND e.type=k.type AND e.id=k.id
+               WHERE e.projection=$1`,
+              [live.projection, candidate.projection, candidateDeltaJson],
+              client,
+            );
+            if (transform) {
+              const affectedDelta = watermarkState.affectedTypes
+                ? candidateDeltaObjects.filter(d => watermarkState.affectedTypes!.has(d.type))
+                : candidateDeltaObjects;
+              await migrateProjectionIdentities(
+                targetDb,
+                live.projection,
+                candidate.projection,
+                candidate,
+                transform,
+                affectedDelta,
+                client,
+              );
+            }
+            await this.validateEditState(
+              targetDb,
+              candidate,
+              candidate.projection,
+              client,
+              DEFAULT_PROJECTION_COPY_PAGE_SIZE,
+              candidateDeltaObjects,
+            );
+          }
+        }
+
+        if (deltaLinks.length && links.length) {
+          const candidateDeltaLinks = deltaLinks.filter(l => candidate.links.has(l.type));
+          if (candidateDeltaLinks.length) {
+            const presentEdges = (
+              await targetDb.query<{
+                owner: string;
+                type: string;
+                from_type: string;
+                from_id: string;
+                to_type: string;
+                to_id: string;
+              }>(
+                `SELECT s.owner, s.type, s.from_type, s.from_id, s.to_type, s.to_id
+                 FROM ${targetDb.schema}.links s
+                 JOIN jsonb_to_recordset($2::jsonb) AS k(owner text, type text, from_type text, from_id text, to_type text, to_id text)
+                   ON s.owner=k.owner AND s.type=k.type
+                  AND s.from_type=k.from_type AND s.from_id=k.from_id
+                  AND s.to_type=k.to_type AND s.to_id=k.to_id
+                 WHERE s.projection=$1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM ${targetDb.schema}.links t
+                     WHERE t.projection=$3 AND t.owner=s.owner AND t.type=s.type
+                       AND t.from_type=s.from_type AND t.from_id=s.from_id
+                       AND t.to_type=s.to_type AND t.to_id=s.to_id
+                   )`,
+                [live.projection, JSON.stringify(candidateDeltaLinks), candidate.projection],
+                client,
+              )
+            ).rows;
+            if (presentEdges.length) {
+              const mapped = presentEdges.map(row => {
+                const link = candidate.links.get(row.type)!;
+                if (link.from.type !== row.from_type || link.to.type !== row.to_type) {
+                  throw new Conflict('Link endpoints need a compatible source projection');
+                }
+                return {
+                  ...row,
+                  single_from: link.from.cardinality === 'one',
+                  single_to: link.to.cardinality === 'one',
+                };
+              });
+              await targetDb.query(
+                `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+                 SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to
+                 FROM jsonb_to_recordset($2::jsonb)
+                   AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)
+                 ON CONFLICT DO NOTHING`,
+                [candidate.projection, JSON.stringify(mapped)],
+                client,
+              );
+              linksAdded = mapped.length;
+            }
+          }
+        }
+
+        await syncSemanticIndexesIncremental(targetDb, live.release, candidate, candidate, client, deltaObjects);
+        if (targetDb === this.db) await access.refresh(client);
+        else await access.refresh();
+        const newSourceFp = await this.fingerprint(live.projection, client, candidate.document.id);
+        const newProjFp = await this.fingerprint(candidate.projection, client);
+        await targetDb.query(
+          `UPDATE ${targetDb.schema}.releases SET source_fingerprint=$2,projection_fingerprint=$3 WHERE digest=$1`,
+          [release, newSourceFp, newProjFp],
+          client,
+        );
+        this.syncWatermarks.set(release, { commitSeq: currentWatermark, affectedTypes: watermarkState.affectedTypes });
+        return { release, projection: candidate.projection, objectsUpdated: updated, linksAdded };
+      }
+
+      // Fallback keyset diff catch-up (e.g. after process restart or untracked raw-SQL table edits).
+      await targetDb.query(
+        `DELETE FROM ${targetDb.schema}.links target WHERE target.projection=$1 AND NOT EXISTS(
+           SELECT 1 FROM ${targetDb.schema}.links source WHERE source.projection=$2 AND source.owner=target.owner AND source.type=target.type
+           AND source.from_type=target.from_type AND source.from_id=target.from_id AND source.to_type=target.to_type AND source.to_id=target.to_id)`,
+        [candidate.projection, live.projection],
+        client,
+      );
+      await targetDb.query(
+        `DELETE FROM ${targetDb.schema}.objects target WHERE target.projection=$1 AND NOT EXISTS(
+           SELECT 1 FROM ${targetDb.schema}.objects source WHERE source.projection=$2 AND source.owner=target.owner AND source.type=target.type AND source.id=target.id)`,
+        [candidate.projection, live.projection],
+        client,
+      );
       let cursor: string[] | null = null;
       let updated = 0;
+      const changedIdentities: { owner: string; type: string; id: string }[] = [];
       for (;;) {
-        const rows: Record<string, any>[] = (await this.db.query(`SELECT source.owner,source.type,source.id,source.revision,source.properties FROM ${this.db.schema}.objects source
-          LEFT JOIN ${this.db.schema}.objects target ON target.projection=$1 AND target.owner=source.owner AND target.type=source.type AND target.id=source.id
-          WHERE source.projection=$2 AND source.type=ANY($3::text[]) AND (target.id IS NULL OR source.revision IS DISTINCT FROM target.revision OR source.properties IS DISTINCT FROM target.properties)
-          AND ($4::text[] IS NULL OR (source.owner,source.type,source.id)>($4[1],$4[2],$4[3])) ORDER BY source.owner,source.type,source.id LIMIT 500`, [candidate.projection,live.projection,types,cursor], client)).rows;
+        const rows: Record<string, any>[] = (
+          await targetDb.query(
+            `SELECT source.owner,source.type,source.id,source.revision,source.properties FROM ${targetDb.schema}.objects source
+             LEFT JOIN ${targetDb.schema}.objects target ON target.projection=$1 AND target.owner=source.owner AND target.type=source.type AND target.id=source.id
+             WHERE source.projection=$2 AND source.type=ANY($3::text[]) AND (target.id IS NULL OR source.revision IS DISTINCT FROM target.revision OR source.properties IS DISTINCT FROM target.properties)
+             AND ($4::text[] IS NULL OR (source.owner,source.type,source.id)>($4[1],$4[2],$4[3])) ORDER BY source.owner,source.type,source.id LIMIT 500`,
+            [candidate.projection, live.projection, types, cursor],
+            client,
+          )
+        ).rows;
         if (!rows.length) break;
-        const projected = rows.map(row => ({ ...row, properties: candidate.parseObject({type:row.type,id:row.id}, transform ? transform({type:row.type,id:row.id},structuredClone(row.properties)) : Object.fromEntries(Object.entries(row.properties).filter(([name])=>candidate.object(row.type).properties[name]))) }));
-        await this.db.query(`INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,revision,properties)
-          SELECT $1,owner,type,id,revision,properties FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,id text,revision bigint,properties jsonb)
-          ON CONFLICT(projection,owner,type,id) DO UPDATE SET revision=excluded.revision,properties=excluded.properties`, [candidate.projection,JSON.stringify(projected)], client);
+        const projected = rows.map(row => {
+          changedIdentities.push({ owner: String(row.owner), type: String(row.type), id: String(row.id) });
+          const allowed = candidate.object(row.type).properties;
+          const rawProps = transform
+            ? transform({ type: row.type, id: row.id }, structuredClone(row.properties))
+            : row.properties;
+          return {
+            ...row,
+            properties: candidate.parseObject(
+              { type: row.type, id: row.id },
+              Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name])),
+            ),
+          };
+        });
+        await targetDb.query(
+          `INSERT INTO ${targetDb.schema}.objects(projection,owner,type,id,revision,properties)
+           SELECT $1,owner,type,id,revision,properties FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,id text,revision bigint,properties jsonb)
+           ON CONFLICT(projection,owner,type,id) DO UPDATE SET revision=excluded.revision,properties=excluded.properties`,
+          [candidate.projection, JSON.stringify(projected)],
+          client,
+        );
         updated += rows.length;
-        const last=rows.at(-1)!; cursor=[last.owner,last.type,last.id];
+        const last = rows.at(-1)!;
+        cursor = [last.owner, last.type, last.id];
       }
       let linksAdded = 0;
       if (links.length) {
         const pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE;
         let edgeCursor: [string, string, string, string, string, string] | null = null;
         for (;;) {
-          const edges: { owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string }[] = (await this.db.query<{
-            owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string;
-          }>(
-            edgeCursor
-              ? `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
-                 FROM ${this.db.schema}.links source
-                 WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
-                   AND (source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id)>($5,$6,$7,$8,$9,$10)
-                   AND NOT EXISTS(
-                     SELECT 1 FROM ${this.db.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
-                     AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
-                 ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`
-              : `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
-                 FROM ${this.db.schema}.links source
-                 WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
-                   AND NOT EXISTS(
-                     SELECT 1 FROM ${this.db.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
-                     AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
-                 ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`,
-            edgeCursor ? [live.projection, links, candidate.projection, pageSize, ...edgeCursor] : [live.projection, links, candidate.projection, pageSize],
-            client,
-          )).rows;
+          const edges: {
+            owner: string;
+            type: string;
+            from_type: string;
+            from_id: string;
+            to_type: string;
+            to_id: string;
+          }[] = (
+            await targetDb.query<{
+              owner: string;
+              type: string;
+              from_type: string;
+              from_id: string;
+              to_type: string;
+              to_id: string;
+            }>(
+              edgeCursor
+                ? `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
+                   FROM ${targetDb.schema}.links source
+                   WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
+                     AND (source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id)>($5,$6,$7,$8,$9,$10)
+                     AND NOT EXISTS(
+                       SELECT 1 FROM ${targetDb.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
+                       AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
+                   ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`
+                : `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
+                   FROM ${targetDb.schema}.links source
+                   WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
+                     AND NOT EXISTS(
+                       SELECT 1 FROM ${targetDb.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
+                       AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
+                   ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`,
+              edgeCursor
+                ? [live.projection, links, candidate.projection, pageSize, ...edgeCursor]
+                : [live.projection, links, candidate.projection, pageSize],
+              client,
+            )
+          ).rows;
           if (!edges.length) break;
           const mapped = edges.map(row => {
             const link = candidate.links.get(row.type)!;
-            if (link.from.type !== row.from_type || link.to.type !== row.to_type) throw new Conflict('Link endpoints need a compatible source projection');
-            return { ...row, single_from: link.from.cardinality === 'one', single_to: link.to.cardinality === 'one' };
+            if (link.from.type !== row.from_type || link.to.type !== row.to_type) {
+              throw new Conflict('Link endpoints need a compatible source projection');
+            }
+            return {
+              ...row,
+              single_from: link.from.cardinality === 'one',
+              single_to: link.to.cardinality === 'one',
+            };
           });
-          await this.db.query(
-            `INSERT INTO ${this.db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+          await targetDb.query(
+            `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
              SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb)
              AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,
             [candidate.projection, JSON.stringify(mapped)],
@@ -426,78 +1845,249 @@ export class Metadata {
           edgeCursor = [last.owner, last.type, last.from_type, last.from_id, last.to_type, last.to_id];
         }
       }
-      await copyEditState(this.db,live.projection,candidate.projection,client,types);
-      if (transform) await migrateProjectionState(this.db,live.projection,candidate.projection,candidate,transform,client);
-      await this.validateEditState(candidate,candidate.projection,client);
-      await copySemanticIndexes(this.db,live.release,candidate,candidate,client);
-      await access.refresh(client);
-      await this.db.query(`UPDATE ${this.db.schema}.releases SET source_fingerprint=$2,projection_fingerprint=$3 WHERE digest=$1`,[release,await this.fingerprint(live.projection,client,candidate.document.id),await this.fingerprint(candidate.projection,client)],client);
-      return {release,projection:candidate.projection,objectsUpdated:updated,linksAdded};
+      await copyEditState(targetDb, live.projection, candidate.projection, client, types);
+      if (transform) {
+        if (changedIdentities.length && changedIdentities.length < 500) {
+          await migrateProjectionIdentities(targetDb, live.projection, candidate.projection, candidate, transform, changedIdentities, client);
+        } else {
+          await migrateProjectionState(targetDb, live.projection, candidate.projection, candidate, transform, client);
+        }
+      }
+      await this.validateEditState(targetDb, candidate, candidate.projection, client);
+      await copySemanticIndexes(targetDb, live.release, candidate, candidate, client);
+      if (targetDb === this.db) await access.refresh(client);
+      else await access.refresh();
+      await targetDb.query(
+        `UPDATE ${targetDb.schema}.releases SET source_fingerprint=$2,projection_fingerprint=$3 WHERE digest=$1`,
+        [release, await this.fingerprint(live.projection, client, candidate.document.id), await this.fingerprint(candidate.projection, client)],
+        client,
+      );
+      this.syncWatermarks.set(release, { commitSeq: currentWatermark, affectedTypes: watermarkState?.affectedTypes });
+      return { release, projection: candidate.projection, objectsUpdated: updated, linksAdded };
     };
-    return transaction ? synchronize(transaction) : this.db.transaction(synchronize);
+    return transaction ? synchronize(transaction) : targetDb.transaction(synchronize);
   }
-  async publish(input: unknown, bindings: Bindings, access: Access, transform?: ProjectionTransform) { return this.activate((await this.prepare(input, bindings, access, transform)).release, bindings, access); }
-  async prepareRollback(targetRelease: string, bindings: Bindings, access: Access, transform?: ProjectionTransform, permissionTarget?: string): Promise<PublishedOntology> {
-    const row = (await this.db.query<{ digest: string; state: string | null }>(`SELECT digest,state FROM ${this.db.schema}.releases WHERE digest=$1`, [targetRelease])).rows[0];
+
+  /**
+   * Garbage-collects cloned storage (`links`, `objects`, `source_values`, `object_edits`, and retired `semantic_vectors`)
+   * for retired projections that are NOT pinned by active/prepared releases, unfinished tasks, open scenarios, or active workflows.
+   * Preserves `edit_history`, `link_history`, and `time_series_points` so bi-temporal `asOf` and time-series lineage remain intact.
+   */
+  async pruneRetiredProjections(
+    access?: Access,
+    ontologyId = this.ontologyId,
+    options?: { catalogRole?: string },
+  ): Promise<PruneProjectionsResult> {
+    if (access) {
+      await access.refresh();
+      access.require(ontologyId, 'manage_definition', ontologyId);
+    }
+    const targetDb = this.adminDb;
+    return targetDb.transaction(async client => {
+      await targetDb.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [targetDb.lockKey('publication', ontologyId)],
+        client,
+      );
+      await assertCatalogUnrestricted(targetDb, client, 'Metadata.pruneRetiredProjections', options?.catalogRole);
+      const s = targetDb.schema;
+      const eligible = (
+        await targetDb.query<{ projection: string }>(
+          `SELECT DISTINCT r.projection
+           FROM ${s}.releases r
+           WHERE r.body->>'id' = $1
+             AND r.projection IS NOT NULL
+             AND r.state = 'retired'
+             AND NOT EXISTS (
+               SELECT 1 FROM ${s}.releases pin
+               WHERE pin.projection = r.projection
+                 AND (
+                   pin.state IN ('active', 'prepared')
+                   OR EXISTS (SELECT 1 FROM ${s}.ontology o WHERE o.release = pin.digest)
+                   OR EXISTS (
+                     SELECT 1 FROM ${s}.ontology_branches b
+                     WHERE b.candidate = pin.digest AND b.state <> 'merged'
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM ${s}.tasks t
+                     WHERE t.release = pin.digest AND t.state IN ('submitted', 'working', 'input-required')
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM ${s}.scenarios sc
+                     WHERE sc.release = pin.digest AND sc.state = 'open' AND sc.expires_at > now()
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM ${s}.workflow_runs w
+                     WHERE w.release = pin.digest
+                       AND w.state IN ('pending', 'working', 'waiting-proposal', 'waiting-approval')
+                   )
+                 )
+             )
+           ORDER BY r.projection`,
+          [ontologyId],
+          client,
+        )
+      ).rows.map(r => r.projection);
+
+      if (!eligible.length) {
+        if (access && targetDb === this.db) await access.refresh(client);
+        return { prunedProjections: [], objectsDeleted: 0, linksDeleted: 0 };
+      }
+
+      const linksRes = await targetDb.query(
+        `DELETE FROM ${s}.links WHERE projection = ANY($1::text[])`,
+        [eligible],
+        client,
+      );
+      const objectsRes = await targetDb.query(
+        `DELETE FROM ${s}.objects WHERE projection = ANY($1::text[])`,
+        [eligible],
+        client,
+      );
+      await targetDb.query(`DELETE FROM ${s}.source_values WHERE projection = ANY($1::text[])`, [eligible], client);
+      await targetDb.query(`DELETE FROM ${s}.object_edits WHERE projection = ANY($1::text[])`, [eligible], client);
+      await targetDb.query(
+        `DELETE FROM ${s}.semantic_vectors v
+         USING ${s}.releases r
+         WHERE v.release = r.digest AND r.projection = ANY($1::text[]) AND r.state = 'retired'`,
+        [eligible],
+        client,
+      );
+
+      if (access && targetDb === this.db) await access.refresh(client);
+      else if (access) await access.refresh();
+      return {
+        prunedProjections: eligible,
+        objectsDeleted: objectsRes.rowCount ?? 0,
+        linksDeleted: linksRes.rowCount ?? 0,
+      };
+    });
+  }
+
+  async publish(
+    input: unknown,
+    bindings: Bindings,
+    access: Access,
+    transform?: ProjectionTransform,
+    options?: PrepareOptions,
+  ) {
+    const prepared = await this.prepare(input, bindings, access, transform, undefined, options);
+    return this.activate(prepared.release, bindings, access);
+  }
+
+  async prepareRollback(
+    targetRelease: string,
+    bindings: Bindings,
+    access: Access,
+    transform?: ProjectionTransform,
+    permissionTarget?: string,
+  ): Promise<PublishedOntology> {
+    const row = (
+      await this.db.query<{ digest: string; state: string | null }>(
+        `SELECT digest,state FROM ${this.db.schema}.releases WHERE digest=$1`,
+        [targetRelease],
+      )
+    ).rows[0];
     if (!row) throw new NotFound('Ontology release is unavailable');
     if (row.state === 'active') throw new Conflict('Target release is already active');
     if (row.state !== 'retired') throw new Conflict('Rollback requires a previously active retired release');
     const target = await this.get(targetRelease);
     const current = await this.active(target.document.id);
     if (current.release === targetRelease) throw new Conflict('Target release is already active');
-    return this.prepare(target.document, bindings, access, transform, permissionTarget);
+    return this.prepare(target.document, bindings, access, transform, permissionTarget, { stageCandidate: true });
   }
-  async rollback(targetRelease: string, bindings: Bindings, access: Access, options?: { transform?: ProjectionTransform; permissionTarget?: string }): Promise<PublishedOntology> {
-    const prepared = await this.prepareRollback(targetRelease, bindings, access, options?.transform, options?.permissionTarget);
+
+  async rollback(
+    targetRelease: string,
+    bindings: Bindings,
+    access: Access,
+    options?: { transform?: ProjectionTransform; permissionTarget?: string },
+  ): Promise<PublishedOntology> {
+    const prepared = await this.prepareRollback(
+      targetRelease,
+      bindings,
+      access,
+      options?.transform,
+      options?.permissionTarget,
+    );
     return this.activate(prepared.release, bindings, access);
   }
+
   compatibilityDigest(model: PublishedOntology, bindings?: Bindings): string {
     return digest({ definition: model.digest, bindings: bindings ? bindings.describe(model) : model.bindings });
   }
+
   isContractCompatible(model: PublishedOntology, bindings: Bindings): boolean {
     return this.compatibilityDigest(model) === this.compatibilityDigest(model, bindings);
   }
+
   checkBindings(model: PublishedOntology, bindings: Bindings, options?: { allowCompatibleRuntime?: boolean }) {
     const runtimeMismatch = !options?.allowCompatibleRuntime && model.runtimeId !== this.db.runtimeId;
-    if (runtimeMismatch || !this.isContractCompatible(model, bindings)) throw new Conflict('The publication does not match this runtime implementation');
+    if (runtimeMismatch || !this.isContractCompatible(model, bindings)) {
+      throw new Conflict('The publication does not match this runtime implementation');
+    }
   }
+
   async active(id = this.ontologyId, client?: Sql, lock = false): Promise<PublishedOntology> {
-    if (lock) await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [this.db.lockKey('publication', id)], client);
+    if (lock) {
+      await this.db.query(
+        'SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))',
+        [this.db.lockKey('publication', id)],
+        client,
+      );
+    }
     const result = await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`, [id], client);
     if (!result.rows[0]) throw new NotFound('Published Ontology is unavailable');
     return this.get(String(result.rows[0].release), client);
   }
+
   /** Permit restart from the pinned definition only through independently reviewed branch activations. */
   async reviewedFrom(model: PublishedOntology, baseline: string) {
-    const {rows} = await this.db.query(`WITH RECURSIVE lineage(digest) AS (
-      SELECT $1::text
-      UNION
-      SELECT b.base_release FROM lineage l
-      JOIN ${this.db.schema}.ontology_branches b ON b.candidate=l.digest
-      JOIN ${this.db.schema}.releases r ON r.digest=b.candidate AND r.prepared_from=b.base_release
-      WHERE b.ontology=$2 AND b.state='merged' AND b.reviewed_digest IS NOT NULL AND b.reviewer<>b.author
-    ) SELECT 1 FROM lineage JOIN ${this.db.schema}.releases r USING(digest)
-      WHERE r.definition_digest=$3 AND r.body->>'id'=$2 LIMIT 1`, [model.release, model.document.id, baseline]);
+    const { rows } = await this.db.query(
+      `WITH RECURSIVE lineage(digest) AS (
+         SELECT $1::text
+         UNION
+         SELECT b.base_release FROM lineage l
+         JOIN ${this.db.schema}.ontology_branches b ON b.candidate=l.digest
+         JOIN ${this.db.schema}.releases r ON r.digest=b.candidate AND r.prepared_from=b.base_release
+         WHERE b.ontology=$2 AND b.state='merged' AND b.reviewed_digest IS NOT NULL AND b.reviewer<>b.author
+       ) SELECT 1 FROM lineage JOIN ${this.db.schema}.releases r USING(digest)
+         WHERE r.definition_digest=$3 AND r.body->>'id'=$2 LIMIT 1`,
+      [model.release, model.document.id, baseline],
+    );
     return rows.length > 0;
   }
-  async findAncestor(model: PublishedOntology, identity: string, client?: Sql, match: 'definition'|'release' = 'definition') {
-    const field=match==='release'?'digest':'definition_digest';
-    const {rows} = await this.db.query<{digest:string}>(`WITH RECURSIVE ancestors AS (
-      SELECT digest,prepared_from,definition_digest FROM ${this.db.schema}.releases WHERE digest=$1
-      UNION ALL
-      SELECT r.digest,r.prepared_from,r.definition_digest FROM ${this.db.schema}.releases r
-      JOIN ancestors a ON r.digest=a.prepared_from WHERE a.${field}<>$2
-    ) SELECT digest FROM ancestors WHERE ${field}=$2`, [model.release,identity],client);
-    if (rows[0]) return this.get(rows[0].digest,client);
+
+  async findAncestor(
+    model: PublishedOntology,
+    identity: string,
+    client?: Sql,
+    match: 'definition' | 'release' = 'definition',
+  ) {
+    const field = match === 'release' ? 'digest' : 'definition_digest';
+    const { rows } = await this.db.query<{ digest: string }>(
+      `WITH RECURSIVE ancestors AS (
+         SELECT digest,prepared_from,definition_digest FROM ${this.db.schema}.releases WHERE digest=$1
+         UNION ALL
+         SELECT r.digest,r.prepared_from,r.definition_digest FROM ${this.db.schema}.releases r
+         JOIN ancestors a ON r.digest=a.prepared_from WHERE a.${field}<>$2
+       ) SELECT digest FROM ancestors WHERE ${field}=$2`,
+      [model.release, identity],
+      client,
+    );
+    if (rows[0]) return this.get(rows[0].digest, client);
   }
+
   async get(release: string, client?: Sql): Promise<PublishedOntology> {
-    const cached = this.models.get(release); if (cached) return cached;
+    const cached = this.models.get(release);
+    if (cached) return cached;
     const row = (await this.db.query(`SELECT * FROM ${this.db.schema}.releases WHERE digest=$1`, [release], client)).rows[0];
     if (!row) throw new NotFound('Ontology release is unavailable');
     if (!row.projection) throw new Error('Published projection is unavailable');
     const model = new PublishedOntology(row.body, release, row.projection, row.runtime_id, row.bindings);
     if (model.digest !== row.definition_digest) throw new Error('Ontology release content differs');
     if (this.models.size >= 16) this.models.delete(this.models.keys().next().value!);
-    this.models.set(release, model); return model;
+    this.models.set(release, model);
+    return model;
   }
 }

@@ -1,3 +1,4 @@
+import { Conflict } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
@@ -6,6 +7,14 @@ import { resource, type Requirement } from './access.js';
 export async function upgradePublicationStorage(db: Database) {
   const columns = await db.query(`SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped`, [`${db.schema}.objects`]);
   if (!columns.rowCount) { await db.initialize(); return; }
+  const rls = (await db.query<{ restricted: boolean }>(
+    `SELECT coalesce(row_security_active(to_regclass($1)), false)
+       AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid=to_regclass($1) AND NOT p.polpermissive) AS restricted`,
+    [`${db.schema}.objects`],
+  )).rows[0];
+  if (rls?.restricted) {
+    throw new Conflict('Storage upgrade requires the schema owner or catalog admin role without restrictive owner RLS');
+  }
   const legacy = !columns.rows.some(row => row.attname === 'projection');
   if (legacy) await db.transaction(async client => {
     await db.query(`LOCK TABLE ${db.schema}.objects,${db.schema}.links,${db.schema}.tasks IN ACCESS EXCLUSIVE MODE`, [], client);
