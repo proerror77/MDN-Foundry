@@ -2,7 +2,7 @@ import { HotEditBuffer } from './hot-edit-buffer.js';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { LinkData, ObjectRef } from '../ontology/schema.js';
 import type { Database } from './database.js';
-import { Objects, type ScenarioObjectWrite } from './objects.js';
+import { Objects, type ObjectCreateInput, type ScenarioObjectWrite } from './objects.js';
 import { objectLinks, objectLinksBatch } from './scenario-store.js';
 
 type Snapshot = { revision: number; properties: Record<string, unknown> } | null;
@@ -70,10 +70,23 @@ export class JournalObjects extends Objects {
     const key = digest(edge);
     if (!this.beforeLinks.has(key)) this.beforeLinks.set(key, { edge, before: await this.linkPresent(edge) });
   }
+  protected override onObjectsCreated(refs: readonly ObjectRef[]) {
+    for (const ref of refs) {
+      const key = digest(ref);
+      if (!this.beforeObjects.has(key)) this.beforeObjects.set(key, { ref, before: null });
+    }
+  }
+  protected override onLinksAdded(edges: readonly LinkData[]) {
+    for (const edge of edges) {
+      const key = digest(edge);
+      if (!this.beforeLinks.has(key)) this.beforeLinks.set(key, { edge, before: false });
+    }
+  }
   override async create(ref: ObjectRef, properties: Record<string, unknown>) {
-    await this.lockObjects([ref], 'exclusive');
-    await this.remember(ref);
-    return super.create(ref, properties);
+    return this.createBatch([{ ref, properties }]);
+  }
+  override async createBatch(items: readonly ObjectCreateInput[]) {
+    return super.createBatch(items);
   }
   override async edit(ref: ObjectRef, revision: number, fields: Record<string, unknown>, expected?: Record<string, unknown>) {
     await this.lockObjects([ref], 'exclusive');
@@ -139,11 +152,6 @@ export class JournalObjects extends Objects {
     }
   }
   override async linkBatch(edges: readonly LinkData[], scenarioMerge = false) {
-    if (scenarioMerge) await this.rememberScenarioLinks(edges);
-    else {
-      await this.lockObjects(edges.flatMap(edge => [edge.from, edge.to]), 'exclusive');
-      for (const edge of edges) await this.rememberLink(edge);
-    }
     return super.linkBatch(edges, scenarioMerge);
   }
   override async unlinkScenarioLinks(edges: readonly LinkData[]) {
@@ -161,6 +169,8 @@ export class JournalObjects extends Objects {
     // Compatible hot edits share one unflushed row, but each original request needs its own undo snapshot.
     const only = this.beforeObjects.size === 1 ? this.beforeObjects.values().next().value : undefined;
     const buffer = only && HotEditBuffer.for(this.client,this.model,this.owner,only.ref);
+    const coveredObjects = new Set<string>();
+    const coveredLinkKeys = new Set<string>();
     if (buffer && only) {
       const after = buffer.snapshot();
       if (digest(only.before) !== digest(after)) {
@@ -174,11 +184,30 @@ export class JournalObjects extends Objects {
         return digest(item.before) === digest(snapshot) ? [] : [{ ...item, after: snapshot }];
       });
       const edges = await objectLinksBatch(this.db, this.model, this.owner, changed.map(item => item.ref), this.client);
-      for (const item of changed) objects.push({ ...item, afterLinks: edges.get(digest(item.ref)) ?? [] });
+      for (const item of changed) {
+        const key = digest(item.ref);
+        const incident = edges.get(key) ?? [];
+        objects.push({ ...item, afterLinks: incident });
+        coveredObjects.add(key);
+        for (const raw of incident as { type: string; from_type: string; from_id: string; to_type: string; to_id: string }[]) {
+          coveredLinkKeys.add(digest({
+            type: raw.type,
+            from: { type: raw.from_type, id: raw.from_id },
+            to: { type: raw.to_type, id: raw.to_id },
+          }));
+        }
+      }
     }
-    const present = await this.liveLinks([...this.beforeLinks.values()].map(item => item.edge));
+    const uncovered: LinkData[] = [];
+    for (const item of this.beforeLinks.values()) {
+      if (!coveredObjects.has(digest(item.edge.from)) && !coveredObjects.has(digest(item.edge.to))) {
+        uncovered.push(item.edge);
+      }
+    }
+    const extraPresent = await this.liveLinks(uncovered);
     for (const [key, item] of this.beforeLinks) {
-      const after = present.has(key);
+      const covered = coveredObjects.has(digest(item.edge.from)) || coveredObjects.has(digest(item.edge.to));
+      const after = covered ? coveredLinkKeys.has(key) : extraPresent.has(key);
       if (item.before !== after) links.push({ ...item, after });
     }
     return { objects, links };

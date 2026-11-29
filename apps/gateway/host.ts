@@ -368,11 +368,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     return scenarioId ? scenarios.view(access ?? await Access.load(db,p),model,scenarioId) : model;
   };
   const confirmReadAccess = async (access: Access) => {
-    if (!await access.canReturn(access.dataRequirements())) throw new PermissionDenied('Result permissions changed');
+    const requirements = access.dataRequirements();
+    const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+    await access.refresh(undefined, ontologies.length ? ontologies : undefined);
+    if (!await access.checkReturnRequirements(requirements)) throw new PermissionDenied('Result permissions changed');
   };
   const query = async (p: Principal, raw: unknown) => {
     requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = queryInput.parse(raw);
-    const access = await Access.load(db, p), result = await new Objects(db, await modelFor(p, input.taskId, input.scenarioId,undefined,input.ontology), access).query(input.query);
+    const scoped = !input.taskId && !input.scenarioId;
+    const model = scoped ? await metadata.active(input.ontology ?? ontologyId) : await modelFor(p, input.taskId, input.scenarioId, undefined, input.ontology);
+    const access = await Access.load(db, p, undefined, [model.document.id]);
+    const result = await new Objects(db, model, access).query(input.query);
     await confirmReadAccess(access);
     return result;
   };
@@ -383,31 +389,61 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     // Existing PA clients carry task scopes. These two reads still use the published Function,
     // source, object, and row permissions of the authenticated owner.
     if (!liveTravelReminder || !p.scopes.includes('tasks:read')) requireScope(p, 'ontology:read');
-    const access = await Access.load(db, p), model = await modelFor(p, input.taskId, input.scenarioId,access,input.ontology);
+    const direct = !input.taskId && !input.scenarioId;
+    let access: Access;
+    let model: PublishedOntology;
+    if (direct) {
+      model = await metadata.active(input.ontology ?? ontologyId);
+      access = await Access.load(db, p, undefined, [model.document.id]);
+    } else {
+      access = await Access.load(db, p);
+      model = await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
+    }
     access.function(model,input.function);
     if (stream && !model.functions.get(input.function)?.implementation?.stream) throw new InvalidInput('This Function has no published stream');
     const result = await capabilities.functions.invoke(model, input.function, input.input, { principal: p, objects: new Objects(db, model, access),
-      signal: stream?.signal ?? AbortSignal.timeout(30000), onChunk:stream?.send });
-    if(!await access.canReturn(access.dataRequirements()))throw new PermissionDenied('Result permissions changed');
+      signal: stream?.signal ?? AbortSignal.timeout(30000), onChunk:stream?.send }, { accessFresh: direct, deferPostRefresh: true });
+    await confirmReadAccess(access);
     return result;
   };
   const apply = async (p: Principal, raw: unknown) => {
     requireScope(p, 'ontology:write');
-    const input = actionInput.parse(raw), access = await Access.load(db, p), model = await modelFor(p,undefined,input.scenarioId,access,input.ontology);
+    const input = actionInput.parse(raw);
+    const direct = !input.scenarioId;
+    let access: Access;
+    let model: PublishedOntology;
+    if (direct) {
+      model = await metadata.active(input.ontology ?? ontologyId);
+      access = await Access.load(db, p, undefined, [model.document.id]);
+    } else {
+      access = await Access.load(db, p, undefined, [input.ontology ?? ontologyId]);
+      model = await modelFor(p, undefined, input.scenarioId, access, input.ontology);
+    }
     const selected = capabilities.actions.resolve(access, model, input);
-    return capabilities.actions.apply(access, model, selected.action, selected.input, input.requestId);
+    return capabilities.actions.apply(access, model, selected.action, selected.input, input.requestId,
+      undefined, undefined, undefined, undefined, undefined, direct ? { accessFresh: true, modelFresh: true } : undefined);
   };
   const completeWithAction = async (req: Request, input: z.infer<typeof completeWithActionRequestSchema>, quoteOnly = false) => {
     const p = principal(req);
     for (const scope of quoteOnly ? accountTaskScopes : ['ontology:read', 'ontology:write']) requireScope(p, scope);
-    const access = await Access.load(db, p), model = await modelFor(p, undefined, input.action.scenarioId, access, input.ontology);
+    const direct = !input.action.scenarioId;
+    let access: Access;
+    let model: PublishedOntology;
+    if (direct) {
+      model = await metadata.active(input.ontology ?? ontologyId);
+      access = await Access.load(db, p, undefined, [model.document.id]);
+    } else {
+      access = await Access.load(db, p, undefined, [input.ontology ?? ontologyId]);
+      model = await modelFor(p, undefined, input.action.scenarioId, access, input.ontology);
+    }
     const selected = capabilities.actions.resolve(access, model, input.action);
     if (quoteOnly) business!.validateQuote(model, selected.action);
     const complete = () => capabilities.actions.complete(
       access, model, selected, input.requestId, input.read, undefined, AbortSignal.timeout(30000),
+      { accessFresh: direct, modelFresh: direct, verifyReadAccess: true },
     );
     const result = await (quoteOnly ? withoutExternalDispatch(complete) : complete());
-    if (!await access.canReturn(access.dataRequirements())) throw new PermissionDenied('Result permissions changed');
+    if (!input.read) await confirmReadAccess(access);
     return result;
   };
   const scenarioCreate = async (p: Principal, raw: unknown) => { requireScope(p,'ontology:write'); const {ontology,...input}=scenarioCreateInput.parse(raw);return scenarios.create(await Access.load(db,p),await metadata.active(ontology),input); };

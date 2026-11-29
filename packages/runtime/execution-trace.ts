@@ -83,6 +83,7 @@ export async function appendTrace(db: Database, anchor: TraceAnchor, data: Trace
     if (!recorded.rowCount) throw new NotFound('Execution trace origin is unavailable');
   });
   if (client && client !== db.pool) await write(client);
+  else if (!db.ownerIsolation) await write(db.pool);
   else await db.withOwner(origin.owner, () => db.transaction(write));
 }
 

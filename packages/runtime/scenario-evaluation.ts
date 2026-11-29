@@ -165,8 +165,13 @@ export class ScenarioEvaluations {
       const ownerLockKey = this.db.lockKey('objects', model.release, access.principal.owner);
       const client: Sql = {
         query: ((text: string, values?: unknown[]) => {
-          if (typeof text === 'string' && text.includes('pg_advisory_xact_lock(') && Array.isArray(values) && values[0] === ownerLockKey) {
-            return Promise.resolve({ rows: [], rowCount: 1, command: 'SELECT', oid: 0, fields: [] } as never);
+          if (typeof text === 'string' && text.includes('pg_advisory_xact_lock(') && Array.isArray(values)) {
+            if (values[0] === ownerLockKey) {
+              return Promise.resolve({ rows: [], rowCount: 1, command: 'SELECT', oid: 0, fields: [] } as never);
+            }
+            if (values[1] === ownerLockKey && text.includes('pg_advisory_xact_lock_shared(')) {
+              return rawClient.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [values[0]]);
+            }
           }
           return rawClient.query(text, values);
         }) as Sql['query'],

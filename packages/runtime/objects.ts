@@ -53,6 +53,8 @@ export function queryFields(query: Pick<z.output<typeof querySchema>, 'where' | 
 }
 /** A prepared Scenario create or revision-checked property edit. */
 export type ScenarioObjectWrite = { ref: ObjectRef; fields: Record<string, unknown>; revision?: number };
+/** One object creation item for `Objects.createBatch`. */
+export type ObjectCreateInput = { ref: ObjectRef; properties: Record<string, unknown> };
 
 export class Objects {
   /** How `query` uses the query kernel: by default from EIGOS_KERNEL and the process's kernels. Tests replace it. */
@@ -991,21 +993,115 @@ export class Objects {
     await evaluator.prefetch(targets);
     return Promise.all(targets.map(object=>evaluator.enrich(object)));
   }
+  /** Hook for `JournalObjects` to record objects actually inserted by `create`/`createBatch` (whose pre-write state was null). */
+  protected onObjectsCreated(_refs: readonly ObjectRef[]): void {}
+  /** Hook for `JournalObjects` to record links actually inserted by `link`/`linkBatch` (whose pre-write state was absent). */
+  protected onLinksAdded(_edges: readonly LinkData[]): void {}
   async create(ref: ObjectRef, input: Record<string, unknown>): Promise<void> {
-    if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).create(ref, input));
-    this.writeType(ref.type); await this.prepareWrite(); await this.lockObjects([ref], 'exclusive');
-    this.assertStoredFields(ref,input);
-    const properties = this.model.parseObject(ref, input);
-    this.access.writeRow(this.model,ref.type,properties);
-    if (this.model.scenario) {
-      const old = await this.stored(ref).catch(error => { if (error instanceof NotFound) return undefined; throw error; });
-      if (old) { if (digest(old.properties) !== digest(properties)) throw new Conflict('Object identity already contains different data'); return; }
-      await stageObject(this.db, this.model, this.owner, ref, 1, properties, this.client, Object.keys(input), { op: 'create', journal: this.change?.scenarioEdits }); return;
+    return this.createBatch([{ ref, properties: input }]);
+  }
+  async createBatch(items: readonly ObjectCreateInput[]): Promise<void> {
+    if (!items.length) return;
+    if (this.client === this.db.pool) {
+      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client, this.change).createBatch(items));
     }
-    const result = await this.db.query(`INSERT INTO ${this.db.schema}.objects(owner,type,id,properties,projection) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id`, [this.owner, ref.type, ref.id, properties, this.model.projection], this.client);
-    if (!result.rowCount) {
-      if (digest((await this.stored(ref)).properties) !== digest(properties)) throw new Conflict('Object identity already contains different data');
-    } else await recordObjectEdit(this,ref,null,properties,properties,'create');
+    const parsedRefs = items.map(item => {
+      const ref = objectRefSchema.parse(item.ref);
+      this.writeType(ref.type);
+      return ref;
+    });
+    await this.prepareWrite();
+    await this.lockObjects(parsedRefs, 'exclusive');
+    const unique = new Map<string, { ref: ObjectRef; properties: Record<string, unknown>; rawKeys: string[]; digest: string }>();
+    for (let index = 0; index < items.length; index++) {
+      const ref = parsedRefs[index]!;
+      const raw = items[index]!.properties;
+      this.assertStoredFields(ref, raw);
+      const properties = this.model.parseObject(ref, raw);
+      this.access.writeRow(this.model, ref.type, properties);
+      const key = digest(ref);
+      const propDigest = digest(properties);
+      const prior = unique.get(key);
+      if (prior) {
+        if (prior.digest !== propDigest) throw new Conflict('Object identity already contains different data');
+        continue;
+      }
+      unique.set(key, { ref, properties, rawKeys: Object.keys(raw), digest: propDigest });
+    }
+    const entries = [...unique.values()];
+    if (this.model.scenario) {
+      const toStage: typeof entries = [];
+      for (const entry of entries) {
+        const old = await this.stored(entry.ref).catch(error => { if (error instanceof NotFound) return undefined; throw error; });
+        if (old) {
+          if (digest(old.properties) !== entry.digest) throw new Conflict('Object identity already contains different data');
+          continue;
+        }
+        toStage.push(entry);
+      }
+      for (const entry of toStage) {
+        await stageObject(this.db, this.model, this.owner, entry.ref, 1, entry.properties, this.client, entry.rawKeys,
+          { op: 'create', journal: this.change?.scenarioEdits });
+      }
+      return;
+    }
+    const payload = entries.map((entry, ordinal) => ({
+      type: entry.ref.type,
+      id: entry.ref.id,
+      properties: entry.properties,
+      bitemporal: Boolean(this.model.object(entry.ref.type).bitemporal),
+      ordinal,
+    }));
+    const { change } = this;
+    const result = await this.db.query<{ type: string; id: string }>(`WITH now_ts AS MATERIALIZED (
+        SELECT clock_timestamp() AS raw_at
+      ), ts AS MATERIALIZED (
+        SELECT raw_at, to_char(raw_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM now_ts
+      ), input AS MATERIALIZED (
+        SELECT r.type,r.id,r.properties,r.bitemporal,r.ordinal
+        FROM jsonb_to_recordset($3::jsonb) AS r(type text,id text,properties jsonb,bitemporal boolean,ordinal integer)
+      ), inserted AS (
+        INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,properties)
+        SELECT $1,$2,i.type,i.id,i.properties FROM input i ORDER BY i.type,i.id
+        ON CONFLICT(projection,owner,type,id) DO NOTHING
+        RETURNING type,id
+      ), inserted_rows AS MATERIALIZED (
+        SELECT i.type,i.id,i.properties,i.bitemporal,i.ordinal
+        FROM input i JOIN inserted ins ON ins.type=i.type AND ins.id=i.id
+      ), upserted_edits AS (
+        INSERT INTO ${this.db.schema}.object_edits(projection,owner,type,id,overrides,deleted,created)
+        SELECT $1,$2,r.type,r.id,
+          COALESCE((SELECT jsonb_object_agg(kv.key,jsonb_build_object('value',kv.value,'at',ts.at))
+            FROM jsonb_each(r.properties) AS kv(key,value)),'{}'::jsonb),
+          false,true
+        FROM inserted_rows r CROSS JOIN ts
+        ORDER BY r.type,r.id
+        ON CONFLICT(projection,owner,type,id) DO UPDATE
+        SET overrides=excluded.overrides,deleted=excluded.deleted,created=excluded.created
+      ), history AS (
+        INSERT INTO ${this.db.schema}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,
+          actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
+        SELECT $1,$2,r.type,r.id,$4,'create',NULL,r.properties,$2,$5,$6,$7,$8,$9,
+          CASE WHEN r.bitemporal THEN ts.raw_at ELSE NULL END
+        FROM inserted_rows r CROSS JOIN ts
+        ORDER BY r.ordinal
+      )
+      SELECT type,id FROM inserted_rows ORDER BY ordinal`,
+    [this.model.projection, this.owner, JSON.stringify(payload), this.model.release,
+      change?.action ?? null, change?.requestId ?? null, change?.taskId ?? null,
+      change?.executor?.kind ?? null, change?.executor?.id ?? null], this.client);
+    if (result.rows.length) {
+      this.onObjectsCreated(result.rows.map(row => ({ type: row.type, id: row.id })));
+    }
+    if (result.rows.length < entries.length) {
+      const inserted = new Set(result.rows.map(row => digest({ type: row.type, id: row.id })));
+      for (const entry of entries) {
+        if (inserted.has(digest(entry.ref))) continue;
+        if (digest((await this.stored(entry.ref)).properties) !== entry.digest) {
+          throw new Conflict('Object identity already contains different data');
+        }
+      }
+    }
   }
   /** Raw live snapshots for batch writes and the Action undo journal. */
   protected async liveSnapshots(refs: readonly ObjectRef[]) {
@@ -1162,66 +1258,125 @@ export class Objects {
   async link(edge: LinkData) {
     return this.linkBatch([edge]);
   }
-  private async readScenarioLinkEndpoints(edges: readonly LinkData[]) {
-    const refs = [...new Map(edges.flatMap(edge => [edge.from, edge.to]).map(ref => [digest(ref), ref])).values()];
+  private async verifyLinkEndpoints(edges: readonly LinkData[], deduplicateCapture = false) {
+    const ordered: ObjectRef[] = [];
+    for (const edge of edges) {
+      ordered.push(objectRefSchema.parse(edge.from), objectRefSchema.parse(edge.to));
+    }
+    const unique = [...new Map(ordered.map(ref => [digest(ref), ref])).values()];
     if (capturingDecisionReads()) {
-      for (const ref of refs) await this.read(ref);
+      for (const ref of (deduplicateCapture ? unique : ordered)) await this.read(ref);
       return;
     }
-    const regular = refs.filter(ref => ref.type !== scenarioMetadataType);
-    const visible = new Set((await this.readBatch(regular)).map(object => digest(object.ref)));
-    // Use the individual read's exact missing-row or permission response.
-    for (const ref of refs) if (!visible.has(digest(ref))) await this.read(ref);
+    const prefetchable = unique.filter(ref =>
+      this.model.objects.has(ref.type)
+      && ref.type !== scenarioMetadataType
+      && ref.type !== documentChunkType
+      && !processLogTarget(this.model, ref.type)
+      && !Object.values(this.model.object(ref.type).properties).some(property => property.derived)
+      && !HotEditBuffer.for(this.client, this.model, this.owner, ref)
+      && this.access.canRead(this.model, ref.type));
+    const fetched = new Map<string, Record<string, unknown>>();
+    if (prefetchable.length) {
+      const types = [...new Set(prefetchable.map(ref => ref.type))];
+      await this.lockObjects(prefetchable, 'shared');
+      await checkScenario(this.db, this.model, this.owner, this.client);
+      const values: unknown[] = [this.owner, this.model.projection, JSON.stringify(prefetchable.map(({ type, id }) => ({ type, id })))];
+      const tables = viewTables(this.db, this.model, this.owner, values, types);
+      const { rows } = await this.db.readQuery(`${tables.prefix}SELECT o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
+        JOIN jsonb_to_recordset($3::jsonb) AS k(type text,id text) ON o.type=k.type AND o.id=k.id
+        WHERE o.owner=$1 AND o.projection=$2`, values, this.client);
+      for (const row of rows) {
+        fetched.set(digest({ type: String(row.type), id: String(row.id) }), row);
+      }
+    }
+    const prefetchedKeys = new Set(prefetchable.map(ref => digest(ref)));
+    for (const ref of unique) {
+      const key = digest(ref);
+      if (!prefetchedKeys.has(key)) {
+        await this.read(ref);
+        continue;
+      }
+      this.access.read(this.model, ref.type);
+      const row = fetched.get(key);
+      if (!row) throw new NotFound('Object is unavailable');
+      this.visible(this.row(row));
+    }
   }
   async linkBatch(edges: readonly LinkData[], scenarioMerge = false): Promise<void> {
+    if (!edges.length) return;
     if (this.client === this.db.pool) {
       if (scenarioMerge) throw new Conflict('Scenario link writes require a live Action transaction');
-      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).linkBatch(edges));
+      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client, this.change).linkBatch(edges));
     }
+    const normalized = edges.map(edge => ({
+      type: edge.type,
+      from: objectRefSchema.parse(edge.from),
+      to: objectRefSchema.parse(edge.to),
+    }));
     await this.prepareWrite();
-    if (!edges.length) return;
-    await this.lockObjects(edges.flatMap(edge => [edge.from, edge.to]), 'exclusive');
     if (scenarioMerge) {
       if (this.model.scenario) throw new Conflict('Scenario link writes require the live Ontology');
       this.requireExclusive('Scenario link writes');
-      await this.readScenarioLinkEndpoints(edges);
-    } else {
-      for (const edge of edges) { await this.read(edge.from); await this.read(edge.to); }
     }
-    const rows = edges.map(edge => {
-      this.access.definition(this.model, 'link', edge.type); this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
+    await this.lockObjects(normalized.flatMap(edge => [edge.from, edge.to]), 'exclusive');
+    await this.verifyLinkEndpoints(normalized, scenarioMerge);
+    const uniqueEdges = new Map<string, { edge: LinkData; row: { type: string; from_type: string; from_id: string; to_type: string; to_id: string; single_from: boolean; single_to: boolean } }>();
+    for (const edge of normalized) {
+      this.access.definition(this.model, 'link', edge.type); this.writeType(edge.from.type, true); this.writeType(edge.to.type, true);
       const definition = this.model.links.get(edge.type);
       if (!definition || edge.from.type !== definition.from.type || edge.to.type !== definition.to.type) throw new InvalidInput('Invalid link endpoints');
-      return { type: edge.type, from_type: edge.from.type, from_id: edge.from.id, to_type: edge.to.type, to_id: edge.to.id, single_from: definition.from.cardinality === 'one', single_to: definition.to.cardinality === 'one' };
-    });
+      const key = digest(edge);
+      if (!uniqueEdges.has(key)) {
+        uniqueEdges.set(key, {
+          edge,
+          row: {
+            type: edge.type, from_type: edge.from.type, from_id: edge.from.id,
+            to_type: edge.to.type, to_id: edge.to.id,
+            single_from: definition.from.cardinality === 'one',
+            single_to: definition.to.cardinality === 'one',
+          },
+        });
+      }
+    }
     if (this.model.scenario) {
-      for (const edge of edges) {
-        await this.stored(edge.from); await this.stored(edge.to);
-        const definition = this.model.links.get(edge.type)!;
-        const singleFrom = definition.from.cardinality === 'one', singleTo = definition.to.cardinality === 'one';
-        if (singleFrom || singleTo) {
+      for (const { edge, row } of uniqueEdges.values()) {
+        if (row.single_from || row.single_to) {
           const values: unknown[] = [this.model.projection, this.owner, edge.type, edge.from.type, edge.from.id,
-            edge.to.type, edge.to.id, singleFrom, singleTo];
+            edge.to.type, edge.to.id, row.single_from, row.single_to];
           const tables = viewTables(this.db, this.model, this.owner, values, [], true);
-          const { rows: [row] } = await this.db.query(`${tables.prefix}SELECT EXISTS(
+          const { rows: [conflict] } = await this.db.query(`${tables.prefix}SELECT EXISTS(
             SELECT 1 FROM ${tables.links} WHERE projection=$1 AND owner=$2 AND type=$3
             AND (($8 AND (from_type,from_id)=($4,$5) AND (to_type,to_id)<>($6,$7))
               OR ($9 AND (to_type,to_id)=($6,$7) AND (from_type,from_id)<>($4,$5)))
           ) AS conflicting`, values, this.client);
-          if (row?.conflicting) throw new Conflict('Link cardinality exceeded');
+          if (conflict?.conflicting) throw new Conflict('Link cardinality exceeded');
         }
         await stageLink(this.db, this.model, this.owner, edge, false, this.client, this.change?.scenarioEdits);
       }
       return;
     }
+    const rows = [...uniqueEdges.values()].map(entry => entry.row);
     try {
       // Only relationships this commit adds are journaled; an existing one is left as it is.
       const values: unknown[] = [this.owner, JSON.stringify(rows), this.model.projection];
-      await this.db.query(`WITH added AS (INSERT INTO ${this.db.schema}.links(owner,type,from_type,from_id,to_type,to_id,single_from,single_to,projection)
-        SELECT $1,type,from_type,from_id,to_type,to_id,single_from,single_to,$3 FROM jsonb_to_recordset($2::jsonb)
-        AS input(type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)
-        ON CONFLICT(projection,owner,type,from_type,from_id,to_type,to_id) DO NOTHING
-        RETURNING type,from_type,from_id,to_type,to_id) ${journalLinks(this,'link','added','$3','$1',values)}`, values, this.client);
+      const inserted = await this.db.query<{ type: string; from_type: string; from_id: string; to_type: string; to_id: string }>(`WITH added AS (
+          INSERT INTO ${this.db.schema}.links(owner,type,from_type,from_id,to_type,to_id,single_from,single_to,projection)
+          SELECT $1,type,from_type,from_id,to_type,to_id,single_from,single_to,$3 FROM jsonb_to_recordset($2::jsonb)
+          AS input(type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)
+          ON CONFLICT(projection,owner,type,from_type,from_id,to_type,to_id) DO NOTHING
+          RETURNING type,from_type,from_id,to_type,to_id
+        ), journaled AS (
+          ${journalLinks(this, 'link', 'added', '$3', '$1', values)}
+        )
+        SELECT type,from_type,from_id,to_type,to_id FROM added`, values, this.client);
+      if (inserted.rows.length) {
+        this.onLinksAdded(inserted.rows.map(row => ({
+          type: row.type,
+          from: { type: row.from_type, id: row.from_id },
+          to: { type: row.to_type, id: row.to_id },
+        })));
+      }
     } catch (error) {
       const databaseError = error as { code?: string; constraint?: string } | null;
       if (databaseError?.code === '23505' &&
@@ -1236,7 +1391,7 @@ export class Objects {
     this.requireExclusive('Scenario link writes');
     await this.prepareWrite();
     for (const edge of edges) this.access.definition(this.model, 'link', edge.type);
-    await this.readScenarioLinkEndpoints(edges);
+    await this.verifyLinkEndpoints(edges, true);
     const rows = edges.map(edge => {
       this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
       const definition = this.model.links.get(edge.type);
@@ -1253,7 +1408,7 @@ export class Objects {
     if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).unlink(edge));
     await this.prepareWrite(); this.access.definition(this.model, 'link', edge.type);
     await this.lockObjects([edge.from, edge.to], 'exclusive');
-    await this.read(edge.from); await this.read(edge.to);
+    await this.verifyLinkEndpoints([edge]);
     this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
     const definition = this.model.links.get(edge.type);
     if (!definition || definition.from.type !== edge.from.type || definition.to.type !== edge.to.type) throw new InvalidInput('Invalid link endpoints');

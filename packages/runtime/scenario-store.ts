@@ -19,8 +19,13 @@ export async function lockEdits(db: Database, model: PublishedOntology, owner: s
   // An object-scoped Action commit shares the owner lock; every other writer and process scans take it exclusively.
   const owners = db.sharesEditLocks(client) ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
   await db.acquireEditLocks(client, async () => {
-    await db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [db.lockKey('publication', model.document.id)], client);
-    await db.query(`SELECT ${owners}(hashtextextended($1,0))`, [db.lockKey('objects', model.release, owner)], client);
+    // Acquire the publication lock before the owner edit lock in one round trip.
+    await db.query(
+      `WITH pub AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0)))
+        SELECT ${owners}(hashtextextended($2,0)) FROM pub`,
+      [db.lockKey('publication', model.document.id), db.lockKey('objects', model.release, owner)],
+      client,
+    );
   });
   if(model.evaluation){
     if(model.evaluation.client!==client)throw new Conflict('Candidate evaluation must remain in its original transaction');
