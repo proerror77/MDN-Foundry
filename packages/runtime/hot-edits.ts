@@ -12,10 +12,12 @@ export type HotEdit = {
   fields: string[];
   revision: number;
   buffered: boolean;
+  /** True when every edited field carries `expectedProperties` so `Objects.edit` advances from `old.revision >= revision`. */
+  fieldCas?: boolean;
   verify(client: Sql): Promise<void>;
   run(client?: Sql, prior?: PriorEdits): Promise<ObjectRef>;
 };
-type Pending = HotEdit & { resolve(value: ObjectRef): void; reject(error: unknown): void; begin(): void };
+type Pending = HotEdit & { batch: Batch; resolve(value: ObjectRef): void; reject(error: unknown): void; begin(): void };
 type Batch = (items: readonly HotEdit[]) => Promise<ObjectRef[]>;
 
 /** Let synchronous arrivals share the next event-loop turn, then drain bounded commits by object. */
@@ -32,31 +34,49 @@ export class HotEdits {
         if (index >= 0) lane.splice(index,1);
         reject(edit.signal.reason);
       };
-      const item: Pending = { ...edit, resolve, reject, verify: client => context(edit.verify,client),
+      const item: Pending = { ...edit, batch, resolve, reject, verify: client => context(edit.verify,client),
         run: (client, prior) => context(edit.run,client,prior), begin: () => edit.signal.removeEventListener('abort',abort) };
       lane.push(item);
       edit.signal.addEventListener('abort',abort,{once:true});
     });
     if (!existing && lane.length) {
       this.lanes.set(key,lane);
-      setImmediate(() => { void this.drain(key,lane,batch); });
+      setImmediate(() => { void this.drain(key,lane); });
     }
     return result;
   }
 
-  private async drain(key: string, lane: Pending[], batch: Batch) {
+  private async drain(key: string, lane: Pending[]) {
     while (lane.length) {
-      const group = [lane.shift()!], fields = new Set(group[0]!.fields);
+      const first = lane.shift()!;
+      const group = [first];
+      const fields = new Set(first.fields);
+      const seenRequests = new Map<string, number>([[first.requestId, first.revision]]);
+      let expectedNextRevision = first.revision + 1;
       while (lane.length && group.length < 32) {
         const next = lane[0]!;
-        if (next.fields.some(field => fields.has(field)) && next.revision !== group.at(-1)!.revision + 1) break;
+        const priorRevision = seenRequests.get(next.requestId);
+        if (priorRevision !== undefined) {
+          if (next.revision !== priorRevision) break;
+          group.push(lane.shift()!);
+          continue;
+        }
+        const overlapsField = next.fields.some(field => fields.has(field));
+        if (next.fieldCas) {
+          if (next.revision > expectedNextRevision) break;
+          if (overlapsField && next.revision !== expectedNextRevision) break;
+        } else if (next.revision !== expectedNextRevision) {
+          break;
+        }
         group.push(lane.shift()!);
         for (const field of next.fields) fields.add(field);
+        seenRequests.set(next.requestId, next.revision);
+        expectedNextRevision = Math.max(expectedNextRevision, next.revision) + 1;
       }
       for (const item of group) item.begin();
       if (group.length > 1) {
         try {
-          const results = await batch(group);
+          const results = await group[0]!.batch(group);
           group.forEach((item, index) => item.resolve(results[index]!));
           recordOperationEvent('hot_edit_batch', { requests: group.length });
           continue;

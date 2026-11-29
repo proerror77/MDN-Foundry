@@ -58,10 +58,11 @@ export function validateMachineryModel(model: Ontology, type: ObjectRef['type'],
     throw new Error('Machinery states must be unique values of the tracked state property');
   const transitions = new Set<string>();
   for (const edge of specification.transitions) {
-    const key = JSON.stringify([edge.from, edge.to]);
-    if (edge.from === edge.to || (edge.from !== null && !states.has(edge.from))
+    const key = JSON.stringify([edge.from, edge.to, edge.action ?? null]);
+    const invalidSelfLoop = edge.from === edge.to && (edge.from === null || !edge.action);
+    if (invalidSelfLoop || (edge.from !== null && !states.has(edge.from))
         || (edge.to !== null && !states.has(edge.to)) || transitions.has(key))
-      throw new Error('Machinery transitions require distinct known endpoints and must be unique');
+      throw new Error('Machinery transitions require distinct known endpoints (or an Action for self-transitions) and unique [from, to, action]');
     transitions.add(key);
     if (edge.action) model.action(edge.action);
   }

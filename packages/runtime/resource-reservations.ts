@@ -14,9 +14,55 @@ const allocationFields = z.strictObject({
 });
 const allocationSchema = allocationFields.refine(value => Date.parse(value.start) < Date.parse(value.end), 'A reservation needs a non-empty interval');
 export type ResourceAllocation = z.infer<typeof allocationSchema>;
-type Occupied = ResourceAllocation & { state: 'held' | 'committed' };
+export interface ReplaceReservationOptions {
+  sharedSource?: boolean;
+}
+type Occupied = ResourceAllocation & { state: 'held' | 'committed'; sharedSource?: boolean };
 type Dispatch = { operation: string; intent: string; before_rows: Occupied[]; confirmation_effect: string | null;
-  final_rows: ResourceAllocation[]; final_state: 'held' | 'committed' };
+  final_rows: (ResourceAllocation & { sharedSource?: boolean })[]; final_state: 'held' | 'committed' };
+
+const sharedResourcePrefix = 'shared:';
+const ownerResourcePrefix = (owner: string) => `owner:${JSON.stringify(owner)}:`;
+
+function isSharedSourceTuple(resource: string): boolean {
+  if (!resource.startsWith('["source",')) return false;
+  try {
+    const parsed = JSON.parse(resource);
+    return Array.isArray(parsed) && parsed.length === 5 && parsed[0] === 'source';
+  } catch {
+    return false;
+  }
+}
+
+function isOwnerTuple(owner: string, resource: string): boolean {
+  if (!resource.startsWith('[')) return false;
+  try {
+    const parsed = JSON.parse(resource);
+    return Array.isArray(parsed) && parsed.length === 4 && parsed[0] === owner;
+  } catch {
+    return false;
+  }
+}
+
+function toStoredResource(owner: string, resource: string, sharedSource = false): string {
+  if (isSharedSourceTuple(resource) || isOwnerTuple(owner, resource)) return resource;
+  if (sharedSource) {
+    return resource.startsWith(sharedResourcePrefix) ? resource : sharedResourcePrefix + resource;
+  }
+  const prefix = ownerResourcePrefix(owner);
+  return resource.startsWith(prefix) ? resource : prefix + resource;
+}
+
+function fromStoredResource(owner: string, stored: string): { resource: string; sharedSource?: true } {
+  if (stored.startsWith(sharedResourcePrefix)) {
+    return { resource: stored.slice(sharedResourcePrefix.length), sharedSource: true };
+  }
+  const prefix = ownerResourcePrefix(owner);
+  if (stored.startsWith(prefix)) {
+    return { resource: stored.slice(prefix.length) };
+  }
+  return { resource: stored };
+}
 
 function reservationContract(model: PublishedOntology, name: string) {
   const action=model.actions.get(name), policy=action?.reservation;
@@ -84,12 +130,22 @@ export class ResourceReservations {
     return allocations;
   }
 
-  private async snapshot(owner: string, holder: string, client: Sql) {
-    return (await this.db.query<Occupied>(`SELECT resource,allocation,state,
+  private async snapshot(owner: string, holder: string, client: Sql): Promise<Occupied[]> {
+    const { rows } = await this.db.query<Occupied>(`SELECT resource,allocation,state,
       to_char(lower(occupied_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS start,
       to_char(upper(occupied_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "end"
       FROM ${this.db.schema}.resource_reservations WHERE owner=$1 AND holder=$2 AND state IN ('held','committed')
-      ORDER BY resource,allocation`,[owner,holder],client)).rows;
+      ORDER BY resource,allocation`,[owner,holder],client);
+    return rows
+      .map(row => {
+        const decoded = fromStoredResource(owner, row.resource);
+        return {
+          ...row,
+          resource: decoded.resource,
+          ...(decoded.sharedSource ? { sharedSource: true } : {}),
+        };
+      })
+      .sort((a, b) => a.resource.localeCompare(b.resource) || a.allocation.localeCompare(b.allocation));
   }
 
   /** Replacing or undoing an allocation can remove a shared provider's occupied range. */
@@ -115,14 +171,22 @@ export class ResourceReservations {
       [owner,request,holder,JSON.stringify(before),JSON.stringify(after),external],client);
   }
 
-  async replace(owner: string, holder: string, raw: readonly ResourceAllocation[], state: 'held' | 'committed', client: Sql, graph?: Objects) {
+  async replace(
+    owner: string,
+    holder: string,
+    raw: readonly ResourceAllocation[],
+    state: 'held' | 'committed',
+    client: Sql,
+    graph?: Objects,
+    options?: ReplaceReservationOptions,
+  ) {
     const allocations = this.allocations(raw);
     z.enum(['held', 'committed']).parse(state);
     if (await this.lock(owner,holder,client)) throw new Conflict('A supplier operation still holds this reservation');
     if (graph && (graph.owner !== owner || graph.client !== client || graph.db !== this.db)) throw new Conflict('Reservation authority belongs to another transaction');
     const before = graph && await this.snapshot(owner,holder,client);
     if (graph && before) await this.authorizeOccupancy(graph,before);
-    await this.write(owner,holder,allocations,state,client);
+    await this.write(owner,holder,allocations,state,client,Boolean(options?.sharedSource));
     if (graph?.change?.requestId && before) await this.journal(owner,holder,graph.change.requestId,before,false,client);
   }
 
@@ -156,13 +220,17 @@ export class ResourceReservations {
     const before = pending?.before_rows ?? await this.snapshot(graph.owner,holder,graph.client);
     await this.authorizeOccupancy(graph,before);
     if (phase!=='dispatch' && !policy.confirmationEffect) {
-      await this.write(graph.owner,holder,allocations,policy.state==='held'?'held':'committed',graph.client);
+      await this.write(graph.owner,holder,allocations,policy.state==='held'?'held':'committed',graph.client,Boolean(policy.sharedSource));
       await this.journal(graph.owner,holder,journalId,before,Boolean(pending),graph.client);
       if (pending) await this.db.query(`DELETE FROM ${this.db.schema}.reservation_dispatches WHERE owner=$1 AND holder=$2`,[graph.owner,holder],graph.client);
       return;
     }
     if (pending) return;
-    const values = JSON.stringify(allocations.map(item=>({resource:item.resource,start:item.start,finish:item.end})));
+    const values = JSON.stringify(allocations.map(item=>({
+      resource:toStoredResource(graph.owner,item.resource,Boolean(policy.sharedSource)),
+      start:item.start,
+      finish:item.end,
+    })));
     const rows = await this.db.query<ResourceAllocation & {overlapping:boolean}>(`WITH proposed AS (
       SELECT resource,tstzrange(start,finish,'[)') AS span FROM jsonb_to_recordset($3::jsonb) AS x(resource text,start timestamptz,finish timestamptz)
     ), ordered AS (
@@ -174,7 +242,10 @@ export class ResourceReservations {
     SELECT resource,lower(span)::text AS start,upper(span)::text AS "end",'pending-'||row_number() OVER(PARTITION BY resource ORDER BY lower(span)) AS allocation,
       EXISTS(SELECT 1 FROM ordered WHERE lower(span)<prior) AS overlapping FROM spans`,[graph.owner,holder,values],graph.client);
     if (rows.rows.some(row=>row.overlapping)) throw new Conflict('Requested resource intervals overlap');
-    await this.write(graph.owner,holder,rows.rows,'held',graph.client);
+    await this.write(graph.owner,holder,rows.rows.map(row=>{
+      const decoded=fromStoredResource(graph.owner,row.resource);
+      return {...row,resource:decoded.resource,...(decoded.sharedSource?{sharedSource:true}:{})};
+    }),'held',graph.client,Boolean(policy.sharedSource));
     await this.db.query(`INSERT INTO ${this.db.schema}.reservation_dispatches
       (owner,holder,operation,intent,before_rows,confirmation_effect,final_rows,final_state,ontology,action_name,contract) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
       [graph.owner,holder,operation,intent,JSON.stringify(before),policy.confirmationEffect ?? null,
@@ -217,7 +288,14 @@ export class ResourceReservations {
     }
   }
 
-  private async write(owner: string, holder: string, allocations: readonly ResourceAllocation[], state:'held'|'committed', client:Sql) {
+  private async write(
+    owner: string,
+    holder: string,
+    allocations: readonly (ResourceAllocation & { sharedSource?: boolean; state?: 'held' | 'committed' })[],
+    state: 'held' | 'committed',
+    client: Sql,
+    sharedSource = false,
+  ) {
     const args = [owner,holder];
     await this.db.query(`UPDATE ${this.db.schema}.resource_reservations SET state='released',updated_at=clock_timestamp()
       WHERE owner=$1 AND holder=$2 AND state IN ('held','committed')`, args, client);
@@ -230,7 +308,15 @@ export class ResourceReservations {
         ORDER BY v.resource,v.allocation
         ON CONFLICT(owner,holder,resource,allocation) DO UPDATE SET
           occupied_at=excluded.occupied_at,state=excluded.state,updated_at=clock_timestamp()`,
-      [...args,JSON.stringify(allocations.map(({ end, ...values }) => ({ ...values, finish: end }))),state], client);
+      [
+        ...args,
+        JSON.stringify(allocations.map(({ end, sharedSource: itemShared, ...values }) => ({
+          ...values,
+          resource: toStoredResource(owner, values.resource, sharedSource || Boolean(itemShared)),
+          finish: end,
+        }))),
+        state,
+      ], client);
     } catch (error) {
       if ((error as { code?: string } | null)?.code === '23P01') throw new Conflict('A resource is reserved in that interval');
       throw error;

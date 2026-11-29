@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import type pg from 'pg';
 import { z } from 'zod';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
@@ -232,22 +233,65 @@ export class Indexing {
     }
   }
   async run(signal: AbortSignal) {
-    const listener=await this.db.pool.connect();
-    let wake: (()=>void)|undefined;
-    let listenerError: Error | undefined;
-    listener.on('notification',()=>wake?.());
-    listener.on('error',error=>{listenerError=error;wake?.();});
-    const abort=()=>wake?.(); signal.addEventListener('abort',abort);
+    let listener: pg.PoolClient | undefined;
+    let wake: (() => void) | undefined;
+    let listenerBroken = true;
+    let reconnecting: Promise<void> | undefined;
+    const connectListener = async () => {
+      if (signal.aborted) return;
+      const prev = listener;
+      listener = undefined;
+      if (prev) {
+        try { prev.release(true); } catch { /* Pool may have already released a broken client on 'error'. */ }
+      }
+      const client = await this.db.pool.connect();
+      if (signal.aborted) {
+        client.release();
+        return;
+      }
+      listener = client;
+      listenerBroken = false;
+      client.on('notification', () => wake?.());
+      client.on('error', () => {
+        if (listener === client) listenerBroken = true;
+        wake?.();
+      });
+      try {
+        await client.query('LISTEN eigos_indexing');
+      } catch (error) {
+        if (listener === client) {
+          listener = undefined;
+          listenerBroken = true;
+        }
+        try { client.release(true); } catch { /* Already released. */ }
+        throw error;
+      }
+    };
+    const ensureListener = async () => {
+      if (!listenerBroken || signal.aborted) return;
+      if (!reconnecting) {
+        reconnecting = connectListener()
+          .catch(() => { listenerBroken = true; })
+          .finally(() => { reconnecting = undefined; });
+      }
+      await reconnecting;
+    };
+    const abort = () => wake?.();
+    signal.addEventListener('abort', abort);
     try {
-      await listener.query('LISTEN eigos_indexing');
+      await ensureListener();
       while (!signal.aborted) {
-        if(listenerError)throw listenerError;
+        await ensureListener();
         if (await this.runOne()) continue;
-        await Promise.race([new Promise<void>(resolve=>{wake=resolve;}),delay(1000)]);
+        await Promise.race([new Promise<void>(resolve => { wake = resolve; }), delay(1000)]);
       }
     } finally {
-      signal.removeEventListener('abort',abort);
-      await listener.query('UNLISTEN eigos_indexing').catch(()=>{}); listener.release(!!listenerError);
+      signal.removeEventListener('abort', abort);
+      await reconnecting;
+      if (listener) {
+        if (!listenerBroken) await listener.query('UNLISTEN eigos_indexing').catch(() => {});
+        try { listener.release(listenerBroken); } catch { /* Already released. */ }
+      }
     }
   }
 }
