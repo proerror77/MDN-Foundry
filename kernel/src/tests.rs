@@ -175,6 +175,9 @@ fn build_snapshot(
     types,
     edges,
     applied: HashMap::from([("alice".into(), 10), ("bob".into(), 5)]),
+    storage_identity: Some("storage-test-1".into()),
+    rls_restricted: false,
+    loaded_scopes: HashSet::new(),
     objects,
     edge_count,
     bytes,
@@ -254,6 +257,8 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
   // Query alice: must never see bob's rows or tags.
   let req = QueryRequest {
     owner: "alice".into(),
+    scopes: vec![],
+    type_scopes: HashMap::new(),
     set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
     output: Output::Page { offset: 0, limit: 10 },
     members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: Some("tags".into()), classified_fields: vec![] }],
@@ -262,6 +267,7 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     derived: HashMap::new(),
     projection: Some("proj-test".into()),
     min_commit: None,
+    min_commits: HashMap::new(),
     wait_ms: None,
     scenario: None,
   };
@@ -277,6 +283,8 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
   // Query unknown owner: empty result without error.
   let req_empty = QueryRequest {
     owner: "charlie".into(),
+    scopes: vec![],
+    type_scopes: HashMap::new(),
     set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
     output: Output::Page { offset: 0, limit: 10 },
     members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
@@ -285,6 +293,7 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     derived: HashMap::new(),
     projection: None,
     min_commit: None,
+    min_commits: HashMap::new(),
     wait_ms: None,
     scenario: None,
   };
@@ -378,6 +387,8 @@ async fn checkpoint_format_2_roundtrip_and_format_1_fallback() {
     format: 1,
     schema: snap.request.schema.clone(),
     projection: snap.request.projection.clone(),
+    storage_identity: None,
+    rls_restricted: false,
     types: snap.request.types.clone(),
     links: snap.request.links.clone(),
     ranks: snap.request.ranks.clone(),
@@ -425,6 +436,8 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
     &snap,
     QueryRequest {
       owner: "alice".into(),
+      scopes: vec![],
+      type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
       output: Output::Query {
         offset: 0,
@@ -439,6 +452,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
+      min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
     },
@@ -458,6 +472,8 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
     &snap,
     QueryRequest {
       owner: "alice".into(),
+      scopes: vec![],
+      type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
       output: Output::Query {
         offset: 0,
@@ -472,6 +488,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
+      min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
     },
@@ -487,6 +504,8 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
     &snap,
     QueryRequest {
       owner: "nobody".into(),
+      scopes: vec![],
+      type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
       output: Output::Aggregate {
         parts: vec![Part {
@@ -506,6 +525,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
+      min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
     },
@@ -546,6 +566,7 @@ async fn scenario_overlay_and_budget_guard() {
   .unwrap();
 
   let overlay = Arc::new(Overlay {
+    owner: "alice".into(),
     revision: 7,
     objects: HashMap::from([(
       "Item".into(),
@@ -563,6 +584,8 @@ async fn scenario_overlay_and_budget_guard() {
     &snap,
     QueryRequest {
       owner: "alice".into(),
+      scopes: vec![],
+      type_scopes: HashMap::new(),
       set: SetNode::Traverse {
         set: Box::new(SetNode::Scan {
           r#type: "Item".into(),
@@ -585,9 +608,11 @@ async fn scenario_overlay_and_budget_guard() {
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
+      min_commits: HashMap::new(),
       wait_ms: None,
       scenario: Some(ScenarioRequest {
         id: "scn-1".into(),
+        owner: None,
         revision: 7,
         single: HashMap::from([("Rel".into(), (true, false))]),
       }),
@@ -616,6 +641,8 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
     &snap,
     QueryRequest {
       owner: "alice".into(),
+      scopes: vec![],
+      type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
       output: Output::Page { offset: 0, limit: 2 },
       members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
@@ -624,6 +651,7 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
+      min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
     },
@@ -640,6 +668,8 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
     &snap,
     QueryRequest {
       owner: "alice".into(),
+      scopes: vec![],
+      type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
       output: Output::Aggregate {
         parts: vec![Part {
@@ -656,6 +686,7 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
+      min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
     },
@@ -766,4 +797,164 @@ fn timeseries_iso_parse_and_sparse_range_windowing() {
   assert_eq!(parse_iso_ms("1970-01-01T00:00:00Z").unwrap(), 0);
   assert_eq!(parse_iso_ms("2026-11-29T07:30:00.125+08:00").unwrap(), parse_iso_ms("2026-11-28T23:30:00.125Z").unwrap());
   assert!(parse_iso_ms("not-a-timestamp").is_none());
+}
+
+#[tokio::test]
+async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
+  let snap = build_snapshot(
+    HashMap::from([
+      ("user-a", vec![("trip-a", json!({"name": "Alice Trip", "score": 10})), ("dup-1", json!({"name": "Private Override", "score": 999}))]),
+      ("user-b", vec![("trip-b", json!({"name": "Bob Trip", "score": 20}))]),
+      ("org:acme", vec![("place-1", json!({"name": "Acme HQ", "score": 50})), ("dup-1", json!({"name": "Org Version", "score": 5}))]),
+      ("shared:public", vec![("venue-1", json!({"name": "Public Airport", "score": 1}))]),
+    ]),
+    HashMap::from([
+      ("user-a", vec![("trip-a", "place-1")]),
+      ("org:acme", vec![("place-1", "venue-1")]),
+    ]),
+  );
+
+  // 1. Precedence: user-a querying ["user-a", "org:acme", "shared:public"] sees Private Override (score=999) for dup-1, never user-b!
+  let res_a = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:acme".into(), "shared:public".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Scan {
+        r#type: "Item".into(),
+        filter: Some(Predicate::Eq { column: "score".into(), value: json!(999) }),
+        candidates: false,
+      },
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res_a["refs"], json!([{ "type": "Item", "id": "dup-1" }]));
+
+  // 2. Cross-scope 2-hop traversal for user-a: trip-a (private) -> place-1 (org:acme) -> venue-1 (shared:public)!
+  let hop_a = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:acme".into(), "shared:public".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Traverse {
+        set: Box::new(SetNode::Refs { refs: vec![crate::types::Reference { r#type: "Item".into(), id: "trip-a".into() }], enrich: false }),
+        steps: vec![
+          vec![crate::types::Move { source: "Item".into(), link: "Rel".into(), forward: true, target: "Item".into(), filter: None, candidates: false }],
+          vec![crate::types::Move { source: "Item".into(), link: "Rel".into(), forward: true, target: "Item".into(), filter: None, candidates: false }],
+        ],
+      },
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(hop_a["refs"], json!([{ "type": "Item", "id": "venue-1" }]));
+
+  // 3. Reverse traversal from shared place-1 by user-b (also in org:acme): MUST return 0 private user-a items!
+  let rev_b = query(
+    &snap,
+    QueryRequest {
+      owner: "user-b".into(),
+      scopes: vec!["user-b".into(), "org:acme".into(), "shared:public".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Traverse {
+        set: Box::new(SetNode::Refs { refs: vec![crate::types::Reference { r#type: "Item".into(), id: "place-1".into() }], enrich: false }),
+        steps: vec![vec![crate::types::Move {
+          source: "Item".into(),
+          link: "Rel".into(),
+          forward: false,
+          target: "Item".into(),
+          filter: None,
+          candidates: false,
+        }]],
+      },
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(rev_b["total"], json!(0));
+  assert_eq!(rev_b["refs"], json!([]));
+}
+
+#[tokio::test]
+async fn bearer_auth_and_tls_dsn_options() {
+  use crate::pg::{parse_pg_tls_options, PgSslMode};
+  use crate::server::{constant_time_eq, router, AppState};
+  use std::net::SocketAddr;
+
+  assert!(constant_time_eq(b"secret-123", b"secret-123"));
+  assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+  assert!(!constant_time_eq(b"secret-123", b"short"));
+
+  let o1 = parse_pg_tls_options("postgres://u:p@127.0.0.1:5432/db?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem&application_name=k");
+  assert_eq!(o1.mode, PgSslMode::VerifyFull);
+  assert_eq!(o1.root_cert_path.as_deref(), Some("/etc/ca.pem"));
+  assert_eq!(o1.cleaned_dsn, "postgres://u:p@127.0.0.1:5432/db?sslmode=require&application_name=k");
+
+  let o2 = parse_pg_tls_options("postgres://u:p@127.0.0.1:5432/db?sslmode=disable");
+  assert_eq!(o2.mode, PgSslMode::Disable);
+  assert_eq!(o2.cleaned_dsn, "postgres://u:p@127.0.0.1:5432/db?sslmode=disable");
+
+  // Loopback bearer middleware check via live TcpListener.
+  let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let state = AppState::with_auth(Some("tok-xyz".into()), Some("postgres://pinned".into()));
+  let srv = tokio::spawn(async move {
+    let _ = axum::serve(listener, router(state)).await;
+  });
+
+  // Raw HTTP probe without external HTTP client crate.
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let send_raw = |headers: &'static str| async move {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{headers}\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    resp
+  };
+
+  let unauth = send_raw("").await;
+  assert!(unauth.starts_with("HTTP/1.1 401 "), "expected 401 without token, got: {unauth}");
+  let wrong = send_raw("Authorization: Bearer wrong-token\r\n").await;
+  assert!(wrong.starts_with("HTTP/1.1 401 "), "expected 401 on wrong token, got: {wrong}");
+  let ok = send_raw("Authorization: Bearer tok-xyz\r\n").await;
+  assert!(ok.starts_with("HTTP/1.1 200 "), "expected 200 on valid token, got: {ok}");
+
+  srv.abort();
 }

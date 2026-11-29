@@ -1,7 +1,7 @@
 import { AgentCard, Task as A2ATask, type SendMessageRequest, type GetTaskRequest, type CancelTaskRequest, type ListTasksRequest, type StreamResponse } from '@a2a-js/sdk';
 import type { A2ARequestHandler, ServerCallContext, User } from '@a2a-js/sdk/server';
-import { UnsupportedOperationError, PushNotificationNotSupportedError, ExtendedAgentCardNotConfiguredError, RequestMalformedError, TaskNotFoundError, TaskNotCancelableError, A2AError } from '@a2a-js/sdk/errors';
-import type { Principal } from '../../packages/core/identity.js';
+import { UnsupportedOperationError, PushNotificationNotSupportedError, ExtendedAgentCardNotConfiguredError, RequestMalformedError, TaskNotFoundError, TaskNotCancelableError, JsonRpcTransportError, A2AError } from '@a2a-js/sdk/errors';
+import { PermissionDenied, Unauthorized, type Principal } from '../../packages/core/identity.js';
 import { z } from 'zod';
 import { actionCallSchema, actionResultReadSchema } from '../../packages/ontology/invocation.js';
 import {
@@ -78,6 +78,32 @@ export function agentCardJsonWithContracts(card: AgentCard, contracts: readonly 
   return { ...json, capabilities };
 }
 
+export const A2A_GATEWAY_ERROR_CODE = {
+  UNAUTHENTICATED: -32011,
+  PERMISSION_DENIED: -32013,
+  CONFLICT: -32019,
+  UNPROCESSABLE_ENTITY: -32022,
+  RATE_LIMITED: -32029,
+  SERVICE_UNAVAILABLE: -32053,
+} as const;
+
+function a2aStatusError(
+  code: number,
+  status: number,
+  message: string,
+  extra?: Record<string, string>,
+) {
+  return new JsonRpcTransportError({
+    jsonrpc: '2.0',
+    id: null,
+    error: {
+      code,
+      message,
+      data: { status, ...extra },
+    },
+  });
+}
+
 export class A2A implements A2ARequestHandler {
   constructor(
     private readonly tasks: Tasks,
@@ -86,7 +112,7 @@ export class A2A implements A2ARequestHandler {
     private readonly metadata?: Metadata,
   ) {}
   private user(context: ServerCallContext) {
-    if (!(context.user instanceof AgentUser)) throw new RequestMalformedError('Authenticated user required');
+    if (!(context.user instanceof AgentUser)) throw new Unauthorized('Authenticated user required');
     return context.user;
   }
   async getAgentCard(): Promise<AgentCard> {
@@ -103,9 +129,18 @@ export class A2A implements A2ARequestHandler {
       return taskView(await operation(), this.projectResult);
     } catch (error) {
       if (error instanceof A2AError) throw error;
-      const { status, message, requestId } = publicError(error);
+      const { status, message, requestId, retryAfter } = publicError(error);
       if (status === 404) throw new TaskNotFoundError(message);
       if (status === 409 && cancel) throw new TaskNotCancelableError(message);
+      if (status === 401) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.UNAUTHENTICATED, status, message);
+      if (status === 403) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.PERMISSION_DENIED, status, message);
+      if (status === 409) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.CONFLICT, status, message);
+      if (status === 422) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.UNPROCESSABLE_ENTITY, status, message);
+      if (status === 429) {
+        const detail = retryAfter ? `${message} (retry after ${retryAfter})` : message;
+        throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.RATE_LIMITED, status, detail, retryAfter ? { retryAfter } : undefined);
+      }
+      if (status === 503) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.SERVICE_UNAVAILABLE, status, message);
       if (status < 500) throw new RequestMalformedError(message);
       throw new Error(requestId ? `${message} (request ID: ${requestId})` : message);
     }
@@ -116,15 +151,19 @@ export class A2A implements A2ARequestHandler {
       if (!message?.messageId) throw new RequestMalformedError('Message ID is required');
       const text = message.parts.flatMap(part => part.content?.$case === 'text' ? [part.content.value] : []).join('\n');
       const { principal, authorizeSubmission } = this.user(context);
-      const dataPart = message.parts.find(part => part.content?.$case === 'data')?.content;
+      const dataParts = message.parts.filter(part => part.content?.$case === 'data');
+      const hasUnsupportedPart = message.parts.some(part => part.content?.$case !== 'text' && part.content?.$case !== 'data');
+      if (dataParts.length > 1) throw new RequestMalformedError('At most one structured data part may be sent per message');
+      const dataPart = dataParts[0]?.content;
       const data = dataPart?.$case === 'data' ? dataPart.value as Record<string, unknown> : undefined;
       if (message.taskId) {
         if (!data?.paResponse) throw new RequestMalformedError('Continuation requires the PA response for the original task');
         return new PARequests(this.tasks).respond(principal, message.taskId, data.paResponse, message.contextId || undefined, authorizeSubmission);
       }
       if (data?.kind === 'ontology.interface_action_call') {
+        if (hasUnsupportedPart) throw new RequestMalformedError('Unsupported message part in InterfaceActionCall');
         if (!principal.scopes.includes('ontology:write')) {
-          throw new RequestMalformedError('ontology:write scope is required for InterfaceActionCall');
+          throw new PermissionDenied('ontology:write scope is required for InterfaceActionCall');
         }
         if (!this.metadata) {
           throw new RequestMalformedError('Ontology metadata is required to verify InterfaceActionCall contracts');
@@ -133,7 +172,7 @@ export class A2A implements A2ARequestHandler {
         if (!parsed.success) throw new RequestMalformedError('Invalid Ontology InterfaceActionCall payload');
         const call = parsed.data;
         if (call.read && !principal.scopes.includes('ontology:read')) {
-          throw new RequestMalformedError('ontology:read scope is required when InterfaceActionCall specifies read');
+          throw new PermissionDenied('ontology:read scope is required when InterfaceActionCall specifies read');
         }
         if (call.termsDigest && call.input.approval !== undefined) {
           const approvalDigest =
@@ -195,15 +234,18 @@ export class A2A implements A2ARequestHandler {
         );
       }
       if (principal.memberAccess || (data?.action && principal.scopes.includes('ontology:write'))) {
-        if (message.parts.length === 1 && data) {
+        if (data) {
+          if (hasUnsupportedPart) {
+            throw new RequestMalformedError('Send a text request, a published Action, or a response to the original task');
+          }
           const invocation = memberAction.safeParse(data);
           if (!invocation.success) throw new RequestMalformedError('Provide a published Action and optional result Function');
-          return this.tasks.submit(principal, { requestId: message.messageId, message: 'Execute the selected published Action',
+          return this.tasks.submit(principal, { requestId: message.messageId, message: text.trim() || 'Execute the selected published Action',
             conversationId: message.contextId || undefined }, {
             actionInvocation: invocation.data, authorize: authorizeSubmission,
           });
         }
-        if (!text.trim() || message.parts.some(part => part.content?.$case !== 'text'))
+        if (!text.trim() || hasUnsupportedPart)
           throw new RequestMalformedError('Send a text request, a published Action, or a response to the original task');
         return this.tasks.submit(principal, { requestId: message.messageId, message: text,
           conversationId: message.contextId || undefined }, { assignConversation: true, authorize: authorizeSubmission });

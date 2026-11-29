@@ -16,6 +16,15 @@ import { appendTrace } from './execution-trace.js';
 import { latestCommit } from './change-feed.js';
 import { changeDigest } from './action-values.js';
 import { cognitiveContextSchema, cognitiveStepSchema, decisionVersion, requireDecisionVersion, workflowMerge } from './cognitive-workflow.js';
+import {
+  SHARED_PUBLIC_SCOPE,
+  assertActiveOrganizationMembers,
+  isSharedScopeOwner,
+  orgScopeOwner,
+  organizationIdSchema,
+  parseOrgScopeOwner,
+  setScenarioScopeContext,
+} from './organizations.js';
 
 type Properties = Record<string, unknown>;
 type ScenarioObjectEdit = {
@@ -23,7 +32,7 @@ type ScenarioObjectEdit = {
   base_links: unknown; properties: Properties | null; edited_fields: string[] | null;
 };
 type LiveObject = { revision: string; properties: Properties };
-type ReviewableScenario = { id: string; owner: string; name: string; revision: string; reviewers: string[]; journal_steps: number; workflow_run_id: string | null; review_status: 'approved' | 'rejected' | null; reviewed_revision: string | null };
+type ReviewableScenario = { id: string; owner: string; created_by?: string | null; principal?: Principal | null; name: string; revision: string; reviewers: string[]; journal_steps: number; workflow_run_id: string | null; review_status: 'approved' | 'rejected' | null; reviewed_revision: string | null };
 type ContinuationRow = ReviewableScenario & {
   release: string; kind: string; expires_at: Date; action_count: number; complete_actions: number; has_changes: boolean;
 };
@@ -82,6 +91,7 @@ export const createScenarioSchema = z.strictObject({
   requestId: z.string().min(1).max(128), name: z.string().min(1).max(200),
   kind: z.enum(['persisted','temporary']).default('persisted'), sessionId: z.uuid().optional(),
   description: z.string().max(2000).default(''), ttlSeconds: z.number().int().min(1).max(31*86400).optional(),
+  organizationId: organizationIdSchema.optional(),
 }).refine(input=>input.kind==='temporary'?Boolean(input.sessionId):!input.sessionId,'Temporary scenarios require a session');
 export const continueScenarioSchema = z.strictObject({
   id:z.uuid(), revision:z.number().int().positive(), requestId:z.string().min(1).max(128),
@@ -90,6 +100,7 @@ export async function initializeScenarioLifecycle(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.scenario_sessions(
     id uuid PRIMARY KEY,owner text NOT NULL,expires_at timestamptz NOT NULL,closed_at timestamptz);
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'persisted';
+    ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS created_by text;
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS review_merge_authorization jsonb;
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
     ALTER TABLE ${db.schema}.scenarios ADD COLUMN IF NOT EXISTS readers jsonb NOT NULL DEFAULT '[]';
@@ -142,6 +153,68 @@ const linkKey = (link: LinkChange) => JSON.stringify([link.type,link.from_type,l
 
 export class Scenarios<Memory = unknown> {
   constructor(private readonly db: Database, private readonly decisions?: ScenarioDecisionSupport<Record<string,unknown>,Memory>) {}
+  private scenarioReadableScopes(access: Access, scenarioOwner: string): readonly string[] {
+    if (parseOrgScopeOwner(scenarioOwner)) {
+      return [scenarioOwner, SHARED_PUBLIC_SCOPE].filter(scope => access.canReadScope(scope));
+    }
+    if (scenarioOwner === SHARED_PUBLIC_SCOPE) {
+      return access.canReadScope(SHARED_PUBLIC_SCOPE) ? [SHARED_PUBLIC_SCOPE] : [];
+    }
+    if (scenarioOwner !== access.actorOwner) {
+      return access.readableScopes.filter(isSharedScopeOwner);
+    }
+    return access.readableScopes;
+  }
+  private authorActorFor(row: { owner: string; created_by?: string | null; principal?: Principal | null }): string {
+    const principalActor = (row.principal as { actorOwner?: string } | null | undefined)?.actorOwner;
+    return row.created_by ?? principalActor ?? row.owner;
+  }
+  private async resolveAccessibleScenario(
+    access: Access,
+    model: PublishedOntology,
+    id: string,
+    client: Sql,
+    requireWrite = false,
+  ) {
+    z.uuid().parse(id);
+    const actor = access.actorOwner;
+    const scopes = access.readableScopes;
+    const row = (
+      await this.db.query<{
+        id: string;
+        owner: string;
+        created_by: string | null;
+        principal: Principal | null;
+        name: string;
+        release: string;
+        revision: string;
+        state: string;
+        expires_at: Date;
+        journal_steps: number;
+        kind: string;
+        reviewers: string[];
+        readers: string[];
+        workflow_run_id: string | null;
+        review_status: 'approved' | 'rejected' | null;
+        reviewed_revision: string | null;
+        current: boolean;
+      }>(
+        `SELECT s.*,
+                s.expires_at>now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now())) AS current
+           FROM ${this.db.schema}.scenarios s
+           LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=s.session_id
+          WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]) OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($3::text[]))))${requireWrite ? ' FOR UPDATE OF s' : ''}`,
+        [id, actor, scopes],
+        client,
+      )
+    ).rows[0];
+    if (!row) throw new NotFound('Scenario is unavailable');
+    if (requireWrite) access.requireWriteScope(row.owner);
+    if (row.release !== model.release || row.state !== 'open' || !row.current) {
+      throw new Conflict('Scenario is closed, expired or belongs to another publication');
+    }
+    return row;
+  }
   async openSession(access: Access, ttlSeconds=3600, client?: Sql) {
     z.number().int().min(1).max(86400).parse(ttlSeconds);
     const id=randomUUID();
@@ -162,17 +235,50 @@ export class Scenarios<Memory = unknown> {
         AND ($1::uuid IS NULL OR s.session_id=$1) AND ($2::text IS NULL OR s.owner=$2)
         ORDER BY s.id FOR UPDATE OF s SKIP LOCKED LIMIT 500`,[sessionId??null,owner??null],client)).rows;
       const ids=rows.map(row=>row.id);
-      const owned = new Map<string, string[]>(), metadata = new Map<string, string[]>();
+      const owned = new Map<string, string[]>();
+      const anchorScopes = new Set<string>();
       for (const row of rows) {
         owned.set(row.owner, [...(owned.get(row.owner) ?? []), row.id]);
-        for (const recipient of new Set([row.owner, ...row.readers])) metadata.set(recipient, [...(metadata.get(recipient) ?? []), row.id]);
+        anchorScopes.add(row.owner);
+        for (const reader of row.readers ?? []) anchorScopes.add(reader);
       }
-      for (const [recipient, scenarios] of metadata) await removeScenarioMetadata(this.db, recipient, scenarios, client);
-      for (const [owner, scenarios] of owned) await this.db.withTransactionOwner(client, owner, async () => {
-        for (const table of ['scenario_actions','scenario_links','scenario_objects']) {
-          await this.db.query(`DELETE FROM ${this.db.schema}.${table} WHERE owner=$1 AND scenario_id=ANY($2::uuid[])`, [owner, scenarios], client);
+      if (ids.length) {
+        if (this.db.ownerIsolation) {
+          for (const [table, sql] of [
+            [`${this.db.schema}.accounts`, `SELECT owner FROM ${this.db.schema}.accounts`],
+            [`${this.db.schema}.resource_grants`, `SELECT DISTINCT subject AS owner FROM ${this.db.schema}.resource_grants WHERE subject NOT LIKE 'group:%'`],
+            [`${this.db.schema}.organizations`, `SELECT 'org:' || id AS owner FROM ${this.db.schema}.organizations`],
+          ] as const) {
+            const ok = (
+              await this.db.query<{ ok: boolean }>(
+                `SELECT to_regclass($1) IS NOT NULL AND has_table_privilege(current_user, to_regclass($1), 'SELECT') AS ok`,
+                [table],
+                client,
+              )
+            ).rows[0]?.ok;
+            if (!ok) continue;
+            for (const r of (await this.db.query<{ owner: string }>(sql, [], client)).rows) {
+              if (r.owner) anchorScopes.add(r.owner);
+            }
+          }
+          for (const scopeOwner of anchorScopes) {
+            await removeScenarioMetadata(this.db, scopeOwner, ids, client);
+          }
+        } else {
+          await this.db.query(
+            `DELETE FROM ${this.db.schema}.objects WHERE type='OntologyScenario' AND id=ANY($1::text[])`,
+            [ids],
+            client,
+          );
         }
-      });
+      }
+      for (const [ownerScope, scenarios] of owned) {
+        await this.db.withTransactionOwner(client, ownerScope, async () => {
+          for (const table of ['scenario_actions','scenario_links','scenario_objects']) {
+            await this.db.query(`DELETE FROM ${this.db.schema}.${table} WHERE owner=$1 AND scenario_id=ANY($2::uuid[])`, [ownerScope, scenarios], client);
+          }
+        });
+      }
       await this.db.query(`DELETE FROM ${this.db.schema}.scenarios WHERE id=ANY($1::uuid[])`, [ids], client);
       await this.db.query(`DELETE FROM ${this.db.schema}.scenario_sessions session WHERE (closed_at IS NOT NULL OR expires_at<=now())
         AND NOT EXISTS(SELECT 1 FROM ${this.db.schema}.scenarios s WHERE s.session_id=session.id)`,[],client);
@@ -183,13 +289,18 @@ export class Scenarios<Memory = unknown> {
     z.uuid().parse(id);z.number().int().positive().parse(revision);
     const shared=z.array(z.string().min(1).max(200)).max(100).parse(readers);
     return this.db.transaction(async client=>{
-      await access.refresh(client);await lockEdits(this.db,model,access.principal.owner,client);
+      await access.refresh(client);
+      const existing = await this.resolveAccessibleScenario(access, model, id, client, false);
+      access.requireWriteScope(existing.owner);
+      await assertActiveOrganizationMembers(this.db, existing.owner, shared, client, 'Scenario readers');
+      await lockEdits(this.db, model, existing.owner, client);
       await scenarioMetadataRead(new Objects(this.db,model,access,client),{type:'OntologyScenario',id});
-      const previous = (await this.db.query<{readers:string[]}>(`SELECT readers FROM ${this.db.schema}.scenarios WHERE id=$1 AND owner=$2 FOR UPDATE`, [id, access.principal.owner], client)).rows[0];
+      const previous = (await this.db.query<{readers:string[]}>(`SELECT readers FROM ${this.db.schema}.scenarios WHERE id=$1 AND owner=$2 FOR UPDATE`, [id, existing.owner], client)).rows[0];
       const row=(await this.db.query(`UPDATE ${this.db.schema}.scenarios SET readers=$4,revision=revision+1
         WHERE id=$1 AND owner=$2 AND revision=$3 AND release=$5 AND kind='persisted' AND state='open' AND expires_at>now()
-        RETURNING id,revision`,[id,access.principal.owner,revision,JSON.stringify([...new Set(shared)]),model.release],client)).rows[0];
+        RETURNING id,revision`,[id,existing.owner,revision,JSON.stringify([...new Set(shared)]),model.release],client)).rows[0];
       if(!row)throw new Conflict('Scenario is unavailable or its revision changed');
+      this.db.recordTouchedScope(client, existing.owner);
       await syncScenarioMetadata(this.db,model,id,client,previous?.readers);
       await access.refresh(client);
       return {id:String(row.id),revision:Number(row.revision),readers:[...new Set(shared)]};
@@ -197,18 +308,23 @@ export class Scenarios<Memory = unknown> {
   }
   async inviteReviewers(access: Access, model: PublishedOntology, id: string, revision: number, reviewers: string[], existing?: Sql) {
     z.number().int().positive().parse(revision);
-    const owner = access.principal.owner;
     const allowed = [...new Set(z.array(z.string().min(1).max(200)).max(100).parse(reviewers))].sort();
-    if (allowed.includes(owner)) throw new Conflict('Scenario reviewers must be separate identities');
     const invite = async (client: Sql) => {
       await access.refresh(client);
       access.require(model.document.id, 'view_definition', model.document.id);
+      const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+      const owner = found.owner;
+      access.requireWriteScope(owner);
+      if (allowed.includes(access.actorOwner) || allowed.includes(owner)) {
+        throw new Conflict('Scenario reviewers must be separate identities');
+      }
+      await assertActiveOrganizationMembers(this.db, owner, allowed, client, 'Scenario reviewers');
       await lockEdits(this.db, model, owner, client);
-      const view = await this.view(access, model, id, client);
-      await checkScenario(this.db, view, owner, client, true);
+      await this.resolveAccessibleScenario(access, model, id, client, true);
       const result = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET reviewers=$4,review_merge_authorization=NULL,revision=revision+1
         WHERE id=$1 AND owner=$2 AND revision=$3 AND kind='persisted' AND workflow_run_id IS NULL RETURNING revision`, [id, owner, revision, JSON.stringify(allowed)], client);
       if (!result.rowCount) throw new Conflict('Scenario revision changed or proposal is temporary');
+      this.db.recordTouchedScope(client, owner);
       await syncScenarioMetadata(this.db, model, id, client);
       await access.refresh(client);
       return { id, revision: Number(result.rows[0]!.revision), reviewers: allowed };
@@ -216,18 +332,22 @@ export class Scenarios<Memory = unknown> {
     return existing ? invite(existing) : this.db.transaction(invite);
   }
   async pendingReviews(access: Access, model: PublishedOntology, page: number) {
-    const reviewer = access.principal.owner;
+    const reviewer = access.actorOwner;
+    await access.refresh();
     access.require(model.document.id, 'view_definition', model.document.id);
+    const scopes = access.readableScopes;
     const limit = 20;
     const candidates = (await this.db.query<{ id: string }>(
       `SELECT scenario.id FROM ${this.db.schema}.scenarios scenario
-        WHERE scenario.release=$1 AND scenario.reviewers ? $2 AND scenario.kind='persisted'
+        WHERE scenario.release=$1 AND scenario.reviewers ? $2
+          AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($5::text[]))
+          AND scenario.kind='persisted'
           AND scenario.state='open' AND scenario.expires_at>clock_timestamp()
           AND (scenario.workflow_run_id IS NULL OR EXISTS (
             SELECT 1 FROM ${this.db.schema}.workflow_runs run
             WHERE run.id=scenario.workflow_run_id AND run.state='waiting-approval'))
         ORDER BY scenario.expires_at,scenario.id LIMIT $3 OFFSET $4`,
-      [model.release, reviewer, limit + 1, (page - 1) * limit],
+      [model.release, reviewer, limit + 1, (page - 1) * limit, scopes],
     )).rows;
     const items = [];
     for (const { id } of candidates.slice(0, limit)) {
@@ -252,10 +372,11 @@ export class Scenarios<Memory = unknown> {
   async inspectReview(access: Access, model: PublishedOntology, id: string) {
     return this.db.transaction(async client => {
       const row = await this.lockReview(access, model, id, client);
-      const review = await this.reviewDiff(model, row, access.principal.owner, client);
+      const review = await this.reviewDiff(model, row, access.actorOwner, client);
       if (!this.decisions) return review;
+      const authorActor = this.authorActorFor(row);
       const decisionMemory = await this.db.withTransactionOwner(client, row.owner, async () =>
-        this.decisions?.inspect({ model, owner: row.owner, reviewer: access, client, review }));
+        this.decisions?.inspect({ model, owner: authorActor, reviewer: access, client, review }));
       await access.refresh(client);
       return { ...review, ...(decisionMemory ? { decisionMemory } : {}) };
     });
@@ -263,13 +384,13 @@ export class Scenarios<Memory = unknown> {
   async approveReview(access: Access, model: PublishedOntology, id: string, revision: number, snapshot: string, decision?: Record<string,unknown>, existing?: Sql) {
     const approve = async (client: Sql) => {
       const row = await this.lockReview(access, model, id, client);
-      const review = await this.reviewDiff(model, row, access.principal.owner, client);
+      const reviewer = access.actorOwner;
+      const review = await this.reviewDiff(model, row, reviewer, client);
       if (review.revision !== revision || review.snapshot !== snapshot || review.conflicts) {
         throw new Conflict('Scenario review changed or has conflicts');
       }
       if (row.review_status === 'rejected' && Number(row.reviewed_revision) === revision)
         throw new Conflict('A rejected Scenario revision must be submitted again before approval');
-      const reviewer = access.principal.owner;
       const inserted = await this.db.withTransactionOwner(client, row.owner, () => this.db.query<{ approved_at: Date }>(
         `INSERT INTO ${this.db.schema}.scenario_approvals(scenario_id,owner,revision,reviewer,snapshot) VALUES($1,$2,$3,$4,$5)
         ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,approved_at=clock_timestamp()
@@ -281,22 +402,24 @@ export class Scenarios<Memory = unknown> {
         const support = this.decisions;
         if (!support.parseDecision) throw new Conflict('The installation must validate its review decision before capture');
         const parsed = support.parseDecision(decision);
+        const authorActor = this.authorActorFor(row);
         await this.db.withTransactionOwner(client, row.owner, () => support.capture(
-          { model, owner: row.owner, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
+          { model, owner: authorActor, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
       }
       await this.setReviewStatus(model, row, revision, 'approved', client);
       if (inserted.rowCount) await appendTrace(this.db, {
         owner: row.owner, release: model.release, projection: model.projection, scenarioId: id,
       }, { kind: 'approval', revision, snapshot, reviewer }, client);
+      this.db.recordTouchedScope(client, row.owner);
       await access.refresh(client);
-      return { id, revision, reviewer: access.principal.owner, approved: true as const };
+      return { id, revision, reviewer, approved: true as const };
     };
     return existing ? approve(existing) : this.db.transaction(approve);
   }
 
   async rejectReview(access: Access, model: PublishedOntology, id: string, revision: number, snapshot: string, client: Sql) {
     const row = await this.lockReview(access, model, id, client);
-    const reviewer = access.principal.owner;
+    const reviewer = access.actorOwner;
     const review = await this.reviewDiff(model, row, reviewer, client);
     if (review.revision !== revision || review.snapshot !== snapshot) throw new Conflict('Scenario review changed');
     if (Number(row.reviewed_revision) === revision) throw new Conflict('This Scenario revision already has a review decision');
@@ -305,6 +428,7 @@ export class Scenarios<Memory = unknown> {
     await this.setReviewStatus(model, row, revision, 'rejected', client);
     await appendTrace(this.db, { owner: row.owner, release: model.release, projection: model.projection, scenarioId: id },
       { kind: 'approval', revision, snapshot, reviewer, decision: 'rejected' }, client);
+    this.db.recordTouchedScope(client, row.owner);
     await access.refresh(client);
   }
 
@@ -322,10 +446,12 @@ export class Scenarios<Memory = unknown> {
     let owner = access.principal.owner;
     if (kind === 'submit') {
       access.require(model.document.id, 'view_definition', model.document.id);
-      const found = await this.db.query(`SELECT 1 FROM ${this.db.schema}.scenarios
-        WHERE id=$1 AND owner=$2 AND release=$3 AND revision=$4 AND kind='persisted'
-          AND state='open' AND expires_at>clock_timestamp() AND workflow_run_id IS NULL`,[id,owner,model.release,revision],client);
+      const found = await this.db.query<{ owner: string }>(`SELECT owner FROM ${this.db.schema}.scenarios
+        WHERE id=$1 AND owner=ANY($2::text[]) AND release=$3 AND revision=$4 AND kind='persisted'
+          AND state='open' AND expires_at>clock_timestamp() AND workflow_run_id IS NULL`,
+        [id, access.writableScopes, model.release, revision], client);
       if (!found.rowCount) throw new Conflict('Owned Scenario revision has changed or is unavailable for review');
+      owner = found.rows[0]!.owner;
     } else {
       const row = await this.reviewOffer(access, model, id, client);
       if (Number(row.revision) !== revision) throw new Conflict('Scenario review changed');
@@ -340,9 +466,10 @@ export class Scenarios<Memory = unknown> {
     z.uuid().parse(id);
     await access.refresh(client);
     access.require(model.document.id, 'view_definition', model.document.id);
-    const values = [id, model.release, access.principal.owner];
-    const lookup = `SELECT id,owner,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios
-      WHERE id=$1 AND release=$2 AND reviewers ? $3 AND kind='persisted' AND state='open' AND expires_at>clock_timestamp()
+    const values = [id, model.release, access.actorOwner, access.readableScopes];
+    const lookup = `SELECT id,owner,created_by,principal,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios
+      WHERE id=$1 AND release=$2 AND reviewers ? $3 AND (owner NOT LIKE 'org:%' OR owner=ANY($4::text[]))
+        AND kind='persisted' AND state='open' AND expires_at>clock_timestamp()
       AND (workflow_run_id IS NULL OR EXISTS (
         SELECT 1 FROM ${this.db.schema}.workflow_runs run
         WHERE run.id=workflow_run_id AND run.state='waiting-approval'))`;
@@ -357,7 +484,10 @@ export class Scenarios<Memory = unknown> {
   }
   private async reviewDiff(model: PublishedOntology, row: ReviewableScenario, reviewer: string, client: Sql, verifyEvidence = true) {
     return this.db.withTransactionOwner(client, row.owner, async () => {
-      const author = await Access.load(this.db, { owner: row.owner, scopes: [] }, client);
+      const authorActor = this.authorActorFor(row);
+      const author = isSharedScopeOwner(row.owner)
+        ? await Access.load(this.db, { owner: row.owner, actorOwner: authorActor, scopes: [] } as Principal, client)
+        : await Access.load(this.db, { owner: row.owner, scopes: [] }, client);
       const approver = await Access.load(this.db, { owner: reviewer, scopes: [] }, client);
       const check = (type: string, properties: Properties, fields: readonly string[] = []) => {
         for (const access of [author, approver]) {
@@ -367,6 +497,7 @@ export class Scenarios<Memory = unknown> {
           }
         }
       };
+      const endpointScopes = author.readableScopes;
       const current = async (ref: ObjectRef) => (await this.db.query<{ revision: string; properties: Properties }>(
         `SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
         [model.projection, row.owner, ref.type, ref.id], client,
@@ -382,8 +513,10 @@ export class Scenarios<Memory = unknown> {
       if (endpoints.size) {
         const result = await this.db.query<{type:string;id:string;properties:Properties}>(`SELECT r.type,r.id,o.properties
           FROM jsonb_to_recordset($1::jsonb) r(type text,id text) CROSS JOIN LATERAL (
-            SELECT properties FROM ${this.db.schema}.objects o WHERE o.projection=$2 AND o.owner=$3 AND o.type=r.type AND o.id=r.id LIMIT 1
-          ) o`,[JSON.stringify([...endpoints.values()]),model.projection,row.owner],client);
+            SELECT properties FROM ${this.db.schema}.objects o
+            WHERE o.projection=$2 AND o.owner=ANY($3::text[]) AND o.type=r.type AND o.id=r.id
+            ORDER BY array_position($3::text[], o.owner) LIMIT 1
+          ) o`,[JSON.stringify([...endpoints.values()]),model.projection,endpointScopes],client);
         for (const row of result.rows) liveEndpoints.set(digest({type:row.type,id:row.id}),row.properties);
       }
       const objects = [];
@@ -412,7 +545,14 @@ export class Scenarios<Memory = unknown> {
           if (live) check(ref.type, live);
           if (proposed) check(ref.type, proposed);
         }
-        links.push({ type: String(item.type), from, to, removed: Boolean(item.removed), conflict: conflicts.has(linkKey(item)) });
+        links.push({
+          type: String(item.type),
+          from,
+          to,
+          removed: Boolean(item.removed),
+          ...(item.properties ? { properties: item.properties } : {}),
+          conflict: conflicts.has(linkKey(item)),
+        });
       }
       await author.refresh(client);
       await approver.refresh(client);
@@ -498,17 +638,21 @@ export class Scenarios<Memory = unknown> {
   async list(access: Access, model: PublishedOntology, cursor?: string) {
     if(cursor)z.uuid().parse(cursor);
     access.require(model.document.id, 'view_definition', model.document.id);
-    const rows=(await this.db.query(`SELECT s.id,s.name,s.revision,s.state,s.expires_at FROM ${this.db.schema}.scenarios s
+    const actor = access.actorOwner;
+    const scopes = access.readableScopes;
+    const rows=(await this.db.query(`SELECT s.id,s.owner,s.name,s.revision,s.state,s.expires_at FROM ${this.db.schema}.scenarios s
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=s.session_id
-      WHERE s.owner=$1 AND s.release=$2 AND s.state='open' AND s.expires_at>now()
+      WHERE (s.owner=$1 OR s.owner=ANY($4::text[]) OR (s.readers ? $1 AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($4::text[])))) AND s.release=$2 AND s.state='open' AND s.expires_at>now()
       AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now()))
-      AND ($3::uuid IS NULL OR s.id>$3) ORDER BY s.id LIMIT 101`, [access.principal.owner, model.release,cursor??null])).rows;
-    return {items:rows.slice(0,100).map(row=>({id:String(row.id),name:String(row.name),revision:Number(row.revision),state:String(row.state),expiresAt:row.expires_at as Date,expires_at:row.expires_at as Date})),cursor:rows.length>100?String(rows[99]!.id):undefined};
+      AND ($3::uuid IS NULL OR s.id>$3) ORDER BY s.id LIMIT 101`, [actor, model.release, cursor ?? null, scopes])).rows;
+    return {items:rows.slice(0,100).map(row=>({id:String(row.id),owner:String(row.owner),name:String(row.name),revision:Number(row.revision),state:String(row.state),expiresAt:row.expires_at as Date,expires_at:row.expires_at as Date})),cursor:rows.length>100?String(rows[99]!.id):undefined};
   }
   async create(access: Access, model: PublishedOntology, raw: unknown, beforeCommit?: (client: Sql) => Promise<void>,
     context?: { client: Sql; runId: string; reviewers: string[] } | { client: Sql }) {
     const workflow = context && 'runId' in context ? context : undefined;
-    const input = createScenarioSchema.parse(raw), owner = access.principal.owner;
+    const input = createScenarioSchema.parse(raw);
+    const owner = input.organizationId ? orgScopeOwner(input.organizationId) : access.principal.owner;
+    access.requireWriteScope(owner);
     if(model.evaluation&&(input.kind!=='temporary'||context?.client!==model.evaluation.client))
       throw new Conflict('Prepared candidates only allow temporary evaluation Scenarios');
     access.require(model.document.id, 'view_definition', model.document.id);
@@ -517,18 +661,24 @@ export class Scenarios<Memory = unknown> {
       await lockEdits(this.db, model, owner, client);
       let sessionExpires:Date|null=null;
       if(input.sessionId){
-        const session=(await this.db.query(`SELECT expires_at FROM ${this.db.schema}.scenario_sessions WHERE id=$1 AND owner=$2 AND closed_at IS NULL AND expires_at>now() FOR UPDATE`,[input.sessionId,owner],client)).rows[0];
+        const session=(await this.db.query(`SELECT expires_at FROM ${this.db.schema}.scenario_sessions WHERE id=$1 AND owner=ANY($2::text[]) AND closed_at IS NULL AND expires_at>now() FOR UPDATE`,[input.sessionId,[owner, access.actorOwner]],client)).rows[0];
         if(!session)throw new Conflict('Scenario session is closed or unavailable');
         sessionExpires=session.expires_at;
       }
       const creation=digest({...input,release:model.release,...(workflow ? { workflow: workflow.runId } : {})});
       // Automatic sync rebases as the creator, from the commit the Scenario starts at.
-      const creator={owner,scopes:[...access.principal.scopes],...(access.principal.memberAccess?{memberAccess:true}:{})};
-      await this.db.query(`INSERT INTO ${this.db.schema}.scenarios(id,owner,request_id,name,release,kind,description,session_id,expires_at,creation_digest,workflow_run_id,reviewers,principal,sync_position)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,LEAST(now()+$9*interval '1 second',$10::timestamptz),$11,$12,$13,$14,(SELECT coalesce(max(commit_seq),0) FROM ${this.db.schema}.change_commits WHERE owner=$2)) ON CONFLICT(owner,request_id) DO NOTHING`,
-        [randomUUID(),owner,input.requestId,input.name,model.release,input.kind,input.description,input.sessionId??null,input.ttlSeconds??31*86400,sessionExpires,creation,workflow?.runId ?? null,JSON.stringify(workflow?.reviewers ?? []),creator],client);
+      const creator={
+        owner,
+        scopes:[...access.principal.scopes],
+        ...(access.actorOwner !== owner ? { actorOwner: access.actorOwner } : {}),
+        ...(access.principal.memberAccess?{memberAccess:true}:{}),
+      };
+      await this.db.query(`INSERT INTO ${this.db.schema}.scenarios(id,owner,created_by,request_id,name,release,kind,description,session_id,expires_at,creation_digest,workflow_run_id,reviewers,principal,sync_position)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,LEAST(now()+$10*interval '1 second',$11::timestamptz),$12,$13,$14,$15,(SELECT coalesce(max(commit_seq),0) FROM ${this.db.schema}.change_commits WHERE owner=$2)) ON CONFLICT(owner,request_id) DO NOTHING`,
+        [randomUUID(),owner,access.actorOwner,input.requestId,input.name,model.release,input.kind,input.description,input.sessionId??null,input.ttlSeconds??31*86400,sessionExpires,creation,workflow?.runId ?? null,JSON.stringify(workflow?.reviewers ?? []),creator],client);
       const row = (await this.db.query(`SELECT id,name,release,revision,state,expires_at,kind,description,creation_digest FROM ${this.db.schema}.scenarios WHERE owner=$1 AND request_id=$2`, [owner, input.requestId], client)).rows[0]!;
       if (row.creation_digest?row.creation_digest!==creation:row.name !== input.name || row.release !== model.release) throw new Conflict('Scenario request ID already has different input');
+      this.db.recordTouchedScope(client, owner);
       await syncScenarioMetadata(this.db,model,String(row.id),client);
       await access.refresh(client); await beforeCommit?.(client);
       return {id:String(row.id),name:String(row.name),release:String(row.release),revision:Number(row.revision),state:String(row.state),expiresAt:row.expires_at as Date,expires_at:row.expires_at as Date,kind:String(row.kind),description:String(row.description)};
@@ -537,9 +687,15 @@ export class Scenarios<Memory = unknown> {
   }
   async view(access: Access, model: PublishedOntology, id: string, client: Sql = this.db.pool) {
     z.uuid().parse(id);
+    await access.refresh(client !== this.db.pool ? client : undefined);
+    const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+    if (!access.canReadScope(found.owner)) throw new NotFound('Scenario is unavailable');
     const view = model.scoped(id, model.evaluation);
-    await checkScenario(this.db, view, access.principal.owner, client);
-    if (model.evaluation) await lockEdits(this.db,view,access.principal.owner,client);
+    setScenarioScopeContext(view, {
+      scenarioOwner: found.owner,
+      readableScopes: this.scenarioReadableScopes(access, found.owner),
+    });
+    if (model.evaluation) await lockEdits(this.db, view, found.owner, client);
     else if ((await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`, [model.document.id], client)).rows[0]?.release !== model.release) throw new Conflict('Scenario publication changed; create a new scenario');
     return view;
   }
@@ -554,7 +710,8 @@ export class Scenarios<Memory = unknown> {
       (EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_objects d WHERE d.scenario_id=s.id AND d.owner=s.owner
         AND (d.properties IS DISTINCT FROM d.base_properties OR (d.properties IS NOT NULL AND jsonb_array_length(d.edited_fields)>0)))
        OR EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_links d WHERE d.scenario_id=s.id AND d.owner=s.owner
-        AND (NOT d.removed) IS DISTINCT FROM d.base_present)) AS has_changes
+        AND ((NOT d.removed) IS DISTINCT FROM d.base_present
+          OR (NOT d.removed AND d.base_present AND d.properties IS DISTINCT FROM d.base_properties)))) AS has_changes
       FROM ${this.db.schema}.scenarios s JOIN releases r ON r.digest=s.release
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=s.session_id
       WHERE s.owner=$2 AND ($3::uuid IS NULL OR s.id=$3) AND s.state='open' AND s.workflow_run_id IS NULL
@@ -725,8 +882,11 @@ export class Scenarios<Memory = unknown> {
   }
 
   private async changedLinks(owner: string, id: string, client: Sql) {
-    return (await this.db.query<LinkChange & {removed:boolean;base_present:boolean;scenario_id:string}>(`SELECT * FROM ${this.db.schema}.scenario_links
-      WHERE owner=$1 AND scenario_id=$2 AND (NOT removed) IS DISTINCT FROM base_present ORDER BY type,from_id,to_id`,
+    return (await this.db.query<LinkChange & {removed:boolean;base_present:boolean;properties:Properties|null;base_properties:Properties|null;scenario_id:string}>(`SELECT * FROM ${this.db.schema}.scenario_links
+      WHERE owner=$1 AND scenario_id=$2
+        AND ((NOT removed) IS DISTINCT FROM base_present
+          OR (NOT removed AND base_present AND properties IS DISTINCT FROM base_properties))
+      ORDER BY type,from_id,to_id`,
     [owner, id], client)).rows;
   }
 
@@ -780,7 +940,17 @@ export class Scenarios<Memory = unknown> {
           Object.fromEntries(fields.filter(field => Object.hasOwn(properties, field)).map(field => [field, properties[field]]));
         return [item.type, item.id, fields, values(item.base_properties), values(item.properties)];
       }),
-      links: links.map(item => [item.type, item.from_type, item.from_id, item.to_type, item.to_id, item.base_present, item.removed]),
+      links: links.map(item => [
+        item.type,
+        item.from_type,
+        item.from_id,
+        item.to_type,
+        item.to_id,
+        item.base_present,
+        item.removed,
+        item.base_properties ?? null,
+        item.properties ?? null,
+      ]),
     });
   }
   private async applyProposedEdit(prefix: Objects, edit: ScenarioMutation) {
@@ -829,7 +999,7 @@ export class Scenarios<Memory = unknown> {
         else if (action.submissionCriteria.length || Object.keys(action.objectParameters).length)
           throw new Conflict('Scenario needs a merge Action that can revalidate its submissions');
       });
-      if (this.footprint(await this.changes(graph.owner, row.id, client)) !== this.footprint(reviewed))
+      if (this.footprint(await this.changes(row.owner, row.id, client)) !== this.footprint(reviewed))
         throw new Conflict('Scenario replay differs from the reviewed field or relationship edits; rebase or propose and review again');
       await validateFinal(prefix);
       access.adoptReads(replayAccess);
@@ -877,7 +1047,7 @@ export class Scenarios<Memory = unknown> {
     if (!ids.length) return;
     // Retain locks on the actual saved definitions after rolling back the replay savepoint.
     await this.db.query(`SELECT id FROM ${this.db.schema}.object_sets
-      WHERE ontology=$1 AND id=ANY($2::uuid[]) AND (owner=$3 OR readers ? $3) ORDER BY id FOR SHARE`,
+      WHERE ontology=$1 AND id=ANY($2::uuid[]) AND (owner=$3 OR (readers ? $3 AND owner NOT LIKE 'org:%')) ORDER BY id FOR SHARE`,
       [model.document.id, ids, owner], client);
   }
 
@@ -922,29 +1092,60 @@ export class Scenarios<Memory = unknown> {
   }
 
   async inspect(access: Access, model: PublishedOntology, id: string, existing?: Sql) {
-    const owner = access.principal.owner;
     const inspect = async (client: Sql) => {
       const view = await this.view(access, model, id, client);
-      await lockEdits(this.db, model, owner, client); await checkScenario(this.db, view, owner, client, true);
-      const row = (await this.db.query(`SELECT id,name,revision,state,expires_at,journal_steps,kind,reviewers,workflow_run_id
-        FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
+      const resolved = await this.resolveAccessibleScenario(access, model, id, client, false);
+      const owner = resolved.owner;
+      await lockEdits(this.db, model, owner, client);
+      const row = await this.resolveAccessibleScenario(access, model, id, client, access.canWriteScope(owner));
+      const readScopes = this.scenarioReadableScopes(access, owner);
+      if (!readScopes.includes(owner)) {
+        await access.refresh(client);
+        return {
+          id: String(row.id),
+          name: String(row.name),
+          revision: Number(row.revision),
+          state: String(row.state),
+          expiresAt: row.expires_at as Date,
+          objects: [],
+          links: [],
+          conflicts: false,
+          review: {
+            reviewers: row.reviewers as string[],
+            canInvite: row.kind === 'persisted' && row.workflow_run_id === null && access.canWriteScope(owner),
+          },
+        };
+      }
+      const proposed = new Objects(this.db, view, access, client);
+      const live = new Objects(this.db, model, access, client).withAllowedScopes(readScopes);
       const changes = await this.changes(owner, id, client), objects = [];
       for (const item of changes.objects) {
+        if (!proposed.readScopesForTypes([item.type]).includes(owner)) continue;
         access.read(model, item.type);
         const mask = (properties: Record<string, unknown> | null, snapshotModel: PublishedOntology) => {
           if (!properties) return null;
           access.readRow(snapshotModel,item.type,properties);
           return new Objects(this.db,snapshotModel,access,client).maskSnapshot({type:item.type,id:item.id},properties);
         };
-        const live = (await this.db.query<LiveObject>(`SELECT revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`, [model.projection, owner, item.type, item.id], client)).rows[0];
-        objects.push({ ref: { type: item.type, id: item.id }, before: mask(item.base_properties, model), after: mask(item.properties, view), editedFields: editedFields(item).filter(field => access.cell(item.properties ? view : model,item.type,field,item.properties ?? item.base_properties ?? {})), conflict: objectConflict(item, live, row.journal_steps > 0) || item.properties===null && digest(await objectLinks(this.db,model,owner,{type:item.type,id:item.id},client))!==digest(item.base_links) });
+        const liveRow = readScopes.length ? (await this.db.query<LiveObject>(
+          `SELECT revision,properties FROM ${this.db.schema}.objects
+           WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3 AND id=$4
+           ORDER BY array_position($2::text[], owner) LIMIT 1`,
+          [model.projection, readScopes, item.type, item.id], client,
+        )).rows[0] : undefined;
+        objects.push({
+          ref: { type: item.type, id: item.id },
+          before: mask(item.base_properties, model),
+          after: mask(item.properties, view),
+          editedFields: editedFields(item).filter(field => access.cell(item.properties ? view : model,item.type,field,item.properties ?? item.base_properties ?? {})),
+          conflict: objectConflict(item, liveRow, row.journal_steps > 0)
+            || (item.properties===null && digest(await objectLinks(this.db,model,owner,{type:item.type,id:item.id},client))!==digest(item.base_links)),
+        });
       }
-      const proposed = new Objects(this.db,view,access,client), live = new Objects(this.db,model,access,client);
       const requireEndpoint = async (ref: ObjectRef) => {
         try { await proposed.read(ref); }
         catch (error) {
           if (!(error instanceof NotFound)) throw error;
-          // A removed endpoint is absent from the proposed view; its live instance still governs access.
           await live.read(ref);
         }
       };
@@ -953,8 +1154,24 @@ export class Scenarios<Memory = unknown> {
         await requireEndpoint({type:item.from_type,id:item.from_id});
         await requireEndpoint({type:item.to_type,id:item.to_id});
         access.definition(model, 'link', item.type);
-        const present=(await this.db.query(`SELECT 1 FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,[model.projection,owner,item.type,item.from_type,item.from_id,item.to_type,item.to_id],client)).rowCount!>0;
-        links.push({ type: item.type, from: { type: item.from_type, id: item.from_id }, to: { type: item.to_type, id: item.to_id }, removed: item.removed,conflict:present!==item.base_present || await this.cardinalityConflict(model,owner,item,client) });
+        const liveLink = readScopes.includes(owner)
+          ? (await this.db.query<{ properties: Properties | null }>(
+              `SELECT properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+              [model.projection, owner, item.type, item.from_type, item.from_id, item.to_type, item.to_id],
+              client,
+            )).rows[0]
+          : undefined;
+        const present = readScopes.includes(owner) ? Boolean(liveLink) : item.base_present;
+        const propertyConflict = readScopes.includes(owner) && present && !item.removed
+          && digest(liveLink?.properties ?? null) !== digest(item.base_properties ?? null);
+        links.push({
+          type: item.type,
+          from: { type: item.from_type, id: item.from_id },
+          to: { type: item.to_type, id: item.to_id },
+          removed: item.removed,
+          ...(item.properties !== null ? { properties: item.properties } : {}),
+          conflict: readScopes.includes(owner) ? (present !== item.base_present || propertyConflict || await this.cardinalityConflict(model, owner, item, client)) : false,
+        });
       }
       await access.refresh(client);
       return {
@@ -962,7 +1179,7 @@ export class Scenarios<Memory = unknown> {
         expiresAt: row.expires_at as Date, objects, links, conflicts: [...objects, ...links].some(item => item.conflict),
         review: {
           reviewers: row.reviewers as string[],
-          canInvite: row.kind === 'persisted' && row.workflow_run_id === null,
+          canInvite: row.kind === 'persisted' && row.workflow_run_id === null && access.canWriteScope(owner),
         },
       };
     };
@@ -1028,14 +1245,15 @@ export class Scenarios<Memory = unknown> {
   }
   async rebase(access: Access, model: PublishedOntology, id: string, revision: number) {
     z.number().int().positive().parse(revision);
-    const owner = access.principal.owner;
     return this.db.transaction(async client => {
       await access.refresh(client);
       access.require(model.document.id, 'view_definition', model.document.id);
+      const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+      const owner = found.owner;
+      access.requireWriteScope(owner);
       await lockEdits(this.db, model, owner, client);
       const view = await this.view(access, model, id, client);
-      await checkScenario(this.db, view, owner, client, true);
-      const row = (await this.db.query(`SELECT revision FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
+      const row = await this.resolveAccessibleScenario(access, model, id, client, true);
       if (Number(row.revision) !== revision) throw new Conflict('Scenario changed after review');
       const objects = await this.objectChangesWithLive(model, owner, id, client);
       const merged: { type: string; id: string; revision: string; base: Properties; properties: Properties; fields: string[] }[] = [];
@@ -1081,16 +1299,27 @@ export class Scenarios<Memory = unknown> {
       }
       // A rebase brings the Scenario up to the owner's latest commit, and resolves a conflict that stopped automatic sync.
       // A Scenario created before automatic sync has no creator to sync as; its first explicit rebase records the author.
-      const author={owner:access.principal.owner,scopes:[...access.principal.scopes],...(access.principal.memberAccess?{memberAccess:true}:{})};
+      const author={
+        owner,
+        scopes:[...access.principal.scopes],
+        ...(access.actorOwner !== owner ? { actorOwner: access.actorOwner } : {}),
+        ...(access.principal.memberAccess?{memberAccess:true}:{}),
+      };
       await this.db.query(`UPDATE ${this.db.schema}.scenarios SET sync_state='current',sync_error=NULL,synced_at=now(),principal=coalesce(principal,$3::jsonb),
         sync_position=(SELECT coalesce(max(commit_seq),0) FROM ${this.db.schema}.change_commits WHERE owner=$1) WHERE owner=$1 AND id=$2`,
         [owner, id, JSON.stringify(author)], client);
+      this.db.recordTouchedScope(client, owner);
       await access.refresh(client);
       return { id, revision: revision + Number(merged.length > 0) };
     });
   }
   /** Read occupied single-valued endpoints in sets and probe many-to-many edits by exact key. */
-  private async conflictingLinks(model: PublishedOntology, owner: string, changes: readonly (LinkChange & {removed:boolean;base_present:boolean})[], client: Sql) {
+  private async conflictingLinks(
+    model: PublishedOntology,
+    owner: string,
+    changes: readonly (LinkChange & { removed: boolean; base_present: boolean; base_properties?: Properties | null })[],
+    client: Sql,
+  ) {
     const conflicts = new Set<string>();
     if (!changes.length) return conflicts;
     const types = new Map<string,LinkChange[]>(), removals = new Set<string>();
@@ -1120,36 +1349,56 @@ export class Scenarios<Memory = unknown> {
       }
     }
     const queries: string[] = [];
-    const fields = 'type,from_type,from_id,to_type,to_id';
+    const fields = 'type,from_type,from_id,to_type,to_id,properties';
     if (predicates.length) queries.push(`SELECT ${fields} FROM ${this.db.schema}.links
       WHERE projection=$1 AND owner=$2 AND (${predicates.join(' OR ')})`);
-    if (exact.length) queries.push(`SELECT k.* FROM jsonb_to_recordset(${bind(JSON.stringify(exact))}::jsonb)
+    if (exact.length) queries.push(`SELECT k.type,k.from_type,k.from_id,k.to_type,k.to_id,hit.properties FROM jsonb_to_recordset(${bind(JSON.stringify(exact))}::jsonb)
       k(type text,from_type text,from_id text,to_type text,to_id text)
-      CROSS JOIN LATERAL (SELECT 1 FROM ${this.db.schema}.links l WHERE l.projection=$1 AND l.owner=$2
+      CROSS JOIN LATERAL (SELECT l.properties FROM ${this.db.schema}.links l WHERE l.projection=$1 AND l.owner=$2
         AND l.type=k.type AND l.from_type=k.from_type AND l.from_id=k.from_id AND l.to_type=k.to_type AND l.to_id=k.to_id LIMIT 1) hit`);
     if (!queries.length) return conflicts;
-    const live = await this.db.query<LinkChange>(queries.join(' UNION ALL '),values,client);
-    const present = new Set<string>(), occupiedFrom = new Set<string>(), occupiedTo = new Set<string>();
+    const live = await this.db.query<LinkChange & { properties: Properties | null }>(queries.join(' UNION ALL '),values,client);
+    const present = new Map<string, Properties | null>();
+    const occupiedFrom = new Map<string, Set<string>>();
+    const occupiedTo = new Map<string, Set<string>>();
     const endpoint = (edge: LinkChange, side: 'from' | 'to') => JSON.stringify([edge.type,edge[`${side}_type`],edge[`${side}_id`]]);
+    const markOccupied = (map: Map<string, Set<string>>, ep: string, key: string) => {
+      let set = map.get(ep);
+      if (!set) { set = new Set(); map.set(ep, set); }
+      set.add(key);
+    };
     for (const edge of live.rows) {
       const key = linkKey(edge);
-      present.add(key);
+      present.set(key, edge.properties ?? null);
       if (removals.has(key)) continue;
-      occupiedFrom.add(endpoint(edge,'from'));
-      occupiedTo.add(endpoint(edge,'to'));
+      markOccupied(occupiedFrom, endpoint(edge,'from'), key);
+      markOccupied(occupiedTo, endpoint(edge,'to'), key);
     }
+    const hasOther = (map: Map<string, Set<string>>, ep: string, key: string) => {
+      const set = map.get(ep);
+      if (!set) return false;
+      for (const existingKey of set) if (existingKey !== key) return true;
+      return false;
+    };
     for (const edge of changes) {
       const key = linkKey(edge), definition = model.links.get(edge.type);
-      if (present.has(key) !== edge.base_present || !edge.removed && (
-        definition?.from.cardinality === 'one' && occupiedFrom.has(endpoint(edge,'from')) ||
-        definition?.to.cardinality === 'one' && occupiedTo.has(endpoint(edge,'to')))) conflicts.add(key);
+      const isLive = present.has(key);
+      const propertyConflict = isLive && !edge.removed && digest(present.get(key) ?? null) !== digest(edge.base_properties ?? null);
+      if (isLive !== edge.base_present || propertyConflict || !edge.removed && (
+        definition?.from.cardinality === 'one' && hasOther(occupiedFrom, endpoint(edge,'from'), key) ||
+        definition?.to.cardinality === 'one' && hasOther(occupiedTo, endpoint(edge,'to'), key))) conflicts.add(key);
     }
     return conflicts;
   }
   private async linkConflict(model: PublishedOntology, owner: string, item: Record<string, any>, client: Sql) {
-    const present = (await this.db.query(`SELECT 1 FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
-      [model.projection, owner, item.type, item.from_type, item.from_id, item.to_type, item.to_id], client)).rowCount! > 0;
-    return present !== item.base_present || await this.cardinalityConflict(model, owner, item, client);
+    const row = (await this.db.query<{ properties: Properties | null }>(
+      `SELECT properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+      [model.projection, owner, item.type, item.from_type, item.from_id, item.to_type, item.to_id], client,
+    )).rows[0];
+    const present = Boolean(row);
+    if (present !== item.base_present) return true;
+    if (present && !item.removed && digest(row?.properties ?? null) !== digest(item.base_properties ?? null)) return true;
+    return this.cardinalityConflict(model, owner, item, client);
   }
   private async cardinalityConflict(model: PublishedOntology, owner: string, item: Record<string,any>, client: Sql): Promise<boolean> {
     if (item.removed) return false;
@@ -1167,12 +1416,17 @@ export class Scenarios<Memory = unknown> {
     return false;
   }
   async discard(access: Access, model: PublishedOntology, id: string, revision: number, beforeCommit?: (client: Sql) => Promise<void>) {
-    const view = await this.view(access, model, id), owner = access.principal.owner;
+    await this.view(access, model, id);
     return this.db.transaction(async client => {
       await beforeCommit?.(client);
-      await lockEdits(this.db, model, owner, client); await checkScenario(this.db, view, owner, client, true);
+      const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+      const owner = found.owner;
+      access.requireWriteScope(owner);
+      await lockEdits(this.db, model, owner, client);
+      await this.resolveAccessibleScenario(access, model, id, client, true);
       const result = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='discarded',revision=revision+1 WHERE id=$1 AND owner=$2 AND revision=$3 RETURNING id,state,revision`, [id, owner, z.number().int().positive().parse(revision)], client);
       if (!result.rowCount) throw new Conflict('Scenario revision changed');
+      this.db.recordTouchedScope(client, owner);
       await syncScenarioMetadata(this.db,model,id,client);
       await access.refresh(client); await beforeCommit?.(client);
       const row=result.rows[0]!;return {id:String(row.id),state:String(row.state),revision:Number(row.revision)};
@@ -1185,10 +1439,17 @@ export class Scenarios<Memory = unknown> {
     validateAction?: ValidateAction;
   }) {
     if (graph.client === this.db.pool || graph.model.scenario) throw new Conflict('Merge requires a live Action transaction');
-    const { model, owner, access, client } = graph;
-    await graph.lockWrites();
-    const view = await this.view(access, model, id, client); await checkScenario(this.db, view, owner, client, true);
-    const row = (await this.db.query<ReviewableScenario>(`SELECT id,owner,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
+    const { model, access, client } = graph;
+    const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+    const owner = found.owner;
+    access.requireWriteScope(owner);
+    if (graph.constructor !== Objects && owner !== graph.owner) {
+      throw new PermissionDenied(`Merging Scenario ${id} requires scoped Action execution context (${owner})`);
+    }
+    await graph.lockWrites(owner);
+    const view = await this.view(access, model, id, client);
+    await this.resolveAccessibleScenario(access, model, id, client, true);
+    const row = (await this.db.query<ReviewableScenario>(`SELECT id,owner,created_by,principal,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios WHERE owner=$1 AND id=$2`, [owner, id], client)).rows[0]!;
     if (Number(row.revision) !== revision) throw new Conflict('Scenario changed after review');
     if (row.review_status === 'rejected' && Number(row.reviewed_revision) === revision)
       throw new Conflict('A rejected Scenario revision must be submitted again before merge');
@@ -1197,7 +1458,8 @@ export class Scenarios<Memory = unknown> {
       EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_objects WHERE owner=$1 AND scenario_id=$2
         AND (properties IS DISTINCT FROM base_properties OR (properties IS NOT NULL AND jsonb_array_length(edited_fields)>0)) OFFSET 10000 LIMIT 1)
       OR EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_links WHERE owner=$1 AND scenario_id=$2
-        AND (NOT removed) IS DISTINCT FROM base_present OFFSET 10000 LIMIT 1) AS exceeded`,[owner,id],client);
+        AND ((NOT removed) IS DISTINCT FROM base_present
+          OR (NOT removed AND base_present AND properties IS DISTINCT FROM base_properties)) OFFSET 10000 LIMIT 1) AS exceeded`,[owner,id],client);
     if (size!.exceeded) throw new Conflict('Scenario merge exceeds 10000 object or link changes');
     let proposalTask: string | undefined;
     let validateWorkflow: ((candidate: Objects) => Promise<void>) | undefined;
@@ -1244,7 +1506,8 @@ export class Scenarios<Memory = unknown> {
           if (!review.conflicts && approval.snapshot === review.snapshot) {
             if (this.decisions) {
               const reviewer = await Access.load(this.db, { owner: approval.reviewer, scopes: [] }, client);
-              if (!await this.decisions.validateApproval({ model, owner, reviewer, client, review })) continue;
+              const authorActor = this.authorActorFor(row);
+              if (!await this.decisions.validateApproval({ model, owner: authorActor, reviewer, client, review })) continue;
             }
             approvalSnapshot = approval.snapshot;
             if (proposalTask && graph.change) {
@@ -1285,6 +1548,13 @@ export class Scenarios<Memory = unknown> {
       if (item.properties === null && digest(item.live_links) !== digest(item.base_links))
         throw new Conflict('Scenario deletion conflicts with current relationships');
     }
+    const mergeAccess = owner === graph.owner
+      ? access
+      : parseOrgScopeOwner(owner)
+        ? access.forOrganization(parseOrgScopeOwner(owner)!)
+        : owner === SHARED_PUBLIC_SCOPE
+          ? access.forSharedCatalog()
+          : access;
     const deleted = (await this.db.query(`SELECT type,id,base_revision FROM ${this.db.schema}.scenario_objects WHERE owner=$1 AND scenario_id=$2 AND properties IS NULL`, [owner,id],client)).rows;
     const deletions = new Map(deleted.map(item => [digest({type:item.type,id:item.id}),item]));
     for (const action of actions) {
@@ -1301,39 +1571,48 @@ export class Scenarios<Memory = unknown> {
         const { row: _row, ...permissions } = requirement;
         return permissions;
       });
-      if (!await access.canReturn(requirements,client)) throw new PermissionDenied('Permission changed for scenario inputs');
+      const effectiveRequirements = isSharedScopeOwner(owner)
+        ? mergeAccess.rebindCollaborativeRequirements(requirements)
+        : requirements;
+      if (!await mergeAccess.canReturn(effectiveRequirements,client)) throw new PermissionDenied('Permission changed for scenario inputs');
       if (changedLive.size) {
-        const liveRequirements = requirements.flatMap<Requirement>(requirement => {
+        const liveRequirements = effectiveRequirements.flatMap<Requirement>(requirement => {
           if (!requirement.row) return [requirement];
           const { scenario, ...dependency } = requirement.row;
           return scenario === id && changedLive.has(digest({type:dependency.type,id:dependency.id}))
             ? [{ ...requirement, row: dependency }] : [];
         });
-        if (!await access.canReturn(liveRequirements, client)) throw new PermissionDenied('Permission changed for current Scenario inputs');
+        if (!await mergeAccess.canReturn(liveRequirements, client)) throw new PermissionDenied('Permission changed for current Scenario inputs');
       }
-      for (const requirement of action.requirements) access.require(requirement.ontology, requirement.permission, requirement.resource);
+      for (const requirement of effectiveRequirements) mergeAccess.require(requirement.ontology, requirement.permission, requirement.resource);
     }
     const touched = new Map<string, { ref: ObjectRef; deleted: boolean }>();
     for (const item of changes.objects) { const ref={type:String(item.type),id:String(item.id)}; touched.set(digest(ref),{ref,deleted:item.properties===null}); }
     for (const item of changes.links) { const ref={type:String(item.from_type),id:String(item.from_id)}; if(!touched.has(digest(ref)))touched.set(digest(ref),{ref,deleted:false}); }
-    const edge = (item: Record<string, any>): LinkData => ({ type: item.type, from: { type: item.from_type, id: item.from_id }, to: { type: item.to_type, id: item.to_id } });
+    const edge = (item: Record<string, any>): LinkData => ({
+      type: item.type,
+      from: { type: item.from_type, id: item.from_id },
+      to: { type: item.to_type, id: item.to_id },
+      ...(item.properties ? { properties: item.properties } : {}),
+    });
     if ((await this.conflictingLinks(model, owner, changes.links, client)).size)
       throw new Conflict('Scenario link conflicts with current data or cardinality; rebase or propose and review again');
-    await this.validateSteps(graph, view, row, actions, changes, async candidate => {
+    const mergeGraph = owner === graph.owner ? graph : new Objects(this.db, model, mergeAccess, client, graph.change);
+    await this.validateSteps(mergeGraph, view, row, actions, changes, async candidate => {
       evidenceCheck?.assertComplete();
       await validateWorkflow?.(candidate);
       await scope.validate?.(candidate, [...touched.values()], changes.links.map(edge));
     }, scope.validateAction, evidenceCheck?.check);
-    await graph.unlinkScenarioLinks(changes.links.filter(item => item.removed).map(edge));
+    await mergeGraph.unlinkScenarioLinks(changes.links.filter(item => item.removed).map(edge));
     const batch: ScenarioObjectWrite[] = [];
     for (const item of changes.objects) {
       const ref: ObjectRef = { type: item.type, id: item.id };
       if (item.properties === null || ref.type === documentChunkType) {
-        if (batch.length) await graph.writeScenarioObjects(batch.splice(0));
+        if (batch.length) await mergeGraph.writeScenarioObjects(batch.splice(0));
         if (item.properties === null) {
-          if (item.base_revision !== null) await graph.remove(ref, currentRevisions.get(item)!);
-        } else if (item.base_revision === null) await graph.create(ref, item.properties);
-        else await graph.edit(ref, currentRevisions.get(item)!,
+          if (item.base_revision !== null) await mergeGraph.remove(ref, currentRevisions.get(item)!);
+        } else if (item.base_revision === null) await mergeGraph.create(ref, item.properties);
+        else await mergeGraph.edit(ref, currentRevisions.get(item)!,
           Object.fromEntries(editedFields(item).map(field => [field, item.properties?.[field]])));
         continue;
       }
@@ -1342,11 +1621,11 @@ export class Scenarios<Memory = unknown> {
         fields: Object.fromEntries(editedFields(item).map(field => [field, item.properties?.[field]])),
       });
     }
-    await graph.writeScenarioObjects(batch);
-    await graph.linkBatch(changes.links.filter(item => !item.removed).map(edge), true);
+    await mergeGraph.writeScenarioObjects(batch);
+    await mergeGraph.linkBatch(changes.links.filter(item => !item.removed).map(edge), true);
     for (const step of actions) if (model.action(step.action).reservation) {
       if (!step.input) throw new Conflict('A reserved Scenario Action needs its original input');
-      await new ResourceReservations(this.db).forAction(graph,step.action,step.input,step.request_id,'merge');
+      await new ResourceReservations(this.db).forAction(mergeGraph,step.action,step.input,step.request_id,'merge');
     }
     await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='merged',revision=revision+1 WHERE owner=$1 AND id=$2`, [owner, id], client);
     if (row.workflow_run_id && !(await this.db.query(

@@ -2,7 +2,7 @@ import { applyLegacyActionInput, legacyActionInput } from './legacy-action-input
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
-import { Conflict, NotFound, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
+import { Conflict, NotFound, PermissionDenied, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
 import type { Sql } from './database.js';
 import { Database } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -12,10 +12,16 @@ import type { CognitiveContext } from './cognitive-workflow.js';
 import { Clarification, taskInputAnswerSchema, placeAmendmentSchema, actionContinuationSchema, placeSelectionSchema, type ActionContinuation } from './clarification.js';
 import { recordActionConfirmation } from './action-confirmation.js';
 export { placeAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, taskPlaceAmendmentSchema } from './clarification.js';
-import { parseSubmission, storedInputSchema, taskActionSchema, taskOptions } from './task-input.js';
+import { parseSubmission, storedInputSchema, submitSchema, taskActionSchema, taskOptions } from './task-input.js';
 export { routeInputSchema, submitSchema, type RouteInput } from './task-input.js';
 
-export interface Task { id: string; owner: string; request_id: string; input: z.infer<typeof storedInputSchema> & {scheduledAction?:ScheduledCall}; release: string; scopes: string[]; state: string; token: string | null; result: unknown; result_permissions?: Requirement[] | null; error: string | null; created_at: Date; available_at?: Date; updated_at: Date; execution_step?:number; conversation_id?: string | null; cognitive_context?: CognitiveContext | null }
+export interface CodeExecutionRecord {
+  digest: string;
+  value?: unknown;
+  requirements?: Requirement[];
+}
+
+export interface Task { id: string; owner: string; request_id: string; input: z.infer<typeof storedInputSchema> & {scheduledAction?:ScheduledCall; codeDigest?: string; codeResult?: { value: unknown; requirements: Requirement[] }}; release: string; scopes: string[]; state: string; token: string | null; result: unknown; result_permissions?: Requirement[] | null; error: string | null; created_at: Date; available_at?: Date; updated_at: Date; execution_step?:number; conversation_id?: string | null; cognitive_context?: CognitiveContext | null }
 type InboxTask = Task & { conversation_batch: string; message_count: number; collecting: boolean };
 const batchWindowMs = 2000;
 const maxBatchMessages = 16;
@@ -106,16 +112,72 @@ export class Tasks {
     }
     return run;
   }
-  async submit(principal: Principal, raw: unknown, { assignConversation = false, authorize, actionInvocation, expectedRelease, ontologyId = this.metadata.ontologyId, admit, transaction }: {
+  async findByRequestId(
+    principal: Principal,
+    requestId: string,
+    {
+      ontologyId = this.metadata.ontologyId,
+      codeDigest,
+      authorize,
+    }: {
+      ontologyId?: string;
+      codeDigest?: string;
+      authorize?: (client: Sql) => Promise<void>;
+    } = {},
+  ): Promise<{ task: Task; value?: unknown } | undefined> {
+    requireScope(principal, 'tasks:read');
+    const parsedRequestId = submitSchema.shape.requestId.parse(requestId);
+    const found = await this.db.transaction(async client => {
+      await authorize?.(client);
+      const table = `${this.db.schema}.tasks`, events = `${this.db.schema}.task_inbox_events`;
+      const { owner } = principal;
+      await this.lockInboxKey(client, ['request', ontologyId, owner, parsedRequestId]);
+      const existing = (await this.db.query(`SELECT t.*,e.input_digest AS event_digest FROM ${events} e
+        JOIN ${table} t ON t.id=e.task_id AND t.owner=e.owner WHERE e.owner=$1 AND e.request_id=$2 AND e.ontology=$3`,
+        [owner, parsedRequestId, ontologyId], client)).rows[0];
+      const prior = (existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`,
+        [owner, parsedRequestId, ontologyId], client)).rows[0]) as Task | undefined;
+      if (!prior) return undefined;
+      if (prior.input.paClient && prior.input.paClient !== principal.clientId) {
+        throw new Conflict('Request ID belongs to another PA');
+      }
+      if (codeDigest !== undefined && prior.input.codeDigest !== codeDigest) {
+        throw new Conflict('Request ID already used with different input');
+      }
+      let value: unknown = undefined;
+      if (prior.input.codeResult) {
+        const access = await Access.load(this.db, principal, client);
+        if (!await access.canReturn(prior.input.codeResult.requirements, client)) {
+          throw new PermissionDenied('Result permissions changed');
+        }
+        value = prior.input.codeResult.value;
+      }
+      return { task: prior, value };
+    });
+    if (!found) return undefined;
+    return { task: await this.visible(principal, found.task), value: found.value };
+  }
+  async submit(principal: Principal, raw: unknown, { assignConversation = false, authorize, actionInvocation, expectedRelease, ontologyId = this.metadata.ontologyId, admit, transaction, codeExecution }: {
     assignConversation?: boolean; authorize?: (client: Sql) => Promise<void>; actionInvocation?: z.infer<typeof taskActionSchema>;
     transaction?: Sql; expectedRelease?: string; ontologyId?: string; admit?: (client: Sql, model: PublishedOntology) => Promise<void>;
+    codeExecution?: CodeExecutionRecord;
   } = {}): Promise<Task> {
     requireScope(principal, 'tasks:write');
     const input = parseSubmission(raw);
     const invocation = actionInvocation && taskActionSchema.parse(actionInvocation);
-    const fingerprint = digest(invocation ? { ...input, actionInvocation: invocation } : input);
+    const fingerprint = digest(
+      codeExecution
+        ? { ...input, codeDigest: codeExecution.digest }
+        : invocation
+          ? { ...input, actionInvocation: invocation }
+          : input,
+    );
     const stored = { ...input, ...(principal.memberAccess ? { memberAccess: true } : {}), ...(principal.clientId ? { paClient: principal.clientId } : {}),
-      ...(invocation ? { actionInvocation: invocation } : {}) };
+      ...(invocation ? { actionInvocation: invocation } : {}),
+      ...(codeExecution ? {
+        codeDigest: codeExecution.digest,
+        codeResult: { value: codeExecution.value, requirements: codeExecution.requirements ?? [] },
+      } : {}) };
     const persist = async (client: Sql) => {
       await authorize?.(client);
       const table = `${this.db.schema}.tasks`, events = `${this.db.schema}.task_inbox_events`;
@@ -127,7 +189,19 @@ export class Tasks {
       const prior = existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`, [owner, input.requestId, ontologyId], client)).rows[0];
       if (prior) {
         if (prior.input.paClient && prior.input.paClient !== principal.clientId) throw new Conflict('Request ID belongs to another PA');
-        if ((prior.event_digest ?? prior.input_digest) !== fingerprint) throw new Conflict('Request ID already used with different input');
+        if (codeExecution) {
+          if (prior.input.codeDigest !== codeExecution.digest) throw new Conflict('Request ID already used with different input');
+          if (prior.input.codeResult) {
+            const replayAccess = await Access.load(this.db, principal, client);
+            if (!await replayAccess.canReturn(prior.input.codeResult.requirements, client)) {
+              throw new PermissionDenied('Result permissions changed');
+            }
+          }
+          return prior as Task;
+        }
+        if (prior.input.codeDigest !== undefined || (prior.event_digest ?? prior.input_digest) !== fingerprint) {
+          throw new Conflict('Request ID already used with different input');
+        }
         return prior as Task;
       }
       const model = await this.metadata.active(ontologyId, client, true);
@@ -248,9 +322,14 @@ export class Tasks {
     // Concurrent claimers can each advance this owner's turn once before its share fills.
     const maxClaimAttempts = Math.max(4, this.ownerSlots);
     const tryClaim = async () => {
+      const skippedConversationTasks = new Set<string>();
       for (let attempt = 0; attempt < maxClaimAttempts; attempt++) {
-        const task = await this.claimOnce(lane);
-        if (task !== claimContended) return task;
+        const task = await this.claimOnce(lane, skippedConversationTasks);
+        if (task !== claimContended) {
+          if (task || skippedConversationTasks.size === 0) return task;
+          skippedConversationTasks.clear();
+          continue;
+        }
         // Start a fresh transaction so the rejected task and its owner no longer hold locks.
       }
       return undefined;
@@ -263,23 +342,32 @@ export class Tasks {
     }
     return undefined;
   }
-  private async claimOnce(lane?: 'scheduled' | 'interactive'): Promise<Task | typeof claimContended | undefined> {
+  private async claimOnce(
+    lane?: 'scheduled' | 'interactive',
+    skippedIds?: Set<string>,
+  ): Promise<Task | typeof claimContended | undefined> {
     const scheduled = "t.input ? 'scheduledAction'";
     const kind = lane === 'scheduled' ? ` AND ${scheduled}` : lane === 'interactive' ? ` AND NOT (${scheduled})` : '';
     const table = `${this.db.schema}.tasks`;
     const atHead = `(t.conversation_id IS NULL OR ${headOfConversation(table)})`;
     const running = (owner: string) => `(SELECT count(*) FROM ${table} w WHERE w.owner=${owner} AND w.state='working'
       AND w.lease_until>=clock_timestamp() AND NOT (w.input ? 'scheduledAction'))`;
+    const params: unknown[] = lane === 'scheduled' ? [] : [this.ownerSlots];
     const withinShare = lane === 'scheduled' ? '' : ` AND ((${scheduled}) OR ${running('t.owner')}<$1)`;
+    let skipClause = '';
+    if (skippedIds && skippedIds.size > 0) {
+      params.push([...skippedIds]);
+      skipClause = ` AND NOT (t.id = ANY($${params.length}::uuid[]))`;
+    }
     return this.db.transaction(async client => {
       // Owners take turns (06.2). Only interactive tasks are subject to the per-owner slot limit (06.1).
       const candidate = (await this.db.query<Pick<Task, 'id' | 'owner' | 'conversation_id'> & { scheduled: boolean; turn_served_at: string | null }>(
         `SELECT t.id,t.owner,t.conversation_id,(${scheduled}) AS scheduled,turn.served_at::text AS turn_served_at
         FROM ${table} t LEFT JOIN ${this.db.schema}.task_turns turn ON turn.owner=t.owner
         WHERE ((t.state='submitted' AND t.available_at<=now()) OR (t.state='working' AND t.lease_until<now() AND t.attempts<t.max_attempts))
-          AND ${atHead}${kind}${withinShare}
+          AND ${atHead}${kind}${withinShare}${skipClause}
         ORDER BY coalesce(turn.served_at,'-infinity'::timestamptz),t.available_at,t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
-        lane === 'scheduled' ? [] : [this.ownerSlots], client)).rows[0];
+        params, client)).rows[0];
       if (!candidate) return undefined;
       if (!candidate.scheduled) {
         // Serialize interactive claims for the same owner across Workers, then recheck its share.
@@ -295,7 +383,10 @@ export class Tasks {
         const key = this.db.lockKey('task-inbox-claim', candidate.owner, candidate.conversation_id);
         const lock = await this.db.query<{ acquired: boolean }>(
           'SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired', [key], client);
-        if (!lock.rows[0]!.acquired) return undefined;
+        if (!lock.rows[0]!.acquired) {
+          skippedIds?.add(candidate.id);
+          return claimContended;
+        }
       }
       // Recheck in a fresh statement after taking the conversation lock.
       const result = await this.db.query<Task>(`UPDATE ${table} t SET state='working',token=$2,

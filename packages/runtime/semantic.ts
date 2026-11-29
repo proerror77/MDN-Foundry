@@ -514,13 +514,15 @@ export class SemanticSearch {
     if (model.scenario) throw new Conflict('Auto-indexing requires a published live Ontology');
     const configuration = await this.configuration(access, model, input.name);
     const owner = access.principal.owner;
+    const actorOwner = access.actorOwner;
     const storedPrincipal = {
       owner,
       scopes: [...access.principal.scopes],
+      ...(actorOwner !== owner ? { actorOwner } : {}),
       ...(access.principal.memberAccess ? { memberAccess: true as const } : {}),
       ...(access.principal.clientId ? { clientId: access.principal.clientId } : {}),
     };
-    return this.db.withOwner(owner, () =>
+    return this.db.withOwner(actorOwner, () =>
       this.db.transaction(async (client) => {
         const startPosition = await latestCommit(this.db, owner, client);
         const row = (

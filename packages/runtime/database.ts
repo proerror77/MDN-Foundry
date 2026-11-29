@@ -37,6 +37,7 @@ import { initializeScenarioEvaluations } from './scenario-evaluation.js';
 import { initializeMachineryHistory } from './machinery-history.js';
 import { initializeExecutionTrace } from './execution-trace.js';
 import { initializeAccounts } from './accounts.js';
+import { initializeOrganizations } from './organizations.js';
 
 export type Sql = Pick<pg.Pool, 'query'> | Pick<PoolClient, 'query'>;
 /** Thrown inside an object-scoped commit whose conflicts object locks cannot bound; the commit reruns exclusively. */
@@ -61,7 +62,7 @@ const MAX_WATERMARK_ENTRIES = 4096;
 const REPLICA_IDENTITY_TTL_MS = 60_000;
 const GLOBAL_WATERMARK_KEY = '\0global';
 const WRITE_STATEMENT = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|COPY)\b/i;
-const SECURITY_MUTATION_TABLE = /\b(?:resource_grants|property_security|object_policies|security_memberships|ontology_resource_projects|accounts|security_epoch)\b/i;
+const SECURITY_MUTATION_TABLE = /\b(?:resource_grants|property_security|object_policies|security_memberships|ontology_resource_projects|accounts|organizations|organization_members|security_epoch)\b/i;
 const REPEATABLE_READ_STATEMENT = /\bSET\s+TRANSACTION\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\b/i;
 const TRANSACTION_END_OR_DYNAMIC = /\b(?:COMMIT|BEGIN|ABORT|START\s+TRANSACTION|PREPARE\s+TRANSACTION|CALL)\b|\bROLLBACK\b(?!\s+(?:WORK\s+|TRANSACTION\s+)?TO\b)|\bDO\s+(?:LANGUAGE\s+\S+\s+)?(?:\$|')|\bISOLATION\s+LEVEL\s+READ\s+(?:COMMITTED|UNCOMMITTED)\b/i;
 const SAVEPOINT_OR_EPOCH_BUMP = /\b(?:SAVEPOINT|ROLLBACK|bump_security_epoch)\b/i;
@@ -207,6 +208,11 @@ export class Database {
       this.transactionTouchedOwners.set(client, touched);
     }
     touched.add(owner);
+  }
+  recordTouchedScope(client: Sql, owner: string) {
+    if (!this.ownerIsolation) return;
+    const actor = this.ownerContext.getStore();
+    this.recordTouchedOwner(client, actor && actor !== owner ? GLOBAL_WATERMARK_KEY : owner);
   }
   async setOwner(client: Sql, owner: string) {
     if (!this.ownerIsolation) return;
@@ -586,17 +592,47 @@ export class Database {
       ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS prepared_from text;
       ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS source_fingerprint text;
       ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS projection_fingerprint text;
+      ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS affected_types jsonb;
       CREATE TABLE IF NOT EXISTS ${s}.resource_grants (subject text NOT NULL, resource text NOT NULL, permission text NOT NULL, PRIMARY KEY(subject,resource,permission));
       CREATE TABLE IF NOT EXISTS ${s}.property_security (ontology text NOT NULL, type text NOT NULL, property text NOT NULL, PRIMARY KEY(ontology,type,property));
       CREATE TABLE IF NOT EXISTS ${s}.objects (projection text NOT NULL, owner text NOT NULL, type text NOT NULL, id text NOT NULL, revision bigint NOT NULL DEFAULT 1, properties jsonb NOT NULL, PRIMARY KEY(projection,owner,type,id));
       CREATE INDEX IF NOT EXISTS objects_properties ON ${s}.objects USING gin(properties jsonb_path_ops);
       CREATE TABLE IF NOT EXISTS ${s}.links (projection text NOT NULL, owner text NOT NULL, type text NOT NULL, from_type text NOT NULL, from_id text NOT NULL, to_type text NOT NULL, to_id text NOT NULL,
-        single_from boolean NOT NULL, single_to boolean NOT NULL,
+        single_from boolean NOT NULL, single_to boolean NOT NULL, properties jsonb, from_scope text, to_scope text,
+        from_owner text GENERATED ALWAYS AS (COALESCE(from_scope, owner)) STORED,
+        to_owner text GENERATED ALWAYS AS (COALESCE(to_scope, owner)) STORED,
         PRIMARY KEY(projection,owner,type,from_type,from_id,to_type,to_id),
-        FOREIGN KEY(projection,owner,from_type,from_id) REFERENCES ${s}.objects(projection,owner,type,id),
-        FOREIGN KEY(projection,owner,to_type,to_id) REFERENCES ${s}.objects(projection,owner,type,id));
+        CONSTRAINT links_from_object_fkey FOREIGN KEY(projection,from_owner,from_type,from_id) REFERENCES ${s}.objects(projection,owner,type,id) ON DELETE CASCADE,
+        CONSTRAINT links_to_object_fkey FOREIGN KEY(projection,to_owner,to_type,to_id) REFERENCES ${s}.objects(projection,owner,type,id) ON DELETE CASCADE);
+      ALTER TABLE ${s}.links
+        DROP CONSTRAINT IF EXISTS links_projection_owner_from_type_from_id_fkey,
+        DROP CONSTRAINT IF EXISTS links_projection_owner_to_type_to_id_fkey,
+        ADD COLUMN IF NOT EXISTS properties jsonb,
+        ADD COLUMN IF NOT EXISTS from_scope text,
+        ADD COLUMN IF NOT EXISTS to_scope text,
+        ADD COLUMN IF NOT EXISTS from_owner text GENERATED ALWAYS AS (COALESCE(from_scope, owner)) STORED,
+        ADD COLUMN IF NOT EXISTS to_owner text GENERATED ALWAYS AS (COALESCE(to_scope, owner)) STORED;
+      DO $links_fk$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace
+          WHERE n.nspname = ${pg.escapeLiteral(s.slice(1, -1))} AND r.relname = 'links' AND c.conname = 'links_from_object_fkey'
+        ) THEN
+          ALTER TABLE ${s}.links ADD CONSTRAINT links_from_object_fkey
+            FOREIGN KEY(projection,from_owner,from_type,from_id) REFERENCES ${s}.objects(projection,owner,type,id) ON DELETE CASCADE;
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace
+          WHERE n.nspname = ${pg.escapeLiteral(s.slice(1, -1))} AND r.relname = 'links' AND c.conname = 'links_to_object_fkey'
+        ) THEN
+          ALTER TABLE ${s}.links ADD CONSTRAINT links_to_object_fkey
+            FOREIGN KEY(projection,to_owner,to_type,to_id) REFERENCES ${s}.objects(projection,owner,type,id) ON DELETE CASCADE;
+        END IF;
+      END $links_fk$;
       CREATE INDEX IF NOT EXISTS links_reverse ON ${s}.links(projection,owner,to_type,to_id,type);
       CREATE INDEX IF NOT EXISTS links_forward ON ${s}.links(projection,owner,from_type,from_id,type);
+      CREATE INDEX IF NOT EXISTS links_from_owner_fk ON ${s}.links(projection,from_owner,from_type,from_id);
+      CREATE INDEX IF NOT EXISTS links_to_owner_fk ON ${s}.links(projection,to_owner,to_type,to_id);
       CREATE UNIQUE INDEX IF NOT EXISTS links_single_from ON ${s}.links(projection,owner,type,from_type,from_id) WHERE single_from;
       CREATE UNIQUE INDEX IF NOT EXISTS links_single_to ON ${s}.links(projection,owner,type,to_type,to_id) WHERE single_to;
       CREATE TABLE IF NOT EXISTS ${s}.actions (owner text NOT NULL, request_id text NOT NULL, digest text NOT NULL, action text NOT NULL, release text NOT NULL REFERENCES ${s}.releases(digest), result jsonb NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner,request_id));
@@ -661,7 +697,11 @@ export class Database {
       CREATE TABLE IF NOT EXISTS ${s}.scenario_links (scenario_id uuid NOT NULL REFERENCES ${s}.scenarios(id), owner text NOT NULL,
         type text NOT NULL, from_type text NOT NULL, from_id text NOT NULL, to_type text NOT NULL, to_id text NOT NULL,
         single_from boolean NOT NULL, single_to boolean NOT NULL, base_present boolean NOT NULL, removed boolean NOT NULL,
+        properties jsonb, base_properties jsonb, from_scope text, to_scope text,
         PRIMARY KEY(scenario_id,owner,type,from_type,from_id,to_type,to_id));
+      ALTER TABLE ${s}.scenario_links ADD COLUMN IF NOT EXISTS properties jsonb, ADD COLUMN IF NOT EXISTS base_properties jsonb,
+        ADD COLUMN IF NOT EXISTS from_scope text, ADD COLUMN IF NOT EXISTS to_scope text;
+      ALTER TABLE ${s}.scenarios ADD COLUMN IF NOT EXISTS created_by text;
       CREATE TABLE IF NOT EXISTS ${s}.scenario_actions (scenario_id uuid NOT NULL REFERENCES ${s}.scenarios(id), owner text NOT NULL,
         request_id text NOT NULL, digest text NOT NULL, action text NOT NULL, result jsonb NOT NULL, requirements jsonb NOT NULL,
         PRIMARY KEY(scenario_id,owner,request_id));
@@ -692,6 +732,7 @@ export class Database {
     await initializeMachineryStates(this);
     await initializeActionUndo(this);
     await initializeSecurity(this);
+    await initializeOrganizations(this);
     await initializeObjectSets(this);
     await initializeGovernance(this);
     await initializeEffects(this);

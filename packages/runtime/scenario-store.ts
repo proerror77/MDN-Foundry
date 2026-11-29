@@ -60,12 +60,14 @@ export function viewTables(db: Database, model: PublishedOntology, owner: string
       WHERE d.scenario_id=${scenario} AND d.owner=${actor} AND d.properties IS NOT NULL
   ), link_deltas AS (
     SELECT d.* FROM ${db.schema}.scenario_links d
-    WHERE d.scenario_id=${scenario} AND d.owner=${actor} AND (NOT d.removed) IS DISTINCT FROM d.base_present
+    WHERE d.scenario_id=${scenario} AND d.owner=${actor}
+      AND ((NOT d.removed) IS DISTINCT FROM d.base_present
+        OR (NOT d.removed AND d.base_present AND d.properties IS DISTINCT FROM d.base_properties))
   ), view_links AS ${inlineView}(
-    SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to FROM ${db.schema}.links l WHERE l.projection=${projection} AND l.owner=${actor}
+    SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to,l.properties,l.from_scope,l.to_scope FROM ${db.schema}.links l WHERE l.projection=${projection} AND l.owner=${actor}
       AND NOT EXISTS(
         SELECT 1 FROM link_deltas d
-        WHERE d.type=l.type AND (
+        WHERE d.owner=l.owner AND d.type=l.type AND (
           (d.from_type,d.from_id,d.to_type,d.to_id)=(l.from_type,l.from_id,l.to_type,l.to_id)
           OR (NOT d.removed AND (
             (l.single_from AND (d.from_type,d.from_id)=(l.from_type,l.from_id))
@@ -73,7 +75,7 @@ export function viewTables(db: Database, model: PublishedOntology, owner: string
           ))
         )
       )
-    UNION ALL SELECT ${projection}::text AS projection,d.owner,d.type,d.from_type,d.from_id,d.to_type,d.to_id,d.single_from,d.single_to
+    UNION ALL SELECT ${projection}::text AS projection,d.owner,d.type,d.from_type,d.from_id,d.to_type,d.to_id,d.single_from,d.single_to,d.properties,d.from_scope,d.to_scope
       FROM link_deltas d WHERE NOT d.removed
   ) ` },types);
 }
@@ -135,13 +137,60 @@ export async function objectLinksBatch(db: Database, model: PublishedOntology, o
   return edges;
 }
 
-export async function stageLink(db: Database, model: PublishedOntology, owner: string, edge: LinkData, removed: boolean, client: Sql, journal?: ScenarioMutation[]) {
+export async function stageLink(
+  db: Database,
+  model: PublishedOntology,
+  owner: string,
+  edge: LinkData,
+  removed: boolean,
+  client: Sql,
+  journal?: ScenarioMutation[],
+  endpointScopes?: { fromScope?: string | null; toScope?: string | null },
+) {
   const definition = model.links.get(edge.type)!;
   const args = [model.projection, owner, edge.type, edge.from.type, edge.from.id, edge.to.type, edge.to.id];
-  const present = (await db.query(`SELECT 1 FROM ${db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`, args, client)).rowCount! > 0;
-  await db.query(`INSERT INTO ${db.schema}.scenario_links(scenario_id,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,base_present,removed)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(scenario_id,owner,type,from_type,from_id,to_type,to_id) DO UPDATE SET removed=excluded.removed`,
-  [model.scenario, ...args.slice(1), definition.from.cardinality === 'one', definition.to.cardinality === 'one', present, removed], client);
+  const existing = (
+    await db.query<{ properties: Record<string, unknown> | null; from_scope: string | null; to_scope: string | null }>(
+      `SELECT properties, from_scope, to_scope FROM ${db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+      args,
+      client,
+    )
+  ).rows[0];
+  const present = Boolean(existing);
+  const baseProperties = existing?.properties ?? null;
+  const suppliedProperties = removed ? null : (edge.properties ?? null);
+  const initialProperties = removed ? null : (suppliedProperties ?? baseProperties);
+  const fromScope = endpointScopes?.fromScope !== undefined ? endpointScopes.fromScope : (existing?.from_scope ?? null);
+  const toScope = endpointScopes?.toScope !== undefined ? endpointScopes.toScope : (existing?.to_scope ?? null);
+  await db.query(
+    `INSERT INTO ${db.schema}.scenario_links(
+       scenario_id,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,base_present,removed,base_properties,properties,from_scope,to_scope
+     )
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+     ON CONFLICT(scenario_id,owner,type,from_type,from_id,to_type,to_id) DO UPDATE SET
+       removed=excluded.removed,
+       properties=CASE
+         WHEN excluded.removed THEN NULL
+         WHEN ${db.schema}.scenario_links.removed THEN $16::jsonb
+         ELSE COALESCE($16::jsonb, ${db.schema}.scenario_links.properties)
+       END,
+       from_scope=COALESCE(excluded.from_scope, ${db.schema}.scenario_links.from_scope),
+       to_scope=COALESCE(excluded.to_scope, ${db.schema}.scenario_links.to_scope)`,
+    [
+      model.scenario,
+      ...args.slice(1),
+      definition.from.cardinality === 'one',
+      definition.to.cardinality === 'one',
+      present,
+      removed,
+      baseProperties,
+      initialProperties,
+      fromScope,
+      toScope,
+      suppliedProperties,
+    ],
+    client,
+  );
   journal?.push({ op: removed ? 'unlink' : 'link', edge: structuredClone(edge) });
   await bumpScenario(db, model, owner, client);
 }

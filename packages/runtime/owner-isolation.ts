@@ -1,7 +1,9 @@
 import type { Database } from './database.js';
 
 // Dispatch and administration use separate tables and permissions. The business
-// graph, proposed edits and their committed journals use a tenant predicate.
+// graph, proposed edits and their committed journals use a scoped tenant predicate:
+// strictly isolated private rows (`owner = current_owner`) plus verified shared
+// Organization (`org:<id>`) and Shared Catalog (`shared:public`) partitions.
 const protectedTables = [
   'objects', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'change_commits',
   'scenario_objects', 'scenario_links', 'scenario_actions', 'scenario_approvals',
@@ -11,22 +13,177 @@ const protectedTables = [
   'inbound_deliveries', 'inbound_stream_batches', 'time_series_points',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
+const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stream_batches']);
 const tables = [...protectedTables, ...capturedTables];
 const policy = 'eigos_owner_isolation';
 
 export async function installOwnerIsolation(db: Database) {
+  const s = db.schema;
   await db.transaction(async client => {
+    await db.query(`
+      CREATE OR REPLACE FUNCTION ${s}.rls_can_read_scope(target_owner text) RETURNS boolean
+      LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
+      DECLARE
+        actor text := nullif(pg_catalog.current_setting('eigos.owner', true), '');
+      BEGIN
+        IF actor IS NULL THEN
+          RETURN false;
+        END IF;
+        IF target_owner = actor OR target_owner = 'shared:public' THEN
+          RETURN true;
+        END IF;
+        IF target_owner NOT LIKE 'org:%' THEN
+          RETURN false;
+        END IF;
+        RETURN EXISTS (
+          SELECT 1
+          FROM ${s}.organizations o
+          JOIN ${s}.organization_members m ON m.organization_id = o.id
+          WHERE o.id = pg_catalog.substr(target_owner, 5)
+            AND o.status = 'active'
+            AND m.member_owner = actor
+        );
+      END $rls$;
+
+      CREATE OR REPLACE FUNCTION ${s}.rls_can_write_scope(target_owner text) RETURNS boolean
+      LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
+      DECLARE
+        actor text := nullif(pg_catalog.current_setting('eigos.owner', true), '');
+      BEGIN
+        IF actor IS NULL THEN
+          RETURN false;
+        END IF;
+        IF target_owner = actor THEN
+          RETURN true;
+        END IF;
+        IF target_owner LIKE 'org:%' THEN
+          RETURN EXISTS (
+            SELECT 1
+            FROM ${s}.organizations o
+            JOIN ${s}.organization_members m ON m.organization_id = o.id
+            WHERE o.id = pg_catalog.substr(target_owner, 5)
+              AND o.status = 'active'
+              AND m.member_owner = actor
+              AND m.role IN ('editor', 'admin')
+          );
+        END IF;
+        IF target_owner = 'shared:public' THEN
+          RETURN EXISTS (
+            SELECT 1
+            FROM ${s}.resource_grants g
+            WHERE (
+              g.subject = actor
+              OR g.subject IN (
+                SELECT 'group:' || sm.name
+                FROM ${s}.security_memberships sm
+                WHERE sm.subject = actor AND sm.kind = 'group'
+              )
+            )
+            AND g.permission IN ('edit_definition', 'manage_definition', 'ingest_source')
+          );
+        END IF;
+        RETURN false;
+      END $rls$;
+
+      CREATE OR REPLACE FUNCTION ${s}.rls_can_read_scenario(target_scenario uuid, target_owner text) RETURNS boolean
+      LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
+      DECLARE
+        actor text := nullif(pg_catalog.current_setting('eigos.owner', true), '');
+      BEGIN
+        IF actor IS NULL THEN
+          RETURN false;
+        END IF;
+        IF ${s}.rls_can_read_scope(target_owner) THEN
+          RETURN true;
+        END IF;
+        IF target_owner LIKE 'org:%' THEN
+          RETURN false;
+        END IF;
+        RETURN EXISTS (
+          SELECT 1
+          FROM ${s}.scenarios sc
+          WHERE sc.id = target_scenario
+            AND sc.owner = target_owner
+            AND (sc.readers ? actor OR sc.reviewers ? actor)
+        );
+      END $rls$;
+
+      CREATE OR REPLACE FUNCTION ${s}.rls_can_write_scenario_approval(
+        target_scenario uuid,
+        target_owner text,
+        target_reviewer text
+      ) RETURNS boolean
+      LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
+      DECLARE
+        actor text := nullif(pg_catalog.current_setting('eigos.owner', true), '');
+      BEGIN
+        IF actor IS NULL THEN
+          RETURN false;
+        END IF;
+        IF ${s}.rls_can_write_scope(target_owner) THEN
+          RETURN true;
+        END IF;
+        IF target_reviewer <> actor THEN
+          RETURN false;
+        END IF;
+        IF target_owner LIKE 'org:%' AND NOT ${s}.rls_can_read_scope(target_owner) THEN
+          RETURN false;
+        END IF;
+        RETURN EXISTS (
+          SELECT 1
+          FROM ${s}.scenarios sc
+          WHERE sc.id = target_scenario
+            AND sc.owner = target_owner
+            AND sc.state = 'open'
+            AND sc.reviewers ? actor
+        );
+      END $rls$;
+
+      GRANT EXECUTE ON FUNCTION ${s}.rls_can_read_scope(text) TO PUBLIC;
+      GRANT EXECUTE ON FUNCTION ${s}.rls_can_write_scope(text) TO PUBLIC;
+      GRANT EXECUTE ON FUNCTION ${s}.rls_can_read_scenario(uuid, text) TO PUBLIC;
+      GRANT EXECUTE ON FUNCTION ${s}.rls_can_write_scenario_approval(uuid, text, text) TO PUBLIC;
+    `, [], client);
+
+    const currentOwner = "nullif(current_setting('eigos.owner',true),'')";
     for (const table of tables) {
-      const relation = `${db.schema}.${table}`;
-      const owner = "nullif(current_setting('eigos.owner',true),'')";
-      const predicate = table === 'materialized_objects' || table === 'materialized_links'
-        ? `EXISTS(SELECT 1 FROM ${db.schema}.materializations snapshot WHERE snapshot.id=materialization_id AND snapshot.owner=${owner})`
-        : `owner=${owner}`;
+      const relation = `${s}.${table}`;
+      let readExpr: string;
+      let writeExpr: string;
+      let deleteExpr: string;
+      if (table === 'materialized_objects' || table === 'materialized_links') {
+        readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
+        writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_scope(snapshot.owner))`;
+        deleteExpr = writeExpr;
+      } else if (strictPrivateTables.has(table)) {
+        readExpr = `owner=${currentOwner}`;
+        writeExpr = readExpr;
+        deleteExpr = readExpr;
+      } else if (table === 'scenario_approvals') {
+        readExpr = `${s}.rls_can_read_scope(owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
+        writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id,owner,reviewer)`;
+        deleteExpr = `${s}.rls_can_write_scope(owner)`;
+      } else {
+        readExpr = `${s}.rls_can_read_scope(owner)`;
+        writeExpr = `${s}.rls_can_write_scope(owner)`;
+        deleteExpr = writeExpr;
+      }
+
       await db.query(`DROP POLICY IF EXISTS ${policy} ON ${relation}`, [], client);
+      await db.query(`DROP POLICY IF EXISTS ${policy}_write ON ${relation}`, [], client);
+      await db.query(`DROP POLICY IF EXISTS ${policy}_delete ON ${relation}`, [], client);
       await db.query(`CREATE POLICY ${policy} ON ${relation} AS RESTRICTIVE
-        USING (${predicate}) WITH CHECK (${predicate})`, [], client);
+        USING (${readExpr}) WITH CHECK (${writeExpr})`, [], client);
+      if (writeExpr !== readExpr) {
+        await db.query(`CREATE POLICY ${policy}_write ON ${relation} AS RESTRICTIVE FOR UPDATE
+          USING (${writeExpr}) WITH CHECK (${writeExpr})`, [], client);
+      }
+      if (deleteExpr !== readExpr) {
+        await db.query(`CREATE POLICY ${policy}_delete ON ${relation} AS RESTRICTIVE FOR DELETE
+          USING (${deleteExpr})`, [], client);
+      }
       // A restrictive policy needs a permissive policy to make authorized rows
-      // visible. Additional permissive policies cannot bypass the owner gate.
+      // visible. Additional permissive policies cannot bypass the owner/scope gates.
       await db.query(`DROP POLICY IF EXISTS ${policy}_access ON ${relation}`, [], client);
       await db.query(`CREATE POLICY ${policy}_access ON ${relation} USING (true) WITH CHECK (true)`, [], client);
       await db.query(`ALTER TABLE ${relation} ENABLE ROW LEVEL SECURITY`, [], client);

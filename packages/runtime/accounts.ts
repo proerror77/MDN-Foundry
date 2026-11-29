@@ -37,7 +37,8 @@ export async function initializeAccounts(db: Database) {
       owner text PRIMARY KEY, activated_at timestamptz NOT NULL DEFAULT now(), approved_at timestamptz, revoked_at timestamptz);
     ALTER TABLE ${s}.accounts ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active',
       ADD COLUMN IF NOT EXISTS suspended_at timestamptz, ADD COLUMN IF NOT EXISTS suspended_reason text,
-      ADD COLUMN IF NOT EXISTS email_hash text, ADD COLUMN IF NOT EXISTS agent_token_hash text;
+      ADD COLUMN IF NOT EXISTS email_hash text, ADD COLUMN IF NOT EXISTS agent_token_hash text,
+      ADD COLUMN IF NOT EXISTS signup_mode text;
     CREATE UNIQUE INDEX IF NOT EXISTS accounts_agent_token ON ${s}.accounts(agent_token_hash) WHERE agent_token_hash IS NOT NULL;
     DO $$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='accounts_status_check' AND conrelid='${s}.accounts'::regclass) THEN
@@ -67,12 +68,14 @@ export async function initializeAccounts(db: Database) {
   await attachSecurityEpochTrigger(db, 'accounts');
 }
 
-/** Default supplier reads are available to verified, currently authorized invite recipients. */
-export async function hasBetaReadAccess(db: Database, owner: string) {
+/** Default supplier reads are available to verified, currently authorized invite or open-signup accounts. */
+export async function hasBetaReadAccess(db: Database, owner: string, signup?: SignupMode) {
+  const openMode = (signup ?? process.env.EIGOS_SIGNUP) === 'open';
   const result = await db.query(`SELECT 1 FROM ${db.schema}.accounts a
     WHERE a.owner=$1 AND a.status='active' AND a.email_hash IS NOT NULL
       AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL
-      AND EXISTS (SELECT 1 FROM ${db.schema}.member_invitations i WHERE i.redeemed_by=a.owner)`, [owner]);
+      AND ($2::boolean OR a.signup_mode='open' OR EXISTS (SELECT 1 FROM ${db.schema}.member_invitations i WHERE i.redeemed_by=a.owner))`,
+    [owner, openMode]);
   return Boolean(result.rowCount);
 }
 
@@ -217,16 +220,21 @@ export class Accounts {
   async provision(owner: string, emailHash?: string, client?: Sql): Promise<Account | ProvisionRefusal> {
     const s = this.db.schema, existing = await this.account(owner, client);
     if (existing) {
-      if (!emailHash || emailHash === existing.email_hash) return existing;
-      return (await this.db.query<Account>(`UPDATE ${s}.accounts SET email_hash=$2 WHERE owner=$1
-        RETURNING ${accountColumns}`, [owner, emailHash], client)).rows[0] ?? existing;
+      if ((!emailHash || emailHash === existing.email_hash) && this.signup !== 'open') return existing;
+      return (await this.db.query<Account>(`UPDATE ${s}.accounts
+        SET email_hash=COALESCE($2,email_hash),
+            signup_mode=CASE WHEN $3='open' THEN COALESCE(signup_mode,'open') ELSE signup_mode END
+        WHERE owner=$1
+        RETURNING ${accountColumns}`, [owner, emailHash ?? null, this.signup], client)).rows[0] ?? existing;
     }
     if (await this.isOperator(owner, client)) return 'operator_account';
     if (this.signup === 'invite') return 'invite_required';
     if (this.signup === 'closed') return 'signup_closed';
     // A concurrent first login or first request for the same owner converges on the same row.
-    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2)
-      ON CONFLICT(owner) DO UPDATE SET email_hash=COALESCE(excluded.email_hash,accounts.email_hash)
+    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash,signup_mode) VALUES($1,$2,'open')
+      ON CONFLICT(owner) DO UPDATE SET
+        email_hash=COALESCE(excluded.email_hash,accounts.email_hash),
+        signup_mode=COALESCE(accounts.signup_mode,excluded.signup_mode)
       RETURNING ${accountColumns}`, [owner, emailHash ?? null], client)).rows[0]!;
     notifySecurityCacheInvalidated(this.db);
     return account;

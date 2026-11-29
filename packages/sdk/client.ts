@@ -10,17 +10,52 @@ export type { ScenarioComparisonInput, ScenarioComparison, ScenarioTrialInput, S
 export type { ActionInput } from '../ontology/invocation.js';
 export type { ActionBatchInput, ActionCall, ActionLogInput, ActionLogEntry };
 
+export interface OntologyHttpErrorOptions {
+  requestId?: string;
+  retryAfter?: string;
+  headers?: Headers;
+}
+
+function normalizeRetryAfterHeader(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return new Date(Date.now() + Math.ceil(seconds * 1000)).toISOString();
+    }
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  return trimmed;
+}
+
 export class OntologyHttpError extends Error {
+  readonly requestId?: string;
+  readonly retryAfter?: string;
+
   constructor(
     readonly status: number,
     readonly detail: unknown,
+    options?: OntologyHttpErrorOptions,
   ) {
+    const record = typeof detail === 'object' && detail !== null ? detail as Record<string, unknown> : undefined;
+    const requestId = (typeof record?.requestId === 'string' && record.requestId ? record.requestId : undefined)
+      ?? options?.requestId
+      ?? options?.headers?.get('x-request-id')
+      ?? undefined;
+    const retryAfter = (typeof record?.retryAfter === 'string' && record.retryAfter ? record.retryAfter : undefined)
+      ?? options?.retryAfter
+      ?? normalizeRetryAfterHeader(options?.headers?.get('retry-after') ?? null);
     super(
-      typeof detail === 'object' && detail !== null && 'error' in detail
-        ? String(detail.error)
+      record && 'error' in record
+        ? String(record.error)
         : `Ontology request failed (${status})`,
     );
     this.name = 'OntologyHttpError';
+    if (requestId !== undefined) this.requestId = requestId;
+    if (retryAfter !== undefined) this.retryAfter = retryAfter;
   }
 }
 export interface ClientOptions {
@@ -114,9 +149,9 @@ export class OntologyClient {
     try {
       value = text ? JSON.parse(text) : null;
     } catch {
-      throw new OntologyHttpError(response.status, { error: 'Ontology response was not JSON' });
+      throw new OntologyHttpError(response.status, { error: 'Ontology response was not JSON' }, { headers: response.headers });
     }
-    if (!response.ok) throw new OntologyHttpError(response.status, value);
+    if (!response.ok) throw new OntologyHttpError(response.status, value, { headers: response.headers });
     return value as T;
   }
   query<T = ObjectData>(
@@ -133,7 +168,7 @@ export class OntologyClient {
       method:'POST',signal:options.signal,headers:{Authorization:`Bearer ${token}`,Accept:'text/event-stream','Content-Type':'application/json'},
       body:JSON.stringify({function:name,input,ontology:this.ontology,taskId:options.taskId,scenarioId:options.scenarioId}),
     });
-    if (!response.ok) throw new OntologyHttpError(response.status,await response.json().catch(()=>({})));
+    if (!response.ok) throw new OntologyHttpError(response.status, await response.json().catch(()=>({})), { headers: response.headers });
     for await (const raw of sseData(response,16<<20)) {
       const item=JSON.parse(raw);
       if (item.type==='chunk' && typeof item.text==='string') yield {type:'chunk',text:item.text};

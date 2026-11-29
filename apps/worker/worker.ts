@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type pg from 'pg';
 import { TaskResult,PermissionDenied } from '../../packages/runtime/access.js';
 import { Conflict } from '../../packages/core/identity.js';
 import { withOperationTiming } from '../../packages/core/operation-timing.js';
@@ -68,31 +69,80 @@ export class Worker {
     } finally { clearInterval(timer); await renewing; }
   }
   async run() {
-    const listener = await this.tasks.db.pool.connect();
-    listener.on('notification', () => this.wake());
-    listener.on('error', () => this.stop());
+    let listener: pg.PoolClient | undefined;
+    let listenerBroken = true;
+    let reconnecting: Promise<void> | undefined;
+    const connectListener = async () => {
+      if (this.controller.signal.aborted) return;
+      const prev = listener;
+      listener = undefined;
+      if (prev) {
+        try { prev.release(true); } catch { /* Pool may have already released a broken client on 'error'. */ }
+      }
+      const client = await this.tasks.db.pool.connect();
+      if (this.controller.signal.aborted) {
+        client.release();
+        return;
+      }
+      listener = client;
+      listenerBroken = false;
+      client.on('notification', () => this.wake());
+      client.on('error', () => {
+        if (listener === client) {
+          listenerBroken = true;
+          ensureListener();
+        }
+        this.wake();
+      });
+      try {
+        await client.query('LISTEN eigos_tasks');
+      } catch (error) {
+        if (listener === client) {
+          listener = undefined;
+          listenerBroken = true;
+        }
+        try { client.release(true); } catch { /* Already released. */ }
+        throw error;
+      }
+      this.wake();
+    };
+    const ensureListener = () => {
+      if (!listenerBroken || this.controller.signal.aborted || reconnecting) return;
+      reconnecting = connectListener()
+        .catch(() => { listenerBroken = true; })
+        .finally(() => { reconnecting = undefined; });
+    };
     const consumers: Promise<void>[] = [];
     const releaseReaper = this.tasks.registerBackgroundReaper();
     try {
-      await listener.query('LISTEN eigos_tasks');
+      await connectListener();
       // Each Worker runs EIGOS_WORKER_SLOTS tasks at once, 4 by default (runtime budget 06.1).
       const slots = Math.max(1, Number(process.env.EIGOS_WORKER_SLOTS ?? 4) || 4);
       if (this.schedules && this.scheduledRunner) {
         // Provider-backed scheduled Actions have a slot even when every interactive slot is busy.
-        consumers.push(this.consume('scheduled'), ...Array.from({ length: slots }, () => this.consume('interactive')));
-      } else consumers.push(...Array.from({ length: slots }, () => this.consume()));
-      consumers.push(this.reapDeadLettersLoop());
+        consumers.push(
+          this.consume('scheduled', ensureListener),
+          ...Array.from({ length: slots }, () => this.consume('interactive', ensureListener)),
+        );
+      } else {
+        consumers.push(...Array.from({ length: slots }, () => this.consume(undefined, ensureListener)));
+      }
+      consumers.push(this.reapDeadLettersLoop(ensureListener));
       await Promise.all(consumers);
     } finally {
       this.stop();
       await Promise.allSettled(consumers);
+      await reconnecting;
       releaseReaper();
-      await listener.query('UNLISTEN eigos_tasks').catch(() => {});
-      listener.release();
+      if (listener) {
+        if (!listenerBroken) await listener.query('UNLISTEN eigos_tasks').catch(() => {});
+        try { listener.release(listenerBroken); } catch { /* Already released. */ }
+      }
     }
   }
-  private async reapDeadLettersLoop() {
+  private async reapDeadLettersLoop(ensureListener?: () => void) {
     while (!this.controller.signal.aborted) {
+      ensureListener?.();
       try {
         await this.tasks.reapDeadLetters();
       } catch (error) {
@@ -112,8 +162,9 @@ export class Worker {
       });
     }
   }
-  private async consume(lane?: TaskLane) {
+  private async consume(lane?: TaskLane, ensureListener?: () => void) {
     while (!this.controller.signal.aborted) {
+      ensureListener?.();
       const seen = this.notifications;
       if (await this.runOne(lane)) continue;
       const delay = lane === 'scheduled' ? 1000 : await this.tasks.nextInboxDelay();

@@ -6,13 +6,25 @@ import { digest, PermissionDenied, type Principal } from '../core/identity.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
 import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
+import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from '../ontology/decision-definition.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import type { Ontology } from '../ontology/model.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
-import { getSecurityCacheGeneration, markingsOf, notifySecurityCacheInvalidated, permits, policySql, type ObjectPolicy, type SecurityContext } from './security.js';
+import {
+  ORG_SCOPE_PREFIX,
+  SHARED_PUBLIC_SCOPE,
+  isPrivateOwner,
+  isSharedScopeOwner,
+  orgScopeOwner,
+  organizationIdSchema,
+  parseOrgScopeOwner,
+  roleAllowsWrite,
+  type OrganizationRole,
+} from './organizations.js';
+import { getSecurityCacheGeneration, markingsOf, permits, policySql, type ObjectPolicy, type SecurityContext } from './security.js';
 
 export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'manage_definition', 'view_objects', 'view_property', 'apply_action', 'execute_function', 'read_source', 'ingest_source', 'ingest_listener', 'dispatch_source', 'migrate_objects']);
 export type Permission = z.infer<typeof permissionSchema>;
@@ -21,6 +33,7 @@ export type Grant = z.infer<typeof grantSchema>;
 export interface RowRequirement { projection: string; type: string; id: string; fields: string[]; scenario?: string }
 type ScenarioRequirement = { id: string; release: string; merged?: true };
 export type Requirement = Grant & { ontology: string; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
+export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
 export class TaskResult {
   constructor(readonly value: unknown, readonly permissions: Requirement[]) {}
 }
@@ -50,6 +63,8 @@ interface AccessSnapshot {
   policies: Map<string, ObjectPolicy>;
   security: SecurityContext;
   securityDigests: Map<string, string>;
+  organizations: ReadonlyMap<string, OrganizationRole>;
+  canWriteSharedCatalog: boolean;
 }
 
 interface AccessSnapshotCache {
@@ -101,6 +116,8 @@ export class Access {
   private policies = new Map<string, ObjectPolicy>();
   private security: SecurityContext = { subject: '', groups: [], markings: [] };
   private securityDigests = new Map<string, string>();
+  private orgMemberships: ReadonlyMap<string, OrganizationRole> = new Map();
+  private canWriteCatalog = false;
   private ontologyScope?: Set<string>;
   private readMarkings = new Set<string>();
   private grants = new Set<string>();
@@ -110,10 +127,176 @@ export class Access {
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
-  readonly principal: Principal;
-  private constructor(private readonly db: Database, principal: Principal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
-    this.principal = Object.freeze({ owner: principal.owner, scopes: Object.freeze([...principal.scopes]), clientId: principal.clientId, memberAccess: principal.memberAccess });
+  readonly actorOwner: string;
+  readonly principal: ScopedPrincipal;
+  private constructor(private readonly db: Database, principal: ScopedPrincipal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
+    const incomingActor = principal.actorOwner;
+    if (isSharedScopeOwner(principal.owner) || principal.owner.startsWith('shared:')) {
+      if (!incomingActor || !isPrivateOwner(incomingActor)) {
+        throw new PermissionDenied('Shared scope execution requires a verified member actor identity');
+      }
+      this.actorOwner = incomingActor;
+    } else {
+      if (incomingActor && incomingActor !== principal.owner) {
+        throw new PermissionDenied('Private principal cannot impersonate another actor');
+      }
+      this.actorOwner = principal.owner;
+    }
+    this.principal = Object.freeze({
+      owner: principal.owner,
+      scopes: Object.freeze([...principal.scopes]),
+      clientId: principal.clientId,
+      ...(principal.issuedAt !== undefined ? { issuedAt: principal.issuedAt } : {}),
+      ...(principal.memberAudience ? { memberAudience: principal.memberAudience } : {}),
+      memberAccess: principal.memberAccess,
+      ...(this.actorOwner !== principal.owner ? { actorOwner: this.actorOwner } : {}),
+    });
     if (ontologies?.length) this.ontologyScope = new Set(ontologies);
+  }
+  get organizations(): ReadonlyMap<string, OrganizationRole> {
+    return this.orgMemberships;
+  }
+  organizationRole(organizationId: string): OrganizationRole | undefined {
+    return this.orgMemberships.get(organizationId);
+  }
+  get readableScopes(): readonly string[] {
+    if (this.principal.owner === SHARED_PUBLIC_SCOPE) {
+      return [SHARED_PUBLIC_SCOPE];
+    }
+    const scopedOrg = parseOrgScopeOwner(this.principal.owner);
+    if (scopedOrg) {
+      if (!this.orgMemberships.has(scopedOrg)) return [SHARED_PUBLIC_SCOPE];
+      return [this.principal.owner, SHARED_PUBLIC_SCOPE];
+    }
+    return [
+      this.actorOwner,
+      ...[...this.orgMemberships.keys()].map(orgScopeOwner),
+      SHARED_PUBLIC_SCOPE,
+    ];
+  }
+  get writableScopes(): readonly string[] {
+    if (this.principal.owner === SHARED_PUBLIC_SCOPE) {
+      return this.canWriteCatalog ? [SHARED_PUBLIC_SCOPE] : [];
+    }
+    const scopedOrg = parseOrgScopeOwner(this.principal.owner);
+    if (scopedOrg) {
+      const writable: string[] = [];
+      if (roleAllowsWrite(this.orgMemberships.get(scopedOrg))) writable.push(this.principal.owner);
+      if (this.canWriteCatalog) writable.push(SHARED_PUBLIC_SCOPE);
+      return writable;
+    }
+    return [
+      this.actorOwner,
+      ...[...this.orgMemberships.entries()]
+        .filter(([, role]) => roleAllowsWrite(role))
+        .map(([id]) => orgScopeOwner(id)),
+      ...(this.canWriteCatalog ? [SHARED_PUBLIC_SCOPE] : []),
+    ];
+  }
+  canReadScope(scopeOwner: string): boolean {
+    return this.readableScopes.includes(scopeOwner);
+  }
+  canWriteScope(scopeOwner: string): boolean {
+    return this.writableScopes.includes(scopeOwner);
+  }
+  requireReadScope(scopeOwner: string): void {
+    if (!this.canReadScope(scopeOwner)) {
+      throw new PermissionDenied(`Read access denied for scope ${scopeOwner}`);
+    }
+  }
+  requireWriteScope(scopeOwner: string): void {
+    if (!this.canWriteScope(scopeOwner)) {
+      throw new PermissionDenied(`Write access denied for scope ${scopeOwner}`);
+    }
+  }
+  readScopesForType(model: Ontology, type: string): readonly string[] {
+    const typeScope = model.objects.get(type)?.scope;
+    const all = this.readableScopes;
+    if (typeScope === 'owner') return all.filter(scope => !isSharedScopeOwner(scope));
+    if (typeScope === 'shared') return all.filter(scope => scope === SHARED_PUBLIC_SCOPE);
+    if (typeScope === 'organization') return all.filter(scope => scope.startsWith(ORG_SCOPE_PREFIX));
+    return all;
+  }
+  resolveWriteScope(model: Ontology, type: string, explicitScope?: string): string {
+    const typeScope = model.object(type).scope;
+    let target: string;
+    if (explicitScope !== undefined) {
+      if (explicitScope !== SHARED_PUBLIC_SCOPE && !parseOrgScopeOwner(explicitScope) && explicitScope !== this.actorOwner) {
+        throw new PermissionDenied(`Invalid write scope ${explicitScope}`);
+      }
+      if (typeScope === 'owner' && isSharedScopeOwner(explicitScope)) {
+        throw new PermissionDenied(`${type} only permits owner-isolated storage`);
+      }
+      if (typeScope === 'organization' && !parseOrgScopeOwner(explicitScope)) {
+        throw new PermissionDenied(`${type} requires an organization scope`);
+      }
+      if (typeScope === 'shared' && explicitScope !== SHARED_PUBLIC_SCOPE) {
+        throw new PermissionDenied(`${type} requires the shared:public catalog scope`);
+      }
+      target = explicitScope;
+    } else if (typeScope === 'shared') {
+      target = SHARED_PUBLIC_SCOPE;
+    } else if (typeScope === 'organization') {
+      if (parseOrgScopeOwner(this.principal.owner)) {
+        target = this.principal.owner;
+      } else {
+        const writableOrgs = [...this.orgMemberships.entries()].filter(([, role]) => roleAllowsWrite(role));
+        if (writableOrgs.length === 1) {
+          target = orgScopeOwner(writableOrgs[0]![0]);
+        } else if (writableOrgs.length === 0) {
+          throw new PermissionDenied(`Writing ${type} requires editor or admin role in an organization`);
+        } else {
+          throw new PermissionDenied(`Multiple writable organizations available for ${type}; specify an explicit organization scope`);
+        }
+      }
+    } else if (typeScope === 'owner') {
+      if (isSharedScopeOwner(this.principal.owner)) {
+        throw new PermissionDenied(`${type} only permits owner-isolated storage`);
+      }
+      target = this.principal.owner;
+    } else {
+      target = this.principal.owner;
+    }
+    this.requireWriteScope(target);
+    return target;
+  }
+  /** Returns a scoped Access view bound to an Organization (`org:<organizationId>`) while retaining the verified member's clearances and markings. */
+  forOrganization(organizationId: string): Access {
+    const id = organizationIdSchema.parse(organizationId);
+    if (!this.orgMemberships.has(id)) {
+      throw new PermissionDenied(`Principal is not an active member of organization ${id}`);
+    }
+    const scoped = new Access(
+      this.db,
+      { ...this.principal, owner: orgScopeOwner(id), actorOwner: this.actorOwner },
+      this.modelClearance(),
+      this.ontologyScope ? [...this.ontologyScope] : undefined,
+    );
+    scoped.grants = this.grants;
+    scoped.properties = this.properties;
+    scoped.policies = this.policies;
+    scoped.security = this.security;
+    scoped.securityDigests = new Map(this.securityDigests);
+    scoped.orgMemberships = this.orgMemberships;
+    scoped.canWriteCatalog = this.canWriteCatalog;
+    return scoped;
+  }
+  /** Returns a scoped Access view bound to the shared read-only / operator-writable `shared:public` catalog. */
+  forSharedCatalog(): Access {
+    const scoped = new Access(
+      this.db,
+      { ...this.principal, owner: SHARED_PUBLIC_SCOPE, actorOwner: this.actorOwner },
+      this.modelClearance(),
+      this.ontologyScope ? [...this.ontologyScope] : undefined,
+    );
+    scoped.grants = this.grants;
+    scoped.properties = this.properties;
+    scoped.policies = this.policies;
+    scoped.security = this.security;
+    scoped.securityDigests = new Map(this.securityDigests);
+    scoped.orgMemberships = this.orgMemberships;
+    scoped.canWriteCatalog = this.canWriteCatalog;
+    return scoped;
   }
   private securityDigestFor(ontology: string): string {
     let cached = this.securityDigests.get(ontology);
@@ -195,7 +378,7 @@ export class Access {
   get runtimeId() { return this.db.runtimeId; }
   static async load(db: Database, principal: Principal, client?: Sql, ontologies?: readonly string[]) {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
-    const access = new Access(db, principal, undefined, ontologies); await access.refresh(client, ontologies); return access;
+    const access = new Access(db, principal as ScopedPrincipal, undefined, ontologies); await access.refresh(client, ontologies); return access;
   }
   /** Cache hit/miss statistics for this Database instance's epoch-versioned permission snapshot cache. */
   static cacheStats(db: Database) {
@@ -244,11 +427,17 @@ export class Access {
       access.policies = previous.policies;
       access.security = previous.security;
       access.securityDigests = new Map(previous.securityDigests);
+      access.orgMemberships = previous.orgMemberships;
+      access.canWriteCatalog = previous.canWriteCatalog;
       access.recordTxRefresh(client, cacheKey, cache.generation);
       access.checkRequired();
     }
   }
   private checkRequired() {
+    const scopedOrg = parseOrgScopeOwner(this.principal.owner);
+    if (scopedOrg && !this.orgMemberships.has(scopedOrg)) {
+      throw new PermissionDenied(`Principal is no longer an active member of organization ${scopedOrg}`);
+    }
     for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
   }
   private applySnapshot(snapshot: AccessSnapshot) {
@@ -257,6 +446,8 @@ export class Access {
     this.policies = snapshot.policies;
     this.security = snapshot.security;
     this.securityDigests = new Map(snapshot.securityDigests);
+    this.orgMemberships = snapshot.organizations;
+    this.canWriteCatalog = snapshot.canWriteSharedCatalog;
   }
   private resolveScope(ontologies?: readonly string[]) {
     if (this.ontologyScope && ontologies?.length) {
@@ -275,7 +466,7 @@ export class Access {
     const scopeKey = explicitScope
       ? 'e:' + JSON.stringify([...explicitScope].sort())
       : 'i:' + JSON.stringify([...requiredOntologies].sort());
-    return `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.principal.owner)}:${scopeKey}`;
+    return `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.actorOwner)}:${scopeKey}`;
   }
   async refresh(client?: Sql, ontologies?: readonly string[]) {
     return this.refreshInternal(client, ontologies);
@@ -289,7 +480,7 @@ export class Access {
     const scopeKey = explicitScope
       ? 'e:' + JSON.stringify([...explicitScope].sort())
       : 'i:' + JSON.stringify([...requiredOntologies].sort());
-    const cacheKey = `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.principal.owner)}:${scopeKey}`;
+    const cacheKey = `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.actorOwner)}:${scopeKey}`;
     const cache = getAccessCache(this.db);
     const txSnapshot = this.db.transactionSecuritySnapshot(client);
     if (txSnapshot?.repeatableRead && this.lastTxRefresh
@@ -334,7 +525,8 @@ export class Access {
       : `(subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))`;
     const defaultGroup = 'group:' + accountGroup;
     const subjects: unknown[] = this.principal.memberAccess
-      ? [this.principal.owner, defaultGroup, 'group:' + accountActionsGroup, 'account-actions:' + this.principal.owner] : [this.principal.owner];
+      ? [this.actorOwner, defaultGroup, 'group:' + accountActionsGroup, 'account-actions:' + this.actorOwner] : [this.actorOwner];
+    const orgSubquery = `${this.db.schema}.active_organizations_for($1) AS organizations`;
     let queryText: string;
     if (explicitScope) {
       subjects.push(explicitScope);
@@ -347,7 +539,8 @@ export class Access {
         (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology=ANY(${scopeParam}::text[])) AS properties,
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology=ANY(${scopeParam}::text[])) AS policies,
         (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
-        (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology=ANY(${scopeParam}::text[])) AS projects`;
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology=ANY(${scopeParam}::text[])) AS projects,
+        ${orgSubquery}`;
     } else {
       subjects.push(requiredOntologies);
       const reqParam = '$' + subjects.length;
@@ -364,7 +557,8 @@ export class Access {
           (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS properties,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS policies,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
-          (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects`;
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects,
+          ${orgSubquery}`;
     }
     const result = await this.db.query(queryText, subjects, client);
     const row = result.rows[0]!;
@@ -382,7 +576,12 @@ export class Access {
     const memberships = row.memberships as {kind:string;name:string}[];
     const groups = Object.freeze(memberships.filter(m=>m.kind==='group').map(m=>m.name).sort()) as string[];
     const markings = Object.freeze(memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort()) as string[];
-    const security: SecurityContext = Object.freeze({ subject: this.principal.owner, groups, markings });
+    const security: SecurityContext = Object.freeze({ subject: this.actorOwner, groups, markings });
+    const orgEntries = ((row.organizations ?? []) as { id: string; role: OrganizationRole }[]).map(entry => [entry.id, entry.role] as const);
+    const orgMap = new Map<string, OrganizationRole>(orgEntries);
+    const canWriteSharedCatalog = !this.principal.memberAccess && [...grantSet].some(
+      key => key.startsWith('edit_definition:') || key.startsWith('manage_definition:') || key.startsWith('ingest_source:'),
+    );
     const snapshot: AccessSnapshot = {
       epoch: String(row.security_epoch ?? ''),
       grants: grantSet,
@@ -390,6 +589,8 @@ export class Access {
       policies: policyMap,
       security,
       securityDigests: new Map(),
+      organizations: orgMap,
+      canWriteSharedCatalog,
     };
     if (row.cacheable === true && snapshot.epoch) {
       storeAccessSnapshot(cache, cacheKey, snapshot);
@@ -416,18 +617,49 @@ export class Access {
     if (!this.allows(requirement)) throw new PermissionDenied(`Permission required: ${permission}`);
     const key = `${permission}:${target}`; this.required.set(key, requirement); if (data) this.recordData(key, requirement);
   }
+  private isIntrinsicProcessLink(model: Ontology, linkName: string): boolean {
+    const link = model.links.get(linkName);
+    if (!link) return false;
+    return processLogTarget(model, link.from.type)?.link === linkName;
+  }
   definition(model: Ontology, kind: string, name: string, data = false) {
+    if (
+      kind === 'link' &&
+      !this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, 'link', name) }) &&
+      this.isIntrinsicProcessLink(model, name)
+    ) {
+      const link = model.links.get(name)!;
+      this.require(model.document.id, 'view_definition', resource(model.document.id, 'object', link.from.type), data);
+      this.require(model.document.id, 'view_definition', resource(model.document.id, 'object', link.to.type), data);
+      this.useModelData(link.classification);
+      return;
+    }
     this.require(model.document.id, 'view_definition', resource(model.document.id, kind, name), data);
     if (kind === 'link') this.useModelData(model.links.get(name)?.classification);
   }
   /**
    * Everything this principal's object and property visibility depends on besides the objects themselves: resource
-   * grants, property security, object policies and security memberships. It changes whenever visibility can change.
+   * grants, property security, object policies, security memberships and readable scopes.
    */
   get visibilityDigest() {
-    return digest({ grants: [...this.grants].sort(), properties: [...this.properties].sort(), policies: [...this.policies].sort(), security: this.security });
+    return digest({
+      grants: [...this.grants].sort(),
+      properties: [...this.properties].sort(),
+      policies: [...this.policies].sort(),
+      security: this.security,
+      scopes: this.readableScopes,
+    });
   }
-  canDefine(model: Ontology, kind: string, name: string) { return this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, kind, name) }); }
+  canDefine(model: Ontology, kind: string, name: string): boolean {
+    if (this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, kind, name) })) {
+      return true;
+    }
+    if (kind === 'link' && this.isIntrinsicProcessLink(model, name)) {
+      const link = model.links.get(name)!;
+      return this.canDefine(model, 'object', link.from.type) && this.canDefine(model, 'object', link.to.type);
+    }
+    return false;
+  }
   private available(model: Ontology, kind: string, name: string) {
     return this.db.sandboxEnabled || !isSandboxResource(model, kind, name);
   }
@@ -514,7 +746,8 @@ export class Access {
     this.require(model.document.id, 'view_property', target, true); return true;
   }
   adoptReads(other: Access) {
-    if(other.principal.owner!==this.principal.owner)throw new PermissionDenied('Read context owner differs');
+    if (other.actorOwner !== this.actorOwner || (other.principal.owner !== this.principal.owner && !this.canReadScope(other.principal.owner)))
+      throw new PermissionDenied('Read context owner differs');
     for(const [key,value] of other.data)this.recordData(key,structuredClone(value));
     for(const [key,value] of other.required)this.required.set(key,structuredClone(value));
     for(const marking of other.readMarkings)this.readMarkings.add(marking);
@@ -562,18 +795,39 @@ export class Access {
   private async rowsAllowed(requirements: Requirement[], client?: Sql): Promise<boolean> {
     const dependencies = requirements.filter((requirement): requirement is Requirement & { row: RowRequirement } => Boolean(requirement.row));
     if (!dependencies.length) return true;
-    const rows = await this.db.query(`SELECT input.ordinal,CASE WHEN input.type='OntologyScenario' THEN jsonb_build_object('id',meta.id::text,'name',meta.name,'owner',meta.owner,'state',meta.state,'release',meta.release,'revision',meta.revision,'expiresAt',to_char(meta.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'kind',meta.kind,'description',meta.description) WHEN delta.scenario_id IS NULL THEN object.properties ELSE delta.properties END AS properties,
-      CASE WHEN input.type='OntologyScenario' THEN meta.id IS NOT NULL AND meta.kind='persisted' AND meta.release=active.release AND meta.expires_at>now() AND (meta.owner=$1 OR meta.readers ? $1)
-      ELSE input.scenario IS NULL OR (scenario.id IS NOT NULL AND scenario.state='open' AND scenario.release=active.release AND scenario.expires_at>now() AND (scenario.session_id IS NULL OR (session.id IS NOT NULL AND session.closed_at IS NULL AND session.expires_at>now()))) END AS current
-      FROM jsonb_to_recordset($2::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
+    const scopes = this.readableScopes;
+    const rows = await this.db.query(`SELECT input.ordinal,
+      CASE
+        WHEN input.type='OntologyScenario' THEN jsonb_build_object('id',meta.id::text,'name',meta.name,'owner',meta.owner,'state',meta.state,'release',meta.release,'revision',meta.revision,'expiresAt',to_char(meta.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'kind',meta.kind,'description',meta.description)
+        WHEN delta.found IS TRUE THEN delta.properties
+        ELSE object.properties
+      END AS properties,
+      CASE
+        WHEN input.type='OntologyScenario' THEN meta.id IS NOT NULL AND meta.kind='persisted' AND meta.release=active.release AND meta.expires_at>now() AND (meta.owner=$1 OR meta.owner=ANY($2::text[]) OR ((meta.readers ? $1 OR meta.reviewers ? $1) AND (meta.owner NOT LIKE 'org:%' OR meta.owner=ANY($2::text[]))))
+        ELSE input.scenario IS NULL OR (scenario.id IS NOT NULL AND scenario.state='open' AND scenario.release=active.release AND scenario.expires_at>now() AND (scenario.session_id IS NULL OR (session.id IS NOT NULL AND session.closed_at IS NULL AND session.expires_at>now())))
+      END AS current
+      FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
       LEFT JOIN ${this.db.schema}.ontology active ON active.id=input.ontology
       LEFT JOIN ${this.db.schema}.releases current_release ON current_release.digest=active.release
-      LEFT JOIN ${this.db.schema}.objects object ON object.projection=CASE WHEN input.scenario IS NULL THEN current_release.projection ELSE input.projection END AND object.owner=$1 AND object.type=input.type AND object.id=input.id
-      LEFT JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND scenario.owner=$1
+      LEFT JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[]))))
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=scenario.session_id
       LEFT JOIN ${this.db.schema}.scenarios meta ON input.type='OntologyScenario' AND meta.id::text=input.id
-      LEFT JOIN ${this.db.schema}.scenario_objects delta ON delta.scenario_id=input.scenario AND delta.owner=$1 AND delta.type=input.type AND delta.id=input.id`,
-      [this.principal.owner, JSON.stringify(dependencies.map((requirement, ordinal) => ({ ordinal, ontology:requirement.ontology, ...requirement.row })))], client);
+      LEFT JOIN LATERAL (
+        SELECT o.properties FROM ${this.db.schema}.objects o
+        WHERE o.projection=CASE WHEN input.scenario IS NULL THEN current_release.projection ELSE input.projection END
+          AND o.owner=ANY($2::text[]) AND o.type=input.type AND o.id=input.id
+        ORDER BY array_position($2::text[], o.owner)
+        LIMIT 1
+      ) object ON true
+      LEFT JOIN LATERAL (
+        SELECT d.properties, true AS found FROM ${this.db.schema}.scenario_objects d
+        WHERE input.scenario IS NOT NULL AND d.scenario_id=input.scenario
+          AND d.owner=ANY($2::text[])
+          AND d.type=input.type AND d.id=input.id
+        ORDER BY CASE WHEN d.owner=scenario.owner THEN 0 ELSE array_position($2::text[], d.owner) END
+        LIMIT 1
+      ) delta ON true`,
+      [this.actorOwner, scopes, JSON.stringify(dependencies.map((requirement, ordinal) => ({ ordinal, ontology:requirement.ontology, ...requirement.row })))], client);
     return rows.rows.length === dependencies.length && rows.rows.every(row => {
       const requirement = dependencies[Number(row.ordinal)]!;
       if (!row.current || !row.properties) return false;
@@ -640,12 +894,12 @@ export class Access {
       if (!this.canRead(model, documentType)) return 'FALSE';
       this.read(model, documentType);
       const publication = model as Ontology & { projection: string; scenario?: string };
-      values.push(this.principal.owner, publication.projection, documentType);
-      const [owner, projection, parentType] = [values.length - 2, values.length - 1, values.length];
+      values.push(this.readScopesForType(model, documentType), publication.projection, documentType);
+      const [owners, projection, parentType] = [values.length - 2, values.length - 1, values.length];
       const policy = this.rowSql(model, documentType, values, 'version.properties');
       const readable = this.cellSql(model, documentType, 'extractedText', values, 'version.properties');
       clauses.push(`EXISTS(SELECT 1 FROM ${publication.scenario ? 'view_objects' : this.db.schema + '.objects'} version
-        WHERE version.owner=$${owner} AND version.projection=$${projection} AND version.type=$${parentType}
+        WHERE version.owner=ANY($${owners}::text[]) AND version.projection=$${projection} AND version.type=$${parentType}
           AND version.id=${column}->>'documentId' AND ${policy} AND ${readable})`);
     }
     const log = processLogTarget(model,type);
@@ -654,11 +908,11 @@ export class Access {
       this.read(model,log.objectType);
       const publication = model as Ontology & { projection: string; scenario?: string };
       const bind = (value: unknown) => { values.push(value); return '$'+values.length; };
-      const parentType=bind(log.objectType), owner=bind(this.principal.owner), projection=bind(publication.projection);
+      const parentType=bind(log.objectType), owners=bind(this.readScopesForType(model, log.objectType)), projection=bind(publication.projection);
       const allowed = (snapshot: string) => `(${this.rowSql(model,log.objectType,values,snapshot)} AND ${this.cellSql(model,log.objectType,log.property,values,snapshot)})`;
       clauses.push(`EXISTS(SELECT 1 FROM ${publication.scenario?'view_objects':this.db.schema+'.objects'} process
         JOIN ${this.db.schema}.edit_history history ON history.owner=process.owner AND history.type=process.type AND history.id=process.id
-        WHERE process.owner=${owner} AND process.projection=${projection} AND process.type=${parentType}
+        WHERE process.owner=ANY(${owners}::text[]) AND process.projection=${projection} AND process.type=${parentType}
           AND process.id=${column}->>'processId' AND history.sequence::text=${column}->>'sequence'
           AND history.release=${column}->>'release' AND ${allowed('process.properties')}
           AND (history.before_values IS NULL OR ${allowed('history.before_values')})
@@ -685,10 +939,16 @@ export class Access {
       this.require(model.document.id, 'view_definition', model.document.id);
       return;
     }
+    this.requireWriteScope(this.principal.owner);
     this.definition(model, 'action', name);
     this.require(model.document.id, 'apply_action', resource(model.document.id, 'action', name), this.principal.memberAccess);
     if (this.principal.memberAccess && accountSearchActions.has(name) && (action?.function !== accountSearchActions.get(name) ||
         action?.rules?.length || action?.effects?.length)) throw new PermissionDenied('The shared Beta query Action changed its contract');
+  }
+  rebindCollaborativeRequirements(requirements: Requirement[]): Requirement[] {
+    return requirements.map(requirement =>
+      requirement.security ? { ...requirement, security: this.securityDigestFor(requirement.ontology) } : requirement,
+    );
   }
   function(model: Ontology, name: string) {
     this.requireAvailable(model, 'function', name);
@@ -718,15 +978,16 @@ export class Access {
     }
     const pending=requirements.flatMap((requirement,ordinal)=>requirement.row?.scenario?[{ordinal,ontology:requirement.ontology,...requirement.row}]:[]);
     if(!pending.length)return requirements;
-    const merged=await this.db.query(`SELECT input.ordinal,live.projection
-      FROM jsonb_to_recordset($2::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
-      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND scenario.owner=$1 AND scenario.state='merged'
+    const merged=await this.db.query(`SELECT DISTINCT ON (input.ordinal) input.ordinal,live.projection
+      FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
+      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[])))) AND scenario.state='merged'
       JOIN ${this.db.schema}.releases original ON original.digest=scenario.release AND original.projection=input.projection AND original.body->>'id'=input.ontology
       JOIN ${this.db.schema}.ontology active ON active.id=input.ontology
       JOIN ${this.db.schema}.releases live ON live.digest=active.release
-      JOIN ${this.db.schema}.objects object ON object.projection=live.projection AND object.owner=$1 AND object.type=input.type AND object.id=input.id
-      LEFT JOIN ${this.db.schema}.scenario_objects delta ON delta.scenario_id=scenario.id AND delta.owner=$1 AND delta.type=input.type AND delta.id=input.id
-      WHERE input.type<>'OntologyScenario' AND (delta.id IS NULL OR delta.properties IS NOT NULL)`,[this.principal.owner,JSON.stringify(pending)],client);
+      JOIN ${this.db.schema}.objects object ON object.projection=live.projection AND object.owner=ANY($2::text[]) AND object.type=input.type AND object.id=input.id
+      LEFT JOIN ${this.db.schema}.scenario_objects delta ON delta.scenario_id=scenario.id AND delta.owner=ANY($2::text[]) AND (delta.owner=scenario.owner OR delta.owner=object.owner) AND delta.type=input.type AND delta.id=input.id
+      WHERE input.type<>'OntologyScenario' AND (delta.id IS NULL OR delta.properties IS NOT NULL)
+      ORDER BY input.ordinal, array_position($2::text[], object.owner)`,[this.actorOwner,this.readableScopes,JSON.stringify(pending)],client);
     for(const item of merged.rows){
       const requirement=requirements[Number(item.ordinal)]!;
       const {scenario:_scenario,...row}=requirement.row!;
@@ -771,13 +1032,13 @@ export class Access {
       : []);
     if (!views.length) return { expected: 0, rows: [] };
     const available = await this.db.query<{ ordinal: number }>(`
-      SELECT input.ordinal FROM jsonb_to_recordset($2::jsonb) AS input(ordinal integer, id uuid, release text, ontology text, state text)
+      SELECT input.ordinal FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer, id uuid, release text, ontology text, state text)
       JOIN ${this.db.schema}.ontology current ON current.id=input.ontology AND current.release=input.release
-      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.id AND scenario.owner=$1 AND scenario.release=input.release
+      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.id AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[])))) AND scenario.release=input.release
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=scenario.session_id AND session.owner=scenario.owner
       WHERE scenario.state=input.state AND (input.state='merged' OR (scenario.expires_at>now()
         AND (scenario.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now()))))`,
-      [this.principal.owner, JSON.stringify(views)], client);
+      [this.actorOwner, this.readableScopes, JSON.stringify(views)], client);
     return { expected: views.length, rows: available.rows };
   }
   describe(model: Ontology, executable = false, include = (_kind: string, _name: string) => true) {
@@ -801,8 +1062,29 @@ export class Access {
       for (const type of [...document.objectTypes, ...document.interfaceTypes])
         type.properties = Object.fromEntries(Object.entries(type.properties).filter(([, property]) => modelVisible(property)));
     }
-    const objects = new Set(document.objectTypes.map(type => type.apiName)), interfaces = new Set(document.interfaceTypes.map(type => type.apiName));
+    let objects = new Set(document.objectTypes.map(type => type.apiName));
+    const interfaces = new Set(document.interfaceTypes.map(type => type.apiName));
     document.linkTypes = document.linkTypes.filter(link => include('link', link.apiName) && this.canDefine(model, 'link', link.apiName) && objects.has(link.from.type) && objects.has(link.to.type) && modelVisible(link));
+    if (limited) {
+      for (const link of document.linkTypes) {
+        if (link.properties) {
+          link.properties = Object.fromEntries(Object.entries(link.properties).filter(([, property]) => modelVisible(property)));
+        }
+      }
+    }
+    // Filter out ProcessLog objectTypes whose tracked business object, state property, or `process` link was filtered out.
+    const preliminaryObjects = new Map(document.objectTypes.map(type => [type.apiName, type]));
+    const preliminaryLinks = new Set(document.linkTypes.map(link => link.apiName));
+    document.objectTypes = document.objectTypes.filter(type => {
+      const logTarget = processLogTarget(model, type.apiName);
+      if (!logTarget) return true;
+      return Boolean(
+        preliminaryObjects.get(logTarget.objectType)?.properties[logTarget.property] &&
+        preliminaryLinks.has(logTarget.link),
+      );
+    });
+    objects = new Set(document.objectTypes.map(type => type.apiName));
+    document.linkTypes = document.linkTypes.filter(link => objects.has(link.from.type) && objects.has(link.to.type));
     document.functionTypes = document.functionTypes.filter(fn => include('function', fn.apiName) && visibleInCatalogue('function', fn.apiName) && this.canDefine(model, 'function', fn.apiName) && (!executable || this.allows({ ontology: model.document.id, permission: 'execute_function', resource: resource(model.document.id, 'function', fn.apiName) })) && modelVisible(fn));
     const functions = new Set(document.functionTypes.map(fn => fn.apiName));
     const webhookVisible = (action: typeof document.actionTypes[number]) => (action.effects ?? []).every(effect => {
@@ -824,22 +1106,79 @@ export class Access {
     }
     const visibleProcessObjects = new Map(document.objectTypes.map(type => [type.apiName, type]));
     const visibleLinks = new Set(document.linkTypes.map(link => link.apiName));
+    const survivingProcesses = new Set<string>();
+    for (const type of document.objectTypes) {
+      if (!type.machinery) continue;
+      const process = processLogTarget(model, type.apiName)!;
+      if (!this.canRead(model, process.type) || !this.canRead(model, process.objectType)
+          || !visibleProcessObjects.get(process.objectType)?.properties[process.property]
+          || !this.property(model, process.objectType, process.property)
+          || !visibleLinks.has(process.link)) {
+        delete type.machinery;
+      } else {
+        survivingProcesses.add(type.apiName);
+      }
+    }
     for (const type of document.objectTypes) {
       if (type.machinery) {
         const process = processLogTarget(model, type.apiName)!;
-        if (!this.canRead(model, process.type) || !this.canRead(model, process.objectType)
-            || !visibleProcessObjects.get(process.objectType)?.properties[process.property]
-            || !this.property(model, process.objectType, process.property)) {
-          delete type.machinery;
-        } else {
-          for (const edge of type.machinery.transitions) {
-            if (edge.action && !actions.has(edge.action)) delete edge.action;
+        const targetProps = visibleProcessObjects.get(process.objectType)?.properties ?? {};
+        const dedupedTransitions: typeof type.machinery.transitions = [];
+        const seenTransitionKeys = new Set<string>();
+        for (const edge of type.machinery.transitions) {
+          if (edge.action && !actions.has(edge.action)) {
+            delete edge.action;
+            delete edge.execution;
           }
-          type.machinery.subprocesses = type.machinery.subprocesses?.filter(child => {
-            const target = model.navigation(process.objectType, child.link);
-            return objects.has(child.process) && this.canRead(model, child.process)
-              && this.canRead(model, target.target) && visibleLinks.has(target.link);
-          });
+          if (edge.from === edge.to && !edge.action) continue;
+          const transitionKey = JSON.stringify([edge.from, edge.to, edge.action ?? null]);
+          if (seenTransitionKeys.has(transitionKey)) continue;
+          seenTransitionKeys.add(transitionKey);
+          if (edge.execution) {
+            if (!edge.action) {
+              delete edge.execution;
+            } else {
+              const hiddenParam = Object.values(edge.execution.parameters ?? {}).some(
+                prop => !Object.hasOwn(targetProps, prop) || !this.property(model, process.objectType, prop),
+              );
+              if (hiddenParam) {
+                delete edge.execution;
+              } else if (edge.execution.requires) {
+                edge.execution.requires = edge.execution.requires.filter(condition => {
+                  if (!objects.has(condition.process) || !survivingProcesses.has(condition.process)) return false;
+                  if (!condition.link) return true;
+                  const nav = model.navigation(process.objectType, condition.link);
+                  return visibleLinks.has(nav.link) && objects.has(nav.target) && this.canRead(model, nav.target);
+                });
+                if (!edge.execution.requires.length) delete edge.execution.requires;
+              }
+            }
+          }
+          dedupedTransitions.push(edge);
+        }
+        type.machinery.transitions = dedupedTransitions;
+        if (type.machinery.parallel) {
+          type.machinery.parallel = type.machinery.parallel.filter(
+            other => objects.has(other) && survivingProcesses.has(other),
+          );
+          if (!type.machinery.parallel.length) delete type.machinery.parallel;
+        }
+        type.machinery.subprocesses = type.machinery.subprocesses?.filter(child => {
+          const target = model.navigation(process.objectType, child.link);
+          return objects.has(child.process) && survivingProcesses.has(child.process) && this.canRead(model, child.process)
+            && this.canRead(model, target.target) && visibleLinks.has(target.link);
+        });
+        if (type.machinery.metrics) {
+          for (const key of ['node', 'edge'] as const) {
+            const metric = type.machinery.metrics[key];
+            if (metric && metric.aggregation.op !== 'count') {
+              const prop = metric.aggregation.property;
+              if (!Object.hasOwn(targetProps, prop) || !this.property(model, process.objectType, prop)) {
+                delete type.machinery.metrics[key];
+              }
+            }
+          }
+          if (!type.machinery.metrics.node && !type.machinery.metrics.edge) delete type.machinery.metrics;
         }
       }
       type.interfaces = Object.fromEntries(Object.entries(type.interfaces).filter(([name]) => interfaces.has(name)));
@@ -867,6 +1206,28 @@ export class Access {
     document.structTypes=document.structTypes?.filter(item => include('struct', item.apiName) && this.canDefine(model, 'struct', item.apiName) && modelVisible(item));
     document.typeGroups=document.typeGroups?.filter(item => include('group', item.apiName) && this.canDefine(model, 'group', item.apiName)).map(item=>({...item,objectTypes:item.objectTypes.filter(type=>objects.has(type))}));
     const sources = new Set(document.dataSources.map(source => source.apiName));
+    if (document.decisionPolicies) {
+      document.decisionPolicies = document.decisionPolicies.filter(policy => {
+        if (!include('decisionPolicy', policy.apiName) || !this.canDefine(model, 'decisionPolicy', policy.apiName)) return false;
+        if (!definitionAdministration && policy.sandboxOnly && !this.db.sandboxEnabled) return false;
+        if (!objects.has(policy.decisionType) || !objects.has(policy.observationType)) return false;
+        if (executable && (!this.canRead(model, policy.decisionType) || !this.canRead(model, policy.observationType))) return false;
+        if (!interfaces.has(decisionRecordInterfaceName) || !interfaces.has(decisionOutcomeObservationInterfaceName)) return false;
+        if (!visibleProcessObjects.get(policy.decisionType)?.interfaces[decisionRecordInterfaceName]) return false;
+        if (!visibleProcessObjects.get(policy.observationType)?.interfaces[decisionOutcomeObservationInterfaceName]) return false;
+        const obsNav = model.navigation(policy.decisionType, policy.observationLink);
+        if (!visibleLinks.has(obsNav.link)) return false;
+        if (policy.adoptedFromLink) {
+          const adoptedNav = model.navigation(policy.decisionType, policy.adoptedFromLink);
+          if (!visibleLinks.has(adoptedNav.link)) return false;
+        }
+        if (!functions.has(policy.matchFunction)) return false;
+        if (policy.evaluateOutcomeFunction && !functions.has(policy.evaluateOutcomeFunction)) return false;
+        if (policy.observationSource && !sources.has(policy.observationSource)) return false;
+        if (policy.autoObserve && (!objects.has(policy.autoObserve.process) || !survivingProcesses.has(policy.autoObserve.process))) return false;
+        return true;
+      });
+    }
     document.agentProfiles = document.agentProfiles?.filter(profile =>
       include('agentProfile', profile.apiName) && this.canDefine(model, 'agentProfile', profile.apiName))
       .map(profile => ({
@@ -893,8 +1254,8 @@ export async function setGrants(db: Database, subject: string, grants: Grant[], 
     await db.query(`INSERT INTO ${db.schema}.resource_grants(subject,resource,permission) SELECT $1,resource,permission FROM jsonb_to_recordset($2::jsonb) AS g(resource text,permission text) ON CONFLICT DO NOTHING`, [subject, JSON.stringify(grants)], client);
   };
   if (client) await write(client); else await db.transaction(write);
-  notifySecurityCacheInvalidated(db);
 }
+
 export function businessGrants(model: Ontology, sandboxEnabled = false): Grant[] {
   const available = (kind: string) => (item: { apiName: string }) => sandboxEnabled || !isSandboxResource(model, kind, item.apiName);
   const functions = model.resolvedDocument.functionTypes.filter(available('function'));

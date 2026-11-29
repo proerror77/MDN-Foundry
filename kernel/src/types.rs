@@ -218,6 +218,7 @@ pub struct MemberSpec {
 #[derive(Deserialize, Clone, Debug)]
 pub struct ScenarioRequest {
   pub id: String,
+  pub owner: Option<String>,
   pub revision: i64,
   #[serde(default)]
   pub single: HashMap<String, (bool, bool)>,
@@ -259,6 +260,10 @@ pub struct DerivedSpec {
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
   pub owner: String,
+  #[serde(default)]
+  pub scopes: Vec<String>,
+  #[serde(default, rename = "typeScopes")]
+  pub type_scopes: HashMap<String, Vec<String>>,
   pub set: SetNode,
   pub output: Output,
   #[serde(default)]
@@ -272,6 +277,8 @@ pub struct QueryRequest {
   pub projection: Option<String>,
   #[serde(rename = "minCommit")]
   pub min_commit: Option<i64>,
+  #[serde(default, rename = "minCommits")]
+  pub min_commits: HashMap<String, i64>,
   #[serde(rename = "waitMs")]
   pub wait_ms: Option<u64>,
   #[serde(default)]

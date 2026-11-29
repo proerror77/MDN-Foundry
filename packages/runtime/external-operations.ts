@@ -3,22 +3,65 @@ import { Conflict, digest } from '../core/identity.js';
 import { Database, type Sql } from './database.js';
 import { PermissionDenied, type Requirement } from './access.js';
 import type { Objects } from './objects.js';
-import { ActionWriteBudgets } from './provider-budgets.js';
+import { ActionWriteBudgets, ProviderBudgets, ProviderResilience } from './provider-budgets.js';
 
 type Reader = Pick<Objects, 'access' | 'read'>;
+
+export interface ActiveProviderResilienceScope {
+  provider: string;
+  resilience: ProviderResilience;
+  permitHeld: boolean;
+  signal?: AbortSignal;
+}
+
+export const activeProviderResilienceScope = new AsyncLocalStorage<ActiveProviderResilienceScope>();
+
+export interface ExternalOperationsOptions {
+  provider?: string;
+  resilience?: ProviderResilience;
+  budgets?: ProviderBudgets;
+}
+
+export interface ExternalOperationCallOptions {
+  provider?: string;
+  signal?: AbortSignal;
+  operation?: string;
+}
 
 const observing = new AsyncLocalStorage<boolean>();
 /** Observation Actions may reconcile an existing operation, but cannot claim a new supplier mutation. */
 export function withoutExternalDispatch<T>(operation:()=>Promise<T>):Promise<T>{
   return observing.run(true,operation);
 }
+export function isObservingExternalOperations(): boolean {
+  return Boolean(observing.getStore());
+}
 export class UnknownExternalOperation extends Conflict {}
 /** Provider mutations are recorded before dispatch. A lost response is an
  * unresolved original operation, never permission to submit another order. */
 export class ExternalOperations {
   private readonly writeBudgets: ActionWriteBudgets;
-  constructor(private readonly db: Database) {
+  private readonly defaultProvider?: string;
+  private readonly resilience?: ProviderResilience;
+  private readonly defaultResilience = new ProviderResilience();
+  private readonly budgets?: ProviderBudgets;
+
+  constructor(private readonly db: Database, options?: ExternalOperationsOptions) {
     this.writeBudgets = new ActionWriteBudgets(db);
+    this.defaultProvider = options?.provider;
+    this.resilience = options?.resilience;
+    this.budgets = options?.budgets;
+  }
+
+  private resolveResilience(callOptions?: ExternalOperationCallOptions) {
+    const scope = activeProviderResilienceScope.getStore();
+    const provider = callOptions?.provider ?? this.defaultProvider ?? scope?.provider;
+    const resilience = this.resilience ?? scope?.resilience ?? this.defaultResilience;
+    const signal = callOptions?.signal ?? scope?.signal;
+    const inheritedPermit = Boolean(
+      provider && scope?.permitHeld && scope.provider === provider && scope.resilience === resilience,
+    );
+    return { provider, resilience, signal, inheritedPermit };
   }
   async inspect(owner: string, key: string, client?: Sql) {
     const row = (
@@ -79,11 +122,27 @@ export class ExternalOperations {
     guard: (client: Sql) => Promise<void>,
     readback: () => Promise<T | undefined>,
     reader?: Reader,
+    options?: ExternalOperationCallOptions,
   ): Promise<T | undefined> {
     const row = await this.original(owner, key, scope, reader);
     if (!row) return;
     if (row.state === 'confirmed') return row.result as T;
-    const result = await readback();
+    const { provider, resilience, signal, inheritedPermit } = this.resolveResilience(options);
+    const executeReadback = async () => {
+      if (provider && !inheritedPermit && this.budgets) {
+        await this.budgets.take(owner, provider);
+        signal?.throwIfAborted();
+      }
+      return readback();
+    };
+    const result = provider && !inheritedPermit
+      ? await resilience.execute(
+          provider,
+          { owner, allowReadReconcile: true, operation: options?.operation ?? 'external_operation.reconcile' },
+          () => executeReadback(),
+          signal,
+        )
+      : await executeReadback();
     if (result === undefined) return;
     const updated = await this.db.transaction(async client => {
       await guard(client);
@@ -104,37 +163,63 @@ export class ExternalOperations {
     invoke: () => Promise<T>,
     reader?: Reader,
     origin?: { requestId?: string; taskId?: string },
+    options?: ExternalOperationCallOptions,
   ): Promise<T> {
     const previous = await this.recover<T>(owner, key, scope, reader);
     if (previous !== undefined) return previous;
-    await this.db.transaction(async (client) => {
-      await guard(client);
-      await this.claimDispatch(client, owner, key, scope, reader, origin);
-    });
+    const { provider, resilience, signal, inheritedPermit } = this.resolveResilience(options);
+    // Admit bulkhead concurrency & circuit breaker BEFORE persisting `dispatched` state so a rejected call never orphans an operation.
+    const permit = provider && !inheritedPermit && resilience.hasPolicy(provider)
+      ? resilience.acquire(provider, { owner, operation: options?.operation ?? 'external_operation.run' })
+      : undefined;
     try {
-      const result = await invoke();
-      // Preserve provider success even if task cancellation or a later graph
-      // commit fails. Recovery can project the same receipt without dispatch.
-      const updated = await this.db.query(
-        `UPDATE ${this.db.schema}.external_operations SET state='confirmed',result=$3,updated_at=now()
-          WHERE owner=$1 AND operation_key=$2 AND scope_digest=$4 AND state='dispatched' RETURNING result`,
-        [owner, key, result, digest(scope)],
-      );
-      if (updated.rowCount) return result;
-      const recovered = await this.recover<T>(owner, key, scope, reader);
-      if (recovered === undefined) throw new UnknownExternalOperation('The original dispatch record is unavailable');
-      return recovered;
-    } catch (error) {
-      await this.db
-        .query(
-          `UPDATE ${this.db.schema}.external_operations SET state='unknown',updated_at=now() WHERE owner=$1 AND operation_key=$2 AND state='dispatched'`,
-          [owner, key],
-        )
-        .catch(() => {});
-      throw new UnknownExternalOperation(
-        'The original external operation has an unresolved result; automatic resubmission is disabled',
-        { cause: error },
-      );
+      if (provider && !inheritedPermit && this.budgets) {
+        try {
+          await this.budgets.take(owner, provider);
+          signal?.throwIfAborted();
+        } catch (error) {
+          permit?.recordNeutral();
+          throw error;
+        }
+      }
+      try {
+        await this.db.transaction(async (client) => {
+          await guard(client);
+          await this.claimDispatch(client, owner, key, scope, reader, origin);
+        });
+      } catch (error) {
+        permit?.recordNeutral();
+        throw error;
+      }
+      try {
+        const result = await invoke();
+        permit?.recordSuccess();
+        // Preserve provider success even if task cancellation or a later graph
+        // commit fails. Recovery can project the same receipt without dispatch.
+        const updated = await this.db.query(
+          `UPDATE ${this.db.schema}.external_operations SET state='confirmed',result=$3,updated_at=now()
+            WHERE owner=$1 AND operation_key=$2 AND scope_digest=$4 AND state='dispatched' RETURNING result`,
+          [owner, key, result, digest(scope)],
+        );
+        if (updated.rowCount) return result;
+        const recovered = await this.recover<T>(owner, key, scope, reader);
+        if (recovered === undefined) throw new UnknownExternalOperation('The original dispatch record is unavailable');
+        return recovered;
+      } catch (error) {
+        permit?.recordError(error, signal);
+        await this.db
+          .query(
+            `UPDATE ${this.db.schema}.external_operations SET state='unknown',updated_at=now() WHERE owner=$1 AND operation_key=$2 AND state='dispatched'`,
+            [owner, key],
+          )
+          .catch(() => {});
+        throw new UnknownExternalOperation(
+          'The original external operation has an unresolved result; automatic resubmission is disabled',
+          { cause: error },
+        );
+      }
+    } finally {
+      permit?.release();
     }
   }
   /** Claim an external operation in the same transaction that makes it dispatchable. */

@@ -18,6 +18,14 @@ export async function pgvectorNamespace(db: Database, client: Sql): Promise<stri
 /** An administrative opt-in. PostgreSQL generates the new column for old and future JSONB rows. */
 export async function enablePgvector(db: Database) {
   return db.transaction(async client => {
+    const rls = (await db.query<{ restricted: boolean }>(
+      `SELECT coalesce(row_security_active(to_regclass($1)), false) AS restricted`,
+      [`${db.schema}.semantic_vectors`],
+      client,
+    )).rows[0];
+    if (rls?.restricted) {
+      throw new Conflict('Enabling pgvector requires the schema owner or catalog admin role without restrictive RLS');
+    }
     await db.query("SELECT pg_advisory_xact_lock(hashtextextended('eigos:enable-pgvector',0))", [], client);
     await db.query('CREATE EXTENSION IF NOT EXISTS vector', [], client);
     const result = await db.query<{ namespace: string; extversion: string }>(`SELECT quote_ident(ns.nspname) AS namespace,e.extversion

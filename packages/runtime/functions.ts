@@ -1,12 +1,13 @@
 import { Conflict, FunctionFailed, InvalidInput, NotFound, ServiceUnavailable, SourceReadFailure, digest, type Principal, type ExecutionActor } from '../core/identity.js';
 import type { ComponentFunctions } from './component-functions.js';
-import type { ProviderBudgets } from './provider-budgets.js';
+import { ProviderResilience, type ProviderBudgets } from './provider-budgets.js';
+import { activeProviderResilienceScope, isObservingExternalOperations } from './external-operations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import { validator, type Ontology } from '../ontology/model.js';
 import { Objects } from './objects.js';
 import type { Tasks, Task } from './tasks.js';
-import { objectRefSchema, type ObjectRef, type OntologyDocument } from '../ontology/schema.js';
+import { objectRefSchema, type FunctionDependencies, type ObjectRef, type OntologyDocument } from '../ontology/schema.js';
 import { legacySourceEvidence } from '../ontology/source-evidence.js';
 import type { PublishedOntology } from './metadata.js';
 import type { Sql } from './database.js';
@@ -20,11 +21,14 @@ export interface InvokeOptions {
   accessFresh?: boolean;
   /** Caller will immediately refresh `access` (and verify return requirements) before returning the result. */
   deferPostRefresh?: boolean;
+  /** Exempts a read-only reconciliation call from an open provider circuit when allowed by resilience policy. */
+  allowReadReconcile?: boolean;
 }
 
 export interface FunctionContext {
   onChunk?: (text: string) => Promise<void>;
   scenarioEvaluation?: ScenarioEvaluation;
+  declaredDependencies?: FunctionDependencies;
   principal: Principal; objects: Pick<Objects, 'model' | 'access' | 'read' | 'readBatch' | 'query' | 'follow' | 'matchesSource'>; signal: AbortSignal; taskId?: string;
   execution?: { task: Task; tasks: Tasks; executor?: ExecutionActor };
   operationId?: string;
@@ -67,7 +71,8 @@ export class Functions {
   private readonly registered = new Map<string, { contract: string; binding: string; handler: FunctionHandler; legacy?: string }>();
   constructor(handlers: ReadonlyMap<string, FunctionHandler>, definitions: OntologyDocument['functionTypes'], versions: readonly VersionedFunction[] = [],
     private readonly components?: ComponentFunctions, private readonly budgets?: ProviderBudgets,
-    private readonly invocations?: FunctionInvocations) {
+    private readonly invocations?: FunctionInvocations,
+    private readonly resilience: ProviderResilience = new ProviderResilience()) {
     for (const definition of definitions) {
       if (definition.version) continue;
       const handler = handlers.get(definition.apiName);
@@ -150,23 +155,45 @@ export class Functions {
     }
     context.signal.throwIfAborted();
     const parameters = validator(definition.parameters).parse(input) as Record<string, unknown>;
-    if (definition.source && this.budgets) {
-      await this.budgets.take(access.principal.owner, definition.source);
-      context.signal.throwIfAborted();
-    }
-    return this.measure(model, definition, context, async () => {
-      const output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? context : {
-        ...context, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
-      }), name);
-      context.signal.throwIfAborted();
-      const result = validator(definition.returns).safeParse(output);
-      if (!options?.deferPostRefresh || !result.success) {
-        await access.refresh(context.scenarioEvaluation?.client);
+    const executeHandler = async () => {
+      if (definition.source && this.budgets) {
+        await this.budgets.take(access.principal.owner, definition.source);
+        context.signal.throwIfAborted();
       }
-      if (result.success) return result.data;
-      if (definition.source) throw new SourceReadFailure('Source result does not match its published contract', { cause: result.error });
-      throw new Error('Function result does not match its published contract', { cause: result.error });
-    });
+      return this.measure(model, definition, context, async () => {
+        const output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? context : {
+          ...context, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
+        }), name);
+        context.signal.throwIfAborted();
+        const result = validator(definition.returns).safeParse(output);
+        if (!options?.deferPostRefresh || !result.success) {
+          await access.refresh(context.scenarioEvaluation?.client);
+        }
+        if (result.success) return result.data;
+        if (definition.source) throw new SourceReadFailure('Source result does not match its published contract', { cause: result.error });
+        throw new Error('Function result does not match its published contract', { cause: result.error });
+      });
+    };
+    if (!definition.source) return executeHandler();
+    const outerScope = activeProviderResilienceScope.getStore();
+    if (outerScope?.permitHeld && outerScope.provider === definition.source && outerScope.resilience === this.resilience) {
+      return executeHandler();
+    }
+    const allowReadReconcile = options?.allowReadReconcile ?? isObservingExternalOperations();
+    return this.resilience.execute(
+      definition.source,
+      { owner: access.principal.owner, allowReadReconcile, operation: name },
+      () => activeProviderResilienceScope.run(
+        {
+          provider: definition.source!,
+          resilience: this.resilience,
+          permitHeld: this.resilience.hasPolicy(definition.source!),
+          signal: context.signal,
+        },
+        executeHandler,
+      ),
+      context.signal,
+    );
   }
 
   private measure<T>(model: PublishedOntology, definition: Definition, context: FunctionContext,
@@ -196,7 +223,7 @@ export class Functions {
       // see its own edits, and all of them commit with the Action or not at all.
       return context.edit!(pendingResult, objects => this.measure(model, definition, context, async metrics => {
         const output = await timeOperation('function', () => this.components!.invoke(name, definition.implementation!, parameters, context.signal,
-          { ...context, objects }, { writer: objects, metrics }), name);
+          { ...context, objects, declaredDependencies: definition.dependencies }, { writer: objects, metrics, dependencies: definition.dependencies }), name);
         const result = validator(definition.returns).safeParse(output);
         if (!result.success) throw new FunctionFailed(`${name} returned a result that does not match its published contract`, 'contract', { cause: result.error });
         return objectRefSchema.parse(result.data);
@@ -212,7 +239,7 @@ export class Functions {
     }
     return this.measure(model, definition, context, async metrics => {
       const output = await timeOperation('function', () => this.components!.invoke(name, definition.implementation!, parameters, context.signal,
-        context, { source, metrics }), name);
+        { ...context, declaredDependencies: definition.dependencies }, { source, metrics, dependencies: definition.dependencies }), name);
       context.signal.throwIfAborted();
       const result = validator(definition.returns).safeParse(output);
       if (!options?.deferPostRefresh || !result.success) {

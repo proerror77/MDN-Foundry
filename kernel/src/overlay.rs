@@ -23,6 +23,7 @@ use crate::types::{
 /// - each type's rows the Scenario stages, with `$sid` the ids it changed or deleted, and the staged rows that exist;
 /// - each link's staged edges that differ from the live ones, `$sremoved` true for an edge the Scenario removes.
 pub struct Overlay {
+  pub owner: String,
   pub revision: i64,
   pub objects: HashMap<String, (Arc<MemTable>, Arc<MemTable>)>,
   pub links: HashMap<String, Arc<MemTable>>,
@@ -30,14 +31,24 @@ pub struct Overlay {
 }
 
 /// Reads an owner's Scenario at the revision the query saw, or reuses the last read of that revision.
-/// A Scenario at another revision leaves the query to the reference (409 stale).
+/// Sets `eigos.owner` on the read-only transaction immediately so active PostgreSQL Owner RLS admits authorized
+/// private, Organization, and shared Scenario staged rows without dropping them, and skips loading staged rows
+/// when `scenario_owner` is not in the caller's `effective_scopes` (e.g. a shared private Scenario metadata reader).
 pub async fn load_overlay(
   state: &Shared,
   snapshot: &Snapshot,
-  owner: &str,
+  actor_owner: &str,
+  effective_scopes: &[String],
   scenario: &ScenarioRequest,
 ) -> Result<Arc<Overlay>, Failure> {
-  let key = (snapshot.request.projection.clone(), owner.to_string(), scenario.id.clone());
+  let scenario_owner = scenario.owner.as_deref().unwrap_or(actor_owner);
+  let can_read_owner = effective_scopes.iter().any(|s| s == scenario_owner);
+  let cache_scope = if actor_owner == scenario_owner && can_read_owner {
+    scenario_owner.to_string()
+  } else {
+    format!("{actor_owner}\0{scenario_owner}\0{can_read_owner}")
+  };
+  let key = (snapshot.request.projection.clone(), cache_scope, scenario.id.clone());
   {
     let mut overlays = state.overlays.lock().await;
     if let Some((known, used)) = overlays.get_mut(&key).filter(|(o, _)| o.revision == scenario.revision) {
@@ -48,7 +59,8 @@ pub async fn load_overlay(
 
   let req = snapshot.request.clone();
   let links_list = snapshot.links.clone();
-  let owner_owned = owner.to_string();
+  let actor_owned = actor_owner.to_string();
+  let scenario_owner_owned = scenario_owner.to_string();
   let scenario_id = scenario.id.clone();
   let expected_revision = scenario.revision;
 
@@ -57,7 +69,8 @@ pub async fn load_overlay(
     .run(&snapshot.request.database, move |client| {
       let req = req.clone();
       let links_list = links_list.clone();
-      let owner_owned = owner_owned.clone();
+      let actor_owned = actor_owned.clone();
+      let scenario_owner_owned = scenario_owner_owned.clone();
       let scenario_id = scenario_id.clone();
       Box::pin(async move {
         let tx = client
@@ -66,9 +79,12 @@ pub async fn load_overlay(
           .read_only(true)
           .start()
           .await?;
+        let actor_ref = actor_owned.as_str();
+        // Set `eigos.owner` immediately so PostgreSQL RLS admits authorized private/Organization/invited Scenario rows!
+        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&actor_ref]).await?;
         let schema = quote(&req.schema);
         let id = scenario_id.as_str();
-        let owner_ref = owner_owned.as_str();
+        let owner_ref = scenario_owner_owned.as_str();
         // Bound as text and cast, so the indexes on the uuid columns apply.
         let revision: Option<i64> = tx
           .query_opt(
@@ -80,6 +96,17 @@ pub async fn load_overlay(
         if revision != Some(expected_revision) {
           let _ = tx.commit().await;
           return Err(PgOpError::App(stale("the Scenario changed")));
+        }
+
+        if !can_read_owner {
+          tx.commit().await?;
+          return Ok::<_, PgOpError>(Arc::new(Overlay {
+            owner: scenario_owner_owned,
+            revision: expected_revision,
+            objects: HashMap::new(),
+            links: HashMap::new(),
+            bytes: 0,
+          }));
         }
 
         let mut overlay_bytes = 0usize;
@@ -154,7 +181,13 @@ pub async fn load_overlay(
           links.insert(link, Arc::new(MemTable::try_new(link_schema.clone(), vec![vec![batch]]).map_err(internal)?));
         }
         tx.commit().await?;
-        Ok::<_, PgOpError>(Arc::new(Overlay { revision: expected_revision, objects, links, bytes: overlay_bytes }))
+        Ok::<_, PgOpError>(Arc::new(Overlay {
+          owner: scenario_owner_owned,
+          revision: expected_revision,
+          objects,
+          links,
+          bytes: overlay_bytes,
+        }))
       })
     })
     .await?;

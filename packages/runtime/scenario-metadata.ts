@@ -4,9 +4,9 @@ import { z } from 'zod';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { ObjectData, ObjectRef } from '../ontology/schema.js';
 import type { Objects, Query } from './objects.js';
+import { scopedViewTables } from './objects.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
-import { viewTables } from './scenario-store.js';
 
 export const scenarioMetadataType = 'OntologyScenario';
 
@@ -35,8 +35,18 @@ function asObject(model: PublishedOntology, row: Record<string, any>): ObjectDat
   };
 }
 
-/** The shared metadata has a local FK target for each explicitly authorized identity. */
-export async function syncScenarioMetadata(db: Database, model: PublishedOntology, id: string, client: Sql, previousReaders: string[] = []) {
+/**
+ * Validates persisted Scenario metadata against the Ontology contract without injecting rows into
+ * other principals' `objects` partitions. Visibility is projected directly from `scenarios` (`owner`,
+ * `readers`, `reviewers`, and verified Organization scopes) on read.
+ */
+export async function syncScenarioMetadata(
+  db: Database,
+  model: PublishedOntology,
+  id: string,
+  client: Sql,
+  _previousReaders: string[] = [],
+) {
   if (!model.objects.has(scenarioMetadataType)) return;
   const row = (
     await db.query(
@@ -46,49 +56,36 @@ export async function syncScenarioMetadata(db: Database, model: PublishedOntolog
     )
   ).rows[0];
   if (!row || row.kind !== 'persisted') return;
-  const object = asObject(model, row),
-    properties = model.parseObject(object.ref, object.properties);
-  const readers = [...new Set([String(row.owner), ...(row.readers as string[])])].sort();
-  const recipients = new Set(readers);
-  for (const recipient of [...new Set([...readers, ...previousReaders])].sort()) {
-    await db.withTransactionOwner(client, recipient, async () => {
-      if (!recipients.has(recipient)) {
-        await db.query(
-          `DELETE FROM ${db.schema}.links WHERE projection=$1 AND owner=$2
-          AND ((from_type=$3 AND from_id=$4) OR (to_type=$3 AND to_id=$4))`,
-          [model.projection, recipient, scenarioMetadataType, id], client,
-        );
-        await db.query(`DELETE FROM ${db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4`,
-          [model.projection, recipient, scenarioMetadataType, id], client);
-        return;
-      }
-      await db.query(
-        `INSERT INTO ${db.schema}.objects(projection,owner,type,id,revision,properties) VALUES($1,$2,$3,$4,$5,$6)
-        ON CONFLICT(projection,owner,type,id) DO UPDATE SET revision=excluded.revision,properties=excluded.properties`,
-        [model.projection, recipient, scenarioMetadataType, id, object.revision, properties], client,
-      );
-    });
-  }
+  const object = asObject(model, row);
+  model.parseObject(object.ref, object.properties);
 }
 
 export async function removeScenarioMetadata(db: Database, owner: string, ids: string[], client: Sql) {
+  if (!ids.length) return;
   await db.withTransactionOwner(client, owner, async () => {
     await db.query(
       `DELETE FROM ${db.schema}.links WHERE owner=$1 AND ((from_type=$2 AND from_id=ANY($3::text[])) OR (to_type=$2 AND to_id=ANY($3::text[])))`,
-      [owner, scenarioMetadataType, ids], client,
+      [owner, scenarioMetadataType, ids],
+      client,
     );
-    await db.query(`DELETE FROM ${db.schema}.objects WHERE owner=$1 AND type=$2 AND id=ANY($3::text[])`,
-      [owner, scenarioMetadataType, ids], client);
+    await db.query(
+      `DELETE FROM ${db.schema}.objects WHERE owner=$1 AND type=$2 AND id=ANY($3::text[])`,
+      [owner, scenarioMetadataType, ids],
+      client,
+    );
   });
 }
+
 export async function scenarioMetadataRead(graph: Objects, ref: ObjectRef): Promise<ObjectData> {
   z.uuid().parse(ref.id);
   graph.access.read(graph.model, scenarioMetadataType);
+  const actor = graph.access.actorOwner;
+  const scopes = graph.effectiveReadScopes;
   const row = (
     await graph.db.query(
       `SELECT * FROM ${graph.db.schema}.scenarios WHERE id=$1 AND release=$2 AND kind='persisted'
-    AND expires_at>now() AND (owner=$3 OR readers ? $3)`,
-      [ref.id, graph.model.release, graph.owner],
+         AND expires_at>now() AND (owner=$3 OR owner=ANY($4::text[]) OR ((readers ? $3 OR reviewers ? $3) AND (owner NOT LIKE 'org:%' OR owner=ANY($4::text[]))))`,
+      [ref.id, graph.model.release, actor, scopes],
       graph.client,
     )
   ).rows[0];
@@ -98,6 +95,7 @@ export async function scenarioMetadataRead(graph: Objects, ref: ObjectRef): Prom
   if (!properties) throw new NotFound('Scenario metadata is unavailable');
   return { ...object, properties };
 }
+
 export async function scenarioMetadataQuery(graph: Objects, input: Query, among?: readonly string[]) {
   graph.access.read(graph.model, scenarioMetadataType);
   const limit = z
@@ -106,25 +104,30 @@ export async function scenarioMetadataQuery(graph: Objects, input: Query, among?
     .min(1)
     .max(100)
     .parse(input.limit ?? 50);
+  const actor = graph.access.actorOwner;
+  const scopes = graph.effectiveReadScopes;
   const fingerprint = digest({
     owner: graph.owner,
+    scopes,
     release: graph.model.release,
-    scenario: graph.model.scenario,
+    scenario: graph.model.scenario ?? null,
     from: input.from,
     where: input.where ?? {},
-    select: input.select, ...(input.type === scenarioInterfaceName ? { view: input.type } : {}), ...(among ? { among } : {}),
+    select: input.select,
+    ...(input.type === scenarioInterfaceName ? { view: input.type } : {}),
+    ...(among ? { among } : {}),
   });
   const cursor = input.cursor
     ? z
         .strictObject({ query: z.literal(fingerprint), id: z.uuid() })
         .parse(JSON.parse(Buffer.from(input.cursor, 'base64url').toString())).id
     : null;
-  const values: unknown[] = [graph.model.release, graph.owner, cursor];
+  const values: unknown[] = [graph.model.release, actor, cursor, scopes];
   const clauses = [
     `s.release=$1`,
     `s.kind='persisted'`,
     `s.expires_at>now()`,
-    `(s.owner=$2 OR s.readers ? $2)`,
+    `(s.owner=$2 OR s.owner=ANY($4::text[]) OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($4::text[]))))`,
     `($3::uuid IS NULL OR s.id>$3)`,
   ];
   if (among) {
@@ -143,9 +146,9 @@ export async function scenarioMetadataQuery(graph: Objects, input: Query, among?
     values.push(graph.model.projection, navigation.link, input.from.object.type, input.from.object.id);
     const source = navigation.forward ? 'from' : 'to',
       target = navigation.forward ? 'to' : 'from';
-    const tables = viewTables(graph.db, graph.model, graph.owner, values);
+    const tables = scopedViewTables(graph.db, graph.model, graph.scenarioOwner, scopes, values);
     prefix = tables.prefix;
-    clauses.push(`EXISTS(SELECT 1 FROM ${tables.links} link WHERE link.projection=$${start+1} AND link.owner=$2 AND link.type=$${start+2}
+    clauses.push(`EXISTS(SELECT 1 FROM ${tables.links} link WHERE link.projection=$${start+1} AND link.owner=ANY($4::text[]) AND link.type=$${start+2}
       AND link.${source}_type=$${start+3} AND link.${source}_id=$${start+4} AND link.${target}_type='OntologyScenario' AND link.${target}_id=s.id::text)`);
   }
   const items: ObjectData[] = [];

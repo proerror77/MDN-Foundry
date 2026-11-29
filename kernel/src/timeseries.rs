@@ -36,7 +36,9 @@ pub enum SpatialFilter {
 #[serde(rename_all = "camelCase")]
 pub struct TimeSeriesQueryRequest {
   pub owner: String,
+  pub actor_owner: Option<String>,
   pub projection: String,
+  pub projections: Option<Vec<String>>,
   pub sync: String,
   pub series_id: String,
   pub from: Option<String>,
@@ -198,25 +200,44 @@ pub async fn execute_timeseries(
           .read_only(true)
           .start()
           .await?;
-        let owner_ref = r.owner.as_str();
-        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&owner_ref]).await?;
+        let actor_ref = r.actor_owner.as_deref().unwrap_or(r.owner.as_str());
+        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&actor_ref]).await?;
         let from_opt = r.from.as_deref();
         let to_opt = r.to.as_deref();
-        let sql = format!(
-          "SELECT floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
-                  to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
-                  value_num, value_str, lat, lng, altitude, speed, crs,
-                  to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
-             FROM {schema}.time_series_points
-            WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4
-              AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
-              AND ($6::text IS NULL OR ts < $6::text::timestamptz)
-            ORDER BY ts ASC
-            LIMIT $7"
-        );
-        let fetched = tx
-          .query(&sql, &[&r.owner, &r.projection, &r.sync, &r.series_id, &from_opt, &to_opt, &limit])
-          .await?;
+        let projections: Vec<String> = match &r.projections {
+          Some(list) if !list.is_empty() => list.clone(),
+          _ => vec![r.projection.clone()],
+        };
+        let fetched = if projections.len() == 1 {
+          let sql = format!(
+            "SELECT floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
+                    to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
+                    value_num, value_str, lat, lng, altitude, speed, crs,
+                    to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
+               FROM {schema}.time_series_points
+              WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4
+                AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
+                AND ($6::text IS NULL OR ts < $6::text::timestamptz)
+              ORDER BY ts ASC
+              LIMIT $7"
+          );
+          tx.query(&sql, &[&r.owner, &projections[0], &r.sync, &r.series_id, &from_opt, &to_opt, &limit]).await?
+        } else {
+          let sql = format!(
+            "SELECT DISTINCT ON (ts)
+                    floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
+                    to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
+                    value_num, value_str, lat, lng, altitude, speed, crs,
+                    to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
+               FROM {schema}.time_series_points
+              WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4
+                AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
+                AND ($6::text IS NULL OR ts < $6::text::timestamptz)
+              ORDER BY ts ASC, array_position($2::text[], projection) ASC
+              LIMIT $7"
+          );
+          tx.query(&sql, &[&r.owner, &projections, &r.sync, &r.series_id, &from_opt, &to_opt, &limit]).await?
+        };
         tx.commit().await?;
         Ok::<_, PgOpError>(fetched)
       })

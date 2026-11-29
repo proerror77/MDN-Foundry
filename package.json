@@ -1,6 +1,6 @@
 {
   "name": "@mdn-foundry/engine",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "MDN Man Do Nothing Foundry \u2014 ontology, governed execution and agent runtime",

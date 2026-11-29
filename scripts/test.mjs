@@ -6,7 +6,7 @@ import pg from 'pg';
 
 const args = process.argv.slice(2);
 const agentEval = args.includes('--agent-eval'), e2e = args.includes('--e2e'), all = args.includes('--all'), suite = args.find(arg => arg.startsWith('--suite='))?.split('=')[1];
-const unitFiles = () => readdirSync('tests').filter(name => /^\d\d-.+\.test\.ts$/.test(name) && (!suite || name.startsWith(suite.padStart(2, '0') + '-'))).sort().map(name => 'tests/' + name);
+const unitFiles = () => readdirSync('tests').filter(name => name.endsWith('.test.ts') && (!suite || name.startsWith(suite.padStart(2, '0') + '-'))).sort().map(name => 'tests/' + name);
 const e2eFiles = () => readdirSync('dist/tests/e2e').filter(name => name.endsWith('.test.js')).sort().map(name => 'dist/tests/e2e/' + name);
 const files = all ? [...unitFiles(), ...e2eFiles()] : e2e ? e2eFiles() : unitFiles();
 if (!files.length && !agentEval) throw new Error('No test files selected');

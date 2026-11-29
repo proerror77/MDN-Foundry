@@ -7,7 +7,7 @@ import { Ontology } from '../ontology/model.js';
 import { ontologySchema, type OntologyDocument } from '../ontology/schema.js';
 import { Access, resource, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
-import { Metadata, type Bindings } from './metadata.js';
+import { Metadata, type Bindings, type PrepareOptions, type ProjectionTransform } from './metadata.js';
 import { attachSecurityEpochTrigger, notifySecurityCacheInvalidated } from './security.js';
 
 const identifier = z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/).max(80);
@@ -243,31 +243,31 @@ export class Governance {
       return { id:input.id, revision:input.revision+1, state:'draft' };
     });
   }
-  async prepare(access: Access, raw: unknown) {
+  async prepare(access: Access, raw: unknown, transform?: ProjectionTransform, options?: PrepareOptions) {
     const input = branchRevisionSchema.parse(raw), row = await this.read(access,input.id);
     if (row.state === 'merged' || row.revision !== input.revision) throw new Conflict('Branch is merged or its revision changed');
     const active = await this.metadata.active(row.ontology);
     if (active.release !== row.base_release) throw new Conflict('Ontology changed; rebase the branch before preparing');
     await this.validateChanges(access,row,active.document,row.body);
     const target = row.project ? resource(row.ontology,'project',row.project) : undefined;
-    const candidate = await this.metadata.prepare(row.body,this.bindings,access,undefined,target);
+    const candidate = await this.metadata.prepare(row.body,this.bindings,access,transform,target,options);
     return this.db.transaction(async client => {
       const current = await this.row(row.id,client,true);
       if (current.revision !== row.revision || current.state === 'merged') throw new Conflict('Branch changed while preparing');
       await access.refresh(client);
       await this.db.query(`UPDATE ${this.db.schema}.ontology_branches SET candidate=$2,revision=revision+1,state='submitted',reviewer=NULL,reviewed_digest=NULL,updated_at=now() WHERE id=$1`, [row.id,candidate.release], client);
-      return {id:row.id,revision:row.revision+1,state:'submitted',release:candidate.release};
+      return {id:row.id,revision:row.revision+1,state:'submitted',release:candidate.release,projection:candidate.projection};
     });
   }
   /** Catch-up retains the projection identity and invalidates the prior review. */
-  async catchUp(access: Access, raw: unknown) {
+  async catchUp(access: Access, raw: unknown, transform?: ProjectionTransform) {
     const input=branchRevisionSchema.parse(raw);
     return this.db.transaction(async client=>{
       const row=await this.row(input.id,client,true);
       if(row.state==='merged'||row.revision!==input.revision||!row.candidate)throw new Conflict('Catch-up requires the current prepared branch revision');
       const base=await this.metadata.get(row.base_release,client);
       await this.validateChanges(access,row,base.document,row.body,client);
-      const progress=await this.metadata.catchUp(row.candidate,this.bindings,access,row.project?resource(row.ontology,'project',row.project):undefined,client);
+      const progress=await this.metadata.catchUp(row.candidate,this.bindings,access,row.project?resource(row.ontology,'project',row.project):undefined,client,transform);
       await this.db.query(`UPDATE ${this.db.schema}.ontology_branches SET state='submitted',reviewer=NULL,reviewed_digest=NULL,revision=revision+1,updated_at=now() WHERE id=$1`,[row.id],client);
       return {...progress,id:row.id,revision:row.revision+1,state:'submitted'};
     });
@@ -363,8 +363,15 @@ export class Governance {
   }
 
   private async reviewDigest(row: Branch, client: Sql) {
-    const candidate=(await this.db.query(`SELECT source_fingerprint,projection_fingerprint FROM ${this.db.schema}.releases WHERE digest=$1`,[row.candidate],client)).rows[0];
-    return digest({body:row.body,release:row.candidate,base:row.base_release,projection:candidate,...(row.machinery_evidence ? {evidence:digest(row.machinery_evidence)} : {})});
+    const candidate=(await this.db.query<{projection:string;source_fingerprint:string|null;projection_fingerprint:string|null}>(
+      `SELECT projection,source_fingerprint,projection_fingerprint FROM ${this.db.schema}.releases WHERE digest=$1`,
+      [row.candidate],client)).rows[0];
+    const base=(await this.db.query<{projection:string}>(`SELECT projection FROM ${this.db.schema}.releases WHERE digest=$1`,[row.base_release],client)).rows[0];
+    const inPlace = Boolean(candidate && base && candidate.projection === base.projection);
+    const projectionProof = inPlace
+      ? { projection: candidate!.projection, inPlace: true }
+      : { source_fingerprint: candidate?.source_fingerprint, projection_fingerprint: candidate?.projection_fingerprint };
+    return digest({body:row.body,release:row.candidate,base:row.base_release,projection:projectionProof,...(row.machinery_evidence ? {evidence:digest(row.machinery_evidence)} : {})});
   }
   async review(access: Access, raw: unknown) {
     const input=branchReviewSchema.parse(raw);

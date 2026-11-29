@@ -74,8 +74,9 @@ export class Actions {
       const { id, revision } = reviewTarget(rule, input);
       await new Scenarios(this.db).reviewActionOwner(objects.access, model, id, revision, rule.review.kind, objects.client);
     }
-    await requireMachineryTransition(objects, name, input);
+    const verifyMachineryOutcome = await requireMachineryTransition(objects, name, input);
     await this.checkSubmission(objects, name, input, signal, scenarioEvaluation, context);
+    return verifyMachineryOutcome;
   }
   resolve(access: Access, model: PublishedOntology, call: ActionCall) {
     const target = call.interface;
@@ -111,10 +112,12 @@ export class Actions {
   }
 
   private async applyAuthorizedReviewMerge(reviewer: Access, model: PublishedOntology, id: string, revision: number, client: Sql, signal: AbortSignal) {
+    await reviewer.refresh(client);
     const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:Principal } | null}>(
       `SELECT owner,review_merge_authorization FROM ${this.db.schema}.scenarios WHERE id=$1 AND release=$2 AND revision=$3
-        AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4 FOR UPDATE`,
-      [id,model.release,revision,reviewer.principal.owner],client);
+        AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4
+        AND (owner NOT LIKE 'org:%' OR owner=ANY($5::text[])) FOR UPDATE`,
+      [id,model.release,revision,reviewer.actorOwner,reviewer.readableScopes],client);
     const row = result.rows[0], grant = row?.review_merge_authorization;
     if (!row || !grant || grant.revision !== revision || grant.principal.owner !== row.owner)
       throw new Conflict('No owner-authorized merge for this Scenario revision');
@@ -202,7 +205,9 @@ export class Actions {
           const argument=objectRefSchema.safeParse(raw[parameter]);
           return argument.success && argument.data.type===ref.type && argument.data.id===ref.id;
         });
-      const edit = { run, verify, buffered, access, requestId, signal, revision: Number(evaluate(rule.expectedRevision, raw)), fields: Object.keys(rule.properties) };
+      const editedFields = Object.keys(rule.properties);
+      const fieldCas = Boolean(rule.expectedProperties && editedFields.every(name => Object.hasOwn(rule.expectedProperties!, name)));
+      const edit = { run, verify, buffered, fieldCas, access, requestId, signal, revision: Number(evaluate(rule.expectedRevision, raw)), fields: editedFields };
       return this.hotEdits.submit(key, edit, items => this.db.objectScopedTransaction(async client => {
         const ids = [...new Set(items.map(item => item.requestId))].sort();
         const owner = access.principal.owner;
@@ -273,11 +278,11 @@ export class Actions {
     }
     const fingerprint = digest({ release: model.release, action: actionName, input });
     const declaredEffects: ActionEffect[] = [];
-    const validateAction = (prefix: Objects, name: string, stagedInput: Record<string, unknown>) => {
+    const validateAction = async (prefix: Objects, name: string, stagedInput: Record<string, unknown>) => {
       const staged = prefix.model.action(name);
       const parameters = validator(staged.parameters).parse(stagedInput) as Record<string, unknown>;
       // A merge's replay runs in the Scenario's view, but its edits take effect on the live data.
-      return this.checkInput(prefix, name, parameters, signal, undefined, 'live');
+      await this.checkInput(prefix, name, parameters, signal, undefined, 'live');
     };
     const journal = model.scenario ? 'scenario_actions' : 'actions';
     const priorResult = (client: Sql = scenarioEvaluation?.client ?? this.db.pool) => this.db.query(`SELECT digest,result FROM ${this.db.schema}.${journal} WHERE owner=$1 AND request_id=$2${model.scenario ? ' AND scenario_id=$3' : ''}`, [principal.owner, requestId, ...(model.scenario ? [model.scenario] : [])], client);
@@ -334,7 +339,7 @@ export class Actions {
         if (!approval.rowCount) throw new PermissionDenied('The original Action webhook was not approved');
         await assertActionConfirmed(this.db, model, execution.task, approvedWebhook.data, client);
       }
-      await this.checkInput(objects, actionName, input, signal, scenarioEvaluation);
+      const verifyMachineryOutcome = await this.checkInput(objects, actionName, input, signal, scenarioEvaluation);
       if (action.reservation) await new ResourceReservations(this.db).forAction(objects,actionName,input,requestId,'commit');
       const ref = (value: { type: string; id: Value }): ObjectRef => objectRefSchema.parse({ type: value.type, id: evaluate(value.id, input) });
       for (const rule of action.rules ?? []) {
@@ -374,6 +379,7 @@ export class Actions {
         }
       }
       const result = write ? objectRefSchema.parse(await write(objects)) : ref(action.result!);
+      await verifyMachineryOutcome();
       const buffer=HotEditBuffer.for(client,model,principal.owner);
       const pendingEffects = [...declaredEffects];
       if (model.scenario) {

@@ -37,9 +37,13 @@ pub struct Read {
   pub enrich: bool,
 }
 
-/// One query execution context: owner, row predicates, derived columns, parent filters, cached derived frames, and recorded read sets.
+/// One query execution context: actor owner, readable scopes, per-type scope overrides, row predicates, derived columns,
+/// parent filters, cached derived frames, and recorded read sets.
 pub struct Ctx {
+  #[allow(dead_code)]
   pub owner: String,
+  pub scopes: Vec<String>,
+  pub type_scopes: HashMap<String, Vec<String>>,
   pub rows: HashMap<String, Predicate>,
   pub derived: HashMap<String, Vec<DerivedSpec>>,
   pub parent_filters: HashMap<String, ParentFilter>,
@@ -50,6 +54,10 @@ pub struct Ctx {
 }
 
 impl Ctx {
+  pub fn scopes_for<'a>(&'a self, kind: &str) -> &'a [String] {
+    self.type_scopes.get(kind).map(Vec::as_slice).unwrap_or(&self.scopes)
+  }
+
   pub fn read(&self, kind: &str, frame: DataFrame, enrich: bool) -> Result<(), Failure> {
     let ids = frame.select(vec![column("$id")]).map_err(internal)?;
     self.reads.lock().unwrap().push(Read { kind: kind.to_string(), ids, enrich });
@@ -74,14 +82,20 @@ fn refs_frame(ctx: &SessionContext, refs: &[(String, String)]) -> Result<DataFra
   ctx.read_batch(batch).map_err(internal)
 }
 
-/// The rows of a type the query may read: directly scoped to the owner's partition (zero cross-tenant scan),
+/// The rows of a type the query may read: scoped to the authorized partitions in precedence order,
 /// overlaid with Scenario edits if any, under the type's row predicate and optional parent-object semi-join, without derived columns.
 pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFuture<'a, Result<DataFrame, Failure>> {
   Box::pin(async move {
     let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
-    let mut frame = snapshot.object_rows_for(kind, &owner.owner)?;
-    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist.
-    if let Some((changed, staged)) = owner.scenario.as_ref().and_then(|(overlay, _)| overlay.objects.get(kind)) {
+    let mut frame = snapshot.object_rows_for_scopes(kind, owner.scopes_for(kind))?;
+    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist,
+    // gated on whether `overlay.owner` is an authorized scope for this caller and ObjectType!
+    if let Some((changed, staged)) = owner
+      .scenario
+      .as_ref()
+      .filter(|(overlay, _)| owner.scopes_for(kind).iter().any(|s| s == &overlay.owner))
+      .and_then(|(overlay, _)| overlay.objects.get(kind))
+    {
       frame = frame
         .join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None)
         .map_err(internal)?
@@ -104,11 +118,17 @@ pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFut
   })
 }
 
-/// A link's edges directly scoped to the owner's partition (zero cross-tenant scan).
+/// A link's edges scoped to the authorized partitions.
 /// In a Scenario, applies staged edge overrides and single-valued end replacements.
 pub fn edges(snapshot: &Snapshot, owner: &Ctx, link: &str) -> Result<DataFrame, Failure> {
-  let mut frame = snapshot.edge_rows_for(link, &owner.owner)?;
-  let Some((overlay, single)) = owner.scenario.as_ref() else { return Ok(frame) };
+  let mut frame = snapshot.edge_rows_for_scopes(link, &owner.scopes)?;
+  let Some((overlay, single)) = owner
+    .scenario
+    .as_ref()
+    .filter(|(overlay, _)| owner.scopes.iter().any(|s| s == &overlay.owner))
+  else {
+    return Ok(frame);
+  };
   let Some(staged) = overlay.links.get(link) else { return Ok(frame) };
   let staged = snapshot.ctx.read_table(staged.clone()).map_err(internal)?;
   let added = staged.clone().filter(!column("$sremoved")).map_err(internal)?;
@@ -154,12 +174,22 @@ pub fn kinds_of(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<HashMap<
   Ok(kinds)
 }
 
-/// Attempts O(log N) STR R-tree candidate pre-filtering for top-level spatial predicates on an owner's partition.
-/// Only accelerates when the owner's R-tree reflects 100% of rows (no Scenario overlay and no partial delta over base)
+/// Attempts O(log N) STR R-tree candidate pre-filtering for top-level spatial predicates when a single scope holds rows of `kind`.
+/// Only accelerates when that scope's R-tree reflects 100% of rows (no Scenario overlay and no partial delta over base)
 /// AND all indexed points share the queried CRS (so cross-CRS queries still hit the exact UDF error path).
 fn try_spatial_candidates(snapshot: &Snapshot, owner: &Ctx, kind: &str, pred: &Predicate) -> Option<Vec<String>> {
   if owner.scenario.is_some() { return None; }
-  let owner_store = snapshot.types.get(kind)?.owners.get(&owner.owner)?;
+  let type_store = snapshot.types.get(kind)?;
+  let mut active_store = None;
+  for scope in owner.scopes_for(kind) {
+    if let Some(s) = type_store.owners.get(scope) {
+      if active_store.is_some() {
+        return None;
+      }
+      active_store = Some(s);
+    }
+  }
+  let owner_store = active_store?;
   if !owner_store.spatial_is_complete() { return None; }
   match pred {
     Predicate::WithinBBox { column, crs, min_lat, min_lng, max_lat, max_lng } => {
@@ -236,14 +266,16 @@ fn distinct_union(ctx: &SessionContext, frames: Vec<DataFrame>) -> Result<DataFr
   iter.try_fold(first, |acc, next| acc.union(next)).map_err(internal)?.distinct().map_err(internal)
 }
 
-/// Per-owner cardinality estimates order work; authorization, membership and read evidence are evaluated for every operand.
-fn estimated_rows(snapshot: &Snapshot, owner: &str, node: &SetNode) -> usize {
+/// Per-scope cardinality estimates order work; authorization, membership and read evidence are evaluated for every operand.
+fn estimated_rows(snapshot: &Snapshot, ctx: &Ctx, node: &SetNode) -> usize {
   let population = |kind: &str| {
-    snapshot
-      .types
-      .get(kind)
-      .and_then(|t| t.owners.get(owner))
-      .map_or(0, |o| o.base_rows.saturating_add(o.changed.len()))
+    let Some(t) = snapshot.types.get(kind) else { return 0 };
+    ctx
+      .scopes_for(kind)
+      .iter()
+      .filter_map(|s| t.owners.get(s))
+      .map(|o| o.base_rows.saturating_add(o.changed.len()))
+      .fold(0, usize::saturating_add)
   };
   match node {
     SetNode::Empty => 0,
@@ -254,19 +286,25 @@ fn estimated_rows(snapshot: &Snapshot, owner: &str, node: &SetNode) -> usize {
       Some(Predicate::In { column, values }) if column == "$id" => values.len(),
       _ => population(r#type),
     },
-    SetNode::Union { sets } => sets.iter().map(|s| estimated_rows(snapshot, owner, s)).fold(0, usize::saturating_add),
-    SetNode::Intersect { sets } => sets.iter().map(|s| estimated_rows(snapshot, owner, s)).min().unwrap_or(0),
-    SetNode::Except { left, .. } => estimated_rows(snapshot, owner, left),
+    SetNode::Union { sets } => sets.iter().map(|s| estimated_rows(snapshot, ctx, s)).fold(0, usize::saturating_add),
+    SetNode::Intersect { sets } => sets.iter().map(|s| estimated_rows(snapshot, ctx, s)).min().unwrap_or(0),
+    SetNode::Except { left, .. } => estimated_rows(snapshot, ctx, left),
     SetNode::Traverse { set, steps } | SetNode::BoundedTraverse { set, steps, .. } => {
-      steps.iter().fold(estimated_rows(snapshot, owner, set), |current, step| {
+      steps.iter().fold(estimated_rows(snapshot, ctx, set), |current, step| {
         step
           .iter()
           .map(|m| {
             let link_edges = snapshot
               .edges
               .get(&m.link)
-              .and_then(|link| link.owners.get(owner))
-              .map_or(0, |o| o.base_rows.saturating_add(o.changed.len()));
+              .map_or(0, |link| {
+                ctx
+                  .scopes
+                  .iter()
+                  .filter_map(|s| link.owners.get(s))
+                  .map(|o| o.base_rows.saturating_add(o.changed.len()))
+                  .fold(0, usize::saturating_add)
+              });
             current.saturating_mul(link_edges).div_ceil(population(&m.source).max(1)).min(population(&m.target))
           })
           .fold(0, usize::saturating_add)
@@ -331,7 +369,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
       }
       SetNode::Intersect { sets } => {
         let mut operands: Vec<_> = sets.iter().collect();
-        operands.sort_by_cached_key(|s| estimated_rows(snapshot, &owner.owner, s));
+        operands.sort_by_cached_key(|s| estimated_rows(snapshot, owner, s));
         let mut iter = operands.into_iter();
         let first = iter.next().ok_or_else(|| invalid("Empty intersection"))?;
         let mut frame = set_frame(snapshot, owner, first).await?;
@@ -343,7 +381,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
         Ok(frame)
       }
       SetNode::Except { left, right } => {
-        let left_small = estimated_rows(snapshot, &owner.owner, left) <= estimated_rows(snapshot, &owner.owner, right);
+        let left_small = estimated_rows(snapshot, owner, left) <= estimated_rows(snapshot, owner, right);
         if left_small {
           set_frame(snapshot, owner, left)
             .await?
@@ -803,8 +841,15 @@ fn compare_query_rows(
 
 pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<Overlay>>) -> Result<Value, Failure> {
   let started = Instant::now();
+  let scopes = if request.scopes.is_empty() {
+    vec![request.owner.clone()]
+  } else {
+    request.scopes
+  };
   let owner = Ctx {
-    owner: request.owner.clone(),
+    owner: request.owner,
+    scopes,
+    type_scopes: request.type_scopes,
     rows: request.rows,
     derived: request.derived,
     parent_filters: request.parent_filters,

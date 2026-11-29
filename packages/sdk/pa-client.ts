@@ -43,14 +43,28 @@ export class PersonalAgentClient<B extends OntologyBindingsForPA = OntologyBindi
   cancel(id:string, signal?:AbortSignal) { return this.rpc<AgentTask>('CancelTask',{id},signal); }
 
   /** Member credentials use the permission-filtered MCP surface for Ontology reads. */
-  async query<K extends keyof B['objects'] & string>(type:K, where:Record<string,string|number|boolean|null> = {}) {
-    const mcp = new Client({name:'mdn-foundry-sdk',version:'0.3.0'});
+  async query<K extends keyof B['objects'] & string>(
+    type: K,
+    where: Record<string, string | number | boolean | null> = {},
+    options: { limit?: number; cursor?: string; select?: string[]; signal?: AbortSignal } = {},
+  ) {
+    const mcp = new Client({ name: 'mdn-foundry-sdk', version: '0.9.0' });
     const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
     try {
       await mcp.connect(new StreamableHTTPClientTransport(new URL('mcp', this.options.baseUrl.replace(/\/?$/, '/')), {
-        requestInit:{headers:{Authorization:'Bearer '+token}}, fetch:this.options.fetch,
+        requestInit: { headers: { Authorization: 'Bearer ' + token } }, fetch: this.options.fetch,
       }));
-      const res = await mcp.callTool({name:'query_ontology',arguments:{query:{type,where}}});
+      const queryPayload = {
+        type,
+        where,
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+        ...(options.select !== undefined ? { select: options.select } : {}),
+      };
+      const res = await mcp.callTool(
+        { name: 'query_ontology', arguments: { query: queryPayload } },
+        options.signal ? { signal: options.signal } : undefined,
+      );
       const first = res.content[0];
       if (res.isError || first?.type !== 'text') throw new Error(first?.type === 'text' ? first.text : 'Invalid query response');
       return JSON.parse(first.text) as { items: {ref:{type:K;id:string};revision:number;properties:Partial<B['objects'][K]>}[]; cursor?:string };
