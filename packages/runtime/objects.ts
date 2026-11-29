@@ -220,7 +220,7 @@ async function checkScopedScenario(
               s.expires_at>now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now())) AS current
          FROM ${db.schema}.scenarios s
          LEFT JOIN ${db.schema}.scenario_sessions session ON session.id=s.session_id
-        WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]) OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($3::text[]))))${lock ? ' FOR UPDATE OF s' : ''}`,
+        WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]))${lock ? ' FOR UPDATE OF s' : ''}`,
       [model.scenario, actor, scopes],
       client,
     )
@@ -1330,9 +1330,9 @@ export class Objects {
       const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, maximum + 1];
       const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
       const result = await this.db.readQuery<{ id: string }>(
-        `${tables.prefix}SELECT DISTINCT l.${to}_id AS id FROM ${tables.links} l
+        `${tables.prefix}SELECT DISTINCT (l.${to}_id COLLATE "C") AS id FROM ${tables.links} l
          WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4 AND l.${to}_type='OntologyScenario' AND l.projection=$5
-         ORDER BY l.${to}_id COLLATE "C" LIMIT $6`,
+         ORDER BY id LIMIT $6`,
         values,
         this.client,
       );
@@ -1704,8 +1704,12 @@ export class Objects {
     this.access.requireWriteScope(SHARED_PUBLIC_SCOPE);
     return SHARED_PUBLIC_SCOPE;
   }
-  private async verifyLinkEndpoints(edges: readonly LinkData[], deduplicateCapture = false): Promise<Map<string, string>> {
+  private async verifyLinkEndpoints(
+    edges: readonly LinkData[],
+    deduplicateCapture = false,
+  ): Promise<{ endpointScopes: Map<string, string>; scenarioAnchors: Map<string, ObjectData> }> {
     const endpointScopes = new Map<string, string>();
+    const scenarioAnchors = new Map<string, ObjectData>();
     const ordered: ObjectRef[] = [];
     for (const edge of edges) {
       ordered.push(objectRefSchema.parse(edge.from), objectRefSchema.parse(edge.to));
@@ -1713,16 +1717,18 @@ export class Objects {
     const unique = [...new Map(ordered.map(ref => [digest(ref), ref])).values()];
     if (capturingDecisionReads()) {
       for (const ref of (deduplicateCapture ? unique : ordered)) {
-        await this.read(ref);
+        const loaded = await this.read(ref);
         if (ref.type === scenarioMetadataType) {
-          const row = (await this.db.query<{ owner: string }>(`SELECT owner FROM ${this.db.schema}.scenarios WHERE id=$1`, [ref.id], this.client)).rows[0];
-          endpointScopes.set(digest(ref), row?.owner ?? this.owner);
+          const loadedOwner = String(loaded.properties.owner ?? this.owner);
+          const anchorScope = isSharedScopeOwner(loadedOwner) && this.access.canWriteScope(loadedOwner) ? loadedOwner : this.owner;
+          endpointScopes.set(digest(ref), anchorScope);
+          scenarioAnchors.set(`${anchorScope}\0${ref.id}`, loaded);
         } else {
           const { rowOwner } = await this.storedWithOwner(ref);
           endpointScopes.set(digest(ref), rowOwner);
         }
       }
-      return endpointScopes;
+      return { endpointScopes, scenarioAnchors };
     }
     const prefetchable = unique.filter(ref =>
       this.model.objects.has(ref.type)
@@ -1759,7 +1765,10 @@ export class Objects {
       if (!prefetchedKeys.has(key)) {
         const loaded = await this.read(ref);
         if (ref.type === scenarioMetadataType) {
-          endpointScopes.set(key, String(loaded.properties.owner ?? this.owner));
+          const loadedOwner = String(loaded.properties.owner ?? this.owner);
+          const anchorScope = isSharedScopeOwner(loadedOwner) && this.access.canWriteScope(loadedOwner) ? loadedOwner : this.owner;
+          endpointScopes.set(key, anchorScope);
+          scenarioAnchors.set(`${anchorScope}\0${ref.id}`, loaded);
         } else {
           const { rowOwner } = await this.storedWithOwner(ref);
           endpointScopes.set(key, rowOwner);
@@ -1772,7 +1781,7 @@ export class Objects {
       this.visible(this.row(row));
       endpointScopes.set(key, String(row.owner));
     }
-    return endpointScopes;
+    return { endpointScopes, scenarioAnchors };
   }
   async linkBatch(edges: readonly LinkData[], scenarioMerge = false): Promise<void> {
     if (!edges.length) return;
@@ -1790,7 +1799,7 @@ export class Objects {
       if (this.model.scenario) throw new Conflict('Scenario link writes require the live Ontology');
       this.requireExclusive('Scenario link writes');
     }
-    const endpointScopes = await this.verifyLinkEndpoints(normalized, scenarioMerge);
+    const { endpointScopes, scenarioAnchors } = await this.verifyLinkEndpoints(normalized, scenarioMerge);
     const byOwner = new Map<string, Map<string, {
       edge: LinkData;
       row: {
@@ -1877,6 +1886,23 @@ export class Objects {
       return;
     }
     for (const [linkOwner, uniqueEdges] of byOwner) {
+      for (const { edge, row } of uniqueEdges.values()) {
+        for (const [endRef, endScope] of [
+          [edge.from, row.from_scope ?? linkOwner],
+          [edge.to, row.to_scope ?? linkOwner],
+        ] as const) {
+          if (endRef.type !== scenarioMetadataType) continue;
+          const anchor = scenarioAnchors.get(`${endScope}\0${endRef.id}`);
+          if (!anchor) continue;
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,revision,properties)
+             VALUES($1,$2,$3,$4,$5,$6)
+             ON CONFLICT(projection,owner,type,id) DO NOTHING`,
+            [this.model.projection, endScope, scenarioMetadataType, endRef.id, anchor.revision, anchor.properties],
+            this.client,
+          );
+        }
+      }
       const rows = [...uniqueEdges.values()].map(entry => entry.row);
       try {
         const scopedGraph = this.scopeGraph(linkOwner);
@@ -1936,7 +1962,7 @@ export class Objects {
   async unlink(edge: LinkData): Promise<void> {
     if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).unlink(edge));
     this.access.definition(this.model, 'link', edge.type);
-    const endpointScopes = await this.verifyLinkEndpoints([edge]);
+    const { endpointScopes } = await this.verifyLinkEndpoints([edge]);
     this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
     const definition = this.model.links.get(edge.type);
     if (!definition || definition.from.type !== edge.from.type || definition.to.type !== edge.to.type) throw new InvalidInput('Invalid link endpoints');
@@ -1989,6 +2015,29 @@ export class Objects {
           if (edges.size > maxCompleteRelationships) throw new Conflict('Unlink relationships in smaller groups before deleting this object');
         }
       }
+    }
+    // Clean up any local links targeting revoked/expired OntologyScenario metadata before counting physical edges.
+    if (!this.model.scenario && this.model.objects.has(scenarioMetadataType)) {
+      const actor = this.access.actorOwner;
+      const scopes = this.effectiveReadScopes;
+      await this.db.query(
+        `DELETE FROM ${this.db.schema}.links l
+         WHERE l.projection=$1 AND l.owner=$2
+           AND ((l.from_type=$3 AND l.from_id=$4 AND l.to_type='OntologyScenario'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM ${this.db.schema}.scenarios sc
+                   WHERE sc.id::text=l.to_id AND sc.release=$5 AND sc.kind='persisted' AND sc.expires_at>now()
+                     AND (sc.owner=$6 OR sc.owner=ANY($7::text[]) OR ((sc.readers ? $6 OR sc.reviewers ? $6) AND (sc.owner NOT LIKE 'org:%' OR sc.owner=ANY($7::text[]))))
+                 ))
+             OR (l.to_type=$3 AND l.to_id=$4 AND l.from_type='OntologyScenario'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM ${this.db.schema}.scenarios sc
+                   WHERE sc.id::text=l.from_id AND sc.release=$5 AND sc.kind='persisted' AND sc.expires_at>now()
+                     AND (sc.owner=$6 OR sc.owner=ANY($7::text[]) OR ((sc.readers ? $6 OR sc.reviewers ? $6) AND (sc.owner NOT LIKE 'org:%' OR sc.owner=ANY($7::text[]))))
+                 )))`,
+        [this.model.projection, targetOwner, ref.type, ref.id, this.model.release, actor, scopes],
+        this.client,
+      );
     }
     // Compare authorized edges with physical edges in targetOwner's scope without returning hidden endpoints or counts.
     const values: unknown[] = [this.model.projection, targetOwner, ref.type, ref.id, edges.size];

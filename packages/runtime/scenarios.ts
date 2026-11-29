@@ -236,11 +236,43 @@ export class Scenarios<Memory = unknown> {
         ORDER BY s.id FOR UPDATE OF s SKIP LOCKED LIMIT 500`,[sessionId??null,owner??null],client)).rows;
       const ids=rows.map(row=>row.id);
       const owned = new Map<string, string[]>();
+      const anchorScopes = new Set<string>();
       for (const row of rows) {
         owned.set(row.owner, [...(owned.get(row.owner) ?? []), row.id]);
+        anchorScopes.add(row.owner);
+        for (const reader of row.readers ?? []) anchorScopes.add(reader);
+      }
+      if (ids.length) {
+        if (this.db.ownerIsolation) {
+          for (const [table, sql] of [
+            [`${this.db.schema}.accounts`, `SELECT owner FROM ${this.db.schema}.accounts`],
+            [`${this.db.schema}.resource_grants`, `SELECT DISTINCT subject AS owner FROM ${this.db.schema}.resource_grants WHERE subject NOT LIKE 'group:%'`],
+            [`${this.db.schema}.organizations`, `SELECT 'org:' || id AS owner FROM ${this.db.schema}.organizations`],
+          ] as const) {
+            const ok = (
+              await this.db.query<{ ok: boolean }>(
+                `SELECT to_regclass($1) IS NOT NULL AND has_table_privilege(current_user, to_regclass($1), 'SELECT') AS ok`,
+                [table],
+                client,
+              )
+            ).rows[0]?.ok;
+            if (!ok) continue;
+            for (const r of (await this.db.query<{ owner: string }>(sql, [], client)).rows) {
+              if (r.owner) anchorScopes.add(r.owner);
+            }
+          }
+          for (const scopeOwner of anchorScopes) {
+            await removeScenarioMetadata(this.db, scopeOwner, ids, client);
+          }
+        } else {
+          await this.db.query(
+            `DELETE FROM ${this.db.schema}.objects WHERE type='OntologyScenario' AND id=ANY($1::text[])`,
+            [ids],
+            client,
+          );
+        }
       }
       for (const [ownerScope, scenarios] of owned) {
-        await removeScenarioMetadata(this.db, ownerScope, scenarios, client);
         await this.db.withTransactionOwner(client, ownerScope, async () => {
           for (const table of ['scenario_actions','scenario_links','scenario_objects']) {
             await this.db.query(`DELETE FROM ${this.db.schema}.${table} WHERE owner=$1 AND scenario_id=ANY($2::uuid[])`, [ownerScope, scenarios], client);
@@ -648,7 +680,9 @@ export class Scenarios<Memory = unknown> {
   }
   async view(access: Access, model: PublishedOntology, id: string, client: Sql = this.db.pool) {
     z.uuid().parse(id);
+    await access.refresh(client !== this.db.pool ? client : undefined);
     const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+    if (!access.canReadScope(found.owner)) throw new NotFound('Scenario is unavailable');
     const view = model.scoped(id, model.evaluation);
     setScenarioScopeContext(view, {
       scenarioOwner: found.owner,

@@ -168,7 +168,12 @@ export class ObjectSets {
       ...(canEdit ? { set: row.expression, readers: row.readers } : {}),
     };
   }
-  private savedSubtreeScopes(access: Access, savedOwner: string, currentScopes?: readonly string[]): readonly string[] | undefined {
+  private savedSubtreeScopes(
+    access: Access,
+    savedOwner: string,
+    mode: 'static' | 'dynamic',
+    currentScopes?: readonly string[],
+  ): readonly string[] | undefined {
     const base = currentScopes ?? access.readableScopes;
     if (parseOrgScopeOwner(savedOwner)) {
       return [savedOwner, SHARED_PUBLIC_SCOPE].filter(scope => base.includes(scope));
@@ -177,7 +182,7 @@ export class ObjectSets {
       return base.includes(SHARED_PUBLIC_SCOPE) ? [SHARED_PUBLIC_SCOPE] : [];
     }
     if (savedOwner !== access.actorOwner) {
-      return base.filter(isSharedScopeOwner);
+      return mode === 'static' ? base.filter(isSharedScopeOwner) : currentScopes;
     }
     return currentScopes;
   }
@@ -263,7 +268,7 @@ export class ObjectSets {
         case 'saved': {
           if (savedIds.has(node.id)) throw new Conflict('Object set references form a cycle');
           const saved = await this.saved(access, model, node.id, client);
-          const nextScopes = this.savedSubtreeScopes(access, saved.owner, currentScopes);
+          const nextScopes = this.savedSubtreeScopes(access, saved.owner, saved.mode, currentScopes);
           return visit(setExpressionSchema.parse(saved.expression), new Set([...savedIds, node.id]), depth + 1, nextScopes);
         }
         case 'traverse': {

@@ -777,7 +777,10 @@ export class Metadata {
           ? { definition: model.digest, runtime: targetDb.runtimeId, manifest, projection, preparedFrom: current.digest }
           : { definition: model.digest, runtime: targetDb.runtimeId, manifest, projection },
       );
-      if (current && release === current.digest) {
+      if (
+        (current && release === current.digest) ||
+        (await targetDb.query(`SELECT 1 FROM ${targetDb.schema}.releases WHERE digest=$1 LIMIT 1`, [release], client)).rowCount
+      ) {
         release = digest({ definition: model.digest, runtime: targetDb.runtimeId, manifest, projection, nonce: randomUUID() });
       }
 

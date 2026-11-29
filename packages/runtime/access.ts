@@ -617,7 +617,23 @@ export class Access {
     if (!this.allows(requirement)) throw new PermissionDenied(`Permission required: ${permission}`);
     const key = `${permission}:${target}`; this.required.set(key, requirement); if (data) this.recordData(key, requirement);
   }
+  private isIntrinsicProcessLink(model: Ontology, linkName: string): boolean {
+    const link = model.links.get(linkName);
+    if (!link) return false;
+    return processLogTarget(model, link.from.type)?.link === linkName;
+  }
   definition(model: Ontology, kind: string, name: string, data = false) {
+    if (
+      kind === 'link' &&
+      !this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, 'link', name) }) &&
+      this.isIntrinsicProcessLink(model, name)
+    ) {
+      const link = model.links.get(name)!;
+      this.require(model.document.id, 'view_definition', resource(model.document.id, 'object', link.from.type), data);
+      this.require(model.document.id, 'view_definition', resource(model.document.id, 'object', link.to.type), data);
+      this.useModelData(link.classification);
+      return;
+    }
     this.require(model.document.id, 'view_definition', resource(model.document.id, kind, name), data);
     if (kind === 'link') this.useModelData(model.links.get(name)?.classification);
   }
@@ -634,7 +650,16 @@ export class Access {
       scopes: this.readableScopes,
     });
   }
-  canDefine(model: Ontology, kind: string, name: string) { return this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, kind, name) }); }
+  canDefine(model: Ontology, kind: string, name: string): boolean {
+    if (this.allows({ ontology: model.document.id, permission: 'view_definition', resource: resource(model.document.id, kind, name) })) {
+      return true;
+    }
+    if (kind === 'link' && this.isIntrinsicProcessLink(model, name)) {
+      const link = model.links.get(name)!;
+      return this.canDefine(model, 'object', link.from.type) && this.canDefine(model, 'object', link.to.type);
+    }
+    return false;
+  }
   private available(model: Ontology, kind: string, name: string) {
     return this.db.sandboxEnabled || !isSandboxResource(model, kind, name);
   }

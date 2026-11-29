@@ -1006,11 +1006,8 @@ test('Collaborative Scenarios & shared ObjectSets avoid cross-owner write inject
       id: privScn.id,
     });
     assert.equal(viewerMeta.properties.name, 'Shared Scenario Without Write Injection');
-    const privScnViewForViewer = await f.scenarios.view(await viewer1.loadAccess(), f.model, privScn.id);
-    await assert.rejects(
-      new Objects(f.db, privScnViewForViewer, await viewer1.loadAccess()).read({ type: 'EventTrip', id: 'editor1-priv-trip' }),
-      NotFound,
-    );
+    await assert.rejects(f.scenarios.view(await viewer1.loadAccess(), f.model, privScn.id), NotFound);
+    await assert.rejects(f.scenarios.inspect(await viewer1.loadAccess(), f.model, privScn.id), NotFound);
 
     // 3. Collaborative Organization Scenario (`organizationId: 'acme'`):
     //    - `editor-1` creates Scenario in `org:acme` and stages `CreatePlace` via `Actions.apply`.
@@ -1583,63 +1580,66 @@ test('Regression F1 & F2: Scenarios.share private owner isolation (RLS + inspect
       );
       assert.equal(rawScnLinks.rowCount, 0, 'RLS must block reader from reading another user private scenario_links');
 
-      // 2. `Scenarios.inspect` MUST NOT leak `f12-user-a`'s private `EventTrip` properties or links!
+      // 2. Private Scenario `readers` ONLY receive `OntologyScenario` metadata: `view`, `inspect`, and forged `model.scoped` MUST reject with `NotFound`!
       const bAccess = await loadIsoAccess('f12-user-b');
-      const inspected = await isoScenarios.inspect(bAccess, f.model, privScnId);
-      assert.deepEqual(inspected.objects, []);
-      assert.deepEqual(inspected.links, []);
-      assert.equal(inspected.conflicts, false);
-
-      // 3. Reference + Rust `eigos-kernel` (`shadow` & `route`) over `scenarios.view` MUST return 0 private `EventTrip`s!
-      const bView = await isoScenarios.view(await loadIsoAccess('f12-user-b'), f.model, privScnId);
-      const refAgg = await isoObjectSets.aggregate(await loadIsoAccess('f12-user-b'), bView, {
-        set: { op: 'query', query: { type: 'EventTrip' } },
-        groupBy: [],
-        metrics: { maxSecret: { op: 'max', property: 'budget' } },
-      });
-      assert.equal(refAgg.count, 0);
-      assert.equal(refAgg.items[0]?.metrics.maxSecret ?? null, null);
+      await assert.rejects(isoScenarios.view(bAccess, f.model, privScnId), NotFound);
+      await assert.rejects(isoScenarios.inspect(bAccess, f.model, privScnId), NotFound);
+      const forgedView = f.model.scoped(privScnId, undefined);
+      await assert.rejects(
+        new Objects(isolatedDb!, forgedView, await loadIsoAccess('f12-user-b')).query(
+          querySchema.parse({ type: 'EventTrip', limit: 10 }),
+        ),
+        NotFound,
+      );
 
       if (rlsKernel) {
-        const shadowSets = new ObjectSets(isolatedDb!, 10000, {
-          mode: 'shadow',
-          registry: { kernelFor: async () => rlsKernel },
-        });
-        const routedSets = new ObjectSets(isolatedDb!, 10000, {
-          mode: 'route',
-          registry: { kernelFor: async () => rlsKernel },
-        });
-        const shadowAgg = await shadowSets.aggregate(await loadIsoAccess('f12-user-b'), bView, {
-          set: { op: 'query', query: { type: 'EventTrip' } },
-          groupBy: [],
-          metrics: { maxSecret: { op: 'max', property: 'budget' } },
-        });
-        assert.equal(shadowAgg.count, 0);
-        const routeAgg = await routedSets.aggregate(await loadIsoAccess('f12-user-b'), bView, {
-          set: { op: 'query', query: { type: 'EventTrip' } },
-          groupBy: [],
-          metrics: { maxSecret: { op: 'max', property: 'budget' } },
-        });
-        assert.equal(routeAgg.count, 0);
-        assert.equal(routeAgg.items[0]?.metrics.maxSecret ?? null, null);
+        // Even if a forged `model.scoped` or raw `/query` reaches kernel client / Rust kernel, private overlay rows NEVER leak!
+        const kEvalForged = await evaluateWithKernel(
+          rlsKernel,
+          forgedView,
+          await loadIsoAccess('f12-user-b'),
+          new Objects(isolatedDb!, forgedView, await loadIsoAccess('f12-user-b')),
+          { set: { op: 'query', query: { type: 'EventTrip' } }, limit: 10 },
+        );
+        assert.equal(kEvalForged, undefined);
 
-        const routeTraverse = await routedSets.evaluate(await loadIsoAccess('f12-user-b'), bView, {
-          set: {
-            op: 'traverse',
-            set: { op: 'query', query: { type: 'Place' } },
-            path: [{ link: 'trips' }],
+        const rawKernelResp = await fetch(rlsKernel.url + '/query', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${(rlsKernel as unknown as { authToken: string }).authToken}`,
           },
-          limit: 10,
+          body: JSON.stringify({
+            projection: f.model.projection,
+            owner: 'f12-user-b',
+            scopes: ['f12-user-b', 'org:acme', 'shared:public'],
+            typeScopes: { EventTrip: ['f12-user-b'] },
+            scenario: { id: privScnId, owner: 'f12-user-a', revision: privScnRev, single: {} },
+            set: { op: 'scan', type: 'EventTrip' },
+            rows: {},
+            members: [{ type: 'EventTrip' }],
+            output: {
+              kind: 'aggregate',
+              parts: [{ type: 'EventTrip', fields: [{ name: 'budget', column: 'budget' }] }],
+              kinds: { budget: 'integer' },
+              groupBy: [],
+              metrics: [{ name: 'maxSecret', op: 'max', column: 'budget' }],
+            },
+          }),
         });
-        assert.equal(routeTraverse.total, 0);
+        assert.equal(rawKernelResp.status, 200);
+        const rawKernelBody = (await rawKernelResp.json()) as { count: number; items: { metrics: { maxSecret: number | null } }[] };
+        assert.equal(rawKernelBody.count, 0);
+        assert.equal(rawKernelBody.items[0]?.metrics.maxSecret ?? null, null);
       }
     });
 
-    // Verify formal private Scenario review (`inviteReviewers` -> `inspectReview`) still works cleanly under RLS!
+    // Verify formal private Scenario review (`inviteReviewers` -> `inspectReview`) still works cleanly under RLS, while `view` remains denied!
     await isolatedDb.withOwner('f12-user-a', async () => {
       await isoScenarios.inviteReviewers(await loadIsoAccess('f12-user-a'), f.model, privScnId, privScnRev, ['f12-user-b']);
     });
     await isolatedDb.withOwner('f12-user-b', async () => {
+      await assert.rejects(isoScenarios.view(await loadIsoAccess('f12-user-b'), f.model, privScnId), NotFound);
       const review = await isoScenarios.inspectReview(await loadIsoAccess('f12-user-b'), f.model, privScnId);
       assert.equal(review.objects.length, 1);
       assert.equal(review.objects[0]?.ref.id, 'trip-a1');
@@ -1785,5 +1785,135 @@ test('Regression F1 & F2: Scenarios.share private owner isolation (RLS + inspect
         await cleanupDb.end();
       }
     }
+  }
+});
+
+test('Regression U1-U5: repeated in-place prepare digests, OntologyScenario lazy link anchors & cleanup, shared dynamic ObjectSet reader scopes, and ProcessLog intrinsic link grants', async () => {
+  const schema = 'eigos_u15_' + randomUUID().replaceAll('-', '').slice(0, 14);
+  const db = new Database(pgUrl, schema);
+  try {
+    await db.initialize();
+    const doc = structuredClone(sharedGraphDocument);
+    doc.linkTypes.push({
+      apiName: 'TripScenarios',
+      description: 'Link from private EventTrip to OntologyScenario metadata',
+      from: { type: 'EventTrip', name: 'scenarios', cardinality: 'many' },
+      to: { type: 'OntologyScenario', name: 'linkedTrips', cardinality: 'many' },
+    });
+    const metadata = new Metadata(db, doc.id);
+    const capabilities = assembleRuntime(
+      db,
+      new Ontology(doc).resolvedDocument.functionTypes,
+      new Map([['matchDecisionStub', async () => ({ matched: true })]]) as never,
+      new Map(),
+    );
+    await setGrants(db, 'u-pub', [
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: doc.id, permission: 'manage_definition' },
+    ]);
+    const pubAccess = () => Access.load(db, { owner: 'u-pub', scopes: [] });
+    const model = await metadata.publish(doc, capabilities, await pubAccess());
+
+    // U1: Repeated in-place `prepare` against the same live release with identical candidate shape MUST NOT hit `releases_pkey`!
+    const docNext = structuredClone(doc);
+    docNext.version = '2';
+    const prep1 = await metadata.prepare(docNext, capabilities, await pubAccess());
+    const prep2 = await metadata.prepare(docNext, capabilities, await pubAccess());
+    assert.notEqual(prep1.release, prep2.release);
+
+    // U5: Principal with granular `view_definition` + `view_objects` on `DealProcess` + `DealProcessStatusLog`
+    // (WITHOUT global `doc.id` `view_definition` or explicit `DealProcessStatusLogProcess` link grant) retains `DealProcessStatusLog` in `Access.describe`!
+    await setGrants(db, 'u5-limited', [
+      { resource: `${doc.id}/object/DealProcess`, permission: 'view_definition' },
+      { resource: `${doc.id}/object/DealProcess`, permission: 'view_objects' },
+      { resource: `${doc.id}/object/DealProcessStatusLog`, permission: 'view_definition' },
+      { resource: `${doc.id}/object/DealProcessStatusLog`, permission: 'view_objects' },
+      { resource: `${doc.id}/interface/ProcessLog`, permission: 'view_definition' },
+    ]);
+    const u5Access = await Access.load(db, { owner: 'u5-limited', scopes: ['ontology:read'] });
+    const u5Described = u5Access.describe(model, true);
+    assert(u5Described.objectTypes.some(t => t.apiName === 'DealProcessStatusLog'), 'ProcessLog must survive without separate *Process link grant');
+    assert(u5Described.linkTypes.some(l => l.apiName === 'DealProcessStatusLogProcess'));
+    assert(new Ontology(u5Described));
+
+    // U2 & U4: Shared reader linking private `EventTrip -> OntologyScenario`, revocation hiding, cleanup cascade, and shared dynamic vs static ObjectSet scopes!
+    for (const u of ['u-author', 'u-reader']) {
+      await setGrants(db, u, businessGrants(model));
+    }
+    const authorAccess = () => Access.load(db, { owner: 'u-author', scopes: ['ontology:read', 'ontology:write'] });
+    const readerAccess = () => Access.load(db, { owner: 'u-reader', scopes: ['ontology:read', 'ontology:write'] });
+    const scenarios = new Scenarios(db);
+    const objectSets = new ObjectSets(db);
+
+    const scn = await scenarios.create(await authorAccess(), model, {
+      requestId: 'u2-scn',
+      name: 'Author Shared Scenario',
+      ttlSeconds: 3600,
+    });
+    const sharedScn = await scenarios.share(await authorAccess(), model, scn.id, scn.revision, ['u-reader']);
+
+    // Zero rows in `objects` before linking!
+    assert.equal(
+      (await db.query<{ c: number }>(`SELECT count(*)::int AS c FROM ${db.schema}.objects WHERE type='OntologyScenario'`)).rows[0]!.c,
+      0,
+    );
+
+    const authorGraph = new Objects(db, model, await authorAccess());
+    const readerGraph = new Objects(db, model, await readerAccess());
+    await authorGraph.create({ type: 'EventTrip', id: 'author-trip' }, { id: 'author-trip', title: 'Author Trip' });
+    await readerGraph.create({ type: 'EventTrip', id: 'reader-trip' }, { id: 'reader-trip', title: 'Reader Trip' });
+
+    // Reader links `reader-trip -> OntologyScenario` without `links_to_object_fkey` or cross-owner write errors!
+    await readerGraph.link({
+      type: 'TripScenarios',
+      from: { type: 'EventTrip', id: 'reader-trip' },
+      to: { type: 'OntologyScenario', id: scn.id },
+    });
+    assert.equal((await readerGraph.follow({ type: 'EventTrip', id: 'reader-trip' }, 'scenarios')).length, 1);
+
+    // U4: Author saves a `dynamic` ObjectSet and a `static` ObjectSet shared with `u-reader`!
+    const dynSet = await objectSets.save(await authorAccess(), model, {
+      requestId: 'u4-dyn',
+      name: 'Shared Dynamic Trips',
+      mode: 'dynamic',
+      set: { op: 'query', query: { type: 'EventTrip' } },
+      readers: ['u-reader'],
+    });
+    const staticSet = await objectSets.save(await authorAccess(), model, {
+      requestId: 'u4-static',
+      name: 'Shared Static Trips',
+      mode: 'static',
+      set: { op: 'query', query: { type: 'EventTrip' } },
+      readers: ['u-reader'],
+    });
+    const readerDynEval = await objectSets.evaluate(await readerAccess(), model, {
+      set: { op: 'saved', id: dynSet.id },
+      limit: 10,
+    });
+    assert.deepEqual(readerDynEval.items.map(i => i.ref.id), ['reader-trip'], 'dynamic saved ObjectSet evaluates over reader own scopes');
+    const readerStaticEval = await objectSets.evaluate(await readerAccess(), model, {
+      set: { op: 'saved', id: staticSet.id },
+      limit: 10,
+    });
+    assert.deepEqual(readerStaticEval.items, [], 'static saved ObjectSet never leaks author private refs or collides with reader private IDs');
+
+    // Revoking `readers` hides `reader-trip -> OntologyScenario` immediately!
+    await scenarios.share(await authorAccess(), model, scn.id, sharedScn.revision, []);
+    assert.equal((await readerGraph.follow({ type: 'EventTrip', id: 'reader-trip' }, 'scenarios')).length, 0);
+
+    // Expiry + `Scenarios.cleanup()` removes lazy `OntologyScenario` anchor rows and cascades links cleanly!
+    await db.query(`UPDATE ${db.schema}.scenarios SET expires_at = now() - interval '1 minute' WHERE id = $1`, [scn.id]);
+    await scenarios.cleanup();
+    assert.equal(
+      (await db.query<{ c: number }>(`SELECT count(*)::int AS c FROM ${db.schema}.objects WHERE type='OntologyScenario'`)).rows[0]!.c,
+      0,
+    );
+    assert.equal(
+      (await db.query<{ c: number }>(`SELECT count(*)::int AS c FROM ${db.schema}.links WHERE to_type='OntologyScenario'`)).rows[0]!.c,
+      0,
+    );
+  } finally {
+    await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`).catch(() => {});
+    await db.close();
   }
 });

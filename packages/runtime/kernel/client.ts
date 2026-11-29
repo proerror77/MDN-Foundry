@@ -423,7 +423,7 @@ async function versionOf(kernel: KernelClient, model: PublishedOntology, access:
      FROM (SELECT 1) AS one
      LEFT JOIN ${graph.db.schema}.scenarios s
        ON s.id = $2
-      AND (s.owner = $3 OR s.owner = ANY($1::text[]) OR ((s.readers ? $3 OR s.reviewers ? $3) AND (s.owner NOT LIKE 'org:%' OR s.owner = ANY($1::text[]))))
+      AND (s.owner = $3 OR s.owner = ANY($1::text[]))
      LEFT JOIN ${graph.db.schema}.scenario_sessions session ON session.id = s.session_id`,
     [scopes, model.scenario, actor],
     graph.client,
