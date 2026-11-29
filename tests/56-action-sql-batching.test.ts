@@ -493,7 +493,8 @@ test('complete_with_action with createBatch + linkBatch stays <= 30 SQL with ful
     });
     assert(!sequential.value.isError, sequential.value.content[0]?.text);
 
-    const batchedEpochs = batched.sql.filter(s => s.includes('security_epoch')).length;
+    const batchedStandaloneEpochs = batched.sql.filter(s => /^SELECT epoch::text AS epoch FROM /.test(s)).length;
+    const batchedTotalEpochs = batched.sql.filter(s => s.includes('security_epoch')).length;
     const batchedInsertObjects = batched.sql.filter(s => /INSERT INTO .*\.objects\b/i.test(s)).length;
     const batchedInsertLinks = batched.sql.filter(s => /INSERT INTO .*\.links\b/i.test(s)).length;
 
@@ -501,7 +502,8 @@ test('complete_with_action with createBatch + linkBatch stays <= 30 SQL with ful
     assert(batched.sql.length < sequential.sql.length, `Expected batched (${batched.sql.length}) < sequential (${sequential.sql.length})`);
     assert.equal(batchedInsertObjects, 1, 'Expected 1 batched INSERT into objects');
     assert.equal(batchedInsertLinks, 1, 'Expected 1 batched INSERT into links');
-    assert.equal(batchedEpochs, 4, `Expected exactly 4 security_epoch checks (entry, post-source, pre-commit, post-read), got ${batchedEpochs}`);
+    assert.equal(batchedStandaloneEpochs, 4, `Expected 4 standalone security_epoch queries (entry, post-source, pre-commit, post-read), got ${batchedStandaloneEpochs}`);
+    assert.equal(batchedTotalEpochs, 5, `Expected 5 total security_epoch checks (4 standalone + 1 piggybacked in prior-receipt lookup), got ${batchedTotalEpochs}`);
 
     // Verify full audit & journal tables for batchedReqId
     const editHistory = (await f.db.query<{ type: string; id: string; operation: string; xact: string; action: string }>(
@@ -818,6 +820,61 @@ test('Access refresh deduplication preserves zero-delay cross-process revocation
     });
     assert.equal(beforeDenied.isError, true);
     assert.equal(beforeDenied.structuredContent?.status, 403);
+    await restoreAllGrants();
+
+    // 1b. Cross-process revocation of read_source AFTER entry check (during requireActive / before prior-receipt lookup)
+    //     MUST reject BEFORE the external source handler ever runs!
+    const preSourceAccess = await Access.load(f.db, principal, undefined, [routeDocument.id]);
+    let sourceInvokedAfterRequireActive = false;
+    hooks.duringSource = async () => { sourceInvokedAfterRequireActive = true; };
+    const origQuery = f.db.query.bind(f.db);
+    let revokedDuringRequireActive = false;
+    f.db.query = (async (text: string, values?: unknown[], client?: any) => {
+      const res = await origQuery(text, values, client);
+      if (!revokedDuringRequireActive && /SELECT release FROM .*\.ontology\b/i.test(text)) {
+        revokedDuringRequireActive = true;
+        await externalDb.query(`DELETE FROM ${f.db.schema}.resource_grants WHERE subject=$1 AND permission='read_source'`, [owner]);
+      }
+      return res;
+    }) as typeof f.db.query;
+    try {
+      await assert.rejects(
+        f.runtime.actions.apply(preSourceAccess, f.model, 'PlanRouteBatched', { originName: 'Pre1', destName: 'Pre2', mode: 'driving' }, 'sec-during-require-active-' + randomUUID()),
+        PermissionDenied,
+      );
+    } finally {
+      f.db.query = origQuery;
+      hooks.duringSource = undefined;
+    }
+    assert.equal(revokedDuringRequireActive, true, 'Expected requireActive() query to trigger revocation');
+    assert.equal(sourceInvokedAfterRequireActive, false, 'External source handler must NEVER run when read_source is revoked during requireActive()');
+    await restoreAllGrants();
+
+    // Also test complete_with_action when read_source is revoked right before the prior-receipt lookup
+    let sourceInvokedAfterLoad = false;
+    hooks.duringSource = async () => { sourceInvokedAfterLoad = true; };
+    let revokedBeforePrior = false;
+    f.db.query = (async (text: string, values?: unknown[], client?: any) => {
+      if (!revokedBeforePrior && /LEFT JOIN .*\.actions a\b/i.test(text)) {
+        revokedBeforePrior = true;
+        await externalDb.query(`DELETE FROM ${f.db.schema}.resource_grants WHERE subject=$1 AND permission='read_source'`, [owner]);
+      }
+      return origQuery(text, values, client);
+    }) as typeof f.db.query;
+    try {
+      const preSourceMcp = await callMcpTool(baseUrl, token, 'complete_with_action', {
+        requestId: 'sec-before-prior-' + randomUUID(),
+        action: planBatchedAction('P1', 'P2'),
+        read: { function: 'readRouteObservation', resultParameter: 'observation', input: {} },
+      });
+      assert.equal(preSourceMcp.isError, true);
+      assert.equal(preSourceMcp.structuredContent?.status, 403);
+    } finally {
+      f.db.query = origQuery;
+      hooks.duringSource = undefined;
+    }
+    assert.equal(revokedBeforePrior, true, 'Expected prior-receipt lookup to trigger revocation');
+    assert.equal(sourceInvokedAfterLoad, false, 'External source handler must NEVER run when read_source is revoked before prior-receipt lookup');
     await restoreAllGrants();
 
     // 2. Cross-process revocation DURING external source Function -> rejected BEFORE commit (0 objects written)

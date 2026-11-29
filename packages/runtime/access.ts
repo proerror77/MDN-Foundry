@@ -280,6 +280,10 @@ export class Access {
   async refresh(client?: Sql, ontologies?: readonly string[]) {
     return this.refreshInternal(client, ontologies);
   }
+  /** Refreshes against a security_epoch just observed in an immediately preceding SQL statement (0 extra RTT on cache hit). */
+  async refreshAtEpoch(knownEpoch: string | undefined, client?: Sql, ontologies?: readonly string[]) {
+    return this.refreshInternal(client, ontologies, knownEpoch);
+  }
   private async refreshInternal(client?: Sql, ontologies?: readonly string[], knownEpoch?: string) {
     const { requiredOntologies, explicitScope } = this.resolveScope(ontologies);
     const scopeKey = explicitScope

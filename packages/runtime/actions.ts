@@ -418,20 +418,36 @@ export class Actions {
       return result;
     });
     if (!action.function) return commit();
-    const prior = await priorResult();
-    if (prior.rows[0]) {
-      if (prior.rows[0].digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
-      return commit();
-    }
     // Function preparation can perform authorized source reads. Check business
     // admission before invoking it, and recheck under the eventual write lock.
     const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
     if (checkedSubmission) {
+      const prior = await priorResult();
+      if (prior.rows[0]) {
+        if (prior.rows[0].digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
+        return commit();
+      }
       await transaction(async client => {
         if (!scenarioEvaluation) await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client);
         await this.checkInput(new Objects(this.db, model, access, client), actionName, input, signal, scenarioEvaluation);
       });
+    } else {
+      // Combine the prior-receipt lookup with security_epoch so a revocation committed during
+      // requireActive() or before this lookup is observed with zero intervening I/O before Functions.invoke().
+      const prior = (await this.db.query<{ digest: string | null; result: unknown; security_epoch: string | null }>(
+        `SELECT a.digest, a.result, (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch
+         FROM (VALUES (1)) AS _
+         LEFT JOIN ${this.db.schema}.${journal} a
+           ON a.owner=$1 AND a.request_id=$2${model.scenario ? ' AND a.scenario_id=$3' : ''}`,
+        [principal.owner, requestId, ...(model.scenario ? [model.scenario] : [])],
+        scenarioEvaluation?.client ?? this.db.pool,
+      )).rows[0];
+      if (prior?.digest != null) {
+        if (prior.digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
+        return commit();
+      }
+      await access.refreshAtEpoch(prior?.security_epoch ?? undefined, scenarioEvaluation?.client);
     }
     let staged: { result: ObjectRef; write: (objects: Objects) => Promise<void | ObjectRef> } | undefined;
     const result = await this.functions.invoke(model, action.function, input, {
