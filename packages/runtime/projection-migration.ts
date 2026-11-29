@@ -15,10 +15,31 @@ function resolve(sources: Source[], edits: EditState, config: ResolvedSourcePoli
 }
 
 /** Migrate the reconstructable source/edit layers, then verify they reproduce the prepared object. */
-export async function migrateProjectionState(db: Database, from: string, to: string, model: Ontology, transform: ProjectionTransform, client: Sql) {
-  const identities = (await db.query(`SELECT owner,type,id FROM ${db.schema}.objects WHERE projection=$1
-    UNION SELECT owner,type,id FROM ${db.schema}.source_values WHERE projection=$1
-    UNION SELECT owner,type,id FROM ${db.schema}.object_edits WHERE projection=$1`, [to], client)).rows;
+export async function migrateProjectionState(
+  db: Database,
+  from: string,
+  to: string,
+  model: Ontology,
+  transform: ProjectionTransform,
+  client: Sql,
+  affectedTypes?: ReadonlySet<string>,
+) {
+  if (affectedTypes && !affectedTypes.size) return;
+  const identities = affectedTypes
+    ? (await db.query(
+        `SELECT owner,type,id FROM ${db.schema}.objects WHERE projection=$1 AND type=ANY($2::text[])
+         UNION SELECT owner,type,id FROM ${db.schema}.source_values WHERE projection=$1 AND type=ANY($2::text[])
+         UNION SELECT owner,type,id FROM ${db.schema}.object_edits WHERE projection=$1 AND type=ANY($2::text[])`,
+        [to, [...affectedTypes]],
+        client,
+      )).rows
+    : (await db.query(
+        `SELECT owner,type,id FROM ${db.schema}.objects WHERE projection=$1
+         UNION SELECT owner,type,id FROM ${db.schema}.source_values WHERE projection=$1
+         UNION SELECT owner,type,id FROM ${db.schema}.object_edits WHERE projection=$1`,
+        [to],
+        client,
+      )).rows;
   for (const identity of identities) {
     const ref: ObjectRef = { type: identity.type, id: identity.id };
     const key = [to, identity.owner, ref.type, ref.id];

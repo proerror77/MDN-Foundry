@@ -592,6 +592,7 @@ export class Database {
       ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS prepared_from text;
       ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS source_fingerprint text;
       ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS projection_fingerprint text;
+      ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS affected_types jsonb;
       CREATE TABLE IF NOT EXISTS ${s}.resource_grants (subject text NOT NULL, resource text NOT NULL, permission text NOT NULL, PRIMARY KEY(subject,resource,permission));
       CREATE TABLE IF NOT EXISTS ${s}.property_security (ontology text NOT NULL, type text NOT NULL, property text NOT NULL, PRIMARY KEY(ontology,type,property));
       CREATE TABLE IF NOT EXISTS ${s}.objects (projection text NOT NULL, owner text NOT NULL, type text NOT NULL, id text NOT NULL, revision bigint NOT NULL DEFAULT 1, properties jsonb NOT NULL, PRIMARY KEY(projection,owner,type,id));
@@ -696,9 +697,10 @@ export class Database {
       CREATE TABLE IF NOT EXISTS ${s}.scenario_links (scenario_id uuid NOT NULL REFERENCES ${s}.scenarios(id), owner text NOT NULL,
         type text NOT NULL, from_type text NOT NULL, from_id text NOT NULL, to_type text NOT NULL, to_id text NOT NULL,
         single_from boolean NOT NULL, single_to boolean NOT NULL, base_present boolean NOT NULL, removed boolean NOT NULL,
-        properties jsonb, base_properties jsonb,
+        properties jsonb, base_properties jsonb, from_scope text, to_scope text,
         PRIMARY KEY(scenario_id,owner,type,from_type,from_id,to_type,to_id));
-      ALTER TABLE ${s}.scenario_links ADD COLUMN IF NOT EXISTS properties jsonb, ADD COLUMN IF NOT EXISTS base_properties jsonb;
+      ALTER TABLE ${s}.scenario_links ADD COLUMN IF NOT EXISTS properties jsonb, ADD COLUMN IF NOT EXISTS base_properties jsonb,
+        ADD COLUMN IF NOT EXISTS from_scope text, ADD COLUMN IF NOT EXISTS to_scope text;
       ALTER TABLE ${s}.scenarios ADD COLUMN IF NOT EXISTS created_by text;
       CREATE TABLE IF NOT EXISTS ${s}.scenario_actions (scenario_id uuid NOT NULL REFERENCES ${s}.scenarios(id), owner text NOT NULL,
         request_id text NOT NULL, digest text NOT NULL, action text NOT NULL, result jsonb NOT NULL, requirements jsonb NOT NULL,

@@ -545,7 +545,14 @@ export class Scenarios<Memory = unknown> {
           if (live) check(ref.type, live);
           if (proposed) check(ref.type, proposed);
         }
-        links.push({ type: String(item.type), from, to, removed: Boolean(item.removed), conflict: conflicts.has(linkKey(item)) });
+        links.push({
+          type: String(item.type),
+          from,
+          to,
+          removed: Boolean(item.removed),
+          ...(item.properties ? { properties: item.properties } : {}),
+          conflict: conflicts.has(linkKey(item)),
+        });
       }
       await author.refresh(client);
       await approver.refresh(client);
@@ -703,7 +710,8 @@ export class Scenarios<Memory = unknown> {
       (EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_objects d WHERE d.scenario_id=s.id AND d.owner=s.owner
         AND (d.properties IS DISTINCT FROM d.base_properties OR (d.properties IS NOT NULL AND jsonb_array_length(d.edited_fields)>0)))
        OR EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_links d WHERE d.scenario_id=s.id AND d.owner=s.owner
-        AND (NOT d.removed) IS DISTINCT FROM d.base_present)) AS has_changes
+        AND ((NOT d.removed) IS DISTINCT FROM d.base_present
+          OR (NOT d.removed AND d.base_present AND d.properties IS DISTINCT FROM d.base_properties)))) AS has_changes
       FROM ${this.db.schema}.scenarios s JOIN releases r ON r.digest=s.release
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=s.session_id
       WHERE s.owner=$2 AND ($3::uuid IS NULL OR s.id=$3) AND s.state='open' AND s.workflow_run_id IS NULL
@@ -874,8 +882,11 @@ export class Scenarios<Memory = unknown> {
   }
 
   private async changedLinks(owner: string, id: string, client: Sql) {
-    return (await this.db.query<LinkChange & {removed:boolean;base_present:boolean;scenario_id:string}>(`SELECT * FROM ${this.db.schema}.scenario_links
-      WHERE owner=$1 AND scenario_id=$2 AND (NOT removed) IS DISTINCT FROM base_present ORDER BY type,from_id,to_id`,
+    return (await this.db.query<LinkChange & {removed:boolean;base_present:boolean;properties:Properties|null;base_properties:Properties|null;scenario_id:string}>(`SELECT * FROM ${this.db.schema}.scenario_links
+      WHERE owner=$1 AND scenario_id=$2
+        AND ((NOT removed) IS DISTINCT FROM base_present
+          OR (NOT removed AND base_present AND properties IS DISTINCT FROM base_properties))
+      ORDER BY type,from_id,to_id`,
     [owner, id], client)).rows;
   }
 
@@ -929,7 +940,17 @@ export class Scenarios<Memory = unknown> {
           Object.fromEntries(fields.filter(field => Object.hasOwn(properties, field)).map(field => [field, properties[field]]));
         return [item.type, item.id, fields, values(item.base_properties), values(item.properties)];
       }),
-      links: links.map(item => [item.type, item.from_type, item.from_id, item.to_type, item.to_id, item.base_present, item.removed]),
+      links: links.map(item => [
+        item.type,
+        item.from_type,
+        item.from_id,
+        item.to_type,
+        item.to_id,
+        item.base_present,
+        item.removed,
+        item.base_properties ?? null,
+        item.properties ?? null,
+      ]),
     });
   }
   private async applyProposedEdit(prefix: Objects, edit: ScenarioMutation) {
@@ -1133,15 +1154,23 @@ export class Scenarios<Memory = unknown> {
         await requireEndpoint({type:item.from_type,id:item.from_id});
         await requireEndpoint({type:item.to_type,id:item.to_id});
         access.definition(model, 'link', item.type);
-        const present = readScopes.includes(owner)
-          ? (await this.db.query(`SELECT 1 FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,[model.projection,owner,item.type,item.from_type,item.from_id,item.to_type,item.to_id],client)).rowCount!>0
-          : item.base_present;
+        const liveLink = readScopes.includes(owner)
+          ? (await this.db.query<{ properties: Properties | null }>(
+              `SELECT properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+              [model.projection, owner, item.type, item.from_type, item.from_id, item.to_type, item.to_id],
+              client,
+            )).rows[0]
+          : undefined;
+        const present = readScopes.includes(owner) ? Boolean(liveLink) : item.base_present;
+        const propertyConflict = readScopes.includes(owner) && present && !item.removed
+          && digest(liveLink?.properties ?? null) !== digest(item.base_properties ?? null);
         links.push({
           type: item.type,
           from: { type: item.from_type, id: item.from_id },
           to: { type: item.to_type, id: item.to_id },
           removed: item.removed,
-          conflict: readScopes.includes(owner) ? (present!==item.base_present || await this.cardinalityConflict(model,owner,item,client)) : false,
+          ...(item.properties !== null ? { properties: item.properties } : {}),
+          conflict: readScopes.includes(owner) ? (present !== item.base_present || propertyConflict || await this.cardinalityConflict(model, owner, item, client)) : false,
         });
       }
       await access.refresh(client);
@@ -1285,7 +1314,12 @@ export class Scenarios<Memory = unknown> {
     });
   }
   /** Read occupied single-valued endpoints in sets and probe many-to-many edits by exact key. */
-  private async conflictingLinks(model: PublishedOntology, owner: string, changes: readonly (LinkChange & {removed:boolean;base_present:boolean})[], client: Sql) {
+  private async conflictingLinks(
+    model: PublishedOntology,
+    owner: string,
+    changes: readonly (LinkChange & { removed: boolean; base_present: boolean; base_properties?: Properties | null })[],
+    client: Sql,
+  ) {
     const conflicts = new Set<string>();
     if (!changes.length) return conflicts;
     const types = new Map<string,LinkChange[]>(), removals = new Set<string>();
@@ -1315,36 +1349,56 @@ export class Scenarios<Memory = unknown> {
       }
     }
     const queries: string[] = [];
-    const fields = 'type,from_type,from_id,to_type,to_id';
+    const fields = 'type,from_type,from_id,to_type,to_id,properties';
     if (predicates.length) queries.push(`SELECT ${fields} FROM ${this.db.schema}.links
       WHERE projection=$1 AND owner=$2 AND (${predicates.join(' OR ')})`);
-    if (exact.length) queries.push(`SELECT k.* FROM jsonb_to_recordset(${bind(JSON.stringify(exact))}::jsonb)
+    if (exact.length) queries.push(`SELECT k.type,k.from_type,k.from_id,k.to_type,k.to_id,hit.properties FROM jsonb_to_recordset(${bind(JSON.stringify(exact))}::jsonb)
       k(type text,from_type text,from_id text,to_type text,to_id text)
-      CROSS JOIN LATERAL (SELECT 1 FROM ${this.db.schema}.links l WHERE l.projection=$1 AND l.owner=$2
+      CROSS JOIN LATERAL (SELECT l.properties FROM ${this.db.schema}.links l WHERE l.projection=$1 AND l.owner=$2
         AND l.type=k.type AND l.from_type=k.from_type AND l.from_id=k.from_id AND l.to_type=k.to_type AND l.to_id=k.to_id LIMIT 1) hit`);
     if (!queries.length) return conflicts;
-    const live = await this.db.query<LinkChange>(queries.join(' UNION ALL '),values,client);
-    const present = new Set<string>(), occupiedFrom = new Set<string>(), occupiedTo = new Set<string>();
+    const live = await this.db.query<LinkChange & { properties: Properties | null }>(queries.join(' UNION ALL '),values,client);
+    const present = new Map<string, Properties | null>();
+    const occupiedFrom = new Map<string, Set<string>>();
+    const occupiedTo = new Map<string, Set<string>>();
     const endpoint = (edge: LinkChange, side: 'from' | 'to') => JSON.stringify([edge.type,edge[`${side}_type`],edge[`${side}_id`]]);
+    const markOccupied = (map: Map<string, Set<string>>, ep: string, key: string) => {
+      let set = map.get(ep);
+      if (!set) { set = new Set(); map.set(ep, set); }
+      set.add(key);
+    };
     for (const edge of live.rows) {
       const key = linkKey(edge);
-      present.add(key);
+      present.set(key, edge.properties ?? null);
       if (removals.has(key)) continue;
-      occupiedFrom.add(endpoint(edge,'from'));
-      occupiedTo.add(endpoint(edge,'to'));
+      markOccupied(occupiedFrom, endpoint(edge,'from'), key);
+      markOccupied(occupiedTo, endpoint(edge,'to'), key);
     }
+    const hasOther = (map: Map<string, Set<string>>, ep: string, key: string) => {
+      const set = map.get(ep);
+      if (!set) return false;
+      for (const existingKey of set) if (existingKey !== key) return true;
+      return false;
+    };
     for (const edge of changes) {
       const key = linkKey(edge), definition = model.links.get(edge.type);
-      if (present.has(key) !== edge.base_present || !edge.removed && (
-        definition?.from.cardinality === 'one' && occupiedFrom.has(endpoint(edge,'from')) ||
-        definition?.to.cardinality === 'one' && occupiedTo.has(endpoint(edge,'to')))) conflicts.add(key);
+      const isLive = present.has(key);
+      const propertyConflict = isLive && !edge.removed && digest(present.get(key) ?? null) !== digest(edge.base_properties ?? null);
+      if (isLive !== edge.base_present || propertyConflict || !edge.removed && (
+        definition?.from.cardinality === 'one' && hasOther(occupiedFrom, endpoint(edge,'from'), key) ||
+        definition?.to.cardinality === 'one' && hasOther(occupiedTo, endpoint(edge,'to'), key))) conflicts.add(key);
     }
     return conflicts;
   }
   private async linkConflict(model: PublishedOntology, owner: string, item: Record<string, any>, client: Sql) {
-    const present = (await this.db.query(`SELECT 1 FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
-      [model.projection, owner, item.type, item.from_type, item.from_id, item.to_type, item.to_id], client)).rowCount! > 0;
-    return present !== item.base_present || await this.cardinalityConflict(model, owner, item, client);
+    const row = (await this.db.query<{ properties: Properties | null }>(
+      `SELECT properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+      [model.projection, owner, item.type, item.from_type, item.from_id, item.to_type, item.to_id], client,
+    )).rows[0];
+    const present = Boolean(row);
+    if (present !== item.base_present) return true;
+    if (present && !item.removed && digest(row?.properties ?? null) !== digest(item.base_properties ?? null)) return true;
+    return this.cardinalityConflict(model, owner, item, client);
   }
   private async cardinalityConflict(model: PublishedOntology, owner: string, item: Record<string,any>, client: Sql): Promise<boolean> {
     if (item.removed) return false;
@@ -1404,7 +1458,8 @@ export class Scenarios<Memory = unknown> {
       EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_objects WHERE owner=$1 AND scenario_id=$2
         AND (properties IS DISTINCT FROM base_properties OR (properties IS NOT NULL AND jsonb_array_length(edited_fields)>0)) OFFSET 10000 LIMIT 1)
       OR EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_links WHERE owner=$1 AND scenario_id=$2
-        AND (NOT removed) IS DISTINCT FROM base_present OFFSET 10000 LIMIT 1) AS exceeded`,[owner,id],client);
+        AND ((NOT removed) IS DISTINCT FROM base_present
+          OR (NOT removed AND base_present AND properties IS DISTINCT FROM base_properties)) OFFSET 10000 LIMIT 1) AS exceeded`,[owner,id],client);
     if (size!.exceeded) throw new Conflict('Scenario merge exceeds 10000 object or link changes');
     let proposalTask: string | undefined;
     let validateWorkflow: ((candidate: Objects) => Promise<void>) | undefined;

@@ -86,16 +86,16 @@ function checkDependencies(session: Session) {
     requireTypeOrInterface(query.type);
     if (query.from) {
       requireObject(query.from.object.type);
+      if (query.from.as) requireTypeOrInterface(query.from.as);
       if (model.objects.has(query.from.object.type)) {
         let nav;
         try {
-          nav = model.navigation(query.from.object.type, query.from.link);
+          nav = model.navigation(query.from.object.type, query.from.link, query.from.as);
         } catch {
-          throw new InvalidInput(`Unknown link navigation ${query.from.object.type}.${query.from.link}`);
+          throw new InvalidInput(`Unknown link navigation ${query.from.as ?? query.from.object.type}.${query.from.link}`);
         }
         requireLink(nav.link);
       }
-      if (query.from.as) requireTypeOrInterface(query.from.as);
     }
     return candidateTypesFor(query.type);
   };
@@ -128,18 +128,18 @@ function checkDependencies(session: Session) {
       case 'traverse': {
         let current = await checkSet(expr.set);
         for (const hop of expr.path) {
+          if (hop.as) requireTypeOrInterface(hop.as);
           const next = new Set<string>();
           for (const sourceType of current) {
             if (!model.objects.has(sourceType)) continue;
             let nav: ReturnType<typeof model.navigation> | undefined;
-            try { nav = model.navigation(sourceType, hop.link); } catch { continue; }
+            try { nav = model.navigation(sourceType, hop.link, hop.as); } catch { continue; }
             requireLink(nav.link);
             requireTypeOrInterface(nav.target);
-            for (const targetType of candidateTypesFor(hop.as ?? nav.target)) {
+            for (const targetType of candidateTypesFor(nav.target)) {
               next.add(targetType);
             }
           }
-          if (hop.as) requireTypeOrInterface(hop.as);
           current = [...next];
         }
         return current;

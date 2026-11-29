@@ -20,6 +20,7 @@ import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { SemanticIndexer } from '../packages/runtime/semantic-indexer.js';
 import { SemanticSearch } from '../packages/runtime/semantic.js';
 import { TimeSeriesSync } from '../packages/runtime/time-series-sync.js';
 
@@ -594,6 +595,186 @@ test('In-place publish under active NOSUPERUSER NOBYPASSRLS Owner RLS (with owne
     ]);
   } finally {
     await cliRlsDb?.close();
+    await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`).catch(() => {});
+    if (/^[a-z0-9_]+$/.test(roleName)) {
+      await adminDb.query(`DROP ROLE IF EXISTS ${roleName}`).catch(() => {});
+    }
+    await adminDb.close();
+  }
+});
+
+test('Regression (PR #17 Finding 4): SemanticSearch.enableAutoIndex + SemanticIndexer.scanOne preserve actorOwner for Organization and Shared Catalog scopes under active Owner RLS', async () => {
+  const schema = 'eigos_semactor_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const roleName = 'eigos_semactor_role_' + randomUUID().replaceAll('-', '').slice(0, 10);
+  const adminDb = new Database(pgUrl, schema);
+  let rlsDb: Database | undefined;
+  try {
+    await adminDb.initialize();
+    const doc = buildCrossTrackDocument('1.0.0', false);
+    doc.objectTypes.push({
+      apiName: 'SharedGuide',
+      displayName: 'Shared Guide',
+      description: 'Shared catalog guide',
+      scope: 'shared',
+      primaryKey: 'id',
+      titleProperty: 'title',
+      interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        title: { description: 'Title', schema: { type: 'string' }, required: true },
+        body: { description: 'Body', schema: { type: 'string' }, required: true },
+      },
+    });
+    const runtime = makeRuntime(adminDb, doc);
+    await setGrants(adminDb, 'pub-actor', [
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: doc.id, permission: 'manage_definition' },
+    ]);
+    const adminMeta = new Metadata(adminDb, doc.id);
+    const model = await adminMeta.publish(doc, runtime, await Access.load(adminDb, { owner: 'pub-actor', scopes: [] }));
+
+    await setGrants(adminDb, 'pub-actor', [
+      ...businessGrants(model),
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: doc.id, permission: 'manage_definition' },
+    ]);
+    await setGrants(adminDb, 'org-editor', businessGrants(model));
+    await setGrants(adminDb, 'org-admin', businessGrants(model));
+
+    const orgs = new Organizations(adminDb);
+    await orgs.create(await Access.load(adminDb, { owner: 'org-admin', scopes: ['ontology:read', 'ontology:write'] }), {
+      id: 'acme',
+      displayName: 'Acme Semantic Org',
+    });
+    await orgs.setMember(await Access.load(adminDb, { owner: 'org-admin', scopes: ['ontology:read', 'ontology:write'] }), {
+      organizationId: 'acme',
+      memberOwner: 'org-editor',
+      role: 'editor',
+    });
+
+    const adminSemantic = new SemanticSearch(adminDb, runtime.functions);
+    const pubAccess = await Access.load(adminDb, { owner: 'pub-actor', scopes: ['ontology:read', 'ontology:write'] });
+    await adminSemantic.configure(pubAccess, model, {
+      name: 'orgHubNotes',
+      type: 'OrgHub',
+      property: 'notes',
+      embeddingFunction: 'embedText',
+      dimensions: 4,
+    });
+    await adminSemantic.configure(pubAccess, model, {
+      name: 'sharedGuideBody',
+      type: 'SharedGuide',
+      property: 'body',
+      embeddingFunction: 'embedText',
+      dimensions: 4,
+    });
+
+    await installOwnerIsolation(adminDb);
+    await adminDb.query(`CREATE ROLE ${roleName} LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+    await adminDb.query(`GRANT USAGE ON SCHEMA ${adminDb.schema} TO ${roleName}`);
+    await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO ${roleName}`);
+    await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO ${roleName}`);
+
+    const parsed = new URL(pgUrl);
+    const rlsUrl = `postgres://${roleName}:synthetic-only@${parsed.host}${parsed.pathname}`;
+    rlsDb = new Database(rlsUrl, schema, adminDb.runtimeId, undefined, true);
+    const rlsRuntime = makeRuntime(rlsDb, doc);
+    const rlsMeta = new Metadata(rlsDb, doc.id);
+    const rlsSemantic = new SemanticSearch(rlsDb, rlsRuntime.functions);
+    const indexer = new SemanticIndexer(rlsDb, rlsMeta, rlsRuntime.functions);
+
+    // 1. Seed initial OrgHub + SharedGuide objects, then enable auto-index via forOrganization() and forSharedCatalog() with backfill=true!
+    await rlsDb.withOwner('org-editor', async () => {
+      const editorAccess = (await Access.load(rlsDb!, { owner: 'org-editor', scopes: ['ontology:read', 'ontology:write'] })).forOrganization('acme');
+      await new Objects(rlsDb!, model, editorAccess).create(
+        { type: 'OrgHub', id: 'hub-1' },
+        { id: 'hub-1', name: 'Shibuya Hub', notes: 'Tokyo Shibuya hub notes' },
+      );
+      await rlsSemantic.enableAutoIndex(editorAccess, model, { name: 'orgHubNotes', backfill: true });
+    });
+
+    await rlsDb.withOwner('pub-actor', async () => {
+      const catAccess = (await Access.load(rlsDb!, { owner: 'pub-actor', scopes: ['ontology:read', 'ontology:write'] })).forSharedCatalog();
+      await new Objects(rlsDb!, model, catAccess).create(
+        { type: 'SharedGuide', id: 'guide-1' },
+        { id: 'guide-1', title: 'Tokyo Transit', body: 'Shibuya Tokyo transit guide' },
+      );
+      await rlsSemantic.enableAutoIndex(catAccess, model, { name: 'sharedGuideBody', backfill: true });
+    });
+
+    // Verify stored principals persisted `actorOwner`!
+    const storedCursors = (
+      await adminDb.query<{ owner: string; principal: { owner: string; actorOwner?: string }; state: string }>(
+        `SELECT owner, principal, state FROM ${adminDb.schema}.semantic_index_cursors ORDER BY owner`,
+      )
+    ).rows;
+    assert.equal(storedCursors.length, 2);
+    assert.equal(storedCursors[0]!.owner, 'org:acme');
+    assert.equal(storedCursors[0]!.principal.actorOwner, 'org-editor');
+    assert.equal(storedCursors[1]!.owner, 'shared:public');
+    assert.equal(storedCursors[1]!.principal.actorOwner, 'pub-actor');
+
+    // 2. Run SemanticIndexer.scanOne(true) for backfill on BOTH cursors under active Owner RLS!
+    assert.equal(await indexer.scanOne(true), true);
+    assert.equal(await indexer.scanOne(true), true);
+
+    // 3. Create incremental updates after backfill and advance both cursors via change_commits!
+    await rlsDb.withOwner('org-editor', async () => {
+      const editorAccess = (await Access.load(rlsDb!, { owner: 'org-editor', scopes: ['ontology:read', 'ontology:write'] })).forOrganization('acme');
+      await new Objects(rlsDb!, model, editorAccess).create(
+        { type: 'OrgHub', id: 'hub-2' },
+        { id: 'hub-2', name: 'Shinjuku Hub', notes: 'Tokyo station hub' },
+      );
+    });
+    await rlsDb.withOwner('pub-actor', async () => {
+      const catAccess = (await Access.load(rlsDb!, { owner: 'pub-actor', scopes: ['ontology:read', 'ontology:write'] })).forSharedCatalog();
+      await new Objects(rlsDb!, model, catAccess).create(
+        { type: 'SharedGuide', id: 'guide-2' },
+        { id: 'guide-2', title: 'Shibuya Dining', body: 'Shibuya ramen guide' },
+      );
+    });
+
+    assert.equal(await indexer.scanOne(true), true);
+    assert.equal(await indexer.scanOne(true), true);
+
+    // Both cursors must remain active with error=NULL and both searches must return both objects!
+    const afterCursors = (
+      await adminDb.query<{ owner: string; state: string; error: string | null }>(
+        `SELECT owner, state, error FROM ${adminDb.schema}.semantic_index_cursors ORDER BY owner`,
+      )
+    ).rows;
+    assert.deepEqual(afterCursors, [
+      { owner: 'org:acme', state: 'active', error: null },
+      { owner: 'shared:public', state: 'active', error: null },
+    ]);
+
+    await rlsDb.withOwner('org-editor', async () => {
+      const editorAccess = (await Access.load(rlsDb!, { owner: 'org-editor', scopes: ['ontology:read', 'ontology:write'] })).forOrganization('acme');
+      const orgHits = await rlsSemantic.search(editorAccess, model, { name: 'orgHubNotes', text: 'tokyo shibuya', limit: 10 });
+      assert.deepEqual(orgHits.items.map(i => i.object.ref.id).sort(), ['hub-1', 'hub-2']);
+    });
+    await rlsDb.withOwner('pub-actor', async () => {
+      const catAccess = (await Access.load(rlsDb!, { owner: 'pub-actor', scopes: ['ontology:read', 'ontology:write'] })).forSharedCatalog();
+      const catHits = await rlsSemantic.search(catAccess, model, { name: 'sharedGuideBody', text: 'tokyo shibuya', limit: 10 });
+      assert.deepEqual(catHits.items.map(i => i.object.ref.id).sort(), ['guide-1', 'guide-2']);
+    });
+
+    // 4. Revoking org-editor's membership must cause the org:acme cursor to transition cleanly to 'error' on next scan!
+    await orgs.removeMember(
+      await Access.load(adminDb, { owner: 'org-admin', scopes: ['ontology:read', 'ontology:write'] }),
+      { organizationId: 'acme', memberOwner: 'org-editor' },
+    );
+    await adminDb.query(`UPDATE ${adminDb.schema}.semantic_index_cursors SET last_scan=NULL WHERE owner='org:acme'`);
+    await indexer.scanOne(true);
+    const revokedRow = (
+      await adminDb.query<{ state: string; error: string | null }>(
+        `SELECT state, error FROM ${adminDb.schema}.semantic_index_cursors WHERE owner='org:acme'`,
+      )
+    ).rows[0]!;
+    assert.equal(revokedRow.state, 'error');
+    assert.ok(revokedRow.error && /no longer an active member|access to the indexed scope|permission/i.test(revokedRow.error));
+  } finally {
+    await rlsDb?.close();
     await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`).catch(() => {});
     if (/^[a-z0-9_]+$/.test(roleName)) {
       await adminDb.query(`DROP ROLE IF EXISTS ${roleName}`).catch(() => {});

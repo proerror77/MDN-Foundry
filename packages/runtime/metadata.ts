@@ -841,10 +841,13 @@ export class Metadata {
       const sourceFp = current?.projection
         ? await this.fingerprint(current.projection, client, model.document.id)
         : null;
+      const persistedAffectedTypes = options?.affectedTypes
+        ? [...new Set(options.affectedTypes)].sort()
+        : null;
 
       await targetDb.query(
-        `INSERT INTO ${targetDb.schema}.releases(digest,body,definition_digest,projection,runtime_id,bindings,state,prepared_from,source_fingerprint,transform_id,machinery_states)
-         VALUES($1,$2,$3,$4,$5,$6,'prepared',$7,$8,$9,$10)`,
+        `INSERT INTO ${targetDb.schema}.releases(digest,body,definition_digest,projection,runtime_id,bindings,state,prepared_from,source_fingerprint,transform_id,machinery_states,affected_types)
+         VALUES($1,$2,$3,$4,$5,$6,'prepared',$7,$8,$9,$10,$11)`,
         [
           release,
           model.document,
@@ -856,6 +859,7 @@ export class Metadata {
           sourceFp,
           transformId,
           machineryStateContract(model),
+          persistedAffectedTypes ? JSON.stringify(persistedAffectedTypes) : null,
         ],
         client,
       );
@@ -1510,6 +1514,10 @@ export class Metadata {
       const types = [...candidate.objects.keys()].filter(type => type !== 'OntologyScenario');
       const links = [...candidate.links.keys()];
       const watermarkState = this.syncWatermarks.get(release);
+      const persistedAffectedTypes = Array.isArray(stored.affected_types)
+        ? new Set<string>(stored.affected_types.filter((t: unknown): t is string => typeof t === 'string'))
+        : undefined;
+      const affectedTypes = watermarkState?.affectedTypes ?? persistedAffectedTypes;
       const currentWatermark = await this.currentCommitWatermark(targetDb, client);
 
       // Fast incremental delta path via `change_commits` when commits accrued since prepare/last catch-up.
@@ -1625,7 +1633,7 @@ export class Metadata {
               const projected = liveRows.map(row => {
                 const allowed = candidate.object(row.type).properties;
                 const shouldTransform =
-                  transform && (!watermarkState.affectedTypes || watermarkState.affectedTypes.has(row.type));
+                  transform && (!affectedTypes || affectedTypes.has(row.type));
                 const rawProps = shouldTransform
                   ? transform({ type: row.type, id: row.id }, structuredClone(row.properties))
                   : row.properties;
@@ -1685,8 +1693,8 @@ export class Metadata {
               client,
             );
             if (transform) {
-              const affectedDelta = watermarkState.affectedTypes
-                ? candidateDeltaObjects.filter(d => watermarkState.affectedTypes!.has(d.type))
+              const affectedDelta = affectedTypes
+                ? candidateDeltaObjects.filter(d => affectedTypes.has(d.type))
                 : candidateDeltaObjects;
               await migrateProjectionIdentities(
                 targetDb,
@@ -1786,7 +1794,7 @@ export class Metadata {
           [release, newSourceFp, newProjFp],
           client,
         );
-        this.syncWatermarks.set(release, { commitSeq: currentWatermark, affectedTypes: watermarkState.affectedTypes });
+        this.syncWatermarks.set(release, { commitSeq: currentWatermark, affectedTypes });
         return { release, projection: candidate.projection, objectsUpdated: updated, linksAdded };
       }
 
@@ -1806,7 +1814,6 @@ export class Metadata {
       );
       let cursor: string[] | null = null;
       let updated = 0;
-      const changedIdentities: { owner: string; type: string; id: string }[] = [];
       for (;;) {
         const rows: Record<string, any>[] = (
           await targetDb.query(
@@ -1820,11 +1827,14 @@ export class Metadata {
         ).rows;
         if (!rows.length) break;
         const projected = rows.map(row => {
-          changedIdentities.push({ owner: String(row.owner), type: String(row.type), id: String(row.id) });
           const allowed = candidate.object(row.type).properties;
-          const rawProps = transform
-            ? transform({ type: row.type, id: row.id }, structuredClone(row.properties))
+          const shouldTransform = Boolean(transform && (!affectedTypes || affectedTypes.has(String(row.type))));
+          const rawProps = shouldTransform
+            ? transform!({ type: row.type, id: row.id }, structuredClone(row.properties))
             : row.properties;
+          if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) {
+            throw new Conflict('Projection transformation must return object properties');
+          }
           return {
             ...row,
             properties: candidate.parseObject(
@@ -1946,11 +1956,15 @@ export class Metadata {
       }
       await copyEditState(targetDb, live.projection, candidate.projection, client, types);
       if (transform) {
-        if (changedIdentities.length && changedIdentities.length < 500) {
-          await migrateProjectionIdentities(targetDb, live.projection, candidate.projection, candidate, transform, changedIdentities, client);
-        } else {
-          await migrateProjectionState(targetDb, live.projection, candidate.projection, candidate, transform, client);
-        }
+        await migrateProjectionState(
+          targetDb,
+          live.projection,
+          candidate.projection,
+          candidate,
+          transform,
+          client,
+          affectedTypes,
+        );
       }
       await this.validateEditState(targetDb, candidate, candidate.projection, client);
       await copySemanticIndexes(targetDb, live.release, candidate, candidate, client);
@@ -1961,7 +1975,7 @@ export class Metadata {
         [release, await this.fingerprint(live.projection, client, candidate.document.id), await this.fingerprint(candidate.projection, client)],
         client,
       );
-      this.syncWatermarks.set(release, { commitSeq: currentWatermark, affectedTypes: watermarkState?.affectedTypes });
+      this.syncWatermarks.set(release, { commitSeq: currentWatermark, affectedTypes });
       return { release, projection: candidate.projection, objectsUpdated: updated, linksAdded };
     };
     return transaction ? synchronize(transaction) : targetDb.transaction(synchronize);

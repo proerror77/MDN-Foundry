@@ -846,10 +846,10 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
         let applied = positions.iter().map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1))).collect();
         tx.commit().await?;
         let links = req.links.clone();
-        let mut loaded_scopes = HashSet::new();
-        if rls_restricted {
-          loaded_scopes.insert("shared:public".to_string());
-        }
+        // Under active PostgreSQL RLS, `load()` runs without an `eigos.owner` actor context, so `rls_can_read_scope`
+        // rejects even `shared:public`. Leave `loaded_scopes` empty so `ensure_scopes_loaded()` lazily fetches every
+        // authorized scope (including `shared:public`) once a query supplies an actor context.
+        let loaded_scopes = HashSet::new();
         Ok::<_, PgOpError>(Snapshot {
           ctx,
           request: req,
@@ -876,6 +876,9 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
 /// Lazily loads any unloaded owner/organization scopes on demand when PostgreSQL Row-Level Security was active during
 /// initial `/load` (`snapshot.rls_restricted == true`), setting `eigos.owner = actor_owner` inside a read-only transaction.
 pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &[String]) -> Result<(), Failure> {
+  if actor_owner.is_empty() {
+    return Ok(());
+  }
   {
     let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
     if !current.rls_restricted || scopes.iter().all(|s| current.loaded_scopes.contains(s)) {

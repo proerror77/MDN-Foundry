@@ -413,10 +413,11 @@ pub async fn restore_from_dir_with_budget(
   }
 
   let applied: HashMap<String, i64> = manifest.positions.into_iter().map(|p| (p.owner, p.commit)).collect();
-  let mut loaded_scopes: HashSet<String> = applied.keys().cloned().collect();
-  if manifest.rls_restricted {
-    loaded_scopes.insert("shared:public".to_string());
-  }
+  let loaded_scopes: HashSet<String> = if manifest.rls_restricted {
+    HashSet::new()
+  } else {
+    applied.keys().cloned().collect()
+  };
   Ok(Some(Snapshot {
     ctx,
     request: Arc::new(request.clone()),

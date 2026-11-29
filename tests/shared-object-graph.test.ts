@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
-import { InvalidInput, NotFound, PermissionDenied } from '../packages/core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../packages/core/identity.js';
 import {
   decisionInterfaces,
   decisionOutcomeObservationInterface,
@@ -1123,6 +1123,79 @@ test('Collaborative Scenarios & shared ObjectSets avoid cross-owner write inject
     assert.deepEqual((await liveViewerGraph.readLinks({ type: 'Place', id: 'place-base' }, 'venues'))[0]!.properties, {
       distanceMeters: 800,
     });
+
+    // Regression (PR #17 Finding 2): property-only link edits on an ALREADY-PRESENT edge MUST appear in
+    // Scenario readLinks() overlay, inspect() deltas, and merge cleanly into live links (and flag conflicts on concurrent edits).
+    const propUpdateScn = await f.scenarios.create(await editor1.loadAccess(), f.model, {
+      requestId: 'org-scn-link-props-update',
+      organizationId: 'acme',
+      name: 'Acme Link Property Update Scenario',
+    });
+    const lpUpdateView = await f.scenarios.view((await editor1.loadAccess()).forOrganization('acme'), f.model, propUpdateScn.id);
+    await new Objects(f.db, lpUpdateView, (await editor1.loadAccess()).forOrganization('acme')).link({
+      type: 'PlaceVenues',
+      from: { type: 'Place', id: 'place-base' },
+      to: { type: 'Venue', id: 'venue-tokyo-station' },
+      properties: { distanceMeters: 1250 },
+    });
+    assert.deepEqual(
+      (await new Objects(f.db, lpUpdateView, await viewer1.loadAccess()).readLinks({ type: 'Place', id: 'place-base' }, 'venues'))[0]!
+        .properties,
+      { distanceMeters: 1250 },
+      'Scenario readLinks() overlay must reflect property-only edits on an already-present link',
+    );
+    const lpUpdateInspected = await f.scenarios.inspect(await editor1.loadAccess(), f.model, propUpdateScn.id);
+    assert.equal(lpUpdateInspected.links.length, 1, 'inspect() must include property-only link edits');
+    assert.equal(lpUpdateInspected.links[0]!.removed, false);
+    assert.equal(lpUpdateInspected.links[0]!.conflict, false);
+    assert.deepEqual(lpUpdateInspected.links[0]!.properties, { distanceMeters: 1250 });
+
+    await f.actions.apply(
+      (await editor1.loadAccess()).forOrganization('acme'),
+      f.model,
+      'MergeOrgScenario',
+      { scenario: propUpdateScn.id, revision: lpUpdateInspected.revision, anchor: { type: 'Place', id: 'place-base' } },
+      'merge-org-link-props-update',
+    );
+    assert.deepEqual(
+      (await liveViewerGraph.readLinks({ type: 'Place', id: 'place-base' }, 'venues'))[0]!.properties,
+      { distanceMeters: 1250 },
+      'Scenario merge must persist property-only edits on an already-present link',
+    );
+
+    // Concurrent live link property edit must trigger conflict on inspect() and reject merge.
+    const conflictPropScn = await f.scenarios.create(await editor1.loadAccess(), f.model, {
+      requestId: 'org-scn-link-props-conflict',
+      organizationId: 'acme',
+      name: 'Acme Link Property Conflict Scenario',
+    });
+    const lpConflictView = await f.scenarios.view((await editor1.loadAccess()).forOrganization('acme'), f.model, conflictPropScn.id);
+    await new Objects(f.db, lpConflictView, (await editor1.loadAccess()).forOrganization('acme')).link({
+      type: 'PlaceVenues',
+      from: { type: 'Place', id: 'place-base' },
+      to: { type: 'Venue', id: 'venue-tokyo-station' },
+      properties: { distanceMeters: 1500 },
+    });
+    // Concurrently update the live edge to 1400.
+    await new Objects(f.db, f.model, (await editor1.loadAccess()).forOrganization('acme')).link({
+      type: 'PlaceVenues',
+      from: { type: 'Place', id: 'place-base' },
+      to: { type: 'Venue', id: 'venue-tokyo-station' },
+      properties: { distanceMeters: 1400 },
+    });
+    const lpConflictInspected = await f.scenarios.inspect(await editor1.loadAccess(), f.model, conflictPropScn.id);
+    assert.equal(lpConflictInspected.conflicts, true, 'Concurrent live link property edit must be detected as a conflict');
+    assert.equal(lpConflictInspected.links[0]!.conflict, true);
+    await assert.rejects(
+      f.actions.apply(
+        (await editor1.loadAccess()).forOrganization('acme'),
+        f.model,
+        'MergeOrgScenario',
+        { scenario: conflictPropScn.id, revision: lpConflictInspected.revision, anchor: { type: 'Place', id: 'place-base' } },
+        'merge-org-link-props-conflict',
+      ),
+      Conflict,
+    );
   } finally {
     await f.close();
   }
@@ -1247,8 +1320,15 @@ test(
         /403/,
       );
 
+      // Regression (PR #17 Finding 1): Remove `shared:public` from `change_commits` before `rlsKernel.load()` to simulate
+      // a projection whose shared catalog rows were copied during publication (no commit replay can repair missing rows).
+      // Under active RLS without `eigos.owner`, `load()` cannot read `shared:public`, so it must leave `shared:public`
+      // unloaded and lazily fetch it on the first authorized actor query!
+      await f.db.query(`DELETE FROM ${f.db.schema}.change_commits WHERE owner = 'shared:public'`);
+
       const rlsLoad = await rlsKernel.load(isolatedDb, f.model, rlsUrl);
       assert.equal(rlsLoad.restored, false);
+      assert.equal(rlsLoad.objects, 0, 'Initial load under restrictive RLS without eigos.owner must not see rows');
 
       // 2. Verify live multi-scope queries, traversals, derived counts, and aggregations through `rlsKernel`!
       const shadowSets = new ObjectSets(isolatedDb, 10000, { mode: 'shadow', registry: { kernelFor: async () => rlsKernel } });
@@ -1258,6 +1338,16 @@ test(
       await isolatedDb.withOwner('rls-user-a', async () => {
         const aAccess = await loadIsoAccess('rls-user-a');
         const aGraph = new Objects(isolatedDb!, f.model, aAccess);
+        const kSharedVenues = await queryWithKernel(rlsKernel!, f.model, aAccess, aGraph, {
+          query: querySchema.parse({ type: 'Venue', limit: 10 }),
+          offset: 0,
+        });
+        assert(kSharedVenues, 'queryWithKernel must lazily load shared:public under restrictive RLS');
+        assert.deepEqual(
+          kSharedVenues.items.map(i => i.ref.id),
+          ['v-haneda'],
+          'shared:public baseline rows with zero change_commits must be lazily loaded on first actor query',
+        );
         const kEval = await evaluateWithKernel(rlsKernel!, f.model, aAccess, aGraph, {
           set: {
             op: 'traverse',
@@ -1915,5 +2005,108 @@ test('Regression U1-U5: repeated in-place prepare digests, OntologyScenario lazy
   } finally {
     await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`).catch(() => {});
     await db.close();
+  }
+});
+
+test('Regression (PR #343 Finding 6): followObjects, readLinks, query(from), and ObjectSets traverse honor stored from_scope/to_scope across duplicate org IDs', async () => {
+  const f = await createSharedFixture();
+  try {
+    const adminA = await f.grantUser('org-a-admin');
+    const adminZ = await f.grantUser('org-z-admin');
+    const alice = await f.grantUser('dup-alice');
+
+    await f.organizations.create(await adminA.loadAccess(), { id: 'org-a', displayName: 'Org A' });
+    await f.organizations.create(await adminZ.loadAccess(), { id: 'org-z', displayName: 'Org Z' });
+    // Initially alice only belongs to org-z.
+    await f.organizations.setMember(await adminZ.loadAccess(), {
+      organizationId: 'org-z',
+      memberOwner: 'dup-alice',
+      role: 'editor',
+    });
+
+    // Both org-a and org-z create a Place with the SAME ID (`place-shared-id`), with different names/cities.
+    await new Objects(f.db, f.model, (await adminA.loadAccess()).forOrganization('org-a')).create(
+      { type: 'Place', id: 'place-shared-id' },
+      { id: 'place-shared-id', name: 'Org A Place', city: 'Osaka', rating: 3 },
+    );
+    await new Objects(f.db, f.model, (await adminZ.loadAccess()).forOrganization('org-z')).create(
+      { type: 'Place', id: 'place-shared-id' },
+      { id: 'place-shared-id', name: 'Org Z Place', city: 'Tokyo', rating: 5 },
+    );
+
+    // Alice creates a private EventTrip and links it to org-z's Place (`to_scope = 'org:org-z'`).
+    const aliceInitialGraph = new Objects(f.db, f.model, await alice.loadAccess());
+    await aliceInitialGraph.create(
+      { type: 'EventTrip', id: 'trip-z' },
+      { id: 'trip-z', title: 'Trip to Org Z', budget: 500 },
+    );
+    await aliceInitialGraph.link({
+      type: 'TripPlaces',
+      from: { type: 'EventTrip', id: 'trip-z' },
+      to: { type: 'Place', id: 'place-shared-id' },
+    });
+
+    // Now alice ALSO joins org-a (`org:org-a` sorts BEFORE `org:org-z` in readableScopes!).
+    await f.organizations.setMember(await adminA.loadAccess(), {
+      organizationId: 'org-a',
+      memberOwner: 'dup-alice',
+      role: 'viewer',
+    });
+
+    const aliceAfterAccess = await alice.loadAccess();
+    assert.deepEqual(
+      aliceAfterAccess.readableScopes,
+      ['dup-alice', 'org:org-a', 'org:org-z', 'shared:public'],
+      'org:org-a must precede org:org-z in scope priority to exercise shadowing',
+    );
+    const aliceGraph = new Objects(f.db, f.model, aliceAfterAccess);
+
+    // 1. Objects.follow() must still return Org Z Place, NOT Org A Place!
+    const followed = await aliceGraph.follow({ type: 'EventTrip', id: 'trip-z' }, 'places');
+    assert.equal(followed.length, 1);
+    assert.equal(followed[0]!.properties.name, 'Org Z Place');
+    assert.equal(followed[0]!.properties.city, 'Tokyo');
+
+    // 2. Objects.readLinks() must return Org Z Place!
+    const links = await aliceGraph.readLinks({ type: 'EventTrip', id: 'trip-z' }, 'places');
+    assert.equal(links.length, 1);
+    assert.equal(links[0]!.target.properties.name, 'Org Z Place');
+
+    // 3. Objects.query({ from }) must return Org Z Place!
+    const queried = await aliceGraph.query(
+      querySchema.parse({
+        type: 'Place',
+        from: { object: { type: 'EventTrip', id: 'trip-z' }, link: 'places' },
+      }),
+    );
+    assert.equal(queried.items.length, 1);
+    assert.equal(queried.items[0]!.properties.name, 'Org Z Place');
+
+    // 4. ObjectSets traverse must return Org Z Place!
+    const evaluated = await f.objectSets.evaluate(aliceAfterAccess, f.model, {
+      set: {
+        op: 'traverse',
+        set: { op: 'query', query: { type: 'EventTrip', where: { id: 'trip-z' } } },
+        path: [{ link: 'places' }],
+      },
+      limit: 10,
+    });
+    assert.equal(evaluated.items.length, 1);
+    assert.equal(evaluated.items[0]!.properties.name, 'Org Z Place');
+
+    // 5. Inside an open Scenario, following the link must ALSO still return Org Z Place!
+    const scn = await f.scenarios.create(aliceAfterAccess, f.model, {
+      requestId: 'dup-org-scn',
+      name: 'Duplicate Org Scope Scenario',
+    });
+    const scnView = await f.scenarios.view(aliceAfterAccess, f.model, scn.id);
+    const scnFollowed = await new Objects(f.db, scnView, aliceAfterAccess).follow(
+      { type: 'EventTrip', id: 'trip-z' },
+      'places',
+    );
+    assert.equal(scnFollowed.length, 1);
+    assert.equal(scnFollowed[0]!.properties.name, 'Org Z Place');
+  } finally {
+    await f.close();
   }
 });

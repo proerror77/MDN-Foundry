@@ -191,6 +191,12 @@ export class Tasks {
         if (prior.input.paClient && prior.input.paClient !== principal.clientId) throw new Conflict('Request ID belongs to another PA');
         if (codeExecution) {
           if (prior.input.codeDigest !== codeExecution.digest) throw new Conflict('Request ID already used with different input');
+          if (prior.input.codeResult) {
+            const replayAccess = await Access.load(this.db, principal, client);
+            if (!await replayAccess.canReturn(prior.input.codeResult.requirements, client)) {
+              throw new PermissionDenied('Result permissions changed');
+            }
+          }
           return prior as Task;
         }
         if (prior.input.codeDigest !== undefined || (prior.event_digest ?? prior.input_digest) !== fingerprint) {

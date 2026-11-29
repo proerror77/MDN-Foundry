@@ -185,6 +185,12 @@ class Scope {
       this.typeScopes[type] = this.baseScopes.filter(scope => scope === SHARED_PUBLIC_SCOPE);
     }
   }
+  /** When an endpoint type can reside in multiple organization scopes, let PostgreSQL enforce stored link `from_scope`/`to_scope`. */
+  hasAmbiguousLinkEndpoint(type: string): boolean {
+    const objectScope = this.model.objects.get(type)?.scope;
+    if (objectScope === 'owner' || objectScope === 'shared') return false;
+    return this.baseScopes.filter(scope => scope.startsWith(ORG_SCOPE_PREFIX)).length > 1;
+  }
   private shouldHydrateClassified(type: string) {
     return this.protocol >= 3 && (this.hydrateClassified === true || this.hydrateClassified instanceof Set && this.hydrateClassified.has(type));
   }
@@ -736,6 +742,7 @@ export async function compileFollow(model: Ontology, access: Access, graph: Obje
   try {
     if (view !== ref.type) access.definition(model, 'interface', view);
     const navigation = model.navigation(ref.type, link, view);
+    if (scope.hasAmbiguousLinkEndpoint(ref.type) || scope.hasAmbiguousLinkEndpoint(navigation.target)) return undefined;
     if (scope.readable(ref.type, true) === undefined) return undefined;
     await graph.read(ref);
     access.read(model, navigation.target);
@@ -793,6 +800,7 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
       }
       if (!types.length) return empty();
       const navigation = model.navigation(q.from.object.type, q.from.link, q.from.as);
+      if (scope.hasAmbiguousLinkEndpoint(q.from.object.type) || scope.hasAmbiguousLinkEndpoint(navigation.target)) return undefined;
       if (q.from.as) access.definition(model, 'interface', q.from.as);
       const source = scope.readable(q.from.object.type);
       if (source === undefined) return undefined;
@@ -856,6 +864,7 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
         for (const source of types) {
           // A source type that does not implement the step's Interface fails in the reference, as it does here.
           const navigation = model.navigation(source, step.link, step.as);
+          if (scope.hasAmbiguousLinkEndpoint(source) || scope.hasAmbiguousLinkEndpoint(navigation.target)) return undefined;
           if (step.as) access.definition(model, 'interface', step.as);
           access.read(model, source);
           access.read(model, navigation.target);

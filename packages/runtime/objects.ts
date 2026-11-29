@@ -116,8 +116,8 @@ function multiScopeProcessLogTables(
         SELECT projection,owner,type,id,revision,properties FROM ${base.objects}
         UNION ALL SELECT projection,owner,type,id,revision,properties FROM process_log_rows
       ), process_view_links AS (
-        SELECT projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties FROM ${base.links}
-        UNION ALL SELECT projection,owner,link,type,id,"objectType",process_id,true,false,NULL::jsonb FROM process_log_rows
+        SELECT projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope FROM ${base.links}
+        UNION ALL SELECT projection,owner,link,type,id,"objectType",process_id,true,false,NULL::jsonb,NULL::text,NULL::text FROM process_log_rows
       ) `,
   };
 }
@@ -158,31 +158,28 @@ export function scopedViewTables(
       links: 'view_links',
       prefix: `WITH view_objects AS ${inlineView}(
         SELECT o.projection,o.owner,o.type,o.id,o.revision,o.properties
-        FROM (
-          SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
-            o.projection,o.owner,o.type,o.id,o.revision,o.properties
-          FROM ${db.schema}.objects o
-          WHERE o.projection=${projection} AND o.owner=ANY(${scopesParam}::text[])
-          ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position(${scopesParam}::text[], o.owner)
-        ) o
-        WHERE NOT EXISTS(
-          SELECT 1 FROM ${db.schema}.scenario_objects d
-          WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner} AND d.type=o.type AND d.id=o.id
-        )
+        FROM ${db.schema}.objects o
+        WHERE o.projection=${projection} AND o.owner=ANY(${scopesParam}::text[])
+          AND NOT EXISTS(
+            SELECT 1 FROM ${db.schema}.scenario_objects d
+            WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=o.owner AND d.type=o.type AND d.id=o.id
+          )
         UNION ALL
         SELECT ${projection}::text AS projection,d.owner,d.type,d.id,d.revision,d.properties
         FROM ${db.schema}.scenario_objects d
         WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner} AND d.properties IS NOT NULL
       ), link_deltas AS (
         SELECT d.* FROM ${db.schema}.scenario_links d
-        WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner} AND (NOT d.removed) IS DISTINCT FROM d.base_present
+        WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner}
+          AND ((NOT d.removed) IS DISTINCT FROM d.base_present
+            OR (NOT d.removed AND d.base_present AND d.properties IS DISTINCT FROM d.base_properties))
       ), view_links AS ${inlineView}(
-        SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to,l.properties
+        SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to,l.properties,l.from_scope,l.to_scope
         FROM ${db.schema}.links l
         WHERE l.projection=${projection} AND l.owner=ANY(${scopesParam}::text[])
           AND NOT EXISTS(
             SELECT 1 FROM link_deltas d
-            WHERE d.type=l.type AND (
+            WHERE d.owner=l.owner AND d.type=l.type AND (
               (d.from_type,d.from_id,d.to_type,d.to_id)=(l.from_type,l.from_id,l.to_type,l.to_id)
               OR (NOT d.removed AND (
                 (l.single_from AND (d.from_type,d.from_id)=(l.from_type,l.from_id))
@@ -191,7 +188,7 @@ export function scopedViewTables(
             )
           )
         UNION ALL
-        SELECT ${projection}::text AS projection,d.owner,d.type,d.from_type,d.from_id,d.to_type,d.to_id,d.single_from,d.single_to,d.properties
+        SELECT ${projection}::text AS projection,d.owner,d.type,d.from_type,d.from_id,d.to_type,d.to_id,d.single_from,d.single_to,d.properties,d.from_scope,d.to_scope
         FROM link_deltas d WHERE NOT d.removed
       ) `,
     },
@@ -238,6 +235,7 @@ export class Objects {
   static kernels: () => KernelUse = defaultKernelUse;
   private scopeRestriction?: readonly string[];
   private overriddenOwner?: string;
+  private lastReadOwner?: { type: string; id: string; owner: string };
   constructor(readonly db: Database, readonly model: PublishedOntology, readonly access: Access, readonly client: Sql = db.pool,
     readonly change?: {
       action?: string; requestId?: string; taskId?: string; inputDigest?: string; reviewedChangeDigest?: string;
@@ -388,7 +386,10 @@ export class Objects {
   private async storedWithOwner(input: ObjectRef): Promise<{ object: ObjectData; rowOwner: string }> {
     const ref = objectRefSchema.parse(input);
     const buffered = HotEditBuffer.for(this.client, this.model, this.owner, ref);
-    if (buffered) return { object: this.row({ ...ref, ...buffered.snapshot() }), rowOwner: this.owner };
+    if (buffered) {
+      this.lastReadOwner = { type: ref.type, id: ref.id, owner: this.owner };
+      return { object: this.row({ ...ref, ...buffered.snapshot() }), rowOwner: this.owner };
+    }
     if (processLogTarget(this.model, ref.type)) this.requireExclusive('process log read');
     const scopes = this.scopesForType(ref.type);
     if (!scopes.length) throw new NotFound('Object is unavailable');
@@ -407,7 +408,18 @@ export class Objects {
       this.client,
     );
     if (!rows.rows[0]) throw new NotFound('Object is unavailable');
-    return { object: this.row(rows.rows[0]), rowOwner: String(rows.rows[0].owner) };
+    const rowOwner = String(rows.rows[0].owner);
+    this.lastReadOwner = { type: ref.type, id: ref.id, owner: rowOwner };
+    return { object: this.row(rows.rows[0]), rowOwner };
+  }
+  private async sourceOwnerFor(ref: ObjectRef): Promise<string | undefined> {
+    if (ref.type === scenarioMetadataType) return undefined;
+    if (this.lastReadOwner && this.lastReadOwner.type === ref.type && this.lastReadOwner.id === ref.id) {
+      return this.lastReadOwner.owner;
+    }
+    const scopes = this.scopesForType(ref.type);
+    if (scopes.length === 1) return scopes[0];
+    return (await this.storedWithOwner(ref)).rowOwner;
   }
   private async stored(input: ObjectRef): Promise<ObjectData> {
     return (await this.storedWithOwner(input)).object;
@@ -602,10 +614,10 @@ export class Objects {
     const policy = this.access.rowSql(this.model, target, values, 'o.properties');
     const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C")
         l.${from}_id AS source_id,o.type,o.id,o.revision,o.properties
-      FROM ${tables.links} l JOIN ${tables.objects} o ON o.projection=l.projection AND o.type=l.${to}_type AND o.id=l.${to}_id
+      FROM ${tables.links} l JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.type=l.${to}_type AND o.id=l.${to}_id
       WHERE l.owner=ANY($1::text[]) AND o.owner=ANY(${targetScopesParam}::text[]) AND l.projection=$2 AND l.type=${bind(nav.link)} AND l.${from}_type=${bind(sourceType)}
         AND l.${from}_id=ANY(${bind(ids)}::text[]) AND o.type=${bind(target)} AND ${policy}
-      ORDER BY l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C", array_position(${targetScopesParam}::text[], o.owner) LIMIT ${bind(limit + 1)}`, values, this.client);
+      ORDER BY l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT ${bind(limit + 1)}`, values, this.client);
     if (rows.length > limit) return undefined;
     const records = rows.map(row => ({ source: String(row.source_id), object: this.row(row) }));
     await this.linkedSecurityReads(records.map(record => record.object));
@@ -888,9 +900,12 @@ export class Objects {
     if (!this.access.canSeeModelData(viewLabel)) return undefined;
     this.access.observeClassification(viewLabel);
     const navigation = args.from && this.model.navigation(args.from.object.type, args.from.link, args.from.as);
+    let sourceOwner: string | undefined;
     if (args.from && navigation) {
       if (args.from.as) this.access.definition(this.model, 'interface', args.from.as);
+      this.lastReadOwner = undefined;
       await this.readStored(args.from.object);
+      sourceOwner = await this.sourceOwnerFor(args.from.object);
       this.access.read(this.model, navigation.target);
       this.access.definition(this.model, 'link', navigation.link);
       const label = this.model.links.get(navigation.link)?.classification;
@@ -912,7 +927,7 @@ export class Objects {
       return `(o.type=${bind(type)} AND ${scopeCheck}${this.access.rowSql(this.model, type, values, 'o.properties')})`;
     });
     const clauses = ['o.owner=ANY($1::text[])', 'o.type=ANY($2::text[])', 'o.projection=$3', '(' + policies.join(' OR ') + ')'];
-    if (scopes.length > 1 && !this.model.scenario) {
+    if (scopes.length > 1 && !(args.from && navigation)) {
       clauses.push(`(o.owner=${bind(scopes[0]!)} OR NOT EXISTS (
         SELECT 1 FROM ${tables.objects} shadow
         WHERE shadow.projection=o.projection AND shadow.type=o.type AND shadow.id=o.id
@@ -922,9 +937,10 @@ export class Objects {
     if (among) clauses.push(`o.id=ANY(${bind([...among])}::text[])`);
     if (args.from && navigation) {
       const source = navigation.forward ? 'from' : 'to', target = navigation.forward ? 'to' : 'from';
+      const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${source}_scope, l.owner)=${bind(sourceOwner)}` : '';
       clauses.push(`EXISTS(SELECT 1 FROM ${tables.links} l WHERE l.projection=o.projection AND l.owner=ANY(${bind(linkScopes)}::text[])
-        AND l.type=${bind(navigation.link)} AND l.${source}_type=${bind(args.from.object.type)} AND l.${source}_id=${bind(args.from.object.id)}
-        AND l.${target}_type=o.type AND l.${target}_id=o.id)`);
+        AND l.type=${bind(navigation.link)} AND l.${source}_type=${bind(args.from.object.type)} AND l.${source}_id=${bind(args.from.object.id)}${sourceScopeClause}
+        AND l.${target}_type=o.type AND l.${target}_id=o.id AND COALESCE(l.${target}_scope, l.owner)=o.owner)`);
     }
     const property = this.storedFields(types, values, args.type);
     // Add an indexable necessary condition only for readable, unmarked scalar cells.
@@ -1073,10 +1089,10 @@ export class Objects {
     let relation = tables.objects;
     let filter = 'WHERE ' + clauses.join(' AND ');
     if (hops.length) {
-      const columns = 'o.type,o.id,o.revision,o.properties';
+      const columns = 'o.owner,o.type,o.id,o.revision,o.properties';
       relation = 'object_set_seed';
       const linkScopesParam = bind(this.effectiveReadScopes);
-      const steps = [`${relation} AS (SELECT o.id FROM ${tables.objects} o ${filter})`];
+      const steps = [`${relation} AS (SELECT o.owner, o.id FROM ${tables.objects} o ${filter})`];
       let sourceType = start;
       for (const [index, { navigation: nav, as }] of hops.entries()) {
         if (as) this.access.definition(this.model, 'interface', as, true);
@@ -1090,10 +1106,11 @@ export class Objects {
         const from = nav.forward ? 'from' : 'to', to = nav.forward ? 'to' : 'from';
         const name = 'object_set_hop_' + index, keys = 'object_set_targets_' + index;
         steps.push(`${keys} AS MATERIALIZED (
-          SELECT DISTINCT l.${to}_id AS id FROM ${tables.links} l JOIN ${relation} frontier ON frontier.id=l.${from}_id
+          SELECT DISTINCT COALESCE(l.${to}_scope, l.owner) AS owner, l.${to}_id AS id
+          FROM ${tables.links} l JOIN ${relation} frontier ON frontier.id=l.${from}_id AND frontier.owner=COALESCE(l.${from}_scope, l.owner)
           WHERE l.owner=ANY(${linkScopesParam}::text[]) AND l.projection=$3 AND l.type=${relationship} AND l.${from}_type=${source} AND l.${to}_type=${target}
         )`, `${name} AS (
-          SELECT DISTINCT ON (o.id COLLATE "C") ${columns} FROM ${tables.objects} o JOIN ${keys} target ON target.id=o.id
+          SELECT DISTINCT ON (o.id COLLATE "C") ${columns} FROM ${tables.objects} o JOIN ${keys} target ON target.id=o.id AND target.owner=o.owner
           WHERE o.owner=ANY(${hopScopesParam}::text[]) AND o.projection=$3 AND o.type=${target} AND ${policy}
           ORDER BY o.id COLLATE "C", array_position(${hopScopesParam}::text[], o.owner)
         )`);
@@ -1194,11 +1211,11 @@ export class Objects {
     const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C") o.type,o.id,o.revision,o.properties
       FROM ${tables.links} l
-      JOIN ${tables.objects} s ON s.projection=l.projection AND s.owner=ANY($8::text[]) AND (s.type,s.id)=(l.${from}_type,l.${from}_id)
-      JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=ANY($9::text[]) AND (o.type,o.id)=(l.${to}_type,l.${to}_id)
+      JOIN ${tables.objects} s ON s.projection=l.projection AND s.owner=COALESCE(l.${from}_scope, l.owner) AND s.owner=ANY($8::text[]) AND (s.type,s.id)=(l.${from}_type,l.${from}_id)
+      JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.owner=ANY($9::text[]) AND (o.type,o.id)=(l.${to}_type,l.${to}_id)
       WHERE l.owner=ANY($1::text[]) AND l.projection=$2 AND l.type=$5 AND l.${from}_type=$3 AND l.${from}_id=ANY($4::text[])
         AND s.type=$3 AND ${sourcePolicy} AND o.type=$6 AND ${targetPolicy}
-      ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($9::text[], o.owner) LIMIT $7`, values, this.client);
+      ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT $7`, values, this.client);
     if (result.rows.length > maximum) throw new Conflict(explicitFrontier ? 'Traversal exceeds the selected frontier limit' : 'Object set exceeds the complete evaluation limit');
     const records = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(records);
@@ -1225,12 +1242,14 @@ export class Objects {
     }
     const from = nav.forward ? 'from' : 'to', to = nav.forward ? 'to' : 'from';
     const linkScopes = this.effectiveReadScopes;
-    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targets.map(t => t.ref.id)];
+    const sourceOwner = await this.sourceOwnerFor(ref);
+    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targets.map(t => t.ref.id), ...(sourceOwner ? [sourceOwner] : [])];
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
     const { rows } = await this.db.readQuery<{ target_id: string; properties: Record<string, unknown> | null }>(
       `${tables.prefix}SELECT DISTINCT ON (l.${to}_id COLLATE "C") l.${to}_id AS target_id, l.properties
        FROM ${tables.links} l
-       WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4
+       WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause}
          AND l.projection=$5 AND l.${to}_id=ANY($6::text[])
        ORDER BY l.${to}_id COLLATE "C", array_position($1::text[], l.owner)`,
       values,
@@ -1295,10 +1314,12 @@ export class Objects {
     const from = nav.forward ? 'from' : 'to';
     const to = nav.forward ? 'to' : 'from';
     const linkScopes = this.effectiveReadScopes;
-    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection];
+    const sourceOwner = await this.sourceOwnerFor(ref);
+    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, ...(sourceOwner ? [sourceOwner] : [])];
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
-    const count = await this.db.readQuery<{ count: string }>(`${tables.prefix}SELECT count(DISTINCT (l.${to}_type, l.${to}_id))::text AS count
-      FROM ${tables.links} l WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4 AND l.projection=$5`,
+    const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$6` : '';
+    const count = await this.db.readQuery<{ count: string }>(`${tables.prefix}SELECT count(DISTINCT (COALESCE(l.${to}_scope, l.owner), l.${to}_type, l.${to}_id))::text AS count
+      FROM ${tables.links} l WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause} AND l.projection=$5`,
     values, this.client);
     return { items, complete: Number(count.rows[0]?.count) === items.length };
   }
@@ -1317,6 +1338,7 @@ export class Objects {
       if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
       this.access.adoptReads(access);return result;
     }
+    this.lastReadOwner = undefined;
     await this.read(ref); this.access.read(this.model, nav.target); this.access.definition(this.model, 'link', nav.link);
     await this.lockRelationshipTargets(ref, link, view);
     const label = this.model.links.get(nav.link)?.classification;
@@ -1349,14 +1371,16 @@ export class Objects {
     }
     const targetScopes = this.scopesForType(nav.target);
     if (!targetScopes.length) return [];
-    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes];
+    const sourceOwner = await this.sourceOwnerFor(ref);
+    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes, ...(sourceOwner ? [sourceOwner] : [])];
     const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
     const limit = values.push(maximum + 1);
+    const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties FROM ${tables.links} l
-      JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=ANY($6::text[]) AND o.type=l.${to}_type AND o.id=l.${to}_id
-      WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4 AND l.projection=$5 AND ${policy}
-      ORDER BY o.id COLLATE "C", array_position($6::text[], o.owner) LIMIT $${limit}`, values, this.client);
+      JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.owner=ANY($6::text[]) AND o.type=l.${to}_type AND o.id=l.${to}_id
+      WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause} AND l.projection=$5 AND ${policy}
+      ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT $${limit}`, values, this.client);
     if (result.rows.length > maximum) throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
     await this.linkedSecurityReads(result.rows.map(row=>this.row(row)));
     const evaluator=new DerivedProperties(this), targets=result.rows.map(row=>this.visible(this.row(row)));
@@ -1872,15 +1896,16 @@ export class Objects {
             ) AS conflicting`, values, this.client);
             if (conflict?.conflicting) throw new Conflict('Link cardinality exceeded');
           }
-          await stageLink(this.db, this.model, linkOwner, edge, false, this.client, this.change?.scenarioEdits);
-          if (row.properties !== null) {
-            await this.db.query(
-              `UPDATE ${this.db.schema}.scenario_links SET properties=$1
-               WHERE scenario_id=$2 AND owner=$3 AND type=$4 AND from_type=$5 AND from_id=$6 AND to_type=$7 AND to_id=$8`,
-              [row.properties, this.model.scenario, linkOwner, row.type, row.from_type, row.from_id, row.to_type, row.to_id],
-              this.client,
-            );
-          }
+          await stageLink(
+            this.db,
+            this.model,
+            linkOwner,
+            edge,
+            false,
+            this.client,
+            this.change?.scenarioEdits,
+            { fromScope: row.from_scope, toScope: row.to_scope },
+          );
         }
       }
       return;
@@ -1912,10 +1937,10 @@ export class Objects {
             SELECT $1,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope,$3 FROM jsonb_to_recordset($2::jsonb)
             AS input(type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean,properties jsonb,from_scope text,to_scope text)
             ON CONFLICT(projection,owner,type,from_type,from_id,to_type,to_id) DO UPDATE
-              SET properties=COALESCE(excluded.properties, ${this.db.schema}.links.properties),
+              SET properties=${scenarioMerge ? 'excluded.properties' : `COALESCE(excluded.properties, ${this.db.schema}.links.properties)`},
                   from_scope=excluded.from_scope,
                   to_scope=excluded.to_scope
-              WHERE ${this.db.schema}.links.properties IS DISTINCT FROM COALESCE(excluded.properties, ${this.db.schema}.links.properties)
+              WHERE ${this.db.schema}.links.properties IS DISTINCT FROM ${scenarioMerge ? 'excluded.properties' : `COALESCE(excluded.properties, ${this.db.schema}.links.properties)`}
                  OR ${this.db.schema}.links.from_scope IS DISTINCT FROM excluded.from_scope
                  OR ${this.db.schema}.links.to_scope IS DISTINCT FROM excluded.to_scope
             RETURNING type,from_type,from_id,to_type,to_id
@@ -1975,7 +2000,12 @@ export class Objects {
     await this.prepareWrite(linkOwner);
     await this.lockObjects([edge.from, edge.to], 'exclusive', linkOwner);
     this.db.recordTouchedScope(this.client, linkOwner);
-    if (this.model.scenario) return stageLink(this.db, this.model, linkOwner, edge, true, this.client, this.change?.scenarioEdits);
+    if (this.model.scenario) {
+      return stageLink(this.db, this.model, linkOwner, edge, true, this.client, this.change?.scenarioEdits, {
+        fromScope: fromScope === linkOwner ? null : fromScope,
+        toScope: toScope === linkOwner ? null : toScope,
+      });
+    }
     const scopedGraph = this.scopeGraph(linkOwner);
     const values: unknown[] = [this.model.projection, linkOwner, edge.type, edge.from.type, edge.from.id, edge.to.type, edge.to.id];
     await this.db.query(`WITH removed AS (DELETE FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7

@@ -1337,3 +1337,89 @@ test('7. semanticFingerprint streams keyset pages without string_agg and Semanti
     await env.close();
   }
 });
+
+test('Regression (PR #17 Finding 3): fallback catchUp() preserves affectedTypes when >=500 rows differ and across process restarts', async () => {
+  const env = await createTestEnv('FallbackAffectedTypes');
+  try {
+    const v1Doc = buildBaseDoc('FallbackAffectedTypes');
+    const runtime1 = env.makeRuntime(v1Doc);
+    const v1 = await env.metadata.publish(v1Doc, runtime1, env.publisher);
+    await setGrants(env.db, userPrincipal.owner, businessGrants(v1, true));
+    const access1 = await Access.load(env.db, userPrincipal);
+    const graph1 = new Objects(env.db, v1, access1);
+
+    // Seed 505 RideBooking objects (triggering >= 500 differing transformed rows in fallback catchUp)
+    // plus 5 Passenger objects with explicit source_values baselines that MUST NOT be passed to transform!
+    const bookings = Array.from({ length: 505 }, (_, i) => ({
+      ref: { type: 'RideBooking', id: `rb-bulk-${String(i).padStart(4, '0')}` },
+      properties: { id: `rb-bulk-${String(i).padStart(4, '0')}`, summary: `Ride ${i}`, status: 'requested', fareText: String(10 + (i % 50)) },
+    }));
+    await graph1.createBatch(bookings);
+    for (let i = 1; i <= 5; i++) {
+      await graph1.create({ type: 'Passenger', id: `p-untouched-${i}` }, { id: `p-untouched-${i}`, name: `Passenger ${i}` });
+      await env.db.query(
+        `INSERT INTO ${env.db.schema}.source_values(projection,owner,type,id,source,properties,observed_at)
+         VALUES($1,$2,'Passenger',$3,'PassengerFeed',$4::jsonb,now())
+         ON CONFLICT(projection,owner,type,id,source) DO UPDATE SET properties=excluded.properties`,
+        [v1.projection, userPrincipal.owner, `p-untouched-${i}`, JSON.stringify({ id: `p-untouched-${i}`, name: `Passenger ${i}` })],
+      );
+    }
+
+    const v2Doc = buildBaseDoc('FallbackAffectedTypes');
+    v2Doc.version = '2.0.0';
+    const rbType = v2Doc.objectTypes.find(t => t.apiName === 'RideBooking')!;
+    delete rbType.properties.fareText;
+    rbType.properties.fareCents = { description: 'Fare in cents', schema: { type: 'integer' }, required: true };
+
+    const runtime2 = env.makeRuntime(v2Doc);
+    let transformInvocations = 0;
+    const strictTransform = (ref: { type: string; id: string }, props: Record<string, unknown>) => {
+      if (ref.type !== 'RideBooking') {
+        throw new Error(`Transform MUST NOT be invoked on unaffected type ${ref.type}:${ref.id}`);
+      }
+      transformInvocations++;
+      const { fareText, ...rest } = props;
+      return { ...rest, fareCents: Math.round(Number(fareText ?? 0) * 100) };
+    };
+
+    const v2Prepared = await env.metadata.prepare(v2Doc, runtime2, env.publisher, strictTransform, undefined, {
+      affectedTypes: ['RideBooking'],
+    });
+    assert.ok(transformInvocations >= 505, 'Initial prepare should transform RideBooking objects and edit state (never Passenger)');
+
+    // Verify `affected_types` was persisted on the `releases` row!
+    const storedAffected = (
+      await env.db.query<{ affected_types: string[] | null }>(
+        `SELECT affected_types FROM ${env.db.schema}.releases WHERE digest=$1`,
+        [v2Prepared.release],
+      )
+    ).rows[0]!.affected_types;
+    assert.deepEqual(storedAffected, ['RideBooking']);
+
+    // 1. Call catchUp() with NO new commits (forces fallback keyset diff path with 505 >= 500 differing RideBooking rows).
+    await env.metadata.catchUp(v2Prepared.release, runtime2, env.publisher);
+
+    // 2. Simulate a process restart (fresh Metadata instance with empty syncWatermarks map) AND mutate an untouched Passenger + a RideBooking!
+    await graph1.edit({ type: 'Passenger', id: 'p-untouched-1' }, 1, { name: 'Passenger 1 Live Edit' });
+    await graph1.edit({ type: 'RideBooking', id: 'rb-bulk-0000' }, 1, { fareText: '77' });
+
+    const restartedMetadata = new Metadata(env.db, 'FallbackAffectedTypes');
+    await restartedMetadata.catchUp(v2Prepared.release, runtime2, env.publisher, undefined, undefined, strictTransform);
+
+    // Activate and verify both transformed RideBooking and untouched Passenger (including Passenger's source_values)!
+    const v2 = await restartedMetadata.activate(v2Prepared.release, runtime2, env.publisher);
+    await setGrants(env.db, userPrincipal.owner, businessGrants(v2, true));
+    const graph2 = new Objects(env.db, v2, await Access.load(env.db, userPrincipal));
+    assert.equal((await graph2.read({ type: 'RideBooking', id: 'rb-bulk-0000' })).properties.fareCents, 7700);
+    assert.equal((await graph2.read({ type: 'Passenger', id: 'p-untouched-1' })).properties.name, 'Passenger 1 Live Edit');
+    const paxSource = (
+      await env.db.query<{ properties: { name: string } }>(
+        `SELECT properties FROM ${env.db.schema}.source_values WHERE projection=$1 AND type='Passenger' AND id='p-untouched-1'`,
+        [v2.projection],
+      )
+    ).rows[0];
+    assert.equal(paxSource?.properties.name, 'Passenger 1', 'Unaffected Passenger source_values must remain intact');
+  } finally {
+    await env.close();
+  }
+});

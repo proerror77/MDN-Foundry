@@ -15,10 +15,12 @@ import { isTransientError } from './effects.js';
 import type { Functions } from './functions.js';
 import { Metadata } from './metadata.js';
 import { Objects } from './objects.js';
+import { isPrivateOwner, isSharedScopeOwner } from './organizations.js';
 import { SemanticSearch } from './semantic.js';
 
 const storedPrincipal = z.object({
   owner: z.string(),
+  actorOwner: z.string().min(1).optional(),
   scopes: z.array(z.string()),
   memberAccess: z.literal(true).optional(),
   clientId: z.string().optional(),
@@ -109,17 +111,46 @@ export class SemanticIndexer {
     if (!claimed) return false;
 
     const { ontology, release, name, owner } = claimed;
-    const principal = storedPrincipal.parse(claimed.principal);
+    const parsedPrincipal = storedPrincipal.safeParse(claimed.principal);
+    if (!parsedPrincipal.success || parsedPrincipal.data.owner !== owner) {
+      await this.db.query(
+        `UPDATE ${s}.semantic_index_cursors SET state='error', error=$5, updated_at=now()
+         WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND state='active'`,
+        [ontology, release, name, owner, 'Stored semantic index principal is invalid'],
+      );
+      return false;
+    }
+    const principal = parsedPrincipal.data;
+    const sharedScope = isSharedScopeOwner(owner) || owner.startsWith('shared:');
+    const actorOwner = sharedScope ? principal.actorOwner : (principal.actorOwner ?? owner);
+    if (
+      !actorOwner ||
+      !isPrivateOwner(actorOwner) ||
+      (!sharedScope && actorOwner !== owner)
+    ) {
+      const message = sharedScope
+        ? 'Shared scope execution requires a verified member actor identity'
+        : 'Private principal cannot impersonate another actor';
+      await this.db.query(
+        `UPDATE ${s}.semantic_index_cursors SET state='error', error=$5, updated_at=now()
+         WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND state='active'`,
+        [ontology, release, name, owner, message],
+      );
+      return false;
+    }
     let progressed = false;
-    await this.db.withOwner(owner, async () => {
+    await this.db.withOwner(actorOwner, async () => {
       try {
         const model = await this.metadata.active(ontology);
         if (model.release !== release) return;
         const access = await Access.load(this.db, principal, undefined, [ontology]);
+        if (!access.canReadScope(owner)) {
+          throw new PermissionDenied('Scoped semantic index principal no longer has access to the indexed scope');
+        }
         const config = await this.semantic.configurationFor(access, model, name);
 
         if (claimed.backfill_pending) {
-          const graph = new Objects(this.db, model, access);
+          const graph = new Objects(this.db, model, access).withAllowedScopes([owner]);
           const page = await graph.queryStored({
             type: config.type,
             limit: 50,

@@ -50,6 +50,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { Database } from '../packages/runtime/database.js';
 import { ExternalOperations, UnknownExternalOperation } from '../packages/runtime/external-operations.js';
+import { functionCallbacks } from '../packages/runtime/function-callbacks.js';
 import { Functions } from '../packages/runtime/functions.js';
 import { HotEdits } from '../packages/runtime/hot-edits.js';
 import { Indexing, initializeIndexing } from '../packages/runtime/indexing.js';
@@ -709,6 +710,131 @@ test('Gateway: execute_ontology_action idempotent retries skip sandbox re-execut
     });
     assert.equal(retryDiff.isError, true);
     assert.equal((retryDiff.structuredContent as { status?: number })?.status, 409);
+
+    // Regression (PR #343 Finding 7): Concurrent execute_ontology_action calls that both pass findByRequestId()
+    // before either submits MUST BOTH return the winning task's persisted codeResult.value (with permission checks),
+    // never combining the first task with the losing execution's local value!
+    await opObjects.edit({ type: 'Item', id: 'item-1' }, 2, { name: 'RaceValueA' });
+    const raceCode = `async ({ query, applyAction }) => {
+      const page = await query({ type: 'Item', where: { id: 'item-1' } });
+      const item = page.items[0];
+      await applyAction({ action: 'RenameItem', input: { item: item.ref, name: 'AfterRace' } });
+      return { observedName: item.properties.name };
+    }`;
+    const origFind = host.tasks.findByRequestId.bind(host.tasks);
+    const origSubmit = host.tasks.submit.bind(host.tasks);
+    let releaseSecondAfterFirstReads!: () => void;
+    const waitFirstReads = new Promise<void>(r => { releaseSecondAfterFirstReads = r; });
+    let releaseFirstSubmit!: () => void;
+    const waitBothPassedFind = new Promise<void>(r => { releaseFirstSubmit = r; });
+    let releaseSecondSubmit!: () => void;
+    const waitFirstSubmitted = new Promise<void>(r => { releaseSecondSubmit = r; });
+    let findCalls = 0;
+    let submitCalls = 0;
+    host.tasks.findByRequestId = (async (...args: Parameters<typeof origFind>) => {
+      const res = await origFind(...args);
+      if (args[1] === 'concurrent-race-req') {
+        const myIndex = ++findCalls;
+        if (myIndex === 2) {
+          // Wait until Request 1 has already queried RaceValueA and reached Tasks.submit(),
+          // then mutate item-1 to RaceValueB before Request 2 runs its sandbox query!
+          await waitFirstReads;
+          await opObjects.edit({ type: 'Item', id: 'item-1' }, 3, { name: 'RaceValueB' });
+          releaseFirstSubmit();
+        }
+      }
+      return res;
+    }) as typeof origFind;
+    host.tasks.submit = (async (...args: Parameters<typeof origSubmit>) => {
+      const rawInput = args[1] as { requestId?: string };
+      if (rawInput?.requestId === 'concurrent-race-req') {
+        const val = (args[2]?.codeExecution?.value as { observedName?: string } | undefined)?.observedName;
+        if (val === 'RaceValueA') {
+          // Request 1 has observed RaceValueA; let Request 2 pass findByRequestId (seeing no task yet!) and mutate to RaceValueB.
+          releaseSecondAfterFirstReads();
+          await waitBothPassedFind;
+          const task = await origSubmit(...args);
+          submitCalls++;
+          releaseSecondSubmit();
+          return task;
+        }
+        // Request 2 observed RaceValueB; wait until Request 1 commits so Request 2 hits the concurrent duplicate path!
+        await waitFirstSubmitted;
+        const task = await origSubmit(...args);
+        submitCalls++;
+        return task;
+      }
+      return origSubmit(...args);
+    }) as typeof origSubmit;
+    try {
+      const [race1, race2] = await Promise.all([
+        opMcp.callTool({ name: 'execute_ontology_action', arguments: { requestId: 'concurrent-race-req', code: raceCode } }),
+        opMcp.callTool({ name: 'execute_ontology_action', arguments: { requestId: 'concurrent-race-req', code: raceCode } }),
+      ]);
+      assert.equal(submitCalls, 2, 'Both concurrent calls must reach Tasks.submit()');
+      assert.notEqual(race1.isError, true);
+      assert.notEqual(race2.isError, true);
+      const p1 = JSON.parse((race1.content[0] as { text: string }).text) as { value: { observedName: string }; task: { id: string } };
+      const p2 = JSON.parse((race2.content[0] as { text: string }).text) as { value: { observedName: string }; task: { id: string } };
+      assert.equal(p1.task.id, p2.task.id, 'Both concurrent calls must receive the winning task ID');
+      assert.deepEqual(p1.value, { observedName: 'RaceValueA' });
+      assert.deepEqual(
+        p2.value,
+        { observedName: 'RaceValueA' },
+        'Losing concurrent call must return winning task persisted codeResult.value, not local RaceValueB',
+      );
+    } finally {
+      host.tasks.findByRequestId = origFind;
+      host.tasks.submit = origSubmit;
+    }
+
+    // Verify Tasks.submit() duplicate codeExecution path also enforces codeResult.requirements permission checks!
+    const winningTaskRow = (
+      await db.query<{ code_digest: string; pa_client: string | null }>(
+        `SELECT input->>'codeDigest' AS code_digest, input->>'paClient' AS pa_client FROM ${db.schema}.tasks WHERE owner=$1 AND request_id='concurrent-race-req'`,
+        [operatorPrincipal.owner],
+      )
+    ).rows[0]!;
+    const submitPrincipal: Principal = {
+      ...operatorPrincipal,
+      ...(winningTaskRow.pa_client ? { clientId: winningTaskRow.pa_client } : {}),
+    };
+    await setGrants(db, operatorPrincipal.owner, [{ resource: 'Eigos', permission: 'view_definition' }]);
+    await assert.rejects(
+      () =>
+        host.tasks.submit(
+          submitPrincipal,
+          { requestId: 'concurrent-race-req', message: 'Execute the selected published Action' },
+          {
+            codeExecution: {
+              digest: 'mismatch-check',
+              value: { observedName: 'ShouldBeDenied' },
+              requirements: [],
+            },
+          },
+        ),
+      Conflict,
+    );
+    await assert.rejects(
+      () =>
+        host.tasks.submit(
+          submitPrincipal,
+          { requestId: 'concurrent-race-req', message: 'Execute the selected published Action' },
+          {
+            codeExecution: {
+              digest: winningTaskRow.code_digest,
+              value: { observedName: 'ShouldBeDenied' },
+              requirements: [],
+            },
+          },
+        ),
+      PermissionDenied,
+      'Duplicate codeExecution submit must reject when caller lost access to winning codeResult requirements',
+    );
+    await setGrants(db, operatorPrincipal.owner, [
+      ...businessGrants(model),
+      { resource: 'Eigos', permission: 'view_definition' },
+    ]);
 
     // Member account MCP: active member can run execute_ontology & query_ontology; revoking mid-execution is caught by authorizeMemberSubmission!
     const memberMcp = await connectMcp(memberAgentToken);
@@ -1780,6 +1906,146 @@ test('Accounts, Tasks.claimOnce, HotEdits, ResourceReservations, Worker.run & In
       }
     } finally {
       db.pool.connect = origConnect;
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('Regression (PR #17 Finding 5): function-callbacks resolves query.from.as and traverse hop.as interface relationship aliases under declared dependencies', async () => {
+  const { db, close } = await openSchema();
+  try {
+    const doc = sdkSampleDoc();
+    doc.interfaceTypes.push({
+      apiName: 'Categorizable',
+      description: 'Interface exposing an aliased relationship name to Category',
+      properties: {
+        label: { description: 'Label', schema: { type: 'string' }, required: true },
+      },
+      optionalProperties: [],
+      links: {
+        aliasedCategories: { cardinality: 'one', target: 'Category', required: false },
+      },
+      actions: {},
+    });
+    const itemType = doc.objectTypes.find(t => t.apiName === 'Item')!;
+    itemType.interfaces.Categorizable = {
+      properties: { label: 'name' },
+      links: { aliasedCategories: 'category' },
+      actions: {},
+    };
+
+    const metadata = new Metadata(db, doc.id);
+    const runtime = assembleRuntime(db, [], new Map(), new Map());
+    await setGrants(db, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(db, { owner: 'publisher', scopes: [] });
+    const model = await metadata.publish(doc, runtime, publisher);
+
+    const principal: Principal = {
+      owner: 'cb-owner',
+      scopes: ['ontology:read', 'ontology:write'],
+    };
+    await setGrants(db, principal.owner, businessGrants(model));
+    const access = await Access.load(db, principal);
+    const objects = new Objects(db, model, access);
+    await objects.create({ type: 'Item', id: 'item-1' }, { id: 'item-1', name: 'Widget' });
+    await objects.create({ type: 'Category', id: 'cat-1' }, { id: 'cat-1', label: 'Hardware' });
+    await objects.link({
+      type: 'ItemCategory',
+      from: { type: 'Item', id: 'item-1' },
+      to: { type: 'Category', id: 'cat-1' },
+    });
+
+    const session = await functionCallbacks.open(
+      db,
+      { principal, objects, signal: AbortSignal.timeout(5_000) },
+      undefined,
+      {
+        dependencies: {
+          objectTypes: ['Item', 'Category'],
+          interfaceTypes: ['Categorizable'],
+          linkTypes: ['ItemCategory'],
+        },
+      },
+    );
+    try {
+      const invokeCb = async (operation: string, args: Record<string, unknown>) => {
+        const resp = await fetch(session.callback.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ token: session.callback.token, operation, arguments: args }),
+        });
+        assert.equal(resp.status, 200);
+        return (await resp.json()) as { result?: unknown; error?: { code: string; message: string } };
+      };
+
+      // 1. query with `from.as = 'Categorizable'` and interface alias `aliasedCategories` must resolve & succeed!
+      const queryResp = await invokeCb('query', {
+        query: {
+          type: 'Category',
+          from: {
+            object: { type: 'Item', id: 'item-1' },
+            link: 'aliasedCategories',
+            as: 'Categorizable',
+          },
+        },
+      });
+      assert.equal(queryResp.error, undefined, `Unexpected callback error: ${JSON.stringify(queryResp.error)}`);
+      const queryPage = queryResp.result as { items: { ref: { id: string } }[] };
+      assert.deepEqual(queryPage.items.map(i => i.ref.id), ['cat-1']);
+
+      // 2. evaluate with traverse hop using `as: 'Categorizable'` and `link: 'aliasedCategories'` must also succeed!
+      const evalResp = await invokeCb('evaluate', {
+        set: {
+          op: 'traverse',
+          set: { op: 'refs', objects: [{ type: 'Item', id: 'item-1' }] },
+          path: [{ link: 'aliasedCategories', as: 'Categorizable' }],
+        },
+        limit: 10,
+      });
+      assert.equal(evalResp.error, undefined, `Unexpected evaluate error: ${JSON.stringify(evalResp.error)}`);
+      const evalPage = evalResp.result as { items: { ref: { id: string } }[] };
+      assert.deepEqual(evalPage.items.map(i => i.ref.id), ['cat-1']);
+    } finally {
+      session.close();
+    }
+
+    // 3. When ItemCategory is NOT in declared linkTypes, the interface-aliased query must still be denied!
+    const restrictedSession = await functionCallbacks.open(
+      db,
+      { principal, objects, signal: AbortSignal.timeout(5_000) },
+      undefined,
+      {
+        dependencies: {
+          objectTypes: ['Item', 'Category'],
+          interfaceTypes: ['Categorizable'],
+          linkTypes: [],
+        },
+      },
+    );
+    try {
+      const resp = await fetch(restrictedSession.callback.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          token: restrictedSession.callback.token,
+          operation: 'query',
+          arguments: {
+            query: {
+              type: 'Category',
+              from: {
+                object: { type: 'Item', id: 'item-1' },
+                link: 'aliasedCategories',
+                as: 'Categorizable',
+              },
+            },
+          },
+        }),
+      });
+      const body = (await resp.json()) as { error?: { code: string; message: string } };
+      assert.equal(body.error?.code, 'permission-denied');
+    } finally {
+      restrictedSession.close();
     }
   } finally {
     await close();

@@ -626,7 +626,6 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
           authorize: async client => {
             cancel.signal.throwIfAborted();
             await memberAuthorize?.(client);
-            if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Result permissions changed');
           },
           admit: async (client, release) => {
             cancel.signal.throwIfAborted();
@@ -636,7 +635,8 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
             if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Result permissions changed');
           },
         });
-        return { value, task: publicTask(task) };
+        const persistedValue = task.input.codeResult ? task.input.codeResult.value : value;
+        return { value: persistedValue, task: publicTask(task) };
       } finally { res.removeListener('close', disconnected); }
     };
     if (canExecuteCode) server.registerTool('execute_ontology', executeOntologyToolConfig, ({ code }) => response(() => runCode(code)));
