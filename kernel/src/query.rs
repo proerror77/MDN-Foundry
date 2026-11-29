@@ -88,8 +88,14 @@ pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFut
   Box::pin(async move {
     let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
     let mut frame = snapshot.object_rows_for_scopes(kind, owner.scopes_for(kind))?;
-    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist.
-    if let Some((changed, staged)) = owner.scenario.as_ref().and_then(|(overlay, _)| overlay.objects.get(kind)) {
+    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist,
+    // gated on whether `overlay.owner` is an authorized scope for this caller and ObjectType!
+    if let Some((changed, staged)) = owner
+      .scenario
+      .as_ref()
+      .filter(|(overlay, _)| owner.scopes_for(kind).iter().any(|s| s == &overlay.owner))
+      .and_then(|(overlay, _)| overlay.objects.get(kind))
+    {
       frame = frame
         .join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None)
         .map_err(internal)?
@@ -116,7 +122,13 @@ pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFut
 /// In a Scenario, applies staged edge overrides and single-valued end replacements.
 pub fn edges(snapshot: &Snapshot, owner: &Ctx, link: &str) -> Result<DataFrame, Failure> {
   let mut frame = snapshot.edge_rows_for_scopes(link, &owner.scopes)?;
-  let Some((overlay, single)) = owner.scenario.as_ref() else { return Ok(frame) };
+  let Some((overlay, single)) = owner
+    .scenario
+    .as_ref()
+    .filter(|(overlay, _)| owner.scopes.iter().any(|s| s == &overlay.owner))
+  else {
+    return Ok(frame);
+  };
   let Some(staged) = overlay.links.get(link) else { return Ok(frame) };
   let staged = snapshot.ctx.read_table(staged.clone()).map_err(internal)?;
   let added = staged.clone().filter(!column("$sremoved")).map_err(internal)?;

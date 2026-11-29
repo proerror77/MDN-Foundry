@@ -778,13 +778,13 @@ export class Access {
         ELSE object.properties
       END AS properties,
       CASE
-        WHEN input.type='OntologyScenario' THEN meta.id IS NOT NULL AND meta.kind='persisted' AND meta.release=active.release AND meta.expires_at>now() AND (meta.owner=$1 OR meta.owner=ANY($2::text[]) OR meta.readers ? $1 OR meta.reviewers ? $1)
+        WHEN input.type='OntologyScenario' THEN meta.id IS NOT NULL AND meta.kind='persisted' AND meta.release=active.release AND meta.expires_at>now() AND (meta.owner=$1 OR meta.owner=ANY($2::text[]) OR ((meta.readers ? $1 OR meta.reviewers ? $1) AND (meta.owner NOT LIKE 'org:%' OR meta.owner=ANY($2::text[]))))
         ELSE input.scenario IS NULL OR (scenario.id IS NOT NULL AND scenario.state='open' AND scenario.release=active.release AND scenario.expires_at>now() AND (scenario.session_id IS NULL OR (session.id IS NOT NULL AND session.closed_at IS NULL AND session.expires_at>now())))
       END AS current
       FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
       LEFT JOIN ${this.db.schema}.ontology active ON active.id=input.ontology
       LEFT JOIN ${this.db.schema}.releases current_release ON current_release.digest=active.release
-      LEFT JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR scenario.readers ? $1 OR scenario.reviewers ? $1)
+      LEFT JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[]))))
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=scenario.session_id
       LEFT JOIN ${this.db.schema}.scenarios meta ON input.type='OntologyScenario' AND meta.id::text=input.id
       LEFT JOIN LATERAL (
@@ -797,7 +797,7 @@ export class Access {
       LEFT JOIN LATERAL (
         SELECT d.properties, true AS found FROM ${this.db.schema}.scenario_objects d
         WHERE input.scenario IS NOT NULL AND d.scenario_id=input.scenario
-          AND (d.owner=scenario.owner OR d.owner=ANY($2::text[]))
+          AND d.owner=ANY($2::text[])
           AND d.type=input.type AND d.id=input.id
         ORDER BY CASE WHEN d.owner=scenario.owner THEN 0 ELSE array_position($2::text[], d.owner) END
         LIMIT 1
@@ -955,12 +955,12 @@ export class Access {
     if(!pending.length)return requirements;
     const merged=await this.db.query(`SELECT DISTINCT ON (input.ordinal) input.ordinal,live.projection
       FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
-      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR scenario.readers ? $1 OR scenario.reviewers ? $1) AND scenario.state='merged'
+      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.scenario AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[])))) AND scenario.state='merged'
       JOIN ${this.db.schema}.releases original ON original.digest=scenario.release AND original.projection=input.projection AND original.body->>'id'=input.ontology
       JOIN ${this.db.schema}.ontology active ON active.id=input.ontology
       JOIN ${this.db.schema}.releases live ON live.digest=active.release
       JOIN ${this.db.schema}.objects object ON object.projection=live.projection AND object.owner=ANY($2::text[]) AND object.type=input.type AND object.id=input.id
-      LEFT JOIN ${this.db.schema}.scenario_objects delta ON delta.scenario_id=scenario.id AND (delta.owner=scenario.owner OR delta.owner=object.owner) AND delta.type=input.type AND delta.id=input.id
+      LEFT JOIN ${this.db.schema}.scenario_objects delta ON delta.scenario_id=scenario.id AND delta.owner=ANY($2::text[]) AND (delta.owner=scenario.owner OR delta.owner=object.owner) AND delta.type=input.type AND delta.id=input.id
       WHERE input.type<>'OntologyScenario' AND (delta.id IS NULL OR delta.properties IS NOT NULL)
       ORDER BY input.ordinal, array_position($2::text[], object.owner)`,[this.actorOwner,this.readableScopes,JSON.stringify(pending)],client);
     for(const item of merged.rows){
@@ -1009,7 +1009,7 @@ export class Access {
     const available = await this.db.query<{ ordinal: number }>(`
       SELECT input.ordinal FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer, id uuid, release text, ontology text, state text)
       JOIN ${this.db.schema}.ontology current ON current.id=input.ontology AND current.release=input.release
-      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.id AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR scenario.readers ? $1 OR scenario.reviewers ? $1) AND scenario.release=input.release
+      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.id AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[])))) AND scenario.release=input.release
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=scenario.session_id AND session.owner=scenario.owner
       WHERE scenario.state=input.state AND (input.state='merged' OR (scenario.expires_at>now()
         AND (scenario.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now()))))`,

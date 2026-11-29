@@ -112,10 +112,12 @@ export class Actions {
   }
 
   private async applyAuthorizedReviewMerge(reviewer: Access, model: PublishedOntology, id: string, revision: number, client: Sql, signal: AbortSignal) {
+    await reviewer.refresh(client);
     const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:Principal } | null}>(
       `SELECT owner,review_merge_authorization FROM ${this.db.schema}.scenarios WHERE id=$1 AND release=$2 AND revision=$3
-        AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4 FOR UPDATE`,
-      [id,model.release,revision,reviewer.principal.owner],client);
+        AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4
+        AND (owner NOT LIKE 'org:%' OR owner=ANY($5::text[])) FOR UPDATE`,
+      [id,model.release,revision,reviewer.actorOwner,reviewer.readableScopes],client);
     const row = result.rows[0], grant = row?.review_merge_authorization;
     if (!row || !grant || grant.revision !== revision || grant.principal.owner !== row.owner)
       throw new Conflict('No owner-authorized merge for this Scenario revision');

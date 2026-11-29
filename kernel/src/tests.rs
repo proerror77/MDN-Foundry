@@ -566,6 +566,7 @@ async fn scenario_overlay_and_budget_guard() {
   .unwrap();
 
   let overlay = Arc::new(Overlay {
+    owner: "alice".into(),
     revision: 7,
     objects: HashMap::from([(
       "Item".into(),

@@ -129,6 +129,33 @@ export function getScenarioScopeContext(model: Ontology): ScenarioScopeContext |
   return scenarioScopes.get(model);
 }
 
+export async function assertActiveOrganizationMembers(
+  db: Database,
+  scopeOwner: string,
+  principals: readonly string[],
+  client: Sql,
+  label = 'readers',
+): Promise<void> {
+  const orgId = parseOrgScopeOwner(scopeOwner);
+  if (!orgId || !principals.length) return;
+  const uniquePrincipals = [...new Set(principals)];
+  const { rows } = await db.query<{ principal: string; active: boolean }>(
+    `SELECT u.principal,
+            EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(${db.schema}.active_organizations_for(u.principal)) AS item
+              WHERE item->>'id' = $2
+            ) AS active
+       FROM unnest($1::text[]) AS u(principal)`,
+    [uniquePrincipals, orgId],
+    client,
+  );
+  const invalid = rows.filter(r => !r.active).map(r => r.principal);
+  if (invalid.length) {
+    throw new PermissionDenied(`Organization ${label} must be active members of organization ${orgId}`);
+  }
+}
+
 async function attachOrganizationEpochTrigger(db: Database, table: 'organizations' | 'organization_members'): Promise<void> {
   const s = db.schema;
   const rel = pg.escapeLiteral(`${s}.${table}`);

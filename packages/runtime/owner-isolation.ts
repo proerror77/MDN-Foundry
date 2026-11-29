@@ -14,7 +14,6 @@ const protectedTables = [
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stream_batches']);
-const scenarioTables = new Set<string>(['scenario_objects', 'scenario_links', 'scenario_actions']);
 const tables = [...protectedTables, ...capturedTables];
 const policy = 'eigos_owner_isolation';
 
@@ -97,6 +96,9 @@ export async function installOwnerIsolation(db: Database) {
         IF ${s}.rls_can_read_scope(target_owner) THEN
           RETURN true;
         END IF;
+        IF target_owner LIKE 'org:%' THEN
+          RETURN false;
+        END IF;
         RETURN EXISTS (
           SELECT 1
           FROM ${s}.scenarios sc
@@ -122,6 +124,9 @@ export async function installOwnerIsolation(db: Database) {
           RETURN true;
         END IF;
         IF target_reviewer <> actor THEN
+          RETURN false;
+        END IF;
+        IF target_owner LIKE 'org:%' AND NOT ${s}.rls_can_read_scope(target_owner) THEN
           RETURN false;
         END IF;
         RETURN EXISTS (
@@ -154,12 +159,8 @@ export async function installOwnerIsolation(db: Database) {
         readExpr = `owner=${currentOwner}`;
         writeExpr = readExpr;
         deleteExpr = readExpr;
-      } else if (scenarioTables.has(table)) {
-        readExpr = `${s}.rls_can_read_scenario(scenario_id,owner)`;
-        writeExpr = `${s}.rls_can_write_scope(owner)`;
-        deleteExpr = writeExpr;
       } else if (table === 'scenario_approvals') {
-        readExpr = `${s}.rls_can_read_scenario(scenario_id,owner)`;
+        readExpr = `${s}.rls_can_read_scope(owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
         writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id,owner,reviewer)`;
         deleteExpr = `${s}.rls_can_write_scope(owner)`;
       } else {

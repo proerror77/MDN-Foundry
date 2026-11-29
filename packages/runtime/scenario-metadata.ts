@@ -84,7 +84,7 @@ export async function scenarioMetadataRead(graph: Objects, ref: ObjectRef): Prom
   const row = (
     await graph.db.query(
       `SELECT * FROM ${graph.db.schema}.scenarios WHERE id=$1 AND release=$2 AND kind='persisted'
-         AND expires_at>now() AND (owner=$3 OR owner=ANY($4::text[]) OR readers ? $3 OR reviewers ? $3)`,
+         AND expires_at>now() AND (owner=$3 OR owner=ANY($4::text[]) OR ((readers ? $3 OR reviewers ? $3) AND (owner NOT LIKE 'org:%' OR owner=ANY($4::text[]))))`,
       [ref.id, graph.model.release, actor, scopes],
       graph.client,
     )
@@ -127,7 +127,7 @@ export async function scenarioMetadataQuery(graph: Objects, input: Query, among?
     `s.release=$1`,
     `s.kind='persisted'`,
     `s.expires_at>now()`,
-    `(s.owner=$2 OR s.owner=ANY($4::text[]) OR s.readers ? $2 OR s.reviewers ? $2)`,
+    `(s.owner=$2 OR s.owner=ANY($4::text[]) OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($4::text[]))))`,
     `($3::uuid IS NULL OR s.id>$3)`,
   ];
   if (among) {

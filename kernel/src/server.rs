@@ -305,7 +305,7 @@ async fn execute_query(state: &Shared, request: QueryRequest) -> Result<Value, F
   let commit = snapshot.position(&request.owner);
   let commits: HashMap<String, i64> = effective_scopes.iter().map(|s| (s.clone(), snapshot.position(s))).collect();
   let overlay = match &request.scenario {
-    Some(scenario) => Some(load_overlay(state, &snapshot, &request.owner, scenario).await?),
+    Some(scenario) => Some(load_overlay(state, &snapshot, &request.owner, &effective_scopes, scenario).await?),
     None => None,
   };
   let mut value = query(&snapshot, request, overlay).await?;

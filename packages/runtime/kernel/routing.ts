@@ -114,7 +114,7 @@ async function versionStamp(db: Database, model: PublishedOntology, access: Acce
        coalesce((SELECT string_agg(owner || ':' || c::text, ',' ORDER BY owner)
                    FROM (SELECT owner, max(commit_seq) AS c FROM ${db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '') AS commits,
        (SELECT s.revision::text FROM ${db.schema}.scenarios s
-         WHERE s.id = $2 AND (s.owner = $3 OR s.owner = ANY($1::text[]) OR s.readers ? $3 OR s.reviewers ? $3)
+         WHERE s.id = $2 AND (s.owner = $3 OR s.owner = ANY($1::text[]) OR ((s.readers ? $3 OR s.reviewers ? $3) AND (s.owner NOT LIKE 'org:%' OR s.owner = ANY($1::text[]))))
          LIMIT 1) AS revision`,
     [scopes, model.scenario, actor],
   );

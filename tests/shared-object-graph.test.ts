@@ -1452,3 +1452,338 @@ test(
     }
   },
 );
+
+test('Regression F1 & F2: Scenarios.share private owner isolation (RLS + inspect + Rust kernel) and org:<id> readers/reviewers revocation on member removal or org suspension', async () => {
+  const f = await createSharedFixture();
+  let isolatedDb: Database | undefined;
+  let rlsKernel: KernelClient | undefined;
+  const prevStrict = process.env.EIGOS_KERNEL_SHADOW_STRICT;
+  process.env.EIGOS_KERNEL_SHADOW_STRICT = 'true';
+  const prevKernels = Objects.kernels;
+  let roleName = '';
+
+  try {
+    const admin = await f.grantUser('f12-admin');
+    await f.grantUser('f12-user-a');
+    await f.grantUser('f12-user-b');
+    await f.grantUser('f12-user-c');
+    await f.grantUser('f12-outsider');
+
+    await f.organizations.create(await admin.loadAccess(), { id: 'acme', displayName: 'Acme F1/F2 Org' });
+    await f.organizations.setMember(await admin.loadAccess(), {
+      organizationId: 'acme',
+      memberOwner: 'f12-user-a',
+      role: 'admin',
+    });
+    await f.organizations.setMember(await admin.loadAccess(), {
+      organizationId: 'acme',
+      memberOwner: 'f12-user-b',
+      role: 'viewer',
+    });
+    await f.organizations.setMember(await admin.loadAccess(), {
+      organizationId: 'acme',
+      memberOwner: 'f12-user-c',
+      role: 'viewer',
+    });
+
+    await installOwnerIsolation(f.db);
+    roleName = 'rls_f12_' + f.schema.replace(/[^a-z0-9]/g, '').slice(-11);
+    await f.db.query(`
+      CREATE ROLE "${roleName}" LOGIN PASSWORD 'rls-secret' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${roleName}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${roleName}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${roleName}";
+    `);
+    const rlsEndpoint = new URL(pgUrl);
+    rlsEndpoint.username = roleName;
+    rlsEndpoint.password = 'rls-secret';
+    const rlsUrl = rlsEndpoint.toString();
+    isolatedDb = new Database(rlsUrl, f.schema, f.db.runtimeId, undefined, true);
+    await assertOwnerIsolation(isolatedDb);
+
+    const isoScenarios = new Scenarios(isolatedDb);
+    const isoObjectSets = new ObjectSets(isolatedDb);
+    const isoOrganizations = new Organizations(isolatedDb);
+    const loadIsoAccess = (owner: string) =>
+      isolatedDb!.withOwner(owner, () =>
+        Access.load(isolatedDb!, { owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] }),
+      );
+
+    // Seed shared Place in `org:acme` as `f12-user-a`.
+    await isolatedDb.withOwner('f12-user-a', async () => {
+      const aAccess = await loadIsoAccess('f12-user-a');
+      const aOrgGraph = new Objects(isolatedDb!, f.model, aAccess.forOrganization('acme'));
+      await aOrgGraph.create(
+        { type: 'Place', id: 'p-hq' },
+        { id: 'p-hq', name: 'Acme HQ', city: 'Tokyo', rating: 5 },
+      );
+    });
+
+    // === F1: Private Scenario shared via `scenarios.share(..., ['f12-user-b'])` ===
+    let privScnId = '';
+    let privScnRev = 0;
+    await isolatedDb.withOwner('f12-user-a', async () => {
+      const aAccess = await loadIsoAccess('f12-user-a');
+      const created = await isoScenarios.create(aAccess, f.model, {
+        requestId: 'create-priv-scn-a',
+        name: 'Alice Private Scenario',
+        kind: 'persisted',
+        description: 'Contains private EventTrip edits',
+      });
+      privScnId = created.id;
+      const aScnView = await isoScenarios.view(aAccess, f.model, privScnId);
+      await isolatedDb!.transaction(async client => {
+        await isolatedDb!.setOwner(client, 'f12-user-a');
+        const txAccess = await Access.load(
+          isolatedDb!,
+          { owner: 'f12-user-a', scopes: ['ontology:read', 'ontology:write'] },
+          client,
+        );
+        const aScnGraph = new Objects(isolatedDb!, aScnView, txAccess, client);
+        await aScnGraph.create(
+          { type: 'EventTrip', id: 'trip-a1' },
+          { id: 'trip-a1', title: 'Top Secret Executive Trip', budget: 99999 },
+        );
+        await aScnGraph.link({
+          type: 'TripPlaces',
+          from: { type: 'EventTrip', id: 'trip-a1' },
+          to: { type: 'Place', id: 'p-hq' },
+          properties: { priority: 1 },
+        });
+      });
+      const currentMeta = await new Objects(isolatedDb!, f.model, await loadIsoAccess('f12-user-a')).read({
+        type: 'OntologyScenario',
+        id: privScnId,
+      });
+      const shared = await isoScenarios.share(
+        await loadIsoAccess('f12-user-a'),
+        f.model,
+        privScnId,
+        currentMeta.revision,
+        ['f12-user-b'],
+      );
+      privScnRev = shared.revision;
+    });
+
+    if (kernelBin) {
+      rlsKernel = await KernelClient.start(kernelBin, { EIGOS_KERNEL_POLL_MS: '0', EIGOS_KERNEL_DATABASE_URL: rlsUrl });
+      await rlsKernel.load(isolatedDb, f.model, rlsUrl);
+    }
+
+    await isolatedDb.withOwner('f12-user-b', async () => {
+      // 1. Direct PostgreSQL RLS check: `f12-user-b` MUST NOT read `f12-user-a`'s `scenario_objects` or `scenario_links`!
+      const rawScnObjs = await isolatedDb!.query(
+        `SELECT * FROM ${isolatedDb!.schema}.scenario_objects WHERE scenario_id = $1`,
+        [privScnId],
+      );
+      assert.equal(rawScnObjs.rowCount, 0, 'RLS must block reader from reading another user private scenario_objects');
+      const rawScnLinks = await isolatedDb!.query(
+        `SELECT * FROM ${isolatedDb!.schema}.scenario_links WHERE scenario_id = $1`,
+        [privScnId],
+      );
+      assert.equal(rawScnLinks.rowCount, 0, 'RLS must block reader from reading another user private scenario_links');
+
+      // 2. `Scenarios.inspect` MUST NOT leak `f12-user-a`'s private `EventTrip` properties or links!
+      const bAccess = await loadIsoAccess('f12-user-b');
+      const inspected = await isoScenarios.inspect(bAccess, f.model, privScnId);
+      assert.deepEqual(inspected.objects, []);
+      assert.deepEqual(inspected.links, []);
+      assert.equal(inspected.conflicts, false);
+
+      // 3. Reference + Rust `eigos-kernel` (`shadow` & `route`) over `scenarios.view` MUST return 0 private `EventTrip`s!
+      const bView = await isoScenarios.view(await loadIsoAccess('f12-user-b'), f.model, privScnId);
+      const refAgg = await isoObjectSets.aggregate(await loadIsoAccess('f12-user-b'), bView, {
+        set: { op: 'query', query: { type: 'EventTrip' } },
+        groupBy: [],
+        metrics: { maxSecret: { op: 'max', property: 'budget' } },
+      });
+      assert.equal(refAgg.count, 0);
+      assert.equal(refAgg.items[0]?.metrics.maxSecret ?? null, null);
+
+      if (rlsKernel) {
+        const shadowSets = new ObjectSets(isolatedDb!, 10000, {
+          mode: 'shadow',
+          registry: { kernelFor: async () => rlsKernel },
+        });
+        const routedSets = new ObjectSets(isolatedDb!, 10000, {
+          mode: 'route',
+          registry: { kernelFor: async () => rlsKernel },
+        });
+        const shadowAgg = await shadowSets.aggregate(await loadIsoAccess('f12-user-b'), bView, {
+          set: { op: 'query', query: { type: 'EventTrip' } },
+          groupBy: [],
+          metrics: { maxSecret: { op: 'max', property: 'budget' } },
+        });
+        assert.equal(shadowAgg.count, 0);
+        const routeAgg = await routedSets.aggregate(await loadIsoAccess('f12-user-b'), bView, {
+          set: { op: 'query', query: { type: 'EventTrip' } },
+          groupBy: [],
+          metrics: { maxSecret: { op: 'max', property: 'budget' } },
+        });
+        assert.equal(routeAgg.count, 0);
+        assert.equal(routeAgg.items[0]?.metrics.maxSecret ?? null, null);
+
+        const routeTraverse = await routedSets.evaluate(await loadIsoAccess('f12-user-b'), bView, {
+          set: {
+            op: 'traverse',
+            set: { op: 'query', query: { type: 'Place' } },
+            path: [{ link: 'trips' }],
+          },
+          limit: 10,
+        });
+        assert.equal(routeTraverse.total, 0);
+      }
+    });
+
+    // Verify formal private Scenario review (`inviteReviewers` -> `inspectReview`) still works cleanly under RLS!
+    await isolatedDb.withOwner('f12-user-a', async () => {
+      await isoScenarios.inviteReviewers(await loadIsoAccess('f12-user-a'), f.model, privScnId, privScnRev, ['f12-user-b']);
+    });
+    await isolatedDb.withOwner('f12-user-b', async () => {
+      const review = await isoScenarios.inspectReview(await loadIsoAccess('f12-user-b'), f.model, privScnId);
+      assert.equal(review.objects.length, 1);
+      assert.equal(review.objects[0]?.ref.id, 'trip-a1');
+    });
+
+    // === F2: Organization Scenario & ObjectSet `readers`/`reviewers` validation + revocation on removal/suspension ===
+    let orgScnId = '';
+    let orgSetId = '';
+    await isolatedDb.withOwner('f12-user-a', async () => {
+      const aAccess = await loadIsoAccess('f12-user-a');
+      const orgScn = await isoScenarios.create(aAccess, f.model, {
+        requestId: 'create-org-scn-f2',
+        name: 'Acme Org Scenario',
+        kind: 'persisted',
+        description: 'Org scenario for F2 membership revocation test',
+        organizationId: 'acme',
+      });
+      orgScnId = orgScn.id;
+
+      // Outsider MUST be rejected by `share`, `inviteReviewers`, and `ObjectSets.save` on `org:acme`!
+      await assert.rejects(
+        isoScenarios.share(await loadIsoAccess('f12-user-a'), f.model, orgScnId, orgScn.revision, ['f12-outsider']),
+        PermissionDenied,
+      );
+      await assert.rejects(
+        isoScenarios.inviteReviewers(await loadIsoAccess('f12-user-a'), f.model, orgScnId, orgScn.revision, ['f12-outsider']),
+        PermissionDenied,
+      );
+      await assert.rejects(
+        isoObjectSets.save(await loadIsoAccess('f12-user-a'), f.model, {
+          requestId: 'save-org-set-outsider',
+          name: 'Illegal Outsider Reader Set',
+          mode: 'dynamic',
+          organizationId: 'acme',
+          set: { op: 'query', query: { type: 'Place' } },
+          readers: ['f12-outsider'],
+        }),
+        PermissionDenied,
+      );
+
+      // Active members `f12-user-b` and `f12-user-c` ARE accepted in `readers` / `reviewers`.
+      const sharedOrg = await isoScenarios.share(
+        await loadIsoAccess('f12-user-a'),
+        f.model,
+        orgScnId,
+        orgScn.revision,
+        ['f12-user-b', 'f12-user-c'],
+      );
+      await isoScenarios.inviteReviewers(
+        await loadIsoAccess('f12-user-a'),
+        f.model,
+        orgScnId,
+        sharedOrg.revision,
+        ['f12-user-b', 'f12-user-c'],
+      );
+      const savedOrgSet = await isoObjectSets.save(await loadIsoAccess('f12-user-a'), f.model, {
+        requestId: 'save-org-set-f2',
+        name: 'Acme Shared Places Set',
+        mode: 'dynamic',
+        organizationId: 'acme',
+        set: { op: 'query', query: { type: 'Place' } },
+        readers: ['f12-user-b', 'f12-user-c'],
+      });
+      orgSetId = savedOrgSet.id;
+    });
+
+    // Capture `Requirement`s while `f12-user-b` is still an active member, then remove `f12-user-b` from `acme`!
+    let bCapturedReqs: ReturnType<Access['requirements']> = [];
+    await isolatedDb.withOwner('f12-user-b', async () => {
+      const bAccess = await loadIsoAccess('f12-user-b');
+      const bView = await isoScenarios.view(bAccess, f.model, orgScnId);
+      await new Objects(isolatedDb!, bView, bAccess).read({ type: 'Place', id: 'p-hq' });
+      await new Objects(isolatedDb!, f.model, bAccess).read({ type: 'OntologyScenario', id: orgScnId });
+      bCapturedReqs = bAccess.requirements();
+      assert.equal(await bAccess.canReturn(bCapturedReqs), true);
+    });
+
+    // Remove `f12-user-b` from `acme`!
+    await isolatedDb.withOwner('f12-user-a', async () => {
+      await isoOrganizations.removeMember(await loadIsoAccess('f12-user-a'), {
+        organizationId: 'acme',
+        memberOwner: 'f12-user-b',
+      });
+    });
+
+    await isolatedDb.withOwner('f12-user-b', async () => {
+      const bAccess = await loadIsoAccess('f12-user-b');
+      assert.equal(await bAccess.canReturn(bCapturedReqs), false, 'removed member must fail canReturn on org Scenario');
+      await assert.rejects(isoScenarios.view(bAccess, f.model, orgScnId), NotFound);
+      await assert.rejects(isoScenarios.inspect(bAccess, f.model, orgScnId), NotFound);
+      await assert.rejects(isoScenarios.inspectReview(bAccess, f.model, orgScnId), NotFound);
+      const bList = await isoScenarios.list(bAccess, f.model);
+      assert(!bList.items.some(s => s.id === orgScnId), 'removed member must not see org Scenario via readers');
+      const bReviews = await isoScenarios.pendingReviews(bAccess, f.model, 1);
+      assert(!bReviews.items.some(s => s.id === orgScnId), 'removed member must not see org Scenario via reviewers');
+
+      const bGraph = new Objects(isolatedDb!, f.model, bAccess);
+      await assert.rejects(bGraph.read({ type: 'OntologyScenario', id: orgScnId }), NotFound);
+      const bMetaQuery = await bGraph.query(querySchema.parse({ type: 'OntologyScenario', limit: 50 }));
+      assert(!bMetaQuery.items.some(i => i.ref.id === orgScnId));
+
+      await assert.rejects(isoObjectSets.get(bAccess, f.model, orgSetId), NotFound);
+      await assert.rejects(
+        isoObjectSets.evaluate(bAccess, f.model, { set: { op: 'saved', id: orgSetId }, limit: 10 }),
+        NotFound,
+      );
+      const bSetList = await isoObjectSets.list(bAccess, f.model);
+      assert(!bSetList.items.some(s => s.id === orgSetId), 'removed member must not list org ObjectSet via readers');
+
+      if (rlsKernel) {
+        const staleView = f.model.scoped(orgScnId, undefined);
+        const kRes = await evaluateWithKernel(rlsKernel, staleView, bAccess, new Objects(isolatedDb!, staleView, bAccess), {
+          set: { op: 'query', query: { type: 'Place' } },
+          limit: 10,
+        });
+        assert.equal(kRes, undefined, 'kernel client must refuse Scenario version for removed org member');
+      }
+    });
+
+    // Suspend `acme` -> `f12-user-c` (still in `organization_members` + `readers` + `reviewers`) ALSO loses access!
+    await f.organizations.setStatus(await admin.loadAccess(), { organizationId: 'acme', status: 'suspended' });
+    await isolatedDb.withOwner('f12-user-c', async () => {
+      const cAccess = await loadIsoAccess('f12-user-c');
+      await assert.rejects(isoScenarios.view(cAccess, f.model, orgScnId), NotFound);
+      await assert.rejects(isoScenarios.inspectReview(cAccess, f.model, orgScnId), NotFound);
+      await assert.rejects(isoObjectSets.get(cAccess, f.model, orgSetId), NotFound);
+      const cReviews = await isoScenarios.pendingReviews(cAccess, f.model, 1);
+      assert(!cReviews.items.some(s => s.id === orgScnId));
+    });
+  } finally {
+    Objects.kernels = prevKernels;
+    if (prevStrict === undefined) delete process.env.EIGOS_KERNEL_SHADOW_STRICT;
+    else process.env.EIGOS_KERNEL_SHADOW_STRICT = prevStrict;
+    await rlsKernel?.stop();
+    await isolatedDb?.close();
+    await f.close();
+    if (roleName) {
+      const cleanupDb = new pg.Client({ connectionString: pgUrl });
+      await cleanupDb.connect();
+      try {
+        await cleanupDb.query(`DROP ROLE IF EXISTS "${roleName}"`);
+      } finally {
+        await cleanupDb.end();
+      }
+    }
+  }
+});

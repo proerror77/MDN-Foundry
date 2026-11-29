@@ -167,15 +167,15 @@ export function scopedViewTables(
         ) o
         WHERE NOT EXISTS(
           SELECT 1 FROM ${db.schema}.scenario_objects d
-          WHERE d.scenario_id=${scenario} AND d.owner=${scenOwner} AND d.type=o.type AND d.id=o.id
+          WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner} AND d.type=o.type AND d.id=o.id
         )
         UNION ALL
         SELECT ${projection}::text AS projection,d.owner,d.type,d.id,d.revision,d.properties
         FROM ${db.schema}.scenario_objects d
-        WHERE d.scenario_id=${scenario} AND d.owner=${scenOwner} AND d.properties IS NOT NULL
+        WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner} AND d.properties IS NOT NULL
       ), link_deltas AS (
         SELECT d.* FROM ${db.schema}.scenario_links d
-        WHERE d.scenario_id=${scenario} AND d.owner=${scenOwner} AND (NOT d.removed) IS DISTINCT FROM d.base_present
+        WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner} AND (NOT d.removed) IS DISTINCT FROM d.base_present
       ), view_links AS ${inlineView}(
         SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to,l.properties
         FROM ${db.schema}.links l
@@ -220,7 +220,7 @@ async function checkScopedScenario(
               s.expires_at>now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now())) AS current
          FROM ${db.schema}.scenarios s
          LEFT JOIN ${db.schema}.scenario_sessions session ON session.id=s.session_id
-        WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]) OR s.readers ? $2 OR s.reviewers ? $2)${lock ? ' FOR UPDATE OF s' : ''}`,
+        WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]) OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($3::text[]))))${lock ? ' FOR UPDATE OF s' : ''}`,
       [model.scenario, actor, scopes],
       client,
     )

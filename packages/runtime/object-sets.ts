@@ -9,6 +9,7 @@ import { Database, type Sql } from './database.js';
 import { PublishedOntology } from './metadata.js';
 import {
   SHARED_PUBLIC_SCOPE,
+  assertActiveOrganizationMembers,
   isSharedScopeOwner,
   orgScopeOwner,
   organizationIdSchema,
@@ -147,7 +148,7 @@ export class ObjectSets {
     const actor = access.actorOwner;
     const scopes = access.readableScopes;
     const result = await this.db.query<SavedRow>(`SELECT * FROM ${this.db.schema}.object_sets
-      WHERE id=$1 AND ontology=$2 AND (owner=$3 OR owner=ANY($4::text[]) OR readers ? $3)`,
+      WHERE id=$1 AND ontology=$2 AND (owner=$3 OR owner=ANY($4::text[]) OR (readers ? $3 AND (owner NOT LIKE 'org:%' OR owner=ANY($4::text[]))))`,
       [z.uuid().parse(id), model.document.id, actor, scopes], client);
     const row = result.rows[0];
     if (!row) throw new NotFound('Object set is unavailable');
@@ -514,6 +515,7 @@ export class ObjectSets {
         targetOwner = current.owner;
       }
       access.requireWriteScope(targetOwner);
+      await assertActiveOrganizationMembers(this.db, targetOwner, input.readers, client, 'ObjectSet readers');
       await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('object-set', model.document.id, targetOwner, input.id ?? input.requestId)], client);
       if (input.id) {
         const existing = await this.saved(access, model, input.id, client);
@@ -559,7 +561,7 @@ export class ObjectSets {
       const scopes = access.readableScopes;
       const result = await this.db.query(
         `SELECT * FROM ${this.db.schema}.object_sets
-         WHERE ontology=$1 AND (owner=$2 OR owner=ANY($3::text[]) OR readers ? $2) AND ($4::uuid IS NULL OR id>$4)
+         WHERE ontology=$1 AND (owner=$2 OR owner=ANY($3::text[]) OR (readers ? $2 AND (owner NOT LIKE 'org:%' OR owner=ANY($3::text[])))) AND ($4::uuid IS NULL OR id>$4)
          ORDER BY id LIMIT $5`,
         [model.document.id, actor, scopes, input.cursor ?? null, input.limit + 1],
         client,
