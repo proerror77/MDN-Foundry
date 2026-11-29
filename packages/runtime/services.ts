@@ -88,6 +88,15 @@ import {
   branchUpdateSchema,
 } from './governance.js';
 import { Effects } from './effects.js';
+import {
+  Organizations,
+  createOrganizationSchema,
+  getOrganizationSchema,
+  listOrganizationsSchema,
+  removeOrganizationMemberSchema,
+  setOrganizationMemberSchema,
+  setOrganizationStatusSchema,
+} from './organizations.js';
 import type { Functions } from './functions.js';
 import type { Bindings } from './metadata.js';
 
@@ -248,6 +257,7 @@ export function ontologyServices(
     decisionLoop = new DecisionLoopEngine(db, functions),
     timeSeries = new TimeSeriesSync(db),
     materializations = new Materializations(db),
+    organizations = new Organizations(db),
     governance = new Governance(db, metadata, bindings);
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
   const services: OntologyServiceMap = new Map();
@@ -1066,5 +1076,54 @@ export function ontologyServices(
     }
     return {id:branch.id,revision:branch.revision,changes};
   });
+  register(
+    'create_organization',
+    'Create a shared Organization partition and enroll the creator as admin.',
+    createOrganizationSchema,
+    true,
+    (a, input) => organizations.create(a, input),
+  );
+  register(
+    'get_organization',
+    'Read an Organization metadata record visible to a verified member.',
+    getOrganizationSchema,
+    false,
+    (a, input) => organizations.get(a, input),
+  );
+  register(
+    'list_organizations',
+    'List Organizations where the authenticated owner holds a membership.',
+    listOrganizationsSchema,
+    false,
+    (a, input) => organizations.list(a, input),
+  );
+  register(
+    'list_organization_members',
+    'List members and roles of an accessible Organization.',
+    getOrganizationSchema,
+    false,
+    (a, input) => organizations.listMembers(a, input),
+  );
+  register(
+    'set_organization_member',
+    'Grant or update viewer, editor, or admin membership in an Organization.',
+    setOrganizationMemberSchema,
+    true,
+    (a, input) => organizations.setMember(a, input),
+  );
+  register(
+    'remove_organization_member',
+    'Remove a member from an Organization while preserving at least one admin.',
+    removeOrganizationMemberSchema,
+    true,
+    (a, input) => organizations.removeMember(a, input),
+  );
+  register(
+    'set_organization_status',
+    'Activate or suspend an Organization partition.',
+    setOrganizationStatusSchema,
+    true,
+    (a, input) => organizations.setStatus(a, input),
+  );
   return services;
 }

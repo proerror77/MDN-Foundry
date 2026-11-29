@@ -61,11 +61,13 @@ fn state_json(val: &StateVal<'_>) -> Value {
 pub async fn read_commits(
   pool: &Arc<PgPool>,
   snapshot: &Snapshot,
-  owner: &str,
+  actor_owner: &str,
+  target_scope: &str,
   applied: i64,
 ) -> Result<Commits, Failure> {
   let req = snapshot.request.clone();
-  let owner_owned = owner.to_string();
+  let actor_owned = actor_owner.to_string();
+  let owner_owned = target_scope.to_string();
   let pl_source_types: Vec<String> = snapshot
     .process_logs
     .iter()
@@ -76,6 +78,7 @@ pub async fn read_commits(
   pool
     .run(&snapshot.request.database, move |client| {
       let req = req.clone();
+      let actor_owned = actor_owned.clone();
       let owner_owned = owner_owned.clone();
       let pl_source_types = pl_source_types.clone();
       Box::pin(async move {
@@ -86,9 +89,10 @@ pub async fn read_commits(
           .read_only(true)
           .start()
           .await?;
+        let actor_ref = actor_owned.as_str();
         let owner_ref = owner_owned.as_str();
-        // Owner isolation admits this owner's rows.
-        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&owner_ref]).await?;
+        // Owner isolation admits this actor's own rows and authorized Organization/shared scopes.
+        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&actor_ref]).await?;
         let latest: i64 = tx
           .query_one(
             format!("SELECT coalesce(max(commit_seq), 0)::bigint FROM {schema}.change_commits WHERE owner=$1").as_str(),
@@ -177,15 +181,15 @@ pub async fn read_commits(
     .await
 }
 
-/// Applies ONE owner's commits after the last one applied, up to its latest committed one, as a new snapshot version.
-/// Only the target owner's partitions and deltas are mutated, refreshed, or compacted.
-pub async fn catch_up(state: &AppState, owner: &str, needed: Option<i64>) -> Result<(), Failure> {
+/// Applies ONE owner/scope's commits after the last one applied, up to its latest committed one, as a new snapshot version.
+/// `actor_owner` sets `eigos.owner` for PostgreSQL RLS verification while reading `owner`'s commits.
+pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: Option<i64>) -> Result<(), Failure> {
   let _writer = state.writer.lock().await;
   let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
   let applied = current.position(owner);
-  if needed.is_some_and(|n| applied >= n) { return Ok(()); }
+  if needed.is_some_and(|n| applied >= n) { return Ok(()) };
 
-  let commits = read_commits(&state.pool, &current, owner, applied).await?;
+  let commits = read_commits(&state.pool, &current, actor_owner, owner, applied).await?;
   if commits.latest <= applied { return Ok(()); }
 
   let mut next = (*current).clone();
@@ -346,7 +350,7 @@ pub async fn follow(state: Shared, every: Duration) {
     for (owner, latest) in found {
       highest = highest.max(latest);
       if latest > snapshot.position(&owner) {
-        let _ = catch_up(&state, &owner, Some(latest)).await;
+        let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
       }
     }
     floor = Some((highest - 1000).max(0));

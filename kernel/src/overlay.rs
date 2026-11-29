@@ -30,14 +30,21 @@ pub struct Overlay {
 }
 
 /// Reads an owner's Scenario at the revision the query saw, or reuses the last read of that revision.
-/// A Scenario at another revision leaves the query to the reference (409 stale).
+/// Sets `eigos.owner` on the read-only transaction immediately so active PostgreSQL Owner RLS admits authorized
+/// private, Organization, and shared Scenario staged rows without dropping them.
 pub async fn load_overlay(
   state: &Shared,
   snapshot: &Snapshot,
-  owner: &str,
+  actor_owner: &str,
   scenario: &ScenarioRequest,
 ) -> Result<Arc<Overlay>, Failure> {
-  let key = (snapshot.request.projection.clone(), owner.to_string(), scenario.id.clone());
+  let scenario_owner = scenario.owner.as_deref().unwrap_or(actor_owner);
+  let cache_scope = if actor_owner == scenario_owner {
+    scenario_owner.to_string()
+  } else {
+    format!("{actor_owner}\0{scenario_owner}")
+  };
+  let key = (snapshot.request.projection.clone(), cache_scope, scenario.id.clone());
   {
     let mut overlays = state.overlays.lock().await;
     if let Some((known, used)) = overlays.get_mut(&key).filter(|(o, _)| o.revision == scenario.revision) {
@@ -48,7 +55,8 @@ pub async fn load_overlay(
 
   let req = snapshot.request.clone();
   let links_list = snapshot.links.clone();
-  let owner_owned = owner.to_string();
+  let actor_owned = actor_owner.to_string();
+  let scenario_owner_owned = scenario_owner.to_string();
   let scenario_id = scenario.id.clone();
   let expected_revision = scenario.revision;
 
@@ -57,7 +65,8 @@ pub async fn load_overlay(
     .run(&snapshot.request.database, move |client| {
       let req = req.clone();
       let links_list = links_list.clone();
-      let owner_owned = owner_owned.clone();
+      let actor_owned = actor_owned.clone();
+      let scenario_owner_owned = scenario_owner_owned.clone();
       let scenario_id = scenario_id.clone();
       Box::pin(async move {
         let tx = client
@@ -66,9 +75,12 @@ pub async fn load_overlay(
           .read_only(true)
           .start()
           .await?;
+        let actor_ref = actor_owned.as_str();
+        // Set `eigos.owner` immediately so PostgreSQL RLS admits authorized private/Organization/invited Scenario rows!
+        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&actor_ref]).await?;
         let schema = quote(&req.schema);
         let id = scenario_id.as_str();
-        let owner_ref = owner_owned.as_str();
+        let owner_ref = scenario_owner_owned.as_str();
         // Bound as text and cast, so the indexes on the uuid columns apply.
         let revision: Option<i64> = tx
           .query_opt(

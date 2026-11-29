@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -18,9 +20,21 @@ use crate::funnel::{catch_up, latest_commits};
 use crate::overlay::{load_overlay, Overlay};
 use crate::pg::PgPool;
 use crate::query::query;
-use crate::store::{load, max_bytes, Snapshot};
+use crate::store::{ensure_scopes_loaded, load, max_bytes, Snapshot};
 use crate::timeseries::{execute_timeseries, TimeSeriesQueryRequest};
 use crate::types::{failure, internal, stale, Failure, LoadRequest, QueryRequest, PROTOCOL};
+
+/// Constant-time byte slice equality check for bearer token authentication.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (&x, &y) in a.iter().zip(b.iter()) {
+    diff |= x ^ y;
+  }
+  diff == 0
+}
 
 /// Runtime observability counters exposed via `/health`.
 #[derive(Default)]
@@ -38,24 +52,35 @@ pub struct Metrics {
 }
 
 /// Shared process state: current snapshot, writer serialization lock, pooled PG connections, checkpoint dedup,
-/// runtime metrics, and Scenario overlay LRU cache.
+/// runtime metrics, Scenario overlay LRU cache, and optional loopback bearer token.
 pub struct AppState {
   pub snapshot: RwLock<Option<Arc<Snapshot>>>,
-  /// Serializes snapshot mutations (`load_route` and `catch_up`) so commits are never lost.
+  /// Serializes snapshot mutations (`load_route`, `ensure_scopes_loaded`, and `catch_up`) so commits are never lost.
   pub writer: Mutex<()>,
   /// Bounded async PostgreSQL connection pool shared by load, funnel, checkpoint, and overlay readers.
   pub pool: Arc<PgPool>,
   /// Last snapshot written as a checkpoint; lock serializes checkpoint writes.
   pub checkpointed: Mutex<Option<(Arc<Snapshot>, Value)>>,
   pub metrics: Metrics,
-  /// Cached Scenario overlays by `(projection, owner, scenario_id)` with last-use timestamp.
+  /// Cached Scenario overlays by `(projection, scope_key, scenario_id)` with last-use timestamp.
   pub overlays: Mutex<HashMap<(String, String, String), (Arc<Overlay>, Instant)>>,
+  /// Required loopback bearer token from `EIGOS_KERNEL_AUTH_TOKEN`, if configured.
+  pub auth_token: Option<String>,
+  /// Optional pinned database URL from `EIGOS_KERNEL_DATABASE_URL`.
+  pub pinned_database: Option<String>,
 }
 
 pub type Shared = Arc<AppState>;
 
 impl AppState {
   pub fn new() -> Shared {
+    Self::with_auth(
+      std::env::var("EIGOS_KERNEL_AUTH_TOKEN").ok().filter(|v| !v.is_empty()),
+      std::env::var("EIGOS_KERNEL_DATABASE_URL").ok().filter(|v| !v.is_empty()),
+    )
+  }
+
+  pub fn with_auth(auth_token: Option<String>, pinned_database: Option<String>) -> Shared {
     Arc::new(Self {
       snapshot: RwLock::new(None),
       writer: Mutex::new(()),
@@ -63,8 +88,25 @@ impl AppState {
       checkpointed: Mutex::new(None),
       metrics: Metrics::default(),
       overlays: Default::default(),
+      auth_token,
+      pinned_database,
     })
   }
+}
+
+async fn require_bearer_auth(State(state): State<Shared>, req: Request, next: Next) -> Result<Response, Response> {
+  if let Some(expected) = state.auth_token.as_deref() {
+    let provided = req
+      .headers()
+      .get(header::AUTHORIZATION)
+      .and_then(|v| v.to_str().ok())
+      .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+    match provided {
+      Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {}
+      _ => return Err(failure(StatusCode::UNAUTHORIZED, "Unauthorized").into_response()),
+    }
+  }
+  Ok(next.run(req).await)
 }
 
 pub async fn health(State(state): State<Shared>) -> Json<Value> {
@@ -131,6 +173,11 @@ pub async fn positions(State(state): State<Shared>) -> Json<Value> {
 
 /// Loads a projection: from its last checkpoint when that matches the database, otherwise from storage.
 pub async fn load_route(State(state): State<Shared>, Json(request): Json<LoadRequest>) -> Result<Json<Value>, Failure> {
+  if let Some(pinned) = state.pinned_database.as_deref() {
+    if request.database != pinned {
+      return Err(failure(StatusCode::FORBIDDEN, "Database URL does not match EIGOS_KERNEL_DATABASE_URL"));
+    }
+  }
   let started = Instant::now();
   let (snapshot, restored) = {
     // The Funnel waits, so no commit is applied to the version this load replaces.
@@ -162,10 +209,10 @@ pub async fn load_route(State(state): State<Shared>, Json(request): Json<LoadReq
     let found = latest_commits(&state.pool, &snapshot, 0).await?;
     for (owner, latest) in found {
       if latest > snapshot.position(&owner) {
-        catch_up(&state, &owner, Some(latest)).await?;
+        catch_up(&state, &owner, &owner, Some(latest)).await?;
       }
     }
-  } else if data_dir().is_some() {
+  } else if data_dir().is_some() && !snapshot.rls_restricted {
     // A checkpoint of the loaded version lets the next start skip the full load.
     let (state, snapshot) = (state.clone(), snapshot.clone());
     tokio::spawn(async move { let _ = checkpoint(&state, &snapshot).await; });
@@ -199,32 +246,71 @@ async fn execute_query(state: &Shared, request: QueryRequest) -> Result<Value, F
   if request.projection.as_ref().is_some_and(|p| p != &snapshot.request.projection) {
     return Err(stale("the kernel holds another projection"));
   }
-  if let Some(needed) = request.min_commit {
-    if snapshot.position(&request.owner) < needed {
-      // The owner's commits are applied in a task of their own, so a query that stops waiting does not interrupt them.
-      let task = tokio::spawn({
-        let state = state.clone();
-        let owner = request.owner.clone();
-        async move { catch_up(&state, &owner, Some(needed)).await }
-      });
-      match tokio::time::timeout(Duration::from_millis(request.wait_ms.unwrap_or(2000)), task).await {
-        Ok(Ok(result)) => result?,
-        Ok(Err(error)) => return Err(internal(error)),
-        Err(_) => return Err(stale("the kernel is still applying the owner's commits")),
+  let effective_scopes: Vec<String> = if request.scopes.is_empty() {
+    vec![request.owner.clone()]
+  } else {
+    request.scopes.clone()
+  };
+
+  // Under active PostgreSQL RLS, lazily populate any unloaded authorized scopes before serving or catching up.
+  if snapshot.rls_restricted && effective_scopes.iter().any(|s| !snapshot.loaded_scopes.contains(s)) {
+    ensure_scopes_loaded(state, &request.owner, &effective_scopes).await?;
+    snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+    if request.projection.as_ref().is_some_and(|p| p != &snapshot.request.projection) {
+      return Err(stale("the kernel holds another projection"));
+    }
+  }
+
+  let mut pending: Vec<(String, i64)> = Vec::new();
+  if !request.min_commits.is_empty() {
+    for scope in &effective_scopes {
+      if let Some(&needed) = request.min_commits.get(scope) {
+        if snapshot.position(scope) < needed {
+          pending.push((scope.clone(), needed));
+        }
       }
-      snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
-      if snapshot.position(&request.owner) < needed {
+    }
+  } else if let Some(needed) = request.min_commit {
+    if snapshot.position(&request.owner) < needed {
+      pending.push((request.owner.clone(), needed));
+    }
+  }
+
+  if !pending.is_empty() {
+    // Scope commits are applied in a task of their own, so a query that stops waiting does not interrupt them.
+    let pending_check = pending.clone();
+    let task = tokio::spawn({
+      let state = state.clone();
+      let actor = request.owner.clone();
+      async move {
+        for (scope, needed) in pending {
+          catch_up(&state, &actor, &scope, Some(needed)).await?;
+        }
+        Ok::<(), Failure>(())
+      }
+    });
+    match tokio::time::timeout(Duration::from_millis(request.wait_ms.unwrap_or(2000)), task).await {
+      Ok(Ok(result)) => result?,
+      Ok(Err(error)) => return Err(internal(error)),
+      Err(_) => return Err(stale("the kernel is still applying the owner's commits")),
+    }
+    snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+    for (scope, needed) in &pending_check {
+      if snapshot.position(scope) < *needed {
         return Err(stale("the kernel has not seen the commit"));
       }
     }
   }
+
   let commit = snapshot.position(&request.owner);
+  let commits: HashMap<String, i64> = effective_scopes.iter().map(|s| (s.clone(), snapshot.position(s))).collect();
   let overlay = match &request.scenario {
     Some(scenario) => Some(load_overlay(state, &snapshot, &request.owner, scenario).await?),
     None => None,
   };
   let mut value = query(&snapshot, request, overlay).await?;
   value["commit"] = json!(commit);
+  value["commits"] = json!(commits);
   Ok(value)
 }
 
@@ -299,6 +385,7 @@ pub fn router(state: Shared) -> Router {
     .route("/query", post(query_route))
     .route("/timeseries/query", post(timeseries_route))
     .route("/checkpoint", post(checkpoint_route))
+    .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer_auth))
     .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
     .with_state(state)
 }

@@ -12,6 +12,7 @@ import type { Objects } from '../objects.js';
 import { queryFields, querySchema } from '../objects.js';
 import { predicateFields, type Predicate } from '../query-filter.js';
 import { scenarioMetadataType } from '../scenario-metadata.js';
+import { isSharedScopeOwner, ORG_SCOPE_PREFIX, SHARED_PUBLIC_SCOPE } from '../organizations.js';
 import type { ObjectPolicy } from '../security.js';
 import { isNumeric, supportsStoredPredicate } from '../stored-query.js';
 
@@ -98,8 +99,10 @@ export type KernelPlan = {
    * their visibility for each such row it reads, so the client records the checks where the kernel read such rows.
    */
   enriched: Map<string, string[]>;
+  /** Per-type scope overrides when an ObjectType declares `scope` (`'owner'`, `'organization'`, or `'shared'`). */
+  typeScopes?: Record<string, string[]>;
 };
-export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean };
+export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean; baseScopes?: readonly string[] };
 /** The planning state of each plan, which an aggregation over the plan extends. */
 const scopes = new WeakMap<KernelPlan, Scope>();
 
@@ -156,16 +159,31 @@ class Scope {
   readonly derived: Record<string, KernelDerivedSpec[]> = {};
   readonly parentFilters: Record<string, KernelParentFilter> = {};
   readonly parentFields = new Map<string, { parentType: string; field: string }>();
+  readonly typeScopes: Record<string, string[]> = {};
   private readonly compiling = new Set<string>();
   readonly enriched = new Map<string, string[]>();
   private readonly rules = new Map<string, RowRule>();
   readonly protocol: number;
   private readonly hydrateClassified: boolean | Set<string>;
   private readonly skipEnrich: boolean;
+  private readonly baseScopes: readonly string[];
   constructor(readonly model: Ontology, readonly access: Access, private readonly completePageType?: string, options?: PlanOptions) {
     this.protocol = options?.protocol ?? 2;
     this.hydrateClassified = options?.hydrateClassified ?? true;
     this.skipEnrich = options?.skipEnrich ?? false;
+    this.baseScopes = options?.baseScopes ?? access.readableScopes;
+  }
+  registerTypeScopes(type: string) {
+    if (this.typeScopes[type] !== undefined) return;
+    const objectScope = this.model.objects.get(type)?.scope;
+    if (!objectScope) return;
+    if (objectScope === 'owner') {
+      this.typeScopes[type] = this.baseScopes.filter(scope => !isSharedScopeOwner(scope));
+    } else if (objectScope === 'organization') {
+      this.typeScopes[type] = this.baseScopes.filter(scope => scope.startsWith(ORG_SCOPE_PREFIX));
+    } else if (objectScope === 'shared') {
+      this.typeScopes[type] = this.baseScopes.filter(scope => scope === SHARED_PUBLIC_SCOPE);
+    }
   }
   private shouldHydrateClassified(type: string) {
     return this.protocol >= 3 && (this.hydrateClassified === true || this.hydrateClassified instanceof Set && this.hydrateClassified.has(type));
@@ -278,6 +296,7 @@ class Scope {
   }
   /** Tells the kernel how to report the rows it reads of a type; a type the principal may not read has none. */
   describe(type: string, rule?: RowRule, includeClassified = true) {
+    this.registerTypeScopes(type);
     // In a Scenario the reference records a row dependency for every row it reads, except immutable ProcessLog views.
     const scenario = Boolean((this.model as { scenario?: string }).scenario);
     const classifiedFields = includeClassified && this.shouldHydrateClassified(type) && rule?.kind === 'rows'
@@ -690,12 +709,13 @@ export function storedPushdown(model: Ontology, access: Access, set: SetExpressi
  * reference does before it reads the relationship.
  */
 export async function compileSet(model: Ontology, access: Access, graph: Objects, expression: SetExpression, completePageType?: string, options?: PlanOptions): Promise<KernelPlan | undefined> {
-  const scope = new Scope(model, access, completePageType, options);
+  const scope = new Scope(model, access, completePageType, { baseScopes: graph.effectiveReadScopes, ...options });
   try {
     const compiled = await compile(scope, graph, expression, 0);
     if (!compiled) return undefined;
     const plan: KernelPlan = { ...compiled, rows: scope.rows, members: scope.members, derived: scope.derived,
-      parentFilters: scope.parentFilters, parentFields: scope.parentFields, enriched: scope.enriched };
+      parentFilters: scope.parentFilters, parentFields: scope.parentFields, enriched: scope.enriched,
+      ...(Object.keys(scope.typeScopes).length ? { typeScopes: scope.typeScopes } : {}) };
     scopes.set(plan, scope);
     return plan;
   } catch (error) {
@@ -712,7 +732,7 @@ export async function compileSet(model: Ontology, access: Access, graph: Objects
  * targets, under the target type's row rule.
  */
 export async function compileFollow(model: Ontology, access: Access, graph: Objects, ref: ObjectRef, link: string, view: string, protocol = 2): Promise<KernelPlan | undefined> {
-  const scope = new Scope(model, access, undefined, { protocol, hydrateClassified: true });
+  const scope = new Scope(model, access, undefined, { protocol, hydrateClassified: true, baseScopes: graph.effectiveReadScopes });
   try {
     if (view !== ref.type) access.definition(model, 'interface', view);
     const navigation = model.navigation(ref.type, link, view);
@@ -734,7 +754,8 @@ export async function compileFollow(model: Ontology, access: Access, graph: Obje
       }
     }
     const plan: KernelPlan = { ...compiled, rows: scope.rows, members: scope.members, derived: scope.derived,
-      parentFilters: scope.parentFilters, parentFields: scope.parentFields, enriched: scope.enriched };
+      parentFilters: scope.parentFilters, parentFields: scope.parentFields, enriched: scope.enriched,
+      ...(Object.keys(scope.typeScopes).length ? { typeScopes: scope.typeScopes } : {}) };
     scopes.set(plan, scope);
     return plan;
   } catch (error) {
