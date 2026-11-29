@@ -23,7 +23,9 @@ export interface FunctionTestOptions {
   input: unknown;
   principal?: FixturePrincipal;
   objects?: readonly FixtureObject[];
-  stubs?: Partial<Record<'get' | 'follow' | 'query' | 'evaluate' | 'aggregate' | 'readTimeSeries', Stub>>;
+  stubs?: Partial<Record<'get' | 'follow' | 'query' | 'evaluate' | 'aggregate' | 'readTimeSeries' | 'outgoing', Stub>>;
+  /** Offline, deterministic HTTP source handler for `eigos:http/outgoing@0.1.0`. */
+  outgoing?: (request: unknown, context: StubContext) => unknown | Promise<unknown>;
   /** Offline, deterministic model outputs by declared alias. */
   models?: Readonly<Record<string, (messages: unknown, principal: FixturePrincipal) => readonly string[]>>;
   streaming?: boolean;
@@ -68,7 +70,7 @@ export async function runFunction(options: FunctionTestOptions) {
   const input = JSON.stringify(options.input);
   if (input === undefined) throw new TypeError('Function test input must serialize to JSON');
   const data = await mkdtemp(join(tmpdir(), 'eigos-function-test-'));
-  let calls = 0, outputBytes = 0;
+  let calls = 0, modelCalls = 0, outputBytes = 0;
   let generation: Iterator<string> | undefined;
   const chunks: string[] = [];
   let host: FunctionHostClient | undefined;
@@ -78,15 +80,28 @@ export async function runFunction(options: FunctionTestOptions) {
     const { sha256 } = await host.upload(options.component, options.signal);
     const session = await callbacks.open(async (operation, args) => {
       try {
-        if (++calls > 1000) throw new FixtureError('limit', 'A call may use the Ontology at most 1000 times');
+        const streamOperation = (Boolean(options.models) || Boolean(options.streaming)) &&
+          (operation === 'generate' || operation === 'modelNext' || operation === 'emit');
+        if (!streamOperation && ++calls > 1000) {
+          throw new FixtureError('limit', 'A call may use the Ontology at most 1000 times');
+        }
+        const context: StubContext = { principal, get, edits: structuredClone(edits) };
+        if (operation === 'outgoing') {
+          if (options.outgoing) return { result: await options.outgoing(args.request, context) ?? null };
+          const outgoingStub = options.stubs && Object.hasOwn(options.stubs, 'outgoing') ? options.stubs.outgoing : undefined;
+          if (outgoingStub) return { result: await outgoingStub(args, context) ?? null };
+          throw new FixtureError('permission-denied', 'The Function has no declared HTTP Source');
+        }
         const stubs = options.stubs;
         const stub = stubs && Object.hasOwn(stubs, operation) ? stubs[operation as keyof typeof stubs] : undefined;
-        if (stub) return { result: await stub(args, { principal, get, edits: structuredClone(edits) }) ?? null };
+        if (stub) return { result: await stub(args, context) ?? null };
         if (operation === 'generate') {
-          if (generation || typeof args.alias !== 'string' || !options.models || !Object.hasOwn(options.models,args.alias))
-            throw new FixtureError('permission-denied','No available fixture model');
-          generation=options.models[args.alias]!(args.messages,principal)[Symbol.iterator]();
-          return {result:null};
+          if (typeof args.alias !== 'string' || !options.models || !Object.hasOwn(options.models, args.alias))
+            throw new FixtureError('permission-denied', 'No available fixture model');
+          if (generation || ++modelCalls > 8)
+            throw new FixtureError('conflict', 'Model call limit reached');
+          generation = options.models[args.alias]!(args.messages, principal)[Symbol.iterator]();
+          return { result: null };
         }
         if (operation === 'modelNext') {
           if (!generation) throw new FixtureError('invalid','No model generation in progress');

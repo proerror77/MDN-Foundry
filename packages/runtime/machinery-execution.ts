@@ -38,24 +38,53 @@ async function checkTransition(objects: Objects, subject: ObjectData, edge: Exec
   }
 }
 
+export type MachineryTransitionCheck = () => Promise<void>;
+
 /** Called from the authoritative Action submission path, including validated direct calls. */
-export async function requireMachineryTransition(objects: Objects, action: string, input: Record<string, unknown>) {
+export async function requireMachineryTransition(
+  objects: Objects,
+  action: string,
+  input: Record<string, unknown>,
+): Promise<MachineryTransitionCheck> {
   const plans = compileMachineryExecution(objects.model).byAction.get(action);
-  if (!plans?.length) return;
-  const subjects = new Map<string, { ref: ObjectRef; transitions: ExecutableTransition[] }>();
+  if (!plans?.length) return async () => {};
+  const subjects = new Map<string, { ref: ObjectRef; property: string; transitions: ExecutableTransition[] }>();
   for (const edge of plans) {
     const ref = objectRefSchema.parse(input[edge.execution.subject]);
     if (ref.type !== edge.process.objectType) continue;
     const key = JSON.stringify([ref.type, ref.id, edge.process.type]);
-    const subject = subjects.get(key) ?? { ref, transitions: [] };
+    const subject = subjects.get(key) ?? { ref, property: edge.process.property, transitions: [] };
     subject.transitions.push(edge);
     subjects.set(key, subject);
   }
-  for (const { ref, transitions } of subjects.values()) {
+  const allowedPostCommit = new Map<string, { ref: ObjectRef; property: string; allowedTargets: Set<string> }>();
+  for (const [key, { ref, property, transitions }] of subjects) {
     const object = await objects.read(ref);
     const checks = await Promise.all(transitions.map(edge => checkTransition(objects, object, edge)));
-    if (!checks.includes('ready')) throw new Conflict('The published Machinery transition is not available');
+    const readyTargets = new Set<string>();
+    for (let i = 0; i < transitions.length; i++) {
+      if (checks[i] === 'ready') readyTargets.add(transitions[i]!.to);
+    }
+    if (!readyTargets.size) throw new Conflict('The published Machinery transition is not available');
+    allowedPostCommit.set(key, { ref, property, allowedTargets: readyTargets });
   }
+  return async () => {
+    for (const { ref, property, allowedTargets } of allowedPostCommit.values()) {
+      let after: ObjectData;
+      try {
+        after = await objects.read(ref);
+      } catch (error) {
+        if (error instanceof NotFound) {
+          throw new Conflict('The published Machinery transition target state was not reached');
+        }
+        throw error;
+      }
+      const nextState = after.properties[property];
+      if (typeof nextState !== 'string' || !allowedTargets.has(nextState)) {
+        throw new Conflict('The published Machinery transition target state was not reached');
+      }
+    }
+  };
 }
 
 export class MachineryExecution {

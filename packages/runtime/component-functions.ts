@@ -2,7 +2,7 @@ import { ComponentModelSession, configuredComponentModels } from './component-mo
 import { createHash } from 'node:crypto';
 import { Conflict, FunctionFailed, InvalidInput, PermissionDenied, ResourceExhausted, ServiceUnavailable, type Principal } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
-import type { componentImplementationSchema } from '../ontology/schema.js';
+import type { componentImplementationSchema, FunctionDependencies } from '../ontology/schema.js';
 import type { z } from 'zod';
 import type { Database } from './database.js';
 import { functionCallbacks } from './function-callbacks.js';
@@ -93,6 +93,7 @@ export class ComponentFunctions {
       writer?: Objects;
       source?: { name: string; binding: string };
       metrics?: FunctionInvocationMetrics;
+      dependencies?: FunctionDependencies;
     } = {}) {
     const input = JSON.stringify(parameters), limits = implementation.limits;
     const inputBytes = limits.inputBytes ?? maxInputBytes;
@@ -121,7 +122,7 @@ export class ComponentFunctions {
     if (streams && !await host.supports(4)) throw new ServiceUnavailable('Component needs a protocol 4 function host');
     const modelSession = context && streams ? new ComponentModelSession(implementation, context, this.models, signal, options.metrics) : undefined;
     const session = context && await host.supports(2) ? await functionCallbacks.open(this.db, context, options.writer, {
-      outgoing, models: modelSession, timings: options.metrics?.callbacks,
+      outgoing, models: modelSession, timings: options.metrics?.callbacks, dependencies: options.dependencies,
     }) : undefined;
     let outcome: FunctionOutcome;
     try {

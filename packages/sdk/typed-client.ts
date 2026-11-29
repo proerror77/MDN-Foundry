@@ -130,12 +130,119 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
   }
 }
 
+export type LinkTargetsMap = {
+  readonly [source: string]: { readonly [link: string]: string | undefined } | undefined;
+};
+
+export interface TypedOntologyClientOptions {
+  readonly linkTargets?: LinkTargetsMap;
+}
+
+function resolveLinkTargets(
+  input?: LinkTargetsMap | TypedOntologyClientOptions,
+): LinkTargetsMap | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  if ('linkTargets' in input && input.linkTargets && typeof input.linkTargets === 'object') {
+    const candidate = input.linkTargets as Record<string, unknown>;
+    const values = Object.values(candidate);
+    if (values.length === 0 || values.every(value => value !== null && typeof value === 'object')) {
+      return candidate as LinkTargetsMap;
+    }
+  }
+  return input as LinkTargetsMap;
+}
+
+type FollowQueryOptional<T extends OntologyBindings, Target extends Name<T['objects']>> =
+  Omit<Query, 'type' | 'from' | 'where'> & { type?: Target; as?: string; where?: WhereFor<T, Target> };
+
+type FollowQueryRequired<T extends OntologyBindings, Target extends Name<T['objects']>> =
+  Omit<Query, 'type' | 'from' | 'where'> & { type: Target; as?: string; where?: WhereFor<T, Target> };
+
 /** A TypeScript view of the existing client, parameterized by a published definition's generated types. */
-export class TypedOntologyClient<T extends OntologyBindings> {
+export interface TypedOntologyClient<
+  T extends OntologyBindings,
+  HasTargets extends boolean = false,
+> {
+  query<K extends Name<T['objects']>>(
+    query: Omit<Query, 'type' | 'where'> & { type: K; where?: WhereFor<T, K> },
+    options?: QueryOptions,
+  ): Promise<QueryResult<TypedObject<T['objects'][K]>>>;
+
+  objectSet<K extends Name<T['objects']>>(type: K): TypedObjectSet<T, K>;
+
+  follow<
+    K extends Name<T['objects']>,
+    L extends Name<LinksOf<T, K>>,
+    Target extends Name<T['objects']> = Extract<LinksOf<T, K>[L]['target'], Name<T['objects']>>,
+  >(
+    from: { type: K; id: string },
+    link: L,
+    ...args: HasTargets extends true
+      ? [query?: FollowQueryOptional<T, Target>, options?: QueryOptions]
+      : [query: FollowQueryRequired<T, Target>, options?: QueryOptions]
+  ): Promise<QueryResult<TypedObject<T['objects'][Target]>>>;
+
+  queryInterface<I extends Name<InterfacesOf<T>>>(
+    query: Omit<Query, 'type' | 'where'> & { type: I; where?: WhereFor<T, I> | DefaultWhere<InterfacesOf<T>[I]['properties']> },
+    options?: QueryOptions,
+  ): Promise<QueryResult<TypedObject<InterfacesOf<T>[I]['properties']>>>;
+
+  applyInterfaceAction<
+    I extends Name<InterfacesOf<T>>,
+    A extends Name<InterfaceActionsOf<InterfacesOf<T>[I]>>,
+  >(
+    target: InterfaceActionTarget<T, I, A>,
+    input: InterfaceActionsOf<InterfacesOf<T>[I]>[NoInfer<A>],
+    requestId: string,
+    options?: Parameters<OntologyClient['apply']>[1],
+  ): Promise<ObjectRef>;
+
+  evaluate<K extends Name<T['functions']>>(
+    name: K,
+    input: T['functions'][NoInfer<K>]['input'],
+    options?: QueryOptions,
+  ): Promise<T['functions'][K]['result']>;
+
+  apply<K extends Name<T['actions']>>(
+    action: K,
+    input: T['actions'][NoInfer<K>],
+    requestId: string,
+    options?: Parameters<OntologyClient['apply']>[1],
+  ): Promise<ObjectRef>;
+
+  validateAction<K extends Name<T['actions']>>(
+    action: K,
+    input: T['actions'][NoInfer<K>],
+    options?: { scenarioId?: string; signal?: AbortSignal },
+  ): ReturnType<OntologyClient['validateAction']>;
+
+  applyActionBatch(
+    actions: BatchAction<T['actions']>[],
+    signal?: AbortSignal,
+  ): ReturnType<OntologyClient['applyActionBatch']>;
+}
+
+export interface TypedOntologyClientConstructor {
+  new <T extends OntologyBindings>(
+    client: OntologyClient,
+    linkTargets: { readonly linkTargets: LinkTargetsMap } | LinkTargetsMap,
+  ): TypedOntologyClient<T, true>;
+  new <T extends OntologyBindings>(
+    client: OntologyClient,
+    options?: TypedOntologyClientOptions,
+  ): TypedOntologyClient<T, false>;
+  readonly prototype: TypedOntologyClient<OntologyBindings, boolean>;
+}
+
+class TypedOntologyClientImpl<T extends OntologyBindings> {
+  private readonly linkTargets?: LinkTargetsMap;
+
   constructor(
     private readonly client: OntologyClient,
-    private readonly linkTargets?: Record<string, Record<string, string>>,
-  ) {}
+    linkTargetsOrOptions?: LinkTargetsMap | TypedOntologyClientOptions,
+  ) {
+    this.linkTargets = resolveLinkTargets(linkTargetsOrOptions);
+  }
 
   query<K extends Name<T['objects']>>(
     query: Omit<Query, 'type' | 'where'> & { type: K; where?: WhereFor<T, K> },
@@ -155,7 +262,7 @@ export class TypedOntologyClient<T extends OntologyBindings> {
   >(
     from: { type: K; id: string },
     link: L,
-    query: Omit<Query, 'type' | 'from' | 'where'> & { type?: Target; as?: string; where?: WhereFor<T, Target> } = {},
+    query: FollowQueryOptional<T, Target> = {},
     options?: QueryOptions,
   ): Promise<QueryResult<TypedObject<T['objects'][Target]>>> {
     const targetType = query.type ?? this.linkTargets?.[from.type]?.[link];
@@ -204,3 +311,6 @@ export class TypedOntologyClient<T extends OntologyBindings> {
     return this.client.applyActionBatch({ actions }, signal);
   }
 }
+
+export const TypedOntologyClient: TypedOntologyClientConstructor =
+  TypedOntologyClientImpl as unknown as TypedOntologyClientConstructor;

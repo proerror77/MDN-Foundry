@@ -52,9 +52,14 @@ export class FunctionHostClient {
     }
     const lines = createInterface({ input: child.stdout! });
     const port = await new Promise<number>((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', code => reject(new Error('Function host exited with ' + code)));
+      const fail = (error: unknown) => {
+        lines.close();
+        reject(error);
+      };
+      child.once('error', fail);
+      child.once('exit', code => fail(new Error('Function host exited with ' + code)));
       lines.once('line', line => {
+        lines.close();
         try {
           const { port } = JSON.parse(line) as { port: number };
           if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Function host reported an invalid port');
@@ -108,14 +113,26 @@ export class FunctionHostClient {
     return await this.protocol >= level;
   }
 
-  /** Stops a host this client started. */
-  async stop() {
+  /** Stops a host this client started, escalating to SIGKILL if it does not exit within `graceMs`. */
+  async stop(graceMs = 5_000) {
     const child = this.child;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
     // Held until the host exits, so this process does not end first.
     child.ref();
-    const exited = new Promise(resolve => child.once('exit', resolve));
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const exited = new Promise<void>(resolve => {
+      child.once('exit', () => {
+        if (killTimer) clearTimeout(killTimer);
+        resolve();
+      });
+    });
     child.kill('SIGTERM');
+    killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+      }
+    }, Math.max(10, graceMs));
+    killTimer.unref();
     await exited;
   }
 

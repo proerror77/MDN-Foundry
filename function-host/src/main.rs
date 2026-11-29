@@ -61,6 +61,10 @@ const PROTOCOL: u32 = 5;
 const WORLD: &str = "eigos:function/handler@0.2.0";
 /// Default capacity of the in-memory precompiled component LRU cache.
 const DEFAULT_COMPONENTS: usize = 64;
+/// Default maximum concurrent Cranelift WASM compilations.
+const DEFAULT_COMPILE_SLOTS: usize = 2;
+/// Default maximum total `.cwasm` bytes persisted in the disk cache directory (2 GiB).
+const DEFAULT_MAX_DISK_BYTES: u64 = 2 << 30;
 /// The most a callback answer may hold.
 const MAX_CALLBACK: usize = 16 << 20;
 /// The host's maxima for the limits a call may ask for.
@@ -177,15 +181,15 @@ impl Call {
             Ok(permit) => permit,
             Err(TryAcquireError::NoPermits) => {
                 let wait_started = Instant::now();
-                let acquired = tokio::time::timeout_at(
+                let wait_outcome = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(self.deadline),
                     self.compute_slots.clone().acquire_owned(),
                 )
-                .await
-                .map_err(|_| wasmtime::Error::from(Trap::Interrupt))?
-                .map_err(|e| wasmtime::Error::msg(format!("compute slot closed: {e}")))?;
+                .await;
                 self.metrics.add_slot_wait(wait_started.elapsed());
-                acquired
+                wait_outcome
+                    .map_err(|_| wasmtime::Error::from(Trap::Interrupt))?
+                    .map_err(|e| wasmtime::Error::msg(format!("compute slot closed: {e}")))?
             }
             Err(TryAcquireError::Closed) => {
                 return Err(wasmtime::Error::msg("compute slot closed"));
@@ -396,6 +400,10 @@ struct Host {
     callbacks: Arc<CallbackPool>,
     /// Where precompiled components are kept across restarts. Only this host writes it.
     data: Option<PathBuf>,
+    max_disk_bytes: u64,
+    disk_lock: Mutex<()>,
+    /// Bounds concurrent Cranelift WASM component compilations.
+    compile_slots: Arc<Semaphore>,
     /// CPU-bound WASM execution slots, released while awaiting external callbacks.
     compute_slots: Arc<Semaphore>,
     /// Total concurrent in-flight calls (CPU + I/O wait), bounding store & fiber memory.
@@ -462,6 +470,9 @@ fn load_from_disk_locked(host: &Host, sha256: &str) -> Option<Arc<HandlerPre<Cal
         .and_then(|component| check(host, &component));
     match loaded {
         Ok((pre, _)) => {
+            if let Ok(handle) = std::fs::OpenOptions::new().write(true).open(&file) {
+                let _ = handle.set_modified(std::time::SystemTime::now());
+            }
             let pre = Arc::new(pre);
             host.cache.lock().unwrap().insert(sha256.to_string(), pre.clone());
             Some(pre)
@@ -469,6 +480,54 @@ fn load_from_disk_locked(host: &Host, sha256: &str) -> Option<Arc<HandlerPre<Cal
         Err(_) => {
             let _ = std::fs::remove_file(&file);
             None
+        }
+    }
+}
+
+/// Evicts oldest/least-recently-used `.cwasm` artifacts so total disk usage stays within `max_bytes`.
+fn enforce_disk_cache_budget(dir: &Path, max_bytes: u64, keep_sha256: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(PathBuf, String, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("cwasm") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let len = meta.len();
+        total = total.saturating_add(len);
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        files.push((path, stem, len, modified));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
+    for (path, stem, len, _) in &files {
+        if total <= max_bytes {
+            break;
+        }
+        if keep_sha256.is_some_and(|keep| keep == stem) {
+            continue;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(*len);
+        }
+    }
+    if total > max_bytes {
+        for (path, stem, len, _) in &files {
+            if total <= max_bytes {
+                break;
+            }
+            if keep_sha256.is_some_and(|keep| keep == stem) && std::fs::remove_file(path).is_ok() {
+                total = total.saturating_sub(*len);
+            }
         }
     }
 }
@@ -523,16 +582,31 @@ async fn upload(State(host): State<Shared>, headers: HeaderMap, body: Bytes) -> 
         return Ok(Json(json!({ "sha256": sha256, "cached": true })));
     }
     let guard = host.singleflight.lock(&sha256).await;
+    if host.cache.lock().unwrap().get(&sha256).is_some() {
+        host.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(Json(json!({ "sha256": sha256, "cached": true })));
+    }
+    if host.data.is_some() {
+        let host_for_disk = host.clone();
+        let sha_for_disk = sha256.clone();
+        let from_disk = tokio::task::spawn_blocking(move || load_from_disk_locked(&host_for_disk, &sha_for_disk))
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if from_disk.is_some() {
+            host.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(Json(json!({ "sha256": sha256, "cached": true })));
+        }
+    }
+    host.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+    let compile_permit = host
+        .compile_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        if host.cache.lock().unwrap().get(&sha256).is_some() {
-            host.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Json(json!({ "sha256": sha256, "cached": true })));
-        }
-        host.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
-        if load_from_disk_locked(&host, &sha256).is_some() {
-            return Ok(Json(json!({ "sha256": sha256, "cached": true })));
-        }
+        let _compile_permit = compile_permit;
         let started = Instant::now();
         let component = Component::new(&host.engine, &body)
             .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("Not a WebAssembly component: {e:#}")))?;
@@ -542,14 +616,20 @@ async fn upload(State(host): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             .serialize()
             .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         if let Some(dir) = &host.data {
-            let partial = dir.join(format!(
-                "{sha256}.{}.{}.partial",
-                std::process::id(),
-                PARTIAL.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&partial, &bytes)
-                .and_then(|()| std::fs::rename(&partial, precompiled(dir, &sha256)))
-                .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let _disk_guard = host.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if (bytes.len() as u64) <= host.max_disk_bytes {
+                let partial = dir.join(format!(
+                    "{sha256}.{}.{}.partial",
+                    std::process::id(),
+                    PARTIAL.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::write(&partial, &bytes)
+                    .and_then(|()| std::fs::rename(&partial, precompiled(dir, &sha256)))
+                    .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                enforce_disk_cache_budget(dir, host.max_disk_bytes, Some(&sha256));
+            } else {
+                enforce_disk_cache_budget(dir, host.max_disk_bytes, None);
+            }
         }
         host.cache.lock().unwrap().insert(sha256.clone(), Arc::new(pre));
         Ok(Json(json!({
@@ -614,6 +694,14 @@ fn callback(spec: &CallbackSpec) -> Result<Callback, String> {
     Ok(Callback { port, path: format!("/{path}"), token: spec.token.clone() })
 }
 
+fn deadline_outcome(elapsed: Duration) -> Value {
+    json!({
+        "error": { "kind": "deadline", "message": Trap::Interrupt.to_string() },
+        "fuelUsed": 0,
+        "ms": milliseconds(elapsed),
+    })
+}
+
 /// Runs one call asynchronously in a fresh store and describes how it ended.
 async fn run(
     host: &Host,
@@ -621,6 +709,8 @@ async fn run(
     call: &Invoke,
     callback: Option<Callback>,
     compute_permit: OwnedSemaphorePermit,
+    started: Instant,
+    deadline: Instant,
 ) -> Value {
     let limits = &call.limits;
     let stderr = MemoryOutputPipe::new(STDERR_BYTES);
@@ -636,7 +726,6 @@ async fn run(
         table_elements: 0,
         refused: false,
     };
-    let deadline = Instant::now() + Duration::from_millis(limits.deadline_ms);
     let mut store = Store::new(
         &host.engine,
         Call {
@@ -664,7 +753,6 @@ async fn run(
         }
     });
 
-    let started = Instant::now();
     let execution = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
         let handler = pre.instantiate_async(&mut store).await?;
         handler.call_invoke(&mut store, &call.input).await
@@ -732,37 +820,68 @@ async fn invoke(State(host): State<Shared>, Json(call): Json<Invoke>) -> Result<
             format!("The input exceeds {} bytes", limits.input_bytes),
         ));
     }
-    let pre = find_or_load(&host, &call.sha256)
-        .await?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "Unknown component; upload it first"))?;
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(limits.deadline_ms);
 
-    let _call_permit = host
-        .call_slots
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let pre = match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), find_or_load(&host, &call.sha256)).await {
+        Ok(res) => res?.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "Unknown component; upload it first"))?,
+        Err(_) => return Ok(Json(deadline_outcome(started.elapsed()))),
+    };
+
+    let _call_permit = match host.call_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => {
+            if Instant::now() >= deadline {
+                return Ok(Json(deadline_outcome(started.elapsed())));
+            }
+            let wait_started = Instant::now();
+            let waited = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                host.call_slots.clone().acquire_owned(),
+            )
+            .await;
+            host.metrics.add_slot_wait(wait_started.elapsed());
+            match waited {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(e)) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e)),
+                Err(_) => return Ok(Json(deadline_outcome(started.elapsed()))),
+            }
+        }
+        Err(TryAcquireError::Closed) => {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "call slots closed"));
+        }
+    };
     let _active = CounterGuard::new(&host.metrics.active_calls);
 
     let compute_permit = match host.compute_slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(TryAcquireError::NoPermits) => {
+            if Instant::now() >= deadline {
+                return Ok(Json(deadline_outcome(started.elapsed())));
+            }
             let wait_started = Instant::now();
-            let permit = host
-                .compute_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
+            let waited = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                host.compute_slots.clone().acquire_owned(),
+            )
+            .await;
             host.metrics.add_slot_wait(wait_started.elapsed());
-            permit
+            match waited {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(e)) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e)),
+                Err(_) => return Ok(Json(deadline_outcome(started.elapsed()))),
+            }
         }
         Err(TryAcquireError::Closed) => {
             return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "compute slots closed"));
         }
     };
 
-    Ok(Json(run(&host, &pre, &call, reach, compute_permit).await))
+    if Instant::now() >= deadline {
+        return Ok(Json(deadline_outcome(started.elapsed())));
+    }
+
+    Ok(Json(run(&host, &pre, &call, reach, compute_permit, started, deadline).await))
 }
 
 async fn health(State(host): State<Shared>) -> Json<Value> {
@@ -800,7 +919,14 @@ async fn shutdown() {
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
 }
 
-fn build_host(data: Option<PathBuf>, slot_count: usize, max_calls: usize, capacity: usize) -> Shared {
+fn build_host_with_limits(
+    data: Option<PathBuf>,
+    slot_count: usize,
+    max_calls: usize,
+    capacity: usize,
+    compile_slots: usize,
+    max_disk_bytes: u64,
+) -> Shared {
     let mut config = Config::new();
     // Wasmtime 50 enables async execution by default; async host/guest entrypoints are wired via
     // `add_to_linker_async`, async `bindgen!`, `instantiate_async`, and `epoch_deadline_callback`.
@@ -815,6 +941,9 @@ fn build_host(data: Option<PathBuf>, slot_count: usize, max_calls: usize, capaci
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).expect("WASI");
     world::Handler::add_to_linker::<Call, wasmtime::component::HasSelf<Call>>(&mut linker, |call| call)
         .expect("Ontology imports");
+    if let Some(dir) = &data {
+        enforce_disk_cache_budget(dir, max_disk_bytes, None);
+    }
     Arc::new(Host {
         engine,
         linker,
@@ -822,11 +951,26 @@ fn build_host(data: Option<PathBuf>, slot_count: usize, max_calls: usize, capaci
         singleflight: Arc::new(KeyLocks::new()),
         callbacks: Arc::new(CallbackPool::new(MAX_CALLBACK)),
         data,
+        max_disk_bytes,
+        disk_lock: Mutex::new(()),
+        compile_slots: Arc::new(Semaphore::new(compile_slots.max(1))),
         compute_slots: Arc::new(Semaphore::new(slot_count)),
         call_slots: Arc::new(Semaphore::new(max_calls)),
         slot_count,
         metrics: Arc::new(Metrics::default()),
     })
+}
+
+#[cfg(test)]
+fn build_host(data: Option<PathBuf>, slot_count: usize, max_calls: usize, capacity: usize) -> Shared {
+    build_host_with_limits(
+        data,
+        slot_count,
+        max_calls,
+        capacity,
+        DEFAULT_COMPILE_SLOTS,
+        DEFAULT_MAX_DISK_BYTES,
+    )
 }
 
 fn router(host: Shared) -> Router {
@@ -862,7 +1006,15 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(DEFAULT_COMPONENTS);
-    let host = build_host(data, slot_count, max_calls, capacity);
+    let compile_slots = env("EIGOS_FUNCTION_HOST_COMPILE_SLOTS")
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_COMPILE_SLOTS);
+    let max_disk_bytes = env("EIGOS_FUNCTION_HOST_MAX_DISK_BYTES")
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_DISK_BYTES);
+    let host = build_host_with_limits(data, slot_count, max_calls, capacity, compile_slots, max_disk_bytes);
     let port: u16 = env("EIGOS_FUNCTION_HOST_PORT").and_then(|p| p.parse().ok()).unwrap_or(0);
     // Loopback only: the host runs code that definition editors publish, and it has no authentication of its own.
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -914,5 +1066,126 @@ mod tests {
         assert_eq!(body["cacheHits"], 0);
         assert_eq!(body["cacheMisses"], 0);
         assert_eq!(body["slotWaitMsTotal"], 0.0);
+    }
+
+    #[test]
+    fn disk_cache_evicts_oldest_cwasm_to_stay_within_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "eigos-fh-disk-test-{}-{}",
+            std::process::id(),
+            PARTIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join(format!("{}.cwasm", "a".repeat(64)));
+        let b = dir.join(format!("{}.cwasm", "b".repeat(64)));
+        let c = dir.join(format!("{}.cwasm", "c".repeat(64)));
+        std::fs::write(&a, vec![1u8; 100]).unwrap();
+        std::fs::write(&b, vec![2u8; 100]).unwrap();
+        std::fs::write(&c, vec![3u8; 100]).unwrap();
+
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(base + Duration::from_secs(10)).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&b).unwrap().set_modified(base + Duration::from_secs(20)).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&c).unwrap().set_modified(base + Duration::from_secs(30)).unwrap();
+
+        // Touch `a` as more recent than `b` so `b` becomes LRU.
+        std::fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(base + Duration::from_secs(40)).unwrap();
+
+        enforce_disk_cache_budget(&dir, 220, Some(&"c".repeat(64)));
+        assert!(a.exists(), "recently accessed artifact should remain");
+        assert!(!b.exists(), "least-recently-used artifact should be evicted");
+        assert!(c.exists(), "newly written artifact should remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invoke_enforces_deadline_before_slot_acquisition() {
+        let host = build_host_with_limits(None, 1, 1, DEFAULT_COMPONENTS, 1, DEFAULT_MAX_DISK_BYTES);
+        assert_eq!(host.compile_slots.available_permits(), 1);
+        let sha = "d".repeat(64);
+        // Hold the component singleflight lock to simulate an in-flight disk load, and verify pre-slot deadline fires promptly.
+        let _held_load = host.singleflight.lock(&sha).await;
+        let started = Instant::now();
+        let Json(outcome) = invoke(
+            State(host.clone()),
+            Json(Invoke {
+                sha256: sha.clone(),
+                input: "{}".into(),
+                limits: Limits {
+                    fuel: 1_000_000,
+                    memory_mb: 16,
+                    deadline_ms: 40,
+                    input_bytes: MAX_INPUT,
+                    output_bytes: MAX_OUTPUT,
+                },
+                callback: None,
+            }),
+        )
+        .await
+        .expect("deadline outcome JSON");
+        assert_eq!(outcome["error"]["kind"], "deadline");
+        assert_eq!(outcome["fuelUsed"], 0);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop(_held_load);
+
+        // If the fixture component is built, also verify call_slots and compute_slots queue wait respect deadline_ms.
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fixtures/echo_rust.wasm");
+        if let Ok(bytes) = std::fs::read(&fixture) {
+            let real_sha = sha256_hex(&bytes);
+            let mut headers = HeaderMap::new();
+            headers.insert("x-eigos-sha256", real_sha.parse().unwrap());
+            let _ = upload(State(host.clone()), headers, axum::body::Bytes::from(bytes))
+                .await
+                .expect("upload echo_rust");
+
+            // Saturate call_slots (1 permit) and verify invoke times out at ~deadline_ms instead of hanging.
+            let held_call = host.call_slots.clone().acquire_owned().await.unwrap();
+            let t0 = Instant::now();
+            let Json(call_wait_outcome) = invoke(
+                State(host.clone()),
+                Json(Invoke {
+                    sha256: real_sha.clone(),
+                    input: "{}".into(),
+                    limits: Limits {
+                        fuel: 1_000_000,
+                        memory_mb: 16,
+                        deadline_ms: 40,
+                        input_bytes: MAX_INPUT,
+                        output_bytes: MAX_OUTPUT,
+                    },
+                    callback: None,
+                }),
+            )
+            .await
+            .expect("call slot deadline outcome");
+            assert_eq!(call_wait_outcome["error"]["kind"], "deadline");
+            assert!(t0.elapsed() < Duration::from_millis(500));
+            drop(held_call);
+
+            // Saturate compute_slots (1 permit) and verify invoke times out at ~deadline_ms instead of hanging.
+            let held_compute = host.compute_slots.clone().acquire_owned().await.unwrap();
+            let t1 = Instant::now();
+            let Json(compute_wait_outcome) = invoke(
+                State(host.clone()),
+                Json(Invoke {
+                    sha256: real_sha,
+                    input: "{}".into(),
+                    limits: Limits {
+                        fuel: 1_000_000,
+                        memory_mb: 16,
+                        deadline_ms: 40,
+                        input_bytes: MAX_INPUT,
+                        output_bytes: MAX_OUTPUT,
+                    },
+                    callback: None,
+                }),
+            )
+            .await
+            .expect("compute slot deadline outcome");
+            assert_eq!(compute_wait_outcome["error"]["kind"], "deadline");
+            assert!(t1.elapsed() < Duration::from_millis(500));
+            drop(held_compute);
+        }
     }
 }

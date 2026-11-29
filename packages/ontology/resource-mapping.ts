@@ -13,6 +13,7 @@ export const resourceGroups = {
   struct: 'structTypes',
   group: 'typeGroups',
   agentProfile: 'agentProfiles',
+  decisionPolicy: 'decisionPolicies',
 } as const;
 export type ResourceKind = keyof typeof resourceGroups;
 export type ResourceNameMap = Partial<Record<ResourceKind, Record<string, string>>>;
@@ -88,8 +89,16 @@ export function remapResources(
     type.apiName = rename('object', type.apiName);
     for (const tag of type.typeClasses??[]) if(tag.kind==='machinery-log') tag.name=rename('object',tag.name);
     if (type.machinery) {
-      for (const edge of type.machinery.transitions) if (edge.action) edge.action = rename('action', edge.action);
+      for (const edge of type.machinery.transitions) {
+        if (edge.action) edge.action = rename('action', edge.action);
+        for (const condition of edge.execution?.requires ?? []) {
+          condition.process = rename('object', condition.process);
+        }
+      }
       for (const child of type.machinery.subprocesses ?? []) child.process = rename('object', child.process);
+      if (type.machinery.parallel) {
+        type.machinery.parallel = type.machinery.parallel.map(name => rename('object', name));
+      }
     }
     Object.values(type.properties).forEach(property);
     type.groups = type.groups?.map((name) => rename('group', name));
@@ -148,6 +157,9 @@ export function remapResources(
       if ('webhook' in effect && effect.webhook.function)
         effect.webhook.function = rename('function', effect.webhook.function);
     if (action.result) action.result.type = rename('object', action.result.type);
+    if (action.reservation?.sharedSource) {
+      action.reservation.sharedSource = rename('datasource', action.reservation.sharedSource);
+    }
     for (const rule of action.rules ?? []) {
       if (rule.op === 'createObject') rule.object.type = rename('object', rule.object.type);
       if (rule.op === 'addLink' || rule.op === 'removeLink') {
@@ -195,6 +207,19 @@ export function remapResources(
     for (const hint of profile.instructions ?? []) {
       if (hint.action) hint.action = rename('action', hint.action);
       if (hint.function) hint.function = rename('function', hint.function);
+    }
+  }
+  for (const policy of document.decisionPolicies ?? []) {
+    policy.apiName = rename('decisionPolicy', policy.apiName);
+    policy.decisionType = rename('object', policy.decisionType);
+    policy.observationType = rename('object', policy.observationType);
+    if (policy.observationSource) policy.observationSource = rename('datasource', policy.observationSource);
+    policy.matchFunction = rename('function', policy.matchFunction);
+    if (policy.evaluateOutcomeFunction) {
+      policy.evaluateOutcomeFunction = rename('function', policy.evaluateOutcomeFunction);
+    }
+    if (policy.autoObserve) {
+      policy.autoObserve.process = rename('object', policy.autoObserve.process);
     }
   }
   delete document.imports;

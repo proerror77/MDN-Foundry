@@ -56,16 +56,51 @@ function whereFields(props: OntologyDocument['objectTypes'][number]['properties'
   return `{ ${fields(members)} }`;
 }
 
+function frozenValue(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `Object.freeze([${value.map(frozenValue).join(', ')}])`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .map(([key, child]) => `${JSON.stringify(key)}: ${frozenValue(child)}`);
+  return `Object.freeze({${entries.length ? ' ' + entries.join(', ') + ' ' : ''}})`;
+}
+
+function ambientType(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `readonly [${value.map(ambientType).join(', ')}]`;
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .map(([key, child]) => `readonly ${JSON.stringify(key)}: ${ambientType(child)};`);
+    return entries.length ? `{ ${entries.join(' ')} }` : 'Record<string, never>';
+  }
+  return 'unknown';
+}
+
 /** Emit TypeScript from describe()'s permission-filtered published definition. */
 export interface SDKSelection {
   objects: readonly string[];
   actions: readonly string[];
   functions: readonly string[];
+  interfaces?: readonly string[];
 }
-/** Select resources from an already authorized definition. Keep the server's access check on every call. */
-export function generateOntologyTypes(document: OntologyDocument, selection?: SDKSelection): string {
+
+export interface OntologyModulePair {
+  js: string;
+  dts: string;
+}
+
+export interface OntologyModuleOptions {
+  publication?: Record<string, unknown>;
+}
+
+function compileOntologyArtifacts(
+  document: OntologyDocument,
+  selection?: SDKSelection,
+  options?: OntologyModuleOptions,
+) {
   const { id, version, objectTypes, interfaceTypes, linkTypes, actionTypes, functionTypes } = document;
-  const selected = <T extends {apiName:string}>(resources: T[], names?: readonly string[]) => {
+  const selected = <T extends { apiName: string }>(resources: T[], names?: readonly string[]) => {
     if (!names) return resources;
     const allowed = new Set(names);
     const result = resources.filter(resource => allowed.has(resource.apiName));
@@ -74,12 +109,31 @@ export function generateOntologyTypes(document: OntologyDocument, selection?: SD
   };
   const chosenObjects = selected(objectTypes, selection?.objects);
   const chosenObjectNames = new Set(chosenObjects.map(type => type.apiName));
+  const interfacesByName = new Map(interfaceTypes.map(iface => [iface.apiName, iface]));
+  const chosenInterfaces = !selection
+    ? interfaceTypes
+    : selection.interfaces !== undefined
+      ? selected(interfaceTypes, selection.interfaces)
+      : (() => {
+          const keep = new Set<string>();
+          const visit = (name: string) => {
+            if (keep.has(name)) return;
+            const iface = interfacesByName.get(name);
+            if (!iface) return;
+            keep.add(name);
+            for (const parent of iface.extends ?? []) visit(parent);
+          };
+          for (const obj of chosenObjects) {
+            for (const ifaceName of Object.keys(obj.interfaces)) visit(ifaceName);
+          }
+          return interfaceTypes.filter(iface => keep.has(iface.apiName));
+        })();
   const objects = chosenObjects.map(type => {
     const members = Object.fromEntries(Object.entries(type.properties).map(([key, value]) =>
       [key, { type: schemaType(value.schema), required: value.required }]));
     return `${JSON.stringify(type.apiName)}: { ${fields(members)} };`;
   });
-  const interfaces = interfaceTypes.map(iface => {
+  const interfaces = chosenInterfaces.map(iface => {
     const optional = new Set(iface.optionalProperties);
     const propMembers = Object.fromEntries(Object.entries(iface.properties).map(([key, value]) =>
       [key, { type: schemaType(value.schema), required: value.required && !optional.has(key) }]));
@@ -121,18 +175,16 @@ export function generateOntologyTypes(document: OntologyDocument, selection?: SD
   );
   const where = [
     ...chosenObjects.map(type => `${JSON.stringify(type.apiName)}: ${whereFields(type.properties)};`),
-    ...interfaceTypes.map(iface => `${JSON.stringify(iface.apiName)}: ${whereFields(iface.properties)};`),
+    ...chosenInterfaces.map(iface => `${JSON.stringify(iface.apiName)}: ${whereFields(iface.properties)};`),
   ];
   const actions = selected(actionTypes, selection?.actions).map(action =>
     `${JSON.stringify(action.apiName)}: ${inputType(action.parameters)};`);
-  const functions = selected(functionTypes.filter(fn => !fn.edits),selection?.functions).map(fn =>
+  const functions = selected(functionTypes.filter(fn => !fn.edits), selection?.functions).map(fn =>
     `${JSON.stringify(fn.apiName)}: { input: ${inputType(fn.parameters)}; result: ${schemaType(fn.returns)} };`);
   const group = (name: string, entries: string[]) =>
     [`  ${name}: {`, ...entries.sort().map(entry => `    ${entry}`), '  };'];
-  return [
-    '// Generated from a published Ontology definition.',
-    `export const publication = ${JSON.stringify({ id, version })} as const;`,
-    `export const linkTargets = ${JSON.stringify(sortedTargetMap)} as const;`,
+  const publication = options?.publication ?? { id, version };
+  const typeLines = [
     'type Arguments<T> = T extends Record<string, unknown> ? T : Record<string, unknown>;',
     'type Scalar = string | number | boolean | null;',
     'type WhereValue<T> = Extract<T, Scalar> | null;',
@@ -144,6 +196,42 @@ export function generateOntologyTypes(document: OntologyDocument, selection?: SD
     ...group('actions', actions),
     ...group('functions', functions),
     '};',
+  ];
+  return { publication, sortedTargetMap, typeLines };
+}
+
+/** Select resources from an already authorized definition. Keep the server's access check on every call. */
+export function generateOntologyTypes(document: OntologyDocument, selection?: SDKSelection): string {
+  const { publication, sortedTargetMap, typeLines } = compileOntologyArtifacts(document, selection);
+  return [
+    '// Generated from a published Ontology definition.',
+    `export const publication = ${JSON.stringify(publication)} as const;`,
+    `export const linkTargets = ${JSON.stringify(sortedTargetMap)} as const;`,
+    ...typeLines,
     '',
   ].join('\n');
+}
+
+/** Emit a runtime ESM `.js` + valid ambient `.d.ts` pair with frozen `publication` and `linkTargets`. */
+export function generateOntologyModulePair(
+  document: OntologyDocument,
+  selection?: SDKSelection,
+  options?: OntologyModuleOptions,
+): OntologyModulePair {
+  const { publication, sortedTargetMap, typeLines } = compileOntologyArtifacts(document, selection, options);
+  const header = '// Generated from a published Ontology definition.';
+  const js = [
+    header,
+    `export const publication = ${frozenValue(publication)};`,
+    `export const linkTargets = ${frozenValue(sortedTargetMap)};`,
+    '',
+  ].join('\n');
+  const dts = [
+    header,
+    `export declare const publication: ${ambientType(publication)};`,
+    `export declare const linkTargets: ${ambientType(sortedTargetMap)};`,
+    ...typeLines,
+    '',
+  ].join('\n');
+  return { js, dts };
 }

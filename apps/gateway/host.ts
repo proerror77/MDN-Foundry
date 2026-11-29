@@ -373,13 +373,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     await access.refresh(undefined, ontologies.length ? ontologies : undefined);
     if (!await access.checkReturnRequirements(requirements)) throw new PermissionDenied('Result permissions changed');
   };
-  const query = async (p: Principal, raw: unknown) => {
+  const query = async (p: Principal, raw: unknown, req?: Request) => {
     requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = queryInput.parse(raw);
+    if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
     const scoped = !input.taskId && !input.scenarioId;
     const model = scoped ? await metadata.active(input.ontology ?? ontologyId) : await modelFor(p, input.taskId, input.scenarioId, undefined, input.ontology);
     const access = await Access.load(db, p, undefined, [model.document.id]);
     const result = await new Objects(db, model, access).query(input.query);
     await confirmReadAccess(access);
+    if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
     return result;
   };
   const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}) => {
@@ -500,7 +502,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.post('/tasks/:id/cancel', async (req, res) => res.json(publicTask(await tasks.cancel(principal(req), String(req.params.id)))));
   business?.mountTasks(app, tasks, metadata, principal, publicTask);
   app.get('/ontology',async(req,res)=>{const p=principal(req);requireScope(p,'ontology:read');const ontology=typeof req.query.ontology==='string'?req.query.ontology:ontologyId;res.json((await Access.load(db,p)).describe(await metadata.active(ontology)));});
-  app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body)));
+  app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body, req)));
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
       return res.json(await evaluate(principal(req),req.body));
@@ -592,6 +594,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (res.destroyed) disconnected();
       try {
         cancel.signal.throwIfAborted();
+        const memberAuthorize = member ? authorizeMemberSubmission(req) : undefined;
+        const codeDigest = requestId !== undefined ? digest(['execute_ontology_action', code]) : undefined;
+        if (requestId !== undefined) {
+          const prior = await tasks.findByRequestId(p, requestId, {
+            codeDigest,
+            authorize: memberAuthorize,
+          });
+          if (prior) return { value: prior.value, task: publicTask(prior.task) };
+        } else if (memberAuthorize) {
+          await db.transaction(memberAuthorize);
+        }
         const access = await Access.load(db, p), model = await metadata.active();
         const graph = new Objects(db, model, access);
         let stagedAction: ActionCall | undefined;
@@ -599,15 +612,20 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
           const page = await graph.query(input);
           await confirmReadAccess(access);
           return page;
-        }, cancel.signal, requestId === undefined ? undefined : input => { stagedAction = input; });
+        }, cancel.signal, requestId === undefined ? undefined : input => { stagedAction = input; }, { owner: p.owner });
         await confirmReadAccess(access);
-        if (requestId === undefined) return value;
+        if (requestId === undefined) {
+          if (memberAuthorize) await db.transaction(memberAuthorize);
+          return value;
+        }
         const action = stagedAction;
         if (!action) throw new InvalidInput('Call and await applyAction() to submit a published Action');
         const task = await tasks.submit(p, { requestId, message: 'Execute the selected published Action' }, {
           actionInvocation: { action }, expectedRelease: model.release,
+          codeExecution: { digest: codeDigest!, value, requirements: access.dataRequirements() },
           authorize: async client => {
             cancel.signal.throwIfAborted();
+            await memberAuthorize?.(client);
             if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Result permissions changed');
           },
           admit: async (client, release) => {
@@ -634,7 +652,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         }));
       };
       server.registerTool('describe_ontology', memberDescribeOntologyToolConfig, input => response(() => describe(input)));
-      server.registerTool('query_ontology', memberQueryOntologyToolConfig, input => response(() => query(p, input)));
+      server.registerTool('query_ontology', memberQueryOntologyToolConfig, input => response(() => query(p, input, req)));
       server.registerTool('apply_ontology_action', memberApplyActionToolConfig, ({ requestId, ontology, ...action }) => response(() => queueAction(requestId, ontology, action)));
       server.registerTool('complete_with_action', memberCompleteWithActionToolConfig, ({ requestId, ontology, action, read }) => response(() => queueAction(requestId, ontology, action, read)));
       server.registerTool('respond_to_task', memberRespondToTaskToolConfig, ({ taskId, ...answer }) => response(async () => publicTask(await pa.respond(p, taskId, answer, undefined, authorizeMemberSubmission(req)))));
@@ -663,7 +681,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     server.registerTool('list_scenarios', listScenariosToolConfig, input=>response(()=>scenarioList(p,input.cursor,input.ontology)));
     server.registerTool('inspect_scenario', inspectScenarioToolConfig, input=>response(()=>scenarioRead(p,input.scenarioId,input.ontology)));
     server.registerTool('discard_scenario', discardScenarioToolConfig, input=>response(()=>scenarioDiscard(p,input.scenarioId,input.revision,input.ontology)));
-    server.registerTool('query_ontology', queryOntologyToolConfig, input => response(() => query(p, input)));
+    server.registerTool('query_ontology', queryOntologyToolConfig, input => response(() => query(p, input, req)));
     server.registerTool('stream_ontology_function', streamFunctionToolConfig,
       (input,ctx) => response(async () => {
         const token=ctx.mcpReq._meta?.progressToken;
