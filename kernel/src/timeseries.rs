@@ -2,11 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_postgres::Client;
+use tokio_postgres::IsolationLevel;
 
+use crate::pg::{PgOpError, PgPool};
 use crate::spatial::{check_bbox, check_distance, check_polygon, GeoPolygon};
+use crate::types::{failure, invalid, quote, stale, Failure};
 
-#[derive(Deserialize)]
+const MAX_BUCKETS: usize = 50_000;
+
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSpec {
   #[serde(default = "default_tumbling")]
@@ -17,7 +21,7 @@ pub struct WindowSpec {
 }
 fn default_tumbling() -> String { "tumbling".to_string() }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum SpatialFilter {
   #[serde(rename_all = "camelCase")]
@@ -28,7 +32,7 @@ pub enum SpatialFilter {
   WithinPolygon { crs: String, polygon: GeoPolygon },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TimeSeriesQueryRequest {
   pub owner: String,
@@ -91,8 +95,57 @@ fn aggregate(vals: &[f64], op: &str) -> Option<f64> {
   }
 }
 
+/// Pure-Rust RFC 3339 timestamp parser returning Unix epoch milliseconds (truncating sub-ms to match JS `Date.parse`).
+pub fn parse_iso_ms(raw: &str) -> Option<i64> {
+  let s = raw.trim();
+  let (date_part, rest) = s.split_once('T').or_else(|| s.split_once('t'))?;
+  let mut d_parts = date_part.split('-');
+  let year: i64 = d_parts.next()?.parse().ok()?;
+  let month: i64 = d_parts.next()?.parse().ok()?;
+  let day: i64 = d_parts.next()?.parse().ok()?;
+  if d_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+
+  let (time_part, offset_secs) = if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+    (t, 0i64)
+  } else if let Some(idx) = rest.rfind(['+', '-']) {
+    let (t, off) = rest.split_at(idx);
+    let sign = if off.starts_with('-') { -1i64 } else { 1i64 };
+    let (oh, om) = off[1..].split_once(':')?;
+    let h: i64 = oh.parse().ok()?;
+    let m: i64 = om.parse().ok()?;
+    if h > 23 || m > 59 { return None; }
+    (t, sign * (h * 3600 + m * 60))
+  } else {
+    return None;
+  };
+
+  let (clock, frac) = time_part.split_once('.').unwrap_or((time_part, ""));
+  let mut t_parts = clock.split(':');
+  let hour: i64 = t_parts.next()?.parse().ok()?;
+  let minute: i64 = t_parts.next()?.parse().ok()?;
+  let second: i64 = t_parts.next()?.parse().ok()?;
+  if t_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 { return None; }
+  if !frac.bytes().all(|b| b.is_ascii_digit()) { return None; }
+  let millis: i64 = if frac.is_empty() {
+    0
+  } else {
+    let padded = format!("{frac:0<3}");
+    padded[..3].parse().ok()?
+  };
+
+  let y = if month <= 2 { year - 1 } else { year };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400;
+  let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146_097 + doe - 719_468;
+  let secs = days.checked_mul(86_400)?
+    .checked_add(hour * 3600 + minute * 60 + second)?
+    .checked_sub(offset_secs)?;
+  secs.checked_mul(1000)?.checked_add(millis)
+}
+
 fn format_epoch_ms(ms: i64) -> String {
-  // Format milliseconds since Unix epoch as canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
   let secs = ms.div_euclid(1000);
   let millis = ms.rem_euclid(1000);
   let days = secs.div_euclid(86_400);
@@ -100,7 +153,6 @@ fn format_epoch_ms(ms: i64) -> String {
   let hour = rem / 3600;
   let min = (rem % 3600) / 60;
   let sec = rem % 60;
-  // Howard Hinnant's civil_from_days algorithm (exact Gregorian calendar).
   let z = days + 719_468;
   let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
   let doe = (z - era * 146_097) as u64;
@@ -115,29 +167,61 @@ fn format_epoch_ms(ms: i64) -> String {
 }
 
 pub async fn execute_timeseries(
-  client: &Client,
-  schema: &str,
+  pool: &std::sync::Arc<PgPool>,
+  database: &str,
+  schema_raw: &str,
+  loaded_projection: &str,
   req: TimeSeriesQueryRequest,
-) -> Result<Value, (u16, String)> {
+) -> Result<Value, Failure> {
+  if req.projection != loaded_projection {
+    return Err(stale("the kernel holds another projection"));
+  }
+  let from_ms = match req.from.as_deref() {
+    Some(s) => Some(parse_iso_ms(s).ok_or_else(|| invalid("Invalid RFC 3339 from timestamp"))?),
+    None => None,
+  };
+  let to_ms = match req.to.as_deref() {
+    Some(s) => Some(parse_iso_ms(s).ok_or_else(|| invalid("Invalid RFC 3339 to timestamp"))?),
+    None => None,
+  };
   let limit = req.limit.unwrap_or(10_000).clamp(1, 50_000);
-  let from_opt = req.from.as_deref();
-  let to_opt = req.to.as_deref();
-  let sql = format!(
-    "SELECT (EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
-            to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
-            value_num, value_str, lat, lng, altitude, speed, crs,
-            to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
-       FROM {schema}.time_series_points
-      WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4
-        AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
-        AND ($6::text IS NULL OR ts < $6::text::timestamptz)
-      ORDER BY ts ASC
-      LIMIT $7"
-  );
-  let rows = client
-    .query(&sql, &[&req.owner, &req.projection, &req.sync, &req.series_id, &from_opt, &to_opt, &limit])
-    .await
-    .map_err(|e| (500u16, e.to_string()))?;
+  let schema = quote(schema_raw);
+  let req_owned = req.clone();
+  let rows = pool
+    .run(database, move |client| {
+      let schema = schema.clone();
+      let r = req_owned.clone();
+      Box::pin(async move {
+        let tx = client
+          .build_transaction()
+          .isolation_level(IsolationLevel::RepeatableRead)
+          .read_only(true)
+          .start()
+          .await?;
+        let owner_ref = r.owner.as_str();
+        tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&owner_ref]).await?;
+        let from_opt = r.from.as_deref();
+        let to_opt = r.to.as_deref();
+        let sql = format!(
+          "SELECT floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
+                  to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
+                  value_num, value_str, lat, lng, altitude, speed, crs,
+                  to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
+             FROM {schema}.time_series_points
+            WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4
+              AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
+              AND ($6::text IS NULL OR ts < $6::text::timestamptz)
+            ORDER BY ts ASC
+            LIMIT $7"
+        );
+        let fetched = tx
+          .query(&sql, &[&r.owner, &r.projection, &r.sync, &r.series_id, &from_opt, &to_opt, &limit])
+          .await?;
+        tx.commit().await?;
+        Ok::<_, PgOpError>(fetched)
+      })
+    })
+    .await?;
 
   let mut points: Vec<(i64, OutPoint)> = Vec::with_capacity(rows.len());
   for row in rows {
@@ -164,7 +248,7 @@ pub async fn execute_timeseries(
           check_polygon(p_crs, p_lat, p_lng, q_crs, polygon)
         }
       }
-      .map_err(|msg| (409u16, msg))?;
+      .map_err(|msg| failure(axum::http::StatusCode::CONFLICT, msg))?;
       if !matched { continue; }
     }
     points.push((ts_ms, OutPoint { ts, value, value_str, lat, lng, altitude, speed, crs, observed_at }));
@@ -185,42 +269,66 @@ pub async fn execute_timeseries(
   let size_ms = win.size_ms.max(1_000);
   let step_ms = if win.kind == "tumbling" { size_ms } else { win.step_ms.unwrap_or(size_ms).max(1_000) };
 
-  // Parse explicit from/to epoch ms via PG if provided to match ISO offset handling identically.
-  let from_ms = match from_opt {
-    Some(s) => {
-      let r = client
-        .query_one("SELECT (EXTRACT(EPOCH FROM $1::text::timestamptz) * 1000)::bigint", &[&s])
-        .await
-        .map_err(|e| (400u16, e.to_string()))?;
-      Some(r.get::<_, i64>(0))
-    }
-    None => None,
-  };
-  let to_ms = match to_opt {
-    Some(s) => {
-      let r = client
-        .query_one("SELECT (EXTRACT(EPOCH FROM $1::text::timestamptz) * 1000)::bigint", &[&s])
-        .await
-        .map_err(|e| (400u16, e.to_string()))?;
-      Some(r.get::<_, i64>(0))
-    }
-    None => None,
-  };
-
   let start = from_ms.unwrap_or_else(|| numeric[0].0.div_euclid(step_ms) * step_ms);
-  let end = to_ms.unwrap_or_else(|| numeric.last().unwrap().0 + 1);
+  let end = to_ms.unwrap_or_else(|| numeric.last().unwrap().0.saturating_add(1));
+  if end <= start {
+    return Ok(json!({ "buckets": [] }));
+  }
+
   let mut raw: Vec<(i64, i64, Option<f64>, usize, bool)> = Vec::new();
-  let mut b_start = start;
-  while b_start < end && raw.len() < 50_000 {
-    let b_end = b_start + size_ms;
-    let mut vals = Vec::new();
-    for &(t, v) in &numeric {
-      if t >= b_start && t < b_end { vals.push(v); }
+  if req.interpolation != "none" {
+    let span = end.saturating_sub(start);
+    let expected = (span.saturating_add(step_ms - 1) / step_ms) as usize;
+    if expected > MAX_BUCKETS {
+      return Err(invalid(format!("Time-series window span exceeds maximum {MAX_BUCKETS} buckets")));
     }
-    if !vals.is_empty() || req.interpolation != "none" {
+    let mut b_start = start;
+    let mut lo = 0usize;
+    while b_start < end && raw.len() < MAX_BUCKETS {
+      let Some(b_end) = b_start.checked_add(size_ms) else { break };
+      while lo < numeric.len() && numeric[lo].0 < b_start { lo += 1; }
+      let mut hi = lo;
+      let mut vals = Vec::new();
+      while hi < numeric.len() && numeric[hi].0 < b_end {
+        vals.push(numeric[hi].1);
+        hi += 1;
+      }
       raw.push((b_start, b_end, aggregate(&vals, &win.aggregate), vals.len(), false));
+      let Some(next) = b_start.checked_add(step_ms) else { break };
+      b_start = next;
     }
-    b_start += step_ms;
+  } else {
+    // O(points + non-empty buckets): skip empty gaps directly so huge spans never spin CPU.
+    let mut idx = 0usize;
+    let mut b_start = start;
+    while idx < numeric.len() && b_start < end && raw.len() < MAX_BUCKETS {
+      while idx < numeric.len() && numeric[idx].0 < b_start { idx += 1; }
+      if idx >= numeric.len() { break; }
+      let pt_t = numeric[idx].0;
+      if pt_t >= end { break; }
+      if pt_t >= b_start.saturating_add(size_ms) {
+        // Jump b_start to the earliest bucket covering pt_t: smallest k where start + k*step + size > pt_t.
+        let min_b = pt_t.saturating_sub(size_ms).saturating_add(1);
+        let steps_ahead = (min_b.saturating_sub(b_start) + step_ms - 1) / step_ms;
+        if steps_ahead > 0 {
+          let Some(jumped) = steps_ahead.checked_mul(step_ms).and_then(|d| b_start.checked_add(d)) else { break };
+          b_start = jumped;
+          if b_start >= end { break; }
+        }
+      }
+      let Some(b_end) = b_start.checked_add(size_ms) else { break };
+      let mut hi = idx;
+      let mut vals = Vec::new();
+      while hi < numeric.len() && numeric[hi].0 < b_end {
+        vals.push(numeric[hi].1);
+        hi += 1;
+      }
+      if !vals.is_empty() {
+        raw.push((b_start, b_end, aggregate(&vals, &win.aggregate), vals.len(), false));
+      }
+      let Some(next) = b_start.checked_add(step_ms) else { break };
+      b_start = next;
+    }
   }
 
   if req.interpolation == "previous" {

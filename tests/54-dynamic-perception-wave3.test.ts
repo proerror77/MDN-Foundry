@@ -215,6 +215,22 @@ test('P4A: Time-Series Sync & GTSR achieve DataFusion/PostgreSQL window+interpol
     });
 
     const ts = new TimeSeriesSync(f.db);
+    // Without an explicit ingest_source grant, time series ingestion is strictly denied!
+    await assert.rejects(
+      ts.ingest(f.access, f.model, {
+        sync: 'fr24-alt',
+        seriesId: 'mu5101-alt',
+        points: [{ ts: '2026-12-01T10:00:00.000Z', value: 1000 }],
+      }),
+      /Permission required: ingest_source/i,
+    );
+    await setGrants(f.db, principal.owner, [
+      ...businessGrants(f.model, true),
+      { resource: 'WaveThree/timeseries/fr24-alt', permission: 'ingest_source' },
+      { resource: 'WaveThree/timeseries/fr24-track', permission: 'ingest_source' },
+    ]);
+    await f.access.refresh();
+
     // Ingest numeric altitude series with a gap at 10:02 for interpolation testing.
     await ts.ingest(f.access, f.model, {
       sync: 'fr24-alt',

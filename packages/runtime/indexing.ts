@@ -80,6 +80,7 @@ export class Indexing {
       if (!row) {
         mapRows(model,input);
         await this.db.query(`INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[access.principal.owner,model.document.id,input.source,input.stream],client);
+        await this.db.query(`SELECT applied_offset FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes)],client);
         row = (await findPrevious()).rows[0]!;

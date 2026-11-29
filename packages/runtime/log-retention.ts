@@ -36,10 +36,12 @@ const selections: Record<ArchiveTable, string> = {
   edit_history: `h.sequence::text AS sequence,h.projection,h.release,h.owner,h.type,h.id,h.operation,h.source,
     h.before_values::text AS before_values,h.after_values::text AS after_values,h.actor,${utc('h.happened_at')} AS happened_at,
     h.action,h.request_id,h.task_id,${utc('h.observed_at')} AS observed_at,h.executor_kind,h.executor_id,h.xact::text AS xact,
-    c.commit_seq::text AS commit_seq`,
+    c.commit_seq::text AS commit_seq,${utc('h.valid_from')} AS valid_from,${utc('h.valid_to')} AS valid_to,
+    h.supersedes_sequence::text AS supersedes_sequence`,
   link_history: `h.sequence::text AS sequence,h.projection,h.release,h.owner,h.type,h.from_type,h.from_id,h.to_type,h.to_id,h.operation,
     h.source,h.actor,h.action,h.request_id,h.task_id,h.executor_kind,h.executor_id,${utc('h.happened_at')} AS happened_at,
-    h.xact::text AS xact,c.commit_seq::text AS commit_seq`,
+    h.xact::text AS xact,c.commit_seq::text AS commit_seq,${utc('h.valid_from')} AS valid_from,${utc('h.valid_to')} AS valid_to,
+    h.supersedes_sequence::text AS supersedes_sequence`,
   change_commits: `h.owner,h.xact::text AS xact,h.commit_seq::text AS commit_seq,${utc('h.committed_at')} AS committed_at`,
 };
 const keyOf: Record<ArchiveTable, string> = { edit_history: 'sequence', link_history: 'sequence', change_commits: 'commit_seq' };
@@ -148,7 +150,7 @@ export class LogRetention {
           (SELECT coalesce(max(commit_seq),0)+1 FROM ${s}.change_commits WHERE owner=$1)),
         coalesce((SELECT min(position) FROM ${s}.change_subscriptions WHERE owner=$1 AND cancelled_at IS NULL),$3::bigint),
         coalesce((SELECT min(watch_commit) FROM ${s}.observation_interests WHERE owner=$1 AND state='watching' AND watch_commit IS NOT NULL),$3::bigint),
-        coalesce((SELECT min(position) FROM ${s}.semantic_index_cursors WHERE owner=$1 AND state='active'),$3::bigint),
+        coalesce((SELECT min(c.position) FROM ${s}.semantic_index_cursors c JOIN ${s}.ontology active ON active.id=c.ontology AND active.release=c.release WHERE c.owner=$1 AND c.state='active'),$3::bigint),
         coalesce((SELECT min(sync_position) FROM ${s}.scenarios WHERE owner=$1 AND kind='persisted' AND state='open'
           AND sync_position IS NOT NULL),$3::bigint),
         coalesce((SELECT min(CASE WHEN process_cursor IS NOT NULL THEN process_commit ELSE match_commit END) FROM ${s}.object_rules

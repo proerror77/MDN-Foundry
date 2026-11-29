@@ -457,7 +457,7 @@ export class EditHistory {
       graph.access.read(graph.model, ref.type);
       const tombstone = (await this.db.query(`SELECT h.operation,h.before_values,h.after_values
         FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
-        WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+        WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.operation<>'bitemporal_backfill'
         ORDER BY h.sequence DESC LIMIT 1`,
         [graph.model.document.id, graph.owner, ref.type, ref.id], graph.client)).rows[0];
       if (!tombstone || tombstone.after_values !== null) throw error;
@@ -465,7 +465,7 @@ export class EditHistory {
       if (!lastProperties) {
         const prior = (await this.db.query(`SELECT COALESCE(h.after_values,h.before_values) AS snapshot
           FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
-          WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4
+          WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.operation<>'bitemporal_backfill'
             AND (h.after_values IS NOT NULL OR h.before_values IS NOT NULL)
           ORDER BY h.sequence DESC LIMIT 1`,
           [graph.model.document.id, graph.owner, ref.type, ref.id], graph.client)).rows[0];

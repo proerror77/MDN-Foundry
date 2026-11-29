@@ -36,6 +36,7 @@ export class PublishedOntology extends Ontology {
 export type ProjectionTransform = (ref: ObjectRef, properties: Record<string, unknown>) => Record<string, unknown>;
 
 const DEFAULT_FINGERPRINT_PAGE_SIZE = 1000;
+const DEFAULT_PROJECTION_COPY_PAGE_SIZE = 500;
 
 async function hashOrderedTable(
   db: Database,
@@ -109,19 +110,70 @@ export class Metadata {
       semantic: await semanticFingerprint(this.db, projection, client),
     });
   }
-  private async validateEditState(model: PublishedOntology | Ontology, projection: string, client: Sql) {
-    const sources = (await this.db.query(`SELECT type,properties FROM ${this.db.schema}.source_values WHERE projection=$1 AND properties IS NOT NULL`,[projection],client)).rows;
-    const overrides = (await this.db.query(`SELECT type,overrides FROM ${this.db.schema}.object_edits WHERE projection=$1`,[projection],client)).rows;
-    const validate = (type: string, values: Record<string,unknown>) => {
+  private async validateEditState(model: PublishedOntology | Ontology, projection: string, client: Sql, pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE) {
+    const limit = Math.max(1, Math.trunc(pageSize));
+    const propertyValidators = new Map<string, ReturnType<typeof validator>>();
+    const validate = (type: string, values: Record<string, unknown>) => {
       const definition = model.object(type);
-      for (const [name,value] of Object.entries(values)) {
-        if (!definition.properties[name]) continue;
-        try { validator(definition.properties[name].schema).parse(value); }
-        catch { throw new Conflict('Candidate edit or source state needs migration for '+type+'.'+name); }
+      for (const [name, value] of Object.entries(values)) {
+        const property = definition.properties[name];
+        if (!property) continue;
+        const key = `${type}\0${name}`;
+        let check = propertyValidators.get(key);
+        if (!check) {
+          check = validator(property.schema);
+          propertyValidators.set(key, check);
+        }
+        try { check.parse(value); }
+        catch { throw new Conflict('Candidate edit or source state needs migration for ' + type + '.' + name); }
       }
     };
-    for (const row of sources) validate(row.type,row.properties);
-    for (const row of overrides) validate(row.type,Object.fromEntries(Object.entries(row.overrides as Record<string,{value:unknown}>).map(([name,edit])=>[name,edit.value])));
+    let sourceCursor: [string, string, string, string] | null = null;
+    for (;;) {
+      const rows: { owner: string; type: string; id: string; source: string; properties: Record<string, unknown> }[] = (await this.db.query<{
+        owner: string; type: string; id: string; source: string; properties: Record<string, unknown>;
+      }>(
+        sourceCursor
+          ? `SELECT owner,type,id,source,properties FROM ${this.db.schema}.source_values
+             WHERE projection=$1 AND properties IS NOT NULL AND (owner,type,id,source)>($3,$4,$5,$6)
+             ORDER BY owner,type,id,source LIMIT $2`
+          : `SELECT owner,type,id,source,properties FROM ${this.db.schema}.source_values
+             WHERE projection=$1 AND properties IS NOT NULL
+             ORDER BY owner,type,id,source LIMIT $2`,
+        sourceCursor ? [projection, limit, ...sourceCursor] : [projection, limit],
+        client,
+      )).rows;
+      if (!rows.length) break;
+      for (const row of rows) validate(row.type, row.properties);
+      if (rows.length < limit) break;
+      const last = rows.at(-1)!;
+      sourceCursor = [last.owner, last.type, last.id, last.source];
+    }
+    let editCursor: [string, string, string] | null = null;
+    for (;;) {
+      const rows: { owner: string; type: string; id: string; overrides: Record<string, { value: unknown }> }[] = (await this.db.query<{
+        owner: string; type: string; id: string; overrides: Record<string, { value: unknown }>;
+      }>(
+        editCursor
+          ? `SELECT owner,type,id,overrides FROM ${this.db.schema}.object_edits
+             WHERE projection=$1 AND (owner,type,id)>($3,$4,$5)
+             ORDER BY owner,type,id LIMIT $2`
+          : `SELECT owner,type,id,overrides FROM ${this.db.schema}.object_edits
+             WHERE projection=$1
+             ORDER BY owner,type,id LIMIT $2`,
+        editCursor ? [projection, limit, ...editCursor] : [projection, limit],
+        client,
+      )).rows;
+      if (!rows.length) break;
+      for (const row of rows) {
+        const values: Record<string, unknown> = {};
+        for (const [name, edit] of Object.entries(row.overrides)) values[name] = edit.value;
+        validate(row.type, values);
+      }
+      if (rows.length < limit) break;
+      const last = rows.at(-1)!;
+      editCursor = [last.owner, last.type, last.id];
+    }
   }
   async prepare(input: unknown, bindings: Bindings, access: Access, transform?: ProjectionTransform, permissionTarget?: string): Promise<PublishedOntology> {
     const model = new Ontology(input);
@@ -164,21 +216,82 @@ export class Metadata {
         VALUES($1,$2,$3,$4,$5,$6,'prepared',$7,$8,$9,$10)`, [release, model.document, model.digest, projection, this.db.runtimeId, manifest,
         current?.digest ?? null, fingerprint, transformId, machineryStateContract(model)], client);
       if (current) {
-        const rows = await this.db.query(`SELECT owner,type,id,revision,properties FROM ${this.db.schema}.objects WHERE projection=$1 ORDER BY owner,type,id`, [current.projection], client);
-        const projected = rows.rows.filter(row => model.objects.has(row.type)&&row.type!=='OntologyScenario').map(row => {
-          const fields = Object.fromEntries(Object.entries(row.properties).filter(([name]) => model.object(row.type).properties[name]));
-          return { ...row, properties: model.parseObject({ type: row.type, id: row.id }, transform ? transform({ type: row.type, id: row.id }, structuredClone(row.properties)) : fields) };
-        });
-        for (let offset = 0; offset < projected.length; offset += 500) await this.db.query(`INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,revision,properties)
-          SELECT $1,owner,type,id,revision,properties FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,id text,revision bigint,properties jsonb)`, [projection, JSON.stringify(projected.slice(offset, offset + 500))], client);
-        const links = (await this.db.query(`SELECT owner,type,from_type,from_id,to_type,to_id FROM ${this.db.schema}.links WHERE projection=$1`, [current.projection], client)).rows.filter(row => model.links.has(row.type)&&row.from_type!=='OntologyScenario'&&row.to_type!=='OntologyScenario');
-        const mapped = links.map(row => {
-          const link = model.links.get(row.type)!;
-          if (link.from.type !== row.from_type || link.to.type !== row.to_type) throw new Conflict('Link endpoints need a compatible source projection');
-          return { ...row, single_from: link.from.cardinality === 'one', single_to: link.to.cardinality === 'one' };
-        });
-        for (let offset = 0; offset < mapped.length; offset += 500) await this.db.query(`INSERT INTO ${this.db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
-          SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`, [projection, JSON.stringify(mapped.slice(offset, offset + 500))], client);
+        const pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE;
+        const objectTypes = [...model.objects.keys()].filter(type => type !== 'OntologyScenario');
+        if (objectTypes.length) {
+          let objectCursor: [string, string, string] | null = null;
+          for (;;) {
+            const batch: { owner: string; type: string; id: string; revision: string | number; properties: Record<string, unknown> }[] = (await this.db.query<{
+              owner: string; type: string; id: string; revision: string | number; properties: Record<string, unknown>;
+            }>(
+              objectCursor
+                ? `SELECT owner,type,id,revision,properties FROM ${this.db.schema}.objects
+                   WHERE projection=$1 AND type=ANY($2::text[]) AND (owner,type,id)>($4,$5,$6)
+                   ORDER BY owner,type,id LIMIT $3`
+                : `SELECT owner,type,id,revision,properties FROM ${this.db.schema}.objects
+                   WHERE projection=$1 AND type=ANY($2::text[])
+                   ORDER BY owner,type,id LIMIT $3`,
+              objectCursor ? [current.projection, objectTypes, pageSize, ...objectCursor] : [current.projection, objectTypes, pageSize],
+              client,
+            )).rows;
+            if (!batch.length) break;
+            const projected = batch.map(row => {
+              const allowed = model.object(row.type).properties;
+              const fields = Object.fromEntries(Object.entries(row.properties).filter(([name]) => allowed[name]));
+              return {
+                ...row,
+                properties: model.parseObject(
+                  { type: row.type, id: row.id },
+                  transform ? transform({ type: row.type, id: row.id }, structuredClone(row.properties)) : fields,
+                ),
+              };
+            });
+            await this.db.query(
+              `INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,revision,properties)
+               SELECT $1,owner,type,id,revision,properties FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,id text,revision bigint,properties jsonb)`,
+              [projection, JSON.stringify(projected)],
+              client,
+            );
+            if (batch.length < pageSize) break;
+            const last = batch.at(-1)!;
+            objectCursor = [last.owner, last.type, last.id];
+          }
+        }
+        const linkTypes = [...model.links.keys()];
+        if (linkTypes.length) {
+          let linkCursor: [string, string, string, string, string, string] | null = null;
+          for (;;) {
+            const batch: { owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string }[] = (await this.db.query<{
+              owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string;
+            }>(
+              linkCursor
+                ? `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${this.db.schema}.links
+                   WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
+                     AND (owner,type,from_type,from_id,to_type,to_id)>($4,$5,$6,$7,$8,$9)
+                   ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`
+                : `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${this.db.schema}.links
+                   WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
+                   ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`,
+              linkCursor ? [current.projection, linkTypes, pageSize, ...linkCursor] : [current.projection, linkTypes, pageSize],
+              client,
+            )).rows;
+            if (!batch.length) break;
+            const mapped = batch.map(row => {
+              const link = model.links.get(row.type)!;
+              if (link.from.type !== row.from_type || link.to.type !== row.to_type) throw new Conflict('Link endpoints need a compatible source projection');
+              return { ...row, single_from: link.from.cardinality === 'one', single_to: link.to.cardinality === 'one' };
+            });
+            await this.db.query(
+              `INSERT INTO ${this.db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+               SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,
+              [projection, JSON.stringify(mapped)],
+              client,
+            );
+            if (batch.length < pageSize) break;
+            const last = batch.at(-1)!;
+            linkCursor = [last.owner, last.type, last.from_type, last.from_id, last.to_type, last.to_id];
+          }
+        }
       }
       if (current) {
         await copyEditState(this.db,current.projection,projection,client,[...model.objects.keys()]);
@@ -223,7 +336,10 @@ export class Metadata {
       if (await this.fingerprint(model.projection, client) !== prepared.projection_fingerprint) throw new Conflict('Prepared projection changed');
       await requireReleaseEvaluation(this.db, client, model, bindings, current ?? null, prepared.projection_fingerprint);
       await access.refresh(client);
-      if (current) await this.db.query(`UPDATE ${this.db.schema}.releases SET state='retired' WHERE digest=$1`, [current], client);
+      if (current) {
+        await this.db.query(`UPDATE ${this.db.schema}.releases SET state='retired' WHERE digest=$1`, [current], client);
+        await this.db.query(`UPDATE ${this.db.schema}.semantic_index_cursors SET state='paused', updated_at=now() WHERE ontology=$1 AND release=$2 AND state='active'`, [model.document.id, current], client);
+      }
       await this.db.query(`INSERT INTO ${this.db.schema}.ontology(id,release) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET release=excluded.release`, [model.document.id, release], client);
       await this.db.query(`UPDATE ${this.db.schema}.releases SET state='active' WHERE digest=$1`, [release], client);
     };
@@ -264,17 +380,51 @@ export class Metadata {
         updated += rows.length;
         const last=rows.at(-1)!; cursor=[last.owner,last.type,last.id];
       }
-      const edges=(await this.db.query(`SELECT source.* FROM ${this.db.schema}.links source WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario' AND NOT EXISTS(
-        SELECT 1 FROM ${this.db.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
-        AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)`,[live.projection,links,candidate.projection],client)).rows;
-      for(let offset=0;offset<edges.length;offset+=500) {
-        const mapped=edges.slice(offset,offset+500).map(row=>{const link=candidate.links.get(row.type)!;
-          if(link.from.type!==row.from_type||link.to.type!==row.to_type)throw new Conflict('Link endpoints need a compatible source projection');
-          return {...row,single_from:link.from.cardinality==='one',single_to:link.to.cardinality==='one'};
-        });
-        await this.db.query(`INSERT INTO ${this.db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
-          SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb)
-          AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,[candidate.projection,JSON.stringify(mapped)],client);
+      let linksAdded = 0;
+      if (links.length) {
+        const pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE;
+        let edgeCursor: [string, string, string, string, string, string] | null = null;
+        for (;;) {
+          const edges: { owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string }[] = (await this.db.query<{
+            owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string;
+          }>(
+            edgeCursor
+              ? `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
+                 FROM ${this.db.schema}.links source
+                 WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
+                   AND (source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id)>($5,$6,$7,$8,$9,$10)
+                   AND NOT EXISTS(
+                     SELECT 1 FROM ${this.db.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
+                     AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
+                 ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`
+              : `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
+                 FROM ${this.db.schema}.links source
+                 WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
+                   AND NOT EXISTS(
+                     SELECT 1 FROM ${this.db.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
+                     AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
+                 ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`,
+            edgeCursor ? [live.projection, links, candidate.projection, pageSize, ...edgeCursor] : [live.projection, links, candidate.projection, pageSize],
+            client,
+          )).rows;
+          if (!edges.length) break;
+          const mapped = edges.map(row => {
+            const link = candidate.links.get(row.type)!;
+            if (link.from.type !== row.from_type || link.to.type !== row.to_type) throw new Conflict('Link endpoints need a compatible source projection');
+            return { ...row, single_from: link.from.cardinality === 'one', single_to: link.to.cardinality === 'one' };
+          });
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+             SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb)
+             AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,
+            [candidate.projection, JSON.stringify(mapped)],
+            client,
+          );
+          linksAdded += edges.length;
+          if (edges.length < pageSize) break;
+          const last = edges.at(-1)!;
+          edgeCursor = [last.owner, last.type, last.from_type, last.from_id, last.to_type, last.to_id];
+        }
       }
       await copyEditState(this.db,live.projection,candidate.projection,client,types);
       if (transform) await migrateProjectionState(this.db,live.projection,candidate.projection,candidate,transform,client);
@@ -282,7 +432,7 @@ export class Metadata {
       await copySemanticIndexes(this.db,live.release,candidate,candidate,client);
       await access.refresh(client);
       await this.db.query(`UPDATE ${this.db.schema}.releases SET source_fingerprint=$2,projection_fingerprint=$3 WHERE digest=$1`,[release,await this.fingerprint(live.projection,client,candidate.document.id),await this.fingerprint(candidate.projection,client)],client);
-      return {release,projection:candidate.projection,objectsUpdated:updated,linksAdded:edges.length};
+      return {release,projection:candidate.projection,objectsUpdated:updated,linksAdded};
     };
     return transaction ? synchronize(transaction) : this.db.transaction(synchronize);
   }

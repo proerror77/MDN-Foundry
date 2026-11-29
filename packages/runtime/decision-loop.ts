@@ -130,14 +130,18 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
   private async matchPolicy(context: ScenarioDecisionContext): Promise<MatchedPolicy | undefined> {
     const { model, owner, reviewer, client, review } = context;
     if (!model.decisionPolicies.size) return undefined;
-    const author = await Access.load(this.db, { owner, scopes: [] }, client);
+    const author = reviewer.principal.owner === owner
+      ? reviewer
+      : await Access.load(this.db, { owner, scopes: [] }, client);
     const graph = new Objects(this.db, model, author, client);
     for (const policy of model.decisionPolicies.values()) {
       if (policy.sandboxOnly && !this.db.sandboxEnabled) continue;
       if (!model.objects.has(policy.decisionType)) continue;
       try {
         reviewer.read(model, policy.decisionType);
+        reviewer.function(model, policy.matchFunction);
         author.read(model, policy.decisionType);
+        author.function(model, policy.matchFunction);
         const raw = await this.functions.invoke(
           model,
           policy.matchFunction,
@@ -161,6 +165,9 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         );
         const match = decisionMatchResultSchema.parse(raw);
         if (!match.matched || !match.matchKey) continue;
+        for (const extra of match.extraLinks) {
+          reviewer.read(model, extra.to.type);
+        }
         return {
           policy,
           graph,
@@ -193,7 +200,12 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     const kindField = mappedProp(model, policy.decisionType, decisionRecordInterfaceName, 'decisionKind');
     if (!outcomeField || item.properties[outcomeField] == null) return undefined;
     try {
-      const checkFields = [judgmentField, outcomeField, ...(dateField && item.properties[dateField] != null ? [dateField] : [])];
+      const checkFields = [
+        judgmentField,
+        outcomeField,
+        ...(dateField && item.properties[dateField] != null ? [dateField] : []),
+        ...(kindField && item.properties[kindField] != null ? [kindField] : []),
+      ];
       assertDecisionEvidenceVisible(graph, reviewer, item, checkFields);
       const outcome = decisionOutcomeSchema.parse(item.properties[outcomeField]);
       const judgment = decisionJudgmentSchema.parse(item.properties[judgmentField]);
@@ -206,10 +218,12 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         checkObservationSource(graph.access, model, policy.observationSource);
       }
       const obsDef = model.object(policy.observationType);
-      const presentObsFields = Object.keys(obsDef.properties).filter(
-        field => !obsDef.properties[field]?.derived && observation.properties[field] !== undefined,
-      );
-      assertDecisionEvidenceVisible(graph, reviewer, observation, presentObsFields);
+      reviewer.readRow(model, policy.observationType, observation.properties);
+      for (const [field, prop] of Object.entries(obsDef.properties)) {
+        if (!prop.derived && !reviewer.cell(model, policy.observationType, field, observation.properties)) {
+          throw new PermissionDenied('Decision evidence requires visible observation properties');
+        }
+      }
       if (digest(observation.properties) !== outcome.observationDigest) return undefined;
       return {
         decision: item.ref,
@@ -410,6 +424,17 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     throw new NotFound(`No published DecisionPolicy manages ${type}`);
   }
 
+  private requireDecisionMutationAccess(access: Access, model: PublishedOntology, policy: DecisionPolicy) {
+    const mappedConfirmAction = model.object(policy.decisionType).interfaces[decisionRecordInterfaceName]?.actions?.confirmOutcome;
+    if (mappedConfirmAction) {
+      access.action(model, mappedConfirmAction.action);
+    } else if (model.actions.has('ApproveScenarioReview')) {
+      access.action(model, 'ApproveScenarioReview');
+    } else {
+      access.require(model.document.id, 'manage_definition', model.document.id);
+    }
+  }
+
   /** Transitions a pending DecisionRecord to `ready_for_review` once its matching independent observation exists. */
   async markReadyForReview(access: Access, model: PublishedOntology, raw: unknown) {
     if (model.scenario) throw new Conflict('Decision lifecycle transitions require the live Ontology');
@@ -425,6 +450,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         });
         await graph.lockWrites();
         await access.refresh(client);
+        this.requireDecisionMutationAccess(access, model, policy);
         if (policy.observationSource) checkObservationSource(access, model, policy.observationSource);
         const current = await graph.read(input.decision);
         const observation = await graph.read(input.observation);
@@ -462,9 +488,19 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         });
         await graph.lockWrites();
         await access.refresh(client);
+        this.requireDecisionMutationAccess(access, model, policy);
+        if (policy.evaluateOutcomeFunction) access.function(model, policy.evaluateOutcomeFunction);
         if (policy.observationSource) checkObservationSource(access, model, policy.observationSource);
+        const obsNav = model.navigation(policy.decisionType, policy.observationLink);
+        access.definition(model, 'link', obsNav.link);
         const current = await graph.read(input.decision);
         const observation = await graph.read(input.observation);
+        const obsDef = model.object(policy.observationType);
+        for (const [field, prop] of Object.entries(obsDef.properties)) {
+          if (!prop.derived && !access.cell(model, policy.observationType, field, observation.properties)) {
+            throw new PermissionDenied('Confirming decision outcome requires full visibility of observation properties');
+          }
+        }
         if (current.properties[outcomeField] != null) throw new Conflict('This decision outcome is already verified');
         if (observation.properties[obsDecisionIdField] !== current.ref.id) {
           throw new Conflict('Observation decisionId does not match the DecisionRecord');
@@ -472,7 +508,13 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         const observedAt = Date.parse(String(observation.properties[obsObservedAtField]));
         const approvedAt = Date.parse(String(current.properties[approvedAtField]));
         const verifyBy = Date.parse(String(current.properties[verifyByField]));
-        if (!Number.isFinite(observedAt) || observedAt < approvedAt || observedAt > verifyBy) {
+        if (
+          !Number.isFinite(observedAt)
+          || !Number.isFinite(approvedAt)
+          || !Number.isFinite(verifyBy)
+          || observedAt < approvedAt
+          || observedAt > verifyBy
+        ) {
           throw new Conflict('Independent observation falls outside the approved decision verification window');
         }
 
@@ -505,7 +547,6 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         const patch: Record<string, unknown> = { [outcomeField]: outcome };
         if (stateField) patch[stateField] = 'verified';
         await graph.edit(current.ref, input.revision, patch);
-        const obsNav = model.navigation(policy.decisionType, policy.observationLink);
         await graph.link({ type: obsNav.link, from: current.ref, to: observation.ref });
         await access.refresh(client);
         return graph.read(current.ref);

@@ -67,8 +67,10 @@ export class SemanticIndexer {
       ).rows[0];
       if (row) {
         await this.db.query(
-          `UPDATE ${s}.semantic_index_cursors SET last_scan=now() WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4`,
-          [row.ontology, row.release, row.name, row.owner],
+          `UPDATE ${s}.semantic_index_cursors
+           SET last_scan=GREATEST(now(), COALESCE($5::timestamptz, now()) + interval '1 microsecond')
+           WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4`,
+          [row.ontology, row.release, row.name, row.owner, notifiedAt],
           client,
         );
       }
@@ -78,7 +80,6 @@ export class SemanticIndexer {
 
     const { ontology, release, name, owner } = claimed;
     const principal = storedPrincipal.parse(claimed.principal);
-    let worked = false;
     await this.db.withOwner(owner, async () => {
       try {
         const model = await this.metadata.active(ontology);
@@ -101,10 +102,10 @@ export class SemanticIndexer {
           await this.db.query(
             `UPDATE ${s}.semantic_index_cursors
              SET backfill_pending=$5, backfill_cursor=$6, last_scan=CASE WHEN $5 THEN NULL ELSE now() END, error=NULL, updated_at=now()
-             WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND state='active'`,
-            [ontology, release, name, owner, more, page.cursor ?? null],
+             WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4
+               AND state='active' AND backfill_pending=true AND backfill_cursor IS NOT DISTINCT FROM $7`,
+            [ontology, release, name, owner, more, page.cursor ?? null, claimed.backfill_cursor],
           );
-          worked = true;
           return;
         }
 
@@ -130,7 +131,17 @@ export class SemanticIndexer {
           return { ...batch, through };
         });
         if (!windowResult) return;
-        const refs: ObjectRef[] = windowResult.refs ?? [];
+        if (windowResult.refs === undefined) {
+          // Single commit exceeded incremental object limit: trigger full backfill instead of dropping objects.
+          await this.db.query(
+            `UPDATE ${s}.semantic_index_cursors
+             SET position=$6::bigint, backfill_pending=true, backfill_cursor=NULL, last_scan=NULL, error=NULL, updated_at=now()
+             WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND position=$5::bigint AND state='active'`,
+            [ontology, release, name, owner, claimed.position, windowResult.end],
+          );
+          return;
+        }
+        const refs: ObjectRef[] = windowResult.refs;
         for (const ref of refs) {
           const freshAccess = await Access.load(this.db, principal, undefined, [ontology]);
           await this.semantic.syncObject(freshAccess, model, config, ref);
@@ -142,7 +153,6 @@ export class SemanticIndexer {
            WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND position=$5::bigint AND state='active'`,
           [ontology, release, name, owner, claimed.position, windowResult.end, drained],
         );
-        worked = true;
       } catch (error) {
         const code = (error as { code?: string }).code;
         if (code && ['55P03', '40001', '40P01'].includes(code)) return;
@@ -157,6 +167,6 @@ export class SemanticIndexer {
         throw error;
       }
     });
-    return worked;
+    return true;
   }
 }

@@ -161,7 +161,12 @@ function listenerSealKey(): Buffer | undefined {
 
 function sealSecret(plaintext: string): string {
   const key = listenerSealKey();
-  if (!key) return 'plain:' + plaintext;
+  if (!key) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Conflict('EIGOS_LISTENER_SECRET_KEY is required in production for managed HMAC listeners');
+    }
+    return 'plain:' + plaintext;
+  }
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
@@ -434,7 +439,7 @@ export class InboundListeners {
       }
       const match = /^sha256=([0-9a-f]{64})$/i.exec(sigHeader.trim());
       if (!match) throw new Unauthorized('Webhook signature must use sha256=<hex>');
-      const expected = createHmac('sha256', creds.secret!).update(`${rawTs}.${rawBody.toString('utf8')}`).digest('hex');
+      const expected = createHmac('sha256', creds.secret!).update(rawTs, 'utf8').update('.').update(rawBody).digest('hex');
       if (!constantTimeHexEqual(match[1]!, expected)) throw new Unauthorized('Invalid webhook signature');
       return;
     }
@@ -534,9 +539,20 @@ export class InboundListeners {
           if (fn.implementation) {
             candidate = await this.functions.formatWebhook(model, listener.normalizer_function, payloadArg, access, signal);
           } else {
+            // Pure JS inbound normalizers must not read live Ontology objects (prevents leaking marked/classified rows into indexed output).
+            const deniedObjects = new Proxy({} as Objects, {
+              get: (_target, prop) => {
+                if (prop === 'access') return access;
+                if (prop === 'model') return model;
+                if (prop === 'owner') return listener.owner;
+                return () => {
+                  throw new PermissionDenied('Inbound listener normalizers cannot read live Ontology objects');
+                };
+              },
+            });
             candidate = await this.functions.invoke(model, listener.normalizer_function, payloadArg, {
               principal: access.principal,
-              objects: new Objects(this.db, model, access),
+              objects: deniedObjects,
               signal,
             });
           }
@@ -551,6 +567,9 @@ export class InboundListeners {
       try {
         return await this.db.transaction(async client => {
           await this.db.setOwner(client, listener.owner);
+          await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
+            this.db.lockKey('inbound-delivery', listener.id, deliveryId),
+          ], client);
           // Re-check inside transaction for concurrent duplicate delivery safety.
           const raced = (await this.db.query<DeliveryRow>(
             `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3 FOR UPDATE`,
@@ -602,7 +621,13 @@ export class InboundListeners {
           };
         });
       } catch (error) {
-        if (error instanceof PermissionDenied || error instanceof Conflict && error.message.includes('Delivery ID')) throw error;
+        const isDeterministicPayloadError =
+          error instanceof InvalidInput
+          || error instanceof z.ZodError
+          || (error instanceof Conflict
+            && !error.message.includes('Delivery ID')
+            && !error.message.includes('publication changed'));
+        if (!isDeterministicPayloadError) throw error;
         // Row validation / mapping errors dead-letter cleanly without blocking subsequent valid stream events.
         return deadLetter(error instanceof Error ? error.message : 'Inbound mapping failed');
       }
@@ -621,6 +646,9 @@ export class InboundListeners {
     return this.db.withOwner(access.principal.owner, () =>
       this.db.transaction(async client => {
         await this.db.setOwner(client, access.principal.owner);
+        await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
+          this.db.lockKey('stream-batch', access.principal.owner, model.document.id, streamInput.source, streamInput.stream, batchId),
+        ], client);
         await access.refresh(client);
         const existing = (await this.db.query<{ payload_digest: string; index_transaction_id: string; offset_value: string }>(
           `SELECT payload_digest, index_transaction_id, offset_value::text FROM ${this.db.schema}.inbound_stream_batches

@@ -12,6 +12,7 @@ import {
 } from '../../packages/ontology/network-federation.js';
 import type { Sql } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
+import { extractOntologyContracts } from '../../packages/runtime/network-federation.js';
 import { PARequests } from '../../packages/runtime/pa.js';
 import { Tasks, type Task, type TaskResultProjection } from '../../packages/runtime/tasks.js';
 import { publicError } from './public-error.js';
@@ -88,7 +89,15 @@ export class A2A implements A2ARequestHandler {
     if (!(context.user instanceof AgentUser)) throw new RequestMalformedError('Authenticated user required');
     return context.user;
   }
-  async getAgentCard(): Promise<AgentCard> { return this.card; }
+  async getAgentCard(): Promise<AgentCard> {
+    if (!this.metadata) return this.card;
+    try {
+      const model = await this.metadata.active();
+      return AgentCard.fromJSON(agentCardJsonWithContracts(this.card, extractOntologyContracts(model)));
+    } catch {
+      return this.card;
+    }
+  }
   private async task(operation: () => Promise<Task>, cancel = false) {
     try {
       return taskView(await operation(), this.projectResult);
@@ -117,30 +126,49 @@ export class A2A implements A2ARequestHandler {
         if (!principal.scopes.includes('ontology:write')) {
           throw new RequestMalformedError('ontology:write scope is required for InterfaceActionCall');
         }
+        if (!this.metadata) {
+          throw new RequestMalformedError('Ontology metadata is required to verify InterfaceActionCall contracts');
+        }
         const parsed = a2aInterfaceActionCallSchema.safeParse(data);
         if (!parsed.success) throw new RequestMalformedError('Invalid Ontology InterfaceActionCall payload');
         const call = parsed.data;
-        if (call.termsDigest && call.input.approval && typeof call.input.approval === 'object') {
-          const approvalDigest = (call.input.approval as { termsDigest?: unknown }).termsDigest;
-          if (typeof approvalDigest === 'string' && approvalDigest !== call.termsDigest) {
-            throw new RequestMalformedError('InterfaceActionCall approval.termsDigest does not match termsDigest');
+        if (call.read && !principal.scopes.includes('ontology:read')) {
+          throw new RequestMalformedError('ontology:read scope is required when InterfaceActionCall specifies read');
+        }
+        if (call.termsDigest && call.input.approval !== undefined) {
+          const approvalDigest =
+            call.input.approval && typeof call.input.approval === 'object'
+              ? (call.input.approval as { termsDigest?: unknown }).termsDigest
+              : undefined;
+          if (typeof approvalDigest !== 'string' || approvalDigest !== call.termsDigest) {
+            throw new RequestMalformedError('InterfaceActionCall approval.termsDigest must match termsDigest');
           }
         }
+        const model = await this.metadata.active();
         let resolvedInterface = call.interface;
-        if (this.metadata) {
-          const model = await this.metadata.active();
-          const matchedImport = (model.document.imports ?? []).find(item => item.digest === call.contractDigest);
-          if (matchedImport) {
-            const namespaced = matchedImport.namespace + call.interface;
-            if (model.interfaces.has(namespaced)) resolvedInterface = namespaced;
-            else if (!model.interfaces.has(call.interface)) {
-              throw new RequestMalformedError(`Interface ${call.interface} is not part of contract ${call.contractDigest}`);
-            }
-          } else if (call.contractDigest !== model.digest) {
-            throw new RequestMalformedError(`Unknown or mismatched Ontology contract digest: ${call.contractDigest}`);
-          } else if (!model.interfaces.has(call.interface)) {
-            throw new RequestMalformedError(`Interface ${call.interface} is not published in active Ontology`);
+        const matchedImport = (model.document.imports ?? []).find(item => item.digest === call.contractDigest);
+        if (matchedImport) {
+          const declaredInterfaces = new Set(
+            ((matchedImport.document as { interfaceTypes?: { apiName: string }[] } | undefined)?.interfaceTypes ?? []).map(
+              iface => iface.apiName,
+            ),
+          );
+          const stripped =
+            matchedImport.namespace && call.interface.startsWith(matchedImport.namespace)
+              ? call.interface.slice(matchedImport.namespace.length)
+              : call.interface;
+          if (!declaredInterfaces.has(stripped)) {
+            throw new RequestMalformedError(`Interface ${call.interface} is not part of contract ${call.contractDigest}`);
           }
+          const namespaced = matchedImport.namespace + stripped;
+          if (!model.interfaces.has(namespaced)) {
+            throw new RequestMalformedError(`Interface ${namespaced} is not mounted in active Ontology`);
+          }
+          resolvedInterface = namespaced;
+        } else if (call.contractDigest !== model.digest) {
+          throw new RequestMalformedError(`Unknown or mismatched Ontology contract digest: ${call.contractDigest}`);
+        } else if (!model.interfaces.has(call.interface)) {
+          throw new RequestMalformedError(`Interface ${call.interface} is not published in active Ontology`);
         }
         return this.tasks.submit(
           principal,
@@ -150,6 +178,7 @@ export class A2A implements A2ARequestHandler {
             conversationId: message.contextId || undefined,
           },
           {
+            expectedRelease: model.release,
             actionInvocation: {
               action: {
                 interface: {

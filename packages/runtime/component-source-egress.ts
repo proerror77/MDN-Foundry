@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { request } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { z } from 'zod';
@@ -9,6 +10,7 @@ import { allowsClassification, classificationSchema, type Classification } from 
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 import { ComponentOAuthGrants, SourceOAuthReauthorization, SourceOAuthRejection } from './component-source-oauth.js';
 import type { Database } from './database.js';
+import { ProviderBudgetExceeded, ProviderResilience } from './provider-budgets.js';
 
 const method = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const httpsUrl = z.url().transform(value => new URL(value)).refine(url =>
@@ -53,6 +55,8 @@ const outboundRequest = z.strictObject({
 const responseLimit = 1 << 20;
 type OutboundContext = ({ mode: 'read' } | { mode: 'effect'; idempotencyKey: string; classification: Classification }) & {
   signal: AbortSignal;
+  owner?: string;
+  allowReadReconcile?: boolean;
   /** Revalidates the current source permission and, for effects, the persisted dispatch authorization. */
   authorize: (source: string, method: Method) => Promise<void>;
   secret: (name: string) => Promise<string>;
@@ -60,7 +64,7 @@ type OutboundContext = ({ mode: 'read' } | { mode: 'effect'; idempotencyKey: str
 type RequestOptions = {
   method: Method; body?: string; headers: Record<string, string>; networks?: string[]; signal: AbortSignal;
 };
-type ReadResponse = { status: number; contentType: string | null; body: string };
+type ReadResponse = { status: number; contentType: string | null; body: string; retryAfter?: string | null };
 type Transport = (url: URL, options: RequestOptions) => Promise<ReadResponse>;
 type TimedToken = { value: string; validUntil: number };
 type EgressRecord = { source: string; outcome: 'returned' | 'denied' | 'failed'; status?: number };
@@ -84,12 +88,116 @@ const restricted = networkList([
 ]);
 const globalV6 = networkList(['2000::/3']);
 const reservedMetadata = networkList(['169.254.0.0/16', '100.100.100.200/32', 'fd00:ec2::254/128']);
+const loopbackNetworks = networkList(['127.0.0.0/8', '::1/128']);
+
+function isLoopbackAddress(address: string, family: number) {
+  return loopbackNetworks.check(address, family === 4 ? 'ipv4' : 'ipv6');
+}
 
 function allowedAddress(address: string, family: number, networks?: BlockList) {
   const type = family === 4 ? 'ipv4' : 'ipv6';
   if (reservedMetadata.check(address, type)) return false;
   if (networks) return networks.check(address, type);
   return !restricted.check(address, type) && (family === 4 || globalV6.check(address, 'ipv6'));
+}
+
+export interface SafeOutboundHttpOptions {
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string;
+  allowLoopbackHttp?: boolean;
+  timeoutMs?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * DNS-pinned, redirect-denying, size-bounded outbound HTTP(S) request reusing EIGOS's public egress blocklist.
+ * Plain HTTP is strictly refused unless `allowLoopbackHttp: true` AND every resolved address is loopback.
+ */
+export async function safeOutboundHttpRequest(
+  rawUrl: string,
+  options: SafeOutboundHttpOptions = {},
+): Promise<{ status: number; contentType: string | null; body: string }> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new InvalidInput('Invalid outbound URL');
+  }
+  if (url.username || url.password || url.hash) {
+    throw new InvalidInput('Outbound URL must not contain credentials or fragment');
+  }
+  const allowLoopback = options.allowLoopbackHttp === true;
+  if (url.protocol !== 'https:' && !(allowLoopback && url.protocol === 'http:')) {
+    throw new PermissionDenied('Outbound URL must use HTTPS');
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const literal = isIP(hostname);
+  const addresses = literal
+    ? [{ address: hostname, family: literal }]
+    : await lookup(hostname, { all: true }).catch(() => {
+        throw new SourceRequestNotDispatched();
+      });
+  const combinedSignal = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 8_000)])
+    : AbortSignal.timeout(options.timeoutMs ?? 8_000);
+  if (combinedSignal.aborted) throw new SourceRequestNotDispatched();
+  if (!addresses.length) throw new PermissionDenied('Outbound URL could not be resolved');
+  for (const { address, family } of addresses) {
+    if (url.protocol === 'http:') {
+      if (!isLoopbackAddress(address, family)) {
+        throw new PermissionDenied('Plain HTTP outbound requests are restricted to loopback addresses');
+      }
+    } else if (!(allowedAddress(address, family) || (allowLoopback && isLoopbackAddress(address, family)))) {
+      throw new PermissionDenied('Outbound URL resolved outside allowed public networks');
+    }
+  }
+  const pinned = addresses[0]!;
+  const maxBytes = options.maxBytes ?? 256 * 1024;
+  const doRequest = url.protocol === 'http:' ? httpRequest : request;
+  const reply = await new Promise<{ status: number; contentType: string | null; body: string }>((resolve, reject) => {
+    const outgoing = doRequest(
+      url,
+      {
+        method: options.method ?? 'GET',
+        headers: options.headers ?? {},
+        signal: combinedSignal,
+        agent: false,
+        family: pinned.family,
+        lookup: (_hostname, _opts, callback) => callback(null, pinned.address, pinned.family),
+      },
+      response => {
+        const status = response.statusCode ?? 502;
+        if (status >= 300 && status < 400) {
+          response.resume();
+          reject(new PermissionDenied('Outbound redirects are not allowed'));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        response.on('error', reject);
+        response.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > maxBytes) {
+            response.destroy(new SourceReadFailure('Outbound response exceeds maximum allowed size'));
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        response.once('end', () => {
+          resolve({
+            status,
+            contentType: response.headers['content-type'] ?? null,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    outgoing.once('error', reject);
+    outgoing.end(options.body);
+  });
+  return reply;
 }
 
 class SourceRequestNotDispatched extends SourceReadFailure {
@@ -120,11 +228,16 @@ async function httpsTransport(url: URL, options: RequestOptions): Promise<ReadRe
         if (bytes > responseLimit) response.destroy(new SourceReadFailure('Source response is too large'));
         else chunks.push(chunk);
       });
-      response.once('end', () => resolve({
-        status: response.statusCode ?? 502,
-        contentType: response.headers['content-type'] ?? null,
-        body: Buffer.concat(chunks).toString(),
-      }));
+      response.once('end', () => {
+        const rawRetryAfter = response.headers['retry-after'];
+        const retryAfter = Array.isArray(rawRetryAfter) ? rawRetryAfter[0] ?? null : rawRetryAfter ?? null;
+        resolve({
+          status: response.statusCode ?? 502,
+          contentType: response.headers['content-type'] ?? null,
+          body: Buffer.concat(chunks).toString(),
+          ...(retryAfter !== null ? { retryAfter } : {}),
+        });
+      });
     });
     outgoing.once('error', reject);
     outgoing.end(options.body);
@@ -147,7 +260,8 @@ export class ComponentSourceEgress {
 
   constructor(configuration: unknown, private readonly transport: Transport = httpsTransport,
     private readonly audit: (entry: EgressRecord) => void = entry => { console.info(JSON.stringify({ event: 'function_source_egress', ...entry })); },
-    private readonly grants?: ComponentOAuthGrants) {
+    private readonly grants?: ComponentOAuthGrants,
+    private readonly resilience: ProviderResilience = new ProviderResilience()) {
     this.connections = componentHttpConnections.parse(configuration);
     for (const connection of Object.values(this.connections)) {
       if (connection.networks) networkList(connection.networks);
@@ -236,7 +350,10 @@ export class ComponentSourceEgress {
       const error = z.object({ error: z.string() }).safeParse(raw);
       if (reply.status >= 400 && reply.status < 500 && error.success && knownRejections.has(error.data.error))
         throw new SourceOAuthRejection();
-      throw new SourceReadFailure('Source OAuth token exchange failed');
+      throw Object.assign(new SourceReadFailure('Source OAuth token exchange failed'), {
+        status: reply.status,
+        ...(reply.retryAfter ? { retryAfter: reply.retryAfter } : {}),
+      });
     }
     const parsed = tokenResponse.safeParse(raw);
     if (!parsed.success) throw new SourceReadFailure('Source OAuth token is invalid');
@@ -264,26 +381,53 @@ export class ComponentSourceEgress {
       if (context.mode === 'effect') headers['idempotency-key'] = context.idempotencyKey;
       if (body !== undefined) headers['content-type'] = contentType;
       const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)]);
-      const oauth = connection.oauth;
-      let credential: string | undefined;
-      if (oauth) {
-        credential = oauth.grant === 'refresh_token'
-          ? await this.refreshToken(source, method, oauth, context, connection.networks, signal)
-          : (await this.clientToken(source, oauth, context, connection.networks)).value;
-      } else if (connection.bearerSecret) credential = await context.secret(connection.bearerSecret);
-      if (oauth || context.mode === 'effect') await context.authorize(source, method);
-      if ((connection.bearerSecret || connection.oauth) && (!credential || /[\r\n]/.test(credential)))
-        throw new PermissionDenied('Source credential is unavailable');
-      if (credential) headers.authorization = 'Bearer ' + credential;
-      signal.throwIfAborted();
-      const response = await this.transport(url, { method, body, headers, networks: connection.networks, signal });
-      if (response.status >= 300 && response.status < 400) throw new PermissionDenied('Source redirects are not allowed');
-      if (credential && (response.body.includes(credential) || response.contentType?.includes(credential)))
-        throw new SourceReadFailure('Source response cannot be returned');
+      const permit = this.resilience.acquire(source, {
+        owner: context.owner,
+        allowReadReconcile: context.mode === 'read' && context.allowReadReconcile === true,
+        operation: context.mode,
+      });
+      let response: ReadResponse;
+      try {
+        const oauth = connection.oauth;
+        let credential: string | undefined;
+        if (oauth) {
+          credential = oauth.grant === 'refresh_token'
+            ? await this.refreshToken(source, method, oauth, context, connection.networks, signal)
+            : (await this.clientToken(source, oauth, context, connection.networks)).value;
+        } else if (connection.bearerSecret) credential = await context.secret(connection.bearerSecret);
+        if (oauth || context.mode === 'effect') await context.authorize(source, method);
+        if ((connection.bearerSecret || connection.oauth) && (!credential || /[\r\n]/.test(credential)))
+          throw new PermissionDenied('Source credential is unavailable');
+        if (credential) headers.authorization = 'Bearer ' + credential;
+        signal.throwIfAborted();
+        response = await this.transport(url, { method, body, headers, networks: connection.networks, signal });
+        if (response.status >= 300 && response.status < 400) {
+          permit.recordNeutral();
+          throw new PermissionDenied('Source redirects are not allowed');
+        }
+        if (credential && (response.body.includes(credential) || response.contentType?.includes(credential))) {
+          permit.recordNeutral();
+          throw new SourceReadFailure('Source response cannot be returned');
+        }
+        permit.recordHttpStatus(response.status, response.retryAfter);
+      } catch (transportError) {
+        if (context.signal.aborted) {
+          permit.recordNeutral();
+        } else if (signal.aborted) {
+          permit.recordFailure({ kind: 'timeout' });
+        } else if (transportError instanceof SourceOAuthRejection || transportError instanceof SourceOAuthReauthorization) {
+          permit.recordNeutral();
+        } else {
+          permit.recordError(transportError, context.signal);
+        }
+        throw transportError;
+      } finally {
+        permit.release();
+      }
       this.audit({ source, outcome: 'returned', status: response.status });
       return response;
     } catch (error) {
-      const denied = error instanceof PermissionDenied || error instanceof InvalidInput;
+      const denied = error instanceof PermissionDenied || error instanceof InvalidInput || error instanceof ProviderBudgetExceeded;
       this.audit({ source, outcome: denied ? 'denied' : 'failed' });
       if (context.signal.aborted) throw context.signal.reason;
       if (denied || error instanceof SourceOAuthReauthorization) throw error;

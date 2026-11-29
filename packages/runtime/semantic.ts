@@ -86,17 +86,121 @@ type DocumentScope = NonNullable<z.output<typeof semanticSearchSchema>['from']>;
 type Backend = 'jsonb' | 'pgvector';
 type CandidateSnapshot = { candidates: Candidate[]; client: Sql; namespace?: string; match: string; values: unknown[] };
 type ScoredCandidate = { ordinal: number; score: number };
-const normalized = (raw: unknown, dimensions: number): number[] => {
-  const vector = z.array(z.number().finite()).length(dimensions).parse(raw),
-    norm = Math.hypot(...vector);
-  if (!Number.isFinite(norm) || norm === 0) throw new Conflict('Embedding must have a finite nonzero norm');
-  return vector.map((value) => value / norm);
+export interface SemanticSearchOptions {
+  /** Default bounded concurrency for embedding calls during batch indexing (clamped to 1..16, default: 6). */
+  embedConcurrency?: number;
+}
+export interface SemanticIndexOptions {
+  /** Override bounded embedding concurrency for this indexing batch (clamped to 1..16). */
+  concurrency?: number;
+  /** Optional external abort signal for cancelling in-flight embeddings and writes. */
+  signal?: AbortSignal;
+}
+const DEFAULT_EMBED_CONCURRENCY = 6;
+const MAX_EMBED_CONCURRENCY = 16;
+const normalizeConcurrency = (value: number | undefined): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_EMBED_CONCURRENCY;
+  const rounded = Math.trunc(value);
+  if (rounded < 1) return 1;
+  return Math.min(MAX_EMBED_CONCURRENCY, rounded);
 };
+const normalized = (raw: unknown, dimensions: number): number[] => {
+  if (!Array.isArray(raw) || raw.length !== dimensions) {
+    z.array(z.number().finite()).length(dimensions).parse(raw);
+  }
+  const arr = raw as unknown[];
+  let normSq = 0;
+  for (let i = 0; i < dimensions; i++) {
+    const value = arr[i];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      z.array(z.number().finite()).length(dimensions).parse(raw);
+    }
+    const num = value as number;
+    normSq += num * num;
+  }
+  let norm = Math.sqrt(normSq);
+  if (!Number.isFinite(norm) || norm === 0) norm = Math.hypot(...(arr as number[]));
+  if (!Number.isFinite(norm) || norm === 0) throw new Conflict('Embedding must have a finite nonzero norm');
+  const unit = new Array<number>(dimensions);
+  for (let i = 0; i < dimensions; i++) unit[i] = (arr[i] as number) / norm;
+  return unit;
+};
+function cosineScore(raw: unknown, query: readonly number[]): number {
+  const dimensions = query.length;
+  if (!Array.isArray(raw) || raw.length !== dimensions) {
+    z.array(z.number().finite()).length(dimensions).parse(raw);
+  }
+  const arr = raw as unknown[];
+  let dot = 0;
+  let normSq = 0;
+  for (let i = 0; i < dimensions; i++) {
+    const value = arr[i];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      z.array(z.number().finite()).length(dimensions).parse(raw);
+    }
+    const num = value as number;
+    dot += num * query[i]!;
+    normSq += num * num;
+  }
+  let norm = Math.sqrt(normSq);
+  if (!Number.isFinite(norm) || norm === 0) {
+    norm = Math.hypot(...(arr as number[]));
+    if (!Number.isFinite(norm) || norm === 0) throw new Conflict('Embedding must have a finite nonzero norm');
+    let scaledDot = 0;
+    for (let i = 0; i < dimensions; i++) scaledDot += ((arr[i] as number) / norm) * query[i]!;
+    return scaledDot;
+  }
+  return dot / norm;
+}
+/** Keep only the top-K items under `compare` (where compare(a, b) < 0 means `a` ranks ahead of `b`). */
+function pushTopK<T>(heap: T[], limit: number, item: T, compare: (a: T, b: T) => number) {
+  if (heap.length < limit) {
+    heap.push(item);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (compare(heap[i]!, heap[parent]!) <= 0) break;
+      const tmp = heap[i]!;
+      heap[i] = heap[parent]!;
+      heap[parent] = tmp;
+      i = parent;
+    }
+    return;
+  }
+  if (compare(item, heap[0]!) >= 0) return;
+  heap[0] = item;
+  let i = 0;
+  const n = heap.length;
+  for (;;) {
+    const left = (i << 1) + 1;
+    const right = left + 1;
+    let worst = i;
+    if (left < n && compare(heap[left]!, heap[worst]!) > 0) worst = left;
+    if (right < n && compare(heap[right]!, heap[worst]!) > 0) worst = right;
+    if (worst === i) break;
+    const tmp = heap[i]!;
+    heap[i] = heap[worst]!;
+    heap[worst] = tmp;
+    i = worst;
+  }
+}
+const compareScoredCandidate = (a: ScoredCandidate, b: ScoredCandidate) =>
+  b.score - a.score || a.ordinal - b.ordinal;
+type KeyedScore = { type: string; id: string; score: number };
+const compareKeyedScore = (a: KeyedScore, b: KeyedScore) =>
+  b.score - a.score || (a.type < b.type ? -1 : a.type > b.type ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 export class SemanticSearch {
+  private readonly defaultEmbedConcurrency: number;
   constructor(
     private readonly db: Database,
     private readonly functions: Functions,
-  ) {}
+    options?: SemanticSearchOptions,
+  ) {
+    const envConcurrency = process.env.EIGOS_SEMANTIC_INDEX_CONCURRENCY
+      ? Number(process.env.EIGOS_SEMANTIC_INDEX_CONCURRENCY)
+      : undefined;
+    this.defaultEmbedConcurrency = normalizeConcurrency(options?.embedConcurrency ?? envConcurrency);
+  }
   async configure(access: Access, model: PublishedOntology, raw: unknown) {
     const input = semanticConfigureSchema.parse(raw);
     if (model.scenario) throw new Conflict('Configure semantic indexes on a published live Ontology');
@@ -190,7 +294,15 @@ export class SemanticSearch {
       modelVersion: row.embedding_version,
     };
   }
-  private async embed(access: Access, model: PublishedOntology, configuration: Configuration, text: string) {
+  private async embed(
+    access: Access,
+    model: PublishedOntology,
+    configuration: Configuration,
+    text: string,
+    signal?: AbortSignal,
+  ) {
+    const timeout = AbortSignal.timeout(30000);
+    const effectiveSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const result = await this.functions.invoke(
       model,
       configuration.embeddingFunction,
@@ -198,65 +310,194 @@ export class SemanticSearch {
       {
         principal: access.principal,
         objects: new Objects(this.db, model, access),
-        signal: AbortSignal.timeout(30000),
+        signal: effectiveSignal,
       },
     );
     return normalized(result, configuration.dimensions);
   }
-  async index(access: Access, model: PublishedOntology, raw: unknown) {
+  private async readIndexObjects(
+    graph: Objects,
+    access: Access,
+    model: PublishedOntology,
+    configuration: Configuration,
+    refs: readonly ObjectRef[],
+    checkEgress: boolean,
+  ): Promise<ObjectData[]> {
+    const enforceEgress = (classification: Parameters<typeof isProtected>[0]) => {
+      if (checkEgress && isProtected(classification) && configuration.embeddingFunction !== 'embedTextLocal')
+        throw new Conflict('Protected embedding input requires the local embedding Function');
+    };
+    if (configuration.type === scenarioMetadataType || processLogTarget(model, configuration.type)) {
+      const objects: ObjectData[] = [];
+      for (const ref of refs) {
+        if (checkEgress) {
+          const scoped = await access.measureEgress(() => graph.readStored(ref));
+          enforceEgress(scoped.classification);
+          objects.push(scoped.result);
+        } else {
+          objects.push(await graph.readStored(ref));
+        }
+      }
+      return objects;
+    }
+    const ids = refs.map(ref => ref.id);
+    if (this.db.objectScoped(graph.client)) {
+      await this.db.lockObjects(
+        graph.client,
+        refs.map(ref => this.db.lockKey('object', model.projection, access.principal.owner, ref.type, ref.id)),
+        'shared',
+      );
+    }
+    if (configuration.type === documentChunkType) {
+      const loadChunks = async () => {
+        access.read(model, documentChunkType);
+        const values: unknown[] = [access.principal.owner, documentChunkType, ids, model.projection];
+        const policy = access.rowSql(model, documentChunkType, values, 'o.properties');
+        const runQuery = () => this.db.readQuery<Record<string, unknown>>(
+          `SELECT type,id,revision,properties FROM ${this.db.schema}.objects o
+           WHERE owner=$1 AND type=$2 AND id=ANY($3::text[]) AND projection=$4 AND ${policy}`,
+          values,
+          graph.client,
+        );
+        const { rows } = this.db.objectScoped(graph.client)
+          ? await this.db.withObjectAccess(runQuery)
+          : await runQuery();
+        const rowById = new Map(rows.map(row => [String(row.id), row]));
+        const orderedRows = refs.map(ref => {
+          const row = rowById.get(ref.id);
+          if (!row) throw new NotFound('Object is unavailable');
+          return row;
+        });
+        return graph.hydrateStoredRows(orderedRows);
+      };
+      if (!checkEgress) return loadChunks();
+      const scoped = await access.measureEgress(loadChunks);
+      enforceEgress(scoped.classification);
+      return scoped.result;
+    }
+    access.read(model, configuration.type);
+    const runQuery = () => this.db.readQuery<Record<string, unknown>>(
+      `SELECT type,id,revision,properties FROM ${this.db.schema}.objects
+       WHERE owner=$1 AND type=$2 AND id=ANY($3::text[]) AND projection=$4`,
+      [access.principal.owner, configuration.type, ids, model.projection],
+      graph.client,
+    );
+    const { rows } = this.db.objectScoped(graph.client)
+      ? await this.db.withObjectAccess(runQuery)
+      : await runQuery();
+    const rowById = new Map(rows.map(row => [String(row.id), row]));
+    const orderedRows = refs.map(ref => {
+      const row = rowById.get(ref.id);
+      if (!row) throw new NotFound('Object is unavailable');
+      return row;
+    });
+    if (!checkEgress) return graph.hydrateStoredRows(orderedRows);
+    const objects: ObjectData[] = [];
+    for (const row of orderedRows) {
+      const scoped = await access.measureEgress(async () => (await graph.hydrateStoredRows([row]))[0]!);
+      enforceEgress(scoped.classification);
+      objects.push(scoped.result);
+    }
+    return objects;
+  }
+  async index(access: Access, model: PublishedOntology, raw: unknown, options?: SemanticIndexOptions) {
     const input = semanticIndexSchema.parse(raw),
       configuration = await this.configuration(access, model, input.name);
     if (model.scenario) throw new Conflict('Index live objects before opening a Scenario');
     const refs = [...new Map(input.objects.map((ref) => [digest(ref), ref])).values()];
-    let indexed = 0;
     for (const ref of refs) {
       if (ref.type !== configuration.type) throw new Conflict('Object type differs from the semantic index');
-      const graph = new Objects(this.db, model, access),
-        scoped = await access.measureEgress(() => graph.readStored(ref)),
-        object = scoped.result;
-      if (isProtected(scoped.classification) && configuration.embeddingFunction !== 'embedTextLocal')
-        throw new Conflict('Protected embedding input requires the local embedding Function');
+    }
+    options?.signal?.throwIfAborted();
+    // Stage 1: batch read + per-object egress classification and text validation.
+    const graph = new Objects(this.db, model, access);
+    const objects = await this.readIndexObjects(graph, access, model, configuration, refs, true);
+    const prepared = objects.map((object, index) => {
       const text = nestedValue(object.properties, configuration.property);
       if (typeof text !== 'string' || !text.length || text.length > 32000)
         throw new Conflict('Embedding input must be an authorized string of 1 to 32000 characters');
-      const textDigest = digest(text),
-        vector = await this.embed(access, model, configuration, text);
-      await this.db.objectScopedTransaction(async (client) => {
-        const currentGraph = new Objects(this.db, model, access, client);
-        await currentGraph.lockWrites();
-        const current = await currentGraph.readStored(ref);
+      return { ref: refs[index]!, revision: object.revision, text, textDigest: digest(text) };
+    });
+    // Stage 2: bounded-concurrency embedding generation with cooperative abort propagation.
+    const concurrency = Math.min(prepared.length, normalizeConcurrency(options?.concurrency ?? this.defaultEmbedConcurrency));
+    const vectors = new Array<number[]>(prepared.length);
+    const batchAbort = new AbortController();
+    const sharedSignal = options?.signal ? AbortSignal.any([options.signal, batchAbort.signal]) : batchAbort.signal;
+    let nextIndex = 0;
+    let failed = false;
+    let firstError: unknown;
+    const worker = async () => {
+      while (!failed) {
+        if (sharedSignal.aborted) {
+          if (!failed) {
+            failed = true;
+            firstError = sharedSignal.reason ?? new Conflict('Semantic indexing aborted');
+          }
+          return;
+        }
+        const index = nextIndex++;
+        if (index >= prepared.length) return;
+        try {
+          vectors[index] = await this.embed(access, model, configuration, prepared[index]!.text, sharedSignal);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            firstError = error;
+            batchAbort.abort(error);
+          }
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    if (failed) throw firstError;
+    options?.signal?.throwIfAborted();
+    // Stage 3: single object-scoped transaction for lock, freshness/permission verification, and bulk upsert.
+    await this.db.objectScopedTransaction(async (client) => {
+      const currentGraph = new Objects(this.db, model, access, client);
+      await currentGraph.lockWrites();
+      const currentObjects = await this.readIndexObjects(currentGraph, access, model, configuration, refs, true);
+      for (let i = 0; i < prepared.length; i++) {
+        const item = prepared[i]!;
+        const current = currentObjects[i]!;
+        const currentText = nestedValue(current.properties, configuration.property);
         if (
-          current.revision !== object.revision ||
-          digest(nestedValue(current.properties, configuration.property)) !== textDigest
+          current.revision !== item.revision ||
+          typeof currentText !== 'string' ||
+          digest(currentText) !== item.textDigest
         )
           throw new Conflict('Object changed while its embedding was generated; retry indexing');
-        if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client))))
-          throw new Conflict('Embedding input permissions changed');
-        await this.db.query(
-          `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(ontology,release,name,owner,type,id)
-          DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
-          [
-            model.document.id,
-            model.release,
-            input.name,
-            access.principal.owner,
-            ref.type,
-            ref.id,
-            current.revision,
-            textDigest,
-            configuration.binding,
-            configuration.dimensions,
-            JSON.stringify(vector),
-          ],
-          client,
-        );
-      }, 'semantic.index');
-      indexed++;
-    }
+      }
+      if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client))))
+        throw new Conflict('Embedding input permissions changed');
+      const payload = prepared.map((item, i) => ({
+        type: item.ref.type,
+        id: item.ref.id,
+        revision: currentObjects[i]!.revision,
+        text_digest: item.textDigest,
+        vector: vectors[i]!,
+      }));
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
+        SELECT $1,$2,$3,$4,r.type,r.id,r.revision,r.text_digest,$5,$6,r.vector
+        FROM jsonb_to_recordset($7::jsonb) AS r(type text,id text,revision bigint,text_digest text,vector jsonb)
+        ON CONFLICT(ontology,release,name,owner,type,id)
+        DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
+        [
+          model.document.id,
+          model.release,
+          input.name,
+          access.principal.owner,
+          configuration.binding,
+          configuration.dimensions,
+          JSON.stringify(payload),
+        ],
+        client,
+      );
+    }, 'semantic.index');
     return {
       name: input.name,
-      indexed,
+      indexed: prepared.length,
       release: model.release,
       dimensions: configuration.dimensions,
       binding: configuration.binding,
@@ -491,6 +732,7 @@ export class SemanticSearch {
     });
   }
   private async rank(snapshot: CandidateSnapshot, query: number[], limit: number): Promise<ScoredCandidate[]> {
+    if (!snapshot.candidates.length) return [];
     const { namespace, values, match, client } = snapshot;
     if (namespace) {
       // Materialize the ACL- and freshness-matched vectors before scoring. The planner cannot use an
@@ -506,10 +748,14 @@ export class SemanticSearch {
     }
     const result = await this.db.query<{ ordinal: number; vector: unknown }>(
       `SELECT accepted.ordinal,v.vector ${match}`, values, client);
-    return result.rows.map(({ ordinal, vector }) => ({
-      ordinal,
-      score: normalized(vector, query.length).reduce((sum, value, index) => sum + value * query[index]!, 0),
-    })).sort((a, b) => b.score - a.score || a.ordinal - b.ordinal).slice(0, limit);
+    const top: ScoredCandidate[] = [];
+    for (const { ordinal, vector } of result.rows) {
+      const score = cosineScore(vector, query);
+      if (top.length < limit || score >= top[0]!.score) {
+        pushTopK(top, limit, { ordinal, score }, compareScoredCandidate);
+      }
+    }
+    return top.sort(compareScoredCandidate);
   }
   private canPushSql(model: PublishedOntology, configuration: Configuration, from?: DocumentScope): boolean {
     if (from) return false;
@@ -600,13 +846,14 @@ export class SemanticSearch {
           `${scope.prefix}SELECT v.type,v.id,v.vector ${scope.fromWhere}`,
           scope.values, client,
         );
-        const top = vectorRows.rows.map(({ type, id, vector }) => ({
-          type,
-          id,
-          score: normalized(vector, query.length).reduce((sum, value, index) => sum + value * query[index]!, 0),
-        })).sort((a, b) =>
-          b.score - a.score || (a.type < b.type ? -1 : a.type > b.type ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-        ).slice(0, input.limit);
+        const topHeap: KeyedScore[] = [];
+        for (const { type, id, vector } of vectorRows.rows) {
+          const score = cosineScore(vector, query);
+          if (topHeap.length < input.limit || score >= topHeap[0]!.score) {
+            pushTopK(topHeap, input.limit, { type, id, score }, compareKeyedScore);
+          }
+        }
+        const top = topHeap.sort(compareKeyedScore);
         if (!top.length) return { backend: resolvedBackend, items: [] };
         const hydrateValues: unknown[] = [
           model.projection, access.principal.owner,
@@ -674,8 +921,9 @@ export class SemanticSearch {
       currentAuthorizedObjects = outcome.count;
     } else {
       const outcome = await this.withCandidates(access, model, configuration,
-        async ({ client, match, values }) => Number((await this.db.query(
-          `SELECT count(*) AS count ${match}`, values, client)).rows[0]?.count ?? 0));
+        async ({ candidates, client, match, values }) => candidates.length
+          ? Number((await this.db.query(`SELECT count(*) AS count ${match}`, values, client)).rows[0]?.count ?? 0)
+          : 0);
       backend = outcome.backend;
       currentAuthorizedObjects = outcome.value;
     }

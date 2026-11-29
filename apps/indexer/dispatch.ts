@@ -78,24 +78,44 @@ export async function dispatchAutomation(
   const pause = (ms: number) => delay(ms, undefined, { signal: stopped }).catch(() => {});
   let listener: pg.PoolClient | undefined;
   let listenerError = false;
-  if (parts.pool) {
-    listener = await parts.pool.connect();
-    listener.on('notification', msg => {
+  let reconnecting: Promise<void> | undefined;
+  const connectListener = async () => {
+    if (!parts.pool || stopped.aborted) return;
+    const prev = listener;
+    listener = undefined;
+    if (prev) {
+      await prev.query(`UNLISTEN ${channel}`).catch(() => {});
+      if (changeChannel !== channel) await prev.query(`UNLISTEN ${changeChannel}`).catch(() => {});
+      prev.release(true);
+    }
+    const client = await parts.pool.connect();
+    listenerError = false;
+    client.on('notification', msg => {
       if (msg.channel === changeChannel) wakeScans(msg.payload);
       else wakeAll();
     });
-    listener.on('error', () => { listenerError = true; wakeAll(); wakeScans(); });
-    await listener.query(`LISTEN ${channel}`);
-    if (changeChannel !== channel) await listener.query(`LISTEN ${changeChannel}`);
-  }
+    client.on('error', () => { listenerError = true; wakeAll(); wakeScans(); });
+    await client.query(`LISTEN ${channel}`);
+    if (changeChannel !== channel) await client.query(`LISTEN ${changeChannel}`);
+    listener = client;
+  };
+  const ensureListener = () => {
+    if (!parts.pool || !listenerError || stopped.aborted || reconnecting) return;
+    reconnecting = connectListener()
+      .catch(() => { listenerError = true; })
+      .finally(() => { reconnecting = undefined; });
+  };
+  if (parts.pool) await connectListener();
   async function cleanup() {
     while (!stopped.aborted) {
+      ensureListener();
       const cleaned = await parts.cleanup();
       await pause(cleaned.more ? Math.min(1000, idleMs) : 60000);
     }
   }
   async function scan(scanOne: (notifiedAt?: string) => Promise<boolean>) {
     while (!stopped.aborted) {
+      ensureListener();
       const seen = changeSeq;
       if (await scanOne(lastChangeAt)) { wakeAll(); continue; }
       if (seen === changeSeq) await scanIdle();

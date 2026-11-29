@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Conflict, InvalidInput } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound } from '../core/identity.js';
 import {
   assertSameCrs,
   crsSchema,
@@ -178,6 +178,8 @@ function applySpatialFilter(
   });
 }
 
+const MAX_TIME_SERIES_BUCKETS = 50_000;
+
 function computeWindows(
   points: TimeSeriesPoint[],
   window: z.output<typeof timeSeriesWindowSchema>,
@@ -193,12 +195,31 @@ function computeWindows(
   const stepMs = window.kind === 'tumbling' ? window.sizeMs : (window.stepMs ?? window.sizeMs);
   const start = fromMs ?? Math.floor(numericPoints[0]!.t / stepMs) * stepMs;
   const end = toMs ?? numericPoints[numericPoints.length - 1]!.t + 1;
+  if (end <= start) return [];
+  if (interpolation !== 'none') {
+    const estimatedBuckets = Math.ceil((end - start) / stepMs);
+    if (estimatedBuckets > MAX_TIME_SERIES_BUCKETS) {
+      throw new InvalidInput(`Interpolated time series window exceeds maximum of ${MAX_TIME_SERIES_BUCKETS} buckets; widen stepMs or narrow time range`);
+    }
+  }
   const rawBuckets: { start: number; end: number; value: number | null; count: number; interpolated: boolean }[] = [];
-  for (let bStart = start; bStart < end; bStart += stepMs) {
+  let leftIdx = 0;
+  let bStart = start;
+  while (bStart < end && rawBuckets.length < MAX_TIME_SERIES_BUCKETS) {
     const bEnd = bStart + window.sizeMs;
+    while (leftIdx < numericPoints.length && numericPoints[leftIdx]!.t < bStart) leftIdx++;
+    if (interpolation === 'none' && leftIdx < numericPoints.length && numericPoints[leftIdx]!.t >= bEnd) {
+      // Jump straight to the first bucket whose window [k*stepMs+start, +sizeMs) can cover numericPoints[leftIdx].t.
+      const minStartForPoint = numericPoints[leftIdx]!.t - window.sizeMs + 1;
+      const nextK = Math.max(1, Math.ceil((minStartForPoint - start) / stepMs));
+      const jumped = start + nextK * stepMs;
+      bStart = jumped > bStart ? jumped : bStart + stepMs;
+      continue;
+    }
+    if (interpolation === 'none' && leftIdx >= numericPoints.length) break;
     const vals: number[] = [];
-    for (const p of numericPoints) {
-      if (p.t >= bStart && p.t < bEnd) vals.push(p.v);
+    for (let j = leftIdx; j < numericPoints.length && numericPoints[j]!.t < bEnd; j++) {
+      vals.push(numericPoints[j]!.v);
     }
     if (vals.length || interpolation !== 'none') {
       rawBuckets.push({
@@ -209,7 +230,7 @@ function computeWindows(
         interpolated: false,
       });
     }
-    if (rawBuckets.length >= 50_000) break;
+    bStart += stepMs;
   }
 
   if (interpolation === 'previous') {
@@ -256,6 +277,12 @@ export class TimeSeriesSync {
     if (input.datasource) {
       access.definition(model, 'datasource', input.datasource);
       access.require(model.document.id, 'ingest_source' as Permission, `${model.document.id}/datasource/${input.datasource}`);
+      const source = model.sources.get(input.datasource);
+      if (!source) throw new NotFound('Datasource mapping is unavailable');
+      const provider = model.functions.get(source.function)?.source;
+      if (provider) access.source(model, provider);
+    } else {
+      access.require(model.document.id, 'ingest_source' as Permission, `${model.document.id}/timeseries/${input.sync}`);
     }
     const crsSet = new Set(input.points.flatMap(p => (p.crs ? [p.crs] : [])));
     if (crsSet.size > 1) throw new Conflict('Cross-CRS geotemporal series points are forbidden within one batch');
@@ -264,6 +291,9 @@ export class TimeSeriesSync {
     return this.db.withOwner(access.principal.owner, () =>
       this.db.transaction(async client => {
         await this.db.setOwner(client, access.principal.owner);
+        await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
+          this.db.lockKey('time-series-crs', access.principal.owner, model.projection, input.sync, input.seriesId),
+        ], client);
         if (incomingCrs) {
           const priorCrs = (
             await this.db.query<{ crs: string }>(

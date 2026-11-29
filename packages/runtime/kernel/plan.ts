@@ -65,7 +65,7 @@ export type KernelSet =
   | { op: 'boundedTraverse'; set: KernelSet; steps: KernelMove[][]; limit: number };
 /** One step of a derived relationship path; a link whose label the principal may not see reaches nothing. */
 export type KernelStep = { link: string; forward: boolean; target: string; visible?: false };
-/** A derived value as the kernel computes it; see `kernel/src/main.rs`. */
+/** A derived value as the kernel computes it; see `kernel/src/derived.rs`. */
 export type KernelDerived =
   | { op: 'literal'; value: number }
   | { op: 'field'; column: string; hidden?: boolean; policy?: KernelPredicate }

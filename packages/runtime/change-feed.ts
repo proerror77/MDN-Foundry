@@ -201,7 +201,10 @@ export async function consumerLag(db: Database, owner: string, client?: Sql): Pr
         UNION ALL
         SELECT 'observation'::text, id::text, watch_commit FROM ${s}.observation_interests WHERE owner=$1 AND state='watching' AND watch_commit IS NOT NULL
         UNION ALL
-        SELECT 'semantic_index'::text, name, position FROM ${s}.semantic_index_cursors WHERE owner=$1 AND state='active'
+        SELECT 'semantic_index'::text, c.name, c.position
+          FROM ${s}.semantic_index_cursors c
+          JOIN ${s}.ontology active ON active.id=c.ontology AND active.release=c.release
+          WHERE c.owner=$1 AND c.state='active'
         UNION ALL
         SELECT 'object_rule'::text, id::text, CASE WHEN process_cursor IS NOT NULL THEN process_commit ELSE match_commit END
           FROM ${s}.object_rules WHERE owner=$1 AND enabled AND NOT (body ? 'machineryReview')

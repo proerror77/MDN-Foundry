@@ -668,14 +668,20 @@ export class ObservationInterests {
         )
       ).rows[0];
       if (!row) return false;
-      await this.db.query(`UPDATE ${s}.observation_interests SET watch_scan=now() WHERE id=$1`, [row.id], client);
+      await this.db.query(
+        `UPDATE ${s}.observation_interests
+         SET watch_scan=GREATEST(now(), COALESCE($2::timestamptz, now()) + interval '1 microsecond')
+         WHERE id=$1`,
+        [row.id, notifiedAt],
+        client,
+      );
       await this.db.setOwner(client, row.owner);
       const through = await latestCommit(this.db, row.owner, client);
       if (row.watch_commit === null) {
         await this.db.query(`UPDATE ${s}.observation_interests SET watch_commit=$2::bigint WHERE id=$1`, [row.id, through], client);
         return true;
       }
-      if (BigInt(through) <= BigInt(row.watch_commit)) return false;
+      if (BigInt(through) <= BigInt(row.watch_commit)) return !force;
       const phase = row.plan.phases[row.phase];
       const refs: ObjectRef[] = [row.plan.object, ...(row.attached ? [row.attached] : [])];
       const links: string[] = [];

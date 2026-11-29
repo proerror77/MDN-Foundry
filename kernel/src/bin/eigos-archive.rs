@@ -34,6 +34,7 @@ fn columns(table: &str) -> Option<&'static [(&'static str, Kind, bool)]> {
         ("before_values", Json, true), ("after_values", Json, true), ("actor", Text, false), ("happened_at", Time, false),
         ("action", Text, true), ("request_id", Text, true), ("task_id", Text, true), ("observed_at", Time, true),
         ("executor_kind", Text, true), ("executor_id", Text, true), ("xact", Text, true), ("commit_seq", Int, true),
+        ("valid_from", Time, true), ("valid_to", Time, true), ("supersedes_sequence", Int, true),
     ];
     const LINK_HISTORY: &[(&str, Kind, bool)] = &[
         ("sequence", Int, false), ("projection", Text, false), ("release", Text, false), ("owner", Text, false),
@@ -41,6 +42,7 @@ fn columns(table: &str) -> Option<&'static [(&'static str, Kind, bool)]> {
         ("to_id", Text, false), ("operation", Text, false), ("source", Text, true), ("actor", Text, false),
         ("action", Text, true), ("request_id", Text, true), ("task_id", Text, true), ("executor_kind", Text, true),
         ("executor_id", Text, true), ("happened_at", Time, false), ("xact", Text, false), ("commit_seq", Int, true),
+        ("valid_from", Time, true), ("valid_to", Time, true), ("supersedes_sequence", Int, true),
     ];
     const CHANGE_COMMITS: &[(&str, Kind, bool)] = &[
         ("owner", Text, false), ("xact", Text, false), ("commit_seq", Int, false), ("committed_at", Time, false),

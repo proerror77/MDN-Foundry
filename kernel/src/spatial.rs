@@ -174,11 +174,18 @@ impl SpatialTree {
 
   pub fn candidate_ids_distance(&self, lat: f64, lng: f64, meters: f64) -> Vec<String> {
     let angular = meters / EARTH_RADIUS_METERS;
-    let delta_lat = angular.to_degrees();
+    let delta_lat = angular.to_degrees() + 1e-6;
     let min_lat = (lat - delta_lat).max(-90.0);
     let max_lat = (lat + delta_lat).min(90.0);
     let cos_lat = lat.to_radians().cos().abs();
-    let (min_lng, max_lng) = if min_lat <= -89.9 || max_lat >= 89.9 || cos_lat < 1e-6 {
+    // For angular radii >= pi/2 (~10,007 km), near the poles, or when sin(angular) >= cos(lat),
+    // the bounding circle spans all longitudes [-180, 180].
+    let (min_lng, max_lng) = if angular >= std::f64::consts::FRAC_PI_2
+      || min_lat <= -89.9
+      || max_lat >= 89.9
+      || cos_lat < 1e-6
+      || angular.sin() >= cos_lat
+    {
       (-180.0, 180.0)
     } else {
       let ratio = (angular.sin() / cos_lat).clamp(-1.0, 1.0);
@@ -213,7 +220,14 @@ impl SpatialTree {
       }
     }
     if rect.min_lat > rect.max_lat { return Vec::new(); }
-    self.candidate_ids_bbox(rect.min_lat, rect.min_lng, rect.max_lat, rect.max_lng)
+    // Pad by 1e-11 (> point_on_segment's 1e-12 eps) so boundary points are never pruned by R-tree.
+    let pad = 1e-11;
+    self.candidate_ids_bbox(
+      (rect.min_lat - pad).max(-90.0),
+      (rect.min_lng - pad).max(-180.0),
+      (rect.max_lat + pad).min(90.0),
+      (rect.max_lng + pad).min(180.0),
+    )
   }
 }
 

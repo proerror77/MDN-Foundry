@@ -374,6 +374,25 @@ test('P5B.2: JWS/Ed25519 receipt verification enforces JWKS source, expiration, 
       { kid: keys.kid, alg: 'EdDSA', issuer: 'https://merchant.bundbistro.test', expiresInSeconds: 600, now },
     );
 
+    // 0. Plain HTTP jwksUri is rejected without explicit allowLoopbackHttp, and metadata/private IPs are always blocked!
+    await assert.rejects(
+      verifyCommitmentReceipt(signed, {
+        expectedTermsDigest: termsDigest,
+        jwksUri,
+        now: new Date('2026-12-01T10:02:00.000Z'),
+      }),
+      /HTTPS/i,
+    );
+    await assert.rejects(
+      verifyCommitmentReceipt(signed, {
+        expectedTermsDigest: termsDigest,
+        jwksUri: 'http://169.254.169.254/latest/meta-data/jwks.json',
+        allowLoopbackHttp: true,
+        now: new Date('2026-12-01T10:02:00.000Z'),
+      }),
+      /loopback|allowed public networks/i,
+    );
+
     // 1. Valid Ed25519 signature + live JWKS URI + matching termsDigest & contractDigest succeeds!
     const verified = await verifyCommitmentReceipt(signed, {
       expectedTermsDigest: termsDigest,
@@ -381,6 +400,7 @@ test('P5B.2: JWS/Ed25519 receipt verification enforces JWKS source, expiration, 
       expectedContractDigest: f.contractDigest,
       expectedIssuer: 'https://merchant.bundbistro.test',
       jwksUri,
+      allowLoopbackHttp: true,
       now: new Date('2026-12-01T10:02:00.000Z'),
     });
     assert.equal(verified.verified, true);
@@ -409,6 +429,7 @@ test('P5B.2: JWS/Ed25519 receipt verification enforces JWKS source, expiration, 
       verifyCommitmentReceipt(signed, {
         expectedTermsDigest: termsDigest,
         jwksUri,
+        allowLoopbackHttp: true,
         now: new Date('2026-12-01T10:15:00.000Z'),
       }),
       /verification failed|exp/i,
@@ -419,6 +440,7 @@ test('P5B.2: JWS/Ed25519 receipt verification enforces JWKS source, expiration, 
       verifyCommitmentReceipt({ ...signed, merchantRef: 'TAMPERED-REF' }, {
         expectedTermsDigest: termsDigest,
         jwksUri,
+        allowLoopbackHttp: true,
         now,
       }),
       /do not match signed JWS claims/i,
@@ -429,6 +451,7 @@ test('P5B.2: JWS/Ed25519 receipt verification enforces JWKS source, expiration, 
       verifyCommitmentReceipt(signed, {
         expectedTermsDigest: 'e'.repeat(64),
         jwksUri,
+        allowLoopbackHttp: true,
         now,
       }),
       /termsDigest does not match/i,
@@ -441,7 +464,7 @@ test('P5B.2: JWS/Ed25519 receipt verification enforces JWKS source, expiration, 
       { kid: rogueKeys.kid, alg: 'EdDSA', now },
     );
     await assert.rejects(
-      verifyCommitmentReceipt(rogueSigned, { expectedTermsDigest: termsDigest, jwksUri, now }),
+      verifyCommitmentReceipt(rogueSigned, { expectedTermsDigest: termsDigest, jwksUri, allowLoopbackHttp: true, now }),
       /verification failed/i,
     );
   } finally {

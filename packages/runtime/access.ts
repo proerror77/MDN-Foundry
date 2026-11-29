@@ -3,6 +3,7 @@ import { accountActionsGroup, accountGroup } from './accounts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
 import { digest, PermissionDenied, type Principal } from '../core/identity.js';
+import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
 import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
@@ -11,7 +12,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
-import { markingsOf, permits, policySql, type ObjectPolicy, type SecurityContext } from './security.js';
+import { getSecurityCacheGeneration, markingsOf, notifySecurityCacheInvalidated, permits, policySql, type ObjectPolicy, type SecurityContext } from './security.js';
 
 export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'manage_definition', 'view_objects', 'view_property', 'apply_action', 'execute_function', 'read_source', 'ingest_source', 'ingest_listener', 'dispatch_source', 'migrate_objects']);
 export type Permission = z.infer<typeof permissionSchema>;
@@ -39,6 +40,54 @@ const accountGrantKeys = new Set([
 
 const grantKey = (grant: Grant) => `${grant.permission}:${grant.resource}`;
 const accountActionPermissions = new Set<Permission>(['view_objects', 'apply_action', 'execute_function', 'read_source']);
+
+const MAX_ACCESS_CACHE_ENTRIES = 256;
+
+interface AccessSnapshot {
+  epoch: string;
+  grants: Set<string>;
+  properties: Set<string>;
+  policies: Map<string, ObjectPolicy>;
+  security: SecurityContext;
+  securityDigests: Map<string, string>;
+}
+
+interface AccessSnapshotCache {
+  generation: number;
+  entries: Map<string, AccessSnapshot>;
+  hits: number;
+  misses: number;
+}
+
+const accessCaches = new WeakMap<Database, AccessSnapshotCache>();
+
+function getAccessCache(db: Database): AccessSnapshotCache {
+  const generation = getSecurityCacheGeneration(db);
+  let cache = accessCaches.get(db);
+  if (!cache) {
+    cache = { generation, entries: new Map(), hits: 0, misses: 0 };
+    accessCaches.set(db, cache);
+  } else if (cache.generation !== generation) {
+    cache.entries.clear();
+    cache.generation = generation;
+  }
+  return cache;
+}
+
+function storeAccessSnapshot(cache: AccessSnapshotCache, key: string, snapshot: AccessSnapshot): void {
+  cache.entries.delete(key);
+  cache.entries.set(key, snapshot);
+  while (cache.entries.size > MAX_ACCESS_CACHE_ENTRIES) {
+    const oldest = cache.entries.keys().next().value;
+    if (oldest === undefined) break;
+    cache.entries.delete(oldest);
+  }
+}
+
+function touchAccessSnapshot(cache: AccessSnapshotCache, key: string, snapshot: AccessSnapshot): void {
+  cache.entries.delete(key);
+  cache.entries.set(key, snapshot);
+}
 
 /** Which rows of a type a principal may read; see `Access.rowRule`. */
 export type RowRule =
@@ -147,19 +196,47 @@ export class Access {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
     const access = new Access(db, principal, undefined, ontologies); await access.refresh(client, ontologies); return access;
   }
+  /** Cache hit/miss statistics for this Database instance's epoch-versioned permission snapshot cache. */
+  static cacheStats(db: Database) {
+    const cache = getAccessCache(db);
+    return { hits: cache.hits, misses: cache.misses, size: cache.entries.size };
+  }
   /** A shared transaction can load one current permission snapshot per identical principal.
    * Recorded dependencies and model clearance remain on each request's Access instance. */
   static async refreshGroup(requests: readonly Access[], client: Sql) {
+    const unique = [...new Set(requests)];
+    if (!unique.length) return;
+    const db = unique[0]!.db;
+    for (const access of unique) {
+      if (access.db !== db) throw new Error('Cannot share permission snapshots across databases');
+    }
+    const cache = getAccessCache(db);
+    let batchEpoch: string | undefined;
     const snapshots = new Map<string, Access>();
-    for (const access of new Set(requests)) {
-      const key = digest({ principal: access.principal, scope: access.ontologyScope ? [...access.ontologyScope].sort() : null });
-      const previous = snapshots.get(key);
+    for (const access of unique) {
+      const cacheKey = access.snapshotCacheKey(undefined);
+      const previous = snapshots.get(cacheKey);
       if (!previous) {
-        await access.refresh(client);
-        snapshots.set(key, access);
+        if (cache.entries.has(cacheKey)) {
+          if (batchEpoch === undefined) {
+            const row = (await db.query<{ epoch: string }>(`SELECT epoch::text AS epoch FROM ${db.schema}.security_epoch WHERE singleton=true`, [], client)).rows[0];
+            batchEpoch = row?.epoch;
+          }
+          const cached = cache.entries.get(cacheKey);
+          if (cached && batchEpoch !== undefined && cached.epoch === batchEpoch) {
+            cache.hits++;
+            recordOperationEvent('access_cache_hit', {}, { log: false });
+            touchAccessSnapshot(cache, cacheKey, cached);
+            access.applySnapshot(cached);
+            access.checkRequired();
+            snapshots.set(cacheKey, access);
+            continue;
+          }
+        }
+        await access.refreshInternal(client, undefined, batchEpoch);
+        snapshots.set(cacheKey, access);
         continue;
       }
-      if (access.db !== previous.db) throw new Error('Cannot share permission snapshots across databases');
       access.grants = previous.grants;
       access.properties = previous.properties;
       access.policies = previous.policies;
@@ -171,13 +248,14 @@ export class Access {
   private checkRequired() {
     for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
   }
-  async refresh(client?: Sql, ontologies?: readonly string[]) {
-    const grantSubject = this.principal.memberAccess
-      ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
-      : `(subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))`;
-    const defaultGroup = 'group:' + accountGroup;
-    const subjects: unknown[] = this.principal.memberAccess
-      ? [this.principal.owner, defaultGroup, 'group:' + accountActionsGroup, 'account-actions:' + this.principal.owner] : [this.principal.owner];
+  private applySnapshot(snapshot: AccessSnapshot) {
+    this.grants = snapshot.grants;
+    this.properties = snapshot.properties;
+    this.policies = snapshot.policies;
+    this.security = snapshot.security;
+    this.securityDigests = new Map(snapshot.securityDigests);
+  }
+  private resolveScope(ontologies?: readonly string[]) {
     if (this.ontologyScope && ontologies?.length) {
       for (const ont of ontologies) this.ontologyScope.add(ont);
     }
@@ -187,11 +265,66 @@ export class Access {
       : (ontologies?.length || this.ontologyScope?.size)
         ? [...new Set([...(ontologies ?? []), ...(this.ontologyScope ?? []), ...requiredOntologies])]
         : undefined;
+    return { requiredOntologies, explicitScope };
+  }
+  private snapshotCacheKey(ontologies?: readonly string[]) {
+    const { requiredOntologies, explicitScope } = this.resolveScope(ontologies);
+    const scopeKey = explicitScope
+      ? 'e:' + JSON.stringify([...explicitScope].sort())
+      : 'i:' + JSON.stringify([...requiredOntologies].sort());
+    return `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.principal.owner)}:${scopeKey}`;
+  }
+  async refresh(client?: Sql, ontologies?: readonly string[]) {
+    return this.refreshInternal(client, ontologies);
+  }
+  private async refreshInternal(client?: Sql, ontologies?: readonly string[], knownEpoch?: string) {
+    const { requiredOntologies, explicitScope } = this.resolveScope(ontologies);
+    const scopeKey = explicitScope
+      ? 'e:' + JSON.stringify([...explicitScope].sort())
+      : 'i:' + JSON.stringify([...requiredOntologies].sort());
+    const cacheKey = `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.principal.owner)}:${scopeKey}`;
+    const cache = getAccessCache(this.db);
+    const cached = cache.entries.get(cacheKey);
+    if (cached) {
+      const currentEpoch = knownEpoch ?? (await this.db.query<{ epoch: string }>(
+        `SELECT epoch::text AS epoch FROM ${this.db.schema}.security_epoch WHERE singleton=true`,
+        [],
+        client,
+      )).rows[0]?.epoch;
+      if (currentEpoch !== undefined && currentEpoch === cached.epoch) {
+        cache.hits++;
+        recordOperationEvent('access_cache_hit', {}, { log: false });
+        touchAccessSnapshot(cache, cacheKey, cached);
+        this.applySnapshot(cached);
+        this.checkRequired();
+        return;
+      }
+      // If we are outside an uncommitted transaction, drop stale entries with old epochs.
+      if (!client || client === this.db.pool) {
+        if (currentEpoch !== undefined) {
+          for (const [key, entry] of cache.entries) {
+            if (entry.epoch !== currentEpoch) cache.entries.delete(key);
+          }
+        } else {
+          cache.entries.delete(cacheKey);
+        }
+      }
+    }
+    cache.misses++;
+    recordOperationEvent('access_cache_miss', {}, { log: false });
+    const grantSubject = this.principal.memberAccess
+      ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
+      : `(subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))`;
+    const defaultGroup = 'group:' + accountGroup;
+    const subjects: unknown[] = this.principal.memberAccess
+      ? [this.principal.owner, defaultGroup, 'group:' + accountActionsGroup, 'account-actions:' + this.principal.owner] : [this.principal.owner];
     let queryText: string;
     if (explicitScope) {
       subjects.push(explicitScope);
       const scopeParam = '$' + subjects.length;
       queryText = `SELECT
+        (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
+        (pg_current_xact_id_if_assigned() IS NULL) AS cacheable,
         (SELECT coalesce(jsonb_agg(jsonb_build_object('resource',resource,'permission',permission,'subject',subject)),'[]')
           FROM ${this.db.schema}.resource_grants WHERE ${grantSubject}) AS grants,
         (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology=ANY(${scopeParam}::text[])) AS properties,
@@ -208,6 +341,8 @@ export class Access {
           UNION SELECT unnest(${reqParam}::text[]) AS ontology
         )
         SELECT
+          (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
+          (pg_current_xact_id_if_assigned() IS NULL) AS cacheable,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('resource',resource,'permission',permission,'subject',subject)),'[]') FROM subject_grants) AS grants,
           (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS properties,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS policies,
@@ -215,20 +350,34 @@ export class Access {
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects`;
     }
     const result = await this.db.query(queryText, subjects, client);
-    const grants = result.rows[0]!.grants as (Grant & { subject: string })[];
-    this.grants = new Set(grants.filter(grant => !this.principal.memberAccess || (grant.subject === defaultGroup
+    const row = result.rows[0]!;
+    const grants = row.grants as (Grant & { subject: string })[];
+    const grantSet = new Set(grants.filter(grant => !this.principal.memberAccess || (grant.subject === defaultGroup
       ? accountGrantKeys.has(grantKey(grant))
       : grant.resource.startsWith(businessOntology + '/') && accountActionPermissions.has(grant.permission))).map(grantKey));
-    for (const assignment of result.rows[0]!.projects as {ontology:string;resource:string;project:string}[]) {
+    for (const assignment of row.projects as {ontology:string;resource:string;project:string}[]) {
       for (const permission of ['view_definition','edit_definition','manage_definition']) {
-        if(this.grants.has(`${permission}:${assignment.ontology}/project/${assignment.project}`)) this.grants.add(`${permission}:${assignment.resource}`);
+        if(grantSet.has(`${permission}:${assignment.ontology}/project/${assignment.project}`)) grantSet.add(`${permission}:${assignment.resource}`);
       }
     }
-    this.properties = new Set(result.rows[0]!.properties as string[]);
-    this.policies = new Map(result.rows[0]!.policies.map((p: {ontology:string;type:string;policy:ObjectPolicy}) => [p.ontology+'/'+p.type,p.policy]));
-    const memberships = result.rows[0]!.memberships as {kind:string;name:string}[];
-    this.security = { subject: this.principal.owner, groups: memberships.filter(m=>m.kind==='group').map(m=>m.name).sort(), markings: memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort() };
-    this.securityDigests.clear();
+    const propertySet = new Set(row.properties as string[]);
+    const policyMap = new Map<string, ObjectPolicy>(row.policies.map((p: {ontology:string;type:string;policy:ObjectPolicy}) => [p.ontology+'/'+p.type,p.policy]));
+    const memberships = row.memberships as {kind:string;name:string}[];
+    const groups = Object.freeze(memberships.filter(m=>m.kind==='group').map(m=>m.name).sort()) as string[];
+    const markings = Object.freeze(memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort()) as string[];
+    const security: SecurityContext = Object.freeze({ subject: this.principal.owner, groups, markings });
+    const snapshot: AccessSnapshot = {
+      epoch: String(row.security_epoch ?? ''),
+      grants: grantSet,
+      properties: propertySet,
+      policies: policyMap,
+      security,
+      securityDigests: new Map(),
+    };
+    if (row.cacheable === true && snapshot.epoch) {
+      storeAccessSnapshot(cache, cacheKey, snapshot);
+    }
+    this.applySnapshot(snapshot);
     this.checkRequired();
   }
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
@@ -716,6 +865,7 @@ export async function setGrants(db: Database, subject: string, grants: Grant[], 
     await db.query(`INSERT INTO ${db.schema}.resource_grants(subject,resource,permission) SELECT $1,resource,permission FROM jsonb_to_recordset($2::jsonb) AS g(resource text,permission text) ON CONFLICT DO NOTHING`, [subject, JSON.stringify(grants)], client);
   };
   if (client) await write(client); else await db.transaction(write);
+  notifySecurityCacheInvalidated(db);
 }
 export function businessGrants(model: Ontology, sandboxEnabled = false): Grant[] {
   const available = (kind: string) => (item: { apiName: string }) => sandboxEnabled || !isSandboxResource(model, kind, item.apiName);

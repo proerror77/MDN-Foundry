@@ -1,10 +1,29 @@
 import { join } from 'node:path';
 import { z } from 'zod';
-import { Conflict, NotFound, PermissionDenied, canonical } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, canonical } from '../core/identity.js';
+import { documentChunkType } from '../ontology/documents.js';
+import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { configuredArchive } from './log-retention.js';
 import type { Objects } from './objects.js';
 import { compareValues, matchesPredicate, nestedValue, regexMatches, type Predicate } from './query-filter.js';
+
+const MAX_BITEMPORAL_HISTORY_SCAN = 50_000;
+
+function assertBitemporalTypeAllowed(graph: Objects, type: string) {
+  if (type === documentChunkType || processLogTarget(graph.model, type)) {
+    throw new PermissionDenied('Bi-temporal history is not available on derived system types');
+  }
+}
+
+function parseBitemporalCursor(cursor?: string): number {
+  if (!cursor) return 0;
+  const match = /^bitemporal:(\d+)$/.exec(cursor);
+  if (!match) throw new InvalidInput('Invalid bi-temporal cursor');
+  const offset = Number(match[1]);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new InvalidInput('Invalid bi-temporal cursor');
+  return offset;
+}
 
 /**
  * P4C: Full-graph Bi-temporal Time-Travel (`asOf(validAt, knowledgeAt)`).
@@ -117,6 +136,7 @@ async function fetchObjectHistory(
     values.push(asOf.commitSeq);
     clauses.push(`(h.xact IS NULL OR c.commit_seq<=$${values.length}::bigint)`);
   }
+  values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
   const { rows } = await db.readQuery<{
     sequence: string;
     type: string;
@@ -131,10 +151,14 @@ async function fetchObjectHistory(
     `SELECT h.sequence::text,h.type,h.id,h.operation,h.after_values,h.happened_at,h.observed_at,h.valid_from,h.valid_to
       FROM ${s}.edit_history h ${commitJoin}
       WHERE ${clauses.join(' AND ')}
-      ORDER BY h.sequence ASC`,
+      ORDER BY h.sequence ASC
+      LIMIT $${values.length}`,
     values,
     client,
   );
+  if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
+    throw new InvalidInput(`Bi-temporal history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows; narrow type, object, or knowledgeAt`);
+  }
 
   const grouped = new Map<string, RawHistoryRow[]>();
   const seen = new Set<string>();
@@ -210,6 +234,7 @@ export async function readObjectAsOf(graph: Objects, input: ObjectRef, rawAsOf: 
   if (graph.model.scenario) throw new Conflict('Bi-temporal asOf queries require the live Ontology');
   const ref = objectRefSchema.parse(input);
   const asOf = asOfSchema.parse(rawAsOf);
+  assertBitemporalTypeAllowed(graph, ref.type);
   graph.access.read(graph.model, ref.type);
   const grouped = await fetchObjectHistory(graph, [ref.type], asOf, ref.id);
   const rows = grouped.get(JSON.stringify([ref.type, ref.id])) ?? [];
@@ -217,8 +242,8 @@ export async function readObjectAsOf(graph: Objects, input: ObjectRef, rawAsOf: 
   const resolved = resolveObjectHistory(rows, validAtMs);
   if (!resolved) throw new NotFound('Object is unavailable at the requested asOf point');
   const parsed = graph.model.parseObject(ref, resolved.properties);
-  // Enforce CURRENT permissions: revoking row/cell/marking access blocks historical visibility!
-  const masked = graph.maskSnapshot(ref, parsed);
+  // Enforce CURRENT permissions without recording a live-row dependency (so deleted objects stay readable).
+  const masked = graph.access.maskHistoricalSnapshot(graph.model, ref.type, parsed);
   if (!masked) throw new PermissionDenied('Object policy denied historical access');
   return { ref, revision: resolved.revision, properties: masked };
 }
@@ -236,6 +261,7 @@ export async function followLinksAsOf(
   if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
   const nav = graph.model.navigation(ref.type, link, view);
   await readObjectAsOf(graph, ref, asOf);
+  assertBitemporalTypeAllowed(graph, nav.target);
   graph.access.read(graph.model, nav.target);
   graph.access.definition(graph.model, 'link', nav.link);
   const label = graph.model.links.get(nav.link)?.classification;
@@ -264,6 +290,7 @@ export async function followLinksAsOf(
     values.push(asOf.commitSeq);
     clauses.push(`(l.xact IS NULL OR c.commit_seq<=$${values.length}::bigint)`);
   }
+  values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
   const { rows } = await db.readQuery<{
     sequence: string;
     type: string;
@@ -279,14 +306,65 @@ export async function followLinksAsOf(
     `SELECT l.sequence::text,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
       FROM ${s}.link_history l ${commitJoin}
       WHERE ${clauses.join(' AND ')}
-      ORDER BY l.sequence ASC`,
+      ORDER BY l.sequence ASC
+      LIMIT $${values.length}`,
     values,
     client,
   );
-  const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
-  const activeTargets = new Map<string, ObjectRef>();
+  if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
+    throw new InvalidInput(`Bi-temporal link history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows`);
+  }
+  const combined: RawLinkHistoryRow[] = [];
+  const seenLinkSeq = new Set<string>();
+  const pushLink = (row: RawLinkHistoryRow) => {
+    const key = row.sequence.toString();
+    if (seenLinkSeq.has(key)) return;
+    seenLinkSeq.add(key);
+    combined.push(row);
+  };
+  const archive = configuredArchive();
+  if (archive) {
+    const files = (
+      await db.readQuery<{ path: string }>(
+        `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='link_history' ORDER BY month`,
+        [owner],
+        client,
+      )
+    ).rows;
+    if (files.length) {
+      const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
+      const archived = await archive.codec.read(
+        'link_history',
+        {
+          owner,
+          type: nav.link,
+          ...(nav.forward ? { fromType: ref.type, fromId: ref.id } : { toType: ref.type, toId: ref.id }),
+        },
+        files.map(f => join(archive.dir, f.path)),
+      );
+      for (const r of archived) {
+        if (r.projection !== model.projection) continue;
+        const happened = Date.parse(r.happened_at ?? '');
+        if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
+        if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
+        if (r.operation !== 'link' && r.operation !== 'unlink') continue;
+        pushLink({
+          sequence: BigInt(r.sequence!),
+          type: r.type!,
+          from_type: r.from_type!,
+          from_id: r.from_id!,
+          to_type: r.to_type!,
+          to_id: r.to_id!,
+          operation: r.operation,
+          happened_at: happened,
+          valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
+          valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
+        });
+      }
+    }
+  }
   for (const r of rows) {
-    const row: RawLinkHistoryRow = {
+    pushLink({
       sequence: BigInt(r.sequence),
       type: r.type,
       from_type: r.from_type,
@@ -297,7 +375,13 @@ export async function followLinksAsOf(
       happened_at: r.happened_at instanceof Date ? r.happened_at.getTime() : Date.parse(String(r.happened_at)),
       valid_from: r.valid_from ? (r.valid_from instanceof Date ? r.valid_from.getTime() : Date.parse(String(r.valid_from))) : null,
       valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
-    };
+    });
+  }
+  combined.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
+
+  const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
+  const activeTargets = new Map<string, ObjectRef>();
+  for (const row of combined) {
     const eff = row.valid_from ?? row.happened_at;
     if (validAtMs !== undefined && eff > validAtMs) continue;
     if (validAtMs !== undefined && row.valid_to !== null && validAtMs >= row.valid_to) continue;
@@ -332,20 +416,24 @@ export async function queryObjectsAsOf(
     orderBy?: { property: string; direction: 'asc' | 'desc' }[];
     select?: string[];
     limit: number;
+    cursor?: string;
     from?: { object: ObjectRef; link: string; as?: string };
   },
   rawAsOf: AsOf,
 ): Promise<{ items: ObjectData[]; cursor?: string }> {
   if (graph.model.scenario) throw new Conflict('Bi-temporal asOf queries require the live Ontology');
   const asOf = asOfSchema.parse(rawAsOf);
+  const offset = parseBitemporalCursor(query.cursor);
   const { model, access } = graph;
+  assertBitemporalTypeAllowed(graph, query.type);
   const contract = model.interfaces.get(query.type);
   access.definition(model, contract ? 'interface' : 'object', query.type);
   if (contract) {
     if (!access.canSeeModelData(contract.classification)) return { items: [] };
     access.observeClassification(contract.classification);
   }
-  const types = model.concreteTypes(query.type);
+  const types = model.concreteTypes(query.type).filter(t => t !== documentChunkType && !processLogTarget(model, t));
+  if (!types.length) return { items: [] };
   for (const type of types) access.read(model, type);
 
   let candidates: ObjectData[];
@@ -362,7 +450,7 @@ export async function queryObjectsAsOf(
       const resolved = resolveObjectHistory(rows, validAtMs);
       if (!resolved) continue;
       const parsed = model.parseObject(ref, resolved.properties);
-      const masked = graph.maskSnapshot(ref, parsed);
+      const masked = access.maskHistoricalSnapshot(model, ref.type, parsed);
       if (!masked) continue;
       candidates.push({ ref, revision: resolved.revision, properties: masked });
     }
@@ -402,10 +490,11 @@ export async function queryObjectsAsOf(
     return JSON.stringify(left.ref.id).localeCompare(JSON.stringify(right.ref.id));
   });
 
-  const page = matched.slice(0, query.limit).map(item =>
+  const page = matched.slice(offset, offset + query.limit).map(item =>
     query.select
       ? { ...item, properties: Object.fromEntries(query.select.map(field => [field, nestedValue(item.properties, field)])) }
       : item,
   );
-  return { items: page };
+  const nextOffset = offset + page.length;
+  return { items: page, ...(nextOffset < matched.length ? { cursor: `bitemporal:${nextOffset}` } : {}) };
 }
