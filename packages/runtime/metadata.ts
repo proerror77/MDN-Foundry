@@ -128,6 +128,38 @@ async function inspectCatalogRls(db: Database, client: Sql, catalogRole?: string
   };
 }
 
+async function ensurePgOwnerContext(db: Database, client: Sql, owner: string) {
+  if (!owner) return;
+  if (db.ownerIsolation) {
+    await db.setOwner(client, owner);
+  } else {
+    await db.query(`SELECT set_config('eigos.owner', $1, true)`, [owner], client);
+  }
+}
+
+async function collectKnownSemanticOwners(db: Database, client: Sql, fallbackOwner: string): Promise<string[]> {
+  const owners = new Set<string>([fallbackOwner, 'shared:public'].filter(Boolean));
+  const candidates: [string, string][] = [
+    [`${db.schema}.accounts`, `SELECT owner FROM ${db.schema}.accounts`],
+    [`${db.schema}.resource_grants`, `SELECT DISTINCT subject AS owner FROM ${db.schema}.resource_grants WHERE subject NOT LIKE 'group:%'`],
+    [`${db.schema}.organizations`, `SELECT 'org:' || id AS owner FROM ${db.schema}.organizations`],
+  ];
+  for (const [table, sql] of candidates) {
+    const canRead = (
+      await db.query<{ ok: boolean }>(
+        `SELECT to_regclass($1) IS NOT NULL AND has_table_privilege(current_user, to_regclass($1), 'SELECT') AS ok`,
+        [table],
+        client,
+      )
+    ).rows[0]?.ok;
+    if (!canRead) continue;
+    for (const row of (await db.query<{ owner: string }>(sql, [], client)).rows) {
+      if (row.owner) owners.add(row.owner);
+    }
+  }
+  return [...owners];
+}
+
 async function assertCatalogUnrestricted(db: Database, client: Sql, operation: string, catalogRole?: string) {
   const rls = await inspectCatalogRls(db, client, catalogRole);
   if (rls.restricted) {
@@ -174,6 +206,18 @@ export function canReuseProjectionInPlace(
       oldLink.to.cardinality !== nextLink.to.cardinality
     ) {
       return false;
+    }
+    const oldLinkProps = oldLink.properties ?? {};
+    const nextLinkProps = nextLink.properties ?? {};
+    for (const [propName, oldProp] of Object.entries(oldLinkProps)) {
+      const nextProp = nextLinkProps[propName];
+      if (!nextProp) return false;
+      if (!oldProp.required && nextProp.required) return false;
+      if (!schemaSubset(oldProp.schema, nextProp.schema)) return false;
+    }
+    for (const [propName, nextProp] of Object.entries(nextLinkProps)) {
+      if (Object.hasOwn(oldLinkProps, propName)) continue;
+      if (nextProp.required) return false;
     }
   }
   if (digest(machineryStateContract(baseline)) !== digest(machineryStateContract(candidate))) {
@@ -474,7 +518,7 @@ export class Metadata {
     const links = await hashOrderedTable(
       this.adminDb, client, 'links', 'projection', projection,
       ['owner', 'type', 'from_type', 'from_id', 'to_type', 'to_id'],
-      'row(owner,type,from_type,from_id,to_type,to_id,single_from,single_to)::text', pageSize,
+      'row(owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope)::text', pageSize,
     );
     const sources = await hashOrderedTable(
       this.adminDb, client, 'source_values', 'projection', projection,
@@ -704,6 +748,10 @@ export class Metadata {
         }
       }
 
+      if (rls.restricted && !rls.currentOwner && access.actorOwner) {
+        await ensurePgOwnerContext(targetDb, client, access.actorOwner);
+      }
+
       if (current && !current.projection) throw new Conflict('Upgrade the existing data before preparing a release');
       if (current?.projection && baseline) {
         await checkSavedObjectSets(targetDb, client, baseline, model);
@@ -719,10 +767,6 @@ export class Metadata {
         throw new Conflict(
           `Candidate projection staging cannot run under restrictive owner RLS (current owner: ${rls.currentOwner ?? 'NULL'}) without a catalog/admin role; use an in-place compatible release or connect with a catalog/admin database role`,
         );
-      }
-
-      if (rls.restricted && !rls.currentOwner && access.principal.owner) {
-        await targetDb.setOwner(client, access.principal.owner);
       }
 
       const projection = inPlace ? current!.projection! : randomUUID();
@@ -902,6 +946,9 @@ export class Metadata {
               from_id: string;
               to_type: string;
               to_id: string;
+              properties: Record<string, unknown> | null;
+              from_scope: string | null;
+              to_scope: string | null;
             }[] = (
               await targetDb.query<{
                 owner: string;
@@ -910,13 +957,16 @@ export class Metadata {
                 from_id: string;
                 to_type: string;
                 to_id: string;
+                properties: Record<string, unknown> | null;
+                from_scope: string | null;
+                to_scope: string | null;
               }>(
                 linkCursor
-                  ? `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${targetDb.schema}.links
+                  ? `SELECT owner,type,from_type,from_id,to_type,to_id,properties,from_scope,to_scope FROM ${targetDb.schema}.links
                      WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
                        AND (owner,type,from_type,from_id,to_type,to_id)>($4,$5,$6,$7,$8,$9)
                      ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`
-                  : `SELECT owner,type,from_type,from_id,to_type,to_id FROM ${targetDb.schema}.links
+                  : `SELECT owner,type,from_type,from_id,to_type,to_id,properties,from_scope,to_scope FROM ${targetDb.schema}.links
                      WHERE projection=$1 AND type=ANY($2::text[]) AND from_type<>'OntologyScenario' AND to_type<>'OntologyScenario'
                      ORDER BY owner,type,from_type,from_id,to_type,to_id LIMIT $3`,
                 linkCursor
@@ -931,15 +981,23 @@ export class Metadata {
               if (link.from.type !== row.from_type || link.to.type !== row.to_type) {
                 throw new Conflict('Link endpoints need a compatible source projection');
               }
+              const allowedLinkProps = link.properties ?? {};
+              const rawLinkProps = row.properties
+                ? Object.fromEntries(Object.entries(row.properties).filter(([name]) => Object.hasOwn(allowedLinkProps, name)))
+                : undefined;
+              const parsedProps = rawLinkProps ? (model.parseLinkProperties(row.type, rawLinkProps) ?? null) : null;
               return {
                 ...row,
                 single_from: link.from.cardinality === 'one',
                 single_to: link.to.cardinality === 'one',
+                properties: parsedProps,
               };
             });
             await targetDb.query(
-              `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
-               SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb) AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,
+              `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope)
+               SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope
+               FROM jsonb_to_recordset($2::jsonb)
+                 AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean,properties jsonb,from_scope text,to_scope text)`,
               [projection, JSON.stringify(mapped)],
               client,
             );
@@ -1225,8 +1283,8 @@ export class Metadata {
         );
       }
 
-      if (rls.restricted && !rls.currentOwner && access.principal.owner) {
-        await targetDb.setOwner(client, access.principal.owner);
+      if (rls.restricted && !rls.currentOwner && access.actorOwner) {
+        await ensurePgOwnerContext(targetDb, client, access.actorOwner);
       }
 
       const activeTasks = await targetDb.query(
@@ -1294,18 +1352,11 @@ export class Metadata {
       if (inPlace && live) {
         await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client);
         const knownOwners = rls.restricted
-          ? (
-              await targetDb.query<{ owner: string }>(
-                `SELECT owner FROM ${targetDb.schema}.accounts
-                 UNION SELECT subject AS owner FROM ${targetDb.schema}.resource_grants`,
-                [],
-                client,
-              )
-            ).rows.map(r => r.owner)
+          ? await collectKnownSemanticOwners(targetDb, client, access.actorOwner)
           : undefined;
         await moveSemanticIndexesInPlace(targetDb, model.document.id, live.release, release, client, {
           rlsActive: rls.restricted,
-          owners: knownOwners ? [...knownOwners, access.principal.owner] : undefined,
+          owners: knownOwners,
         });
       }
 
@@ -1378,8 +1429,8 @@ export class Metadata {
 
       const inPlace = candidate.projection === live.projection;
       if (inPlace) {
-        if (rls.restricted && !rls.currentOwner && access.principal.owner) {
-          await targetDb.setOwner(client, access.principal.owner);
+        if (rls.restricted && !rls.currentOwner && access.actorOwner) {
+          await ensurePgOwnerContext(targetDb, client, access.actorOwner);
         }
         await validateSemanticIndexes(targetDb, live.release, candidate, candidate.bindings, client);
         await this.validateEditState(targetDb, candidate, candidate.projection, client, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
@@ -1520,12 +1571,13 @@ export class Metadata {
 
         if (deltaObjects.length) {
           const deltaObjsJson = JSON.stringify(deltaObjects);
-          // Delete incident links on objects removed in live before deleting target objects (FK safety).
+          // Delete incident links (including cross-scope links via from_owner/to_owner) on objects removed in live before deleting target objects.
           await targetDb.query(
             `DELETE FROM ${targetDb.schema}.links target
              USING jsonb_to_recordset($2::jsonb) AS k(owner text, type text, id text)
-             WHERE target.projection=$1 AND target.owner=k.owner
-               AND ((target.from_type=k.type AND target.from_id=k.id) OR (target.to_type=k.type AND target.to_id=k.id))
+             WHERE target.projection=$1
+               AND ((target.from_owner=k.owner AND target.from_type=k.type AND target.from_id=k.id)
+                 OR (target.to_owner=k.owner AND target.to_type=k.type AND target.to_id=k.id))
                AND NOT EXISTS (
                  SELECT 1 FROM ${targetDb.schema}.objects source
                  WHERE source.projection=$3 AND source.owner=k.owner AND source.type=k.type AND source.id=k.id
@@ -1665,20 +1717,24 @@ export class Metadata {
                 from_id: string;
                 to_type: string;
                 to_id: string;
+                properties: Record<string, unknown> | null;
+                from_scope: string | null;
+                to_scope: string | null;
+                already_present: boolean;
               }>(
-                `SELECT s.owner, s.type, s.from_type, s.from_id, s.to_type, s.to_id
+                `SELECT s.owner, s.type, s.from_type, s.from_id, s.to_type, s.to_id, s.properties, s.from_scope, s.to_scope,
+                        EXISTS (
+                          SELECT 1 FROM ${targetDb.schema}.links t
+                          WHERE t.projection=$3 AND t.owner=s.owner AND t.type=s.type
+                            AND t.from_type=s.from_type AND t.from_id=s.from_id
+                            AND t.to_type=s.to_type AND t.to_id=s.to_id
+                        ) AS already_present
                  FROM ${targetDb.schema}.links s
                  JOIN jsonb_to_recordset($2::jsonb) AS k(owner text, type text, from_type text, from_id text, to_type text, to_id text)
                    ON s.owner=k.owner AND s.type=k.type
                   AND s.from_type=k.from_type AND s.from_id=k.from_id
                   AND s.to_type=k.to_type AND s.to_id=k.to_id
-                 WHERE s.projection=$1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM ${targetDb.schema}.links t
-                     WHERE t.projection=$3 AND t.owner=s.owner AND t.type=s.type
-                       AND t.from_type=s.from_type AND t.from_id=s.from_id
-                       AND t.to_type=s.to_type AND t.to_id=s.to_id
-                   )`,
+                 WHERE s.projection=$1`,
                 [live.projection, JSON.stringify(candidateDeltaLinks), candidate.projection],
                 client,
               )
@@ -1689,22 +1745,30 @@ export class Metadata {
                 if (link.from.type !== row.from_type || link.to.type !== row.to_type) {
                   throw new Conflict('Link endpoints need a compatible source projection');
                 }
+                const allowedLinkProps = link.properties ?? {};
+                const rawLinkProps = row.properties
+                  ? Object.fromEntries(Object.entries(row.properties).filter(([name]) => Object.hasOwn(allowedLinkProps, name)))
+                  : undefined;
+                const parsedProps = rawLinkProps ? (candidate.parseLinkProperties(row.type, rawLinkProps) ?? null) : null;
                 return {
                   ...row,
                   single_from: link.from.cardinality === 'one',
                   single_to: link.to.cardinality === 'one',
+                  properties: parsedProps,
                 };
               });
               await targetDb.query(
-                `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
-                 SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to
+                `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope)
+                 SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope
                  FROM jsonb_to_recordset($2::jsonb)
-                   AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)
-                 ON CONFLICT DO NOTHING`,
+                   AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean,properties jsonb,from_scope text,to_scope text)
+                 ON CONFLICT (projection,owner,type,from_type,from_id,to_type,to_id) DO UPDATE SET
+                   single_from=excluded.single_from,single_to=excluded.single_to,
+                   properties=excluded.properties,from_scope=excluded.from_scope,to_scope=excluded.to_scope`,
                 [candidate.projection, JSON.stringify(mapped)],
                 client,
               );
-              linksAdded = mapped.length;
+              linksAdded = presentEdges.filter(r => !r.already_present).length;
             }
           }
         }
@@ -1789,6 +1853,10 @@ export class Metadata {
             from_id: string;
             to_type: string;
             to_id: string;
+            properties: Record<string, unknown> | null;
+            from_scope: string | null;
+            to_scope: string | null;
+            already_present: boolean;
           }[] = (
             await targetDb.query<{
               owner: string;
@@ -1797,22 +1865,40 @@ export class Metadata {
               from_id: string;
               to_type: string;
               to_id: string;
+              properties: Record<string, unknown> | null;
+              from_scope: string | null;
+              to_scope: string | null;
+              already_present: boolean;
             }>(
               edgeCursor
-                ? `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
+                ? `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id,
+                          source.properties,source.from_scope,source.to_scope,
+                          (target.owner IS NOT NULL) AS already_present
                    FROM ${targetDb.schema}.links source
+                   LEFT JOIN ${targetDb.schema}.links target
+                     ON target.projection=$3 AND target.owner=source.owner AND target.type=source.type
+                    AND target.from_type=source.from_type AND target.from_id=source.from_id
+                    AND target.to_type=source.to_type AND target.to_id=source.to_id
                    WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
                      AND (source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id)>($5,$6,$7,$8,$9,$10)
-                     AND NOT EXISTS(
-                       SELECT 1 FROM ${targetDb.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
-                       AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
+                     AND (target.owner IS NULL
+                       OR target.properties IS DISTINCT FROM source.properties
+                       OR target.from_scope IS DISTINCT FROM source.from_scope
+                       OR target.to_scope IS DISTINCT FROM source.to_scope)
                    ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`
-                : `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id
+                : `SELECT source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id,
+                          source.properties,source.from_scope,source.to_scope,
+                          (target.owner IS NOT NULL) AS already_present
                    FROM ${targetDb.schema}.links source
+                   LEFT JOIN ${targetDb.schema}.links target
+                     ON target.projection=$3 AND target.owner=source.owner AND target.type=source.type
+                    AND target.from_type=source.from_type AND target.from_id=source.from_id
+                    AND target.to_type=source.to_type AND target.to_id=source.to_id
                    WHERE source.projection=$1 AND source.type=ANY($2::text[]) AND source.from_type<>'OntologyScenario' AND source.to_type<>'OntologyScenario'
-                     AND NOT EXISTS(
-                       SELECT 1 FROM ${targetDb.schema}.links target WHERE target.projection=$3 AND target.owner=source.owner AND target.type=source.type
-                       AND target.from_type=source.from_type AND target.from_id=source.from_id AND target.to_type=source.to_type AND target.to_id=source.to_id)
+                     AND (target.owner IS NULL
+                       OR target.properties IS DISTINCT FROM source.properties
+                       OR target.from_scope IS DISTINCT FROM source.from_scope
+                       OR target.to_scope IS DISTINCT FROM source.to_scope)
                    ORDER BY source.owner,source.type,source.from_type,source.from_id,source.to_type,source.to_id LIMIT $4`,
               edgeCursor
                 ? [live.projection, links, candidate.projection, pageSize, ...edgeCursor]
@@ -1826,20 +1912,30 @@ export class Metadata {
             if (link.from.type !== row.from_type || link.to.type !== row.to_type) {
               throw new Conflict('Link endpoints need a compatible source projection');
             }
+            const allowedLinkProps = link.properties ?? {};
+            const rawLinkProps = row.properties
+              ? Object.fromEntries(Object.entries(row.properties).filter(([name]) => Object.hasOwn(allowedLinkProps, name)))
+              : undefined;
+            const parsedProps = rawLinkProps ? (candidate.parseLinkProperties(row.type, rawLinkProps) ?? null) : null;
             return {
               ...row,
               single_from: link.from.cardinality === 'one',
               single_to: link.to.cardinality === 'one',
+              properties: parsedProps,
             };
           });
           await targetDb.query(
-            `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
-             SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to FROM jsonb_to_recordset($2::jsonb)
-             AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean)`,
+            `INSERT INTO ${targetDb.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope)
+             SELECT $1,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope
+             FROM jsonb_to_recordset($2::jsonb)
+               AS r(owner text,type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean,properties jsonb,from_scope text,to_scope text)
+             ON CONFLICT (projection,owner,type,from_type,from_id,to_type,to_id) DO UPDATE SET
+               single_from=excluded.single_from,single_to=excluded.single_to,
+               properties=excluded.properties,from_scope=excluded.from_scope,to_scope=excluded.to_scope`,
             [candidate.projection, JSON.stringify(mapped)],
             client,
           );
-          linksAdded += edges.length;
+          linksAdded += edges.filter(r => !r.already_present).length;
           if (edges.length < pageSize) break;
           const last = edges.at(-1)!;
           edgeCursor = [last.owner, last.type, last.from_type, last.from_id, last.to_type, last.to_id];

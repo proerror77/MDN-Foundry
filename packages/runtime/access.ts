@@ -1098,34 +1098,40 @@ export class Access {
       if (type.machinery) {
         const process = processLogTarget(model, type.apiName)!;
         const targetProps = visibleProcessObjects.get(process.objectType)?.properties ?? {};
+        const dedupedTransitions: typeof type.machinery.transitions = [];
+        const seenTransitionKeys = new Set<string>();
         for (const edge of type.machinery.transitions) {
           if (edge.action && !actions.has(edge.action)) {
             delete edge.action;
             delete edge.execution;
           }
+          if (edge.from === edge.to && !edge.action) continue;
+          const transitionKey = JSON.stringify([edge.from, edge.to, edge.action ?? null]);
+          if (seenTransitionKeys.has(transitionKey)) continue;
+          seenTransitionKeys.add(transitionKey);
           if (edge.execution) {
             if (!edge.action) {
               delete edge.execution;
-              continue;
-            }
-            const hiddenParam = Object.values(edge.execution.parameters ?? {}).some(
-              prop => !Object.hasOwn(targetProps, prop) || !this.property(model, process.objectType, prop),
-            );
-            if (hiddenParam) {
-              delete edge.execution;
-              continue;
-            }
-            if (edge.execution.requires) {
-              edge.execution.requires = edge.execution.requires.filter(condition => {
-                if (!objects.has(condition.process) || !survivingProcesses.has(condition.process)) return false;
-                if (!condition.link) return true;
-                const nav = model.navigation(process.objectType, condition.link);
-                return visibleLinks.has(nav.link) && objects.has(nav.target) && this.canRead(model, nav.target);
-              });
-              if (!edge.execution.requires.length) delete edge.execution.requires;
+            } else {
+              const hiddenParam = Object.values(edge.execution.parameters ?? {}).some(
+                prop => !Object.hasOwn(targetProps, prop) || !this.property(model, process.objectType, prop),
+              );
+              if (hiddenParam) {
+                delete edge.execution;
+              } else if (edge.execution.requires) {
+                edge.execution.requires = edge.execution.requires.filter(condition => {
+                  if (!objects.has(condition.process) || !survivingProcesses.has(condition.process)) return false;
+                  if (!condition.link) return true;
+                  const nav = model.navigation(process.objectType, condition.link);
+                  return visibleLinks.has(nav.link) && objects.has(nav.target) && this.canRead(model, nav.target);
+                });
+                if (!edge.execution.requires.length) delete edge.execution.requires;
+              }
             }
           }
+          dedupedTransitions.push(edge);
         }
+        type.machinery.transitions = dedupedTransitions;
         if (type.machinery.parallel) {
           type.machinery.parallel = type.machinery.parallel.filter(
             other => objects.has(other) && survivingProcesses.has(other),

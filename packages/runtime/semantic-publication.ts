@@ -186,6 +186,31 @@ export async function syncSemanticIndexesIncremental(
   );
 }
 
+async function withPgOwnerContext<T>(
+  db: Database,
+  client: Sql,
+  owner: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  if (db.ownerIsolation) {
+    return db.withTransactionOwner(client, owner, operation);
+  }
+  const prior = (
+    await db.query<{ owner: string }>(
+      `SELECT coalesce(current_setting('eigos.owner', true), '') AS owner`,
+      [],
+      client,
+    )
+  ).rows[0]?.owner ?? '';
+  if (owner === prior) return operation();
+  await db.query(`SELECT set_config('eigos.owner', $1, true)`, [owner], client);
+  try {
+    return await operation();
+  } finally {
+    await db.query(`SELECT set_config('eigos.owner', $1, true)`, [prior], client).catch(() => {});
+  }
+}
+
 /** Repoint semantic index vectors and active cursors in-place without vector row cloning on compatible activation. */
 export async function moveSemanticIndexesInPlace(
   db: Database,
@@ -218,21 +243,27 @@ export async function moveSemanticIndexesInPlace(
     )).rows.map(r => r.owner);
     const owners = [...new Set([...cursorOwners, ...(options.owners ?? [])].filter(Boolean))].sort();
     for (const owner of owners) {
-      await db.withTransactionOwner(client, owner, async () => {
+      await withPgOwnerContext(db, client, owner, async () => {
         await db.query(`DELETE FROM ${db.schema}.semantic_vectors WHERE ontology=$1 AND release=$2 AND owner=$3`, [ontologyId, to, owner], client);
         await db.query(`UPDATE ${db.schema}.semantic_vectors SET release=$3 WHERE ontology=$1 AND release=$2 AND owner=$4`, [ontologyId, from, to, owner], client);
+        await db.query(`DELETE FROM ${db.schema}.semantic_index_cursors WHERE ontology=$1 AND release=$2 AND owner=$3`, [ontologyId, to, owner], client);
+        await db.query(
+          `UPDATE ${db.schema}.semantic_index_cursors SET release=$3, updated_at=now() WHERE ontology=$1 AND release=$2 AND owner=$4`,
+          [ontologyId, from, to, owner],
+          client,
+        );
       });
     }
   } else {
     await db.query(`DELETE FROM ${db.schema}.semantic_vectors WHERE ontology=$1 AND release=$2`, [ontologyId, to], client);
     await db.query(`UPDATE ${db.schema}.semantic_vectors SET release=$3 WHERE ontology=$1 AND release=$2`, [ontologyId, from, to], client);
+    await db.query(`DELETE FROM ${db.schema}.semantic_index_cursors WHERE ontology=$1 AND release=$2`, [ontologyId, to], client);
+    await db.query(
+      `UPDATE ${db.schema}.semantic_index_cursors SET release=$3, updated_at=now() WHERE ontology=$1 AND release=$2`,
+      [ontologyId, from, to],
+      client,
+    );
   }
-  await db.query(`DELETE FROM ${db.schema}.semantic_index_cursors WHERE ontology=$1 AND release=$2`, [ontologyId, to], client);
-  await db.query(
-    `UPDATE ${db.schema}.semantic_index_cursors SET release=$3, updated_at=now() WHERE ontology=$1 AND release=$2`,
-    [ontologyId, from, to],
-    client,
-  );
 }
 
 /**

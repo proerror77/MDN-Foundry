@@ -289,6 +289,12 @@ export class Objects {
     if (typeScope === 'organization') return all.filter(scope => scope.startsWith(ORG_SCOPE_PREFIX));
     return all;
   }
+  readScopesForTypes(types: readonly string[]): readonly string[] {
+    return this.scopesForTypes(types);
+  }
+  async readScopeOwner(input: ObjectRef): Promise<string> {
+    return (await this.storedWithOwner(input)).rowOwner;
+  }
   private scopesForTypes(types: readonly string[]): readonly string[] {
     const allowed = new Set<string>();
     for (const type of types) {

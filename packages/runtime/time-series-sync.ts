@@ -311,10 +311,13 @@ export class TimeSeriesSync {
     const crsSet = new Set(input.points.flatMap(p => (p.crs ? [p.crs] : [])));
     if (crsSet.size > 1) throw new Conflict('Cross-CRS geotemporal series points are forbidden within one batch');
     const incomingCrs = [...crsSet][0];
+    const targetOwner = access.principal.owner;
+    const actorOwner = access.actorOwner;
+    access.requireWriteScope(targetOwner);
 
-    return this.db.withOwner(access.principal.owner, () =>
+    return this.db.withOwner(actorOwner, () =>
       this.db.transaction(async client => {
-        await this.db.setOwner(client, access.principal.owner);
+        await this.db.setOwner(client, actorOwner);
         // Scope under shared publication lock so concurrent Ontology activation never orphans an in-flight batch.
         await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [
           this.db.lockKey('publication', model.document.id),
@@ -330,7 +333,7 @@ export class TimeSeriesSync {
           throw new Conflict('Time series ingestion requires the current active publication');
         }
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
-          this.db.lockKey('time-series-crs', access.principal.owner, model.document.id, input.sync, input.seriesId),
+          this.db.lockKey('time-series-crs', targetOwner, model.document.id, input.sync, input.seriesId),
         ], client);
         if (incomingCrs) {
           const projections = await this.projectionLineage(model, client);
@@ -338,7 +341,7 @@ export class TimeSeriesSync {
             await this.db.query<{ crs: string }>(
               `SELECT crs FROM ${this.db.schema}.time_series_points
                 WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4 AND crs IS NOT NULL LIMIT 1`,
-              [access.principal.owner, projections, input.sync, input.seriesId],
+              [targetOwner, projections, input.sync, input.seriesId],
               client,
             )
           ).rows[0]?.crs;
@@ -346,7 +349,7 @@ export class TimeSeriesSync {
             throw new Conflict(`Cross-CRS geotemporal series points are forbidden: stored ${priorCrs} vs incoming ${incomingCrs}`);
           }
         }
-        const commitSeq = await latestCommit(this.db, access.principal.owner, client);
+        const commitSeq = await latestCommit(this.db, targetOwner, client);
         const now = new Date().toISOString();
         const rows = input.points.map(p => ({
           ts: p.ts,
@@ -370,9 +373,10 @@ export class TimeSeriesSync {
               value_num=excluded.value_num,value_str=excluded.value_str,lat=excluded.lat,lng=excluded.lng,
               altitude=excluded.altitude,speed=excluded.speed,crs=excluded.crs,
               observed_at=excluded.observed_at,recorded_at=clock_timestamp(),commit_seq=excluded.commit_seq`,
-          [access.principal.owner, model.projection, input.sync, input.seriesId, commitSeq, JSON.stringify(rows)],
+          [targetOwner, model.projection, input.sync, input.seriesId, commitSeq, JSON.stringify(rows)],
           client,
         );
+        this.db.recordTouchedScope(client, targetOwner);
         await access.refresh(client);
         return { sync: input.sync, seriesId: input.seriesId, written: rows.length };
       }),
@@ -406,50 +410,38 @@ export class TimeSeriesSync {
     }
 
     const txClient = objects instanceof Objects && objects.client !== this.db.pool ? objects.client : undefined;
+    const actorOwner = access.actorOwner;
+    const seriesOwner =
+      graph instanceof Objects
+        ? await graph.readScopeOwner(input.object).catch(() => access.principal.owner)
+        : access.principal.owner;
     const projections = await this.projectionLineage(model, txClient);
 
-    // Prefer Rust DataFusion kernel (Protocol >= 4) when available and owner isolation allows kernel reads!
-    if (kernel && this.db.readsAsOwner(access.principal.owner) && (await kernel.supports(4))) {
-      let canUseKernel = projections.length === 1 || (await kernel.supports(5));
-      if (!canUseKernel) {
-        const hasAncestorPoints = await (txClient
-          ? this.db.query(
-              `SELECT 1 FROM ${this.db.schema}.time_series_points WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4 LIMIT 1`,
-              [access.principal.owner, projections.slice(1), sync, seriesId],
-              txClient,
-            )
-          : this.db.withOwner(access.principal.owner, () =>
-              this.db.query(
-                `SELECT 1 FROM ${this.db.schema}.time_series_points WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4 LIMIT 1`,
-                [access.principal.owner, projections.slice(1), sync, seriesId],
-              ),
-            ));
-        canUseKernel = !hasAncestorPoints.rowCount;
-      }
-      if (canUseKernel) {
-        const kernelRes = await kernel.queryTimeSeries({
-          owner: access.principal.owner,
-          projection: model.projection,
-          ...(projections.length > 1 ? { projections } : {}),
+    // Prefer Rust DataFusion kernel (Protocol >= 4, which supports multi-projection lineage + actorOwner) when available!
+    if (kernel && this.db.readsAsOwner(actorOwner) && (await kernel.supports(4))) {
+      const kernelRes = await kernel.queryTimeSeries({
+        owner: seriesOwner,
+        ...(actorOwner !== seriesOwner ? { actorOwner } : {}),
+        projection: model.projection,
+        ...(projections.length > 1 ? { projections } : {}),
+        sync,
+        seriesId,
+        from: input.from,
+        to: input.to,
+        limit: input.limit,
+        window: input.window,
+        interpolation: input.interpolation,
+        spatialFilter: input.spatialFilter,
+      });
+      if (kernelRes) {
+        return {
           sync,
           seriesId,
-          from: input.from,
-          to: input.to,
-          limit: input.limit,
-          window: input.window,
-          interpolation: input.interpolation,
-          spatialFilter: input.spatialFilter,
-        });
-        if (kernelRes) {
-          return {
-            sync,
-            seriesId,
-            ...(seriesCrs ? { crs: seriesCrs } : {}),
-            engine: 'datafusion',
-            ...(kernelRes.points ? { points: kernelRes.points } : {}),
-            ...(kernelRes.buckets ? { buckets: kernelRes.buckets } : {}),
-          };
-        }
+          ...(seriesCrs ? { crs: seriesCrs } : {}),
+          engine: 'datafusion',
+          ...(kernelRes.points ? { points: kernelRes.points } : {}),
+          ...(kernelRes.buckets ? { buckets: kernelRes.buckets } : {}),
+        };
       }
     }
 
@@ -460,7 +452,7 @@ export class TimeSeriesSync {
       let values: unknown[];
       if (projections.length === 1) {
         const clauses = ['owner=$1', 'projection=$2', 'sync=$3', 'series_id=$4'];
-        values = [access.principal.owner, projections[0]!, sync, seriesId];
+        values = [seriesOwner, projections[0]!, sync, seriesId];
         if (input.from) {
           values.push(input.from);
           clauses.push(`ts>=$${values.length}::timestamptz`);
@@ -476,7 +468,7 @@ export class TimeSeriesSync {
           ORDER BY ts ASC LIMIT $${values.length}`;
       } else {
         const rangeClauses: string[] = [];
-        values = [access.principal.owner, projections, sync, seriesId];
+        values = [seriesOwner, projections, sync, seriesId];
         if (input.from) {
           values.push(input.from);
           rangeClauses.push(`t.ts>=$${values.length}::timestamptz`);
@@ -535,6 +527,6 @@ export class TimeSeriesSync {
       }
       return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres' as const, points };
     };
-    return txClient ? runFallback() : this.db.withOwner(access.principal.owner, runFallback);
+    return txClient ? runFallback() : this.db.withOwner(actorOwner, runFallback);
   }
 }

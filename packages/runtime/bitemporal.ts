@@ -98,6 +98,7 @@ interface RawHistoryRow {
 
 interface RawLinkHistoryRow {
   sequence: bigint;
+  owner: string;
   type: string;
   from_type: string;
   from_id: string;
@@ -223,14 +224,16 @@ async function fetchObjectHistory(
   lineage: { releases: string[]; projections: string[] },
   objectId?: string,
 ): Promise<Map<string, RawHistoryRow[]>> {
-  const { db, model, owner, client } = graph;
+  const { db, model, client } = graph;
+  const scopes = graph.readScopesForTypes(types);
+  if (!scopes.length) return new Map();
   const s = db.schema;
   const clauses = [
-    'h.owner=$1',
+    'h.owner=ANY($1::text[])',
     '(h.release=ANY($2::text[]) OR h.projection=ANY($3::text[]))',
     'h.type=ANY($4::text[])',
   ];
-  const values: unknown[] = [owner, lineage.releases, lineage.projections, types];
+  const values: unknown[] = [scopes, lineage.releases, lineage.projections, types];
   if (objectId !== undefined) {
     values.push(objectId);
     clauses.push(`h.id=$${values.length}`);
@@ -248,6 +251,7 @@ async function fetchObjectHistory(
   values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
   const { rows } = await db.readQuery<{
     sequence: string;
+    owner: string;
     release: string;
     type: string;
     id: string;
@@ -258,7 +262,7 @@ async function fetchObjectHistory(
     valid_from: Date | null;
     valid_to: Date | null;
   }>(
-    `SELECT h.sequence::text,h.release,h.type,h.id,h.operation,h.after_values,h.happened_at,h.observed_at,h.valid_from,h.valid_to
+    `SELECT h.sequence::text,h.owner,h.release,h.type,h.id,h.operation,h.after_values,h.happened_at,h.observed_at,h.valid_from,h.valid_to
       FROM ${s}.edit_history h ${commitJoin}
       WHERE ${clauses.join(' AND ')}
       ORDER BY h.sequence ASC
@@ -272,61 +276,68 @@ async function fetchObjectHistory(
 
   const releaseSet = new Set(lineage.releases);
   const projectionSet = new Set(lineage.projections);
-  const grouped = new Map<string, RawHistoryRow[]>();
+  const byOwnerObject = new Map<string, Map<string, RawHistoryRow[]>>();
   const seen = new Set<string>();
-  const push = (row: RawHistoryRow) => {
+  const push = (rowOwner: string, row: RawHistoryRow) => {
     const seqKey = row.sequence.toString();
     if (seen.has(seqKey)) return;
     seen.add(seqKey);
     const key = JSON.stringify([row.type, row.id]);
-    const list = grouped.get(key) ?? [];
+    let ownerMap = byOwnerObject.get(key);
+    if (!ownerMap) {
+      ownerMap = new Map();
+      byOwnerObject.set(key, ownerMap);
+    }
+    const list = ownerMap.get(rowOwner) ?? [];
     list.push(row);
-    grouped.set(key, list);
+    ownerMap.set(rowOwner, list);
   };
 
-  // Stitch archived Parquet history when configured and archive files exist for this owner.
+  // Stitch archived Parquet history when configured and archive files exist for any readable scope.
   const archive = configuredArchive();
   if (archive) {
-    const files = (
-      await db.readQuery<{ path: string }>(
-        `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='edit_history' ORDER BY month`,
-        [owner],
-        client,
-      )
-    ).rows;
-    if (files.length) {
-      const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
-      for (const type of types) {
-        const archived = await archive.codec.read(
-          'edit_history',
-          { owner, type, ...(objectId !== undefined ? { id: objectId } : {}) },
-          files.map(f => join(archive.dir, f.path)),
-        );
-        for (const r of archived) {
-          const inLineage = (r.release && releaseSet.has(r.release)) || (r.projection && projectionSet.has(r.projection));
-          if (!inLineage) continue;
-          const happened = Date.parse(r.happened_at ?? '');
-          if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
-          if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
-          push({
-            sequence: BigInt(r.sequence!),
-            release: r.release ?? model.release,
-            type: r.type!,
-            id: r.id!,
-            operation: r.operation!,
-            after_values: r.after_values ? (JSON.parse(r.after_values) as Record<string, unknown>) : null,
-            happened_at: happened,
-            observed_at: r.observed_at ? Date.parse(r.observed_at) : null,
-            valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
-            valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
-          });
+    for (const scopeOwner of scopes) {
+      const files = (
+        await db.readQuery<{ path: string }>(
+          `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='edit_history' ORDER BY month`,
+          [scopeOwner],
+          client,
+        )
+      ).rows;
+      if (files.length) {
+        const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
+        for (const type of types) {
+          const archived = await archive.codec.read(
+            'edit_history',
+            { owner: scopeOwner, type, ...(objectId !== undefined ? { id: objectId } : {}) },
+            files.map(f => join(archive.dir, f.path)),
+          );
+          for (const r of archived) {
+            const inLineage = (r.release && releaseSet.has(r.release)) || (r.projection && projectionSet.has(r.projection));
+            if (!inLineage) continue;
+            const happened = Date.parse(r.happened_at ?? '');
+            if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
+            if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
+            push(scopeOwner, {
+              sequence: BigInt(r.sequence!),
+              release: r.release ?? model.release,
+              type: r.type!,
+              id: r.id!,
+              operation: r.operation!,
+              after_values: r.after_values ? (JSON.parse(r.after_values) as Record<string, unknown>) : null,
+              happened_at: happened,
+              observed_at: r.observed_at ? Date.parse(r.observed_at) : null,
+              valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
+              valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
+            });
+          }
         }
       }
     }
   }
 
   for (const r of rows) {
-    push({
+    push(r.owner, {
       sequence: BigInt(r.sequence),
       release: r.release,
       type: r.type,
@@ -339,8 +350,21 @@ async function fetchObjectHistory(
       valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
     });
   }
-  for (const list of grouped.values()) {
-    list.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
+  const grouped = new Map<string, RawHistoryRow[]>();
+  const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
+  for (const [key, ownerMap] of byOwnerObject) {
+    for (const list of ownerMap.values()) {
+      list.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
+    }
+    let chosen: RawHistoryRow[] | undefined;
+    for (const scopeOwner of scopes) {
+      const candidate = ownerMap.get(scopeOwner);
+      if (candidate && resolveObjectHistory(candidate, validAtMs)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (chosen) grouped.set(key, chosen);
   }
   return grouped;
 }
@@ -384,7 +408,9 @@ export async function followLinksAsOf(
   if (!graph.access.canSeeModelData(label)) return [];
   graph.access.observeClassification(label);
 
-  const { db, owner, client } = graph;
+  const { db, client } = graph;
+  const linkScopes = graph.effectiveReadScopes;
+  if (!linkScopes.length) return [];
   const lineage = await fetchReleaseLineage(graph);
   const releaseSet = new Set(lineage.releases);
   const projectionSet = new Set(lineage.projections);
@@ -392,13 +418,13 @@ export async function followLinksAsOf(
   const from = nav.forward ? 'from' : 'to';
   const to = nav.forward ? 'to' : 'from';
   const clauses = [
-    'l.owner=$1',
+    'l.owner=ANY($1::text[])',
     '(l.release=ANY($2::text[]) OR l.projection=ANY($3::text[]))',
     'l.type=$4',
     `l.${from}_type=$5`,
     `l.${from}_id=$6`,
   ];
-  const values: unknown[] = [owner, lineage.releases, lineage.projections, nav.link, ref.type, ref.id];
+  const values: unknown[] = [linkScopes, lineage.releases, lineage.projections, nav.link, ref.type, ref.id];
   if (asOf.knowledgeAt) {
     values.push(asOf.knowledgeAt);
     clauses.push(`l.happened_at<=$${values.length}::timestamptz`);
@@ -412,6 +438,7 @@ export async function followLinksAsOf(
   values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
   const { rows } = await db.readQuery<{
     sequence: string;
+    owner: string;
     type: string;
     from_type: string;
     from_id: string;
@@ -422,7 +449,7 @@ export async function followLinksAsOf(
     valid_from: Date | null;
     valid_to: Date | null;
   }>(
-    `SELECT l.sequence::text,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
+    `SELECT l.sequence::text,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
       FROM ${s}.link_history l ${commitJoin}
       WHERE ${clauses.join(' AND ')}
       ORDER BY l.sequence ASC
@@ -443,49 +470,53 @@ export async function followLinksAsOf(
   };
   const archive = configuredArchive();
   if (archive) {
-    const files = (
-      await db.readQuery<{ path: string }>(
-        `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='link_history' ORDER BY month`,
-        [owner],
-        client,
-      )
-    ).rows;
-    if (files.length) {
-      const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
-      const archived = await archive.codec.read(
-        'link_history',
-        {
-          owner,
-          type: nav.link,
-          ...(nav.forward ? { fromType: ref.type, fromId: ref.id } : { toType: ref.type, toId: ref.id }),
-        },
-        files.map(f => join(archive.dir, f.path)),
-      );
-      for (const r of archived) {
-        const inLineage = (r.release && releaseSet.has(r.release)) || (r.projection && projectionSet.has(r.projection));
-        if (!inLineage) continue;
-        const happened = Date.parse(r.happened_at ?? '');
-        if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
-        if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
-        if (r.operation !== 'link' && r.operation !== 'unlink') continue;
-        pushLink({
-          sequence: BigInt(r.sequence!),
-          type: r.type!,
-          from_type: r.from_type!,
-          from_id: r.from_id!,
-          to_type: r.to_type!,
-          to_id: r.to_id!,
-          operation: r.operation,
-          happened_at: happened,
-          valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
-          valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
-        });
+    for (const scopeOwner of linkScopes) {
+      const files = (
+        await db.readQuery<{ path: string }>(
+          `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='link_history' ORDER BY month`,
+          [scopeOwner],
+          client,
+        )
+      ).rows;
+      if (files.length) {
+        const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
+        const archived = await archive.codec.read(
+          'link_history',
+          {
+            owner: scopeOwner,
+            type: nav.link,
+            ...(nav.forward ? { fromType: ref.type, fromId: ref.id } : { toType: ref.type, toId: ref.id }),
+          },
+          files.map(f => join(archive.dir, f.path)),
+        );
+        for (const r of archived) {
+          const inLineage = (r.release && releaseSet.has(r.release)) || (r.projection && projectionSet.has(r.projection));
+          if (!inLineage) continue;
+          const happened = Date.parse(r.happened_at ?? '');
+          if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
+          if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
+          if (r.operation !== 'link' && r.operation !== 'unlink') continue;
+          pushLink({
+            sequence: BigInt(r.sequence!),
+            owner: scopeOwner,
+            type: r.type!,
+            from_type: r.from_type!,
+            from_id: r.from_id!,
+            to_type: r.to_type!,
+            to_id: r.to_id!,
+            operation: r.operation,
+            happened_at: happened,
+            valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
+            valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
+          });
+        }
       }
     }
   }
   for (const r of rows) {
     pushLink({
       sequence: BigInt(r.sequence),
+      owner: r.owner,
       type: r.type,
       from_type: r.from_type,
       from_id: r.from_id,
@@ -500,7 +531,7 @@ export async function followLinksAsOf(
   combined.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
 
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
-  const activeTargets = new Map<string, ObjectRef>();
+  const activeScopedTargets = new Map<string, ObjectRef>();
   for (const row of combined) {
     const eff = row.valid_from ?? row.happened_at;
     if (validAtMs !== undefined && eff > validAtMs) continue;
@@ -509,9 +540,13 @@ export async function followLinksAsOf(
       type: to === 'to' ? row.to_type : row.from_type,
       id: to === 'to' ? row.to_id : row.from_id,
     };
-    const key = JSON.stringify([targetRef.type, targetRef.id]);
-    if (row.operation === 'link') activeTargets.set(key, targetRef);
-    else activeTargets.delete(key);
+    const scopedKey = JSON.stringify([row.owner, targetRef.type, targetRef.id]);
+    if (row.operation === 'link') activeScopedTargets.set(scopedKey, targetRef);
+    else activeScopedTargets.delete(scopedKey);
+  }
+  const activeTargets = new Map<string, ObjectRef>();
+  for (const targetRef of activeScopedTargets.values()) {
+    activeTargets.set(JSON.stringify([targetRef.type, targetRef.id]), targetRef);
   }
 
   const results: ObjectData[] = [];

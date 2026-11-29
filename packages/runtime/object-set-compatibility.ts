@@ -5,6 +5,7 @@ import { valueKinds } from '../ontology/property-path.js';
 import type { Database, Sql } from './database.js';
 import { setExpressionSchema, type SetExpression } from './object-sets.js';
 import { queryFields, querySchema } from './objects.js';
+import { isSharedScopeOwner } from './organizations.js';
 
 type SavedSet = { id: string; owner: string; mode: 'static' | 'dynamic'; expression: unknown; readers: string[] };
 
@@ -50,7 +51,12 @@ function contract(model: Ontology, root: SavedSet, sets: ReadonlyMap<string, Sav
       }
       case 'saved': {
         const dependency = sets.get(node.id);
-        if (!dependency || dependency.owner !== root.owner && !dependency.readers.includes(root.owner))
+        if (
+          !dependency ||
+          (dependency.owner !== root.owner &&
+            !dependency.readers.includes(root.owner) &&
+            !isSharedScopeOwner(dependency.owner))
+        )
           throw new Error('Referenced object set is unavailable');
         if (ancestors.has(node.id)) throw new Error('Object set references form a cycle');
         return types(setExpressionSchema.parse(dependency.expression), new Set([...ancestors, node.id]), depth + 1);
