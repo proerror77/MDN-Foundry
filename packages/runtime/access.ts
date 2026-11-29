@@ -108,6 +108,7 @@ export class Access {
   private required = new Map<string, Requirement>();
   private data = new Map<string, Requirement>();
   private observedClassification: Classification | undefined;
+  private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
   readonly principal: Principal;
   private constructor(private readonly db: Database, principal: Principal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
@@ -228,6 +229,7 @@ export class Access {
             recordOperationEvent('access_cache_hit', {}, { log: false });
             touchAccessSnapshot(cache, cacheKey, cached);
             access.applySnapshot(cached);
+            access.recordTxRefresh(client, cacheKey, cache.generation);
             access.checkRequired();
             snapshots.set(cacheKey, access);
             continue;
@@ -242,6 +244,7 @@ export class Access {
       access.policies = previous.policies;
       access.security = previous.security;
       access.securityDigests = new Map(previous.securityDigests);
+      access.recordTxRefresh(client, cacheKey, cache.generation);
       access.checkRequired();
     }
   }
@@ -284,6 +287,15 @@ export class Access {
       : 'i:' + JSON.stringify([...requiredOntologies].sort());
     const cacheKey = `${this.principal.memberAccess ? 'm' : 'u'}:${JSON.stringify(this.principal.owner)}:${scopeKey}`;
     const cache = getAccessCache(this.db);
+    const txSnapshot = this.db.transactionSecuritySnapshot(client);
+    if (txSnapshot?.repeatableRead && this.lastTxRefresh
+        && this.lastTxRefresh.txId === txSnapshot.id
+        && this.lastTxRefresh.cacheKey === cacheKey
+        && this.lastTxRefresh.generation === cache.generation
+        && this.lastTxRefresh.securityVersion === txSnapshot.securityVersion) {
+      this.checkRequired();
+      return;
+    }
     const cached = cache.entries.get(cacheKey);
     if (cached) {
       const currentEpoch = knownEpoch ?? (await this.db.query<{ epoch: string }>(
@@ -296,6 +308,7 @@ export class Access {
         recordOperationEvent('access_cache_hit', {}, { log: false });
         touchAccessSnapshot(cache, cacheKey, cached);
         this.applySnapshot(cached);
+        this.recordTxRefresh(client, cacheKey, cache.generation);
         this.checkRequired();
         return;
       }
@@ -378,7 +391,14 @@ export class Access {
       storeAccessSnapshot(cache, cacheKey, snapshot);
     }
     this.applySnapshot(snapshot);
+    this.recordTxRefresh(client, cacheKey, cache.generation);
     this.checkRequired();
+  }
+  private recordTxRefresh(client: Sql | undefined, cacheKey: string, generation: number) {
+    const txSnapshot = this.db.transactionSecuritySnapshot(client);
+    this.lastTxRefresh = txSnapshot?.repeatableRead
+      ? { txId: txSnapshot.id, cacheKey, generation, securityVersion: txSnapshot.securityVersion }
+      : undefined;
   }
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
     if (security && security !== this.securityDigestFor(ontology)) return false;
@@ -718,10 +738,8 @@ export class Access {
   finalRequirements(client?: Sql): Promise<Requirement[]> {
     return this.requirementsAfterMerges(this.requirements(),client);
   }
-  async canReturn(requirements: Requirement[], client?: Sql): Promise<boolean> {
-    const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
-    try { await this.refresh(client, ontologies.length ? ontologies : undefined); }
-    catch (error) { if (error instanceof PermissionDenied) return false; throw error; }
+  /** Verify grant, row-policy and scenario requirements against the currently loaded snapshot after an immediate refresh. */
+  async checkReturnRequirements(requirements: Requirement[], client?: Sql): Promise<boolean> {
     const evidencedResources = new Set(requirements.filter(requirement => requirement.security === this.securityDigestFor(requirement.ontology)).map(requirement => requirement.resource));
     const grantsAllowed = requirements.every(requirement => {
       if (!this.allows(requirement)) return false;
@@ -736,6 +754,12 @@ export class Access {
     if (!grantsAllowed || !await this.rowsAllowed(requirements, client)) return false;
     const views = await this.scenarioViews(requirements, client);
     return views.rows.length === views.expected;
+  }
+  async canReturn(requirements: Requirement[], client?: Sql): Promise<boolean> {
+    const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+    try { await this.refresh(client, ontologies.length ? ontologies : undefined); }
+    catch (error) { if (error instanceof PermissionDenied) return false; throw error; }
+    return this.checkReturnRequirements(requirements, client);
   }
   private async scenarioViews(requirements: Requirement[], client?: Sql, checkMerged = false) {
     const views = requirements.flatMap((requirement, ordinal) => requirement.scenario

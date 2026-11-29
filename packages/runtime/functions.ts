@@ -15,10 +15,17 @@ import type { ActionEffect } from './effects.js';
 
 export type ScenarioEvaluation = { client: Sql; evaluatedAt: number };
 
+export interface InvokeOptions {
+  /** Caller just refreshed `access` with no intervening I/O; skip the redundant pre-source refresh. */
+  accessFresh?: boolean;
+  /** Caller will immediately refresh `access` (and verify return requirements) before returning the result. */
+  deferPostRefresh?: boolean;
+}
+
 export interface FunctionContext {
   onChunk?: (text: string) => Promise<void>;
   scenarioEvaluation?: ScenarioEvaluation;
-  principal: Principal; objects: Pick<Objects, 'model' | 'access' | 'read' | 'query' | 'follow' | 'matchesSource'>; signal: AbortSignal; taskId?: string;
+  principal: Principal; objects: Pick<Objects, 'model' | 'access' | 'read' | 'readBatch' | 'query' | 'follow' | 'matchesSource'>; signal: AbortSignal; taskId?: string;
   execution?: { task: Task; tasks: Tasks; executor?: ExecutionActor };
   operationId?: string;
   directAction?: boolean;
@@ -122,12 +129,12 @@ export class Functions {
     if (!this.supportsScenarioEvaluation(model, name))
       throw new Conflict(`Function is unavailable for offline Scenario evaluation: ${name}`);
   }
-  async invoke(model: PublishedOntology, name: string, input: Record<string, unknown>, context: FunctionContext) {
+  async invoke(model: PublishedOntology, name: string, input: Record<string, unknown>, context: FunctionContext, options?: InvokeOptions) {
     const access = context.objects.access;
     access.function(model, name);
     const definition = model.functions.get(name), entry = definition && this.registered.get(key(definition));
     if (!definition) throw new NotFound(`Function is unavailable: ${name}`);
-    if (definition.implementation) return await this.invokeComponent(model, definition, input, context);
+    if (definition.implementation) return await this.invokeComponent(model, definition, input, context, options);
     if (!entry) throw new Error(`Published Function implementation is unavailable: ${name}`);
     const reply = contract(definition), binding = entry.legacy === reply ? reply : entry.binding;
     if ((!definition.version && model.runtimeId !== access.runtimeId) || model.bindings.functions[name] !== binding ||
@@ -138,7 +145,8 @@ export class Functions {
       throw new Conflict('Read external sources before opening a scenario; scenario Functions only use Ontology data');
     if (definition.edits && !context.edit) throw new InvalidInput('Ontology edit Functions must be invoked through an Action');
     if (definition.source) {
-      await access.refresh(); access.source(model, definition.source);
+      if (!options?.accessFresh) await access.refresh();
+      access.source(model, definition.source);
     }
     context.signal.throwIfAborted();
     const parameters = validator(definition.parameters).parse(input) as Record<string, unknown>;
@@ -151,8 +159,10 @@ export class Functions {
         ...context, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
       }), name);
       context.signal.throwIfAborted();
-      await access.refresh(context.scenarioEvaluation?.client);
       const result = validator(definition.returns).safeParse(output);
+      if (!options?.deferPostRefresh || !result.success) {
+        await access.refresh(context.scenarioEvaluation?.client);
+      }
       if (result.success) return result.data;
       if (definition.source) throw new SourceReadFailure('Source result does not match its published contract', { cause: result.error });
       throw new Error('Function result does not match its published contract', { cause: result.error });
@@ -172,7 +182,7 @@ export class Functions {
   }
 
   /** A Function implemented by a WebAssembly component: the function host runs it on the validated parameters. */
-  private async invokeComponent(model: PublishedOntology, definition: Definition, input: Record<string, unknown>, context: FunctionContext) {
+  private async invokeComponent(model: PublishedOntology, definition: Definition, input: Record<string, unknown>, context: FunctionContext, options?: InvokeOptions) {
     const name = definition.apiName;
     const source = definition.source ? { name: definition.source, binding: this.componentSourceBinding(definition.source) } : undefined;
     if (model.bindings.functions[name] !== componentBinding(definition, source?.binding, this.components?.modelBinding(definition.implementation?.models)))
@@ -195,7 +205,7 @@ export class Functions {
     if (source) {
       if (model.scenario || context.scenarioEvaluation) throw new Conflict('Read external sources before opening a scenario');
       const access = context.objects.access;
-      await access.refresh();
+      if (!options?.accessFresh) await access.refresh();
       access.source(model, source.name);
       await this.budgets?.take(access.principal.owner, source.name);
       context.signal.throwIfAborted();
@@ -204,8 +214,10 @@ export class Functions {
       const output = await timeOperation('function', () => this.components!.invoke(name, definition.implementation!, parameters, context.signal,
         context, { source, metrics }), name);
       context.signal.throwIfAborted();
-      await context.objects.access.refresh(context.scenarioEvaluation?.client);
       const result = validator(definition.returns).safeParse(output);
+      if (!options?.deferPostRefresh || !result.success) {
+        await context.objects.access.refresh(context.scenarioEvaluation?.client);
+      }
       if (result.success) return result.data;
       throw new FunctionFailed(`${name} returned a result that does not match its published contract`, 'contract', { cause: result.error });
     });

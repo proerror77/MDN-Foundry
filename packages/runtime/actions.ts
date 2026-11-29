@@ -147,8 +147,10 @@ export class Actions {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', [], client);
       return this.validateSubmission(access, model, call, client, signal);
     });
-    await access.refresh();
-    if (!(await access.canReturn(access.dataRequirements()))) throw new PermissionDenied('Result permissions changed');
+    const requirements = access.dataRequirements();
+    const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+    await access.refresh(undefined, ontologies.length ? ontologies : undefined);
+    if (!(await access.checkReturnRequirements(requirements))) throw new PermissionDenied('Result permissions changed');
     return { valid: true as const, phase: 'submission' as const, action: selected, release: model.release };
   }
   async applyBatch(access: Access, model: PublishedOntology, raw: unknown, signal = AbortSignal.timeout(120_000)) {
@@ -174,14 +176,14 @@ export class Actions {
       const committed = [];
       for (const { action, input, requestId } of submissions)
         committed.push({ requestId, result: await this.execute(access, model, action, input, requestId,
-          undefined, undefined, signal, undefined, undefined, client) });
+          undefined, undefined, signal, undefined, undefined, client, undefined, { accessFresh: true, modelFresh: true }) });
       return committed;
     });
     return { release: model.release, items };
   }
-  apply(access: Access, model: PublishedOntology, actionName: string, raw: Record<string, unknown>, requestId: string, beforeCommit?: (client: Sql) => Promise<void>, execution?: FunctionContext['execution'], signal = AbortSignal.timeout(120000), executor?: ExecutionActor, scenarioEvaluation?: ScenarioEvaluation) {
+  apply(access: Access, model: PublishedOntology, actionName: string, raw: Record<string, unknown>, requestId: string, beforeCommit?: (client: Sql) => Promise<void>, execution?: FunctionContext['execution'], signal = AbortSignal.timeout(120000), executor?: ExecutionActor, scenarioEvaluation?: ScenarioEvaluation, hints?: { accessFresh?: boolean; modelFresh?: boolean }) {
     const run = (client?: Sql, prior?: PriorEdits) => withActionWriteBudget(model.document.id,actionName,
-      () => this.execute(access, model, actionName, raw, requestId, beforeCommit, execution, signal, executor, scenarioEvaluation, client, prior));
+      () => this.execute(access, model, actionName, raw, requestId, beforeCommit, execution, signal, executor, scenarioEvaluation, client, prior, hints));
     return timeOperation('action_apply', async () => {
       // Staged evaluations, Functions, multi-object rules and effects keep their original transaction boundaries.
       const action = model.actions.get(actionName);
@@ -230,7 +232,7 @@ export class Actions {
   private async execute(access: Access, model: PublishedOntology, actionName: string, raw: Record<string, unknown>,
     requestId: string, beforeCommit: ((client: Sql) => Promise<void>) | undefined, execution: FunctionContext['execution'],
     signal: AbortSignal, executor: ExecutionActor | undefined, scenarioEvaluation: ScenarioEvaluation | undefined,
-    batchClient?: Sql, hotPrior?: PriorEdits) {
+    batchClient?: Sql, hotPrior?: PriorEdits, hints?: { accessFresh?: boolean; modelFresh?: boolean }) {
     const principal = access.principal;
     const actor: ExecutionActor = executor ?? execution?.executor ?? (execution
       ? { kind: 'agent', id: 'eigos-ontology-agent' }
@@ -238,13 +240,19 @@ export class Actions {
     const suppliedClient = scenarioEvaluation?.client ?? batchClient;
     const transaction = <T>(run: (client: Sql) => Promise<T>) =>
       suppliedClient ? run(suppliedClient) : this.db.transaction(run);
-    if (!hotPrior) await access.refresh(suppliedClient);
+    if (!hotPrior && !hints?.accessFresh) await access.refresh(suppliedClient);
     access.action(model, actionName);
     if (model.evaluation) {
       if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
       if (!model.scenario || scenarioEvaluation?.client !== model.evaluation.client)
         throw new Conflict('Prepared Actions require a temporary Scenario evaluation');
-    } else if (!hotPrior) await this.requireActive(model, suppliedClient);
+    } else if (!hotPrior) {
+      if (hints?.modelFresh) {
+        if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+      } else {
+        await this.requireActive(model, suppliedClient);
+      }
+    }
     const action = model.action(actionName), input = validator(action.parameters).parse(raw) as Record<string, unknown>;
     const reviews = action.rules?.filter(rule => rule.op === 'reviewScenario') ?? [];
     const scenarios = new Scenarios(this.db, this.scenarioDecisions);
@@ -367,25 +375,34 @@ export class Actions {
       }
       const result = write ? objectRefSchema.parse(await write(objects)) : ref(action.result!);
       const buffer=HotEditBuffer.for(client,model,principal.owner);
-      if (model.scenario) await recordScenarioAction(objects, actionName, input, result, requestId);
-      else if (!buffer) await this.db.query(
-        `INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [principal.owner, requestId, fingerprint, actionName, model.release, result, actor.kind, actor.id, change.taskId ?? null], client);
-      hotPrior?.set(requestId, {digest:fingerprint,result});
       const pendingEffects = [...declaredEffects];
-      if(objects instanceof JournalObjects){
+      if (model.scenario) {
+        await recordScenarioAction(objects, actionName, input, result, requestId);
+      } else if (objects instanceof JournalObjects) {
         const changes=await objects.changes();
         if (change.reviewedChangeDigest && change.reviewedChangeDigest !== changeDigest(
           changes.objects.map(({ ref, before, after }) => ({ ref, before: before?.properties ?? null, after: after?.properties ?? null })),
           changes.links.map(({ edge, after }) => ({ edge, removed: !after })),
         )) throw new Conflict('The committed changes differ from the reviewed Scenario delta');
         if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links);
-        else await this.db.query(`INSERT INTO ${this.db.schema}.action_changes(owner,request_id,release,action,result,objects,links) VALUES($1,$2,$3,$4,$5,$6,$7)`,[principal.owner,requestId,model.release,actionName,result,JSON.stringify(changes.objects),JSON.stringify(changes.links)],client);
+        else await this.db.query(`WITH receipt AS (
+            INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          ) INSERT INTO ${this.db.schema}.action_changes(owner,request_id,release,action,result,objects,links)
+            VALUES($1,$2,$5,$4,$6,$10,$11)`,
+          [principal.owner, requestId, fingerprint, actionName, model.release, result, actor.kind, actor.id,
+            change.taskId ?? null, JSON.stringify(changes.objects), JSON.stringify(changes.links)], client);
+        hotPrior?.set(requestId, {digest:fingerprint,result});
         if(this.committedEffects) {
           // Extension callbacks keep their ordinary transaction view, including the original receipt.
           if (buffer) await buffer.flushChanges();
           pendingEffects.push(...await this.committedEffects(model, principal.owner, changes.objects));
         }
+      } else if (!buffer) {
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [principal.owner, requestId, fingerprint, actionName, model.release, result, actor.kind, actor.id, change.taskId ?? null], client);
+        hotPrior?.set(requestId, {digest:fingerprint,result});
       }
       if (!model.scenario) {
         if (change.reviewedChangeDigest && pendingEffects.length)
@@ -408,7 +425,8 @@ export class Actions {
     }
     // Function preparation can perform authorized source reads. Check business
     // admission before invoking it, and recheck under the eventual write lock.
-    if (action.submissionCriteria.length || Object.keys(action.objectParameters).length) {
+    const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
+    if (checkedSubmission) {
       await transaction(async client => {
         if (!scenarioEvaluation) await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client);
@@ -443,7 +461,7 @@ export class Actions {
         if (staged) throw new Error('An edit Function stages one Action');
         staged = { result: objectRefSchema.parse(result), write }; return staged.result;
       },
-    });
+    }, { accessFresh: !checkedSubmission });
     if (!staged || digest(result) !== digest(staged.result)) throw new Error('Edit Function did not return its staged Action result');
     const edits = staged;
     return commit(async objects => (await edits.write(objects)) ?? edits.result);
@@ -451,7 +469,10 @@ export class Actions {
   /** Complete an MCP invocation, with a durable pause only for task execution. */
   async complete(access: Access, model: PublishedOntology, selected: { action: string; input: Record<string, unknown> },
     requestId: string, read: ActionResultRead | undefined, execution: TaskExecution | undefined, signal: AbortSignal,
-    options: { allowPause?: boolean; applied?: (reference: ObjectRef) => void; authorize?: (client: Sql) => Promise<void> } = {},
+    options: {
+      allowPause?: boolean; applied?: (reference: ObjectRef) => void; authorize?: (client: Sql) => Promise<void>;
+      accessFresh?: boolean; modelFresh?: boolean; verifyReadAccess?: boolean;
+    } = {},
   ) {
     if (read) {
       access.function(model, read.function);
@@ -465,14 +486,16 @@ export class Actions {
       if (execution) await execution.tasks.current(execution.task, client, true);
       await options.authorize?.(client);
     } : undefined;
+    let accessFresh = Boolean(options.accessFresh);
+    let modelFresh = Boolean(options.modelFresh);
     let reference: ObjectRef;
     try {
       const action = execution && !model.scenario ? model.actions.get(selected.action) : undefined;
       const webhooks = action?.effects?.flatMap(effect => 'webhook' in effect ? [effect.webhook] : []) ?? [];
       if (execution && action && webhooks.length) {
-        await access.refresh();
+        if (!accessFresh) await access.refresh();
         access.action(model, selected.action);
-        await this.requireActive(model);
+        if (!modelFresh) await this.requireActive(model);
         for (const webhook of webhooks) access.dispatchSource(model, webhook.source);
         const input = validator(action.parameters).parse(selected.input) as Record<string, unknown>;
         const proof = webhookApprovalDigest(model, selected.action, requestId, input);
@@ -481,8 +504,11 @@ export class Actions {
           { type: 'object', properties: { approved: { type: 'boolean' }, digest: { const: proof } },
             required: ['approved', 'digest'], additionalProperties: false }) as { approved: boolean };
         if (!response.approved) throw new PermissionDenied('The original Action webhook was declined');
+        accessFresh = false;
+        modelFresh = false;
       }
-      reference = await this.apply(access, model, selected.action, selected.input, requestId, guard, execution, signal);
+      reference = await this.apply(access, model, selected.action, selected.input, requestId, guard, execution, signal,
+        undefined, undefined, { accessFresh, modelFresh });
     } catch (error) {
       if (!execution || !options.allowPause || model.scenario) throw error;
       if (error instanceof ActionInputRequired) {
@@ -494,22 +520,46 @@ export class Actions {
     }
     options.applied?.(reference);
     if (!read) return reference;
+    const deferReadRefresh = !model.scenario || Boolean(options.verifyReadAccess);
     const result = await timeOperation('result_read', () => this.functions.invoke(model, read.function, { ...read.input, [read.resultParameter]: reference }, {
       principal: access.principal, objects: new Objects(this.db, model, access), signal, taskId: execution?.task.id, execution,
-    }), read.function);
+    }, { deferPostRefresh: deferReadRefresh }), read.function);
     signal.throwIfAborted();
     if (model.scenario) {
       if (execution) await execution.tasks.current(execution.task);
-    } else {
+      if (options.verifyReadAccess) {
+        const requirements = access.dataRequirements();
+        const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+        await access.refresh(undefined, ontologies.length ? ontologies : undefined);
+        if (!await access.checkReturnRequirements(requirements)) throw new PermissionDenied('Result permissions changed');
+      }
+    } else if (guard || this.db.ownerIsolation) {
       await this.db.transaction(async client => {
         await guard?.(client);
-        await access.refresh(client);
+        const requirements = access.dataRequirements();
+        const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+        await access.refresh(client, ontologies.length ? ontologies : undefined);
+        if (options.verifyReadAccess && !await access.checkReturnRequirements(requirements, client)) {
+          throw new PermissionDenied('Result permissions changed');
+        }
         await appendTrace(this.db, {
           owner: access.principal.owner, release: model.release, projection: model.projection,
           taskId: execution?.task.id, requestId,
         }, { kind: 'action-read', function: read.function }, client, access.requirements());
         signal.throwIfAborted();
       });
+    } else {
+      const requirements = access.dataRequirements();
+      const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+      await access.refresh(undefined, ontologies.length ? ontologies : undefined);
+      if (options.verifyReadAccess && !await access.checkReturnRequirements(requirements)) {
+        throw new PermissionDenied('Result permissions changed');
+      }
+      signal.throwIfAborted();
+      await appendTrace(this.db, {
+        owner: access.principal.owner, release: model.release, projection: model.projection,
+        taskId: execution?.task.id, requestId,
+      }, { kind: 'action-read', function: read.function }, undefined, access.requirements());
     }
     return result;
   }

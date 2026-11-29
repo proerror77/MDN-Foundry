@@ -236,15 +236,6 @@ type ObjectEdit = {
   changedFields?: Properties; kind: 'create' | 'edit' | 'delete';
 };
 
-function applyObjectEdit(value: EditState, { after, kind, changedFields }: ObjectEdit, at: string) {
-  if (kind === 'create') {
-    value.overrides = {};
-    value.created = true;
-  }
-  value.deleted = after === null;
-  if (after) for (const [field, fieldValue] of Object.entries(changedFields ?? after)) value.overrides[field] = { value: fieldValue, at };
-}
-
 /** Called after the live mutation, in the same transaction. Scenario deltas are journaled when merged. */
 export async function recordObjectEdit(graph: Objects, ref: ObjectRef, before: Properties | null, after: Properties | null, changedFields?: Properties, kind: 'create' | 'edit' | 'delete' = 'edit') {
   if (graph.model.scenario) return;
@@ -256,39 +247,73 @@ export async function recordObjectEdits(graph: Objects, edits: readonly ObjectEd
   if (!edits.length) return;
   if (graph.model.scenario) throw new Conflict('Bulk edit history requires the live projection');
   requireTransaction(graph);
-  const { db, client, model, change, owner } = graph;
-  const scope = [model.projection, owner];
-  const existing = new Map((await db.query<{ type: string; id: string } & EditState>(`
-    SELECT e.type,e.id,e.overrides,e.deleted,e.created FROM ${db.schema}.object_edits e
-    JOIN jsonb_to_recordset($3::jsonb) AS k(type text,id text) ON e.type=k.type AND e.id=k.id
-    WHERE e.projection=$1 AND e.owner=$2`, [...scope, keyRows(edits.map(edit => edit.ref))], client))
-    .rows.map(row => [objectKey(row), row]));
-  const at = (await db.query<{ at: Date }>('SELECT clock_timestamp() AS at', [], client)).rows[0]!.at.toISOString();
-  const rows = edits.map((edit, ordinal) => {
-    const value = existing.get(objectKey(edit.ref)) ?? { overrides: {}, deleted: false, created: false };
-    applyObjectEdit(value, edit, at);
-    const bitemporal = Boolean(model.object(edit.ref.type).bitemporal);
-    return { ...edit.ref, overrides: value.overrides, deleted: value.deleted, created: value.created,
-      before_values: edit.before, after_values: edit.after, operation: edit.kind, ordinal,
-      valid_from: bitemporal ? at : null };
+  const seen = new Set<string>();
+  const unique = edits.every(edit => {
+    const key = objectKey(edit.ref);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   });
-  const values = [...scope, JSON.stringify(rows)];
-  if (edits.some(edit => edit.before)) await db.query(`INSERT INTO ${db.schema}.source_values(projection,owner,type,id,source,properties,observed_at)
-    SELECT $1,$2,r.type,r.id,'__legacy__',r.before_values,'-infinity'::timestamptz
-    FROM jsonb_to_recordset($3::jsonb) AS r(type text,id text,before_values jsonb)
-    WHERE r.before_values IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${db.schema}.source_values s
-      WHERE s.projection=$1 AND s.owner=$2 AND s.type=r.type AND s.id=r.id)
-    ON CONFLICT DO NOTHING`, values, client);
-  await db.query(`INSERT INTO ${db.schema}.object_edits(projection,owner,type,id,overrides,deleted,created)
-    SELECT $1,$2,type,id,overrides,deleted,created FROM jsonb_to_recordset($3::jsonb)
-      AS r(type text,id text,overrides jsonb,deleted boolean,created boolean)
-    ON CONFLICT(projection,owner,type,id) DO UPDATE
-    SET overrides=excluded.overrides,deleted=excluded.deleted,created=excluded.created`, values, client);
-  await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,
+  if (!unique) {
+    for (const edit of edits) await recordObjectEdits(graph, [edit]);
+    return;
+  }
+  const { db, client, model, change, owner } = graph;
+  const rows = edits.map((edit, ordinal) => ({
+    type: edit.ref.type,
+    id: edit.ref.id,
+    operation: edit.kind,
+    before_values: edit.before,
+    after_values: edit.after,
+    changed_overrides: edit.after
+      ? Object.fromEntries(Object.entries(edit.changedFields ?? edit.after).map(([field, fieldValue]) => [
+        field,
+        fieldValue === undefined ? {} : { value: fieldValue },
+      ]))
+      : null,
+    bitemporal: Boolean(model.object(edit.ref.type).bitemporal),
+    ordinal,
+  }));
+  const legacyCte = edits.some(edit => edit.before !== null)
+    ? `, legacy AS (
+      INSERT INTO ${db.schema}.source_values(projection,owner,type,id,source,properties,observed_at)
+      SELECT $1,$2,i.type,i.id,'__legacy__',i.before_values,'-infinity'::timestamptz
+      FROM input i
+      WHERE i.before_values IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${db.schema}.source_values s
+        WHERE s.projection=$1 AND s.owner=$2 AND s.type=i.type AND s.id=i.id)
+      ON CONFLICT DO NOTHING
+    )`
+    : '';
+  await db.query(`WITH now_ts AS MATERIALIZED (
+      SELECT clock_timestamp() AS raw_at
+    ), ts AS MATERIALIZED (
+      SELECT raw_at, to_char(raw_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM now_ts
+    ), input AS MATERIALIZED (
+      SELECT r.type,r.id,r.operation,r.before_values,r.after_values,r.changed_overrides,r.bitemporal,r.ordinal
+      FROM jsonb_to_recordset($3::jsonb)
+        AS r(type text,id text,operation text,before_values jsonb,after_values jsonb,changed_overrides jsonb,bitemporal boolean,ordinal integer)
+    )${legacyCte}, upserted_edits AS (
+      INSERT INTO ${db.schema}.object_edits AS prior(projection,owner,type,id,overrides,deleted,created)
+      SELECT $1,$2,i.type,i.id,
+        CASE WHEN i.changed_overrides IS NULL THEN '{}'::jsonb
+          ELSE COALESCE((SELECT jsonb_object_agg(kv.key,kv.value || jsonb_build_object('at',ts.at))
+            FROM jsonb_each(i.changed_overrides) AS kv(key,value)),'{}'::jsonb) END,
+        (i.after_values IS NULL),
+        (i.operation='create')
+      FROM input i CROSS JOIN ts
+      ORDER BY i.type,i.id
+      ON CONFLICT(projection,owner,type,id) DO UPDATE SET
+        overrides=CASE WHEN excluded.created THEN excluded.overrides ELSE prior.overrides || excluded.overrides END,
+        deleted=excluded.deleted,
+        created=CASE WHEN excluded.created THEN true ELSE prior.created END
+    )
+    INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,
       actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
-    SELECT $1,$2,type,id,$4,operation,before_values,after_values,$2,$5,$6,$7,$8,$9,valid_from FROM jsonb_to_recordset($3::jsonb)
-      AS r(type text,id text,operation text,before_values jsonb,after_values jsonb,ordinal integer,valid_from timestamptz)
-    ORDER BY ordinal`, [...values, model.release, change?.action ?? null, change?.requestId ?? null,
+    SELECT $1,$2,i.type,i.id,$4,i.operation,i.before_values,i.after_values,$2,$5,$6,$7,$8,$9,
+      CASE WHEN i.bitemporal THEN ts.raw_at ELSE NULL END
+    FROM input i CROSS JOIN ts
+    ORDER BY i.ordinal`,
+  [model.projection, owner, JSON.stringify(rows), model.release, change?.action ?? null, change?.requestId ?? null,
     change?.taskId ?? null, change?.executor?.kind ?? null, change?.executor?.id ?? null], client);
 }
 

@@ -92,7 +92,7 @@ export class OntologyAgent {
     const model = await this.metadata.get(task.release), stopped = new AbortController();
     const signal = AbortSignal.any([outerSignal, stopped.signal, AbortSignal.timeout(120000)]);
     this.metadata.checkBindings(model, this.capabilities);
-    const access = await Access.load(this.db, principal);
+    const access = await Access.load(this.db, principal, undefined, [model.document.id]);
     const sandbox = this.options.sandbox === true;
     const requireCapability = (kind: 'action' | 'function', name: string) =>
       checkAgentCapability(model, sandbox, kind, name);
@@ -119,7 +119,7 @@ export class OntologyAgent {
       if (read) requireCapability('function', read.function);
       try {
         const result = await this.capabilities.actions.complete(access, model, selected,
-          digest([task.id, selected]), read, executionContext, signal, { allowPause: true });
+          digest([task.id, selected]), read, executionContext, signal, { allowPause: true, accessFresh: true });
         return new TaskResult(result, await access.finalDataRequirements());
       } catch (error) {
         if (!(error instanceof Clarification)) throw error;

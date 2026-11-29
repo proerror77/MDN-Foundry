@@ -61,6 +61,10 @@ const MAX_WATERMARK_ENTRIES = 4096;
 const REPLICA_IDENTITY_TTL_MS = 60_000;
 const GLOBAL_WATERMARK_KEY = '\0global';
 const WRITE_STATEMENT = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|COPY)\b/i;
+const SECURITY_MUTATION_TABLE = /\b(?:resource_grants|property_security|object_policies|security_memberships|ontology_resource_projects|accounts|security_epoch)\b/i;
+const REPEATABLE_READ_STATEMENT = /\bSET\s+TRANSACTION\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\b/i;
+const TRANSACTION_END_OR_DYNAMIC = /\b(?:COMMIT|BEGIN|ABORT|START\s+TRANSACTION|PREPARE\s+TRANSACTION|CALL)\b|\bROLLBACK\b(?!\s+(?:WORK\s+|TRANSACTION\s+)?TO\b)|\bDO\s+(?:LANGUAGE\s+\S+\s+)?(?:\$|')|\bISOLATION\s+LEVEL\s+READ\s+(?:COMMITTED|UNCOMMITTED)\b/i;
+const SAVEPOINT_OR_EPOCH_BUMP = /\b(?:SAVEPOINT|ROLLBACK|bump_security_epoch)\b/i;
 
 function parseLsn(lsn: string): bigint {
   const slash = lsn.indexOf('/');
@@ -104,6 +108,8 @@ export class Database {
   private readonly transactionOwners = new WeakMap<Sql, string>();
   private readonly transactionMutated = new WeakSet<Sql>();
   private readonly transactionTouchedOwners = new WeakMap<Sql, Set<string>>();
+  private readonly transactionSecurity = new WeakMap<Sql, { id: number; repeatableRead: boolean; securityVersion: number }>();
+  private nextTransactionId = 1;
   private readonly editLocks = new WeakMap<Sql, { since: number; profiles: readonly DatabaseProfile[] }>();
   private readonly sharedEditLocks = new WeakSet<Sql>();
   private readonly objectScopes = new WeakMap<Sql, ObjectScope>();
@@ -144,10 +150,23 @@ export class Database {
     if (isWrite && client !== this.pool && client !== this.queryPool) {
       this.transactionMutated.add(client);
     }
+    const txSecurity = client !== this.pool && client !== this.queryPool ? this.transactionSecurity.get(client) : undefined;
+    const endsOrDynamicTx = Boolean(txSecurity && TRANSACTION_END_OR_DYNAMIC.test(text));
+    if (txSecurity) {
+      if (endsOrDynamicTx) {
+        txSecurity.repeatableRead = false;
+        txSecurity.securityVersion++;
+      } else if ((WRITE_STATEMENT.test(text) && SECURITY_MUTATION_TABLE.test(text)) || SAVEPOINT_OR_EPOCH_BUMP.test(text)) {
+        txSecurity.securityVersion++;
+      }
+    }
     this.queries++;
     const profiles = activeProfiles(), started = performance.now();
     try {
       const result = await client.query<T>(text, values);
+      if (txSecurity && !endsOrDynamicTx && REPEATABLE_READ_STATEMENT.test(text)) {
+        txSecurity.repeatableRead = true;
+      }
       if (isWrite && client === this.pool) {
         this.recordWriteWatermark(null, this.ownerIsolation ? this.ownerContext.getStore() : undefined);
       }
@@ -391,6 +410,12 @@ export class Database {
     this.storageIdentityId = row.id;
     return row;
   }
+  /** Snapshot-invariant state for an open managed transaction, or undefined for pools/unmanaged clients. */
+  transactionSecuritySnapshot(client?: Sql): { id: number; repeatableRead: boolean; securityVersion: number } | undefined {
+    if (!client || client === this.pool || client === this.queryPool) return undefined;
+    const state = this.transactionSecurity.get(client);
+    return state ? { id: state.id, repeatableRead: state.repeatableRead, securityVersion: state.securityVersion } : undefined;
+  }
   async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     try {
@@ -402,6 +427,7 @@ export class Database {
       } else {
         await this.query('BEGIN', [], client);
       }
+      this.transactionSecurity.set(client, { id: this.nextTransactionId++, repeatableRead: false, securityVersion: 0 });
       const result = await action(client);
       if (this.queryPool && this.transactionMutated.has(client)) {
         const committed = await this.query<{ position: string }>('COMMIT; SELECT pg_current_wal_lsn()::text AS position', [], client);
@@ -426,6 +452,7 @@ export class Database {
         chargeProfiles(held.profiles, 'editLockHoldMs', performance.now() - held.since);
         this.editLocks.delete(client);
       }
+      this.transactionSecurity.delete(client);
       this.transactionMutated.delete(client);
       this.transactionTouchedOwners.delete(client);
       this.transactionOwners.delete(client);
