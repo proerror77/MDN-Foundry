@@ -23,7 +23,7 @@ export interface FunctionTestOptions {
   input: unknown;
   principal?: FixturePrincipal;
   objects?: readonly FixtureObject[];
-  stubs?: Partial<Record<'get' | 'follow' | 'query' | 'evaluate' | 'aggregate', Stub>>;
+  stubs?: Partial<Record<'get' | 'follow' | 'query' | 'evaluate' | 'aggregate' | 'readTimeSeries', Stub>>;
   /** Offline, deterministic model outputs by declared alias. */
   models?: Readonly<Record<string, (messages: unknown, principal: FixturePrincipal) => readonly string[]>>;
   streaming?: boolean;
@@ -102,7 +102,7 @@ export async function runFunction(options: FunctionTestOptions) {
           return {result:null};
         }
         if (operation === 'get') return { result: get(target(args)) };
-        if (operation === 'follow' || operation === 'query' || operation === 'evaluate' || operation === 'aggregate')
+        if (operation === 'follow' || operation === 'query' || operation === 'evaluate' || operation === 'aggregate' || operation === 'readTimeSeries')
           throw new FixtureError('test-stub-missing', `Supply a fixture stub for ${operation}`);
         if (!options.allowEdits) throw new FixtureError('conflict', 'Enable edits explicitly for this test');
         if (edits.length >= 10_000) throw new FixtureError('limit', 'A call may make at most 10000 edits');

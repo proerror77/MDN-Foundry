@@ -68,3 +68,17 @@
 - **Agent Card 契约声明扩展**：遵循 A2A v1.0 `capabilities.extensions`（`https://eigos.ai/extensions/ontology-contract/v1`），Gateway `GET /.well-known/agent-card.json` 自动从活跃本体的固定 `imports` 导出 `ontologyContracts`（`id`、`version`、`digest`、`namespace`、`interfaces`、可选 `jwksUri`）；SDK 与 Runtime 共享 `packages/ontology/network-federation.ts` 提供 `canonicalTermsDigest`、`readAgentCardContracts` 与结构化调用契约。
 - **结构化 `InterfaceActionCall` 数据部件**：Gateway `A2A.sendMessage` 识别 `kind: 'ontology.interface_action_call'`，在提交至既有 `Tasks` / `Actions` 治理链路前强制核对 `contractDigest`（匹配已导入契约摘要或活跃本体摘要）、`approval.termsDigest` 与调用者 `ontology:write` 作用域，不新增平行执行通道。
 - **JWS/Ed25519（及 ES256）回执验签与审计溯源**：`packages/runtime/network-federation.ts` 基于既有 `jose` 依赖实现 `signCommitmentReceipt`、`verifyCommitmentReceipt`（强制校验 JWKS 公钥源、算法白名单 `EdDSA`/`ES256`、`typ: eigos-commitment-receipt+jwt`、`exp` 有效期、可选 `iss` 及外层/载荷字段与批准 `termsDigest`/`contractDigest` 一致性），并通过 `recordReceiptVerificationTrace` 写入只追加的 `execution_trace`（`kind: 'commitment-receipt'`）。
+
+## Phase 1 深化（0.8.0）实现边界与验收
+
+### F2 Wasm 沙箱直读时序（Function Host Protocol v5）
+- **WIT 兼容扩展**：在 `function-host/wit/handler.wit` 的 `eigos:function/ontology@0.2.0` 接口内增量加入 `read-time-series: func(request: string) -> result<string, failure>`，保持 `eigos:function/handler@0.2.0` World 不变以 100% 兼容既有已编译组件，Function Host 协议升级至 `PROTOCOL = 5`。
+- **端到端权限与引擎路由**：`FunctionCallbacks.readTimeSeries` 经由调用自身的 `context.objects` 读取宿主对象与时序引用（完整继承行策略、单元格策略、属性分级、Scenario 叠加层与暂存写后读语义），优先路由至 Rust DataFusion Query Kernel（Protocol 4）并保留 PostgreSQL 精确回退；返回的点数/桶数计入 `OntologyLimits.objects` 上限与回调字节上限。
+- **离线测试框架**：`@mdn-foundry/sdk/function-test` 的 `runFunction` 支持 `stubs.readTimeSeries`，缺省未提供 Stub 时返回稳定错误码 `test-stub-missing`。
+
+### `ChangeSubscriptions` 地理围栏跃迁触发
+- **声明式围栏订阅**：`subscribeSchema` 新增可选 `geofence: { type, property, trigger: 'enter' | 'exit' | 'enter_or_exit', region }`（`region` 强制显式声明 `crs: 'WGS84' | 'GCJ-02'`），并在 `ontologyServices` 注册 `subscribe_changes`、`list_change_subscriptions`、`cancel_change_subscription`。
+- **窗口前后双时态精确跃迁**：`ChangeSubscriptions.scanOne` 基于提交窗口 `(after, windowEnd]` 的前后 `commitSeq` 快照（经当前调用者 `Access` 实时行/列策略遮罩）精确计算进入/离开跃迁；非跃迁编辑（圈内移动、圈外移动、跨 CRS 坐标、撤权对象）静默推进游标不误唤醒；唤醒消息仅携带对象引用与 `'enter' | 'exit'` 跃迁类型，零原始坐标泄露。
+
+### 09.x 规模化基准校准
+- 详见 [docs/scaling.md](scaling.md) 新增的 09.x 动态感知基准实测记录与 `tests/56-dynamic-perception-phase1.test.ts` 回归套件。

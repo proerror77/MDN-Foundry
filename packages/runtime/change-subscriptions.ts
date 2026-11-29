@@ -1,14 +1,24 @@
-import { MachineryWatchPlanner, processFootprint, type SubscriptionFootprint } from './machinery-watch.js';
+import { MachineryWatchPlanner, processFootprint, type GeofenceWatch, type SubscriptionFootprint } from './machinery-watch.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonical, Conflict, NotFound, requireScope } from '../core/identity.js';
-import { objectRefSchema, ontologyName } from '../ontology/schema.js';
-import type { Access } from './access.js';
-import { footprintChanges, latestCommit, queryFootprint, type ChangeFootprint } from './change-feed.js';
+import { canonical, Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import {
+  geopointFormat,
+  geopointSchema,
+  pointMatchesBBox,
+  pointMatchesDistance,
+  pointMatchesPolygon,
+  type GeoPolygonInput,
+} from '../ontology/geospatial.js';
+import { objectRefSchema, ontologyName, type ObjectData, type ObjectRef } from '../ontology/schema.js';
+import { Access } from './access.js';
+import { readObjectAsOf } from './bitemporal.js';
+import { changedObjects, footprintChanges, latestCommit, queryFootprint } from './change-feed.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
-import { querySchema } from './objects.js';
+import { Metadata, type PublishedOntology } from './metadata.js';
+import { Objects, querySchema } from './objects.js';
 import type { Tasks } from './tasks.js';
+import { timeSeriesSpatialFilterSchema } from './time-series-sync.js';
 
 /**
  * Funnel 05.4: change subscriptions. A subscription is a footprint (the object types and link types whose committed
@@ -32,22 +42,57 @@ const subscriptionIdentity = z.strictObject({
   /** The conversation the wake tasks join, as a task's conversation. */
   conversationId: z.string().min(1).max(128).regex(/^[^\u0000-\u001f\u007f]+$/u),
 });
+export const geofenceConditionSchema = z.strictObject({
+  type: ontologyName,
+  property: ontologyName,
+  trigger: z.enum(['enter', 'exit', 'enter_or_exit']).default('enter_or_exit'),
+  region: timeSeriesSpatialFilterSchema,
+});
 export const watchMachinerySchema = subscriptionIdentity.extend({ object: objectRefSchema });
 export const subscribeSchema = subscriptionIdentity.extend({
   types: z.array(ontologyName).max(50).default([]),
   links: z.array(ontologyName).max(50).default([]),
   /** An Object Set query whose answer the subscriber keeps: its types, and the links and types its derived properties read. */
   query: querySchema.pick({ type: true, where: true, filter: true, orderBy: true, select: true, from: true }).partial({ where: true }).optional(),
-}).refine(input => input.types.length || input.links.length || input.query, 'A subscription watches at least one type, link or query');
+  /** Optional geospatial geofence condition triggering wakes only when objects enter and/or exit the declared region. */
+  geofence: geofenceConditionSchema.optional(),
+}).refine(input => input.types.length || input.links.length || input.query || input.geofence, 'A subscription watches at least one type, link, query or geofence');
+
+export type GeofenceTransition = { object: ObjectRef; transition: 'enter' | 'exit' };
 
 /** The wake a subscriber receives: the commits after `after` through `through`, and what in its footprint they touched. */
-export type ChangeWake = { event: 'ontology_changes'; subscription: string; commits: { after: string; through: string }; types: string[]; links: string[] };
+export type ChangeWake = {
+  event: 'ontology_changes';
+  subscription: string;
+  commits: { after: string; through: string };
+  types: string[];
+  links: string[];
+  geofenceTransitions?: GeofenceTransition[];
+};
 
 const storedPrincipal = z.object({ owner: z.string(), scopes: z.array(z.string()), memberAccess: z.literal(true).optional(), memberAudience: z.literal(true).optional(), clientId: z.string().optional(), issuedAt: z.number().optional() });
 type Row = { ontology: string; id: string; owner: string; request_id: string; conversation_id: string; principal: unknown; footprint: SubscriptionFootprint; position: string; plan_digest: string | null };
 
+function pointInsideRegion(point: z.output<typeof geopointSchema>, region: GeofenceWatch['region']): boolean {
+  // Never silently mix WGS84 and GCJ-02 coordinates.
+  if (point.crs !== region.crs) return false;
+  if (region.op === 'withinBBox') return pointMatchesBBox(point, region, 'geofence');
+  if (region.op === 'withinDistanceMeters') return pointMatchesDistance(point, region, 'geofence');
+  return pointMatchesPolygon(point, region as { crs: typeof point.crs; polygon: GeoPolygonInput }, 'geofence');
+}
+
+function objectInsideGeofence(object: ObjectData | null, geofence: GeofenceWatch): boolean {
+  if (!object) return false;
+  const parsed = geopointSchema.safeParse(object.properties[geofence.property]);
+  if (!parsed.success) return false;
+  return pointInsideRegion(parsed.data, geofence.region);
+}
+
 export class ChangeSubscriptions {
-  constructor(private readonly db: Database, private readonly tasks: Tasks, private readonly planner?: MachineryWatchPlanner) {}
+  private readonly metadata: Metadata;
+  constructor(private readonly db: Database, private readonly tasks: Tasks, private readonly planner?: MachineryWatchPlanner, metadata?: Metadata) {
+    this.metadata = metadata ?? new Metadata(db);
+  }
 
   /**
    * Subscribes the principal to commits that touch the footprint, from the owner's latest commit on. The principal must
@@ -57,8 +102,26 @@ export class ChangeSubscriptions {
     const input = subscribeSchema.parse(raw);
     requireScope(access.principal, 'tasks:write');
     const fromQuery = input.query ? queryFootprint(model, { where: {}, ...input.query }) : { types: [], links: [], local: false };
-    const footprint: ChangeFootprint = { types: [...new Set([...input.types, ...fromQuery.types])].sort(),
-      links: [...new Set([...input.links, ...fromQuery.links])].sort(), local: false };
+    const extraTypes = [...input.types, ...fromQuery.types];
+    if (input.geofence) {
+      const targetType = model.object(input.geofence.type);
+      const prop = targetType.properties[input.geofence.property];
+      if (!prop || prop.schema.format !== geopointFormat) {
+        throw new InvalidInput(`Geofence property ${input.geofence.type}.${input.geofence.property} must use ${geopointFormat} format`);
+      }
+      access.read(model, input.geofence.type);
+      if (!access.property(model, input.geofence.type, input.geofence.property)) {
+        throw new PermissionDenied(`Cannot subscribe to unreadable geofence property ${input.geofence.type}.${input.geofence.property}`);
+      }
+      extraTypes.push(input.geofence.type);
+    }
+    const pureGeofence = Boolean(input.geofence && !input.types.length && !input.links.length && !input.query);
+    const footprint: SubscriptionFootprint = {
+      types: [...new Set(extraTypes)].sort(),
+      links: [...new Set([...input.links, ...fromQuery.links])].sort(),
+      local: false,
+      ...(input.geofence ? { geofence: input.geofence, ...(pureGeofence ? { pureGeofence: true } : {}) } : {}),
+    };
     return this.save(access, model, input, footprint);
   }
 
@@ -84,7 +147,7 @@ export class ChangeSubscriptions {
         ON CONFLICT(owner, request_id) DO NOTHING RETURNING id, position::text`,
         [randomUUID(), owner, input.requestId, model.document.id, input.conversationId, principal, footprint, position, signature ?? null], client)).rows[0];
       if (row) return { id: row.id, position: row.position, footprint };
-      const prior = (await this.db.query<{ id: string; ontology: string; position: string; footprint: ChangeFootprint; conversation_id: string }>(
+      const prior = (await this.db.query<{ id: string; ontology: string; position: string; footprint: SubscriptionFootprint; conversation_id: string }>(
         `SELECT id, ontology, position::text, footprint, conversation_id FROM ${this.db.schema}.change_subscriptions WHERE owner=$1 AND request_id=$2`,
         [owner, input.requestId], client)).rows[0]!;
       // jsonb reorders keys, so the footprints are compared canonically.
@@ -145,6 +208,69 @@ export class ChangeSubscriptions {
     });
   }
 
+  private async evaluateGeofence(
+    row: Row,
+    principal: z.output<typeof storedPrincipal>,
+    geofence: GeofenceWatch,
+    after: string,
+    through: string,
+  ): Promise<{ transitions: GeofenceTransition[]; end: string }> {
+    return this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+      const model = await this.metadata.active(row.ontology, client);
+      const access = await Access.load(this.db, principal, client, [row.ontology]);
+      if (
+        !model.objects.has(geofence.type) ||
+        !access.canRead(model, geofence.type) ||
+        !access.property(model, geofence.type, geofence.property)
+      ) {
+        return { transitions: [], end: through };
+      }
+      // Shrink commit window if a single burst touched >1000 distinct objects so no transitions are dropped.
+      let changed = await changedObjects(this.db, row.owner, model.projection, [geofence.type], client, after, through, {
+        commits: 500,
+        objects: 1000,
+      });
+      if (!changed.refs) {
+        changed = await changedObjects(this.db, row.owner, model.projection, [geofence.type], client, after, through, {
+          commits: 50,
+          objects: 1000,
+        });
+      }
+      if (!changed.refs) {
+        changed = await changedObjects(this.db, row.owner, model.projection, [geofence.type], client, after, through, {
+          commits: 1,
+          objects: 10_000,
+        });
+      }
+      const refs = changed.refs ?? [];
+      const evalEnd = changed.end;
+      const graph = new Objects(this.db, model, access, client);
+      const transitions: GeofenceTransition[] = [];
+      const readAt = async (ref: ObjectRef, commitSeq: string): Promise<ObjectData | null> => {
+        if (BigInt(commitSeq) <= 0n) return null;
+        try {
+          return await readObjectAsOf(graph, ref, { commitSeq: Number(commitSeq) });
+        } catch (error) {
+          if (error instanceof NotFound || error instanceof PermissionDenied) return null;
+          throw error;
+        }
+      };
+      for (const ref of refs) {
+        const beforeObj = await readAt(ref, after);
+        const afterObj = await readAt(ref, evalEnd);
+        const wasInside = objectInsideGeofence(beforeObj, geofence);
+        const isInside = objectInsideGeofence(afterObj, geofence);
+        if (!wasInside && isInside && geofence.trigger !== 'exit') {
+          transitions.push({ object: ref, transition: 'enter' });
+        } else if (wasInside && !isInside && geofence.trigger !== 'enter') {
+          transitions.push({ object: ref, transition: 'exit' });
+        }
+      }
+      return { transitions, end: evalEnd };
+    });
+  }
+
   /**
    * Checks one due subscription, at most once a second each, and reports whether it claimed one. Commits that touch the
    * footprint wake the subscriber with their window; other commits only advance its position. The position moves only
@@ -190,17 +316,37 @@ export class ChangeSubscriptions {
         return BigInt(through) > BigInt(after) ? footprintChanges(this.db, owner, claimed.footprint, client, after, through, claimed.ontology) : undefined;
       });
       if (!changes) return;
+      const principal = storedPrincipal.parse(claimed.principal);
+      let windowEnd = changes.end;
+      let geofenceTransitions: GeofenceTransition[] | undefined;
+      const geofence = claimed.footprint.geofence;
+      if (geofence && changes.types.includes(geofence.type)) {
+        const evaluated = await this.evaluateGeofence(claimed, principal, geofence, after, changes.end);
+        windowEnd = evaluated.end;
+        geofenceTransitions = evaluated.transitions;
+      }
       const advance = async (client: Sql) => {
         const moved = await this.db.query(`UPDATE ${s}.change_subscriptions SET position=$3 WHERE id=$1 AND position=$2 AND cancelled_at IS NULL`,
-          [claimed.id, after, changes.end], client);
+          [claimed.id, after, windowEnd], client);
         if (!moved.rowCount) throw new Conflict('The subscription moved or was cancelled');
       };
-      if (!changes.types.length && !changes.links.length) {
+      const nonGeofenceTypes = geofence
+        ? (claimed.footprint.pureGeofence ? [] : changes.types.filter(t => t !== geofence.type))
+        : changes.types;
+      const hasGeofenceWake = Boolean(geofenceTransitions?.length);
+      if (!nonGeofenceTypes.length && !changes.links.length && !hasGeofenceWake) {
         await this.db.transaction(advance).catch(error => { if (!(error instanceof Conflict)) throw error; });
         return;
       }
-      const wake: ChangeWake = { event: 'ontology_changes', subscription: claimed.id, commits: { after, through: changes.end }, types: changes.types, links: changes.links };
-      const principal = storedPrincipal.parse(claimed.principal);
+      const wakeTypes = geofence && !hasGeofenceWake ? nonGeofenceTypes : changes.types;
+      const wake: ChangeWake = {
+        event: 'ontology_changes',
+        subscription: claimed.id,
+        commits: { after, through: windowEnd },
+        types: wakeTypes,
+        links: changes.links,
+        ...(hasGeofenceWake ? { geofenceTransitions } : {}),
+      };
       try {
         // The request ID names the window's start, so a retried or concurrent dispatch of the same window is the same task.
         await this.tasks.submit(principal, { requestId: `subscription:${claimed.id}:${after}`, message: JSON.stringify(wake), conversationId: claimed.conversation_id },

@@ -1,5 +1,5 @@
 import { analyzeProposal } from './machinery-proposal.js';
-import { ChangeSubscriptions, watchMachinerySchema } from './change-subscriptions.js';
+import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
 import { ObservationInterests,startInterestSchema,listInterestsSchema,cancelInterestSchema } from './observation-interests.js';
 import { ProcessNotifications, notificationsSchema, readNotificationSchema } from './process-notifications.js';
@@ -930,7 +930,13 @@ export function ontologyServices(
   register('machinery_next_actions','Read the published Action transitions available to this process object.',
     machineryNextActionsInput,false,async(a,input)=>
       new MachineryExecution(db, actions).nextActions(await active(),a,input), { mcpOperatorRead: true });
-  const processWatches = new ChangeSubscriptions(db,new Tasks(db,metadata),new MachineryWatchPlanner(db,metadata,new MachineryExecution(db,actions)));
+  const processWatches = new ChangeSubscriptions(db,new Tasks(db,metadata),new MachineryWatchPlanner(db,metadata,new MachineryExecution(db,actions)), metadata);
+  register('subscribe_changes','Subscribe to committed Ontology changes for types, links, queries, or geospatial geofence enter/exit transitions.',
+    subscribeSchema,true,async(a,input)=>processWatches.subscribe(a,await active(),input));
+  register('list_change_subscriptions','List active change and geofence subscriptions owned by the caller.',
+    emptyObjectSchema,false,async a=>processWatches.list(a));
+  register('cancel_change_subscription','Cancel an active change or geofence subscription owned by the caller.',
+    idSchema,true,async(a,{id})=>{ await processWatches.cancel(a,id,false); return {id}; });
   register('watch_machinery_process','Watch one process and refresh its Action candidates and observation schedules on committed changes.',
     watchMachinerySchema,true,async(a,input)=>processWatches.watchMachinery(a,await active(),input));
   register('cancel_machinery_watch','Stop a change subscription owned by the caller.',
