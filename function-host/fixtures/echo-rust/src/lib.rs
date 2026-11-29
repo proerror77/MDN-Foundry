@@ -50,6 +50,7 @@ fn ontology(input: &str) -> Option<Result<String, Failure>> {
             "query" => eigos::function::ontology::query(&arg(0)).map(Some),
             "evaluate" => eigos::function::ontology::evaluate(&arg(0)).map(Some),
             "aggregate" => eigos::function::ontology::aggregate(&arg(0)).map(Some),
+            "readTimeSeries" => eigos::function::ontology::read_time_series(&arg(0)).map(Some),
             _ => return Some(Err(Failure { code: "invalid".into(), message: format!("unknown operation {op}") })),
         };
         match answer { Ok(answer) => last = answer, Err(failure) => return Some(Err(failure)) }
@@ -75,6 +76,7 @@ fn script(input: &str) -> Option<Result<String, Failure>> {
             "query" => o::query(&arg(0)).map(Some),
             "evaluate" => o::evaluate(&arg(0)).map(Some),
             "aggregate" => o::aggregate(&arg(0)).map(Some),
+            "readTimeSeries" => o::read_time_series(&arg(0)).map(Some),
             "create" => o::create(&arg(0), &arg(1), &arg(2)).map(|_| None),
             "update" => o::update(&arg(0), &arg(1)).map(|_| None),
             "delete" => o::delete(&arg(0)).map(|_| None),

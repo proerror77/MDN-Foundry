@@ -30,7 +30,7 @@ export async function startIndexer(installation: Installation) {
   const observations = new ObservationInterests(db,metadata);
   const semanticIndexer = new SemanticIndexer(db, metadata, capabilities.functions);
   const subscriptions = new ChangeSubscriptions(db, new Tasks(db, metadata),
-    new MachineryWatchPlanner(db, metadata, new MachineryExecution(db, capabilities.actions)));
+    new MachineryWatchPlanner(db, metadata, new MachineryExecution(db, capabilities.actions)), metadata);
   const machinery = new MachineryReviews(db, metadata, new ScenarioEvaluations(db, capabilities.actions, capabilities.functions));
   const controller = new AbortController();
   process.on('SIGTERM', () => controller.abort());

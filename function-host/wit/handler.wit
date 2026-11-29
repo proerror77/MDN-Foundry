@@ -23,6 +23,9 @@ interface ontology {
   evaluate: func(request: string) -> result<string, failure>;
   /// An Object Set aggregation, as `ObjectSets.aggregate` takes and returns it.
   aggregate: func(request: string) -> result<string, failure>;
+  /// A time-series or geotemporal-series read from an object's `TimeSeriesRef` / `GeotemporalSeriesRef` property,
+  /// as `TimeSeriesSync.read` takes and returns it.
+  read-time-series: func(request: string) -> result<string, failure>;
 
   /// Edits, in a Function that an Action runs: they commit with the Action, all or none, and later reads, queries and
   /// aggregations in the same call see them. `object` is `{type, id}` with an optional `revision` that must match.

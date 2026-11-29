@@ -8,8 +8,22 @@ import type { Database, Sql } from './database.js';
 import type { MachineryExecution } from './machinery-execution.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 
+import type { GeoPolygonInput, Crs } from '../ontology/geospatial.js';
+
+export type GeofenceRegion =
+  | { op: 'withinBBox'; crs: Crs; minLat: number; minLng: number; maxLat: number; maxLng: number }
+  | { op: 'withinDistanceMeters'; crs: Crs; lat: number; lng: number; meters: number }
+  | { op: 'withinPolygon'; crs: Crs; polygon: GeoPolygonInput };
+
+export type GeofenceWatch = {
+  type: string;
+  property: string;
+  trigger: 'enter' | 'exit' | 'enter_or_exit';
+  region: GeofenceRegion;
+};
+
 type Watch = { object: ObjectRef; release: string; forward: string[]; reverse: string[] };
-export type SubscriptionFootprint = ChangeFootprint & { machinery?: Watch };
+export type SubscriptionFootprint = ChangeFootprint & { machinery?: Watch; geofence?: GeofenceWatch; pureGeofence?: boolean };
 
 export function processFootprint(model: PublishedOntology, object: ObjectRef): SubscriptionFootprint {
   const edges = compileMachineryExecution(model).byType.get(object.type);

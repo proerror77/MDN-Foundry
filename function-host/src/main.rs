@@ -55,8 +55,9 @@ mod world {
 use world::HandlerPre;
 use world::eigos::function::types::Failure;
 
-/// Protocol 1 runs components, 2 adds Ontology callbacks, 3 adds declared HTTP Sources, and 4 adds models and streamed output.
-const PROTOCOL: u32 = 4;
+/// Protocol 1 runs components, 2 adds Ontology callbacks, 3 adds declared HTTP Sources, 4 adds models and streamed output,
+/// and 5 adds Ontology time-series reads (`read-time-series`).
+const PROTOCOL: u32 = 5;
 const WORLD: &str = "eigos:function/handler@0.2.0";
 /// Default capacity of the in-memory precompiled component LRU cache.
 const DEFAULT_COMPONENTS: usize = 64;
@@ -258,6 +259,10 @@ impl world::eigos::function::ontology::Host for Call {
     async fn aggregate(&mut self, request: String) -> wasmtime::Result<Result<String, Failure>> {
         let request = match argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
         self.required("aggregate", request).await
+    }
+    async fn read_time_series(&mut self, request: String) -> wasmtime::Result<Result<String, Failure>> {
+        let request = match argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        self.required("readTimeSeries", request).await
     }
     async fn create(&mut self, object_type: String, id: String, properties: String) -> wasmtime::Result<Result<(), Failure>> {
         let properties = match argument("properties", &properties) { Ok(v) => v, Err(f) => return Ok(Err(f)) };

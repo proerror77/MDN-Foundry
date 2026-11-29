@@ -345,9 +345,10 @@ export class TimeSeriesSync {
     model: PublishedOntology,
     raw: unknown,
     kernel?: KernelClient,
+    objects?: Pick<Objects, 'read'>,
   ): Promise<TimeSeriesReadResult> {
     const input = readTimeSeriesSchema.parse(raw);
-    const graph = new Objects(this.db, model, access);
+    const graph = objects ?? new Objects(this.db, model, access);
     // Authorizes caller against row policy, cell policy, markings, and model clearance of the owning Object!
     const object = await graph.read(input.object);
     const rawRef = object.properties[input.property];
@@ -392,7 +393,9 @@ export class TimeSeriesSync {
     }
 
     // Exact PostgreSQL + TypeScript reference fallback.
-    return this.db.withOwner(access.principal.owner, async () => {
+    // Reuse active transaction client when inside an edit/Scenario tx; otherwise enter `withOwner` for RLS!
+    const txClient = objects instanceof Objects && objects.client !== this.db.pool ? objects.client : undefined;
+    const runFallback = async () => {
       const clauses = ['owner=$1', 'projection=$2', 'sync=$3', 'series_id=$4'];
       const values: unknown[] = [access.principal.owner, model.projection, sync, seriesId];
       if (input.from) {
@@ -420,6 +423,7 @@ export class TimeSeriesSync {
           WHERE ${clauses.join(' AND ')}
           ORDER BY ts ASC LIMIT $${values.length}`,
         values,
+        txClient,
       );
       let points: TimeSeriesPoint[] = rows.map(r => ({
         ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
@@ -443,9 +447,10 @@ export class TimeSeriesSync {
           input.from ? Date.parse(input.from) : undefined,
           input.to ? Date.parse(input.to) : undefined,
         );
-        return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres', buckets };
+        return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres' as const, buckets };
       }
-      return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres', points };
-    });
+      return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres' as const, points };
+    };
+    return txClient ? runFallback() : this.db.withOwner(access.principal.owner, runFallback);
   }
 }

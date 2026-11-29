@@ -8,7 +8,8 @@ import type { Database } from './database.js';
 import type { FunctionContext } from './functions.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
 import { ObjectSets } from './object-sets.js';
-import { querySchema, type Objects } from './objects.js';
+import { Objects, querySchema } from './objects.js';
+import { TimeSeriesSync } from './time-series-sync.js';
 
 /**
  * The Ontology a component Function reads while it runs (F2). For each call the runtime opens a session named by a
@@ -29,9 +30,17 @@ type ModelOperations = {
 type Session = { models?: ModelOperations; db: Database; context: FunctionContext; writer?: Objects; outgoing?: (input: unknown) => Promise<unknown>; limits: OntologyLimits; calls: number; objects: number; edits: number };
 class LimitReached extends Error {}
 
-const counted = (result: unknown) => result === null ? 0
-  : Array.isArray(result) ? result.length
-  : typeof result === 'object' && Array.isArray((result as { items?: unknown[] }).items) ? (result as { items: unknown[] }).items.length : 1;
+const counted = (result: unknown) => {
+  if (result === null) return 0;
+  if (Array.isArray(result)) return result.length;
+  if (typeof result === 'object') {
+    const record = result as { items?: unknown[]; points?: unknown[]; buckets?: unknown[] };
+    if (Array.isArray(record.items)) return record.items.length;
+    if (Array.isArray(record.points)) return Math.max(1, record.points.length);
+    if (Array.isArray(record.buckets)) return Math.max(1, record.buckets.length);
+  }
+  return 1;
+};
 
 const target = (value: unknown) => {
   const { revision, ...ref } = z.strictObject({ type: z.string(), id: z.string(), revision: z.number().int().positive().optional() }).parse(value);
@@ -63,6 +72,14 @@ const operations: Record<string, (session: Session, input: Record<string, unknow
   },
   async aggregate(session, input) {
     return new ObjectSets(session.db).aggregate(session.context.objects.access, session.context.objects.model, input, clientOf(session));
+  },
+  async readTimeSeries(session, input) {
+    const { access, model } = session.context.objects;
+    const kernels = Objects.kernels();
+    const kernel = !session.writer && !model.scenario && kernels.mode !== 'off' && session.db.readsAsOwner(access.principal.owner)
+      ? await kernels.registry.kernelFor(session.db, model, false)
+      : undefined;
+    return new TimeSeriesSync(session.db).read(access, model, input, kernel, session.context.objects);
   },
   async create(session, input) {
     const objects = writer(session);
