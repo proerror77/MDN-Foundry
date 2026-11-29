@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
 import { combineClassification, marksClassification, sensitivityRank, type Classification } from '../../ontology/classification.js';
@@ -26,19 +27,25 @@ type Reads = { type: string; count: number; rank?: number | null; compartments?:
   enrichedDerived?: string[];
   /** Linked parent rows read via `parentFilters` (`BusinessDocumentChunk` -> `BusinessDocument`, `ProcessLog` -> parent). */
   parentRead?: ParentRead }[];
-/** `commit` is the owner's last commit the answer reflects. */
+/** `commit` is the owner's last commit the answer reflects; `commits` maps each queried scope to its applied commit. */
 /** `membership` digests the members, so a cursor can tell whether they changed between pages. */
-type PageResponse = { total: number; refs: ObjectRef[]; types: string[]; membership: string; reads: Reads; commit: number; elapsedMs: number };
-type AggregateResponse = { count: number; items: { group: Record<string, unknown>; metrics: Record<string, number | null> }[]; reads: Reads; commit: number; elapsedMs: number };
+type PageResponse = { total: number; refs: ObjectRef[]; types: string[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
+type AggregateResponse = { count: number; items: { group: Record<string, unknown>; metrics: Record<string, number | null> }[]; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 /** `membership` digests the members and the values they are ordered by. */
-type QueryResponse = { total: number; refs: ObjectRef[]; membership: string; reads: Reads; commit: number; elapsedMs: number };
+type QueryResponse = { total: number; refs: ObjectRef[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 /**
- * The version a query needs: the projection it was compiled for, and the owner's latest commit when it started, which
- * the kernel applies before it answers, waiting at most `waitMs`.
+ * The version a query needs: the projection it was compiled for, and each readable scope's latest commit when it started,
+ * which the kernel applies before it answers, waiting at most `waitMs`.
  */
-export type KernelVersion = { projection: string; minCommit: number; waitMs?: number;
-  /** In a Scenario: its id, its revision when the query started, and whether each link's source and target end are single-valued. */
-  scenario?: { id: string; revision: number; single: Record<string, [boolean, boolean]> } };
+export type KernelVersion = {
+  projection: string;
+  minCommit: number;
+  minCommits?: Record<string, number>;
+  scopes?: string[];
+  waitMs?: number;
+  /** In a Scenario: its id, its owner scope, its revision when the query started, and whether each link's source and target end are single-valued. */
+  scenario?: { id: string; owner?: string; revision: number; single: Record<string, [boolean, boolean]> };
+};
 
 /**
  * Records what the reference records for every row it reads, or returns false so the reference evaluates the set:
@@ -110,10 +117,14 @@ let stopAtExit = false;
 
 /** A running query kernel on the loopback interface. */
 export class KernelClient {
-  private constructor(readonly url: string, private readonly child?: ChildProcess) {}
-  /** Starts the kernel binary on a free loopback port, with extra environment settings. */
+  private constructor(readonly url: string, private readonly child?: ChildProcess, readonly authToken?: string) {}
+  /** Starts the kernel binary on a free loopback port, with extra environment settings and loopback bearer auth. */
   static async start(binary: string, env: Record<string, string> = {}): Promise<KernelClient> {
-    const child = spawn(binary, [], { env: { ...process.env, ...env, EIGOS_KERNEL_PORT: '0' }, stdio: ['ignore', 'pipe', 'inherit'] });
+    const authToken = env.EIGOS_KERNEL_AUTH_TOKEN ?? process.env.EIGOS_KERNEL_AUTH_TOKEN ?? randomBytes(32).toString('hex');
+    const child = spawn(binary, [], {
+      env: { ...process.env, ...env, EIGOS_KERNEL_PORT: '0', EIGOS_KERNEL_AUTH_TOKEN: authToken },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
     running.add(child);
     child.once('exit', () => running.delete(child));
     if (!stopAtExit) {
@@ -121,18 +132,39 @@ export class KernelClient {
       process.once('exit', () => { for (const kernel of running) if (kernel.exitCode === null) kernel.kill('SIGTERM'); });
     }
     const lines = createInterface({ input: child.stdout! });
-    const port = await new Promise<number>((resolve, reject) => {
-      child.once('exit', code => reject(new Error('Kernel exited with ' + code)));
-      lines.once('line', line => resolve((JSON.parse(line) as { port: number }).port));
-    });
+    let port: number;
+    try {
+      port = await new Promise<number>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (code, signal) => reject(new Error(`Kernel exited with ${code ?? signal}`)));
+        lines.once('line', line => {
+          try {
+            const parsed = JSON.parse(line) as { port?: unknown };
+            if (typeof parsed?.port !== 'number' || !Number.isInteger(parsed.port) || parsed.port <= 0) {
+              throw new Error('Invalid kernel startup payload');
+            }
+            resolve(parsed.port);
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      });
+    } finally {
+      lines.close();
+    }
     // The kernel answers over HTTP, so neither its process nor its output keeps this process running.
     child.unref();
     (child.stdout as unknown as { unref?: () => void }).unref?.();
-    return new KernelClient(`http://127.0.0.1:${port}`, child);
+    return new KernelClient(`http://127.0.0.1:${port}`, child, authToken);
   }
   /** A client for a kernel service already running at `url`. */
-  static connect(url: string) { return new KernelClient(url.replace(/\/$/, '')); }
+  static connect(url: string, authToken = process.env.EIGOS_KERNEL_AUTH_TOKEN) {
+    return new KernelClient(url.replace(/\/$/, ''), undefined, authToken);
+  }
   private protocol?: Promise<number>;
+  private authHeaders(): Record<string, string> {
+    return this.authToken ? { authorization: `Bearer ${this.authToken}` } : {};
+  }
   /**
    * Whether the kernel answers protocol `level`: 2 adds query pages and Scenario overlays. A kernel that predates them
    * would ignore a Scenario and answer from the live data, so a Scenario goes to the reference instead. A restarted
@@ -149,10 +181,19 @@ export class KernelClient {
   async stop() {
     if (!this.child || this.child.exitCode !== null) return;
     // Held until the kernel exits, so this process does not end first.
-    this.child.ref();
-    const exited = new Promise(resolve => this.child!.once('exit', resolve));
-    this.child.kill('SIGTERM');
-    await exited;
+    const child = this.child;
+    child.ref();
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    const killTimer = setTimeout(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }, 3000);
+    killTimer.unref();
+    try {
+      await exited;
+    } finally {
+      clearTimeout(killTimer);
+    }
   }
   /**
    * Undefined when the kernel leaves the query to the reference: the reference's evaluation fails, or the kernel cannot
@@ -162,7 +203,11 @@ export class KernelClient {
   private async post<T>(path: string, body: unknown): Promise<T | undefined> {
     let status: number, text: string;
     try {
-      const response = await fetch(this.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const response = await fetch(this.url + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...this.authHeaders() },
+        body: JSON.stringify(body),
+      });
       status = response.status;
       text = await response.text();
     } catch (error) {
@@ -202,7 +247,18 @@ export class KernelClient {
   }
   private planBody(owner: string, plan: KernelPlan, output: unknown, version?: KernelVersion) {
     const parentFilters = Object.keys(plan.parentFilters).length ? { parentFilters: plan.parentFilters } : {};
-    return { owner, set: plan.set, rows: plan.rows, derived: plan.derived, members: [...plan.members.values()], ...parentFilters, output, ...version };
+    const typeScopes = plan.typeScopes && Object.keys(plan.typeScopes).length ? { typeScopes: plan.typeScopes } : {};
+    return {
+      owner,
+      set: plan.set,
+      rows: plan.rows,
+      derived: plan.derived,
+      members: [...plan.members.values()],
+      ...parentFilters,
+      ...typeScopes,
+      output,
+      ...version,
+    };
   }
   page(owner: string, plan: KernelPlan, offset: number, limit: number, version?: KernelVersion) {
     return this.post<PageResponse>('/query', this.planBody(owner, plan, { kind: 'page', offset, limit }, version));
@@ -221,7 +277,9 @@ export class KernelClient {
     }>('/timeseries/query', request);
   }
   async health() {
-    return await (await fetch(this.url + '/health')).json() as {
+    const response = await fetch(this.url + '/health', { headers: this.authHeaders() });
+    if (!response.ok) throw new KernelFailed(`Kernel /health failed with ${response.status}`, response.status === 503);
+    return await response.json() as {
       status?: string; loaded: boolean; protocol?: number; loads?: number; projection?: string;
       objects?: number; edges?: number; changed?: number;
       owners?: number; bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
@@ -229,7 +287,11 @@ export class KernelClient {
     };
   }
   /** The last commit the kernel has applied for each owner. */
-  async positions() { return await (await fetch(this.url + '/positions')).json() as Record<string, number>; }
+  async positions() {
+    const response = await fetch(this.url + '/positions', { headers: this.authHeaders() });
+    if (!response.ok) throw new KernelFailed(`Kernel /positions failed with ${response.status}`, response.status === 503);
+    return await response.json() as Record<string, number>;
+  }
   /** Writes a checkpoint of the kernel's current version to its data directory. */
   async checkpoint() {
     const written = await this.post<{ checkpoint: string; elapsedMs: number }>('/checkpoint', {});
@@ -282,16 +344,21 @@ export async function evaluateWithKernel(kernel: KernelClient, model: PublishedO
   if (!version) return undefined;
   const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set) : undefined;
   const hydrateClassified = pushdown?.readStored ? new Set([pushdown.targetType]) : true;
-  const plan = await compileSet(model, access, graph, input.set, undefined, { protocol, hydrateClassified });
+  const plan = await compileSet(model, access, graph, input.set, undefined, {
+    protocol,
+    hydrateClassified,
+    baseScopes: graph.effectiveReadScopes,
+  });
   if (!plan) return undefined;
-  const response = await kernel.page(access.principal.owner, plan, input.offset ?? 0, input.limit, version);
+  const actor = access.actorOwner;
+  const response = await kernel.page(actor, plan, input.offset ?? 0, input.limit, version);
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   // The reference shows every member in the view, and fails for a member of a type the view cannot show.
   if (input.view && response.types.some(type => !showsType(model, input.view!, type))) return undefined;
   if (protocol >= 3 && response.total > 0) observeInterfaceView(access, model, input.view);
   const objects = await hydrate(graph, response.refs);
   // A member deleted or hidden since the kernel answered, or a Scenario edited since, leaves the page to the reference.
-  if (!objects || !await unchangedSince(graph, model, access.principal.owner, version)) return undefined;
+  if (!objects || !await unchangedSince(graph, model, actor, version)) return undefined;
   const items = objects.map(object => projectView(access, model, object, input.view));
   return { items, total: response.total, membership: response.membership, commit: response.commit, elapsedMs: response.elapsedMs };
 }
@@ -315,52 +382,118 @@ function singleLinksOf(model: PublishedOntology) {
 }
 
 /**
- * The version a query needs, read before it starts: every commit of the owner visible then, and in a Scenario its
- * revision and validity in one SQL round-trip. Undefined for a Scenario that is unavailable, closed, expired or of
- * another publication.
+ * The version a query needs, read before it starts: every commit across readable scopes visible then, and in a Scenario
+ * its owner, revision and validity in one SQL round-trip. Undefined for a Scenario that is unavailable, closed, expired
+ * or of another publication.
  */
 async function versionOf(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects): Promise<KernelVersion | undefined> {
   if (model.scenario && !await kernel.supports(2)) return undefined;
-  const owner = access.principal.owner;
+  const actor = access.actorOwner;
+  const scopes = [...graph.effectiveReadScopes];
   if (!model.scenario) {
-    const minCommit = Number(await latestCommit(graph.db, owner, graph.client));
-    return { projection: model.projection, minCommit };
+    if (scopes.length === 1 && scopes[0] === actor) {
+      const minCommit = Number(await latestCommit(graph.db, actor, graph.client));
+      return { projection: model.projection, minCommit, scopes };
+    }
+    const { rows } = await graph.db.query<{ owner: string; commit: string }>(
+      `SELECT owner, max(commit_seq)::text AS commit FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner`,
+      [scopes],
+      graph.client,
+    );
+    const minCommits: Record<string, number> = {};
+    for (const r of rows) minCommits[r.owner] = Number(r.commit);
+    return { projection: model.projection, minCommit: minCommits[actor] ?? 0, minCommits, scopes };
   }
   const { rows: [row] } = await graph.db.query<{
-    commit: string; revision: string | null; release: string | null; state: string | null; current: boolean | null;
+    commits: Record<string, number>;
+    scenario_owner: string | null;
+    revision: string | null;
+    release: string | null;
+    state: string | null;
+    current: boolean | null;
   }>(
     `SELECT
-       (SELECT coalesce(max(commit_seq), 0)::text FROM ${graph.db.schema}.change_commits WHERE owner=$1) AS commit,
+       coalesce((SELECT jsonb_object_agg(owner, c)
+                   FROM (SELECT owner, max(commit_seq) AS c FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '{}'::jsonb) AS commits,
+       s.owner AS scenario_owner,
        s.revision::text AS revision,
        s.release AS release,
        s.state AS state,
        (s.expires_at > now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at > now()))) AS current
      FROM (SELECT 1) AS one
-     LEFT JOIN ${graph.db.schema}.scenarios s ON s.id=$2 AND s.owner=$1
-     LEFT JOIN ${graph.db.schema}.scenario_sessions session ON session.id=s.session_id`,
-    [owner, model.scenario], graph.client,
+     LEFT JOIN ${graph.db.schema}.scenarios s
+       ON s.id = $2
+      AND (s.owner = $3 OR s.owner = ANY($1::text[]) OR s.readers ? $3 OR s.reviewers ? $3)
+     LEFT JOIN ${graph.db.schema}.scenario_sessions session ON session.id = s.session_id`,
+    [scopes, model.scenario, actor],
+    graph.client,
   );
-  if (!row || row.revision === null || row.release !== model.release || row.state !== 'open' || !row.current) return undefined;
-  return { projection: model.projection, minCommit: Number(row.commit), scenario: { id: model.scenario, revision: Number(row.revision), single: singleLinksOf(model) } };
+  if (!row || !row.scenario_owner || row.revision === null || row.release !== model.release || row.state !== 'open' || !row.current) return undefined;
+  const minCommits: Record<string, number> = {};
+  for (const [k, v] of Object.entries(row.commits ?? {})) minCommits[k] = Number(v);
+  return {
+    projection: model.projection,
+    minCommit: minCommits[actor] ?? 0,
+    minCommits,
+    scopes,
+    scenario: { id: model.scenario, owner: row.scenario_owner, revision: Number(row.revision), single: singleLinksOf(model) },
+  };
 }
-async function scenarioRevision(graph: Objects, model: PublishedOntology, owner: string) {
-  const row = (await graph.db.query<{ revision: string }>(`SELECT revision FROM ${graph.db.schema}.scenarios WHERE id=$1 AND owner=$2`,
-    [model.scenario, owner], graph.client)).rows[0];
+
+async function scenarioRevision(graph: Objects, model: PublishedOntology, scenarioOwner: string) {
+  const row = (await graph.db.query<{ revision: string }>(
+    `SELECT revision::text AS revision FROM ${graph.db.schema}.scenarios WHERE id=$1 AND owner=$2`,
+    [model.scenario, scenarioOwner],
+    graph.client,
+  )).rows[0];
   return row ? Number(row.revision) : undefined;
 }
-/** Whether the version a page's objects were read at is the one the kernel answered: no commit, and no Scenario edit, since. */
-async function unchangedSince(graph: Objects, model: PublishedOntology, owner: string, version: KernelVersion, commit?: number) {
+
+/** Whether the version a page's objects were read at is the one the kernel answered: no commit across scopes, and no Scenario edit, since. */
+async function unchangedSince(
+  graph: Objects,
+  model: PublishedOntology,
+  actor: string,
+  version: KernelVersion,
+  commit?: number,
+  commits?: Record<string, number>,
+) {
+  const scopes = version.scopes ?? [actor];
+  const scenarioOwner = version.scenario?.owner ?? actor;
+  const commitsMatch = (current: Record<string, number>) => {
+    if (commits) {
+      return scopes.every(scope => (current[scope] ?? 0) === (commits[scope] ?? 0));
+    }
+    return (current[actor] ?? 0) === commit;
+  };
   if (commit !== undefined && version.scenario) {
-    const { rows: [row] } = await graph.db.query<{ commit: string; revision: string | null }>(
+    const { rows: [row] } = await graph.db.query<{ commits: Record<string, number>; revision: string | null }>(
       `SELECT
-         (SELECT coalesce(max(commit_seq), 0)::text FROM ${graph.db.schema}.change_commits WHERE owner=$1) AS commit,
-         (SELECT revision::text FROM ${graph.db.schema}.scenarios WHERE id=$2 AND owner=$1) AS revision`,
-      [owner, model.scenario], graph.client,
+         coalesce((SELECT jsonb_object_agg(owner, c)
+                     FROM (SELECT owner, max(commit_seq) AS c FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '{}'::jsonb) AS commits,
+         (SELECT revision::text FROM ${graph.db.schema}.scenarios WHERE id=$2 AND owner=$3) AS revision`,
+      [scopes, model.scenario, scenarioOwner],
+      graph.client,
     );
-    return Boolean(row) && Number(row!.commit) === commit && row!.revision !== null && Number(row!.revision) === version.scenario.revision;
+    if (!row || row.revision === null || Number(row.revision) !== version.scenario.revision) return false;
+    const normalized: Record<string, number> = {};
+    for (const [k, v] of Object.entries(row.commits ?? {})) normalized[k] = Number(v);
+    return commitsMatch(normalized);
   }
-  if (commit !== undefined && Number(await latestCommit(graph.db, owner, graph.client)) !== commit) return false;
-  return !version.scenario || await scenarioRevision(graph, model, owner) === version.scenario.revision;
+  if (commit !== undefined) {
+    if (scopes.length === 1 && scopes[0] === actor && !commits) {
+      return Number(await latestCommit(graph.db, actor, graph.client)) === commit;
+    }
+    const { rows } = await graph.db.query<{ owner: string; commit: string }>(
+      `SELECT owner, max(commit_seq)::text AS commit FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner`,
+      [scopes],
+      graph.client,
+    );
+    const normalized: Record<string, number> = {};
+    for (const r of rows) normalized[r.owner] = Number(r.commit);
+    return commitsMatch(normalized);
+  }
+  return !version.scenario || await scenarioRevision(graph, model, scenarioOwner) === version.scenario.revision;
 }
 
 /** Aggregates an Object Set with the kernel. Undefined means the reference aggregates it, as for `evaluateWithKernel`. */
@@ -380,10 +513,16 @@ export async function aggregateWithKernel(kernel: KernelClient, model: Published
   if (!version) return undefined;
   const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set, input) : undefined;
   const aggregateStored = Boolean(pushdown?.aggregateStored);
-  const plan = await compileSet(model, access, graph, input.set, undefined, { protocol, hydrateClassified: !aggregateStored, skipEnrich: aggregateStored });
+  const plan = await compileSet(model, access, graph, input.set, undefined, {
+    protocol,
+    hydrateClassified: !aggregateStored,
+    skipEnrich: aggregateStored,
+    baseScopes: graph.effectiveReadScopes,
+  });
   const output = plan && compileAggregate(model, access, plan, input, { recordFields: protocol < 3 || aggregateStored });
   if (!plan || !output) return undefined;
-  const response = await kernel.aggregate(access.principal.owner, plan, output, version);
+  const actor = access.actorOwner;
+  const response = await kernel.aggregate(actor, plan, output, version);
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   if (protocol >= 3 && !aggregateStored && response.count > 0) {
     observeInterfaceView(access, model, input.view);
@@ -403,7 +542,7 @@ export async function aggregateWithKernel(kernel: KernelClient, model: Published
  * One page of a query with the kernel, as `Objects.query` gives a query the reference evaluates completely: the members
  * in the reference's order, read through `graph`, each projected into the query's type and its selected fields.
  * Undefined leaves the query to the reference: it has no kernel plan; the reference's evaluation would fail; a member
- * is gone or hidden; or the owner committed after the kernel answered, so the objects read could be newer than the
+ * is gone or hidden; or a scope committed after the kernel answered, so the objects read could be newer than the
  * order.
  */
 export async function queryWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
@@ -421,10 +560,15 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
   const completePage = protocol < 3 && Boolean(properties && query.orderBy?.length && input.offset === 0 && !query.from && !query.filter && !query.intervalOverlap && !select
     && Object.values(properties).some(property => property.classification) && !Object.values(properties).some(property => property.derived)
     && keys.every(key => !key.includes('.') && properties[key] && !properties[key].classification));
-  const plan = await compileSet(model, access, graph, { op: 'query', query: members }, completePage ? query.type : undefined, { protocol, hydrateClassified: true });
+  const plan = await compileSet(model, access, graph, { op: 'query', query: members }, completePage ? query.type : undefined, {
+    protocol,
+    hydrateClassified: true,
+    baseScopes: graph.effectiveReadScopes,
+  });
   const output = plan && compileQueryOrder(model, access, plan, query, input.offset, limit, graph.recordsStoredOrderFields(query));
   if (!plan || !output) return undefined;
-  const response = await kernel.query(access.principal.owner, plan, output, version);
+  const actor = access.actorOwner;
+  const response = await kernel.query(actor, plan, output, version);
   if (completePage && response && response.total !== response.refs.length) return undefined;
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   const contract = model.interfaces.get(query.type);
@@ -439,7 +583,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
     }
   }
   const objects = await hydrate(graph, response.refs);
-  if (!objects || ((response.refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, access.principal.owner, version, response.commit))) return undefined;
+  if (!objects || ((response.refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
   const definitions = contract?.properties ?? model.object(query.type).properties;
   const items = objects.map(object => {
     // As the reference projects each match: every field of the query's type, null where the type maps none.
@@ -458,7 +602,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
 /**
  * One object's relationship with the kernel, as `Objects.follow` reads it: the targets in id order, byte by byte, read
  * through `graph`. Undefined leaves it to the reference: there is no kernel plan, the reference's evaluation would fail,
- * there are more targets than `maximum` (the reference reports that), a target is gone or hidden, or the owner committed
+ * there are more targets than `maximum` (the reference reports that), a target is gone or hidden, or a scope committed
  * or the Scenario changed while the targets were read.
  */
 export async function followWithKernel(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects,
@@ -472,10 +616,11 @@ export async function followWithKernel(kernel: KernelClient, model: PublishedOnt
   const many = model.navigation(input.ref.type,input.link,input.view).cardinality === 'many';
   const bounded = many && plan.set.op === 'traverse'
     ? { ...plan, set: { ...plan.set, op: 'boundedTraverse' as const, limit: input.maximum } } : plan;
-  const response = await kernel.page(access.principal.owner, bounded, 0, input.maximum + 1, version);
+  const actor = access.actorOwner;
+  const response = await kernel.page(actor, bounded, 0, input.maximum + 1, version);
   if (!response || !observeReads(access, model, plan, response.reads) || response.total > input.maximum) return undefined;
   const refs = [...response.refs].sort((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)));
   const objects = await hydrate(graph, refs);
-  if (!objects || ((refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, access.principal.owner, version, response.commit))) return undefined;
+  if (!objects || ((refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
   return objects;
 }

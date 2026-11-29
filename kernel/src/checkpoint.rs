@@ -58,12 +58,16 @@ pub struct Position {
   pub xact: String,
 }
 
-/// What a checkpoint holds: the definition its files follow, and each owner's last applied commit.
+/// What a checkpoint holds: the definition its files follow, the database storage identity, and each owner's last applied commit.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Manifest {
   pub format: u32,
   pub schema: String,
   pub projection: String,
+  #[serde(default, rename = "storageIdentity")]
+  pub storage_identity: Option<String>,
+  #[serde(default, rename = "rlsRestricted")]
+  pub rls_restricted: bool,
   pub types: Vec<TypeDef>,
   pub links: Vec<String>,
   pub ranks: HashMap<String, i64>,
@@ -75,7 +79,16 @@ pub struct Manifest {
 }
 
 /// The transactions of the given positions, as `change_commits` records them.
-async fn positions_of(pool: &Arc<PgPool>, database: &str, schema: &str, applied: &HashMap<String, i64>) -> Result<Vec<Position>, Failure> {
+async fn positions_of(
+  pool: &Arc<PgPool>,
+  database: &str,
+  schema: &str,
+  applied: &HashMap<String, i64>,
+  rls_restricted: bool,
+) -> Result<Vec<Position>, Failure> {
+  if applied.is_empty() {
+    return Ok(Vec::new());
+  }
   let (owners, commits): (Vec<String>, Vec<i64>) = applied.iter().map(|(o, c)| (o.clone(), *c)).unzip();
   let schema_owned = schema.to_string();
   pool
@@ -84,6 +97,29 @@ async fn positions_of(pool: &Arc<PgPool>, database: &str, schema: &str, applied:
       let commits = commits.clone();
       let schema_owned = schema_owned.clone();
       Box::pin(async move {
+        if rls_restricted {
+          let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+          let mut out = Vec::with_capacity(owners.len());
+          for (owner, commit) in owners.iter().zip(commits.iter()) {
+            let owner_ref = owner.as_str();
+            tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&owner_ref]).await?;
+            let row = tx
+              .query_opt(
+                format!("SELECT c.xact::text FROM {schema_owned}.change_commits c WHERE c.owner=$1 AND c.commit_seq=$2").as_str(),
+                &[&owner_ref, commit],
+              )
+              .await?
+              .ok_or_else(|| PgOpError::App(internal("A position has no commit in change_commits")))?;
+            out.push(Position { owner: owner.clone(), commit: *commit, xact: row.get(0) });
+          }
+          tx.commit().await?;
+          return Ok(out);
+        }
         let rows = client
           .query(
             format!(
@@ -120,11 +156,18 @@ fn prepend_owner_column(ckpt_schema: &SchemaRef, owner: &str, batch: &RecordBatc
   RecordBatch::try_new(ckpt_schema.clone(), cols).map_err(internal)
 }
 
-/// Writes a snapshot version as owner-grouped Parquet files (one per type and per link) with a `FORMAT = 2` manifest.
+/// Writes a snapshot version as owner-grouped Parquet files (one per type and per link) with a `FORMAT = 3` manifest.
 /// Files are staged in a dot-directory and swapped atomically only after complete write.
 pub async fn write_checkpoint_to(pool: &Arc<PgPool>, snapshot: &Snapshot, root: &Path) -> Result<Value, Failure> {
   let started = Instant::now();
-  let positions = positions_of(pool, &snapshot.request.database, &quote(&snapshot.request.schema), &snapshot.applied).await?;
+  let positions = positions_of(
+    pool,
+    &snapshot.request.database,
+    &quote(&snapshot.request.schema),
+    &snapshot.applied,
+    snapshot.rls_restricted,
+  )
+  .await?;
   write_checkpoint_files(snapshot, root, positions, started).await
 }
 
@@ -186,6 +229,8 @@ pub async fn write_checkpoint_files(
     format: FORMAT,
     schema: request.schema.clone(),
     projection: request.projection.clone(),
+    storage_identity: snapshot.storage_identity.clone(),
+    rls_restricted: snapshot.rls_restricted,
     types: request.types.clone(),
     links: request.links.clone(),
     ranks: request.ranks.clone(),
@@ -367,7 +412,11 @@ pub async fn restore_from_dir_with_budget(
     );
   }
 
-  let applied = manifest.positions.into_iter().map(|p| (p.owner, p.commit)).collect();
+  let applied: HashMap<String, i64> = manifest.positions.into_iter().map(|p| (p.owner, p.commit)).collect();
+  let mut loaded_scopes: HashSet<String> = applied.keys().cloned().collect();
+  if manifest.rls_restricted {
+    loaded_scopes.insert("shared:public".to_string());
+  }
   Ok(Some(Snapshot {
     ctx,
     request: Arc::new(request.clone()),
@@ -379,6 +428,9 @@ pub async fn restore_from_dir_with_budget(
     types,
     edges,
     applied,
+    storage_identity: manifest.storage_identity,
+    rls_restricted: manifest.rls_restricted,
+    loaded_scopes,
     objects,
     edge_count,
     bytes,
@@ -404,40 +456,49 @@ pub fn read_matching_manifest(request: &LoadRequest, root: &Path) -> Option<(Pat
   Some((dir, manifest))
 }
 
-/// Restores the projection's last checkpoint when its format/definition match and every recorded position
-/// still exists in PostgreSQL `change_commits` with the same transaction; otherwise `None`.
+/// Restores the projection's last checkpoint when its format, definition, `storage_identity`, and non-RLS completeness
+/// match, and every recorded position still exists in PostgreSQL `change_commits` with the same transaction; otherwise `None`.
 pub async fn restore(pool: &Arc<PgPool>, request: &LoadRequest) -> Result<Option<Snapshot>, Failure> {
   let Some(root) = checkpoint_root(&request.projection) else { return Ok(None) };
   let Some((dir, manifest)) = read_matching_manifest(request, &root) else { return Ok(None) };
+  if manifest.rls_restricted {
+    return Ok(None);
+  }
   let owners: Vec<String> = manifest.positions.iter().map(|p| p.owner.clone()).collect();
   let commits: Vec<i64> = manifest.positions.iter().map(|p| p.commit).collect();
   let xacts: Vec<String> = manifest.positions.iter().map(|p| p.xact.clone()).collect();
   let expected_len = manifest.positions.len();
   let schema = quote(&request.schema);
-  let found: i64 = pool
+  let objects_rel = format!("{schema}.objects");
+  let (found, current_storage_identity, current_rls): (i64, Option<String>, bool) = pool
     .run(&request.database, move |client| {
       let owners = owners.clone();
       let commits = commits.clone();
       let xacts = xacts.clone();
       let schema = schema.clone();
+      let objects_rel = objects_rel.clone();
       Box::pin(async move {
-        let count: i64 = client
+        let row = client
           .query_one(
             format!(
-              "SELECT count(*) FROM {schema}.change_commits c
-               JOIN unnest($1::text[], $2::bigint[], $3::text[]) AS p(owner, commit_seq, xact)
-               ON c.owner=p.owner AND c.commit_seq=p.commit_seq AND c.xact::text=p.xact"
+              "SELECT
+                 (SELECT count(*) FROM {schema}.change_commits c
+                  JOIN unnest($1::text[], $2::bigint[], $3::text[]) AS p(owner, commit_seq, xact)
+                  ON c.owner=p.owner AND c.commit_seq=p.commit_seq AND c.xact::text=p.xact) AS matched,
+                 (SELECT id::text FROM {schema}.storage_identity WHERE singleton = true) AS storage_id,
+                 pg_catalog.row_security_active(pg_catalog.to_regclass($4::text)) AS rls_active"
             )
             .as_str(),
-            &[&owners, &commits, &xacts],
+            &[&owners, &commits, &xacts, &objects_rel],
           )
-          .await?
-          .get(0);
-        Ok::<_, PgOpError>(count)
+          .await?;
+        Ok::<_, PgOpError>((row.get(0), row.get(1), row.get(2)))
       })
     })
     .await?;
-  if found as usize != expected_len { return Ok(None); }
+  if current_rls || manifest.storage_identity != current_storage_identity || found as usize != expected_len {
+    return Ok(None);
+  }
   let Some(mut snapshot) = restore_from_dir(request, &dir, manifest).await? else { return Ok(None) };
   snapshot.process_logs = resolve_process_logs(pool, &request.database, &request.schema, &request.process_logs).await?;
   Ok(Some(snapshot))

@@ -58,6 +58,7 @@ export class Ontology {
   readonly sources: ReadonlyMap<string, OntologyDocument['dataSources'][number]>;
   readonly decisionPolicies: ReadonlyMap<string, NonNullable<OntologyDocument['decisionPolicies']>[number]>;
   private readonly objectValidators = new Map<string, z.ZodType>();
+  private readonly linkValidators = new Map<string, z.ZodType>();
 
   constructor(input: unknown, options: { published?: boolean } = {}) {
     this.document = ontologySchema.parse(input);
@@ -111,6 +112,8 @@ export class Ontology {
         if (prop.derived) throw new Error(`Link property ${link.apiName}.${propName} cannot be derived`);
         validator(prop.schema);
       }
+      this.linkValidators.set(link.apiName, z.strictObject(Object.fromEntries(Object.entries(link.properties ?? {})
+        .map(([propName, prop]) => [propName, prop.required ? validator(prop.schema) : validator(prop.schema).optional()]))));
     }
     for (const type of this.objects.values()) for (const [name, mapping] of Object.entries(type.interfaces)) {
       const contract = required(this.interfaces, name);
@@ -307,6 +310,12 @@ export class Ontology {
       }
     }
     return value;
+  }
+  parseLinkProperties(type: string, properties?: Record<string, unknown>): Record<string, unknown> | undefined {
+    if (!this.links.has(type)) throw new NotFound(`Unknown link type ${type}`);
+    const parsed = this.linkValidators.get(type)!.parse(properties ?? {}) as Record<string, unknown>;
+    const cleaned = Object.fromEntries(Object.entries(parsed).filter(([, val]) => val !== undefined));
+    return Object.keys(cleaned).length ? cleaned : undefined;
   }
   navigation(type: string, name: string, view = type) {
     const actual = view === type ? name : this.object(type).interfaces[view]?.links[name];

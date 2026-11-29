@@ -1,10 +1,16 @@
-//! Bounded asynchronous PostgreSQL connection pool with automatic reconnect and dirty-connection isolation.
+//! Bounded asynchronous PostgreSQL connection pool with TLS (`rustls` + `NoTls`), automatic reconnect, and dirty-connection isolation.
 
+use std::io::BufReader;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_util::future::BoxFuture;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{Client, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::types::{internal, Failure};
 
@@ -18,10 +24,280 @@ fn pool_max() -> usize {
     .unwrap_or(DEFAULT_POOL_MAX)
 }
 
-pub async fn connect_raw(database: &str) -> Result<Client, tokio_postgres::Error> {
-  let (client, connection) = tokio_postgres::connect(database, NoTls).await?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgSslMode {
+  Disable,
+  Prefer,
+  Require,
+  VerifyCa,
+  VerifyFull,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgTlsOptions {
+  pub cleaned_dsn: String,
+  pub mode: PgSslMode,
+  pub root_cert_path: Option<String>,
+}
+
+fn decode_percent(input: &str) -> String {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      if let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
+        out.push(((hi << 4) | lo) as u8);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_mode_str(raw: &str) -> PgSslMode {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "disable" | "allow" => PgSslMode::Disable,
+    "prefer" => PgSslMode::Prefer,
+    "require" => PgSslMode::Require,
+    "verify-ca" => PgSslMode::VerifyCa,
+    "verify-full" => PgSslMode::VerifyFull,
+    _ => PgSslMode::Disable,
+  }
+}
+
+/// Extracts `sslmode` and `sslrootcert` from URI/keyword DSN or `PGSSLMODE`/`PGSSLROOTCERT`, and rewrites parameters
+/// unsupported by `tokio_postgres::Config` (`sslrootcert`, `sslmode=verify-*`) into a clean DSN.
+pub fn parse_pg_tls_options(database: &str) -> PgTlsOptions {
+  let mut mode: Option<PgSslMode> = None;
+  let mut root_cert: Option<String> = None;
+  let cleaned_dsn = if database.starts_with("postgres://") || database.starts_with("postgresql://") {
+    if let Some((base, query)) = database.split_once('?') {
+      let mut kept: Vec<String> = Vec::new();
+      for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+          "sslmode" => {
+            let parsed = parse_mode_str(&decode_percent(v));
+            mode = Some(parsed);
+            match parsed {
+              PgSslMode::Disable => kept.push("sslmode=disable".to_string()),
+              PgSslMode::Prefer => kept.push("sslmode=prefer".to_string()),
+              PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
+                kept.push("sslmode=require".to_string());
+              }
+            }
+          }
+          "sslrootcert" => {
+            let decoded = decode_percent(v);
+            if !decoded.is_empty() {
+              root_cert = Some(decoded);
+            }
+          }
+          _ => kept.push(pair.to_string()),
+        }
+      }
+      if kept.is_empty() {
+        base.to_string()
+      } else {
+        format!("{base}?{}", kept.join("&"))
+      }
+    } else {
+      database.to_string()
+    }
+  } else {
+    let mut kept: Vec<String> = Vec::new();
+    for token in database.split_whitespace() {
+      if let Some(v) = token.strip_prefix("sslmode=") {
+        let parsed = parse_mode_str(v.trim_matches('\''));
+        mode = Some(parsed);
+        let mapped = match parsed {
+          PgSslMode::Disable => "sslmode=disable",
+          PgSslMode::Prefer => "sslmode=prefer",
+          PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => "sslmode=require",
+        };
+        kept.push(mapped.to_string());
+      } else if let Some(v) = token.strip_prefix("sslrootcert=") {
+        let cleaned = v.trim_matches('\'');
+        if !cleaned.is_empty() {
+          root_cert = Some(cleaned.to_string());
+        }
+      } else {
+        kept.push(token.to_string());
+      }
+    }
+    kept.join(" ")
+  };
+
+  let effective_mode = mode.unwrap_or_else(|| {
+    std::env::var("PGSSLMODE")
+      .ok()
+      .filter(|v| !v.trim().is_empty())
+      .map(|v| parse_mode_str(&v))
+      .unwrap_or(PgSslMode::Disable)
+  });
+  let effective_root = root_cert.or_else(|| std::env::var("PGSSLROOTCERT").ok().filter(|v| !v.trim().is_empty()));
+  PgTlsOptions { cleaned_dsn, mode: effective_mode, root_cert_path: effective_root }
+}
+
+/// Verifier for `sslmode=require` (without `verify-ca`/`verify-full`): encrypts transport without CA hostname check,
+/// matching libpq's `sslmode=require` behavior on self-signed internal certificates.
+#[derive(Debug)]
+struct NoCertVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for NoCertVerify {
+  fn verify_server_cert(
+    &self,
+    _end_entity: &CertificateDer<'_>,
+    _intermediates: &[CertificateDer<'_>],
+    _server_name: &ServerName<'_>,
+    _ocsp_response: &[u8],
+    _now: UnixTime,
+  ) -> Result<ServerCertVerified, RustlsError> {
+    Ok(ServerCertVerified::assertion())
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, RustlsError> {
+    rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, RustlsError> {
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.0.signature_verification_algorithms.supported_schemes()
+  }
+}
+
+/// Verifier for `sslmode=verify-ca`: verifies the certificate chain against trusted roots without checking server SAN/hostname.
+#[derive(Debug)]
+struct CaOnlyVerifier(Arc<WebPkiServerVerifier>);
+
+impl ServerCertVerifier for CaOnlyVerifier {
+  fn verify_server_cert(
+    &self,
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    server_name: &ServerName<'_>,
+    ocsp_response: &[u8],
+    now: UnixTime,
+  ) -> Result<ServerCertVerified, RustlsError> {
+    match self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+      Ok(ok) => Ok(ok),
+      Err(RustlsError::InvalidCertificate(rustls::CertificateError::NotValidForName)) => {
+        Ok(ServerCertVerified::assertion())
+      }
+      Err(RustlsError::InvalidCertificate(rustls::CertificateError::NotValidForNameContext { .. })) => {
+        Ok(ServerCertVerified::assertion())
+      }
+      Err(other) => Err(other),
+    }
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, RustlsError> {
+    self.0.verify_tls12_signature(message, cert, dss)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, RustlsError> {
+    self.0.verify_tls13_signature(message, cert, dss)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.0.supported_verify_schemes()
+  }
+}
+
+fn build_rustls_connector(mode: PgSslMode, root_cert_path: Option<&str>) -> Result<MakeRustlsConnect, String> {
+  let provider = Arc::new(rustls::crypto::ring::default_provider());
+  let builder = ClientConfig::builder_with_provider(provider.clone())
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?;
+
+  let config = if matches!(mode, PgSslMode::Prefer | PgSslMode::Require) && root_cert_path.is_none() {
+    builder
+      .dangerous()
+      .with_custom_certificate_verifier(Arc::new(NoCertVerify(provider)))
+      .with_no_client_auth()
+  } else {
+    let mut roots = RootCertStore::empty();
+    if let Some(path) = root_cert_path {
+      let pem = std::fs::read(path).map_err(|e| format!("failed to read sslrootcert {path}: {e}"))?;
+      let mut reader = BufReader::new(pem.as_slice());
+      for cert in rustls_pemfile::certs(&mut reader) {
+        let cert = cert.map_err(|e| format!("invalid PEM certificate in {path}: {e}"))?;
+        roots.add(cert).map_err(|e| format!("rejected root certificate in {path}: {e}"))?;
+      }
+    } else {
+      roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    if mode == PgSslMode::VerifyCa {
+      let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|e| e.to_string())?;
+      builder.dangerous().with_custom_certificate_verifier(Arc::new(CaOnlyVerifier(inner))).with_no_client_auth()
+    } else {
+      builder.with_root_certificates(roots).with_no_client_auth()
+    }
+  };
+
+  Ok(MakeRustlsConnect::new(config))
+}
+
+async fn connect_notls(dsn: &str) -> Result<Client, tokio_postgres::Error> {
+  let (client, connection) = tokio_postgres::connect(dsn, NoTls).await?;
   tokio::spawn(async move { let _ = connection.await; });
   Ok(client)
+}
+
+async fn connect_tls(dsn: &str, connector: MakeRustlsConnect) -> Result<Client, tokio_postgres::Error> {
+  let (client, connection) = tokio_postgres::connect(dsn, connector).await?;
+  tokio::spawn(async move { let _ = connection.await; });
+  Ok(client)
+}
+
+pub async fn connect_raw(database: &str) -> Result<Client, String> {
+  let opts = parse_pg_tls_options(database);
+  match opts.mode {
+    PgSslMode::Disable => connect_notls(&opts.cleaned_dsn).await.map_err(|e| e.to_string()),
+    PgSslMode::Prefer => {
+      let connector = build_rustls_connector(opts.mode, opts.root_cert_path.as_deref())?;
+      match connect_tls(&opts.cleaned_dsn, connector).await {
+        Ok(client) => Ok(client),
+        Err(_) => {
+          let fallback_dsn = opts.cleaned_dsn.replace("sslmode=prefer", "sslmode=disable");
+          connect_notls(&fallback_dsn).await.map_err(|e| e.to_string())
+        }
+      }
+    }
+    PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
+      let connector = build_rustls_connector(opts.mode, opts.root_cert_path.as_deref())?;
+      connect_tls(&opts.cleaned_dsn, connector).await.map_err(|e| e.to_string())
+    }
+  }
 }
 
 struct PoolInner {

@@ -3,7 +3,6 @@ import { canonical } from '../../core/identity.js';
 import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
-import { latestCommit } from '../change-feed.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { KernelFailed, type KernelClient } from './client.js';
@@ -99,15 +98,27 @@ function countShadow(outcome: keyof typeof shadowCounts, operation: KernelOperat
   }
 }
 
-/** The owner's latest commit and, in a Scenario, its revision in one SQL round-trip: a comparison that sees either change is skipped. */
-async function versionStamp(db: Database, model: PublishedOntology, owner: string) {
-  if (!model.scenario) return String(await latestCommit(db, owner, db.pool));
-  const { rows: [row] } = await db.query<{ commit: string; revision: string | null }>(
+/** All readable scopes' latest commits and, in a Scenario, its revision in one SQL round-trip: a comparison that sees either change is skipped. */
+async function versionStamp(db: Database, model: PublishedOntology, access: Access) {
+  const scopes = access.readableScopes;
+  const actor = access.actorOwner;
+  if (!model.scenario) {
+    const { rows } = await db.query<{ owner: string; commit: string }>(
+      `SELECT owner, max(commit_seq)::text AS commit FROM ${db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner ORDER BY owner`,
+      [scopes],
+    );
+    return rows.map(r => `${r.owner}:${r.commit}`).join(',');
+  }
+  const { rows: [row] } = await db.query<{ commits: string; revision: string | null }>(
     `SELECT
-       (SELECT coalesce(max(commit_seq), 0)::text FROM ${db.schema}.change_commits WHERE owner=$1) AS commit,
-       (SELECT revision::text FROM ${db.schema}.scenarios WHERE id=$2 AND owner=$1) AS revision`,
-    [owner, model.scenario]);
-  return `${row!.commit}:${row!.revision ?? ''}`;
+       coalesce((SELECT string_agg(owner || ':' || c::text, ',' ORDER BY owner)
+                   FROM (SELECT owner, max(commit_seq) AS c FROM ${db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '') AS commits,
+       (SELECT s.revision::text FROM ${db.schema}.scenarios s
+         WHERE s.id = $2 AND (s.owner = $3 OR s.owner = ANY($1::text[]) OR s.readers ? $3 OR s.reviewers ? $3)
+         LIMIT 1) AS revision`,
+    [scopes, model.scenario, actor],
+  );
+  return `${row?.commits ?? ''}|${row?.revision ?? ''}`;
 }
 
 /**
@@ -120,12 +131,12 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
   const compare = async () => {
     const client = await registry.kernelFor(db, model, true);
     if (!client) return countShadow('unavailable', operation);
-    const before = await versionStamp(db, model, access.principal.owner);
+    const before = await versionStamp(db, model, access);
     const expected = await isolated(access, reference);
     const viaKernel = () => isolated(access, fork => kernel(client, fork));
     let actual = await viaKernel();
     if (actual.result === undefined) return countShadow('declined', operation);
-    if (await versionStamp(db, model, access.principal.owner) !== before) return countShadow('skipped', operation);
+    if (await versionStamp(db, model, access) !== before) return countShadow('skipped', operation);
     let mismatch = shadowMismatch(expected, actual);
     if (mismatch && registry.reload) {
       // Writes outside the commit log are invisible to the kernel until it loads the projection again.
