@@ -939,6 +939,30 @@ test('Access refresh deduplication preserves zero-delay cross-process revocation
     assert.equal(readPolicyDenied.structuredContent?.status, 403);
     await externalDb.query(`DELETE FROM ${f.db.schema}.object_policies WHERE ontology=$1`, [routeDocument.id]);
 
+    // 4c. Cross-process revocation DURING appendTrace (after read Function) -> final verification runs AFTER trace write and rejects with 403!
+    let revokedDuringTrace = false;
+    f.db.query = (async (text: string, values?: unknown[], client?: any) => {
+      const res = await origQuery(text, values, client);
+      if (!revokedDuringTrace && /INSERT INTO .*\.execution_trace\b/i.test(text)) {
+        revokedDuringTrace = true;
+        await externalDb.query(`DELETE FROM ${f.db.schema}.resource_grants WHERE subject=$1 AND permission='view_objects'`, [owner]);
+      }
+      return res;
+    }) as typeof f.db.query;
+    try {
+      const traceRevoked = await callMcpTool(baseUrl, token, 'complete_with_action', {
+        requestId: 'sec-during-trace-' + randomUUID(),
+        action: planBatchedAction('T1', 'T2'),
+        read: { function: 'readRouteObservation', resultParameter: 'observation', input: {} },
+      });
+      assert.equal(traceRevoked.isError, true);
+      assert.equal(traceRevoked.structuredContent?.status, 403);
+    } finally {
+      f.db.query = origQuery;
+    }
+    assert.equal(revokedDuringTrace, true, 'Expected execution_trace insert to trigger revocation');
+    await restoreAllGrants();
+
     // 5. REPEATABLE READ same-tx deduplication: 3 refreshes -> 1 security_epoch query; in-tx mutation invalidates immediately; next tx re-checks
     const access = await Access.load(f.db, principal, undefined, [routeDocument.id]);
     const rrDedup = await captureSql(f.db, () => f.db.transaction(async client => {
@@ -1034,6 +1058,36 @@ test('Access refresh deduplication preserves zero-delay cross-process revocation
       });
       assert.equal(afterDo.sql.filter(s => s.includes('security_epoch')).length, 2, 'DO $$ block must reset repeatableRead=false');
     });
+
+    // 10. Replacement publication committed DURING Access.load() in direct complete_with_action
+    //     MUST reject with 409 BEFORE the external source Function ever runs!
+    const externalMetadata = new Metadata(externalDb, routeDocument.id);
+    const externalPublisher = await Access.load(externalDb, { owner: 'publisher', scopes: [] });
+    let sourceInvokedAfterPublish = false;
+    hooks.duringSource = async () => { sourceInvokedAfterPublish = true; };
+    let publishedDuringAccessLoad = false;
+    f.db.query = (async (text: string, values?: unknown[], client?: any) => {
+      const res = await origQuery(text, values, client);
+      if (!publishedDuringAccessLoad && /^SELECT epoch::text AS epoch FROM /.test(text)) {
+        publishedDuringAccessLoad = true;
+        await externalMetadata.publish({ ...routeDocument, version: '2' }, f.runtime, externalPublisher);
+      }
+      return res;
+    }) as typeof f.db.query;
+    try {
+      const stalePubRes = await callMcpTool(baseUrl, token, 'complete_with_action', {
+        requestId: 'sec-stale-pub-' + randomUUID(),
+        action: planBatchedAction('Pub1', 'Pub2'),
+        read: { function: 'readRouteObservation', resultParameter: 'observation', input: {} },
+      });
+      assert.equal(stalePubRes.isError, true);
+      assert.equal(stalePubRes.structuredContent?.status, 409);
+    } finally {
+      f.db.query = origQuery;
+      hooks.duringSource = undefined;
+    }
+    assert.equal(publishedDuringAccessLoad, true, 'Expected Access.load epoch check to trigger replacement publish');
+    assert.equal(sourceInvokedAfterPublish, false, 'External source handler must NEVER run after a replacement publication');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await externalDb.close();

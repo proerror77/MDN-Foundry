@@ -422,6 +422,7 @@ export class Actions {
     // admission before invoking it, and recheck under the eventual write lock.
     const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
     if (checkedSubmission) {
+      if (hints?.modelFresh && !model.evaluation) await this.requireActive(model, suppliedClient);
       const prior = await priorResult();
       if (prior.rows[0]) {
         if (prior.rows[0].digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
@@ -433,16 +434,22 @@ export class Actions {
         await this.checkInput(new Objects(this.db, model, access, client), actionName, input, signal, scenarioEvaluation);
       });
     } else {
-      // Combine the prior-receipt lookup with security_epoch so a revocation committed during
-      // requireActive() or before this lookup is observed with zero intervening I/O before Functions.invoke().
-      const prior = (await this.db.query<{ digest: string | null; result: unknown; security_epoch: string | null }>(
-        `SELECT a.digest, a.result, (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch
+      // Combine the prior-receipt lookup with security_epoch and active publication release so a
+      // revocation or replacement publication committed during Access.load() / requireActive() is
+      // observed with zero intervening I/O before Functions.invoke().
+      const prior = (await this.db.query<{ digest: string | null; result: unknown; security_epoch: string | null; active_release: string | null }>(
+        `SELECT a.digest, a.result,
+           (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
+           (SELECT release FROM ${this.db.schema}.ontology WHERE id=$3) AS active_release
          FROM (VALUES (1)) AS _
          LEFT JOIN ${this.db.schema}.${journal} a
-           ON a.owner=$1 AND a.request_id=$2${model.scenario ? ' AND a.scenario_id=$3' : ''}`,
-        [principal.owner, requestId, ...(model.scenario ? [model.scenario] : [])],
+           ON a.owner=$1 AND a.request_id=$2${model.scenario ? ' AND a.scenario_id=$4' : ''}`,
+        [principal.owner, requestId, model.document.id, ...(model.scenario ? [model.scenario] : [])],
         scenarioEvaluation?.client ?? this.db.pool,
       )).rows[0];
+      if (!model.evaluation && prior?.active_release !== model.release) {
+        throw new Conflict('Historical and prepared Actions are read-only');
+      }
       if (prior?.digest != null) {
         if (prior.digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
         return commit();
@@ -552,19 +559,24 @@ export class Actions {
     } else if (guard || this.db.ownerIsolation) {
       await this.db.transaction(async client => {
         await guard?.(client);
-        const requirements = access.dataRequirements();
-        const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
-        await access.refresh(client, ontologies.length ? ontologies : undefined);
-        if (options.verifyReadAccess && !await access.checkReturnRequirements(requirements, client)) {
-          throw new PermissionDenied('Result permissions changed');
-        }
+        await access.refresh(client);
         await appendTrace(this.db, {
           owner: access.principal.owner, release: model.release, projection: model.projection,
           taskId: execution?.task.id, requestId,
         }, { kind: 'action-read', function: read.function }, client, access.requirements());
         signal.throwIfAborted();
       });
+      if (options.verifyReadAccess) {
+        const requirements = access.dataRequirements();
+        const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
+        await access.refresh(undefined, ontologies.length ? ontologies : undefined);
+        if (!await access.checkReturnRequirements(requirements)) throw new PermissionDenied('Result permissions changed');
+      }
     } else {
+      await appendTrace(this.db, {
+        owner: access.principal.owner, release: model.release, projection: model.projection,
+        taskId: execution?.task.id, requestId,
+      }, { kind: 'action-read', function: read.function }, undefined, access.requirements());
       const requirements = access.dataRequirements();
       const ontologies = [...new Set(requirements.map(requirement => requirement.ontology))];
       await access.refresh(undefined, ontologies.length ? ontologies : undefined);
@@ -572,10 +584,6 @@ export class Actions {
         throw new PermissionDenied('Result permissions changed');
       }
       signal.throwIfAborted();
-      await appendTrace(this.db, {
-        owner: access.principal.owner, release: model.release, projection: model.projection,
-        taskId: execution?.task.id, requestId,
-      }, { kind: 'action-read', function: read.function }, undefined, access.requirements());
     }
     return result;
   }
