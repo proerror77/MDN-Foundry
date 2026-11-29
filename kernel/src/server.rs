@@ -19,6 +19,7 @@ use crate::overlay::{load_overlay, Overlay};
 use crate::pg::PgPool;
 use crate::query::query;
 use crate::store::{load, max_bytes, Snapshot};
+use crate::timeseries::{execute_timeseries, TimeSeriesQueryRequest};
 use crate::types::{failure, internal, stale, Failure, LoadRequest, QueryRequest, PROTOCOL};
 
 /// Runtime observability counters exposed via `/health`.
@@ -269,12 +270,34 @@ pub async fn shutdown(state: Shared) {
   }
 }
 
+pub async fn timeseries_route(
+  State(state): State<Shared>,
+  Json(request): Json<TimeSeriesQueryRequest>,
+) -> Result<Json<Value>, Failure> {
+  let snapshot = state
+    .snapshot
+    .read()
+    .await
+    .clone()
+    .ok_or_else(|| failure(StatusCode::SERVICE_UNAVAILABLE, "No projection is loaded"))?;
+  let value = execute_timeseries(
+    &state.pool,
+    &snapshot.request.database,
+    &snapshot.request.schema,
+    &snapshot.request.projection,
+    request,
+  )
+  .await?;
+  Ok(Json(value))
+}
+
 pub fn router(state: Shared) -> Router {
   Router::new()
     .route("/health", get(health))
     .route("/positions", get(positions))
     .route("/load", post(load_route))
     .route("/query", post(query_route))
+    .route("/timeseries/query", post(timeseries_route))
     .route("/checkpoint", post(checkpoint_route))
     .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
     .with_state(state)

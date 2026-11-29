@@ -8,6 +8,7 @@ use datafusion::functions_nested::expr_fn::{array_has_all, array_has_any, cardin
 use datafusion::logical_expr::{lit, Expr};
 use serde_json::Value;
 
+use crate::spatial::{within_bbox_udf, within_distance_udf, within_polygon_udf};
 use crate::types::{column, invalid, Failure, Kind, Predicate};
 
 pub fn literal(kind: Kind, value: &Value) -> Result<Expr, Failure> {
@@ -22,6 +23,32 @@ pub fn literal(kind: Kind, value: &Value) -> Result<Expr, Failure> {
 
 pub fn string_list(values: &[String]) -> Expr {
   make_array(values.iter().map(|v| lit(v.clone())).collect())
+}
+
+pub fn contains_spatial(p: &Predicate) -> bool {
+  match p {
+    Predicate::WithinBBox { .. } | Predicate::WithinDistanceMeters { .. } | Predicate::WithinPolygon { .. } => true,
+    Predicate::All { predicates } | Predicate::Any { predicates } => predicates.iter().any(contains_spatial),
+    Predicate::Not { predicate } => contains_spatial(predicate),
+    _ => false,
+  }
+}
+
+/// Splits top-level conjunctions into `(non_spatial, spatial)` predicates so non-spatial filters
+/// short-circuit before spatial UDFs (matching TypeScript `every()` CRS short-circuit semantics).
+pub fn split_spatial_conjuncts<'a>(p: &'a Predicate) -> (Vec<&'a Predicate>, Vec<&'a Predicate>) {
+  fn collect<'a>(pred: &'a Predicate, non_spatial: &mut Vec<&'a Predicate>, spatial: &mut Vec<&'a Predicate>) {
+    match pred {
+      Predicate::All { predicates } => {
+        for sub in predicates { collect(sub, non_spatial, spatial); }
+      }
+      _ if contains_spatial(pred) => spatial.push(pred),
+      _ => non_spatial.push(pred),
+    }
+  }
+  let (mut ns, mut sp) = (Vec::new(), Vec::new());
+  collect(p, &mut ns, &mut sp);
+  (ns, sp)
 }
 
 pub fn predicate(p: &Predicate, kinds: &HashMap<String, Kind>) -> Result<Expr, Failure> {
@@ -108,6 +135,21 @@ pub fn predicate(p: &Predicate, kinds: &HashMap<String, Kind>) -> Result<Expr, F
       } else {
         coalesce(vec![array_has_any(column(name), string_list(values)), lit(false)])
       }
+    }
+    Predicate::WithinBBox { column: name, crs, min_lat, min_lng, max_lat, max_lng } => {
+      if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
+      let udf = within_bbox_udf(crs.clone(), *min_lat, *min_lng, *max_lat, *max_lng);
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::WithinDistanceMeters { column: name, crs, lat, lng, meters } => {
+      if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
+      let udf = within_distance_udf(crs.clone(), *lat, *lng, *meters);
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::WithinPolygon { column: name, crs, polygon } => {
+      if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
+      let udf = within_polygon_udf(crs.clone(), polygon.clone());
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
     }
   })
 }

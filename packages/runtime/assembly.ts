@@ -5,6 +5,7 @@ import { ComponentFunctions } from './component-functions.js';
 import { ActionSourceWebhooks, effectHandlerName } from './action-webhooks.js';
 import { configuredComponentSources } from './component-source-egress.js';
 import type { Database } from './database.js';
+import { DecisionLoopEngine, composeDecisionSupport } from './decision-loop.js';
 import { Effects } from './effects.js';
 import type { RuntimeExtensions } from './extensions.js';
 import { FunctionInvocations } from './function-invocations.js';
@@ -28,9 +29,10 @@ export function assembleRuntime(
   const sources = new Sources(db, functions, registered);
   const webhooks = componentSources && new ActionSourceWebhooks(componentSources, functions);
   const effects = new Effects(db, extensions.effects ?? new Map(), webhooks);
-  const actions = new Actions(db, functions, effects, committedEffects, extensions.scenarioDecisions);
+  const scenarioDecisions = composeDecisionSupport(new DecisionLoopEngine(db, functions), extensions.scenarioDecisions);
+  const actions = new Actions(db, functions, effects, committedEffects, scenarioDecisions);
   return {
-    functions, sources, effects, actions, scenarioDecisions:extensions.scenarioDecisions,
+    functions, sources, effects, actions, scenarioDecisions,
     describe(model: Ontology) {
       effects.check(model.resolvedDocument.actionTypes.flatMap(action => action.effects?.map(effectHandlerName) ?? []));
       const publishedWebhooks = webhooks?.bindings(model);

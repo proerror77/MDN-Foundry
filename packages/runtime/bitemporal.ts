@@ -1,0 +1,500 @@
+import { join } from 'node:path';
+import { z } from 'zod';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, canonical } from '../core/identity.js';
+import { documentChunkType } from '../ontology/documents.js';
+import { processLogTarget } from '../ontology/process-definition.js';
+import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
+import { configuredArchive } from './log-retention.js';
+import type { Objects } from './objects.js';
+import { compareValues, matchesPredicate, nestedValue, regexMatches, type Predicate } from './query-filter.js';
+
+const MAX_BITEMPORAL_HISTORY_SCAN = 50_000;
+
+function assertBitemporalTypeAllowed(graph: Objects, type: string) {
+  if (type === documentChunkType || processLogTarget(graph.model, type)) {
+    throw new PermissionDenied('Bi-temporal history is not available on derived system types');
+  }
+}
+
+function parseBitemporalCursor(cursor?: string): number {
+  if (!cursor) return 0;
+  const match = /^bitemporal:(\d+)$/.exec(cursor);
+  if (!match) throw new InvalidInput('Invalid bi-temporal cursor');
+  const offset = Number(match[1]);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new InvalidInput('Invalid bi-temporal cursor');
+  return offset;
+}
+
+/**
+ * P4C: Full-graph Bi-temporal Time-Travel (`asOf(validAt, knowledgeAt)`).
+ *
+ * Aligns with Palantir Object Edit History & EIGOS lifecycle principle #4:
+ * - `knowledgeAt` (or `commitSeq`): reconstructs what EIGOS knew at that system/recording instant
+ *   (`happened_at <= knowledgeAt` or `commit_seq <= commitSeq`).
+ * - `validAt`: within the `knowledgeAt` knowledge state, selects the latest-recorded evidence
+ *   whose business validity window `[valid_from, valid_to)` covers `validAt`.
+ * - Every reconstructed object and link is strictly evaluated against the caller's CURRENT
+ *   row policies, cell policies, markings, and model clearance — revoking permission today
+ *   immediately blocks historical time-travel inspection.
+ * - Seamlessly stitches live PostgreSQL history with archived Parquet files (`eigos-archive`)
+ *   when `EIGOS_LOG_ARCHIVE_DIR` + `EIGOS_ARCHIVE_BIN` are configured.
+ */
+
+export const asOfSchema = z
+  .strictObject({
+    knowledgeAt: z.iso.datetime({ offset: true }).optional(),
+    commitSeq: z.number().int().positive().optional(),
+    validAt: z.iso.datetime({ offset: true }).optional(),
+  })
+  .refine(v => Boolean(v.knowledgeAt || v.commitSeq || v.validAt), 'asOf requires knowledgeAt, commitSeq, or validAt');
+
+export type AsOf = z.output<typeof asOfSchema>;
+
+interface RawHistoryRow {
+  sequence: bigint;
+  type: string;
+  id: string;
+  operation: string;
+  after_values: Record<string, unknown> | null;
+  happened_at: number;
+  observed_at: number | null;
+  valid_from: number | null;
+  valid_to: number | null;
+}
+
+interface RawLinkHistoryRow {
+  sequence: bigint;
+  type: string;
+  from_type: string;
+  from_id: string;
+  to_type: string;
+  to_id: string;
+  operation: 'link' | 'unlink';
+  happened_at: number;
+  valid_from: number | null;
+  valid_to: number | null;
+}
+
+function rowEffectiveStart(row: RawHistoryRow): number {
+  return row.valid_from ?? row.observed_at ?? row.happened_at;
+}
+
+/**
+ * Given all history rows of ONE object known by `knowledgeAt` (sorted by sequence ascending),
+ * resolves the snapshot valid at `validAt` (or latest known when `validAt` is omitted).
+ */
+function resolveObjectHistory(rows: RawHistoryRow[], validAtMs: number | undefined): { properties: Record<string, unknown>; revision: number } | null {
+  if (!rows.length) return null;
+  if (validAtMs === undefined) {
+    // Pure knowledge-time snapshot: ignore bitemporal_backfill rows that only clarify past slices,
+    // take the latest live-affecting mutation known at knowledgeAt!
+    const liveRows = rows.filter(r => r.operation !== 'bitemporal_backfill');
+    const last = liveRows.at(-1);
+    if (!last || last.after_values === null) return null;
+    return { properties: last.after_values, revision: liveRows.length };
+  }
+  // Bi-temporal valid-time resolution within the knowledgeAt universe:
+  // Among all facts whose effective start <= validAt and (valid_to is null or validAt < valid_to),
+  // pick the one with the latest effective start (breaking ties by highest sequence, i.e., latest knowledge!).
+  let best: RawHistoryRow | undefined;
+  let bestStart = Number.NEGATIVE_INFINITY;
+  for (const row of rows) {
+    const start = rowEffectiveStart(row);
+    if (start > validAtMs) continue;
+    if (row.valid_to !== null && validAtMs >= row.valid_to) continue;
+    if (!best || start > bestStart || (start === bestStart && row.sequence > best.sequence)) {
+      best = row;
+      bestStart = start;
+    }
+  }
+  if (!best || best.after_values === null) return null;
+  const revision = rows.filter(r => r.sequence <= best!.sequence && r.operation !== 'bitemporal_backfill').length || 1;
+  return { properties: best.after_values, revision };
+}
+
+async function fetchObjectHistory(
+  graph: Objects,
+  types: readonly string[],
+  asOf: AsOf,
+  objectId?: string,
+): Promise<Map<string, RawHistoryRow[]>> {
+  const { db, model, owner, client } = graph;
+  const s = db.schema;
+  const clauses = ['h.owner=$1', 'h.projection=$2', 'h.type=ANY($3::text[])'];
+  const values: unknown[] = [owner, model.projection, types];
+  if (objectId !== undefined) {
+    values.push(objectId);
+    clauses.push(`h.id=$${values.length}`);
+  }
+  if (asOf.knowledgeAt) {
+    values.push(asOf.knowledgeAt);
+    clauses.push(`h.happened_at<=$${values.length}::timestamptz`);
+  }
+  let commitJoin = '';
+  if (asOf.commitSeq !== undefined) {
+    commitJoin = `LEFT JOIN ${s}.change_commits c ON c.owner=h.owner AND c.xact=h.xact`;
+    values.push(asOf.commitSeq);
+    clauses.push(`(h.xact IS NULL OR c.commit_seq<=$${values.length}::bigint)`);
+  }
+  values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
+  const { rows } = await db.readQuery<{
+    sequence: string;
+    type: string;
+    id: string;
+    operation: string;
+    after_values: Record<string, unknown> | null;
+    happened_at: Date;
+    observed_at: Date | null;
+    valid_from: Date | null;
+    valid_to: Date | null;
+  }>(
+    `SELECT h.sequence::text,h.type,h.id,h.operation,h.after_values,h.happened_at,h.observed_at,h.valid_from,h.valid_to
+      FROM ${s}.edit_history h ${commitJoin}
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY h.sequence ASC
+      LIMIT $${values.length}`,
+    values,
+    client,
+  );
+  if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
+    throw new InvalidInput(`Bi-temporal history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows; narrow type, object, or knowledgeAt`);
+  }
+
+  const grouped = new Map<string, RawHistoryRow[]>();
+  const seen = new Set<string>();
+  const push = (row: RawHistoryRow) => {
+    const seqKey = row.sequence.toString();
+    if (seen.has(seqKey)) return;
+    seen.add(seqKey);
+    const key = JSON.stringify([row.type, row.id]);
+    const list = grouped.get(key) ?? [];
+    list.push(row);
+    grouped.set(key, list);
+  };
+
+  // Stitch archived Parquet history when configured and archive files exist for this owner.
+  const archive = configuredArchive();
+  if (archive) {
+    const files = (
+      await db.readQuery<{ path: string }>(
+        `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='edit_history' ORDER BY month`,
+        [owner],
+        client,
+      )
+    ).rows;
+    if (files.length) {
+      const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
+      for (const type of types) {
+        const archived = await archive.codec.read(
+          'edit_history',
+          { owner, type, ...(objectId !== undefined ? { id: objectId } : {}) },
+          files.map(f => join(archive.dir, f.path)),
+        );
+        for (const r of archived) {
+          if (r.projection !== model.projection) continue;
+          const happened = Date.parse(r.happened_at ?? '');
+          if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
+          if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
+          push({
+            sequence: BigInt(r.sequence!),
+            type: r.type!,
+            id: r.id!,
+            operation: r.operation!,
+            after_values: r.after_values ? (JSON.parse(r.after_values) as Record<string, unknown>) : null,
+            happened_at: happened,
+            observed_at: r.observed_at ? Date.parse(r.observed_at) : null,
+            valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
+            valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
+          });
+        }
+      }
+    }
+  }
+
+  for (const r of rows) {
+    push({
+      sequence: BigInt(r.sequence),
+      type: r.type,
+      id: r.id,
+      operation: r.operation,
+      after_values: r.after_values,
+      happened_at: r.happened_at instanceof Date ? r.happened_at.getTime() : Date.parse(String(r.happened_at)),
+      observed_at: r.observed_at ? (r.observed_at instanceof Date ? r.observed_at.getTime() : Date.parse(String(r.observed_at))) : null,
+      valid_from: r.valid_from ? (r.valid_from instanceof Date ? r.valid_from.getTime() : Date.parse(String(r.valid_from))) : null,
+      valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
+    });
+  }
+  for (const list of grouped.values()) {
+    list.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
+  }
+  return grouped;
+}
+
+export async function readObjectAsOf(graph: Objects, input: ObjectRef, rawAsOf: AsOf): Promise<ObjectData> {
+  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf queries require the live Ontology');
+  const ref = objectRefSchema.parse(input);
+  const asOf = asOfSchema.parse(rawAsOf);
+  assertBitemporalTypeAllowed(graph, ref.type);
+  graph.access.read(graph.model, ref.type);
+  const grouped = await fetchObjectHistory(graph, [ref.type], asOf, ref.id);
+  const rows = grouped.get(JSON.stringify([ref.type, ref.id])) ?? [];
+  const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
+  const resolved = resolveObjectHistory(rows, validAtMs);
+  if (!resolved) throw new NotFound('Object is unavailable at the requested asOf point');
+  const parsed = graph.model.parseObject(ref, resolved.properties);
+  // Enforce CURRENT permissions without recording a live-row dependency (so deleted objects stay readable).
+  const masked = graph.access.maskHistoricalSnapshot(graph.model, ref.type, parsed);
+  if (!masked) throw new PermissionDenied('Object policy denied historical access');
+  return { ref, revision: resolved.revision, properties: masked };
+}
+
+export async function followLinksAsOf(
+  graph: Objects,
+  input: ObjectRef,
+  link: string,
+  view: string,
+  rawAsOf: AsOf,
+): Promise<ObjectData[]> {
+  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf traversal requires the live Ontology');
+  const ref = objectRefSchema.parse(input);
+  const asOf = asOfSchema.parse(rawAsOf);
+  if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
+  const nav = graph.model.navigation(ref.type, link, view);
+  await readObjectAsOf(graph, ref, asOf);
+  assertBitemporalTypeAllowed(graph, nav.target);
+  graph.access.read(graph.model, nav.target);
+  graph.access.definition(graph.model, 'link', nav.link);
+  const label = graph.model.links.get(nav.link)?.classification;
+  if (!graph.access.canSeeModelData(label)) return [];
+  graph.access.observeClassification(label);
+
+  const { db, model, owner, client } = graph;
+  const s = db.schema;
+  const from = nav.forward ? 'from' : 'to';
+  const to = nav.forward ? 'to' : 'from';
+  const clauses = [
+    'l.owner=$1',
+    'l.projection=$2',
+    'l.type=$3',
+    `l.${from}_type=$4`,
+    `l.${from}_id=$5`,
+  ];
+  const values: unknown[] = [owner, model.projection, nav.link, ref.type, ref.id];
+  if (asOf.knowledgeAt) {
+    values.push(asOf.knowledgeAt);
+    clauses.push(`l.happened_at<=$${values.length}::timestamptz`);
+  }
+  let commitJoin = '';
+  if (asOf.commitSeq !== undefined) {
+    commitJoin = `LEFT JOIN ${s}.change_commits c ON c.owner=l.owner AND c.xact=l.xact`;
+    values.push(asOf.commitSeq);
+    clauses.push(`(l.xact IS NULL OR c.commit_seq<=$${values.length}::bigint)`);
+  }
+  values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
+  const { rows } = await db.readQuery<{
+    sequence: string;
+    type: string;
+    from_type: string;
+    from_id: string;
+    to_type: string;
+    to_id: string;
+    operation: 'link' | 'unlink';
+    happened_at: Date;
+    valid_from: Date | null;
+    valid_to: Date | null;
+  }>(
+    `SELECT l.sequence::text,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
+      FROM ${s}.link_history l ${commitJoin}
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY l.sequence ASC
+      LIMIT $${values.length}`,
+    values,
+    client,
+  );
+  if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
+    throw new InvalidInput(`Bi-temporal link history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows`);
+  }
+  const combined: RawLinkHistoryRow[] = [];
+  const seenLinkSeq = new Set<string>();
+  const pushLink = (row: RawLinkHistoryRow) => {
+    const key = row.sequence.toString();
+    if (seenLinkSeq.has(key)) return;
+    seenLinkSeq.add(key);
+    combined.push(row);
+  };
+  const archive = configuredArchive();
+  if (archive) {
+    const files = (
+      await db.readQuery<{ path: string }>(
+        `SELECT path FROM ${s}.log_archives WHERE owner=$1 AND table_name='link_history' ORDER BY month`,
+        [owner],
+        client,
+      )
+    ).rows;
+    if (files.length) {
+      const knowledgeMs = asOf.knowledgeAt ? Date.parse(asOf.knowledgeAt) : undefined;
+      const archived = await archive.codec.read(
+        'link_history',
+        {
+          owner,
+          type: nav.link,
+          ...(nav.forward ? { fromType: ref.type, fromId: ref.id } : { toType: ref.type, toId: ref.id }),
+        },
+        files.map(f => join(archive.dir, f.path)),
+      );
+      for (const r of archived) {
+        if (r.projection !== model.projection) continue;
+        const happened = Date.parse(r.happened_at ?? '');
+        if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
+        if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
+        if (r.operation !== 'link' && r.operation !== 'unlink') continue;
+        pushLink({
+          sequence: BigInt(r.sequence!),
+          type: r.type!,
+          from_type: r.from_type!,
+          from_id: r.from_id!,
+          to_type: r.to_type!,
+          to_id: r.to_id!,
+          operation: r.operation,
+          happened_at: happened,
+          valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
+          valid_to: r.valid_to ? Date.parse(r.valid_to) : null,
+        });
+      }
+    }
+  }
+  for (const r of rows) {
+    pushLink({
+      sequence: BigInt(r.sequence),
+      type: r.type,
+      from_type: r.from_type,
+      from_id: r.from_id,
+      to_type: r.to_type,
+      to_id: r.to_id,
+      operation: r.operation,
+      happened_at: r.happened_at instanceof Date ? r.happened_at.getTime() : Date.parse(String(r.happened_at)),
+      valid_from: r.valid_from ? (r.valid_from instanceof Date ? r.valid_from.getTime() : Date.parse(String(r.valid_from))) : null,
+      valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
+    });
+  }
+  combined.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
+
+  const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
+  const activeTargets = new Map<string, ObjectRef>();
+  for (const row of combined) {
+    const eff = row.valid_from ?? row.happened_at;
+    if (validAtMs !== undefined && eff > validAtMs) continue;
+    if (validAtMs !== undefined && row.valid_to !== null && validAtMs >= row.valid_to) continue;
+    const targetRef: ObjectRef = {
+      type: to === 'to' ? row.to_type : row.from_type,
+      id: to === 'to' ? row.to_id : row.from_id,
+    };
+    const key = JSON.stringify([targetRef.type, targetRef.id]);
+    if (row.operation === 'link') activeTargets.set(key, targetRef);
+    else activeTargets.delete(key);
+  }
+
+  const results: ObjectData[] = [];
+  const sortedTargets = [...activeTargets.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
+  for (const target of sortedTargets) {
+    try {
+      results.push(await readObjectAsOf(graph, target, asOf));
+    } catch (error) {
+      if (error instanceof NotFound || error instanceof PermissionDenied) continue;
+      throw error;
+    }
+  }
+  return results;
+}
+
+export async function queryObjectsAsOf(
+  graph: Objects,
+  query: {
+    type: string;
+    where: Record<string, string | number | boolean | null>;
+    filter?: Predicate;
+    orderBy?: { property: string; direction: 'asc' | 'desc' }[];
+    select?: string[];
+    limit: number;
+    cursor?: string;
+    from?: { object: ObjectRef; link: string; as?: string };
+  },
+  rawAsOf: AsOf,
+): Promise<{ items: ObjectData[]; cursor?: string }> {
+  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf queries require the live Ontology');
+  const asOf = asOfSchema.parse(rawAsOf);
+  const offset = parseBitemporalCursor(query.cursor);
+  const { model, access } = graph;
+  assertBitemporalTypeAllowed(graph, query.type);
+  const contract = model.interfaces.get(query.type);
+  access.definition(model, contract ? 'interface' : 'object', query.type);
+  if (contract) {
+    if (!access.canSeeModelData(contract.classification)) return { items: [] };
+    access.observeClassification(contract.classification);
+  }
+  const types = model.concreteTypes(query.type).filter(t => t !== documentChunkType && !processLogTarget(model, t));
+  if (!types.length) return { items: [] };
+  for (const type of types) access.read(model, type);
+
+  let candidates: ObjectData[];
+  if (query.from) {
+    const followed = await followLinksAsOf(graph, query.from.object, query.from.link, query.from.as ?? query.from.object.type, asOf);
+    candidates = followed.filter(item => types.includes(item.ref.type));
+  } else {
+    const grouped = await fetchObjectHistory(graph, types, asOf);
+    const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
+    candidates = [];
+    for (const [key, rows] of grouped) {
+      const [type, id] = JSON.parse(key) as [string, string];
+      const ref: ObjectRef = { type, id };
+      const resolved = resolveObjectHistory(rows, validAtMs);
+      if (!resolved) continue;
+      const parsed = model.parseObject(ref, resolved.properties);
+      const masked = access.maskHistoricalSnapshot(model, ref.type, parsed);
+      if (!masked) continue;
+      candidates.push({ ref, revision: resolved.revision, properties: masked });
+    }
+  }
+
+  // Project into query view (Object or Interface) before filtering/sorting, matching Objects.query semantics.
+  const definitions = contract?.properties ?? model.object(query.type).properties;
+  const projected: ObjectData[] = candidates.map(object => ({
+    ...object,
+    properties: Object.fromEntries(
+      Object.keys(definitions).map(field => {
+        const local = model.propertyName(object.ref.type, query.type, field);
+        const label = contract?.properties[field]?.classification;
+        const visible = Boolean(local) && access.canSeeModelData(label);
+        if (visible) access.observeClassification(label);
+        return [field, visible ? (object.properties[local!] ?? null) : null];
+      }),
+    ),
+  }));
+
+  const regex = await regexMatches(query.filter, projected);
+  const matched = projected.filter(item => {
+    for (const [field, expected] of Object.entries(query.where)) {
+      if (canonical(item.properties[field] ?? null) !== canonical(expected)) return false;
+    }
+    if (query.filter && !matchesPredicate(query.filter, item.properties, regex)) return false;
+    return true;
+  });
+
+  matched.sort((left, right) => {
+    for (const key of query.orderBy ?? []) {
+      const diff = compareValues(nestedValue(left.properties, key.property), nestedValue(right.properties, key.property));
+      if (diff !== 0) return key.direction === 'desc' ? -diff : diff;
+    }
+    const typeCmp = JSON.stringify(left.ref.type).localeCompare(JSON.stringify(right.ref.type));
+    if (typeCmp !== 0) return typeCmp;
+    return JSON.stringify(left.ref.id).localeCompare(JSON.stringify(right.ref.id));
+  });
+
+  const page = matched.slice(offset, offset + query.limit).map(item =>
+    query.select
+      ? { ...item, properties: Object.fromEntries(query.select.map(field => [field, nestedValue(item.properties, field)])) }
+      : item,
+  );
+  const nextOffset = offset + page.length;
+  return { items: page, ...(nextOffset < matched.length ? { cursor: `bitemporal:${nextOffset}` } : {}) };
+}

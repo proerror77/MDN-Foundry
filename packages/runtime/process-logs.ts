@@ -36,7 +36,7 @@ export async function readProcessTransitions(
   const result = await db.query<ProcessTransition>(`WITH RECURSIVE ${processReleases(db, '$1')}
     SELECT h.sequence::text AS sequence,h.id AS "objectId",h.happened_at AS "recordedAt"
     FROM ${db.schema}.edit_history h JOIN process_releases r ON r.digest=h.release
-    WHERE h.owner=$2 AND h.type=$3 AND ${stateChanged('$4::text')} ${selection}`, values, client);
+    WHERE h.owner=$2 AND h.type=$3 AND h.operation<>'bitemporal_backfill' AND ${stateChanged('$4::text')} ${selection}`, values, client);
   return result.rows;
 }
 
@@ -84,7 +84,7 @@ export async function readCommittedTransitions(db: Database, model: PublishedOnt
     const { rows } = await db.query<ProcessTransition & { commit: string }>(`WITH RECURSIVE ${processReleases(db, '$1')}
       SELECT '0' AS commit,h.sequence::text AS sequence,h.id AS "objectId",h.happened_at AS "recordedAt"
       FROM ${db.schema}.edit_history h JOIN process_releases r ON r.digest=h.release
-      WHERE h.owner=$2 AND h.type=$3 AND ${stateChanged('$4::text')}
+      WHERE h.owner=$2 AND h.type=$3 AND h.operation<>'bitemporal_backfill' AND ${stateChanged('$4::text')}
         AND h.sequence>$5::bigint AND h.sequence<=(SELECT legacy_end FROM ${db.schema}.change_journal)
       ORDER BY h.sequence LIMIT $6`, [...values, sequence, limit], client);
     transitions.push(...rows);
@@ -102,7 +102,7 @@ export async function readCommittedTransitions(db: Database, model: PublishedOnt
       -- Every filter applies before that LIMIT, so a commit is never cut short by rows that do not count.
       FROM commits c CROSS JOIN LATERAL (
         SELECT h.sequence,h.id,h.happened_at FROM ${db.schema}.edit_history h
-        WHERE h.xact=c.xact AND h.xact IS NOT NULL AND h.type=$3 AND h.owner=$2
+        WHERE h.xact=c.xact AND h.xact IS NOT NULL AND h.type=$3 AND h.owner=$2 AND h.operation<>'bitemporal_backfill'
           AND h.sequence>CASE WHEN c.commit_seq>$5::bigint THEN 0 ELSE $6::bigint END AND ${stateChanged('$4::text')}
           AND h.release IN (SELECT digest FROM process_releases)
         ORDER BY h.sequence LIMIT $7
@@ -139,7 +139,7 @@ export function processLogTables(db: Database, model: PublishedOntology, owner: 
           'action',h.action,'requestId',h.request_id,'taskId',h.task_id,'source',h.source,'actor',h.actor,'release',h.release) AS properties
       FROM ${db.schema}.edit_history h JOIN process_releases r ON r.digest=h.release
       JOIN jsonb_to_recordset(${config}::jsonb) AS c(type text,"objectType" text,property text,link text) ON c."objectType"=h.type
-      WHERE h.owner=${actor} AND ${stateChanged('c.property')}
+      WHERE h.owner=${actor} AND h.operation<>'bitemporal_backfill' AND ${stateChanged('c.property')}
         ${scope ? `AND h.happened_at < ${scope.before}::timestamptz
           AND (${scope.ids}::text[] IS NULL OR h.id=ANY(${scope.ids}::text[]))` : ''}
     ), process_view_objects AS (

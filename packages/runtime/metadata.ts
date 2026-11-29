@@ -336,7 +336,10 @@ export class Metadata {
       if (await this.fingerprint(model.projection, client) !== prepared.projection_fingerprint) throw new Conflict('Prepared projection changed');
       await requireReleaseEvaluation(this.db, client, model, bindings, current ?? null, prepared.projection_fingerprint);
       await access.refresh(client);
-      if (current) await this.db.query(`UPDATE ${this.db.schema}.releases SET state='retired' WHERE digest=$1`, [current], client);
+      if (current) {
+        await this.db.query(`UPDATE ${this.db.schema}.releases SET state='retired' WHERE digest=$1`, [current], client);
+        await this.db.query(`UPDATE ${this.db.schema}.semantic_index_cursors SET state='paused', updated_at=now() WHERE ontology=$1 AND release=$2 AND state='active'`, [model.document.id, current], client);
+      }
       await this.db.query(`INSERT INTO ${this.db.schema}.ontology(id,release) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET release=excluded.release`, [model.document.id, release], client);
       await this.db.query(`UPDATE ${this.db.schema}.releases SET state='active' WHERE digest=$1`, [release], client);
     };

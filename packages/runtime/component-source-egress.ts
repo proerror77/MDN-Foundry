@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { request } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { z } from 'zod';
@@ -87,12 +88,116 @@ const restricted = networkList([
 ]);
 const globalV6 = networkList(['2000::/3']);
 const reservedMetadata = networkList(['169.254.0.0/16', '100.100.100.200/32', 'fd00:ec2::254/128']);
+const loopbackNetworks = networkList(['127.0.0.0/8', '::1/128']);
+
+function isLoopbackAddress(address: string, family: number) {
+  return loopbackNetworks.check(address, family === 4 ? 'ipv4' : 'ipv6');
+}
 
 function allowedAddress(address: string, family: number, networks?: BlockList) {
   const type = family === 4 ? 'ipv4' : 'ipv6';
   if (reservedMetadata.check(address, type)) return false;
   if (networks) return networks.check(address, type);
   return !restricted.check(address, type) && (family === 4 || globalV6.check(address, 'ipv6'));
+}
+
+export interface SafeOutboundHttpOptions {
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string;
+  allowLoopbackHttp?: boolean;
+  timeoutMs?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * DNS-pinned, redirect-denying, size-bounded outbound HTTP(S) request reusing EIGOS's public egress blocklist.
+ * Plain HTTP is strictly refused unless `allowLoopbackHttp: true` AND every resolved address is loopback.
+ */
+export async function safeOutboundHttpRequest(
+  rawUrl: string,
+  options: SafeOutboundHttpOptions = {},
+): Promise<{ status: number; contentType: string | null; body: string }> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new InvalidInput('Invalid outbound URL');
+  }
+  if (url.username || url.password || url.hash) {
+    throw new InvalidInput('Outbound URL must not contain credentials or fragment');
+  }
+  const allowLoopback = options.allowLoopbackHttp === true;
+  if (url.protocol !== 'https:' && !(allowLoopback && url.protocol === 'http:')) {
+    throw new PermissionDenied('Outbound URL must use HTTPS');
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const literal = isIP(hostname);
+  const addresses = literal
+    ? [{ address: hostname, family: literal }]
+    : await lookup(hostname, { all: true }).catch(() => {
+        throw new SourceRequestNotDispatched();
+      });
+  const combinedSignal = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 8_000)])
+    : AbortSignal.timeout(options.timeoutMs ?? 8_000);
+  if (combinedSignal.aborted) throw new SourceRequestNotDispatched();
+  if (!addresses.length) throw new PermissionDenied('Outbound URL could not be resolved');
+  for (const { address, family } of addresses) {
+    if (url.protocol === 'http:') {
+      if (!isLoopbackAddress(address, family)) {
+        throw new PermissionDenied('Plain HTTP outbound requests are restricted to loopback addresses');
+      }
+    } else if (!(allowedAddress(address, family) || (allowLoopback && isLoopbackAddress(address, family)))) {
+      throw new PermissionDenied('Outbound URL resolved outside allowed public networks');
+    }
+  }
+  const pinned = addresses[0]!;
+  const maxBytes = options.maxBytes ?? 256 * 1024;
+  const doRequest = url.protocol === 'http:' ? httpRequest : request;
+  const reply = await new Promise<{ status: number; contentType: string | null; body: string }>((resolve, reject) => {
+    const outgoing = doRequest(
+      url,
+      {
+        method: options.method ?? 'GET',
+        headers: options.headers ?? {},
+        signal: combinedSignal,
+        agent: false,
+        family: pinned.family,
+        lookup: (_hostname, _opts, callback) => callback(null, pinned.address, pinned.family),
+      },
+      response => {
+        const status = response.statusCode ?? 502;
+        if (status >= 300 && status < 400) {
+          response.resume();
+          reject(new PermissionDenied('Outbound redirects are not allowed'));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        response.on('error', reject);
+        response.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > maxBytes) {
+            response.destroy(new SourceReadFailure('Outbound response exceeds maximum allowed size'));
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        response.once('end', () => {
+          resolve({
+            status,
+            contentType: response.headers['content-type'] ?? null,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    outgoing.once('error', reject);
+    outgoing.end(options.body);
+  });
+  return reply;
 }
 
 class SourceRequestNotDispatched extends SourceReadFailure {

@@ -8,7 +8,9 @@ use std::time::Instant;
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
+use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::{avg, count, max, min, sum};
+use datafusion::functions_nested::expr_fn::array_has_any;
 use datafusion::logical_expr::{cast, lit, when, Expr, JoinType};
 use datafusion::prelude::{DataFrame, SessionContext};
 use futures_util::{future::BoxFuture, TryStreamExt};
@@ -20,11 +22,11 @@ use crate::arrow_util::{
 };
 use crate::derived::{derived_column, enrich};
 use crate::overlay::Overlay;
-use crate::predicate::predicate;
+use crate::predicate::{predicate, split_spatial_conjuncts, string_list};
 use crate::store::Snapshot;
 use crate::types::{
   column, data_type, fallback, internal, invalid, ref_key, strings_schema, DerivedSpec, Failure, Kind, MemberSpec,
-  Output, Part, Predicate, QueryRequest, SetNode, TRACKED,
+  Output, ParentFilter, Part, Predicate, QueryRequest, SetNode, TRACKED,
 };
 
 /// One row set the evaluation reads, as the reference reads it: `ids` has one `$id` column, and `enrich` says whether the
@@ -35,11 +37,12 @@ pub struct Read {
   pub enrich: bool,
 }
 
-/// One query execution context: owner, row predicates, derived columns, cached derived frames, and recorded read sets.
+/// One query execution context: owner, row predicates, derived columns, parent filters, cached derived frames, and recorded read sets.
 pub struct Ctx {
   pub owner: String,
   pub rows: HashMap<String, Predicate>,
   pub derived: HashMap<String, Vec<DerivedSpec>>,
+  pub parent_filters: HashMap<String, ParentFilter>,
   pub columns: tokio::sync::Mutex<HashMap<(String, String), DataFrame>>,
   pub reads: std::sync::Mutex<Vec<Read>>,
   /// The Scenario the query reads, with the single-valued ends of each link.
@@ -72,20 +75,33 @@ fn refs_frame(ctx: &SessionContext, refs: &[(String, String)]) -> Result<DataFra
 }
 
 /// The rows of a type the query may read: directly scoped to the owner's partition (zero cross-tenant scan),
-/// overlaid with Scenario edits if any, under the type's row predicate, without derived columns.
-pub async fn base(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<DataFrame, Failure> {
-  let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
-  let mut frame = snapshot.object_rows_for(kind, &owner.owner)?;
-  // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist.
-  if let Some((changed, staged)) = owner.scenario.as_ref().and_then(|(overlay, _)| overlay.objects.get(kind)) {
-    frame = frame
-      .join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None)
-      .map_err(internal)?
-      .union(snapshot.ctx.read_table(staged.clone()).map_err(internal)?)
-      .map_err(internal)?;
-  }
-  if let Some(rows) = owner.rows.get(kind) { frame = frame.filter(predicate(rows, kinds)?).map_err(internal)?; }
-  Ok(frame)
+/// overlaid with Scenario edits if any, under the type's row predicate and optional parent-object semi-join, without derived columns.
+pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFuture<'a, Result<DataFrame, Failure>> {
+  Box::pin(async move {
+    let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+    let mut frame = snapshot.object_rows_for(kind, &owner.owner)?;
+    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist.
+    if let Some((changed, staged)) = owner.scenario.as_ref().and_then(|(overlay, _)| overlay.objects.get(kind)) {
+      frame = frame
+        .join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None)
+        .map_err(internal)?
+        .union(snapshot.ctx.read_table(staged.clone()).map_err(internal)?)
+        .map_err(internal)?;
+    }
+    if let Some(rows) = owner.rows.get(kind) { frame = frame.filter(predicate(rows, kinds)?).map_err(internal)?; }
+    if let Some(pf) = owner.parent_filters.get(kind) {
+      let mut parents = base(snapshot, owner, &pf.parent_type).await?;
+      if let Some(p_pred) = &pf.parent_predicate {
+        let p_kinds = snapshot.kinds.get(&pf.parent_type).ok_or_else(|| invalid(format!("Type {} is not loaded", pf.parent_type)))?;
+        parents = parents.filter(predicate(p_pred, p_kinds)?).map_err(internal)?;
+      }
+      let parent_ids = parents.select(vec![column("$id").alias("$pid")]).map_err(internal)?;
+      frame = frame
+        .join_on(parent_ids, JoinType::LeftSemi, [column(&pf.key_column).eq(column("$pid"))])
+        .map_err(internal)?;
+    }
+    Ok(frame)
+  })
 }
 
 /// A link's edges directly scoped to the owner's partition (zero cross-tenant scan).
@@ -138,7 +154,36 @@ pub fn kinds_of(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<HashMap<
   Ok(kinds)
 }
 
+/// Attempts O(log N) STR R-tree candidate pre-filtering for top-level spatial predicates on an owner's partition.
+/// Only accelerates when the owner's R-tree reflects 100% of rows (no Scenario overlay and no partial delta over base)
+/// AND all indexed points share the queried CRS (so cross-CRS queries still hit the exact UDF error path).
+fn try_spatial_candidates(snapshot: &Snapshot, owner: &Ctx, kind: &str, pred: &Predicate) -> Option<Vec<String>> {
+  if owner.scenario.is_some() { return None; }
+  let owner_store = snapshot.types.get(kind)?.owners.get(&owner.owner)?;
+  if !owner_store.spatial_is_complete() { return None; }
+  match pred {
+    Predicate::WithinBBox { column, crs, min_lat, min_lng, max_lat, max_lng } => {
+      let tree = owner_store.spatial.get(column)?;
+      if !tree.all_match_crs(crs) { return None; }
+      Some(tree.candidate_ids_bbox(*min_lat, *min_lng, *max_lat, *max_lng))
+    }
+    Predicate::WithinDistanceMeters { column, crs, lat, lng, meters } => {
+      let tree = owner_store.spatial.get(column)?;
+      if !tree.all_match_crs(crs) { return None; }
+      Some(tree.candidate_ids_distance(*lat, *lng, *meters))
+    }
+    Predicate::WithinPolygon { column, crs, polygon } => {
+      let tree = owner_store.spatial.get(column)?;
+      if !tree.all_match_crs(crs) { return None; }
+      Some(tree.candidate_ids_polygon(polygon))
+    }
+    _ => None,
+  }
+}
+
 /// The readable rows of a type with its derived columns, under an optional filter.
+/// Applies non-spatial conjuncts before spatial UDFs (matching TypeScript short-circuit CRS semantics)
+/// and accelerates spatial predicates with the owner's pure-Rust STR R-tree when applicable.
 pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Option<&Predicate>) -> Result<DataFrame, Failure> {
   let mut frame = base(snapshot, owner, kind).await?;
   for (i, spec) in owner.derived.get(kind).into_iter().flatten().enumerate() {
@@ -149,7 +194,35 @@ pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Optio
       .map_err(internal)?;
     frame = frame.join(values, JoinType::Left, &["$id"], &[key.as_str()], None).map_err(internal)?;
   }
-  if let Some(p) = filter { frame = frame.filter(predicate(p, &kinds_of(snapshot, owner, kind)?)?).map_err(internal)?; }
+  if let Some(p) = filter {
+    let all_kinds = kinds_of(snapshot, owner, kind)?;
+    let (non_spatial, spatial) = split_spatial_conjuncts(p);
+    // 1. Apply non-spatial filters first so excluded rows never trigger cross-CRS UDF errors.
+    for ns in &non_spatial {
+      frame = frame.filter(predicate(ns, &all_kinds)?).map_err(internal)?;
+    }
+    // 2. If non-spatial filters exist alongside spatial predicates, materialize intermediate rows
+    //    so DataFusion cannot push spatial UDFs below non-spatial filters.
+    if !non_spatial.is_empty() && !spatial.is_empty() {
+      let schema = frame.schema().as_arrow().clone();
+      let batches = frame.collect().await.map_err(internal)?;
+      let filtered = batches.into_iter().filter(|b| b.num_rows() > 0).collect::<Vec<_>>();
+      let table = crate::arrow_util::table_of(Arc::new(schema), filtered)?;
+      frame = snapshot.ctx.read_table(table).map_err(internal)?;
+    }
+    // 3. Apply spatial filters with STR R-tree LeftSemi pre-filter followed by exact spatial UDFs.
+    for sp in &spatial {
+      if let Some(cands) = try_spatial_candidates(snapshot, owner, kind, sp) {
+        let mut b = StringBuilder::with_capacity(cands.len(), cands.iter().map(String::len).sum());
+        for id in &cands { b.append_value(id); }
+        let (cand_table, _) = strings_table(strings_schema(&["$scand"]), vec![b])?;
+        frame = frame
+          .join(snapshot.ctx.read_table(cand_table).map_err(internal)?, JoinType::LeftSemi, &["$id"], &["$scand"], None)
+          .map_err(internal)?;
+      }
+      frame = frame.filter(predicate(sp, &all_kinds)?).map_err(internal)?;
+    }
+  }
   Ok(frame)
 }
 
@@ -362,7 +435,7 @@ async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> R
 
     if !classified && !spec.track && spec.markings.is_none() {
       // Fast path: only row count is needed.
-      total = rows_frame.count().await.map_err(internal)?;
+      total = rows_frame.clone().count().await.map_err(internal)?;
     } else {
       // Single-pass projection of only the columns needed for this type's stats.
       let mut proj = Vec::new();
@@ -394,7 +467,7 @@ async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> R
         proj.push(column("$id"));
       }
 
-      let projected = rows_frame.select(proj).map_err(internal)?;
+      let projected = rows_frame.clone().select(proj).map_err(internal)?;
       let mut stream = projected.execute_stream().await.map_err(internal)?;
       while let Some(batch) = stream.try_next().await.map_err(internal)? {
         let n = batch.num_rows();
@@ -456,23 +529,164 @@ async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> R
     if spec.markings.is_some() {
       entry.insert("markings".into(), json!(markings_set.into_iter().collect::<Vec<_>>()));
     }
-    // Whether the reference reads some of these rows with their derived values, and so checks their visibility.
-    if owner.derived.contains_key(&kind) && !enriched.is_empty() {
-      if enriched.len() == frames_len {
-        // Every recorded read for this type is enriched and already sourced from `base`, so `total > 0` implies enriched > 0.
-        entry.insert("enriched".into(), json!(true));
-      } else {
-        let mut iter = enriched.into_iter();
-        let first = iter.next().ok_or_else(|| invalid("No reads"))?;
-        let any = iter
-          .try_fold(first, |acc, next| acc.union(next))
+    if !spec.classified_fields.is_empty() && snapshot.classified_fields.contains(&kind) {
+      let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+      let mut observed = BTreeSet::new();
+      let plain: HashSet<&str> = spec.classified_fields.iter().filter(|cf| cf.policy.is_none()).map(|cf| cf.name.as_str()).collect();
+      if !plain.is_empty() {
+        let pc_proj = rows_frame
+          .clone()
+          .filter(column("$present_classified").is_not_null())
+          .map_err(internal)?
+          .select(vec![column("$present_classified")])
+          .map_err(internal)?;
+        let mut pc_stream = pc_proj.execute_stream().await.map_err(internal)?;
+        let mut all_present = BTreeSet::new();
+        while let Some(batch) = pc_stream.try_next().await.map_err(internal)? {
+          let arr = batch.column(0).as_ref();
+          for row in 0..batch.num_rows() { collect_string_list_cell(arr, row, &mut all_present)?; }
+        }
+        for name in all_present {
+          if plain.contains(name.as_str()) { observed.insert(name); }
+        }
+      }
+      for cf in spec.classified_fields.iter().filter(|cf| cf.policy.is_some()) {
+        let p = cf.policy.as_ref().unwrap();
+        let has_field = coalesce(vec![array_has_any(column("$present_classified"), string_list(&[cf.name.clone()])), lit(false)]);
+        let matched = rows_frame
+          .clone()
+          .filter(predicate(p, stored_kinds)?.and(has_field))
           .map_err(internal)?
           .limit(0, Some(1))
           .map_err(internal)?
           .count()
           .await
           .map_err(internal)?;
-        if any > 0 { entry.insert("enriched".into(), json!(true)); }
+        if matched > 0 { observed.insert(cf.name.clone()); }
+      }
+      if !observed.is_empty() {
+        entry.insert("classifiedFields".into(), json!(observed.into_iter().collect::<Vec<_>>()));
+      }
+    }
+    if let Some(pf) = owner.parent_filters.get(&kind) {
+      let parent_spec = specs
+        .iter()
+        .find(|s| s.r#type == pf.parent_type)
+        .ok_or_else(|| invalid(format!("The planner did not describe {}", pf.parent_type)))?;
+      let parent_ids = rows_frame
+        .clone()
+        .select(vec![column(&pf.key_column).alias("$pid")])
+        .map_err(internal)?
+        .distinct()
+        .map_err(internal)?;
+      let parent_rows = base(snapshot, owner, &pf.parent_type)
+        .await?
+        .join_on(parent_ids, JoinType::LeftSemi, [column("$id").eq(column("$pid"))])
+        .map_err(internal)?;
+      let p_classified = snapshot.classified.contains(&pf.parent_type);
+      let p_markings_valid = parent_spec
+        .markings
+        .as_ref()
+        .map(|name| snapshot.kinds.get(&pf.parent_type).and_then(|k| k.get(name)) == Some(&Kind::Strings));
+      if p_markings_valid == Some(false) {
+        return Err(invalid(format!("{} is not a string list", parent_spec.markings.as_deref().unwrap())));
+      }
+      let mut p_proj = vec![column("$id")];
+      let (p_rank_col, p_comp_col) = if p_classified {
+        let r = p_proj.len(); p_proj.push(column("$rank"));
+        let c = p_proj.len(); p_proj.push(column("$compartments"));
+        (Some(r), Some(c))
+      } else { (None, None) };
+      let p_mark_col = if p_markings_valid == Some(true) {
+        let m = p_proj.len(); p_proj.push(column(parent_spec.markings.as_deref().unwrap()));
+        Some(m)
+      } else { None };
+      let mut p_stream = parent_rows.select(p_proj).map_err(internal)?.execute_stream().await.map_err(internal)?;
+      let (mut p_total, mut p_rank, mut p_comps, mut p_ids, mut p_over, mut p_marks) =
+        (0usize, None::<i64>, BTreeSet::new(), Vec::new(), false, BTreeSet::new());
+      while let Some(batch) = p_stream.try_next().await.map_err(internal)? {
+        let n = batch.num_rows();
+        if n == 0 { continue; }
+        p_total += n;
+        if !p_over {
+          if p_total > TRACKED { p_over = true; p_ids.clear(); p_ids.shrink_to_fit(); }
+          else {
+            let arr = batch.column(0).as_ref();
+            for row in 0..n { p_ids.push(req_str_at(arr, row)?.to_owned()); }
+          }
+        }
+        if let Some(idx) = p_rank_col {
+          let arr = batch.column(idx).as_ref();
+          for row in 0..n { if let Some(v) = i64_at(arr, row)? { p_rank = Some(p_rank.map_or(v, |m| m.max(v))); } }
+        }
+        if let Some(idx) = p_comp_col {
+          let arr = batch.column(idx).as_ref();
+          for row in 0..n { collect_string_list_cell(arr, row, &mut p_comps)?; }
+        }
+        if let Some(idx) = p_mark_col {
+          let arr = batch.column(idx).as_ref();
+          for row in 0..n { collect_string_list_cell(arr, row, &mut p_marks)?; }
+        }
+      }
+      if p_total > 0 {
+        let mut p_entry = Map::new();
+        p_entry.insert("type".into(), json!(pf.parent_type));
+        p_entry.insert("count".into(), json!(p_total));
+        if p_classified {
+          p_entry.insert("rank".into(), match p_rank { Some(r) => json!(r), None => Value::Null });
+          p_entry.insert("compartments".into(), json!(p_comps.into_iter().collect::<Vec<_>>()));
+        }
+        if p_over { p_entry.insert("overLimit".into(), json!(true)); }
+        else { p_entry.insert("ids".into(), json!(p_ids)); }
+        if parent_spec.markings.is_some() {
+          p_entry.insert("markings".into(), json!(p_marks.into_iter().collect::<Vec<_>>()));
+        }
+        entry.insert("parentRead".into(), Value::Object(p_entry));
+      }
+    }
+    // Whether the reference reads some of these rows with their derived values, and so checks their visibility.
+    if owner.derived.contains_key(&kind) && !enriched.is_empty() {
+      let guarded: Vec<&DerivedSpec> = owner
+        .derived
+        .get(&kind)
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.hidden && s.policy.is_some())
+        .collect();
+      if enriched.len() == frames_len && guarded.is_empty() {
+        entry.insert("enriched".into(), json!(true));
+      } else {
+        let mut iter = enriched.into_iter();
+        let first = iter.next().ok_or_else(|| invalid("No reads"))?;
+        let enriched_union = iter.try_fold(first, |acc, next| acc.union(next)).map_err(internal)?;
+        let any = enriched_union.clone().limit(0, Some(1)).map_err(internal)?.count().await.map_err(internal)?;
+        if any > 0 {
+          entry.insert("enriched".into(), json!(true));
+          if !guarded.is_empty() {
+            let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+            let eids = enriched_union.select(vec![column("$id").alias("$eid")]).map_err(internal)?;
+            let erows = base(snapshot, owner, &kind)
+              .await?
+              .join(eids, JoinType::LeftSemi, &["$id"], &["$eid"], None)
+              .map_err(internal)?;
+            let mut derived_seen = Vec::new();
+            for dspec in guarded {
+              let matched = erows
+                .clone()
+                .filter(predicate(dspec.policy.as_ref().unwrap(), stored_kinds)?)
+                .map_err(internal)?
+                .limit(0, Some(1))
+                .map_err(internal)?
+                .count()
+                .await
+                .map_err(internal)?;
+              if matched > 0 { derived_seen.push(dspec.column.clone()); }
+            }
+            if !derived_seen.is_empty() {
+              entry.insert("enrichedDerived".into(), json!(derived_seen));
+            }
+          }
+        }
       }
     }
     out.push(Value::Object(entry));
@@ -560,6 +774,7 @@ fn compare_query_rows(
           Kind::Number => cmp_f64(f64_at(ca, ra)?.unwrap(), f64_at(cb, rb)?.unwrap()),
           Kind::Boolean => bool_at(ca, ra)?.unwrap().cmp(&bool_at(cb, rb)?.unwrap()),
           Kind::Strings => return Err(internal("Cannot order by string list")),
+          Kind::Geopoint => return Err(internal("Cannot order by geopoint")),
         };
         if desc { base_ord.reverse() } else { base_ord }
       }
@@ -592,6 +807,7 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
     owner: request.owner.clone(),
     rows: request.rows,
     derived: request.derived,
+    parent_filters: request.parent_filters,
     columns: Default::default(),
     reads: Default::default(),
     scenario: overlay.map(|o| (o, request.scenario.map(|s| s.single).unwrap_or_default())),

@@ -21,11 +21,14 @@ import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js'
 import { processStatusSchema } from './process-automation.js';
 import {
   SemanticSearch,
+  semanticAutoIndexSchema,
   semanticConfigureSchema,
+  semanticDisableAutoIndexSchema,
   semanticIndexSchema,
   semanticSearchSchema,
   semanticStatusSchema,
 } from './semantic.js';
+import { consumerLag } from './change-feed.js';
 import {
   OntologyPackages,
   exportPackageSchema,
@@ -55,6 +58,21 @@ import {
   listSetsSchema,
 } from './object-sets.js';
 import { Indexing, indexingInputSchema } from './indexing.js';
+import {
+  InboundListeners,
+  createInboundListenerSchema,
+  inboundDeliveriesQuerySchema,
+  listInboundListenersSchema,
+  revokeInboundListenerSchema,
+  streamBatchSchema,
+} from './inbound-listeners.js';
+import {
+  DecisionLoopEngine,
+  confirmDecisionOutcomeSchema,
+  markDecisionReadySchema,
+} from './decision-loop.js';
+import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
+import { asOfSchema } from './bitemporal.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
 import { ExecutionTrace, executionTraceSchema } from './execution-trace.js';
@@ -226,6 +244,9 @@ export function ontologyServices(
     packages = new OntologyPackages(db, metadata, bindings);
   const sets = new ObjectSets(db),
     indexing = new Indexing(db, metadata),
+    inboundListeners = new InboundListeners(db, metadata, functions),
+    decisionLoop = new DecisionLoopEngine(db, functions),
+    timeSeries = new TimeSeriesSync(db),
     materializations = new Materializations(db),
     governance = new Governance(db, metadata, bindings);
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
@@ -344,6 +365,90 @@ export function ontologyServices(
     idSchema,
     true,
     async (a, input) => indexing.cancel(a, await active(), input.id),
+  );
+  register(
+    'create_inbound_listener',
+    'Register an expiring, rate-limited inbound webhook listener (HMAC-SHA256 or Bearer) authorized by ingest_listener.',
+    createInboundListenerSchema,
+    true,
+    async (a, input) => inboundListeners.create(a, await active(), input),
+  );
+  register(
+    'list_inbound_listeners',
+    'List owned inbound webhook listeners without returning secret material.',
+    listInboundListenersSchema,
+    false,
+    async (a, input) => inboundListeners.list(a, await active(), input),
+  );
+  register(
+    'revoke_inbound_listener',
+    'Revoke an owned inbound webhook listener immediately.',
+    revokeInboundListenerSchema,
+    true,
+    async (a, input) => inboundListeners.revoke(a, await active(), input),
+  );
+  register(
+    'inbound_listener_deliveries',
+    'Inspect recorded deliveries and dead-letter diagnostics for an owned inbound listener.',
+    inboundDeliveriesQuerySchema,
+    false,
+    async (a, input) => inboundListeners.deliveries(a, await active(), input),
+  );
+  register(
+    'submit_stream_batch',
+    'Push an idempotent Stream Proxy batch with automatic monotonic stream offset assignment.',
+    streamBatchSchema,
+    true,
+    async (a, input) => inboundListeners.submitStreamBatch(a, await active(), input),
+  );
+  register(
+    'mark_decision_ready',
+    'Transition a pending DecisionRecord to ready_for_review once its independent observation has arrived.',
+    markDecisionReadySchema,
+    true,
+    async (a, input) => decisionLoop.markReadyForReview(a, await active(), input),
+  );
+  register(
+    'confirm_decision_outcome',
+    'Verify an independent DecisionOutcomeObservation and record the reusable retrospective lesson on a DecisionRecord.',
+    confirmDecisionOutcomeSchema,
+    true,
+    async (a, input) => decisionLoop.confirmOutcome(a, await active(), input),
+  );
+  register(
+    'ingest_time_series',
+    'Ingest numeric, string, or geotemporal (GTSR) points into time_series_points with strict CRS enforcement.',
+    ingestTimeSeriesSchema,
+    true,
+    async (a, input) => timeSeries.ingest(a, await active(), input),
+  );
+  register(
+    'read_time_series',
+    'Read and downsample an object-referenced TimeSeriesRef or GeotemporalSeriesRef via DataFusion or PostgreSQL under current permissions.',
+    readTimeSeriesSchema,
+    false,
+    async (a, input) => {
+      const model = await active();
+      const kernels = Objects.kernels();
+      const kernel = kernels.mode !== 'off' && db.readsAsOwner(a.principal.owner)
+        ? await kernels.registry.kernelFor(db, model, false)
+        : undefined;
+      return timeSeries.read(a, model, input, kernel);
+    },
+  );
+  register(
+    'read_as_of',
+    'Reconstruct an object snapshot at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate under current permissions.',
+    z.strictObject({ object: objectRefSchema, asOf: asOfSchema }),
+    false,
+    async (a, input) => new Objects(db, await active(), a).read(input.object, input.asOf),
+  );
+  register(
+    'follow_as_of',
+    'Traverse links of an object at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate under current permissions.',
+    z.strictObject({ object: objectRefSchema, link: z.string().min(1), as: z.string().min(1).optional(), asOf: asOfSchema }),
+    false,
+    async (a, input) => new Objects(db, await active(), a).follow(input.object, input.link, input.as ?? input.object.type, undefined, input.asOf),
   );
   register(
     'materialize',
@@ -586,6 +691,31 @@ export function ontologyServices(
     semanticStatusServiceSchema,
     false,
     async (a, { scenarioId, name }) => semantic.status(a, await view(a, scenarioId), name),
+  );
+  register(
+    'semantic_enable_auto_index',
+    'Enable incremental Funnel 05.4 semantic vector maintenance for the caller’s authorized objects.',
+    semanticAutoIndexSchema,
+    true,
+    async (a, input) => semantic.enableAutoIndex(a, await active(), input),
+  );
+  register(
+    'semantic_disable_auto_index',
+    'Pause incremental Funnel 05.4 semantic vector maintenance for the caller.',
+    semanticDisableAutoIndexSchema,
+    true,
+    async (a, input) => semantic.disableAutoIndex(a, await active(), input),
+  );
+  register(
+    'change_consumer_lag',
+    'Inspect this owner’s commit-log lag across change subscriptions, observations, incremental semantic indexes and object rules.',
+    z.strictObject({}),
+    false,
+    async (a) => {
+      const model = await active();
+      a.require(model.document.id, 'view_definition', model.document.id);
+      return db.withOwner(a.principal.owner, () => consumerLag(db, a.principal.owner));
+    },
   );
   register(
     'export_package',

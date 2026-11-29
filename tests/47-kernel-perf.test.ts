@@ -413,12 +413,12 @@ test('incremental catch_up, per-owner compaction, Parquet FORMAT=2 checkpoint re
     await kernel2.stop();
     kernel2 = undefined;
 
-    // Downgrade checkpoint manifest on disk to FORMAT=1 -> kernel 3 must reject it and fall back cleanly to PG load!
+    // Downgrade checkpoint manifest on disk to an older FORMAT -> kernel 3 must reject it and fall back cleanly to PG load!
     const projDir = join(ckptDir, f.model.projection.replace(/[^a-zA-Z0-9_-]/g, '_'));
     const currentId = readFileSync(join(projDir, 'current'), 'utf8').trim();
     const manifestPath = join(projDir, currentId, 'manifest.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    assert.equal(manifest.format, 2);
+    assert.equal(manifest.format, 3);
     manifest.format = 1;
     writeFileSync(manifestPath, JSON.stringify(manifest));
 

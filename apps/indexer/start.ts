@@ -14,6 +14,7 @@ import { MachineryReviews } from '../../packages/runtime/machinery-reviews.js';
 import { Automation } from '../../packages/runtime/automation.js';
 import { dispatchAutomation } from './dispatch.js';
 import { ChangeSubscriptions } from '../../packages/runtime/change-subscriptions.js';
+import { SemanticIndexer } from '../../packages/runtime/semantic-indexer.js';
 import { Tasks } from '../../packages/runtime/tasks.js';
 
 export async function startIndexer(installation: Installation) {
@@ -27,6 +28,7 @@ export async function startIndexer(installation: Installation) {
   const automation = new Automation(db, metadata, capabilities.actions);
   const scenarios = new Scenarios(db);
   const observations = new ObservationInterests(db,metadata);
+  const semanticIndexer = new SemanticIndexer(db, metadata, capabilities.functions);
   const subscriptions = new ChangeSubscriptions(db, new Tasks(db, metadata),
     new MachineryWatchPlanner(db, metadata, new MachineryExecution(db, capabilities.actions)));
   const machinery = new MachineryReviews(db, metadata, new ScenarioEvaluations(db, capabilities.actions, capabilities.functions));
@@ -41,10 +43,18 @@ export async function startIndexer(installation: Installation) {
   }
   const dispatch = () => dispatchAutomation({
     cleanup: () => scenarios.cleanup(),
-    scans: [() => observations.scanOne(), () => automation.scanObjectRules(), () => automation.scanProcessRules(), () => subscriptions.scanOne(),
+    scans: [
+      (since) => observations.scanCommittedChanges(since),
+      () => observations.scanOne(),
+      () => automation.scanObjectRules(),
+      () => automation.scanProcessRules(),
+      (since) => subscriptions.scanOne(since),
+      (since) => semanticIndexer.scanOne(since),
       () => notifications.deliverOne(),
-      () => scenarios.syncOne(metadata)],
+      () => scenarios.syncOne(metadata),
+    ],
     run: signal => automation.runOne(signal),
+    pool: db.pool,
   }, controller.signal);
   async function reviewProcesses() {
     while (!controller.signal.aborted) {

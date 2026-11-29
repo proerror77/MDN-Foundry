@@ -333,7 +333,7 @@ export class Actions {
         if (rule.op === 'addLink') await objects.link({ type: rule.link, from: ref(rule.from), to: ref(rule.to) });
         else if(rule.op==='removeLink')await objects.unlink({type:rule.link,from:ref(rule.from),to:ref(rule.to)});
         else if(rule.op==='deleteObject')await objects.remove(objectRefSchema.parse(evaluate(rule.object,input)),Number(evaluate(rule.expectedRevision,input)));
-        else if(rule.op==='applyScenario')await new Scenarios(this.db).mergeInto(objects,String(evaluate(rule.scenario,input)),Number(evaluate(rule.expectedRevision,input)),{objects:rule.objectTypes,links:rule.linkTypes,validateAction});
+        else if(rule.op==='applyScenario')await scenarios.mergeInto(objects,String(evaluate(rule.scenario,input)),Number(evaluate(rule.expectedRevision,input)),{objects:rule.objectTypes,links:rule.linkTypes,validateAction});
         else if (rule.op === 'reviewScenario') {
           const { id, revision } = reviewTarget(rule, input), review = rule.review;
           if (review.kind === 'submit') {

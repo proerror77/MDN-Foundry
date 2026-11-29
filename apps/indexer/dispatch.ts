@@ -5,8 +5,8 @@ import type pg from 'pg';
 export interface AutomationDispatch {
   /** Removes expired Scenario state and reports whether more remains. */
   cleanup(): Promise<{ more: boolean }>;
-  /** Independent change consumers; each scan reports whether it found work. */
-  scans: readonly (() => Promise<boolean>)[];
+  /** Independent change consumers; each scan reports whether it found work and receives the latest PG commit-wake timestamp when woken by `eigos_changes`. */
+  scans: readonly ((notifiedAt?: string) => Promise<boolean>)[];
   /** Claims and executes one durable workflow run, reporting whether one was claimed. */
   run(signal: AbortSignal): Promise<boolean>;
   /** Optional PostgreSQL pool for LISTEN wakeup notifications on `eigos_automation`. */
@@ -16,8 +16,10 @@ export interface AutomationDispatch {
 export interface AutomationDispatchOptions {
   /** Number of concurrent workflow runner loops (default 1, or EIGOS_AUTOMATION_CONCURRENCY). */
   concurrency?: number;
-  /** PostgreSQL LISTEN channel name (default 'eigos_automation'). */
+  /** PostgreSQL LISTEN channel name for workflow wakes (default 'eigos_automation'). */
   channel?: string;
+  /** PostgreSQL LISTEN channel name for committed change-feed wakes (default 'eigos_changes'). */
+  changeChannel?: string;
 }
 
 function configuredConcurrency(explicit?: number): number {
@@ -30,7 +32,8 @@ function configuredConcurrency(explicit?: number): number {
 /**
  * Runs Scenario cleanup, each scan and workflow execution in separate loops, so a slow run does not delay rule
  * discovery and a slow consumer does not delay the others. Runs stay durable rows claimed with leases; a productive
- * scan or a PostgreSQL `LISTEN eigos_automation` notification wakes idle runners while polling remains as a fallback.
+ * scan or a PostgreSQL `LISTEN eigos_automation` notification wakes idle runners, and `LISTEN eigos_changes` wakes
+ * idle change consumers immediately after committed edits while polling remains as a fallback.
  * If any loop fails, the others stop after their current step and the first error is reported.
  */
 export async function dispatchAutomation(
@@ -42,44 +45,80 @@ export async function dispatchAutomation(
   const stop = new AbortController(), stopped = AbortSignal.any([signal, stop.signal]);
   const concurrency = configuredConcurrency(options.concurrency);
   const channel = options.channel ?? 'eigos_automation';
-  if (!/^[a-z0-9_]+$/.test(channel)) throw new Error('Invalid automation notification channel');
+  const changeChannel = options.changeChannel ?? 'eigos_changes';
+  if (!/^[a-z0-9_]+$/.test(channel) || !/^[a-z0-9_]+$/.test(changeChannel)) throw new Error('Invalid automation notification channel');
   let found = 0;
+  let changeSeq = 0;
+  let lastChangeAt: string | undefined;
   const waiters = new Set<() => void>();
+  const scanWaiters = new Set<() => void>();
   const wakeAll = () => {
     found++;
     for (const wake of [...waiters]) wake();
   };
-  const runnerIdle = () => new Promise<void>(resolve => {
+  const wakeScans = (payload?: string) => {
+    changeSeq++;
+    lastChangeAt = payload && !Number.isNaN(Date.parse(payload)) ? payload : new Date().toISOString();
+    for (const wake of [...scanWaiters]) wake();
+  };
+  const waitWith = (set: Set<() => void>, ms: number) => new Promise<void>(resolve => {
     if (stopped.aborted) return resolve();
     const done = () => {
       clearTimeout(timer);
       stopped.removeEventListener('abort', done);
-      waiters.delete(done);
+      set.delete(done);
       resolve();
     };
-    const timer = setTimeout(done, idleMs);
+    const timer = setTimeout(done, ms);
     stopped.addEventListener('abort', done, { once: true });
-    waiters.add(done);
+    set.add(done);
   });
+  const runnerIdle = () => waitWith(waiters, idleMs);
+  const scanIdle = () => waitWith(scanWaiters, idleMs);
   const pause = (ms: number) => delay(ms, undefined, { signal: stopped }).catch(() => {});
   let listener: pg.PoolClient | undefined;
   let listenerError = false;
-  if (parts.pool) {
-    listener = await parts.pool.connect();
-    listener.on('notification', () => wakeAll());
-    listener.on('error', () => { listenerError = true; wakeAll(); });
-    await listener.query(`LISTEN ${channel}`);
-  }
+  let reconnecting: Promise<void> | undefined;
+  const connectListener = async () => {
+    if (!parts.pool || stopped.aborted) return;
+    const prev = listener;
+    listener = undefined;
+    if (prev) {
+      await prev.query(`UNLISTEN ${channel}`).catch(() => {});
+      if (changeChannel !== channel) await prev.query(`UNLISTEN ${changeChannel}`).catch(() => {});
+      prev.release(true);
+    }
+    const client = await parts.pool.connect();
+    listenerError = false;
+    client.on('notification', msg => {
+      if (msg.channel === changeChannel) wakeScans(msg.payload);
+      else wakeAll();
+    });
+    client.on('error', () => { listenerError = true; wakeAll(); wakeScans(); });
+    await client.query(`LISTEN ${channel}`);
+    if (changeChannel !== channel) await client.query(`LISTEN ${changeChannel}`);
+    listener = client;
+  };
+  const ensureListener = () => {
+    if (!parts.pool || !listenerError || stopped.aborted || reconnecting) return;
+    reconnecting = connectListener()
+      .catch(() => { listenerError = true; })
+      .finally(() => { reconnecting = undefined; });
+  };
+  if (parts.pool) await connectListener();
   async function cleanup() {
     while (!stopped.aborted) {
+      ensureListener();
       const cleaned = await parts.cleanup();
       await pause(cleaned.more ? Math.min(1000, idleMs) : 60000);
     }
   }
-  async function scan(scanOne: () => Promise<boolean>) {
+  async function scan(scanOne: (notifiedAt?: string) => Promise<boolean>) {
     while (!stopped.aborted) {
-      if (await scanOne()) wakeAll();
-      else await pause(idleMs);
+      ensureListener();
+      const seen = changeSeq;
+      if (await scanOne(lastChangeAt)) { wakeAll(); continue; }
+      if (seen === changeSeq) await scanIdle();
     }
   }
   async function run() {
@@ -98,6 +137,7 @@ export async function dispatchAutomation(
   } finally {
     if (listener) {
       await listener.query(`UNLISTEN ${channel}`).catch(() => {});
+      if (changeChannel !== channel) await listener.query(`UNLISTEN ${changeChannel}`).catch(() => {});
       listener.release(listenerError);
     }
   }

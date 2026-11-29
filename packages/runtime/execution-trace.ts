@@ -25,6 +25,9 @@ const events = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('merge'), revision, approvalSnapshot: sha256.optional() }),
   z.strictObject({ kind: z.literal('map-place-correction'), side: z.enum(['origin', 'destination']),
     previousRelease: sha256, previousState: z.enum(['input-required', 'canceled']) }),
+  z.strictObject({ kind: z.literal('commitment-receipt'), merchantAgent: name,
+    step: z.enum(['hold', 'confirm', 'cancel', 'fulfill']), merchantRef: name,
+    termsDigest: sha256, keyId: name, issuer: name.optional(), verifiedAt: name }),
 ]);
 export type TraceEvent = z.infer<typeof events>;
 

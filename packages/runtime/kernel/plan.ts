@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
+import { documentChunkType, documentType } from '../../ontology/documents.js';
 import type { Ontology } from '../../ontology/model.js';
+import { geopointFormat, type Crs, type GeoPolygonInput } from '../../ontology/geospatial.js';
 import { processLogTarget } from '../../ontology/process-definition.js';
 import { valueKinds } from '../../ontology/property-path.js';
 import type { DerivedExpression, ObjectRef } from '../../ontology/schema.js';
@@ -11,7 +13,7 @@ import { queryFields, querySchema } from '../objects.js';
 import { predicateFields, type Predicate } from '../query-filter.js';
 import { scenarioMetadataType } from '../scenario-metadata.js';
 import type { ObjectPolicy } from '../security.js';
-import { supportsStoredPredicate } from '../stored-query.js';
+import { isNumeric, supportsStoredPredicate } from '../stored-query.js';
 
 /**
  * Semantic planning for the Ontology query kernel (route C).
@@ -32,7 +34,7 @@ import { supportsStoredPredicate } from '../stored-query.js';
  * them; the kernel path then records at least what the reference records.
  */
 
-export type KernelKind = 'string' | 'integer' | 'number' | 'boolean' | 'strings';
+export type KernelKind = 'string' | 'integer' | 'number' | 'boolean' | 'strings' | 'geopoint';
 type Scalar = string | number | boolean | null;
 export type KernelPredicate =
   | { op: 'all' | 'any'; predicates: KernelPredicate[] }
@@ -45,7 +47,11 @@ export type KernelPredicate =
   /** Every element of a string list is one of `values`; a missing list is empty. */
   | { op: 'subset'; column: string; values: string[] }
   /** A string list holds at least one of `values`. */
-  | { op: 'hasAny'; column: string; values: string[] };
+  | { op: 'hasAny'; column: string; values: string[] }
+  /** Pure-Rust spatial engine predicates in DataFusion kernel (Protocol >= 4). */
+  | { op: 'withinBBox'; column: string; crs: Crs; minLat: number; minLng: number; maxLat: number; maxLng: number }
+  | { op: 'withinDistanceMeters'; column: string; crs: Crs; lat: number; lng: number; meters: number }
+  | { op: 'withinPolygon'; column: string; crs: Crs; polygon: GeoPolygonInput };
 /** `candidates`: the filter reads derived values, so the reference reads every candidate before it filters. */
 export type KernelMove = { source: string; link: string; forward: boolean; target: string; filter?: KernelPredicate; candidates?: true };
 export type KernelSet =
@@ -68,10 +74,14 @@ export type KernelDerived =
   | { op: 'linked'; steps: KernelStep[]; aggregate: string; value?: KernelDerived };
 const bounds = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'] as const;
 /** A derived column with the numeric bounds of its property schema, which the reference validates each value against. */
-export type KernelDerivedSpec = { column: string; kind: Exclude<KernelKind, 'strings'>; expr: KernelDerived }
+export type KernelDerivedSpec = { column: string; kind: Exclude<KernelKind, 'strings'>; expr: KernelDerived; hidden?: true; policy?: KernelPredicate }
   & Partial<Record<typeof bounds[number], number>>;
-/** How the kernel reports each type the plan reads: the rows to record for policy-bound types, and markings read. */
-export type KernelMember = { type: string; track: boolean; markings?: string };
+/** A visible stored property carrying a classification label, with an optional row-dependent cell policy. */
+export type KernelClassifiedField = { name: string; policy?: KernelPredicate };
+/** Parent-object visibility semi-join for linked-security types (`BusinessDocumentChunk`, `ProcessLog`). */
+export type KernelParentFilter = { keyColumn: string; parentType: string; parentPredicate?: KernelPredicate };
+/** How the kernel reports each type the plan reads: the rows to record for policy-bound types, markings and classified fields read. */
+export type KernelMember = { type: string; track: boolean; markings?: string; classifiedFields?: KernelClassifiedField[] };
 export type KernelPlan = {
   set: KernelSet; types: Set<string>;
   /** The row predicate the kernel applies to every read of each type. */
@@ -79,12 +89,17 @@ export type KernelPlan = {
   members: Map<string, KernelMember>;
   /** The derived columns each type's reads carry. */
   derived: Record<string, KernelDerivedSpec[]>;
+  /** Parent-object semi-join filters for `BusinessDocumentChunk` and `ProcessLog`. */
+  parentFilters: Record<string, KernelParentFilter>;
+  /** Client-side metadata mapping each parent-filtered child type to its parent type and checked cell field. */
+  parentFields: Map<string, { parentType: string; field: string }>;
   /**
    * The derived properties of each type whose rows the reference reads with their derived values. The reference checks
    * their visibility for each such row it reads, so the client records the checks where the kernel read such rows.
    */
   enriched: Map<string, string[]>;
 };
+export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean };
 /** The planning state of each plan, which an aggregation over the plan extends. */
 const scopes = new WeakMap<KernelPlan, Scope>();
 
@@ -96,6 +111,7 @@ type Expression = NonNullable<ObjectPolicy['read']>;
 export function columnKind(model: Ontology, type: string, property: string): KernelKind | undefined {
   const definition = model.object(type).properties[property];
   if (!definition || definition.derived) return undefined;
+  if (definition.schema.format === geopointFormat) return 'geopoint';
   const kinds = new Set(valueKinds(definition.schema).filter(kind => kind !== 'null'));
   if (!kinds.size) return undefined;
   if ([...kinds].every(kind => kind === 'string')) return 'string';
@@ -118,7 +134,7 @@ export function loadedColumns(model: Ontology, type: string) {
 
 /** Whether a literal can equal a stored value of the kind; null matches a missing or null value of any kind. */
 const matchesKind = (kind: KernelKind, value: Scalar) => value === null || (kind === 'string' ? typeof value === 'string'
-  : kind === 'boolean' ? typeof value === 'boolean' : kind === 'strings' ? false : typeof value === 'number' && Number.isFinite(value));
+  : kind === 'boolean' ? typeof value === 'boolean' : kind === 'strings' || kind === 'geopoint' ? false : typeof value === 'number' && Number.isFinite(value));
 const constant = (value: boolean): KernelPredicate => ({ op: 'const', value });
 const conjunction = (parts: KernelPredicate[]): KernelPredicate | undefined =>
   parts.length === 0 ? undefined : parts.length === 1 ? parts[0] : { op: 'all', predicates: parts };
@@ -138,29 +154,111 @@ class Scope {
   readonly rows: Record<string, KernelPredicate> = {};
   readonly members = new Map<string, KernelMember>();
   readonly derived: Record<string, KernelDerivedSpec[]> = {};
+  readonly parentFilters: Record<string, KernelParentFilter> = {};
+  readonly parentFields = new Map<string, { parentType: string; field: string }>();
   private readonly compiling = new Set<string>();
   readonly enriched = new Map<string, string[]>();
   private readonly rules = new Map<string, RowRule>();
-  constructor(readonly model: Ontology, readonly access: Access, private readonly completePageType?: string) {}
+  readonly protocol: number;
+  private readonly hydrateClassified: boolean | Set<string>;
+  private readonly skipEnrich: boolean;
+  constructor(readonly model: Ontology, readonly access: Access, private readonly completePageType?: string, options?: PlanOptions) {
+    this.protocol = options?.protocol ?? 2;
+    this.hydrateClassified = options?.hydrateClassified ?? true;
+    this.skipEnrich = options?.skipEnrich ?? false;
+  }
+  private shouldHydrateClassified(type: string) {
+    return this.protocol >= 3 && (this.hydrateClassified === true || this.hydrateClassified instanceof Set && this.hydrateClassified.has(type));
+  }
+  private classifiedFieldsFor(type: string, rule: Extract<RowRule, { kind: 'rows' }>): KernelClassifiedField[] | undefined {
+    const fields: KernelClassifiedField[] = [];
+    for (const [name, property] of Object.entries(this.model.object(type).properties)) {
+      if (property.derived || !property.classification) continue;
+      const cell = this.access.cellVisibility(this.model, type, name);
+      if (!cell.visible) continue;
+      if (cell.policy) {
+        const policy = this.expression(type, cell.policy, rule);
+        if (!policy) return undefined;
+        fields.push({ name, policy });
+      } else {
+        fields.push({ name });
+      }
+    }
+    return fields;
+  }
   /** The row rule of a type, or undefined when only the reference can evaluate it or it has no kernel equivalent. */
   rule(type: string, hydratedProperties = false): RowRule | undefined {
     const { model, access } = this;
-    if (!model.objects.has(type) || type === scenarioMetadataType || processLogTarget(model, type)) return undefined;
-    // When a plan observes rows without hydrating all of them, the kernel cannot tell which property labels to record.
-    // A single relationship hydrates its source and every returned target through the authorized runtime reads.
-    if (!hydratedProperties && type !== this.completePageType && Object.values(model.object(type).properties).some(property => property.classification))
-      return undefined;
+    if (!model.objects.has(type) || type === scenarioMetadataType) return undefined;
+    const log = processLogTarget(model, type);
+    if (this.protocol < 3) {
+      if (log) return undefined;
+      // When a plan observes rows without hydrating all of them, the kernel cannot tell which property labels to record.
+      // A single relationship hydrates its source and every returned target through the authorized runtime reads.
+      if (!hydratedProperties && type !== this.completePageType && Object.values(model.object(type).properties).some(property => property.classification))
+        return undefined;
+    }
     let rule = this.rules.get(type);
     if (!rule) {
-      rule = access.rowRule(model, type);
-      this.rules.set(type, rule);
-      if (rule.kind === 'rows') {
-        const predicate = this.rowPredicate(type, rule);
-        if (predicate === undefined) return undefined;
+      if (this.protocol >= 3 && type === documentChunkType) {
+        const own = access.ownRowRule(model, type);
+        if (own.kind === 'deny') { this.rules.set(type, own); return own; }
+        if (own.kind !== 'rows') { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        const predicate = this.rowPredicate(type, own);
+        if (predicate === undefined) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
         if (predicate) this.rows[type] = predicate;
+        if (!access.canRead(model, documentType)) { this.rules.set(type, { kind: 'deny' }); return { kind: 'deny' }; }
+        access.read(model, documentType);
+        const docRule = this.rule(documentType, true);
+        if (!docRule) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        if (docRule.kind === 'deny') { this.rules.set(type, { kind: 'deny' }); return { kind: 'deny' }; }
+        const extracted = this.cell(documentType, 'extractedText', true);
+        if (!extracted) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        if (extracted.hidden) { this.rules.set(type, { kind: 'deny' }); return { kind: 'deny' }; }
+        this.describe(documentType, docRule, false);
+        this.parentFilters[type] = { keyColumn: 'documentId', parentType: documentType, ...(extracted.policy ? { parentPredicate: extracted.policy } : {}) };
+        this.parentFields.set(type, { parentType: documentType, field: 'extractedText' });
+        rule = own;
+        this.rules.set(type, rule);
+      } else if (this.protocol >= 3 && log) {
+        const own = access.ownRowRule(model, type);
+        if (own.kind === 'deny') { this.rules.set(type, own); return own; }
+        if (own.kind !== 'rows') { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        const predicate = this.rowPredicate(type, own);
+        if (predicate === undefined) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        if (predicate) this.rows[type] = predicate;
+        if (!access.canRead(model, log.objectType)) { this.rules.set(type, { kind: 'deny' }); return { kind: 'deny' }; }
+        access.read(model, log.objectType);
+        const parentRule = this.rule(log.objectType, true);
+        if (!parentRule) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        if (parentRule.kind === 'deny') { this.rules.set(type, { kind: 'deny' }); return { kind: 'deny' }; }
+        // Historical before/after snapshots need dynamic evaluation when the parent carries an object policy or dynamic row classification.
+        if (parentRule.kind !== 'rows' || parentRule.tracked || parentRule.policy || parentRule.markingsProperty
+          || model.object(log.objectType).classificationProperty) {
+          this.rules.set(type, { kind: 'unsupported' });
+          return undefined;
+        }
+        const parentCell = this.cell(log.objectType, log.property, true);
+        if (!parentCell) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        if (parentCell.hidden) { this.rules.set(type, { kind: 'deny' }); return { kind: 'deny' }; }
+        if (parentCell.policy) { this.rules.set(type, { kind: 'unsupported' }); return undefined; }
+        this.describe(log.objectType, parentRule, false);
+        this.parentFilters[type] = { keyColumn: 'processId', parentType: log.objectType };
+        this.parentFields.set(type, { parentType: log.objectType, field: log.property });
+        rule = own;
+        this.rules.set(type, rule);
+      } else {
+        rule = access.rowRule(model, type);
+        this.rules.set(type, rule);
+        if (rule.kind === 'rows') {
+          const predicate = this.rowPredicate(type, rule);
+          if (predicate === undefined) return undefined;
+          if (predicate) this.rows[type] = predicate;
+        }
       }
     }
     if (rule.kind === 'unsupported' || rule.kind === 'rows' && !this.compiled(type, rule)) return undefined;
+    if (rule.kind === 'rows' && !hydratedProperties && this.shouldHydrateClassified(type) && !this.classifiedFieldsFor(type, rule)) return undefined;
     return rule;
   }
   private compiled(type: string, rule: Extract<RowRule, { kind: 'rows' }>) {
@@ -179,25 +277,34 @@ class Scope {
     return rule.kind !== 'deny';
   }
   /** Tells the kernel how to report the rows it reads of a type; a type the principal may not read has none. */
-  describe(type: string, rule?: RowRule) {
-    // In a Scenario the reference records a row dependency for every row it reads, as it does for a policy-bound type.
+  describe(type: string, rule?: RowRule, includeClassified = true) {
+    // In a Scenario the reference records a row dependency for every row it reads, except immutable ProcessLog views.
     const scenario = Boolean((this.model as { scenario?: string }).scenario);
-    if (!this.members.has(type)) this.members.set(type, { type, track: rule?.kind === 'rows' && rule.tracked || scenario && rule?.kind !== 'deny',
-      markings: rule?.kind === 'rows' ? rule.markingsProperty : undefined });
+    const classifiedFields = includeClassified && this.shouldHydrateClassified(type) && rule?.kind === 'rows'
+      ? this.classifiedFieldsFor(type, rule) : undefined;
+    const existing = this.members.get(type);
+    if (!existing) {
+      const track = !processLogTarget(this.model, type) && (rule?.kind === 'rows' && rule.tracked || scenario && rule?.kind !== 'deny');
+      this.members.set(type, { type, track, markings: rule?.kind === 'rows' ? rule.markingsProperty : undefined,
+        ...(classifiedFields?.length ? { classifiedFields } : {}) });
+    } else if (includeClassified && classifiedFields?.length && !existing.classifiedFields) {
+      existing.classifiedFields = classifiedFields;
+    }
   }
   /**
    * Registers every derived property of a type whose rows the reference reads with their derived values, or returns
-   * false when one has no kernel equivalent. The reference evaluates a derived property only where it is visible, so
-   * the kernel computes only plainly visible ones.
+   * false when one has no kernel equivalent.
    */
   enrich(type: string): boolean {
+    if (this.skipEnrich) return true;
     if (this.enriched.has(type)) return true;
     const names: string[] = [];
     this.enriched.set(type, names);
     for (const [name, property] of Object.entries(this.model.object(type).properties)) {
       if (!property.derived) continue;
       const cell = this.access.cellVisibility(this.model, type, name);
-      if (!cell.visible || cell.policy || !this.derivedColumn(type, name)) return false;
+      if (this.protocol < 3 && (!cell.visible || cell.policy)) return false;
+      if (!this.derivedColumn(type, name)) return false;
       names.push(name);
     }
     return true;
@@ -260,11 +367,25 @@ class Scope {
     if (this.compiling.has(key)) return undefined;
     const definition = this.model.object(type).properties[field]!;
     const schema = definition.schema as Record<string, unknown>;
-    if (Object.keys(schema).some(name => !['type', 'description', 'title', ...bounds].includes(name))) return undefined;
     const kinds = valueKinds(schema).filter(kind => kind !== 'null');
     const kind = kinds.length === 1 && ['string', 'integer', 'boolean'].includes(kinds[0]!) ? kinds[0] as 'string' | 'integer' | 'boolean'
       : kinds.every(kind => kind === 'integer' || kind === 'number') && kinds.length ? 'number' : undefined;
     if (!kind) return undefined;
+    const cell = this.access.cellVisibility(this.model, type, field);
+    if (!cell.visible) {
+      if (this.protocol < 3) return undefined;
+      (this.derived[type] ??= []).push({ column: field, kind, hidden: true, expr: { op: 'literal', value: 0 } });
+      return kind;
+    }
+    let policy: KernelPredicate | undefined;
+    if (cell.policy) {
+      if (this.protocol < 3) return undefined;
+      const rule = this.rules.get(type);
+      if (!rule || rule.kind !== 'rows') return undefined;
+      policy = this.expression(type, cell.policy, rule);
+      if (!policy) return undefined;
+    }
+    if (Object.keys(schema).some(name => !['type', 'description', 'title', ...bounds].includes(name))) return undefined;
     const limits = bounds.filter(name => schema[name] !== undefined);
     if (limits.length && (kind !== 'integer' && kind !== 'number' || limits.some(name => typeof schema[name] !== 'number' || !Number.isFinite(schema[name]))))
       return undefined;
@@ -272,7 +393,7 @@ class Scope {
     try {
       const expr = this.derivedExpression(type, definition.derived!);
       if (!expr || kind === 'integer' && !this.integral(type, expr)) return undefined;
-      (this.derived[type] ??= []).push({ column: field, kind, expr, ...Object.fromEntries(limits.map(name => [name, schema[name]])) });
+      (this.derived[type] ??= []).push({ column: field, kind, expr, ...(policy ? { policy } : {}), ...Object.fromEntries(limits.map(name => [name, schema[name]])) });
       return kind;
     } finally { this.compiling.delete(key); }
   }
@@ -281,7 +402,10 @@ class Scope {
     switch (expr.op) {
       case 'literal': return Number.isInteger(expr.value);
       case 'field': return expr.hidden || columnKind(this.model, type, expr.column) === 'integer';
-      case 'derived': return this.derived[type]?.find(spec => spec.column === expr.column)?.kind === 'integer';
+      case 'derived': {
+        const spec = this.derived[type]?.find(item => item.column === expr.column);
+        return Boolean(spec?.hidden || spec?.kind === 'integer');
+      }
       case 'arith': return expr.kind !== 'divide' && this.integral(type, expr.left) && this.integral(type, expr.right);
       case 'linked': {
         if (expr.aggregate === 'count' || !expr.value) return true;
@@ -343,9 +467,10 @@ class Scope {
     const definition = this.model.object(type).properties[path];
     if (!definition) return undefined;
     if (definition.derived) {
-      // The reference applies the derived property's own visibility; masked derived inputs stay on the reference path.
+      // The reference applies the derived property's own visibility.
       const cell = this.access.cellVisibility(this.model, type, path);
-      if (!cell.visible || cell.policy) return undefined;
+      if (this.protocol < 3 && (!cell.visible || cell.policy)) return undefined;
+      if (this.protocol >= 3 && cell.visible && cell.policy && definition.classification && !this.enriched.has(type)) return undefined;
       const kind = this.derivedColumn(type, path);
       if (!kind || numeric && kind !== 'integer' && kind !== 'number') return undefined;
       return { op: 'derived', column: path };
@@ -385,26 +510,36 @@ function onNull(atom: KernelPredicate): boolean {
   }
 }
 
+/** Whether a view's field is visible under the Interface's property classification, optionally recording its observation. */
+function viewFieldVisible(scope: Scope, view: string, field: string, record: boolean): boolean {
+  const label = scope.model.interfaces.get(view)?.properties[field]?.classification;
+  if (!scope.access.canSeeModelData(label)) return false;
+  if (record) scope.access.observeClassification(label);
+  return true;
+}
+
 /**
  * Two-valued translation of an Ontology predicate over one concrete type, or undefined when it has no equivalent. Its
  * fields are those of `view`, the type itself or an Interface it implements.
  */
-function compilePredicate(scope: Scope, type: string, predicate: Predicate, view = type): KernelPredicate | undefined {
+function compilePredicate(scope: Scope, type: string, predicate: Predicate, view = type, record = true): KernelPredicate | undefined {
   const all = (items: Predicate[]) => {
-    const compiled = items.map(item => compilePredicate(scope, type, item, view));
+    const compiled = items.map(item => compilePredicate(scope, type, item, view, record));
     return compiled.every(Boolean) ? compiled as KernelPredicate[] : undefined;
   };
   switch (predicate.op) {
     case 'all': case 'any': { const predicates = all(predicate.predicates); return predicates && { op: predicate.op, predicates }; }
-    case 'not': { const inner = compilePredicate(scope, type, predicate.predicate, view); return inner && { op: 'not', predicate: inner }; }
+    case 'not': { const inner = compilePredicate(scope, type, predicate.predicate, view, record); return inner && { op: 'not', predicate: inner }; }
     case 'text': case 'regex': return undefined;
     default: break;
   }
+  const nullMatch = () => constant(predicate.op === 'eq' ? predicate.value === null : predicate.op === 'ne' ? predicate.value !== null
+    : predicate.op === 'in' && predicate.values.includes(null));
+  if (!viewFieldVisible(scope, view, predicate.property, record)) return nullMatch();
   const column = localField(scope.model, type, view, predicate.property);
   // A field the type does not map reads as null on every row.
-  if (column === undefined) return constant(predicate.op === 'eq' ? predicate.value === null : predicate.op === 'ne' ? predicate.value !== null
-    : predicate.op === 'in' && predicate.values.includes(null));
-  const cell = scope.cell(type, column);
+  if (column === undefined) return nullMatch();
+  const cell = scope.cell(type, column, record);
   if (!cell) return undefined;
   const kind = scope.kind(type, column)!;
   let atom: KernelPredicate;
@@ -425,6 +560,18 @@ function compilePredicate(scope: Scope, type: string, predicate: Predicate, view
       if (kind !== 'string' || typeof predicate.value !== 'string') return undefined;
       atom = { op: 'contains', column, value: predicate.value };
       break;
+    case 'withinBBox':
+      if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
+      atom = { op: 'withinBBox', column, crs: predicate.crs, minLat: predicate.minLat, minLng: predicate.minLng, maxLat: predicate.maxLat, maxLng: predicate.maxLng };
+      break;
+    case 'withinDistanceMeters':
+      if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
+      atom = { op: 'withinDistanceMeters', column, crs: predicate.crs, lat: predicate.lat, lng: predicate.lng, meters: predicate.meters };
+      break;
+    case 'withinPolygon':
+      if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
+      atom = { op: 'withinPolygon', column, crs: predicate.crs, polygon: predicate.polygon };
+      break;
   }
   if (atom.op === 'const') return atom;
   if (cell.hidden) return constant(onNull(atom));
@@ -438,40 +585,41 @@ type Query = z.output<typeof querySchema>;
 /**
  * The checks the reference makes on a set's query before it reads it: the definition and label of its type or
  * Interface, and its fields. Also whether the reference reads every candidate: a filter it cannot run in storage, or
- * one that reads a derived property of any implementing type, is applied after it reads them.
+ * one that reads a derived property of any implementing type, or a ProcessLog view, is applied after it reads them.
  */
 function prepareQuery(scope: Scope, input: Extract<SetExpression, { op: 'query' }>['query']) {
   const { model, access } = scope;
   const q = querySchema.parse({ ...input, limit: 100, cursor: undefined });
   const view = q.type, contract = model.interfaces.get(view);
-  if (q.intervalOverlap || !contract && !model.objects.has(view)) return undefined;
+  if (q.intervalOverlap || q.asOf || !contract && !model.objects.has(view)) return undefined;
   access.definition(model, contract ? 'interface' : 'object', view);
   if (contract) {
-    // The reference observes an Interface property's label on each object it projects, so labelled ones stay there.
-    if (Object.values(contract.properties).some(property => property.classification)) return undefined;
+    // Protocol < 3 leaves Interfaces with labelled properties to the reference.
+    if (scope.protocol < 3 && Object.values(contract.properties).some(property => property.classification)) return undefined;
     if (!access.canSeeModelData(contract.classification)) return { q, view, types: [] as string[], candidates: false };
     access.observeClassification(contract.classification);
   }
   for (const field of queryFields(q)) model.propertyPath(view, field);
   const types = model.concreteTypes(view);
   const fields = [...Object.keys(q.where ?? {}), ...predicateFields(q.filter as Predicate | undefined)].map(field => field.split('.')[0]!);
-  const candidates = !supportsStoredPredicate(q.filter as Predicate | undefined) || types.some(type => fields.some(field => {
-    const local = localField(model, type, view, field);
-    return local !== undefined && Boolean(model.object(type).properties[local]?.derived);
-  }));
+  const candidates = !supportsStoredPredicate(q.filter as Predicate | undefined)
+    || types.some(type => (Boolean(processLogTarget(model, type)) && Boolean(q.filter || q.orderBy?.length)) || fields.some(field => {
+      const local = localField(model, type, view, field);
+      return local !== undefined && Boolean(model.object(type).properties[local]?.derived);
+    }));
   return { q, view, types, candidates };
 }
 
 /** The query's `where` and filter over one concrete type: null for none, undefined when it has no kernel equivalent. */
-function compileFilter(scope: Scope, q: Query, view: string, type: string): KernelPredicate | null | undefined {
+function compileFilter(scope: Scope, q: Query, view: string, type: string, record = true): KernelPredicate | null | undefined {
   const parts: KernelPredicate[] = [];
   for (const [field, value] of Object.entries(q.where ?? {})) {
-    const compiled = compilePredicate(scope, type, { op: 'eq', property: field, value } as Predicate, view);
+    const compiled = compilePredicate(scope, type, { op: 'eq', property: field, value } as Predicate, view, record);
     if (!compiled) return undefined;
     parts.push(compiled);
   }
   if (q.filter) {
-    const compiled = compilePredicate(scope, type, q.filter as Predicate, view);
+    const compiled = compilePredicate(scope, type, q.filter as Predicate, view, record);
     if (!compiled) return undefined;
     parts.push(compiled);
   }
@@ -479,15 +627,75 @@ function compileFilter(scope: Scope, q: Query, view: string, type: string): Kern
 }
 
 /**
+ * Whether `ObjectSets` can run this set through its PostgreSQL stored pushdowns (`readStoredSet` / `aggregateStored`),
+ * which do not mask intermediate or unreferenced properties. Mirrors `ObjectSets.storedPlan` and `Objects.storedSetSelection`.
+ */
+export function storedPushdown(model: Ontology, access: Access, set: SetExpression,
+  agg?: Pick<AggregateInput, 'view' | 'groupBy' | 'metrics'>): { targetType: string; readStored: boolean; aggregateStored: boolean } | undefined {
+  let node = set;
+  let path: Extract<SetExpression, { op: 'traverse' }>['path'] = [];
+  for (let depth = 0; depth <= 16; depth++) {
+    if (node.op === 'query') break;
+    if (node.op === 'traverse') {
+      if (node.frontierLimit !== undefined || node.path.length + path.length > 8) return undefined;
+      path = [...node.path, ...path];
+      node = node.set;
+    } else return undefined;
+  }
+  if (node.op !== 'query') return undefined;
+  try {
+    const args = querySchema.parse({ ...node.query, limit: 100, cursor: undefined });
+    const start = args.type;
+    const eligible = (type: string) => model.objects.has(type) && access.canRead(model, type)
+      && type !== scenarioMetadataType && !processLogTarget(model, type) && !access.hasObjectPolicy(model, type);
+    if (args.orderBy || !eligible(start) || !supportsStoredPredicate(args.filter)) return undefined;
+    if (args.from) {
+      const nav = model.navigation(args.from.object.type, args.from.link, args.from.as);
+      if (!access.canSeeModelData(model.links.get(nav.link)?.classification) || nav.target !== start) return undefined;
+    }
+    let targetType = start;
+    for (const step of path) {
+      const nav = model.navigation(targetType, step.link, step.as);
+      if (!eligible(nav.target) || !access.canDefine(model, 'link', nav.link)
+        || !access.canSeeModelData(model.links.get(nav.link)?.classification)
+        || step.as && !access.canDefine(model, 'interface', step.as)) return undefined;
+      targetType = nav.target;
+    }
+    const mayUseStored = (view: string, types: string[], fields: string[]) =>
+      types.every(type => type !== scenarioMetadataType && !processLogTarget(model, type) && fields.every(field => {
+        const [root, ...nested] = field.split('.');
+        if (nested.some(part => /^0[0-9]+$|^[0-9]{10,}$/.test(part))) return false;
+        const local = model.propertyName(type, view, root!);
+        return !local || !model.object(type).properties[local]?.derived;
+      }));
+    if (!mayUseStored(start, [start], queryFields(args))) return undefined;
+    for (const field of queryFields(args)) model.propertyPath(start, field);
+    const readStored = path.length > 0 && !Object.values(model.object(targetType).properties).some(property => property.derived);
+    let aggregateStored = false;
+    if (agg) {
+      const outputView = agg.view ?? targetType;
+      const metricEntries = Object.entries(agg.metrics);
+      const groupFields = [...agg.groupBy, ...metricEntries.flatMap(([, metric]) => metric.property ? [metric.property] : [])];
+      if (model.implements(targetType, outputView) && mayUseStored(outputView, [targetType], groupFields)) {
+        for (const field of groupFields) model.propertyPath(outputView, field);
+        aggregateStored = !metricEntries.some(([, metric]) => metric.op !== 'count' && !isNumeric(model.propertyPath(outputView, metric.property)));
+      }
+    }
+    return { targetType, readStored, aggregateStored };
+  } catch { return undefined; }
+}
+
+/**
  * Compiles an Object Set expression for the kernel. `graph` reads the source object of a relationship query, as the
  * reference does before it reads the relationship.
  */
-export async function compileSet(model: Ontology, access: Access, graph: Objects, expression: SetExpression, completePageType?: string): Promise<KernelPlan | undefined> {
-  const scope = new Scope(model, access, completePageType);
+export async function compileSet(model: Ontology, access: Access, graph: Objects, expression: SetExpression, completePageType?: string, options?: PlanOptions): Promise<KernelPlan | undefined> {
+  const scope = new Scope(model, access, completePageType, options);
   try {
     const compiled = await compile(scope, graph, expression, 0);
     if (!compiled) return undefined;
-    const plan = { ...compiled, rows: scope.rows, members: scope.members, derived: scope.derived, enriched: scope.enriched };
+    const plan: KernelPlan = { ...compiled, rows: scope.rows, members: scope.members, derived: scope.derived,
+      parentFilters: scope.parentFilters, parentFields: scope.parentFields, enriched: scope.enriched };
     scopes.set(plan, scope);
     return plan;
   } catch (error) {
@@ -503,8 +711,8 @@ export async function compileSet(model: Ontology, access: Access, graph: Objects
  * target type, the Link and its label; a Link label beyond the clearance has no targets. The kernel computes only the
  * targets, under the target type's row rule.
  */
-export async function compileFollow(model: Ontology, access: Access, graph: Objects, ref: ObjectRef, link: string, view: string): Promise<KernelPlan | undefined> {
-  const scope = new Scope(model, access);
+export async function compileFollow(model: Ontology, access: Access, graph: Objects, ref: ObjectRef, link: string, view: string, protocol = 2): Promise<KernelPlan | undefined> {
+  const scope = new Scope(model, access, undefined, { protocol, hydrateClassified: true });
   try {
     if (view !== ref.type) access.definition(model, 'interface', view);
     const navigation = model.navigation(ref.type, link, view);
@@ -525,7 +733,8 @@ export async function compileFollow(model: Ontology, access: Access, graph: Obje
           steps: [[{ source: ref.type, link: navigation.link, forward: navigation.forward, target }]] }, types: new Set([target]) };
       }
     }
-    const plan = { ...compiled, rows: scope.rows, members: scope.members, derived: scope.derived, enriched: scope.enriched };
+    const plan: KernelPlan = { ...compiled, rows: scope.rows, members: scope.members, derived: scope.derived,
+      parentFilters: scope.parentFilters, parentFields: scope.parentFields, enriched: scope.enriched };
     scopes.set(plan, scope);
     return plan;
   } catch (error) {
@@ -554,7 +763,7 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
           const readable = scope.readable(type);
           if (readable === undefined) return undefined;
           if (!readable) continue;
-          const filter = compileFilter(scope, q, view, type);
+          const filter = compileFilter(scope, q, view, type, !candidates);
           if (filter === undefined || !scope.enrich(type)) return undefined;
           scans.push({ op: 'scan', type, ...(filter ? { filter } : {}), ...flag });
           members.add(type);
@@ -578,7 +787,7 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
       const readable = scope.readable(target);
       if (readable === undefined) return undefined;
       if (!readable) return empty();
-      const filter = compileFilter(scope, q, view, target);
+      const filter = compileFilter(scope, q, view, target, !candidates);
       if (filter === undefined || !scope.enrich(target)) return undefined;
       return {
         set: { op: 'traverse', set: { op: 'refs', refs: [q.from.object], enrich: false },
@@ -665,13 +874,15 @@ const mergeKinds = (known: FieldKind | undefined, kind: FieldKind): FieldKind | 
  * Aggregation over a set's members, in `view` or in their own types, or undefined. Each member type contributes its
  * fields read through the view: an Interface maps them to the type's own properties, which may be stored or derived.
  */
-export function compileAggregate(model: Ontology, access: Access, plan: KernelPlan, input: Pick<AggregateInput, 'view' | 'groupBy' | 'metrics'>) {
+export function compileAggregate(model: Ontology, access: Access, plan: KernelPlan, input: Pick<AggregateInput, 'view' | 'groupBy' | 'metrics'>,
+  options?: { recordFields?: boolean }) {
   const scope = scopes.get(plan);
   if (!scope || scope.model !== model || scope.access !== access || !plan.types.size) return undefined;
+  const recordFields = options?.recordFields ?? true;
   try {
     const fields = [...new Set([...input.groupBy, ...Object.values(input.metrics).flatMap(metric => metric.property ? [metric.property] : [])])];
     const view = input.view, contract = view ? model.interfaces.get(view) : undefined;
-    if (contract && Object.values(contract.properties).some(property => property.classification)) return undefined;
+    if (scope.protocol < 3 && contract && Object.values(contract.properties).some(property => property.classification)) return undefined;
     // As the reference: a view's fields are its own; without one, each member type must have every field.
     for (const type of view ? [view] : plan.types) for (const field of fields) model.propertyPath(type, field);
     const kinds: Record<string, FieldKind> = {};
@@ -681,9 +892,10 @@ export function compileAggregate(model: Ontology, access: Access, plan: KernelPl
       const partFields: KernelAggregatePart['fields'] = [];
       for (const field of fields) {
         if (field.includes('.')) return undefined;
+        if (view && !viewFieldVisible(scope, view, field, recordFields)) { partFields.push({ name: field }); continue; }
         const column = view ? localField(model, type, view, field) : field;
         if (column === undefined) { partFields.push({ name: field }); continue; }
-        const cell = scope.cell(type, column), kind = scope.kind(type, column);
+        const cell = scope.cell(type, column, recordFields), kind = scope.kind(type, column);
         if (!cell || !kind || kind === 'strings') return undefined;
         const merged = mergeKinds(kinds[field], kind);
         if (!merged) return undefined;
@@ -726,6 +938,7 @@ export function compileQueryOrder(model: Ontology, access: Access, plan: KernelP
       const partFields: KernelAggregatePart['fields'] = [];
       for (const field of fields) {
         if (field.includes('.')) return undefined;
+        if (!viewFieldVisible(scope, view, field, recordSortFields)) { partFields.push({ name: field }); continue; }
         const column = localField(model, type, view, field);
         if (column === undefined) { partFields.push({ name: field }); continue; }
         const cell = scope.cell(type, column, recordSortFields), kind = scope.kind(type, column);

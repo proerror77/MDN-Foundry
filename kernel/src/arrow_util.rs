@@ -15,6 +15,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::datasource::MemTable;
 use serde_json::{Map, Number, Value};
 
+use crate::spatial::encode_geopoint;
 use crate::types::{internal, partitions, ref_key, Failure, Kind, TypeDef};
 
 /// Spreads batches over the given number of partitions so scans run in parallel without empty-partition overhead.
@@ -56,6 +57,7 @@ enum ValueBuilder {
   Number(Float64Builder),
   Boolean(BooleanBuilder),
   Strings(ListBuilder<StringBuilder>),
+  Geopoint(StringBuilder),
 }
 
 /// Conservative lower-bound overhead (bytes) for an active per-owner builder before flushing to a RecordBatch.
@@ -68,6 +70,7 @@ pub struct ObjectBuilder {
   key: StringBuilder,
   values: Vec<ValueBuilder>,
   label: Option<(Int64Builder, ListBuilder<StringBuilder>)>,
+  present_classified: Option<ListBuilder<StringBuilder>>,
   pub len: usize,
   pub estimated_bytes: usize,
 }
@@ -80,12 +83,14 @@ impl ObjectBuilder {
       Kind::Number => ValueBuilder::Number(Float64Builder::new()),
       Kind::Boolean => ValueBuilder::Boolean(BooleanBuilder::new()),
       Kind::Strings => ValueBuilder::Strings(ListBuilder::new(StringBuilder::new())),
+      Kind::Geopoint => ValueBuilder::Geopoint(StringBuilder::new()),
     }).collect();
     Self {
       id: StringBuilder::new(),
       key: StringBuilder::new(),
       values,
       label: def.classification.is_some().then(|| (Int64Builder::new(), ListBuilder::new(StringBuilder::new()))),
+      present_classified: (!def.classified_fields.is_empty()).then(|| ListBuilder::new(StringBuilder::new())),
       len: 0,
       estimated_bytes: 0,
     }
@@ -132,6 +137,11 @@ impl ObjectBuilder {
             None => b.append(false),
           }
         }
+        ValueBuilder::Geopoint(b) => {
+          let encoded = value.and_then(encode_geopoint);
+          row_bytes = row_bytes.saturating_add(4).saturating_add(encoded.as_ref().map_or(0, String::len));
+          b.append_option(encoded.as_deref());
+        }
       }
     }
     if let (Some((rank, compartments)), Some(name)) = (self.label.as_mut(), def.classification.as_deref()) {
@@ -152,6 +162,16 @@ impl ObjectBuilder {
         None => compartments.append(false),
       }
     }
+    if let Some(pc) = self.present_classified.as_mut() {
+      row_bytes = row_bytes.saturating_add(4);
+      for field in &def.classified_fields {
+        if properties.get(field).is_some_and(|v| !v.is_null()) {
+          row_bytes = row_bytes.saturating_add(4).saturating_add(field.len());
+          pc.values().append_value(field);
+        }
+      }
+      pc.append(true);
+    }
     self.len += 1;
     self.estimated_bytes = self.estimated_bytes.saturating_add(row_bytes);
     row_bytes
@@ -166,11 +186,15 @@ impl ObjectBuilder {
         ValueBuilder::Number(b) => Arc::new(b.finish()),
         ValueBuilder::Boolean(b) => Arc::new(b.finish()),
         ValueBuilder::Strings(b) => Arc::new(b.finish()),
+        ValueBuilder::Geopoint(b) => Arc::new(b.finish()),
       });
     }
     if let Some((rank, compartments)) = self.label.as_mut() {
       arrays.push(Arc::new(rank.finish()));
       arrays.push(Arc::new(compartments.finish()));
+    }
+    if let Some(pc) = self.present_classified.as_mut() {
+      arrays.push(Arc::new(pc.finish()));
     }
     RecordBatch::try_new(schema, arrays).map_err(internal)
   }
@@ -283,6 +307,7 @@ pub fn append_order_digest(buf: &mut String, array: &dyn Array, row: usize, kind
       if let Some(b) = bool_at(array, row)? { buf.push_str(if b { "true" } else { "false" }); }
     }
     Kind::Strings => return Err(internal("Cannot digest string list as order key")),
+    Kind::Geopoint => return Err(internal("Cannot digest geopoint as order key")),
   }
   Ok(())
 }

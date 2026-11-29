@@ -43,11 +43,27 @@ pub fn derived_column<'a>(
       .find(|s| s.column == name)
       .ok_or_else(|| invalid(format!("Derived column {name} of {kind} is not defined")))?;
     let mut frame = base(snapshot, owner, kind).await?;
-    let mut joined = 0usize;
-    let (value, failed) = derived_expr(snapshot, owner, kind, &spec.expr, &mut frame, &mut joined).await?;
-    let (typed, rejected) = typed_value(spec, value)?;
+    let null_value = || ScalarValue::try_from(&data_type(spec.kind)).map(lit).map_err(internal);
+    let (typed, err) = if spec.hidden {
+      (null_value()?, lit(false))
+    } else {
+      let mut joined = 0usize;
+      let (value, failed) = derived_expr(snapshot, owner, kind, &spec.expr, &mut frame, &mut joined).await?;
+      let (typed, rejected) = typed_value(spec, value)?;
+      let raw_err = failed.or(rejected);
+      if let Some(cell_policy) = &spec.policy {
+        let stored_kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+        let allowed = predicate(cell_policy, stored_kinds)?;
+        (
+          when(allowed.clone(), typed).otherwise(null_value()?).map_err(internal)?,
+          flag(allowed).and(raw_err),
+        )
+      } else {
+        (typed, raw_err)
+      }
+    };
     let computed = frame
-      .select(vec![column("$id").alias("$did"), typed.alias("$value"), failed.or(rejected).alias("$err")])
+      .select(vec![column("$id").alias("$did"), typed.alias("$value"), err.alias("$err")])
       .map_err(internal)?
       .cache()
       .await
@@ -267,13 +283,27 @@ pub async fn enrich(snapshot: &Snapshot, owner: &Ctx) -> Result<(), Failure> {
     .map(|read| (read.kind.clone(), read.ids.clone()))
     .collect();
   for (kind, ids) in enriched {
-    let wanted = ids.clone().select(vec![column("$id").alias("$rid")]).map_err(internal)?;
+    let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
     for spec in owner.derived.get(&kind).into_iter().flatten() {
+      if spec.hidden { continue; }
+      let active_ids = match &spec.policy {
+        Some(cell_policy) => {
+          let permitted = base(snapshot, owner, &kind)
+            .await?
+            .filter(predicate(cell_policy, stored_kinds)?)
+            .map_err(internal)?
+            .select(vec![column("$id").alias("$pid")])
+            .map_err(internal)?;
+          ids.clone().join(permitted, JoinType::LeftSemi, &["$id"], &["$pid"], None).map_err(internal)?
+        }
+        None => ids.clone(),
+      };
+      let wanted = active_ids.clone().select(vec![column("$id").alias("$rid")]).map_err(internal)?;
       let failed = derived_column(snapshot, owner, &kind, &spec.column)
         .await?
         .filter(column("$err"))
         .map_err(internal)?
-        .join(wanted.clone(), JoinType::LeftSemi, &["$did"], &["$rid"], None)
+        .join(wanted, JoinType::LeftSemi, &["$did"], &["$rid"], None)
         .map_err(internal)?
         .limit(0, Some(1))
         .map_err(internal)?
@@ -281,7 +311,7 @@ pub async fn enrich(snapshot: &Snapshot, owner: &Ctx) -> Result<(), Failure> {
         .await
         .map_err(internal)?;
       if failed > 0 { return Err(fallback(&format!("the reference fails to evaluate {kind}.{}", spec.column))); }
-      expression_reads(snapshot, owner, &kind, &spec.expr, ids.clone()).await?;
+      expression_reads(snapshot, owner, &kind, &spec.expr, active_ids).await?;
     }
   }
   Ok(())
@@ -306,7 +336,21 @@ fn expression_reads<'a>(
           .flatten()
           .find(|s| &s.column == name)
           .ok_or_else(|| invalid(format!("Derived column {name} is not defined")))?;
-        expression_reads(snapshot, owner, kind, &spec.expr, ids).await
+        if spec.hidden { return Ok(()); }
+        let active_ids = match &spec.policy {
+          Some(cell_policy) => {
+            let stored_kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+            let permitted = base(snapshot, owner, kind)
+              .await?
+              .filter(predicate(cell_policy, stored_kinds)?)
+              .map_err(internal)?
+              .select(vec![column("$id").alias("$pid")])
+              .map_err(internal)?;
+            ids.join(permitted, JoinType::LeftSemi, &["$id"], &["$pid"], None).map_err(internal)?
+          }
+          None => ids,
+        };
+        expression_reads(snapshot, owner, kind, &spec.expr, active_ids).await
       }
       Derived::Arith { left, right, .. } => {
         expression_reads(snapshot, owner, kind, left, ids.clone()).await?;

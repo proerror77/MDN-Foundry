@@ -37,9 +37,12 @@ flowchart LR
 
 SDK 版本、业务定义摘要和安装的活动发布分别记录。同一业务类型包可连接两个兼容安装，不假设两者共享 release 或 projection ID。部署更新保留新旧定义兼容检查及独立的用户授权。跨 PA 通信只传递已授权请求和答复，接收方在自己的环境判断是否承接；真实第三方 PA 的跨环境往返属于单独的业务验收。
 
-## 规模化与可观测性
+## 规模化、可观测性与动态感知演进
 
-[规模化设计](scaling.md) 给出按瓶颈选择在线分区、跨服务补偿、事件风暴处理、供应商治理和 Agent 分层的方法，以及每项的恢复与验收条件。隔离范围以安装、Ontology、owner 和发布版本为准。核心运行时底座模块包括：
+- [规模化设计](scaling.md) 给出按瓶颈选择在线分区、跨服务补偿、事件风暴处理、供应商治理和 Agent 分层的方法，以及每项的恢复与验收条件。隔离范围以安装、Ontology、owner 和发布版本为准。
+- [动态感知本体架构蓝图（P1–P5）](dynamic-perception-ontology.md) 定义从 `0.4.0` 起对标 Palantir 动态感知本体的五根平台支柱（入站实时推送、Funnel 05.4 中枢统一与增量语义索引、通用决策闭环、Rust DataFusion 时空与双时态引擎、查询内核覆盖收尾与多方网络协议）。
+
+核心运行时底座模块包括：
 
 - **可观测性（`packages/core/metrics.ts` 与 `packages/core/operation-timing.ts`）**：零依赖 Prometheus `0.0.4` 指标注册表与 OTel 风格 `SpanRecorder` 钩子，严格白名单标签与基数上限（不暴露 `owner`、`objectKey` 或关联 ID）；`timeOperation` 与 `recordOperationEvent` 自动汇聚耗时、DB 剖面、`access_cache_hit/miss`、`read_replica_fallback`、`kernel_fallback`、`hot_edit_batch`、`commit_fallback`、`object_lock_wait` 与供应商韧性事件。
 - **在线哈希分区（`packages/runtime/online-partition.ts`）**：提供影子分区建表、同事务变更捕获、一致性快照分页回填、增量重放、逐块指纹对账、有界 `lock_timeout` 切换与反向回滚的完整原语。

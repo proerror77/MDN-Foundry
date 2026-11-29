@@ -12,11 +12,12 @@ use futures_util::{pin_mut, TryStreamExt};
 use serde_json::Value;
 use tokio_postgres::IsolationLevel;
 
-use crate::arrow_util::{empty_table, strings_table, table_of, ObjectBuilder, BUILDER_BASE_OVERHEAD};
+use crate::arrow_util::{empty_table, req_str_at, str_at, strings_table, table_of, ObjectBuilder, BUILDER_BASE_OVERHEAD};
 use crate::pg::{PgOpError, PgPool};
+use crate::spatial::{decode_geopoint, encode_geopoint, SpatialPoint, SpatialTree};
 use crate::types::{
   edge_schema, internal, invalid, object_schema, over_budget, partitions, quote, strings_schema, Failure, Kind,
-  LoadRequest, TypeDef, BATCH,
+  LoadRequest, ProcessLogDef, TypeDef, BATCH,
 };
 
 /// Estimated heap overhead per `changed` entry (BTreeMap node + key + optional JSON value).
@@ -36,6 +37,46 @@ pub fn max_bytes() -> Option<usize> {
     .filter(|&v| v > 0)
 }
 
+/// Builds per-column pure-Rust STR R-trees from one owner's Arrow batches for any `Kind::Geopoint` column.
+pub fn build_spatial_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Result<HashMap<String, Arc<SpatialTree>>, Failure> {
+  let geo_cols: Vec<&str> = def.columns.iter().filter(|c| c.kind == Kind::Geopoint).map(|c| c.name.as_str()).collect();
+  if geo_cols.is_empty() { return Ok(HashMap::new()); }
+  let mut by_col: HashMap<&str, Vec<SpatialPoint>> = geo_cols.iter().map(|&c| (c, Vec::new())).collect();
+  for batch in batches {
+    if batch.num_rows() == 0 { continue; }
+    let schema = batch.schema();
+    let id_col = batch.column(schema.index_of("$id").map_err(internal)?).as_ref();
+    for &col_name in &geo_cols {
+      let Ok(col_idx) = schema.index_of(col_name) else { continue };
+      let col = batch.column(col_idx).as_ref();
+      let pts = by_col.get_mut(col_name).unwrap();
+      for row in 0..batch.num_rows() {
+        let Some(raw) = str_at(col, row)? else { continue };
+        let Some((crs, lat, lng)) = decode_geopoint(raw) else { continue };
+        pts.push(SpatialPoint { id: req_str_at(id_col, row)?.to_owned(), lat, lng, crs: crs.to_owned() });
+      }
+    }
+  }
+  Ok(by_col.into_iter().map(|(c, pts)| (c.to_owned(), Arc::new(SpatialTree::build(pts)))).collect())
+}
+
+fn build_spatial_from_changed(def: &TypeDef, changed: &BTreeMap<String, Option<Value>>) -> HashMap<String, Arc<SpatialTree>> {
+  let geo_cols: Vec<&str> = def.columns.iter().filter(|c| c.kind == Kind::Geopoint).map(|c| c.name.as_str()).collect();
+  if geo_cols.is_empty() { return HashMap::new(); }
+  let mut by_col: HashMap<&str, Vec<SpatialPoint>> = geo_cols.iter().map(|&c| (c, Vec::new())).collect();
+  for (id, row) in changed {
+    let Some(props) = row else { continue };
+    for &col_name in &geo_cols {
+      if let Some(raw) = props.get(col_name).and_then(encode_geopoint) {
+        if let Some((crs, lat, lng)) = decode_geopoint(&raw) {
+          by_col.get_mut(col_name).unwrap().push(SpatialPoint { id: id.clone(), lat, lng, crs: crs.to_owned() });
+        }
+      }
+    }
+  }
+  by_col.into_iter().map(|(c, pts)| (c.to_owned(), Arc::new(SpatialTree::build(pts)))).collect()
+}
+
 /// One owner's rows of one object type: base batches plus incremental changes since last load/compaction.
 #[derive(Clone)]
 pub struct OwnerTypeStore {
@@ -47,20 +88,34 @@ pub struct OwnerTypeStore {
   /// The changed keys (`$cid`) and the changed rows that currently exist; `None` while `changed` is empty.
   pub overlay: Option<(Arc<MemTable>, Arc<MemTable>)>,
   pub overlay_bytes: usize,
+  /// Pure-Rust STR R-tree spatial index per `Kind::Geopoint` column (exact when `changed` is empty or `base_rows == 0`).
+  pub spatial: HashMap<String, Arc<SpatialTree>>,
 }
 
 impl OwnerTypeStore {
   pub fn empty(empty_base: Arc<MemTable>) -> Self {
-    Self { base: empty_base, base_rows: 0, base_bytes: 0, changed: Arc::default(), overlay: None, overlay_bytes: 0 }
+    Self {
+      base: empty_base,
+      base_rows: 0,
+      base_bytes: 0,
+      changed: Arc::default(),
+      overlay: None,
+      overlay_bytes: 0,
+      spatial: HashMap::new(),
+    }
   }
 
   pub fn bytes(&self) -> usize { self.base_bytes.saturating_add(self.overlay_bytes) }
+
+  /// Whether `self.spatial` reflects 100% of this owner's current rows (no uncompacted overlay over non-empty base).
+  pub fn spatial_is_complete(&self) -> bool { self.changed.is_empty() || self.base_rows == 0 }
 
   /// Rebuilds ONLY this owner's overlay tables from its `changed` delta map.
   pub fn refresh(&mut self, def: &TypeDef, schema: &SchemaRef, ranks: &HashMap<String, i64>) -> Result<(), Failure> {
     if self.changed.is_empty() {
       self.overlay = None;
       self.overlay_bytes = 0;
+      if self.base_rows == 0 { self.spatial.clear(); }
       return Ok(());
     }
     let mut ids = StringBuilder::new();
@@ -77,6 +132,9 @@ impl OwnerTypeStore {
     self.overlay_bytes = keys_bytes
       .saturating_add(live_bytes)
       .saturating_add(self.changed.len().saturating_mul(CHANGED_ENTRY_OVERHEAD));
+    if self.base_rows == 0 {
+      self.spatial = build_spatial_from_changed(def, &self.changed);
+    }
     Ok(())
   }
 }
@@ -152,7 +210,9 @@ pub struct Snapshot {
   pub request: Arc<LoadRequest>,
   pub kinds: HashMap<String, HashMap<String, Kind>>,
   pub classified: HashSet<String>,
+  pub classified_fields: HashSet<String>,
   pub links: Vec<String>,
+  pub process_logs: Vec<(ProcessLogDef, HashSet<String>)>,
   pub types: HashMap<String, Arc<TypeStore>>,
   pub edges: HashMap<String, Arc<LinkStore>>,
   /// The last commit applied for each owner: the rows reflect it and every earlier commit of that owner.
@@ -246,6 +306,7 @@ pub async fn compact_type_owner(snapshot: &mut Snapshot, kind: &str, owner: &str
 
   let old_bytes = owner_store.bytes();
   let old_rows = owner_store.base_rows;
+  let def = store.def.clone();
   let schema = store.schema.clone();
   let batches: Vec<RecordBatch> = snapshot
     .object_rows_for(kind, owner)?
@@ -257,6 +318,7 @@ pub async fn compact_type_owner(snapshot: &mut Snapshot, kind: &str, owner: &str
     .collect();
   let new_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
   let new_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+  let spatial = build_spatial_from_batches(&def, &batches)?;
 
   let store_mut = Arc::make_mut(snapshot.types.get_mut(kind).unwrap());
   if new_rows == 0 {
@@ -269,6 +331,7 @@ pub async fn compact_type_owner(snapshot: &mut Snapshot, kind: &str, owner: &str
     entry.changed = Arc::default();
     entry.overlay = None;
     entry.overlay_bytes = 0;
+    entry.spatial = spatial;
   }
   snapshot.objects = snapshot.objects.saturating_sub(old_rows).saturating_add(new_rows);
   snapshot.bytes = snapshot.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
@@ -400,6 +463,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
         batches.push(batch);
       }
       if base_rows > 0 {
+        let spatial = build_spatial_from_batches(self.def, &batches)?;
         owner_stores.insert(owner, OwnerTypeStore {
           base: table_of(self.schema.clone(), batches)?,
           base_rows,
@@ -407,6 +471,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
           changed: Arc::default(),
           overlay: None,
           overlay_bytes: 0,
+          spatial,
         });
       }
     }
@@ -529,6 +594,63 @@ impl LinkLoadAccumulator {
   }
 }
 
+/// Resolves the lineage of ancestor releases for a ProcessLog release digest.
+pub async fn ancestor_releases_tx(
+  tx: &tokio_postgres::Transaction<'_>,
+  schema: &str,
+  release: &str,
+) -> Result<HashSet<String>, tokio_postgres::Error> {
+  let sql = format!(
+    "WITH RECURSIVE process_releases AS (
+       SELECT digest, prepared_from FROM {schema}.releases WHERE digest=$1
+       UNION ALL
+       SELECT r.digest, r.prepared_from FROM {schema}.releases r JOIN process_releases p ON r.digest=p.prepared_from
+     ) SELECT digest FROM process_releases"
+  );
+  let rows = tx.query(sql.as_str(), &[&release]).await?;
+  Ok(rows.into_iter().map(|row| row.get::<_, String>(0)).collect())
+}
+
+pub async fn resolve_process_logs(
+  pool: &Arc<PgPool>,
+  database: &str,
+  schema_raw: &str,
+  defs: &[ProcessLogDef],
+) -> Result<Vec<(ProcessLogDef, HashSet<String>)>, Failure> {
+  if defs.is_empty() { return Ok(Vec::new()); }
+  let schema = quote(schema_raw);
+  let defs_owned = defs.to_vec();
+  pool
+    .run(database, move |client| {
+      let schema = schema.clone();
+      let defs_owned = defs_owned.clone();
+      Box::pin(async move {
+        let tx = client
+          .build_transaction()
+          .isolation_level(IsolationLevel::RepeatableRead)
+          .read_only(true)
+          .start()
+          .await?;
+        let mut cache: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut out = Vec::with_capacity(defs_owned.len());
+        for pl in &defs_owned {
+          let ancestors = match cache.get(&pl.release) {
+            Some(known) => known.clone(),
+            None => {
+              let fetched = ancestor_releases_tx(&tx, &schema, &pl.release).await?;
+              cache.insert(pl.release.clone(), fetched.clone());
+              fetched
+            }
+          };
+          out.push((pl.clone(), ancestors));
+        }
+        tx.commit().await?;
+        Ok::<_, PgOpError>(out)
+      })
+    })
+    .await
+}
+
 /// Loads a projection and its commit positions from one RepeatableRead snapshot of PostgreSQL,
 /// bucketing rows directly into per-owner partitions.
 pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, Failure> {
@@ -548,25 +670,86 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
         let parts = partitions();
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(parts));
         let schema = quote(&req.schema);
-        let (mut kinds, mut classified, mut types) = (HashMap::new(), HashSet::new(), HashMap::new());
+        let (mut kinds, mut classified, mut classified_fields, mut types) =
+          (HashMap::new(), HashSet::new(), HashSet::new(), HashMap::new());
         let (mut objects, mut bytes) = (0usize, 0usize);
+
+        let mut release_cache: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut process_logs: Vec<(ProcessLogDef, HashSet<String>)> = Vec::new();
+        let mut process_log_by_name: HashMap<String, (ProcessLogDef, Vec<String>)> = HashMap::new();
+        for pl in &req.process_logs {
+          let ancestors = match release_cache.get(&pl.release) {
+            Some(known) => known.clone(),
+            None => {
+              let fetched = ancestor_releases_tx(&tx, &schema, &pl.release).await?;
+              release_cache.insert(pl.release.clone(), fetched.clone());
+              fetched
+            }
+          };
+          process_log_by_name.insert(pl.name.clone(), (pl.clone(), ancestors.iter().cloned().collect()));
+          process_logs.push((pl.clone(), ancestors));
+        }
+
+        let e_schema = edge_schema();
+        let mut link_acc = LinkLoadAccumulator::new(&req.links, e_schema);
 
         for def in &req.types {
           let table = object_schema(def);
-          let sql = format!("SELECT owner, id, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
-          let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name];
-          let rows = tx.query_raw(sql.as_str(), params).await?;
-          pin_mut!(rows);
           let mut acc = ObjectLoadAccumulator::new(def, table.clone());
-          while let Some(row) = rows.try_next().await? {
-            let owner: &str = row.get(0);
-            let id: &str = row.get(1);
-            let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
-            acc.push(owner, id, &properties, &req.ranks, &mut bytes, budget)?;
+          if let Some((pl, ancestor_list)) = process_log_by_name.get(&def.name) {
+            let sql = format!(
+              "SELECT h.owner, lpad(h.sequence::text,20,'0') AS id, h.id AS process_id,
+                jsonb_build_object(
+                  'id', lpad(h.sequence::text,20,'0'),
+                  'name', $2::text||'.'||$3::text||' · '||h.sequence,
+                  'processId', h.id,
+                  'property', $3::text,
+                  'oldState', h.before_values->$3::text,
+                  'newState', h.after_values->$3::text,
+                  'timestamp', coalesce(h.observed_at,h.happened_at),
+                  'recordedAt', h.happened_at,
+                  'sequence', h.sequence::text,
+                  'action', h.action,
+                  'requestId', h.request_id,
+                  'taskId', h.task_id,
+                  'source', h.source,
+                  'actor', h.actor,
+                  'release', h.release
+                )::text AS properties
+              FROM {schema}.edit_history h
+              WHERE h.release=ANY($1::text[]) AND h.type=$2
+                AND h.operation <> 'bitemporal_backfill'
+                AND (h.before_values->$3::text) IS DISTINCT FROM (h.after_values->$3::text)
+                AND (h.before_values->$3::text IS NULL OR jsonb_typeof(h.before_values->$3::text) IN ('string','null'))
+                AND (h.after_values->$3::text IS NULL OR jsonb_typeof(h.after_values->$3::text) IN ('string','null'))"
+            );
+            let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![ancestor_list, &pl.object_type, &pl.property];
+            let rows = tx.query_raw(sql.as_str(), params).await?;
+            pin_mut!(rows);
+            while let Some(row) = rows.try_next().await? {
+              let row_owner: &str = row.get(0);
+              let row_id: &str = row.get(1);
+              let process_id: &str = row.get(2);
+              let properties: Value = serde_json::from_str(row.get::<_, &str>(3)).map_err(internal)?;
+              acc.push(row_owner, row_id, &properties, &req.ranks, &mut bytes, budget)?;
+              link_acc.push(&pl.link, row_owner, row_id, process_id, &mut bytes, budget)?;
+            }
+          } else {
+            let sql = format!("SELECT owner, id, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
+            let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name];
+            let rows = tx.query_raw(sql.as_str(), params).await?;
+            pin_mut!(rows);
+            while let Some(row) = rows.try_next().await? {
+              let owner: &str = row.get(0);
+              let id: &str = row.get(1);
+              let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
+              acc.push(owner, id, &properties, &req.ranks, &mut bytes, budget)?;
+            }
           }
           objects += acc.rows;
           let owner_stores = acc.finish(&mut bytes, budget)?;
           if def.classification.is_some() { classified.insert(def.name.clone()); }
+          if !def.classified_fields.is_empty() { classified_fields.insert(def.name.clone()); }
           kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
           types.insert(
             def.name.clone(),
@@ -579,8 +762,6 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           );
         }
 
-        let e_schema = edge_schema();
-        let mut link_acc = LinkLoadAccumulator::new(&req.links, e_schema);
         let sql = format!("SELECT owner, type, from_id, to_id FROM {schema}.links WHERE projection::text=$1");
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection];
         let rows = tx.query_raw(sql.as_str(), params).await?;
@@ -595,7 +776,6 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
         let edge_count = link_acc.edges;
         let edges = link_acc.finish(&mut bytes, budget)?;
 
-        // Each owner's commits become visible in commit order, so the latest one this snapshot sees marks every change it holds.
         let positions = tx
           .query(format!("SELECT owner, max(commit_seq) FROM {schema}.change_commits GROUP BY owner").as_str(), &[])
           .await?;
@@ -607,7 +787,9 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           request: req,
           kinds,
           classified,
+          classified_fields,
           links,
+          process_logs,
           types,
           edges,
           applied,

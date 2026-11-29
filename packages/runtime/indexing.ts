@@ -4,18 +4,22 @@ import { z } from 'zod';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import { Access, type Permission } from './access.js';
-import type { Database } from './database.js';
+import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
 
-export const indexingInputSchema = z.strictObject({
+export const indexingStreamInputSchema = z.strictObject({
   source: z.string().min(1).max(80), stream: z.string().min(1).max(128),
-  offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  mode: z.enum(['batch','stream']), observedAt: z.iso.datetime({offset:true}),
+  mode: z.enum(['batch','stream']).default('stream'), observedAt: z.iso.datetime({offset:true}),
   rows: z.array(z.record(z.string(),z.unknown())).max(1000),
   deleted: z.array(z.string().min(1).max(200)).max(1000).default([]),
 });
+export const indexingInputSchema = indexingStreamInputSchema.extend({
+  offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  mode: z.enum(['batch','stream']),
+});
 export type IndexingInput = z.input<typeof indexingInputSchema>;
+export type IndexingStreamInput = z.input<typeof indexingStreamInputSchema>;
 
 export async function initializeIndexing(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.index_streams (
@@ -76,6 +80,7 @@ export class Indexing {
       if (!row) {
         mapRows(model,input);
         await this.db.query(`INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[access.principal.owner,model.document.id,input.source,input.stream],client);
+        await this.db.query(`SELECT applied_offset FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes)],client);
         row = (await findPrevious()).rows[0]!;
@@ -87,6 +92,59 @@ export class Indexing {
       await this.db.query("SELECT pg_notify('eigos_indexing','ready')",[],client);
       return {id:String(row.id),state:String(row.state),offset:input.offset,provenance:'authenticated_producer'};
     });
+  }
+  /**
+   * Allocates the next monotonic stream offset under an exclusive stream row lock and enqueues a standard
+   * index_transactions record. Used by Inbound Listeners and Stream Proxy so pushed events flow through
+   * the exact same Indexing -> Objects.ingestBatch -> change_commits pipeline with zero parallel write path.
+   */
+  async submitNext(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    options: { client?: Sql; provenance?: string } = {},
+  ) {
+    const base = indexingStreamInputSchema.parse(raw);
+    if (JSON.stringify(base).length > 2_000_000) throw new Conflict('Source transaction exceeds the payload limit');
+    if (model.scenario) throw new Conflict('Indexing requires a live publication');
+    await access.refresh(options.client);
+    authorize(access, model, base.source);
+    const run = async (client: Sql) => {
+      await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [this.db.lockKey('publication', model.document.id)], client);
+      if ((await this.metadata.active(model.document.id, client)).release !== model.release) throw new Conflict('Indexing publication changed');
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+        [access.principal.owner, model.document.id, base.source, base.stream],
+        client,
+      );
+      const streamRow = (await this.db.query<{ applied_offset: string }>(
+        `SELECT applied_offset::text FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,
+        [access.principal.owner, model.document.id, base.source, base.stream],
+        client,
+      )).rows[0]!;
+      const maxRow = (await this.db.query<{ max_offset: string | null }>(
+        `SELECT max(offset_value)::text AS max_offset FROM ${this.db.schema}.index_transactions WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,
+        [access.principal.owner, model.document.id, base.source, base.stream],
+        client,
+      )).rows[0];
+      const highest = Math.max(Number(streamRow.applied_offset), Number(maxRow?.max_offset ?? 0));
+      const offset = highest + 1;
+      if (!Number.isSafeInteger(offset)) throw new Conflict('Stream offset exceeds safe integer range');
+      const input: z.output<typeof indexingInputSchema> = { ...base, offset };
+      mapRows(model, input);
+      const id = randomUUID();
+      const fingerprint = digest({ input, release: model.release });
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [id, access.principal.owner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes)],
+        client,
+      );
+      await access.refresh(client);
+      await this.db.query("SELECT pg_notify('eigos_indexing','ready')", [], client);
+      return { id, state: 'pending', offset, provenance: options.provenance ?? 'stream_proxy' };
+    };
+    return options.client ? run(options.client) : this.db.transaction(run);
   }
   async inspect(access: Access, model: PublishedOntology, id: string) {
     z.uuid().parse(id); await access.refresh();

@@ -14,7 +14,7 @@ import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
 import { getSecurityCacheGeneration, markingsOf, notifySecurityCacheInvalidated, permits, policySql, type ObjectPolicy, type SecurityContext } from './security.js';
 
-export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'manage_definition', 'view_objects', 'view_property', 'apply_action', 'execute_function', 'read_source', 'ingest_source', 'dispatch_source', 'migrate_objects']);
+export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'manage_definition', 'view_objects', 'view_property', 'apply_action', 'execute_function', 'read_source', 'ingest_source', 'ingest_listener', 'dispatch_source', 'migrate_objects']);
 export type Permission = z.infer<typeof permissionSchema>;
 export const grantSchema = z.strictObject({ resource: z.string().min(1).max(300), permission: permissionSchema });
 export type Grant = z.infer<typeof grantSchema>;
@@ -417,14 +417,13 @@ export class Access {
   /**
    * The rows of the type this principal may read, as rules another query engine can evaluate: `rowSql` in structured
    * form, with the same type-level effects. Document chunks and process logs filter rows through other objects, so
-   * only the reference evaluates them.
+   * `rowRule` leaves them to the caller unless `ownRowRule` is combined with a parent-object filter.
    */
-  rowRule(model: Ontology, type: string): RowRule {
+  ownRowRule(model: Ontology, type: string): RowRule {
     this.trackSecurity(model, type);
     const definitionLabel = model.object(type).classification;
     if (!this.canSeeModelData(definitionLabel)) return { kind: 'deny' };
     this.observeClassification(definitionLabel);
-    if (type === documentChunkType || processLogTarget(model, type)) return { kind: 'unsupported' };
     const key = model.document.id + '/' + type, policy = this.policies.get(key);
     const rule: Extract<RowRule, { kind: 'rows' }> = { kind: 'rows', policy: policy?.read, markingsProperty: policy?.markingsProperty,
       tracked: this.policies.has(key), markings: [...this.security.markings], subject: this.security.subject, groups: [...this.security.groups] };
@@ -438,6 +437,16 @@ export class Access {
         availableMarks: [...available, ...clearance.compartments.filter(name => !Object.hasOwn(sensitivityRank, name))] };
     }
     return rule;
+  }
+  rowRule(model: Ontology, type: string): RowRule {
+    if (type === documentChunkType || processLogTarget(model, type)) {
+      this.trackSecurity(model, type);
+      const definitionLabel = model.object(type).classification;
+      if (!this.canSeeModelData(definitionLabel)) return { kind: 'deny' };
+      this.observeClassification(definitionLabel);
+      return { kind: 'unsupported' };
+    }
+    return this.ownRowRule(model, type);
   }
   /** A cell's visibility as `cellRule` decides it, without recording the check. */
   cellVisibility(model: Ontology, type: string, field: string): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
@@ -454,9 +463,9 @@ export class Access {
     return { visible: true, policy: this.policies.get(model.document.id + '/' + type)?.properties[field] };
   }
   /** Records the row dependencies the reference records for every row of a policy-bound type it reads. */
-  trackRows(model: Ontology, type: string, ids: readonly string[]) {
+  trackRows(model: Ontology, type: string, ids: readonly string[], force = false, field?: string) {
     const key = model.object(type).primaryKey;
-    for (const id of ids) this.trackRow(model, type, { [key]: id });
+    for (const id of ids) this.trackRow(model, type, { [key]: id }, field, force);
   }
   /** Records the markings of rows read elsewhere, as reading each row does. */
   observeReadMarkings(markings: readonly string[]) { for (const marking of markings) this.readMarkings.add(marking); }

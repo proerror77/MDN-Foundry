@@ -40,6 +40,7 @@ fn sample_def() -> TypeDef {
       ColumnDef { name: "tags".into(), kind: Kind::Strings },
     ],
     classification: Some("cls".into()),
+    classified_fields: vec![],
   }
 }
 
@@ -48,6 +49,7 @@ fn empty_def() -> TypeDef {
     name: "EmptyType".into(),
     columns: vec![ColumnDef { name: "label".into(), kind: Kind::String }],
     classification: None,
+    classified_fields: vec![],
   }
 }
 
@@ -69,6 +71,7 @@ fn build_snapshot(
     types: vec![def.clone(), empty_t.clone()],
     links: vec!["Rel".into(), "EmptyRel".into()],
     ranks: ranks.clone(),
+    process_logs: vec![],
   });
 
   let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
@@ -93,6 +96,7 @@ fn build_snapshot(
         changed: Arc::default(),
         overlay: None,
         overlay_bytes: 0,
+        spatial: HashMap::new(),
       });
     }
   }
@@ -165,6 +169,8 @@ fn build_snapshot(
     request,
     kinds,
     classified,
+    classified_fields: HashSet::new(),
+    process_logs: vec![],
     links: vec!["Rel".into(), "EmptyRel".into()],
     types,
     edges,
@@ -250,8 +256,9 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     owner: "alice".into(),
     set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
     output: Output::Page { offset: 0, limit: 10 },
-    members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: Some("tags".into()) }],
+    members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: Some("tags".into()), classified_fields: vec![] }],
     rows: HashMap::new(),
+    parent_filters: HashMap::new(),
     derived: HashMap::new(),
     projection: Some("proj-test".into()),
     min_commit: None,
@@ -272,8 +279,9 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     owner: "charlie".into(),
     set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
     output: Output::Page { offset: 0, limit: 10 },
-    members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None }],
+    members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
     rows: HashMap::new(),
+    parent_filters: HashMap::new(),
     derived: HashMap::new(),
     projection: None,
     min_commit: None,
@@ -373,6 +381,7 @@ async fn checkpoint_format_2_roundtrip_and_format_1_fallback() {
     types: snap.request.types.clone(),
     links: snap.request.links.clone(),
     ranks: snap.request.ranks.clone(),
+    process_logs: vec![],
     positions: vec![],
     objects: 0,
     edges: 0,
@@ -424,8 +433,9 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
         kinds: kinds.clone(),
         order: vec![OrderKey { name: "name".into(), desc: false }],
       },
-      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None }],
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
+      parent_filters: HashMap::new(),
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
@@ -456,8 +466,9 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
         kinds: HashMap::from([("name".into(), Kind::String)]),
         order: vec![OrderKey { name: "name".into(), desc: true }],
       },
-      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None }],
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
+      parent_filters: HashMap::new(),
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
@@ -489,8 +500,9 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
           Metric { name: "total".into(), op: "sum".into(), column: Some("score".into()) },
         ],
       },
-      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None }],
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
+      parent_filters: HashMap::new(),
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
@@ -567,8 +579,9 @@ async fn scenario_overlay_and_budget_guard() {
         }]],
       },
       output: Output::Page { offset: 0, limit: 10 },
-      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None }],
+      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
+      parent_filters: HashMap::new(),
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
@@ -605,8 +618,9 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       owner: "alice".into(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
       output: Output::Page { offset: 0, limit: 2 },
-      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None }],
+      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
+      parent_filters: HashMap::new(),
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
@@ -636,8 +650,9 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
         group_by: vec![],
         metrics: vec![Metric { name: "s".into(), op: "sum".into(), column: Some("ratio".into()) }],
       },
-      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None }],
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
+      parent_filters: HashMap::new(),
       derived: HashMap::new(),
       projection: None,
       min_commit: None,
@@ -718,4 +733,37 @@ async fn incremental_multi_owner_load_and_restore_enforce_memory_budget_before_b
   };
   assert_eq!(restore_err.0, axum::http::StatusCode::INSUFFICIENT_STORAGE);
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spatial_large_radius_and_polygon_boundary_candidates() {
+  use crate::spatial::{GeoPolygon, SpatialPoint, SpatialTree};
+
+  let index = SpatialTree::build(vec![
+    SpatialPoint { id: "tokyo".into(), lng: 139.6917, lat: 35.6895, crs: "WGS84".into() },
+    SpatialPoint { id: "ny".into(), lng: -74.006, lat: 40.7128, crs: "WGS84".into() },
+    SpatialPoint { id: "sydney".into(), lng: 151.2093, lat: -33.8688, crs: "WGS84".into() },
+    SpatialPoint { id: "corner".into(), lng: 10.0, lat: 20.0, crs: "WGS84".into() },
+  ]);
+
+  // Large radius >= quarter circumference (~10_007_543 m): must include distant points across globe!
+  let global_ids = index.candidate_ids_distance(35.6895, 139.6917, 12_000_000.0);
+  assert!(global_ids.contains(&"tokyo".to_string()));
+  assert!(global_ids.contains(&"ny".to_string()));
+  assert!(global_ids.contains(&"sydney".to_string()));
+
+  // Polygon boundary vertex must not be missed by floating-point envelope rounding.
+  let poly = GeoPolygon::Polygon {
+    coordinates: vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0], [0.0, 0.0]]],
+  };
+  let poly_ids = index.candidate_ids_polygon(&poly);
+  assert!(poly_ids.contains(&"corner".to_string()));
+}
+
+#[test]
+fn timeseries_iso_parse_and_sparse_range_windowing() {
+  use crate::timeseries::parse_iso_ms;
+  assert_eq!(parse_iso_ms("1970-01-01T00:00:00Z").unwrap(), 0);
+  assert_eq!(parse_iso_ms("2026-11-29T07:30:00.125+08:00").unwrap(), parse_iso_ms("2026-11-28T23:30:00.125Z").unwrap());
+  assert!(parse_iso_ms("not-a-timestamp").is_none());
 }

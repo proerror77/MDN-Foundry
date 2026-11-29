@@ -11,10 +11,14 @@ use datafusion::logical_expr::Expr;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::spatial::GeoPolygon;
+
 /// Protocol level answered by this kernel:
 /// 1: Object Set pages and aggregations;
-/// 2: query pages (C4b) and Scenario overlays (C5a).
-pub const PROTOCOL: u32 = 2;
+/// 2: query pages (C4b) and Scenario overlays (C5a);
+/// 3: classified fields, derived hidden/policy, parent-object semi-joins & ProcessLog pushdown (P5A);
+/// 4: pure-Rust STR R-tree spatial engine + Time-Series Sync / GTSR windowing (P4A/P4B).
+pub const PROTOCOL: u32 = 4;
 
 /// Number of rows accumulated before flushing a batch during initial load.
 pub const BATCH: usize = 65536;
@@ -36,7 +40,13 @@ pub type Failure = (StatusCode, Json<Value>);
 pub fn failure(status: StatusCode, message: impl ToString) -> Failure {
   (status, Json(json!({ "error": message.to_string() })))
 }
-pub fn internal(error: impl ToString) -> Failure { failure(StatusCode::INTERNAL_SERVER_ERROR, error) }
+pub fn internal(error: impl ToString) -> Failure {
+  let msg = error.to_string();
+  if msg.contains("CROSS_CRS:") {
+    return failure(StatusCode::CONFLICT, msg);
+  }
+  failure(StatusCode::INTERNAL_SERVER_ERROR, msg)
+}
 pub fn invalid(error: impl ToString) -> Failure { failure(StatusCode::BAD_REQUEST, error) }
 /// The kernel cannot answer from what it has applied; the caller evaluates the query with the reference.
 pub fn stale(reason: &str) -> Failure { failure(StatusCode::CONFLICT, format!("stale: {reason}")) }
@@ -47,13 +57,30 @@ pub fn over_budget(reason: &str) -> Failure { failure(StatusCode::INSUFFICIENT_S
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { String, Integer, Number, Boolean, Strings }
+pub enum Kind { String, Integer, Number, Boolean, Strings, Geopoint }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct ColumnDef { pub name: String, pub kind: Kind }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Debug)]
-pub struct TypeDef { pub name: String, pub columns: Vec<ColumnDef>, pub classification: Option<String> }
+pub struct TypeDef {
+  pub name: String,
+  pub columns: Vec<ColumnDef>,
+  pub classification: Option<String>,
+  #[serde(default, rename = "classifiedFields")]
+  pub classified_fields: Vec<String>,
+}
+
+/// ProcessLog materialization definition: derives rows and links from `edit_history` of `object_type`.
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessLogDef {
+  pub name: String,
+  pub object_type: String,
+  pub property: String,
+  pub link: String,
+  pub release: String,
+}
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct LoadRequest {
@@ -63,6 +90,8 @@ pub struct LoadRequest {
   pub types: Vec<TypeDef>,
   pub links: Vec<String>,
   pub ranks: HashMap<String, i64>,
+  #[serde(default, rename = "processLogs")]
+  pub process_logs: Vec<ProcessLogDef>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -84,6 +113,13 @@ pub enum Predicate {
   Subset { column: String, values: Vec<String> },
   /// A string list holds at least one of `values`.
   HasAny { column: String, values: Vec<String> },
+  /// Pure-Rust spatial predicates (Protocol >= 4).
+  #[serde(rename = "withinBBox", rename_all = "camelCase")]
+  WithinBBox { column: String, crs: String, min_lat: f64, min_lng: f64, max_lat: f64, max_lng: f64 },
+  #[serde(rename = "withinDistanceMeters", rename_all = "camelCase")]
+  WithinDistanceMeters { column: String, crs: String, lat: f64, lng: f64, meters: f64 },
+  #[serde(rename = "withinPolygon", rename_all = "camelCase")]
+  WithinPolygon { column: String, crs: String, polygon: GeoPolygon },
 }
 
 #[derive(Deserialize, Debug)]
@@ -151,9 +187,32 @@ pub enum Output {
   Aggregate { parts: Vec<Part>, kinds: HashMap<String, Kind>, group_by: Vec<String>, metrics: Vec<Metric> },
 }
 
+/// A visible stored property carrying a classification label, with an optional row-dependent cell policy.
+#[derive(Deserialize, Debug)]
+pub struct ClassifiedFieldSpec {
+  pub name: String,
+  pub policy: Option<Predicate>,
+}
+
+/// Parent-object visibility semi-join for linked-security types (`BusinessDocumentChunk`, `ProcessLog`).
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ParentFilter {
+  pub key_column: String,
+  pub parent_type: String,
+  pub parent_predicate: Option<Predicate>,
+}
+
 /// How to report one type the evaluation reads.
 #[derive(Deserialize, Debug)]
-pub struct MemberSpec { pub r#type: String, #[serde(default)] pub track: bool, pub markings: Option<String> }
+pub struct MemberSpec {
+  pub r#type: String,
+  #[serde(default)]
+  pub track: bool,
+  pub markings: Option<String>,
+  #[serde(default, rename = "classifiedFields")]
+  pub classified_fields: Vec<ClassifiedFieldSpec>,
+}
 
 /// A Scenario a query reads.
 #[derive(Deserialize, Clone, Debug)]
@@ -186,6 +245,9 @@ pub struct DerivedSpec {
   pub column: String,
   pub kind: Kind,
   pub expr: Derived,
+  #[serde(default)]
+  pub hidden: bool,
+  pub policy: Option<Predicate>,
   pub minimum: Option<f64>,
   pub maximum: Option<f64>,
   pub exclusive_minimum: Option<f64>,
@@ -205,6 +267,8 @@ pub struct QueryRequest {
   pub rows: HashMap<String, Predicate>,
   #[serde(default)]
   pub derived: HashMap<String, Vec<DerivedSpec>>,
+  #[serde(default, rename = "parentFilters")]
+  pub parent_filters: HashMap<String, ParentFilter>,
   pub projection: Option<String>,
   #[serde(rename = "minCommit")]
   pub min_commit: Option<i64>,
@@ -218,7 +282,7 @@ pub fn column(name: &str) -> Expr { Expr::Column(Column::new_unqualified(name)) 
 
 pub fn data_type(kind: Kind) -> DataType {
   match kind {
-    Kind::String => DataType::Utf8,
+    Kind::String | Kind::Geopoint => DataType::Utf8,
     Kind::Integer => DataType::Int64,
     Kind::Number => DataType::Float64,
     Kind::Boolean => DataType::Boolean,
@@ -243,6 +307,9 @@ pub fn object_schema(def: &TypeDef) -> SchemaRef {
   if def.classification.is_some() {
     fields.push(Field::new("$rank", DataType::Int64, true));
     fields.push(Field::new("$compartments", data_type(Kind::Strings), true));
+  }
+  if !def.classified_fields.is_empty() {
+    fields.push(Field::new("$present_classified", data_type(Kind::Strings), true));
   }
   Arc::new(Schema::new(fields))
 }

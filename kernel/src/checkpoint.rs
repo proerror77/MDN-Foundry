@@ -19,16 +19,19 @@ use serde_json::{json, Value};
 use crate::arrow_util::{empty_table, req_str_at, table_of};
 use crate::pg::{PgOpError, PgPool};
 use crate::server::{AppState, Shared};
-use crate::store::{check_budget, max_bytes, LinkStore, OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore};
+use crate::store::{
+  build_spatial_from_batches, check_budget, max_bytes, resolve_process_logs, LinkStore, OwnerLinkStore, OwnerTypeStore,
+  Snapshot, TypeStore,
+};
 use crate::types::{
   checkpoint_edge_schema, checkpoint_object_schema, edge_schema, internal, invalid, object_schema, partitions, quote,
-  Failure, LoadRequest, TypeDef,
+  Failure, LoadRequest, ProcessLogDef, TypeDef,
 };
 
 /// Checkpoint manifest format version.
-/// Format 2 stores owner-grouped Parquet tables for partitioned restoration; format 1 checkpoints automatically
-/// fall back to loading from PostgreSQL.
-pub const FORMAT: u32 = 2;
+/// Format 3 adds `$present_classified`, `processLogs`, and pure-Rust spatial index rebuild on restore;
+/// earlier checkpoint formats automatically fall back to loading from PostgreSQL.
+pub const FORMAT: u32 = 3;
 
 /// Where checkpoints are kept, from `EIGOS_KERNEL_DATA`; without it the kernel keeps none.
 pub fn data_dir() -> Option<PathBuf> { std::env::var_os("EIGOS_KERNEL_DATA").map(PathBuf::from) }
@@ -64,6 +67,8 @@ pub struct Manifest {
   pub types: Vec<TypeDef>,
   pub links: Vec<String>,
   pub ranks: HashMap<String, i64>,
+  #[serde(default, rename = "processLogs")]
+  pub process_logs: Vec<ProcessLogDef>,
   pub positions: Vec<Position>,
   pub objects: usize,
   pub edges: usize,
@@ -184,6 +189,7 @@ pub async fn write_checkpoint_files(
     types: request.types.clone(),
     links: request.links.clone(),
     ranks: request.ranks.clone(),
+    process_logs: request.process_logs.clone(),
     positions,
     objects: written_objects,
     edges: written_edges,
@@ -293,7 +299,8 @@ pub async fn restore_from_dir_with_budget(
 ) -> Result<Option<Snapshot>, Failure> {
   let parts = partitions();
   let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(parts));
-  let (mut kinds, mut classified, mut types, mut edges) = (HashMap::new(), HashSet::new(), HashMap::new(), HashMap::new());
+  let (mut kinds, mut classified, mut classified_fields, mut types, mut edges) =
+    (HashMap::new(), HashSet::new(), HashSet::new(), HashMap::new(), HashMap::new());
   let (mut objects, mut edge_count, mut bytes) = (0usize, 0usize, 0usize);
 
   for (i, def) in request.types.iter().enumerate() {
@@ -308,6 +315,7 @@ pub async fn restore_from_dir_with_budget(
     let mut owner_stores = HashMap::with_capacity(partitioned.len());
     for (owner, (owner_batches, base_rows, base_bytes)) in partitioned {
       objects += base_rows;
+      let spatial = build_spatial_from_batches(def, &owner_batches)?;
       owner_stores.insert(owner, OwnerTypeStore {
         base: table_of(table_schema.clone(), owner_batches)?,
         base_rows,
@@ -315,9 +323,11 @@ pub async fn restore_from_dir_with_budget(
         changed: Arc::default(),
         overlay: None,
         overlay_bytes: 0,
+        spatial,
       });
     }
     if def.classification.is_some() { classified.insert(def.name.clone()); }
+    if !def.classified_fields.is_empty() { classified_fields.insert(def.name.clone()); }
     kinds.insert(def.name.clone(), def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect());
     types.insert(
       def.name.clone(),
@@ -363,7 +373,9 @@ pub async fn restore_from_dir_with_budget(
     request: Arc::new(request.clone()),
     kinds,
     classified,
+    classified_fields,
     links: request.links.clone(),
+    process_logs: Vec::new(),
     types,
     edges,
     applied,
@@ -385,6 +397,7 @@ pub fn read_matching_manifest(request: &LoadRequest, root: &Path) -> Option<(Pat
     || manifest.types != request.types
     || manifest.links != request.links
     || manifest.ranks != request.ranks
+    || manifest.process_logs != request.process_logs
   {
     return None;
   }
@@ -425,7 +438,9 @@ pub async fn restore(pool: &Arc<PgPool>, request: &LoadRequest) -> Result<Option
     })
     .await?;
   if found as usize != expected_len { return Ok(None); }
-  restore_from_dir(request, &dir, manifest).await
+  let Some(mut snapshot) = restore_from_dir(request, &dir, manifest).await? else { return Ok(None) };
+  snapshot.process_logs = resolve_process_logs(pool, &request.database, &request.schema, &request.process_logs).await?;
+  Ok(Some(snapshot))
 }
 
 /// Writes a checkpoint of a version unless the last one already holds it.

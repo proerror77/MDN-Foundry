@@ -152,3 +152,78 @@ export async function footprintChanges(db: Database, owner: string, footprint: C
     [owner, after, through, commits, footprint.types, footprint.links, ontology], client);
   return { types: row!.types, links: row!.links, end: row!.commitCount < commits ? through : String(row!.windowEnd ?? through) };
 }
+
+/**
+ * Whether commits after `after` (through `through`, at most `commits` commits) edited any of `refs` or added/removed
+ * any link in `links` touching `refs`. Used by Funnel-backed object watchers such as `ObservationInterests`.
+ */
+export async function objectsOrLinksTouched(
+  db: Database,
+  owner: string,
+  refs: readonly ObjectRef[],
+  links: readonly string[],
+  client: Sql,
+  after: string,
+  through: string,
+  commits = 500,
+) {
+  if (!refs.length) return { touched: false, end: through };
+  const refJson = JSON.stringify(refs.map(({ type, id }) => ({ type, id })));
+  const { rows: [row] } = await db.query<{ windowEnd: string | null; commitCount: number; touched: boolean }>(`WITH commits AS (${window(db)}),
+    watched AS (SELECT type, id FROM jsonb_to_recordset($5::jsonb) AS w(type text, id text))
+    SELECT (SELECT max(commit_seq) FROM commits)::text AS "windowEnd", (SELECT count(*) FROM commits)::int AS "commitCount",
+      EXISTS (SELECT 1 FROM commits c WHERE
+        EXISTS (SELECT 1 FROM ${db.schema}.edit_history h JOIN watched w ON h.type=w.type AND h.id=w.id
+          WHERE h.xact=c.xact AND h.xact IS NOT NULL AND h.owner=$1 LIMIT 1)
+        OR ($6::text[] <> '{}'::text[] AND EXISTS (SELECT 1 FROM ${db.schema}.link_history l
+          JOIN watched w ON (l.from_type=w.type AND l.from_id=w.id) OR (l.to_type=w.type AND l.to_id=w.id)
+          WHERE l.xact=c.xact AND l.owner=$1 AND l.type=ANY($6::text[]) LIMIT 1))) AS touched`,
+    [owner, after, through, commits, refJson, links], client);
+  return { touched: Boolean(row!.touched), end: row!.commitCount < commits ? through : String(row!.windowEnd ?? through) };
+}
+
+export type ConsumerLagEntry = {
+  kind: 'subscription' | 'observation' | 'semantic_index' | 'object_rule';
+  id: string;
+  position: string;
+  lagCommits: number;
+  oldestUnconsumedAt: Date | null;
+};
+
+/** Commit-log consumer lag for one owner across all Funnel 05.4 consumers (scaling 09.3 observability). */
+export async function consumerLag(db: Database, owner: string, client?: Sql): Promise<{ latestCommit: string; consumers: ConsumerLagEntry[] }> {
+  const run = async (sql: Sql) => {
+    const s = db.schema;
+    const latest = await latestCommit(db, owner, sql);
+    const { rows } = await db.query<{ kind: ConsumerLagEntry['kind']; id: string; position: string; lag: string; oldest: Date | null }>(`
+      WITH consumers AS (
+        SELECT 'subscription'::text AS kind, id::text AS id, position FROM ${s}.change_subscriptions WHERE owner=$1 AND cancelled_at IS NULL
+        UNION ALL
+        SELECT 'observation'::text, id::text, watch_commit FROM ${s}.observation_interests WHERE owner=$1 AND state='watching' AND watch_commit IS NOT NULL
+        UNION ALL
+        SELECT 'semantic_index'::text, c.name, c.position
+          FROM ${s}.semantic_index_cursors c
+          JOIN ${s}.ontology active ON active.id=c.ontology AND active.release=c.release
+          WHERE c.owner=$1 AND c.state='active'
+        UNION ALL
+        SELECT 'object_rule'::text, id::text, CASE WHEN process_cursor IS NOT NULL THEN process_commit ELSE match_commit END
+          FROM ${s}.object_rules WHERE owner=$1 AND enabled AND NOT (body ? 'machineryReview')
+            AND (process_cursor IS NOT NULL OR match_commit IS NOT NULL)
+      )
+      SELECT c.kind, c.id, c.position::text AS position,
+        (SELECT count(*)::text FROM ${s}.change_commits cc WHERE cc.owner=$1 AND cc.commit_seq > c.position AND cc.commit_seq <= $2::bigint) AS lag,
+        (SELECT min(cc.committed_at) FROM ${s}.change_commits cc WHERE cc.owner=$1 AND cc.commit_seq > c.position AND cc.commit_seq <= $2::bigint) AS oldest
+      FROM consumers c ORDER BY c.kind, c.id`, [owner, latest], sql);
+    return {
+      latestCommit: latest,
+      consumers: rows.map(row => ({
+        kind: row.kind,
+        id: row.id,
+        position: row.position,
+        lagCommits: Number(row.lag),
+        oldestUnconsumedAt: row.oldest,
+      })),
+    };
+  };
+  return client ? run(client) : db.withOwner(owner, () => db.transaction(run));
+}
