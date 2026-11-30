@@ -24,8 +24,6 @@ jobs:
       - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
       - name: Verify the packed Workbench with independent identities in Chrome
         run: WORKBENCH_CHROME="$(command -v google-chrome)" node tests/workbench-install.mjs
-      - run: node --test deployment/deploy.test.mjs deployment/fleet.test.mjs
-      - run: sudo bash deployment/systemd-test.sh "$(command -v node)" "$(command -v npm)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -37,19 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: cargo check --locked --manifest-path kernel/Cargo.toml && cargo check --locked --manifest-path function-host/Cargo.toml
-  kubernetes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - run: bash tests/deployment/kubernetes.sh
   verify:
     if: always()
-    needs: [engine-and-vm, native-check, kubernetes]
+    needs: [engine-and-vm, native-check]
     runs-on: ubuntu-24.04
     steps:
       - env:
           ENGINE_VM: ${{ needs.engine-and-vm.result }}
           NATIVE: ${{ needs.native-check.result }}
-          KUBERNETES: ${{ needs.kubernetes.result }}
-        run: test "$ENGINE_VM" = success && test "$NATIVE" = success && test "$KUBERNETES" = success
+        run: test "$ENGINE_VM" = success && test "$NATIVE" = success
