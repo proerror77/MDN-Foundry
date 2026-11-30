@@ -1,0 +1,389 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createHostApp } from '../apps/gateway/host.js';
+import { readConfig } from '../packages/core/config.js';
+import type { Principal } from '../packages/core/identity.js';
+import {
+  buildMdnRid,
+  forgeAgentRid,
+  forgeEvalDatasetRid,
+  foundryActionRid,
+  foundryAgentProfileRid,
+  foundryDataConnectionRid,
+  foundryDataSourceRid,
+  foundryFunctionRid,
+  foundryInterfaceRid,
+  foundryObjectTypeRid,
+  foundryOntologyRid,
+  foundryPipelineRid,
+  foundryPropertyRid,
+  isValidMdnRid,
+  parseMdnRid,
+  requireMdnRid,
+} from '../packages/core/rid.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { OntologyClient } from '../packages/sdk/client.js';
+import { fixture } from './platform-fixture.js';
+
+function catalogTestDoc(version = '1'): OntologyDocument {
+  return {
+    id: 'CatalogOps',
+    version,
+    objectTypes: [
+      {
+        apiName: 'Shipment',
+        displayName: 'Shipment',
+        description: 'Logistics shipment record',
+        primaryKey: 'id',
+        titleProperty: 'code',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          code: { description: 'Code', schema: { type: 'string' }, required: true },
+          etaHours: { description: 'ETA hours', schema: { type: 'number' }, required: false },
+        },
+        interfaces: {
+          Trackable: { properties: { code: 'code' }, links: {}, actions: {} },
+        },
+      },
+    ],
+    interfaceTypes: [
+      {
+        apiName: 'Trackable',
+        description: 'Trackable operational entity',
+        properties: {
+          code: { description: 'Tracking code', schema: { type: 'string' }, required: true },
+        },
+        optionalProperties: [],
+        links: {},
+        actions: {},
+      },
+    ],
+    linkTypes: [],
+    functionTypes: [
+      {
+        apiName: 'LoadShipments',
+        description: 'Source loader',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+        source: 'ShipmentFeed',
+      },
+      {
+        apiName: 'ScoreDelayRisk',
+        description: 'Compute shipment delay risk score',
+        parameters: { type: 'object', properties: { shipmentId: { type: 'string' } }, required: ['shipmentId'] },
+        returns: { type: 'object' },
+        dependencies: {
+          objectTypes: ['Shipment'],
+          interfaceTypes: ['Trackable'],
+        },
+      },
+      {
+        apiName: 'RecommendReroute',
+        description: 'Recommend reroute plan based on delay risk',
+        parameters: { type: 'object', properties: { shipmentId: { type: 'string' } }, required: ['shipmentId'] },
+        returns: { type: 'object' },
+        edits: true,
+        dependencies: {
+          functions: ['ScoreDelayRisk'],
+        },
+      },
+    ],
+    actionTypes: [
+      {
+        apiName: 'ApproveReroute',
+        description: 'Approve shipment reroute',
+        parameters: {
+          type: 'object',
+          properties: {
+            shipment: { type: 'string' },
+          },
+          required: ['shipment'],
+        },
+        objectParameters: { shipment: 'Shipment' },
+        function: 'RecommendReroute',
+        submissionCriteria: [
+          {
+            function: 'ScoreDelayRisk',
+            arguments: { shipmentId: { parameter: 'shipment' } },
+            message: 'Risk must exceed threshold',
+          },
+        ],
+      },
+    ],
+    dataSources: [
+      {
+        apiName: 'ShipmentFeed',
+        objectType: 'Shipment',
+        function: 'LoadShipments',
+        properties: {
+          id: 'id',
+          code: 'code',
+          etaHours: 'eta_hours',
+        },
+      },
+    ],
+    agentProfiles: [
+      {
+        apiName: 'DispatchCoordinator',
+        terms: ['dispatch', 'reroute', 'shipment'],
+        objects: ['Shipment'],
+        functions: ['ScoreDelayRisk', 'RecommendReroute'],
+        actions: ['ApproveReroute'],
+      },
+    ],
+  };
+}
+
+async function callMcp(baseUrl: string, token: string, method: string, params?: unknown) {
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, ...(params !== undefined ? { params } : {}) }),
+  });
+  const data = await res.json() as {
+    result?: { tools?: { name: string; annotations?: { readOnlyHint?: boolean } }[]; content?: { text: string }[]; isError?: boolean };
+    error?: unknown;
+  };
+  return { status: res.status, data };
+}
+
+test('MDN RID helpers construct, parse, and validate Foundry & Forge RIDs strictly', () => {
+  const fnRid = foundryFunctionRid('CatalogOps', 'ScoreDelayRisk');
+  assert.equal(fnRid, 'rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk');
+  const parsed = requireMdnRid(fnRid);
+  assert.deepEqual(parsed, {
+    rid: fnRid,
+    service: 'foundry',
+    instance: 'main',
+    type: 'function',
+    locator: 'CatalogOps.ScoreDelayRisk',
+  });
+
+  const agentRid = forgeAgentRid('00000000-0000-4000-8000-000000000001');
+  assert.equal(agentRid, 'rid.mdn.forge.main.agent.00000000-0000-4000-8000-000000000001');
+  assert.equal(parseMdnRid(agentRid)?.service, 'forge');
+  assert.equal(parseMdnRid(forgeEvalDatasetRid('00000000-0000-4000-8000-000000000002'))?.type, 'eval-dataset');
+
+  assert.equal(isValidMdnRid(fnRid), true);
+  assert.equal(isValidMdnRid('rid.mdn.foundry.main.agent.abc'), false);
+  assert.equal(isValidMdnRid('rid.mdn.forge.main.object-type.CatalogOps.Shipment'), false);
+  assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps..Bad'), false);
+  assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps/Bad'), false);
+  assert.throws(() => buildMdnRid({ service: 'foundry', type: 'agent', locator: 'abc' }));
+  assert.throws(() => requireMdnRid('not-a-rid'));
+});
+
+test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_impact work end-to-end via SDK/MCP and enforce isolation', async t => {
+  const f = await fixture();
+  t.after(f.close);
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'mdn-rid-catalog-'));
+  const snapshotDir = join(tempDir, 'snapshots');
+  const inputRoot = join(tempDir, 'inputs');
+  mkdirSync(snapshotDir, { recursive: true });
+  mkdirSync(inputRoot, { recursive: true });
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+
+  const csvPath = join(inputRoot, 'shipments.csv');
+  writeFileSync(csvPath, 'id,code,eta_hours\nship-1,SHP-001,12\n', 'utf8');
+
+  const doc = catalogTestDoc('1');
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map<string, () => Promise<Record<string, unknown>>>([
+      ['LoadShipments', async () => ({ items: [] })],
+      ['ScoreDelayRisk', async () => ({ risk: 0.9 })],
+      ['RecommendReroute', async () => ({ reroute: true })],
+    ]),
+    new Map([
+      ['ShipmentFeed', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }],
+    ]),
+  );
+
+  await setGrants(f.db, 'publisher', [
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+
+  const metadata = new Metadata(f.db, doc.id);
+  const model = await metadata.publish(doc, capabilities, f.publisher);
+
+  const aliceToken = 'alice-catalog-dev-token-'.repeat(2);
+  const bobToken = 'bob-catalog-dev-token-'.repeat(2);
+  const alicePrincipal: Principal = {
+    owner: 'alice-catalog',
+    scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+  };
+  const bobPrincipal: Principal = {
+    owner: 'bob-catalog',
+    scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+  };
+
+  await setGrants(f.db, alicePrincipal.owner, [
+    ...businessGrants(model),
+    { resource: doc.id, permission: 'view_definition' },
+    { resource: doc.id, permission: 'edit_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+    { resource: resource(doc.id, 'datasource', 'ShipmentFeed'), permission: 'ingest_source' },
+  ]);
+  await setGrants(f.db, bobPrincipal.owner, [
+    ...businessGrants(model),
+    { resource: doc.id, permission: 'view_definition' },
+  ]);
+
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: aliceToken,
+    EIGOS_PIPELINE_INPUT_ROOTS: inputRoot,
+    EIGOS_PIPELINE_SNAPSHOT_DIR: snapshotDir,
+  });
+  const runtime = { ...capabilities, projectTaskResult: (result: unknown) => result };
+  const host = createHostApp(
+    config,
+    f.db,
+    runtime,
+    doc.id,
+    async (supplied) => {
+      if (supplied === aliceToken) return alicePrincipal;
+      if (supplied === bobToken) return bobPrincipal;
+      throw new Error('Unauthorized');
+    },
+  );
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 1. Verify MCP tools/list exposes list_resources & resource_lineage as read-only tools
+  const toolsList = await callMcp(baseUrl, aliceToken, 'tools/list', {});
+  assert.equal(toolsList.status, 200);
+  const toolsByName = new Map((toolsList.data.result?.tools ?? []).map(tool => [tool.name, tool]));
+  assert.equal(toolsByName.get('ontology_list_resources')?.annotations?.readOnlyHint, true);
+  assert.equal(toolsByName.get('ontology_resource_lineage')?.annotations?.readOnlyHint, true);
+  assert.equal(toolsByName.get('ontology_analyze_change_impact')?.annotations?.readOnlyHint, true);
+
+  const alice = new OntologyClient({ baseUrl, token: aliceToken, ontology: doc.id });
+  const bob = new OntologyClient({ baseUrl, token: bobToken, ontology: doc.id });
+
+  // 2. Register a D1 connection and pipeline as Alice
+  const conn = await alice.registerDataConnection<{ id: string; name: string }>({
+    name: 'shipments-csv',
+    kind: 'file_csv',
+    datasource: 'ShipmentFeed',
+    config: { path: csvPath, delimiter: ',', hasHeader: true, encoding: 'utf8' },
+  });
+  const pipeline = await alice.registerPipeline<{ id: string; name: string; version: string }>({
+    name: 'ingest-shipments',
+    version: '1.0.0',
+    targetDatasource: 'ShipmentFeed',
+    definition: {
+      primaryInput: 'raw',
+      inputs: [
+        { alias: 'raw', connectionName: 'shipments-csv' },
+      ],
+      steps: [],
+      expectations: [],
+    },
+  });
+
+  // 3. Verify listResources returns unified RIDs across Ontology + D1 resources for Alice
+  const catalog = await alice.listResources<{
+    rid: string;
+    kind: string;
+    name: string;
+    dependencies: string[];
+  }>();
+  assert.equal(catalog.ontology, doc.id);
+  const ridMap = new Map(catalog.items.map(item => [item.rid, item]));
+
+  const ontRid = foundryOntologyRid(doc.id);
+  const connRid = foundryDataConnectionRid(conn.id);
+  const pipeRid = foundryPipelineRid(pipeline.id);
+  const dsRid = foundryDataSourceRid(doc.id, 'ShipmentFeed');
+  const objRid = foundryObjectTypeRid(doc.id, 'Shipment');
+  const ifaceRid = foundryInterfaceRid(doc.id, 'Trackable');
+  const scoreFnRid = foundryFunctionRid(doc.id, 'ScoreDelayRisk');
+  const recFnRid = foundryFunctionRid(doc.id, 'RecommendReroute');
+  const actRid = foundryActionRid(doc.id, 'ApproveReroute');
+  const profRid = foundryAgentProfileRid(doc.id, 'DispatchCoordinator');
+
+  for (const expectedRid of [ontRid, connRid, pipeRid, dsRid, objRid, ifaceRid, scoreFnRid, recFnRid, actRid, profRid]) {
+    assert.ok(ridMap.has(expectedRid), `Expected RID in catalog: ${expectedRid}`);
+  }
+  assert.ok(ridMap.get(pipeRid)!.dependencies.includes(connRid));
+  assert.ok(ridMap.get(dsRid)!.dependencies.includes(pipeRid));
+  assert.ok(ridMap.get(actRid)!.dependencies.includes(recFnRid));
+  assert.ok(ridMap.get(profRid)!.dependencies.includes(actRid));
+
+  // 4. Verify owner isolation: Bob sees shared Ontology definitions but NOT Alice's data connection or pipeline
+  const bobCatalog = await bob.listResources<{ rid: string; kind: string }>();
+  const bobRids = new Set(bobCatalog.items.map(item => item.rid));
+  assert.ok(bobRids.has(objRid));
+  assert.equal(bobRids.has(connRid), false);
+  assert.equal(bobRids.has(pipeRid), false);
+
+  // 5. Verify resourceLineage downstream traversal from ScoreDelayRisk reaches RecommendReroute -> ApproveReroute -> DispatchCoordinator
+  const lineage = await alice.resourceLineage<{
+    root: { rid: string };
+    nodes: { rid: string }[];
+    edges: { from: string; to: string; relation: string }[];
+  }>({
+    rid: scoreFnRid,
+    direction: 'downstream',
+    maxDepth: 5,
+  });
+  assert.equal(lineage.root.rid, scoreFnRid);
+  const lineageRids = new Set(lineage.nodes.map(n => n.rid));
+  assert.ok(lineageRids.has(recFnRid));
+  assert.ok(lineageRids.has(actRid));
+  assert.ok(lineageRids.has(profRid));
+
+  // 6. Verify analyze_change_impact seeded directly from changedFunctions propagates transitively and emits RIDs + impactDigest
+  const impact = await alice.analyzeChangeImpact<{
+    ontology: string;
+    ontologyRelease: string;
+    affectedFunctions: string[];
+    affectedActions: string[];
+    affectedAgentProfiles: string[];
+    affectedRids: string[];
+    impactDigest: string;
+  }>({
+    changedFunctions: ['ScoreDelayRisk'],
+  });
+  assert.equal(impact.ontology, doc.id);
+  assert.match(impact.impactDigest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(impact.affectedFunctions, ['RecommendReroute', 'ScoreDelayRisk']);
+  assert.deepEqual(impact.affectedActions, ['ApproveReroute']);
+  assert.deepEqual(impact.affectedAgentProfiles, ['DispatchCoordinator']);
+  assert.ok(impact.affectedRids.includes(scoreFnRid));
+  assert.ok(impact.affectedRids.includes(recFnRid));
+  assert.ok(impact.affectedRids.includes(actRid));
+  assert.ok(impact.affectedRids.includes(profRid));
+
+  // 7. Verify property-seeded impact also emits canonical property RIDs
+  const propImpact = await alice.analyzeChangeImpact<{
+    affectedRids: string[];
+    affectedAgentProfiles: string[];
+  }>({
+    changedProperties: [{ objectType: 'Shipment', property: 'etaHours' }],
+  });
+  assert.ok(propImpact.affectedRids.includes(foundryPropertyRid(doc.id, 'Shipment', 'etaHours')));
+  assert.ok(propImpact.affectedRids.includes(objRid));
+  assert.deepEqual(propImpact.affectedAgentProfiles, ['DispatchCoordinator']);
+});

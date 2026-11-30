@@ -103,17 +103,31 @@ import {
   CandidateBundles,
   setBundlePolicySchema,
   createCandidateBundleSchema,
+  diffCandidateBundlesSchema,
   recordBundleEvaluationSchema,
   analyzeImpactSchema,
   compareSampleBuildsSchema,
   policyRequirementInputSchema,
 } from './candidate-bundles.js';
 import {
+  ComputeRegistry,
+  registerComputeEndpointSchema,
+  listComputeEndpointsSchema,
+  setComputeEndpointStatusSchema,
+  invokeComputeEndpointSchema,
+  getComputeInvocationSchema,
+} from './compute-registry.js';
+import {
   SolutionInstaller,
   getSolutionInstallation,
   listSolutionInstallations,
   resolveSolutionForCustomer,
 } from './solution-packages.js';
+import {
+  ResourceCatalog,
+  listResourcesSchema,
+  resourceLineageSchema,
+} from './resource-catalog.js';
 import { classificationSchema } from '../ontology/classification.js';
 import { actionBatchSchema, actionCallSchema } from '../ontology/invocation.js';
 import { actionLogSchema, listActionLog } from './action-log.js';
@@ -167,6 +181,7 @@ export type OntologyService = {
   schema: z.ZodType;
   mcpInputSchema: McpServiceInputSchema;
   description: string;
+  write: boolean;
   invoke: (principal: Principal, input: unknown, organizationId?: string) => Promise<unknown>;
   invokeForMcpOperator?: (principal: Principal, input: unknown, organizationId?: string) => Promise<unknown>;
 };
@@ -319,6 +334,12 @@ const evaluateBundleGateSchema = z.strictObject({
 const analyzeImpactServiceSchema = analyzeImpactSchema.safeExtend({
   ontologyRelease: z.string().min(1).max(128).optional(),
 });
+const listResourcesServiceSchema = listResourcesSchema.safeExtend({
+  ontologyRelease: z.string().min(1).max(128).optional(),
+});
+const resourceLineageServiceSchema = resourceLineageSchema.safeExtend({
+  ontologyRelease: z.string().min(1).max(128).optional(),
+});
 const compareSampleBuildsServiceSchema = compareSampleBuildsSchema.safeExtend({
   baselineRelease: z.string().min(1).max(128).optional(),
   candidateRelease: z.string().min(1).max(128).optional(),
@@ -375,6 +396,12 @@ export function ontologyServices(
     ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
     : undefined;
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
+  const computeRegistry = new ComputeRegistry(db, {
+    secrets: connOpts?.secrets,
+    allowLocalHttp: connOpts?.allowLocalHttp,
+    dnsLookup: connOpts?.dnsLookup,
+  });
+  const resourceCatalog = new ResourceCatalog(db);
   const requireSnapshots = () => {
     if (!inputSnapshots) {
       throw new Conflict('Pipeline snapshot storage is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
@@ -427,6 +454,7 @@ export function ontologyServices(
       schema,
       mcpInputSchema: extendMcpServiceSchema(schema),
       description,
+      write,
       invoke: (principal, raw, organizationId) => invoke(principal, raw, false, organizationId),
       ...(!write && options?.mcpOperatorRead && ontologyId === 'Eigos' && {
         invokeForMcpOperator: (principal, raw, organizationId) => invoke(principal, raw, true, organizationId),
@@ -1477,11 +1505,67 @@ export function ontologyServices(
     async (a, input) => candidateBundles.evaluateGate(a, await active(), input.bundleDigest, input.requiredPolicies),
   );
   register(
+    'diff_candidate_bundles',
+    'Compute a structured cross-layer diff between two Candidate Bundles (Ontology release, pipelines, Wasm components, agent/solution digests, and external MandoForge/compute artifacts).',
+    diffCandidateBundlesSchema,
+    false,
+    async (a, input) => candidateBundles.diffBundles(a, await active(), input),
+  );
+  register(
+    'register_compute_endpoint',
+    'Register or update a governed external Compute/Model endpoint (ML model, LLM, optimizer, GPU compute, or vector service) with SSRF protection, secretRef auth, and bound Ontology functions.',
+    registerComputeEndpointSchema,
+    true,
+    async (a, input) => computeRegistry.register(a, await active(), input),
+  );
+  register(
+    'list_compute_endpoints',
+    'List authorized external Compute/Model endpoints in the active scope.',
+    listComputeEndpointsSchema,
+    false,
+    async (a, input) => ({ items: await computeRegistry.list(a, await active(), input) }),
+  );
+  register(
+    'set_compute_endpoint_status',
+    'Set the lifecycle status (active, deprecated, disabled) of a registered external Compute/Model endpoint.',
+    setComputeEndpointStatusSchema,
+    true,
+    async (a, input) => computeRegistry.setStatus(a, await active(), input),
+  );
+  register(
+    'invoke_compute_endpoint',
+    'Invoke an active governed external Compute/Model endpoint (sync or async_callback) with DNS-pinned SSRF protection and persist an auditable invocation receipt.',
+    invokeComputeEndpointSchema,
+    true,
+    async (a, input) => computeRegistry.invoke(a, await active(), input),
+  );
+  register(
+    'get_compute_invocation',
+    'Read a persisted external Compute/Model invocation receipt by ID in the active scope.',
+    getComputeInvocationSchema,
+    false,
+    async (a, input) => computeRegistry.getInvocation(a, await active(), input.invocationId),
+  );
+  register(
     'analyze_change_impact',
-    'Compute the cross-layer blast radius of changing upstream source fields, pipelines, or Ontology properties across derived properties, interfaces, functions, actions, agents, processes, decision policies, and automation rules.',
+    'Compute the cross-layer blast radius of changing upstream source fields, pipelines, Ontology properties, interfaces, functions, or actions across derived properties, interfaces, functions, actions, agents, processes, decision policies, automation rules, and canonical MDN RIDs.',
     analyzeImpactServiceSchema,
     false,
     async (a, { ontologyRelease, ...input }) => candidateBundles.analyzeImpact(a, await resolveRelease(a, ontologyRelease), input),
+  );
+  register(
+    'list_resources',
+    'List authorized Ontology, data pipeline, automation, bundle, and solution resources in the active scope with canonical MDN RIDs and dependency links.',
+    listResourcesServiceSchema,
+    false,
+    async (a, { ontologyRelease, ...input }) => resourceCatalog.listResources(a, await resolveRelease(a, ontologyRelease), input),
+  );
+  register(
+    'resource_lineage',
+    'Traverse the unified upstream and/or downstream dependency graph from any authorized resource RID in the active scope.',
+    resourceLineageServiceSchema,
+    false,
+    async (a, { ontologyRelease, ...input }) => resourceCatalog.getResourceLineage(a, await resolveRelease(a, ontologyRelease), input),
   );
   register(
     'compare_sample_builds',

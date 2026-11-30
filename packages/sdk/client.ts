@@ -449,11 +449,57 @@ export class OntologyClient {
   ) {
     return this.service<T>('evaluate_bundle_gate', input, options);
   }
+  diffCandidateBundles<T = Record<string, unknown>>(
+    input: { baseBundleDigest: string; targetBundleDigest: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('diff_candidate_bundles', input, options);
+  }
+  registerComputeEndpoint<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('register_compute_endpoint', input, options);
+  }
+  listComputeEndpoints<T = Record<string, unknown>>(
+    input: { kind?: string; status?: string; name?: string; limit?: number } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_compute_endpoints', input, options);
+  }
+  setComputeEndpointStatus<T = Record<string, unknown>>(
+    input: { endpointId: string; status: 'active' | 'deprecated' | 'disabled' },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('set_compute_endpoint_status', input, options);
+  }
+  invokeComputeEndpoint<T = Record<string, unknown>>(
+    input: { endpointId: string; functionName?: string; input: Record<string, unknown>; idempotencyKey?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('invoke_compute_endpoint', input, options);
+  }
+  getComputeInvocation<T = Record<string, unknown>>(invocationId: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_compute_invocation', { invocationId }, options);
+  }
   analyzeChangeImpact<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
     return this.service<T>('analyze_change_impact', input, options);
   }
   compareSampleBuilds<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
     return this.service<T>('compare_sample_builds', input, options);
+  }
+  listResources<T = Record<string, unknown>>(
+    input: { kinds?: string[]; query?: string; limit?: number; ontologyRelease?: string } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ ontology: string; ontologyRelease: string; owner: string; items: T[] }>(
+      'list_resources',
+      input,
+      options,
+    );
+  }
+  resourceLineage<T = Record<string, unknown>>(
+    input: { rid: string; direction?: 'upstream' | 'downstream' | 'both'; maxDepth?: number; ontologyRelease?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('resource_lineage', input, options);
   }
 
   // --- D4a: Parameterized Solution Packages & Multi-Customer Installation ---

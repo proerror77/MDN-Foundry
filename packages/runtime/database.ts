@@ -25,6 +25,7 @@ import { initializeDataConnections } from './data-connections.js';
 import { initializePipelines } from './pipelines.js';
 import { initializePipelineSyncSchedules } from './pipeline-sync.js';
 import { initializeCandidateBundles } from './candidate-bundles.js';
+import { initializeComputeRegistry } from './compute-registry.js';
 import { initializeSolutionPackages } from './solution-packages.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeTimeSeries } from './time-series-sync.js';
@@ -756,6 +757,7 @@ export class Database {
     await initializePipelines(this);
     await initializePipelineSyncSchedules(this);
     await initializeCandidateBundles(this);
+    await initializeComputeRegistry(this);
     await initializeSolutionPackages(this);
     await initializeInboundListeners(this);
     await initializeTimeSeries(this);

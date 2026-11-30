@@ -1,6 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import {
+  foundryActionRid,
+  foundryAgentProfileRid,
+  foundryAutomationRuleRid,
+  foundryComputeEndpointRid,
+  foundryDataSourceRid,
+  foundryDecisionPolicyRid,
+  foundryDerivedPropertyRid,
+  foundryFunctionRid,
+  foundryInterfaceRid,
+  foundryObjectTypeRid,
+  foundryPipelineRid,
+  foundryProcessRid,
+  foundryPropertyRid,
+  isValidMdnRid,
+} from '../core/rid.js';
 import { combineClassification, type Classification } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import type { DerivedExpression } from '../ontology/schema.js';
@@ -57,6 +73,22 @@ export const pipelineRefSchema = z.strictObject({
   buildId: z.uuid().optional(),
 });
 
+export const externalArtifactKindSchema = z.enum([
+  'agent_release',
+  'agent_version',
+  'policy_revision',
+  'compute_endpoint',
+  'solution_overlay',
+]);
+
+export const externalArtifactRefSchema = z.strictObject({
+  rid: z.string().min(1).max(320).refine(isValidMdnRid, 'Invalid MDN RID'),
+  kind: externalArtifactKindSchema,
+  version: z.string().min(1).max(128),
+  digest: digestHexSchema,
+});
+export type ExternalArtifactRef = z.infer<typeof externalArtifactRefSchema>;
+
 export const createCandidateBundleSchema = z.strictObject({
   name: bundleNameSchema,
   baseBundleDigest: z.string().min(1).max(128).optional(),
@@ -66,6 +98,12 @@ export const createCandidateBundleSchema = z.strictObject({
   componentDigests: z.record(z.string().min(1).max(120), digestHexSchema).default({}),
   agentConfigDigest: digestHexSchema.optional(),
   solutionConfigDigest: digestHexSchema.optional(),
+  externalArtifacts: z.record(z.string().min(1).max(120), externalArtifactRefSchema).default({}),
+});
+
+export const diffCandidateBundlesSchema = z.strictObject({
+  baseBundleDigest: z.string().min(1).max(128),
+  targetBundleDigest: z.string().min(1).max(128),
 });
 
 export const evaluationCheckSchema = z.strictObject({
@@ -96,6 +134,10 @@ export const analyzeImpactSchema = z.strictObject({
   })).max(100).default([]),
   sourceFields: z.array(z.string().min(1).max(256)).max(100).default([]),
   pipelineId: z.uuid().optional(),
+  changedInterfaces: z.array(z.string().min(1).max(120)).max(100).default([]),
+  changedFunctions: z.array(z.string().min(1).max(120)).max(100).default([]),
+  changedActions: z.array(z.string().min(1).max(120)).max(100).default([]),
+  changedComputeEndpoints: z.array(z.uuid()).max(50).default([]),
 });
 
 export const compareSampleBuildsSchema = z.strictObject({
@@ -114,6 +156,21 @@ export interface CandidateBundleManifest {
   componentDigests: Record<string, string>;
   agentConfigDigest: string | null;
   solutionConfigDigest: string | null;
+  externalArtifacts?: Record<string, ExternalArtifactRef>;
+}
+
+export interface CandidateBundleDiff {
+  baseBundleDigest: string;
+  targetBundleDigest: string;
+  identical: boolean;
+  changedLayers: string[];
+  ontologyRelease: { before: string; after: string; changed: boolean };
+  projectionFingerprint: { before: string; after: string; changed: boolean };
+  agentConfigDigest: { before: string | null; after: string | null; changed: boolean };
+  solutionConfigDigest: { before: string | null; after: string | null; changed: boolean };
+  pipelines: { added: string[]; removed: string[]; changed: string[] };
+  componentDigests: { added: string[]; removed: string[]; changed: string[] };
+  externalArtifacts: { added: string[]; removed: string[]; changed: string[] };
 }
 
 export interface CandidateBundleRecord {
@@ -150,9 +207,13 @@ export interface BundleEvaluationRecord {
 }
 
 export interface ImpactReport {
+  ontology: string;
+  ontologyRelease: string;
   affectedProperties: { objectType: string; property: string }[];
   affectedObjectTypes: string[];
   affectedDataSources: string[];
+  affectedPipelineIds: string[];
+  affectedComputeEndpointIds: string[];
   affectedDerivedProperties: { objectType: string; property: string }[];
   affectedInterfaces: string[];
   affectedFunctions: string[];
@@ -161,6 +222,8 @@ export interface ImpactReport {
   affectedProcesses: string[];
   affectedDecisionPolicies: string[];
   affectedAutomationRules: { id: string; name: string; enabled: boolean }[];
+  affectedRids: string[];
+  impactDigest: string;
 }
 
 export interface SampleBuildDiff {
@@ -268,6 +331,10 @@ function canonicalManifest(manifest: CandidateBundleManifest): CandidateBundleMa
   const sortedComponents = Object.fromEntries(
     Object.keys(manifest.componentDigests).sort().map(k => [k, manifest.componentDigests[k]!]),
   );
+  const externalKeys = manifest.externalArtifacts ? Object.keys(manifest.externalArtifacts).sort() : [];
+  const sortedExternal = externalKeys.length > 0
+    ? Object.fromEntries(externalKeys.map(k => [k, manifest.externalArtifacts![k]!]))
+    : undefined;
   return {
     owner: manifest.owner,
     ontology: manifest.ontology,
@@ -277,6 +344,7 @@ function canonicalManifest(manifest: CandidateBundleManifest): CandidateBundleMa
     componentDigests: sortedComponents,
     agentConfigDigest: manifest.agentConfigDigest,
     solutionConfigDigest: manifest.solutionConfigDigest,
+    ...(sortedExternal ? { externalArtifacts: sortedExternal } : {}),
   };
 }
 
@@ -697,6 +765,7 @@ export class CandidateBundles {
       componentDigests: mergedComponents,
       agentConfigDigest: input.agentConfigDigest ?? null,
       solutionConfigDigest: input.solutionConfigDigest ?? null,
+      ...(Object.keys(input.externalArtifacts).length > 0 ? { externalArtifacts: input.externalArtifacts } : {}),
     });
     const bundleDigest = digest(manifest);
 
@@ -952,6 +1021,89 @@ export class CandidateBundles {
     return { bundleDigest: bundle.bundleDigest, ...result };
   }
 
+  async diffBundles(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<CandidateBundleDiff> {
+    const input = diffCandidateBundlesSchema.parse(raw);
+    const base = await this.get(access, model, input.baseBundleDigest, client);
+    const target = await this.get(access, model, input.targetBundleDigest, client);
+
+    const diffRecordMap = (
+      before: Record<string, unknown>,
+      after: Record<string, unknown>,
+    ): { added: string[]; removed: string[]; changed: string[] } => {
+      const added: string[] = [];
+      const removed: string[] = [];
+      const changed: string[] = [];
+      const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+      for (const key of keys) {
+        const hasBefore = Object.hasOwn(before, key);
+        const hasAfter = Object.hasOwn(after, key);
+        if (!hasBefore && hasAfter) added.push(key);
+        else if (hasBefore && !hasAfter) removed.push(key);
+        else if (digest(before[key]) !== digest(after[key])) changed.push(key);
+      }
+      return { added, removed, changed };
+    };
+
+    const ontologyReleaseChanged = base.manifest.ontologyRelease !== target.manifest.ontologyRelease;
+    const projectionChanged = base.manifest.projectionFingerprint !== target.manifest.projectionFingerprint;
+    const agentConfigChanged = base.manifest.agentConfigDigest !== target.manifest.agentConfigDigest;
+    const solutionConfigChanged = base.manifest.solutionConfigDigest !== target.manifest.solutionConfigDigest;
+    const pipelines = diffRecordMap(base.manifest.pipelines ?? {}, target.manifest.pipelines ?? {});
+    const componentDigests = diffRecordMap(base.manifest.componentDigests ?? {}, target.manifest.componentDigests ?? {});
+    const externalArtifacts = diffRecordMap(
+      base.manifest.externalArtifacts ?? {},
+      target.manifest.externalArtifacts ?? {},
+    );
+
+    const changedLayers: string[] = [];
+    if (ontologyReleaseChanged) changedLayers.push('ontologyRelease');
+    if (projectionChanged) changedLayers.push('projectionFingerprint');
+    if (pipelines.added.length || pipelines.removed.length || pipelines.changed.length) changedLayers.push('pipelines');
+    if (componentDigests.added.length || componentDigests.removed.length || componentDigests.changed.length) {
+      changedLayers.push('componentDigests');
+    }
+    if (agentConfigChanged) changedLayers.push('agentConfigDigest');
+    if (solutionConfigChanged) changedLayers.push('solutionConfigDigest');
+    if (externalArtifacts.added.length || externalArtifacts.removed.length || externalArtifacts.changed.length) {
+      changedLayers.push('externalArtifacts');
+    }
+
+    return {
+      baseBundleDigest: base.bundleDigest,
+      targetBundleDigest: target.bundleDigest,
+      identical: changedLayers.length === 0,
+      changedLayers,
+      ontologyRelease: {
+        before: base.manifest.ontologyRelease,
+        after: target.manifest.ontologyRelease,
+        changed: ontologyReleaseChanged,
+      },
+      projectionFingerprint: {
+        before: base.manifest.projectionFingerprint,
+        after: target.manifest.projectionFingerprint,
+        changed: projectionChanged,
+      },
+      agentConfigDigest: {
+        before: base.manifest.agentConfigDigest,
+        after: target.manifest.agentConfigDigest,
+        changed: agentConfigChanged,
+      },
+      solutionConfigDigest: {
+        before: base.manifest.solutionConfigDigest,
+        after: target.manifest.solutionConfigDigest,
+        changed: solutionConfigChanged,
+      },
+      pipelines,
+      componentDigests,
+      externalArtifacts,
+    };
+  }
+
   /**
    * Walks D1 lineage_edges + resolved Ontology definition graph (expanded imports + Shared Properties) +
    * Machinery processes + DecisionPolicies + persisted Automate rules & saved workflows to compute the full
@@ -966,12 +1118,14 @@ export class CandidateBundles {
     const doc = model.resolvedDocument;
     const propSet = new Set<string>(input.changedProperties.map(p => `${p.objectType}.${p.property}`));
     const typeSet = new Set<string>(input.changedProperties.map(p => p.objectType));
+    const affectedPipelineIds = new Set<string>();
+    if (input.pipelineId) affectedPipelineIds.add(input.pipelineId);
 
     // 1. Walk D1 lineage_edges forward from sourceFields or pipelineId to discover impacted Ontology properties
     if (input.sourceFields.length > 0 || input.pipelineId) {
       const rawEdgeRows = await this.db.withOwner(access.actorOwner, async () => {
         const params: unknown[] = [scopeOwner, model.document.id];
-        let sql = `SELECT e.build_id, e.source_kind, e.source_ref, e.target_kind, e.target_ref, b.output_classification
+        let sql = `SELECT e.build_id, b.pipeline_id, e.source_kind, e.source_ref, e.target_kind, e.target_ref, b.output_classification
           FROM ${this.db.schema}.lineage_edges e
           JOIN ${this.db.schema}.pipeline_builds b ON b.id = e.build_id
           WHERE e.owner=$1 AND e.ontology=$2`;
@@ -1001,6 +1155,7 @@ export class CandidateBundles {
           const set = frontierByBuild.get(buildId) ?? new Set<string>();
           set.add(srcRef);
           frontierByBuild.set(buildId, set);
+          if (row.pipeline_id) affectedPipelineIds.add(String(row.pipeline_id));
         }
       }
 
@@ -1068,7 +1223,7 @@ export class CandidateBundles {
     }
 
     // 4. Match Interfaces implemented by affected ObjectTypes (and transitive extends parents)
-    const affectedInterfaces = new Set<string>();
+    const affectedInterfaces = new Set<string>(input.changedInterfaces);
     for (const ot of doc.objectTypes) {
       if (!typeSet.has(ot.apiName)) continue;
       for (const [ifaceName, mapping] of Object.entries(ot.interfaces ?? {})) {
@@ -1093,8 +1248,37 @@ export class CandidateBundles {
     }
 
     // 5. Match Functions & Actions in resolved ontology to fixed point
-    const affectedFunctions = new Set<string>();
-    const affectedActions = new Set<string>();
+    const affectedFunctions = new Set<string>(input.changedFunctions);
+    const affectedActions = new Set<string>(input.changedActions);
+    const affectedComputeEndpointIds = new Set<string>();
+    if (input.changedComputeEndpoints.length > 0) {
+      await this.db.withOwner(access.actorOwner, async () => {
+        const rows = (await this.db.query<{
+          id: string;
+          bound_functions: unknown;
+          classification: Classification;
+        }>(
+          `SELECT id, bound_functions, classification
+           FROM ${this.db.schema}.compute_endpoints
+           WHERE owner=$1 AND ontology=$2 AND id = ANY($3::uuid[])`,
+          [scopeOwner, model.document.id, input.changedComputeEndpoints],
+          client,
+        )).rows;
+        for (const row of rows) {
+          try {
+            access.requireDataClassification(row.classification);
+          } catch {
+            continue;
+          }
+          affectedComputeEndpointIds.add(String(row.id));
+          if (Array.isArray(row.bound_functions)) {
+            for (const fnName of row.bound_functions) {
+              if (typeof fnName === 'string') affectedFunctions.add(fnName);
+            }
+          }
+        }
+      });
+    }
     let graphChanged = true;
     while (graphChanged) {
       graphChanged = false;
@@ -1212,21 +1396,59 @@ export class CandidateBundles {
       const dot = key.indexOf('.');
       return { objectType: key.slice(0, dot), property: key.slice(dot + 1) };
     });
+    const sortedObjectTypes = [...typeSet].sort();
+    const sortedDataSources = [...affectedDataSources].sort();
+    const sortedPipelineIds = [...affectedPipelineIds].sort();
+    const sortedComputeEndpointIds = [...affectedComputeEndpointIds].sort();
+    const sortedDerivedProperties = [...affectedDerivedMap.values()].sort((a, b) =>
+      `${a.objectType}.${a.property}`.localeCompare(`${b.objectType}.${b.property}`),
+    );
+    const sortedInterfaces = [...affectedInterfaces].sort();
+    const sortedFunctions = [...affectedFunctions].sort();
+    const sortedActions = [...affectedActions].sort();
+    const sortedAgentProfiles = [...affectedAgentProfiles].sort();
+    const sortedProcesses = [...affectedProcesses].sort();
+    const sortedDecisionPolicies = [...affectedDecisionPolicies].sort();
+
+    const ontologyId = model.document.id;
+    const ridSet = new Set<string>();
+    for (const p of affectedProperties) ridSet.add(foundryPropertyRid(ontologyId, p.objectType, p.property));
+    for (const dp of sortedDerivedProperties) ridSet.add(foundryDerivedPropertyRid(ontologyId, dp.objectType, dp.property));
+    for (const ot of sortedObjectTypes) ridSet.add(foundryObjectTypeRid(ontologyId, ot));
+    for (const ds of sortedDataSources) ridSet.add(foundryDataSourceRid(ontologyId, ds));
+    for (const pid of sortedPipelineIds) ridSet.add(foundryPipelineRid(pid));
+    for (const cid of sortedComputeEndpointIds) ridSet.add(foundryComputeEndpointRid(cid));
+    for (const iface of sortedInterfaces) ridSet.add(foundryInterfaceRid(ontologyId, iface));
+    for (const fn of sortedFunctions) ridSet.add(foundryFunctionRid(ontologyId, fn));
+    for (const act of sortedActions) ridSet.add(foundryActionRid(ontologyId, act));
+    for (const prof of sortedAgentProfiles) ridSet.add(foundryAgentProfileRid(ontologyId, prof));
+    for (const proc of sortedProcesses) ridSet.add(foundryProcessRid(ontologyId, proc));
+    for (const dp of sortedDecisionPolicies) ridSet.add(foundryDecisionPolicyRid(ontologyId, dp));
+    for (const rule of affectedAutomationRules) ridSet.add(foundryAutomationRuleRid(rule.id));
+    const affectedRids = [...ridSet].sort();
+
+    const reportBody = {
+      ontology: ontologyId,
+      ontologyRelease: model.release,
+      affectedProperties,
+      affectedObjectTypes: sortedObjectTypes,
+      affectedDataSources: sortedDataSources,
+      affectedPipelineIds: sortedPipelineIds,
+      affectedComputeEndpointIds: sortedComputeEndpointIds,
+      affectedDerivedProperties: sortedDerivedProperties,
+      affectedInterfaces: sortedInterfaces,
+      affectedFunctions: sortedFunctions,
+      affectedActions: sortedActions,
+      affectedAgentProfiles: sortedAgentProfiles,
+      affectedProcesses: sortedProcesses,
+      affectedDecisionPolicies: sortedDecisionPolicies,
+      affectedAutomationRules,
+      affectedRids,
+    };
 
     return {
-      affectedProperties,
-      affectedObjectTypes: [...typeSet].sort(),
-      affectedDataSources: [...affectedDataSources].sort(),
-      affectedDerivedProperties: [...affectedDerivedMap.values()].sort((a, b) =>
-        `${a.objectType}.${a.property}`.localeCompare(`${b.objectType}.${b.property}`),
-      ),
-      affectedInterfaces: [...affectedInterfaces].sort(),
-      affectedFunctions: [...affectedFunctions].sort(),
-      affectedActions: [...affectedActions].sort(),
-      affectedAgentProfiles: [...affectedAgentProfiles].sort(),
-      affectedProcesses: [...affectedProcesses].sort(),
-      affectedDecisionPolicies: [...affectedDecisionPolicies].sort(),
-      affectedAutomationRules,
+      ...reportBody,
+      impactDigest: digest(reportBody),
     };
   }
 

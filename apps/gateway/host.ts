@@ -350,7 +350,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const mcpServiceTools = [...services].map(([name, service]) => ({
     name,
     toolName: 'ontology_' + name,
-    toolConfig: { description: service.description, inputSchema: service.mcpInputSchema },
+    toolConfig: {
+      description: service.description,
+      inputSchema: service.mcpInputSchema,
+      annotations: {
+        readOnlyHint: !service.write,
+        destructiveHint: service.write,
+        openWorldHint: false,
+      },
+    },
   }));
   const submitTaskToolConfig = {
     description: business?.submitDescription ?? 'Submit a goal to the installed Ontology.',
