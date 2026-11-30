@@ -35,6 +35,7 @@ function openFleetDb(dbPath) {
       id TEXT PRIMARY KEY,
       installation_id TEXT NOT NULL REFERENCES fleet_installations(installation_id) ON DELETE CASCADE,
       reported_at TEXT NOT NULL,
+      reported_at_ms INTEGER NOT NULL,
       actual_json TEXT NOT NULL,
       health_status TEXT NOT NULL,
       last_verified_at TEXT,
@@ -43,7 +44,7 @@ function openFleetDb(dbPath) {
       signature_valid INTEGER NOT NULL,
       received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
-    CREATE INDEX IF NOT EXISTS fleet_reports_latest ON fleet_reports(installation_id, reported_at DESC, received_at DESC);
+    CREATE INDEX IF NOT EXISTS fleet_reports_latest ON fleet_reports(installation_id, reported_at_ms DESC, received_at DESC);
     CREATE TABLE IF NOT EXISTS fleet_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       installation_id TEXT NOT NULL,
@@ -119,13 +120,15 @@ export class FleetRegistry {
     const publicKeyPem = input.publicKeyPem ?? null;
 
     return transaction(this.db, () => {
+      const existing = this.db.prepare('SELECT customer, stage FROM fleet_installations WHERE installation_id=?').get(installationId);
+      if (existing && (existing.customer !== customer || existing.stage !== stage)) {
+        throw new Error(`Cannot change immutable identity (customer/stage) for existing installation ${installationId}`);
+      }
       this.db.prepare(`
         INSERT INTO fleet_installations (
           installation_id, customer, stage, channel, desired_solution, desired_solution_version, desired_archive_digest, public_key_pem
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(installation_id) DO UPDATE SET
-          customer = excluded.customer,
-          stage = excluded.stage,
           channel = excluded.channel,
           desired_solution = excluded.desired_solution,
           desired_solution_version = excluded.desired_solution_version,
@@ -183,28 +186,31 @@ export class FleetRegistry {
       }
 
       const prev = this.db.prepare(
-        'SELECT reported_at, report_digest FROM fleet_reports WHERE installation_id=? ORDER BY reported_at DESC, rowid DESC LIMIT 1',
+        'SELECT reported_at, reported_at_ms, report_digest FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
       ).get(report.installationId);
       const digest = reportDigest(report);
-      if (prev && Date.parse(report.reportedAt) < Date.parse(prev.reported_at)) {
-        throw new Error(`Stale fleet report rejected (${report.reportedAt} < ${prev.reported_at})`);
+      const reportedAtMs = Date.parse(report.reportedAt);
+      const normalizedReportedAt = new Date(reportedAtMs).toISOString();
+      if (prev && reportedAtMs < prev.reported_at_ms) {
+        throw new Error(`Stale fleet report rejected (${normalizedReportedAt} < ${prev.reported_at})`);
       }
-      if (prev && prev.report_digest === digest && prev.reported_at === report.reportedAt) {
+      if (prev && prev.report_digest === digest && prev.reported_at_ms === reportedAtMs) {
         return { duplicate: true, digest, status: this.statusOne(report.installationId) };
       }
 
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO fleet_reports (
-          id, installation_id, reported_at, actual_json, health_status, last_verified_at, blocked_reason, report_digest, signature_valid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, report_digest, signature_valid
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         report.installationId,
-        report.reportedAt,
+        normalizedReportedAt,
+        reportedAtMs,
         JSON.stringify(report.actual),
         report.health.status,
-        report.health.lastVerifiedAt ?? null,
+        report.health.lastVerifiedAt ? new Date(Date.parse(report.health.lastVerifiedAt)).toISOString() : null,
         report.blockedReason ?? null,
         digest,
         signatureValid,
@@ -255,7 +261,7 @@ export class FleetRegistry {
     const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(installationId);
     if (!inst) throw new Error(`Unknown installation: ${installationId}`);
     const latest = this.db.prepare(
-      'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at DESC, rowid DESC LIMIT 1',
+      'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
     ).get(installationId);
     return {
       installationId: inst.installation_id,

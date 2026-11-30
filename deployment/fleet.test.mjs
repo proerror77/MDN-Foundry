@@ -177,6 +177,55 @@ test('Apollo Fleet Registry tracks two isolated customer installations, verifies
   const recB = fleet('ingest-report', `--report=${reportBRecFile}`);
   assert.equal(recB.status.drift, 'in_sync');
 
+  // Re-registering existing installationId with a different customer or stage MUST fail closed
+  assert.throws(
+    () => fleet(
+      'register-installation',
+      '--installation-id=cust-a-prod',
+      '--customer=customer-b',
+      '--stage=production',
+      '--channel=release',
+      '--solution=mdn-crm',
+      '--desired-version=1.1.0',
+    ),
+    /Cannot change immutable identity/i,
+  );
+
+  // Fractional-second timestamp later than whole-second timestamp MUST sort chronologically as latest
+  const reportAFrac = makeReport(
+    '--installation-id=cust-a-prod',
+    '--customer=customer-a',
+    '--stage=production',
+    '--solution=mdn-crm',
+    '--solution-version=1.1.0',
+    `--archive-digest=${digest110}`,
+    '--foundry-version=0.9.0',
+    '--ontology-release=rel-a-2',
+    '--health-status=healthy',
+    '--reported-at=2026-11-30T01:00:00.500Z',
+    `--sign-key=${privA}`,
+  );
+  const reportAFracFile = join(dir, 'report-a-frac.json');
+  writeFileSync(reportAFracFile, JSON.stringify(reportAFrac));
+  const ingestedAFrac = fleet('ingest-report', `--report=${reportAFracFile}`);
+  assert.equal(ingestedAFrac.status.actual.ontologyRelease, 'rel-a-2');
+  assert.equal(ingestedAFrac.status.lastReportedAt, '2026-11-30T01:00:00.500Z');
+  // An older intermediate timestamp (01:00:00.250Z) MUST be rejected as stale
+  const reportAIntermediate = makeReport(
+    '--installation-id=cust-a-prod',
+    '--customer=customer-a',
+    '--stage=production',
+    '--solution=mdn-crm',
+    '--solution-version=1.1.0',
+    `--archive-digest=${digest110}`,
+    '--health-status=healthy',
+    '--reported-at=2026-11-30T01:00:00.250Z',
+    `--sign-key=${privA}`,
+  );
+  const reportAInterFile = join(dir, 'report-a-inter.json');
+  writeFileSync(reportAInterFile, JSON.stringify(reportAIntermediate));
+  assert.throws(() => fleet('ingest-report', `--report=${reportAInterFile}`), /Stale fleet report/i);
+
   const histB = fleet('history', '--installation-id=cust-b-prod');
   assert.deepEqual(histB.map(e => e.kind), ['registered', 'report_ingested', 'paused', 'resumed', 'report_ingested']);
 });
