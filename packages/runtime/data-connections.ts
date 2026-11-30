@@ -194,7 +194,7 @@ export interface DataConnectionSecretResolver {
 
 export type DataConnectionDnsLookup = (hostname: string) => Promise<LookupAddress[]>;
 
-const defaultDnsLookup: DataConnectionDnsLookup = hostname => lookup(hostname, { all: true, verbatim: true });
+export const defaultDnsLookup: DataConnectionDnsLookup = hostname => lookup(hostname, { all: true, verbatim: true });
 
 export interface DataConnectionOptions {
   /** Operator-configured root directories permitted for file_csv / file_parquet inputs. */
@@ -853,7 +853,7 @@ function isPrivateOrLoopbackIp(address: string): boolean {
 
 const FORBIDDEN_HTTP_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
 
-function validateHttpJsonUrlBase(rawUrl: string, allowLocalHttp: boolean): URL {
+export function validateHttpJsonUrlBase(rawUrl: string, allowLocalHttp: boolean): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'https:' && !(allowLocalHttp && parsed.protocol === 'http:')) {
     throw new InvalidInput('http_json connection URL must use https://');
@@ -874,7 +874,7 @@ function validateHttpJsonUrlBase(rawUrl: string, allowLocalHttp: boolean): URL {
   return parsed;
 }
 
-async function resolveValidatedAddresses(
+export async function resolveValidatedAddresses(
   hostname: string,
   allowLocalHttp: boolean,
   dnsLookup: DataConnectionDnsLookup,
@@ -1347,7 +1347,7 @@ export async function initializeDataConnections(db: Database): Promise<void> {
   `);
 }
 
-function authorizeDatasourceAccess(access: Access, model: PublishedOntology, datasource: string | null, write: boolean): void {
+export function authorizeDatasourceAccess(access: Access, model: PublishedOntology, datasource: string | null, write: boolean): void {
   if (!datasource) return;
   access.definition(model, 'datasource', datasource);
   if (write) {

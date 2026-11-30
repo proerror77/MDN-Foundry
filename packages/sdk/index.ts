@@ -1,6 +1,7 @@
 export * from './client.js';
 export * from './typed-client.js';
 export * from './pa-client.js';
+export * from '../core/rid.js';
 export * from '../ontology/network-federation.js';
 export {
   generateOntologyTypes,
