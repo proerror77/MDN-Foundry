@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { Config } from '../../packages/core/config.js';
 import type { VerifyToken } from './auth.js';
 import { z } from 'zod';
+import { implementationDigest } from '../../packages/runtime/implementation.js';
 
 const scopes = 'openid ontology:read ontology:write tasks:read tasks:write';
 const deviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -22,11 +23,17 @@ const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/"/g, '
 
 export function mountOntologyWorkbench(app: express.Express, config: Config, verify: VerifyToken, ontology: string, options: WorkbenchOptions = {}) {
   const directory = fileURLToPath(new URL('../ontology-workbench/', import.meta.url));
-  const importMap = options.imports && JSON.stringify({ imports: options.imports }).replace(/</g, '\\u003c');
+  // A cached EIGOS app.js can be an older, monolithic application. Keep the shell,
+  // solution entry and its relative imports in the same release namespace.
+  const assetRoot = '/workbench/build/' + (config.EIGOS_SOURCE_COMMIT ?? implementationDigest());
+  const assetUrl = (path: string) => path.startsWith('/workbench/') ? assetRoot + path.slice('/workbench'.length) : path;
+  const imports = options.imports && Object.fromEntries(Object.entries(options.imports).map(([key, path]) => [key, assetUrl(path)]));
+  const importMap = imports && JSON.stringify({ imports }).replace(/</g, '\\u003c');
   const html = readFileSync(join(directory, 'index.html'), 'utf8')
+    .replace(/(src|href)="(\/workbench\/[^"]+\.(?:js|css))"/g, (_match, attr: string, path: string) => attr + '="' + assetUrl(path) + '"')
     .replaceAll('<!-- brand -->', () => escapeHtml(options.brand ?? 'MDN Foundry'))
     .replace('__INSTALLATION_ONTOLOGY__', () => escapeHtml(ontology))
-    .replace('<!-- solution-style -->', () => options.stylesheet ? '<link rel="stylesheet" href="' + escapeHtml(options.stylesheet) + '">' : '')
+    .replace('<!-- solution-style -->', () => options.stylesheet ? '<link rel="stylesheet" href="' + escapeHtml(assetUrl(options.stylesheet)) + '">' : '')
     .replace('<!-- importmap -->', () => importMap ? '<script type="importmap">' + importMap + '</script>' : '')
     .replace('<!-- solution-pages -->', () => (options.pages ?? []).map(page =>
       '<button data-page="' + escapeHtml(page.id) + '">' + escapeHtml(page.label) + '</button>').join(''));
@@ -163,6 +170,14 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
     }
   });
   app.get(['/workbench/', '/workbench/index.html'], (_req, res) => res.type('html').send(html));
-  options.mountAssets?.(app);
-  app.use('/workbench', express.static(directory, {dotfiles: 'deny', index: false}));
+  const assets = express();
+  assets.disable('x-powered-by');
+  options.mountAssets?.(assets);
+  assets.use('/workbench', express.static(directory, {dotfiles: 'deny', index: false}));
+  app.use(assetRoot, (req, res, next) => {
+    const original = req.url;
+    req.url = '/workbench' + original;
+    assets(req, res, (error?: unknown) => { req.url = original; next(error); });
+  });
+  app.use(assets);
 }
