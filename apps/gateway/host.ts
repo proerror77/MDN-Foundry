@@ -431,9 +431,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     await confirmReadAccess(access);
     return result;
   };
+  const scopedActionInput = actionInput.safeExtend({ organization: organizationIdSchema.optional() });
   const apply = async (p: Principal, raw: unknown) => {
     requireScope(p, 'ontology:write');
-    const input = actionInput.parse(raw);
+    const input = scopedActionInput.parse(raw);
     const direct = !input.scenarioId;
     let access: Access;
     let model: PublishedOntology;
@@ -443,6 +444,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     } else {
       access = await Access.load(db, p, undefined, [input.ontology ?? ontologyId]);
       model = await modelFor(p, undefined, input.scenarioId, access, input.ontology);
+    }
+    if (input.organization !== undefined) {
+      access = access.forOrganization(input.organization);
     }
     const selected = capabilities.actions.resolve(access, model, input);
     return capabilities.actions.apply(access, model, selected.action, selected.input, input.requestId,

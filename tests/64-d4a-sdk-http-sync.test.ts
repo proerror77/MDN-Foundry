@@ -15,9 +15,12 @@ import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
-import { DataConnections } from '../packages/runtime/data-connections.js';
+import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
+import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { PipelineSyncScheduler } from '../packages/runtime/pipeline-sync.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
 import { packageSolution } from '../packages/runtime/solution-packages.js';
 import { Tasks } from '../packages/runtime/tasks.js';
 import { OntologyClient } from '../packages/sdk/client.js';
@@ -402,4 +405,225 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     preparedUpgrade.installation.id,
   );
   assert.equal(activated.installation.state, 'installed');
+});
+
+test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NOBYPASSRLS schedule tick, per-schedule checkpoints on failure, and claim_token lease fencing', async t => {
+  const f = await fixture();
+  const rlsRole = 'rls_sync_' + randomUUID().replaceAll('-', '').slice(0, 14);
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-p1-reg-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  try {
+    const doc = baseDoc('SyncRegOps', '1');
+    await setGrants(f.db, 'publisher', [
+      { resource: 'PlatformFixture', permission: 'manage_definition' },
+      { resource: 'SyncRegOps', permission: 'manage_definition' },
+    ]);
+    await f.publisher.refresh();
+    const metadata = new Metadata(f.db, 'SyncRegOps');
+    const model = await metadata.publish(doc, emptyBindings, f.publisher);
+
+    const owner = 'user:sync-reg-owner';
+    await setGrants(f.db, owner, [
+      ...businessGrants(model),
+      { resource: 'SyncRegOps', permission: 'view_definition' },
+      { resource: 'SyncRegOps', permission: 'edit_definition' },
+      { resource: 'SyncRegOps', permission: 'manage_definition' },
+      { resource: resource('SyncRegOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
+    ]);
+    const access = await Access.load(f.db, {
+      owner,
+      scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+    });
+
+    // 1. IPv4-mapped IPv6 and NAT64 SSRF addresses must be rejected
+    const strictConnections = new DataConnections(f.db, { allowedInputRoots: [allowedDir] });
+    for (const badUrl of [
+      'https://[::ffff:127.0.0.1]/orders',
+      'https://[::ffff:10.0.0.1]/orders',
+      'https://[::ffff:169.254.169.254]/latest/meta-data/',
+      'https://[64:ff9b::127.0.0.1]/orders',
+    ]) {
+      await assert.rejects(
+        () =>
+          strictConnections.register(access, model, {
+            name: 'bad-v6',
+            kind: 'http_json',
+            datasource: 'OrdersFeed',
+            config: { url: badUrl },
+          }),
+        /private or loopback/,
+        `Must reject SSRF URL ${badUrl}`,
+      );
+    }
+
+    // 2. Oversized HTTP stream must abort the upstream connection promptly
+    let upstreamClosed = false;
+    const oversizedServer = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = 'x'.repeat(2048);
+      const iv = setInterval(() => {
+        if (!res.destroyed) res.write(chunk);
+      }, 10);
+      req.on('close', () => {
+        upstreamClosed = true;
+        clearInterval(iv);
+      });
+    });
+    oversizedServer.listen(0, '127.0.0.1');
+    await once(oversizedServer, 'listening');
+    t.after(() => new Promise<void>(resolve => oversizedServer.close(() => resolve())));
+    const oversizedUrl = `http://127.0.0.1:${(oversizedServer.address() as AddressInfo).port}/stream`;
+
+    const localOpts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir, allowLocalHttp: true };
+    const localConns = new DataConnections(f.db, localOpts);
+    const localSnaps = new InputSnapshots(f.db, localOpts);
+    await localConns.register(access, model, {
+      name: 'oversized-http',
+      kind: 'http_json',
+      datasource: 'OrdersFeed',
+      config: { url: oversizedUrl, maxBytes: 1024, timeoutMs: 10_000 },
+    });
+    await assert.rejects(
+      () => localSnaps.capture(access, model, { connectionName: 'oversized-http' }),
+      /exceeded maxBytes/,
+    );
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(upstreamClosed, true, 'Upstream HTTP connection must be aborted on maxBytes violation');
+
+    // 3. Real NOBYPASSRLS role + ownerIsolation=true: tickOne discovers schedules, ignores manual snapshots,
+    //    preserves checkpoints when a build aborts, and advances only on succeeded builds!
+    let batchMode: 'abort' | 'good' = 'abort';
+    const feedServer = createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const since = u.searchParams.get('since');
+      const items =
+        batchMode === 'abort'
+          ? [{ id: 'bad-1', code: '', updatedAt: '2026-11-30T05:00:00Z' }]
+          : [{ id: 'good-1', code: 'ORD-GOOD', updatedAt: '2026-11-30T05:00:00Z' }];
+      const filtered = since ? items.filter(r => r.updatedAt > since) : items;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(filtered));
+    });
+    feedServer.listen(0, '127.0.0.1');
+    await once(feedServer, 'listening');
+    t.after(() => new Promise<void>(resolve => feedServer.close(() => resolve())));
+    const feedUrl = `http://127.0.0.1:${(feedServer.address() as AddressInfo).port}/feed`;
+
+    await installOwnerIsolation(f.db);
+    await f.db.query(`CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'rls-sync-pw' NOSUPERUSER NOBYPASSRLS`);
+    await f.db.query(`
+      GRANT USAGE ON SCHEMA ${f.schema} TO "${rlsRole}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.schema} TO "${rlsRole}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.schema} TO "${rlsRole}";
+    `);
+
+    const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    rlsUrl.username = rlsRole;
+    rlsUrl.password = 'rls-sync-pw';
+    const rlsDb = new Database(rlsUrl.href, f.schema, f.db.runtimeId, undefined, true);
+    try {
+      const rlsAccess = await Access.load(rlsDb, {
+        owner,
+        scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+      });
+      const rlsConns = new DataConnections(rlsDb, localOpts);
+      const rlsSnaps = new InputSnapshots(rlsDb, localOpts);
+      const rlsPipes = new Pipelines(rlsDb, localOpts);
+      const rlsSched = new PipelineSyncScheduler(rlsDb, localOpts);
+      const rlsMeta = new Metadata(rlsDb, 'SyncRegOps');
+
+      await rlsConns.register(rlsAccess, model, {
+        name: 'feed-http',
+        kind: 'http_json',
+        datasource: 'OrdersFeed',
+        syncMode: 'incremental',
+        watermarkColumn: 'updatedAt',
+        config: { url: feedUrl, watermarkParam: 'since' },
+      });
+      // Unrelated manual capture must NOT advance the schedule's checkpoint!
+      await rlsSnaps.capture(rlsAccess, model, { connectionName: 'feed-http', observedAt: '2026-11-30T04:00:00Z' });
+
+      const pipe = await rlsPipes.register(rlsAccess, model, {
+        name: 'strict-orders-pipe',
+        version: '1.0.0',
+        targetDatasource: 'OrdersFeed',
+        definition: {
+          primaryInput: 'raw',
+          inputs: [{ alias: 'raw', connectionName: 'feed-http' }],
+          steps: [],
+          expectations: [{ name: 'code-required', kind: 'not_null', field: 'code', onFailure: 'abort_build' }],
+        },
+      });
+      const sched = await rlsSched.configure(rlsAccess, model, {
+        pipelineId: pipe.id,
+        intervalSeconds: 60,
+        mode: 'incremental',
+        enabled: true,
+        startImmediately: true,
+      });
+
+      const baseNow = Date.now() + 10_000;
+      // Tick #1: build aborts because code is empty -> checkpoints MUST remain empty!
+      const tick1 = await rlsSched.tickOne(rlsMeta, new Date(baseNow));
+      assert.ok(tick1);
+      assert.equal(tick1.ok, false);
+      assert.equal(tick1.build?.state, 'aborted');
+      const afterAbort = (await rlsSched.list(rlsAccess, model))[0]!;
+      assert.deepEqual(afterAbort.checkpoints, {}, 'Aborted build must NOT advance incremental checkpoints');
+
+      // Tick #2: upstream fixes row -> schedule retries from empty checkpoint (NOT skipped by manual snapshot or aborted build!)
+      batchMode = 'good';
+      const tick2 = await rlsSched.tickOne(rlsMeta, new Date(baseNow + 5 * 60_000));
+      assert.ok(tick2);
+      assert.equal(tick2.ok, true);
+      assert.equal(tick2.build?.emittedRows, 1);
+      const afterSuccess = (await rlsSched.list(rlsAccess, model))[0]!;
+      assert.equal(afterSuccess.checkpoints['feed-http'], '2026-11-30T05:00:00Z');
+      assert.equal(afterSuccess.consecutiveFailures, 0);
+
+      // 4. Claim-token fencing: simulate lease hijack mid-run by replacing claim_token while upstream responds
+      let slowRelease!: () => void;
+      const slowBarrier = new Promise<void>(resolve => {
+        slowRelease = resolve;
+      });
+      const slowOpts = {
+        ...localOpts,
+        httpFetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          await slowBarrier;
+          return fetch(input, init);
+        }) as typeof fetch,
+      };
+      const slowSched = new PipelineSyncScheduler(rlsDb, slowOpts);
+      const tick3Promise = slowSched.tickOne(rlsMeta, new Date(baseNow + 10 * 60_000));
+      // Wait for claim_token to be written, then simulate another worker taking over the lease
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const newToken = randomUUID();
+      await f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules SET claim_token=$2 WHERE id=$1`, [sched.id, newToken]);
+      slowRelease();
+      const tick3 = await tick3Promise;
+      assert.ok(tick3);
+      assert.equal(tick3.fenced, true, 'Stale execution with superseded claim_token must be fenced');
+      const rowAfterFence = (
+        await f.db.query<{ claim_token: string; last_build_id: string }>(
+          `SELECT claim_token, last_build_id FROM ${f.schema}.pipeline_sync_schedules WHERE id=$1`,
+          [sched.id],
+        )
+      ).rows[0]!;
+      assert.equal(rowAfterFence.claim_token, newToken, 'Fenced worker must not clear the newer worker claim_token');
+      assert.equal(rowAfterFence.last_build_id, tick2.build?.id, 'Fenced worker must not overwrite last_build_id');
+    } finally {
+      await rlsDb.close();
+    }
+  } finally {
+    await f.db.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
+    await f.db.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
+    await f.db.query(`REVOKE ALL ON SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
+    await f.db.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
+    await f.close();
+  }
 });

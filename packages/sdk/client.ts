@@ -199,9 +199,14 @@ export class OntologyClient {
       signal,
     );
   }
-  apply(input: ActionInput, options: { scenarioId?: string; signal?: AbortSignal } = {}): Promise<ObjectRef> {
-    const { signal, ...scope } = options;
-    return this.request('ontology/actions', { ...input, ontology: this.ontology, ...scope }, signal);
+  apply(input: ActionInput, options: { scenarioId?: string; organization?: string; signal?: AbortSignal } = {}): Promise<ObjectRef> {
+    const { signal, organization, ...scope } = options;
+    const org = organization ?? this.options.organization;
+    return this.request(
+      'ontology/actions',
+      { ...input, ontology: this.ontology, ...(org !== undefined ? { organization: org } : {}), ...scope },
+      signal,
+    );
   }
   validateAction(input: ActionCall, signal?: AbortSignal) {
     return this.service<{ valid: true; phase: 'submission'; action: string; release: string }>('validate_action', input, signal);
@@ -483,7 +488,7 @@ export class OntologyClient {
     return this.service<T>('record_trace_correlation', input, options);
   }
   executionTrace<T = Record<string, unknown>>(
-    input: { taskId?: string; scenarioId?: string; requestId?: string; externalRunId?: string; pipelineBuildId?: string; after?: string; limit?: number },
+    input: { taskId?: string; requestId?: string; externalRunId?: string; pipelineBuildId?: string; after?: string; limit?: number },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('execution_trace', input, options);

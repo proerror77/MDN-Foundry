@@ -749,6 +749,34 @@ function buildPostgresSourceSql(config: z.infer<typeof postgresReadOnlyConfigSch
   return validateReadOnlySelectQuery(config.query!);
 }
 
+function expandIpv6(address: string): number[] | null {
+  const lower = address.toLowerCase();
+  // Handle IPv4-embedded suffix (e.g. ::ffff:127.0.0.1)
+  const v4Match = lower.match(/^(.*):(\d+\.\d+\.\d+\.\d+)$/);
+  let head = lower;
+  let extraGroups: number[] = [];
+  if (v4Match?.[1] !== undefined && v4Match[2]) {
+    const octets = v4Match[2].split('.').map(Number);
+    if (octets.length !== 4 || octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    head = v4Match[1] || '::';
+    extraGroups = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
+  }
+  const halves = head.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part: string) => (part ? part.split(':').map(h => parseInt(h, 16)) : []);
+  const left = parsePart(halves[0] ?? '');
+  const right = halves.length === 2 ? parsePart(halves[1] ?? '') : [];
+  if ([...left, ...right].some(n => Number.isNaN(n) || n < 0 || n > 0xffff)) return null;
+  const target = 8 - extraGroups.length;
+  if (halves.length === 1) {
+    if (left.length !== target) return null;
+    return [...left, ...extraGroups];
+  }
+  const zeros = target - left.length - right.length;
+  if (zeros < 0) return null;
+  return [...left, ...Array<number>(zeros).fill(0), ...right, ...extraGroups];
+}
+
 function isPrivateOrLoopbackIp(address: string): boolean {
   const family = isIP(address);
   if (family === 4) {
@@ -762,13 +790,29 @@ function isPrivateOrLoopbackIp(address: string): boolean {
     return false;
   }
   if (family === 6) {
-    const lower = address.toLowerCase();
-    if (lower === '::' || lower === '::1') return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
-      return true;
+    const groups = expandIpv6(address);
+    if (!groups) return true;
+    const isZeroPrefix = (count: number) => groups.slice(0, count).every(g => g === 0);
+    // Unspecified (::) and loopback (::1)
+    if (isZeroPrefix(7) && (groups[7] === 0 || groups[7] === 1)) return true;
+    // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
+    if ((isZeroPrefix(5) && groups[5] === 0xffff) || isZeroPrefix(6)) {
+      const a = (groups[6]! >> 8) & 0xff;
+      const b = groups[6]! & 0xff;
+      const c = (groups[7]! >> 8) & 0xff;
+      const d = groups[7]! & 0xff;
+      return isPrivateOrLoopbackIp(`${a}.${b}.${c}.${d}`);
     }
-    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped?.[1]) return isPrivateOrLoopbackIp(mapped[1]);
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0)) {
+      const a = (groups[6]! >> 8) & 0xff;
+      const b = groups[6]! & 0xff;
+      const c = (groups[7]! >> 8) & 0xff;
+      const d = groups[7]! & 0xff;
+      return isPrivateOrLoopbackIp(`${a}.${b}.${c}.${d}`);
+    }
+    // Unique local (fc00::/7) and link-local (fe80::/10)
+    if ((groups[0]! & 0xfe00) === 0xfc00 || (groups[0]! & 0xffc0) === 0xfe80) return true;
     return false;
   }
   return true;
@@ -909,6 +953,8 @@ async function fetchHttpJsonRows(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   timer.unref();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let completed = false;
   try {
     const response = await options.httpFetch(url.toString(), {
       method: 'GET',
@@ -917,9 +963,10 @@ async function fetchHttpJsonRows(
       signal: controller.signal,
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Conflict(`http_json upstream returned HTTP ${response.status}`);
     }
-    const reader = response.body?.getReader();
+    reader = response.body?.getReader();
     const chunks: Buffer[] = [];
     let total = 0;
     if (reader) {
@@ -928,6 +975,8 @@ async function fetchHttpJsonRows(
         if (done) break;
         total += value.byteLength;
         if (total > config.maxBytes) {
+          controller.abort();
+          await reader.cancel().catch(() => {});
           throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
         }
         chunks.push(Buffer.from(value));
@@ -935,10 +984,12 @@ async function fetchHttpJsonRows(
     } else {
       const buf = Buffer.from(await response.arrayBuffer());
       if (buf.byteLength > config.maxBytes) {
+        controller.abort();
         throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
       }
       chunks.push(buf);
     }
+    completed = true;
     const rawText = Buffer.concat(chunks).toString('utf8').trim();
     if (!rawText) return { rows: [], schema: { format: 'json', columns: [] } };
     let rows: Record<string, unknown>[];
@@ -965,6 +1016,10 @@ async function fetchHttpJsonRows(
     return { rows, schema: probeJsonRows(rows) };
   } finally {
     clearTimeout(timer);
+    if (!completed) {
+      controller.abort();
+      await reader?.cancel().catch(() => {});
+    }
   }
 }
 
