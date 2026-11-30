@@ -1,9 +1,10 @@
 import { z } from 'zod';
-import { NotFound, requireScope } from '../core/identity.js';
+import { Conflict, NotFound, requireScope } from '../core/identity.js';
+import { classificationSchema } from '../ontology/classification.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, resource, type Requirement } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { Metadata } from './metadata.js';
+import type { Metadata, PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -28,20 +29,53 @@ const events = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('commitment-receipt'), merchantAgent: name,
     step: z.enum(['hold', 'confirm', 'cancel', 'fulfill']), merchantRef: name,
     termsDigest: sha256, keyId: name, issuer: name.optional(), verifiedAt: name }),
+  z.strictObject({
+    kind: z.literal('external-run'),
+    externalRunId: name,
+    sourceSystem: name.optional(),
+    pipelineBuildId: z.uuid().optional(),
+    bundleDigest: z.string().min(1).max(128).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('pipeline-build'),
+    buildId: z.uuid(),
+    pipelineId: z.uuid(),
+    inputSnapshotIds: z.array(z.uuid()).max(32).optional(),
+  }),
 ]);
 export type TraceEvent = z.infer<typeof events>;
 
 const traceAnchor = z.strictObject({
   owner: ownerId, release: name, projection: name,
   taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), requestId: name.optional(),
+  externalRunId: name.optional(), pipelineBuildId: z.uuid().optional(),
 }).refine(anchor => anchor.taskId || anchor.scenarioId || anchor.requestId, 'Trace needs a durable task, Scenario or Action identity');
 export type TraceAnchor = z.infer<typeof traceAnchor>;
 
 export const executionTraceSchema = z.strictObject({
-  taskId: z.uuid().optional(), requestId: name.optional(),
+  taskId: z.uuid().optional(),
+  requestId: name.optional(),
+  externalRunId: name.optional(),
+  pipelineBuildId: z.uuid().optional(),
   after: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n).default('0'),
   limit: z.number().int().min(1).max(100).default(50),
-}).refine(input => Boolean(input.taskId) !== Boolean(input.requestId), 'Select exactly one task or Action');
+}).refine(
+  input => [input.taskId, input.requestId, input.externalRunId, input.pipelineBuildId].filter(Boolean).length === 1,
+  'Select exactly one taskId, requestId, externalRunId, or pipelineBuildId',
+);
+
+export const recordTraceCorrelationSchema = z.strictObject({
+  taskId: z.uuid().optional(),
+  scenarioId: z.uuid().optional(),
+  requestId: name.optional(),
+  externalRunId: name,
+  sourceSystem: name.optional(),
+  pipelineBuildId: z.uuid().optional(),
+  bundleDigest: z.string().min(1).max(128).optional(),
+}).refine(
+  input => Boolean(input.taskId || input.scenarioId || input.requestId),
+  'Correlation requires a durable taskId, scenarioId, or requestId',
+);
 
 export async function initializeExecutionTrace(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.execution_trace (
@@ -51,9 +85,13 @@ export async function initializeExecutionTrace(db: Database) {
     requirements jsonb NOT NULL, occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK (task_id IS NOT NULL OR scenario_id IS NOT NULL OR request_id IS NOT NULL)
   );
+  ALTER TABLE ${db.schema}.execution_trace ADD COLUMN IF NOT EXISTS external_run_id text;
+  ALTER TABLE ${db.schema}.execution_trace ADD COLUMN IF NOT EXISTS pipeline_build_id uuid;
   CREATE INDEX IF NOT EXISTS execution_trace_task ON ${db.schema}.execution_trace(owner,task_id,sequence) WHERE task_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS execution_trace_scenario ON ${db.schema}.execution_trace(owner,scenario_id,sequence) WHERE scenario_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS execution_trace_action ON ${db.schema}.execution_trace(owner,request_id,sequence) WHERE request_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS execution_trace_external_run ON ${db.schema}.execution_trace(owner,external_run_id,sequence) WHERE external_run_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS execution_trace_pipeline_build ON ${db.schema}.execution_trace(owner,pipeline_build_id,sequence) WHERE pipeline_build_id IS NOT NULL;
   CREATE OR REPLACE FUNCTION ${db.schema}.reject_execution_trace_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
   BEGIN
     RAISE EXCEPTION 'Execution trace is append-only';
@@ -72,14 +110,21 @@ export async function initializeExecutionTrace(db: Database) {
 export async function appendTrace(db: Database, anchor: TraceAnchor, data: TraceEvent, client?: Sql, requirements: readonly Requirement[] = []): Promise<void> {
   const origin = traceAnchor.parse(anchor), event = events.parse(data);
   if (event.kind === 'egress' && event.state === 'blocked' && event.documentRefs?.length) throw new Error('Blocked egress cannot record document identifiers');
+  const externalRunId = origin.externalRunId ?? (event.kind === 'external-run' ? event.externalRunId : null);
+  const pipelineBuildId = origin.pipelineBuildId
+    ?? (event.kind === 'external-run' ? event.pipelineBuildId ?? null : event.kind === 'pipeline-build' ? event.buildId : null);
   const write = (connection: Sql) => db.withTransactionOwner(connection, origin.owner, async () => {
-    const recorded = await db.query(`INSERT INTO ${db.schema}.execution_trace(owner,release,projection,task_id,scenario_id,request_id,event,requirements)
-      SELECT $1,$2,$3,$4,$5,$6,$7,$8 FROM ${db.schema}.releases p WHERE p.digest=$2 AND p.projection=$3
-      AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM ${db.schema}.tasks t WHERE t.owner=$1 AND t.id=$4 AND t.release=$2))
-      AND ($5::uuid IS NULL OR EXISTS(SELECT 1 FROM ${db.schema}.scenarios s WHERE s.owner=$1 AND s.id=$5 AND s.release=$2))`, [
-      origin.owner, origin.release, origin.projection, origin.taskId ?? null, origin.scenarioId ?? null,
-      origin.requestId ?? null, event, JSON.stringify(requirements),
-    ], connection);
+    const recorded = await db.query(
+      `INSERT INTO ${db.schema}.execution_trace(owner,release,projection,task_id,scenario_id,request_id,external_run_id,pipeline_build_id,event,requirements)
+       SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 FROM ${db.schema}.releases p WHERE p.digest=$2 AND p.projection=$3
+       AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM ${db.schema}.tasks t WHERE t.owner=$1 AND t.id=$4 AND t.release=$2))
+       AND ($5::uuid IS NULL OR EXISTS(SELECT 1 FROM ${db.schema}.scenarios s WHERE s.owner=$1 AND s.id=$5 AND s.release=$2))`,
+      [
+        origin.owner, origin.release, origin.projection, origin.taskId ?? null, origin.scenarioId ?? null,
+        origin.requestId ?? null, externalRunId, pipelineBuildId, event, JSON.stringify(requirements),
+      ],
+      connection,
+    );
     if (!recorded.rowCount) throw new NotFound('Execution trace origin is unavailable');
   });
   if (client && client !== db.pool) await write(client);
@@ -89,37 +134,197 @@ export async function appendTrace(db: Database, anchor: TraceAnchor, data: Trace
 
 type TraceRow = {
   sequence: string; release: string; projection: string; task_id: string | null; scenario_id: string | null;
-  request_id: string | null; occurred_at: Date; event: unknown; requirements: Requirement[];
+  request_id: string | null; external_run_id: string | null; pipeline_build_id: string | null;
+  occurred_at: Date; event: unknown; requirements: Requirement[];
 };
 type ActionRow = {
   request_id: string; action: string; release: string; projection: string; task_id: string | null;
   applied_at: Date; executor_kind: string | null; executor_id: string | null; changes: boolean; result: unknown;
 };
-type Root = { taskId: string | null; release: string; projection: string; state?: string };
+type Root = {
+  taskId: string | null;
+  taskIds: string[];
+  requestIds: string[];
+  release: string;
+  releases: string[];
+  projection: string;
+  state?: string;
+};
 
 export class ExecutionTrace {
   constructor(private readonly db: Database, private readonly metadata: Metadata) {}
 
+  /**
+   * Attach a durable external correlation anchor (external agent run ID, upstream D1 pipeline build ID,
+   * and/or D2 candidate bundle digest) to an owned task, Scenario, or committed Action.
+   */
+  async recordCorrelation(access: Access, model: PublishedOntology, raw: unknown): Promise<{
+    owner: string;
+    release: string;
+    projection: string;
+    taskId: string | null;
+    scenarioId: string | null;
+    requestId: string | null;
+    externalRunId: string;
+    sourceSystem: string | null;
+    pipelineBuildId: string | null;
+    bundleDigest: string | null;
+  }> {
+    requireScope(access.principal, 'ontology:write');
+    access.requireWriteScope(access.principal.owner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const input = recordTraceCorrelationSchema.parse(raw);
+    const owner = access.principal.owner;
+    const schema = this.db.schema;
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      let release: string | undefined;
+      let projection: string | undefined;
+
+      if (input.taskId) {
+        const row = (await this.db.query<{ release: string; projection: string }>(
+          `SELECT t.release, p.projection
+           FROM ${schema}.tasks t JOIN ${schema}.releases p ON p.digest=t.release
+           WHERE t.id=$1 AND t.owner=$2 AND p.body->>'id'=$3`,
+          [input.taskId, owner, model.document.id],
+        )).rows[0];
+        if (!row) throw new NotFound('Task is unavailable for trace correlation');
+        release = row.release;
+        projection = row.projection;
+      }
+
+      if (input.scenarioId) {
+        const row = (await this.db.query<{ release: string; projection: string }>(
+          `SELECT s.release, p.projection
+           FROM ${schema}.scenarios s JOIN ${schema}.releases p ON p.digest=s.release
+           WHERE s.id=$1 AND s.owner=$2 AND p.body->>'id'=$3`,
+          [input.scenarioId, owner, model.document.id],
+        )).rows[0];
+        if (!row) throw new NotFound('Scenario is unavailable for trace correlation');
+        if (release && release !== row.release) throw new Conflict('Scenario release does not match task release');
+        release = row.release;
+        projection = row.projection;
+      }
+
+      if (input.requestId) {
+        const row = (await this.db.query<{ action: string; release: string; projection: string }>(
+          `SELECT a.action, a.release, p.projection
+           FROM ${schema}.actions a JOIN ${schema}.releases p ON p.digest=a.release
+           WHERE a.request_id=$1 AND a.owner=$2 AND p.body->>'id'=$3`,
+          [input.requestId, owner, model.document.id],
+        )).rows[0];
+        if (!row || !access.allows({ ontology: model.document.id, permission: 'apply_action', resource: resource(model.document.id, 'action', row.action) })) {
+          throw new NotFound('Action request is unavailable for trace correlation');
+        }
+        if (release && release !== row.release) throw new Conflict('Action release does not match anchor release');
+        release = row.release;
+        projection = row.projection;
+      }
+
+      if (!release || !projection) {
+        throw new NotFound('Execution trace origin is unavailable');
+      }
+
+      if (input.pipelineBuildId) {
+        const buildRow = (await this.db.query<{ output_classification: unknown }>(
+          `SELECT output_classification FROM ${schema}.pipeline_builds
+           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+          [input.pipelineBuildId, owner, model.document.id],
+        )).rows[0];
+        if (!buildRow) throw new NotFound('Referenced pipeline build not found');
+        access.requireDataClassification(classificationSchema.parse(buildRow.output_classification));
+      }
+
+      if (input.bundleDigest) {
+        const bundleRow = (await this.db.query<{ bundle_digest: string }>(
+          `SELECT bundle_digest FROM ${schema}.candidate_bundles
+           WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
+          [input.bundleDigest, owner, model.document.id],
+        )).rows[0];
+        if (!bundleRow) throw new NotFound('Referenced candidate bundle not found');
+      }
+
+      const event: TraceEvent = {
+        kind: 'external-run',
+        externalRunId: input.externalRunId,
+        ...(input.sourceSystem ? { sourceSystem: input.sourceSystem } : {}),
+        ...(input.pipelineBuildId ? { pipelineBuildId: input.pipelineBuildId } : {}),
+        ...(input.bundleDigest ? { bundleDigest: input.bundleDigest } : {}),
+      };
+
+      await this.db.transaction(async tx => {
+        const recorded = await this.db.query(
+          `INSERT INTO ${schema}.execution_trace(owner,release,projection,task_id,scenario_id,request_id,external_run_id,pipeline_build_id,event,requirements)
+           SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 FROM ${schema}.releases p WHERE p.digest=$2 AND p.projection=$3`,
+          [
+            owner,
+            release,
+            projection,
+            input.taskId ?? null,
+            input.scenarioId ?? null,
+            input.requestId ?? null,
+            input.externalRunId,
+            input.pipelineBuildId ?? null,
+            event,
+            JSON.stringify(access.dataRequirements()),
+          ],
+          tx,
+        );
+        if (!recorded.rowCount) throw new NotFound('Execution trace origin is unavailable');
+      });
+
+      return {
+        owner,
+        release,
+        projection,
+        taskId: input.taskId ?? null,
+        scenarioId: input.scenarioId ?? null,
+        requestId: input.requestId ?? null,
+        externalRunId: input.externalRunId,
+        sourceSystem: input.sourceSystem ?? null,
+        pipelineBuildId: input.pipelineBuildId ?? null,
+        bundleDigest: input.bundleDigest ?? null,
+      };
+    });
+  }
+
   async read(access: Access, ontology: string, raw: unknown) {
     requireScope(access.principal, 'ontology:read');
     requireScope(access.principal, 'tasks:read');
+    access.requireReadScope(access.principal.owner);
     access.require(ontology, 'view_definition', ontology);
     const input = executionTraceSchema.parse(raw), { owner } = access.principal;
-    return this.db.withOwner(owner, async () => {
+    return this.db.withOwner(access.actorOwner, async () => {
       const root = await this.root(access, ontology, input);
       const db = this.db, schema = db.schema;
       const scenarios = (await db.query<{ scenario_id: string }>(`SELECT DISTINCT scenario_id FROM (
-        SELECT scenario_id FROM ${schema}.execution_trace WHERE owner=$1 AND release=$2
-          AND (task_id=$3 OR request_id=$4) AND scenario_id IS NOT NULL
-        UNION ALL SELECT scenario_id FROM ${schema}.scenario_actions WHERE owner=$1 AND task_id=$3
-      ) related ORDER BY scenario_id LIMIT 100`, [owner, root.release, root.taskId, input.requestId ?? null])).rows.map(row => row.scenario_id);
-      const rows = (await db.query<TraceRow>(`SELECT sequence::text,release,projection,task_id,scenario_id,request_id,occurred_at,event,requirements
-        FROM ${schema}.execution_trace WHERE owner=$1 AND sequence>$6::bigint
-          AND (($8::boolean AND task_id=$3) OR (release=$2 AND (task_id=$3 OR request_id=$4 OR scenario_id=ANY($5::uuid[]))))
-        ORDER BY sequence::bigint LIMIT $7`,
-        [owner, root.release, root.taskId, input.requestId ?? null, scenarios, input.after, input.limit + 1, Boolean(input.taskId)])).rows;
+        SELECT scenario_id FROM ${schema}.execution_trace WHERE owner=$1 AND release=ANY($2::text[])
+          AND (task_id=ANY($3::uuid[]) OR request_id=ANY($4::text[])
+            OR ($5::text IS NOT NULL AND external_run_id=$5)
+            OR ($6::uuid IS NOT NULL AND pipeline_build_id=$6))
+          AND scenario_id IS NOT NULL
+        UNION ALL SELECT scenario_id FROM ${schema}.scenario_actions WHERE owner=$1 AND task_id=ANY($3::uuid[])
+      ) related ORDER BY scenario_id LIMIT 100`, [
+        owner, root.releases, root.taskIds, root.requestIds, input.externalRunId ?? null, input.pipelineBuildId ?? null,
+      ])).rows.map(row => row.scenario_id);
+
+      const rows = (await db.query<TraceRow>(`SELECT sequence::text,release,projection,task_id,scenario_id,request_id,external_run_id,pipeline_build_id,occurred_at,event,requirements
+        FROM ${schema}.execution_trace WHERE owner=$1 AND sequence>$8::bigint
+          AND (
+            ($10::boolean AND task_id=ANY($3::uuid[]))
+            OR ($6::text IS NOT NULL AND external_run_id=$6)
+            OR ($7::uuid IS NOT NULL AND pipeline_build_id=$7)
+            OR (release=ANY($2::text[]) AND (task_id=ANY($3::uuid[]) OR request_id=ANY($4::text[]) OR scenario_id=ANY($5::uuid[])))
+          )
+        ORDER BY sequence::bigint LIMIT $9`,
+        [
+          owner, root.releases, root.taskIds, root.requestIds, scenarios,
+          input.externalRunId ?? null, input.pipelineBuildId ?? null,
+          input.after, input.limit + 1, Boolean(input.taskId),
+        ])).rows;
+
       const model = await this.metadata.active(ontology);
-      const visibleActions = await this.actions(access, ontology, root, input.requestId ?? null, scenarios);
+      const visibleActions = await this.actions(access, ontology, root, scenarios);
       const actionIds = visibleActions.map(row => row.request_id);
       const graph = new Objects(db, model, access);
       const actions = [];
@@ -131,10 +336,36 @@ export class ExecutionTrace {
           ...(resultRef ? { resultRef } : {}) });
       }
       const visibleEvents = [];
+      const externalRunIds = new Set<string>();
+      const pipelineBuildIds = new Set<string>();
+      const buildClearanceCache = new Map<string, boolean>();
+      const canSeePipelineBuild = async (buildId: string): Promise<boolean> => {
+        const cached = buildClearanceCache.get(buildId);
+        if (cached !== undefined) return cached;
+        const buildRow = (await db.query<{ output_classification: unknown }>(
+          `SELECT output_classification FROM ${schema}.pipeline_builds
+           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+          [buildId, owner, ontology],
+        )).rows[0];
+        let allowed = false;
+        if (buildRow) {
+          try {
+            access.requireDataClassification(classificationSchema.parse(buildRow.output_classification));
+            allowed = true;
+          } catch {
+            allowed = false;
+          }
+        }
+        buildClearanceCache.set(buildId, allowed);
+        return allowed;
+      };
       for (const row of rows.slice(0, input.limit)) {
         const parsed = events.safeParse(row.event);
         if (!parsed.success || !Array.isArray(row.requirements) || !await access.canReturn(row.requirements)) continue;
         const event = parsed.data;
+        const linkedBuildId = row.pipeline_build_id
+          ?? (event.kind === 'external-run' ? event.pipelineBuildId ?? null : event.kind === 'pipeline-build' ? event.buildId : null);
+        if (linkedBuildId && !(await canSeePipelineBuild(linkedBuildId))) continue;
         const requestId = row.request_id && actionIds.includes(row.request_id) ? row.request_id : null;
         if ((event.kind === 'merge' || event.kind === 'action-read') && !requestId) continue;
         const receipt = event.kind === 'source' ? await this.visibleObject(graph, event.receipt) : undefined;
@@ -142,8 +373,13 @@ export class ExecutionTrace {
         const refs = event.kind === 'document' ? [event.ref] : event.kind === 'egress' ? event.documentRefs ?? [] : [];
         if (!await this.referencesVisible(graph, refs)) continue;
         const evidence = receipt?.properties.evidence;
+        if (row.external_run_id) externalRunIds.add(row.external_run_id);
+        if (linkedBuildId) pipelineBuildIds.add(linkedBuildId);
         visibleEvents.push({ sequence: row.sequence, at: row.occurred_at, release: row.release, projection: row.projection,
-          taskId: row.task_id, scenarioId: row.scenario_id, requestId, ...event,
+          taskId: row.task_id, scenarioId: row.scenario_id, requestId,
+          ...(row.external_run_id ? { externalRunId: row.external_run_id } : {}),
+          ...(linkedBuildId ? { pipelineBuildId: linkedBuildId } : {}),
+          ...event,
           ...(typeof evidence === 'string' ? { evidence } : {}) });
       }
       const { effects, external } = await this.outcomes(access, root, actionIds);
@@ -154,11 +390,15 @@ export class ExecutionTrace {
       for (const row of history)
         if (await this.visibleObject(graph, row)) visibleHistory.push({ requestId: row.request_id, sequence: row.sequence });
 
-      const sources = root.taskId ? (await db.query<{ name: string; state: string }>(`SELECT name,state FROM ${schema}.source_calls
-        WHERE task_id=$1 AND name=ANY($2::text[]) ORDER BY name`, [root.taskId, visibleEvents.flatMap(event => event.kind === 'source' && event.callId ? [event.callId] : [])])).rows : [];
+      const sources = root.taskIds.length ? (await db.query<{ name: string; state: string }>(`SELECT name,state FROM ${schema}.source_calls
+        WHERE task_id=ANY($1::uuid[]) AND name=ANY($2::text[]) ORDER BY name`, [
+        root.taskIds, visibleEvents.flatMap(event => event.kind === 'source' && event.callId ? [event.callId] : []),
+      ])).rows : [];
       if (!await access.canReturn(access.dataRequirements())) throw new PermissionDenied('Trace permissions changed');
       return {
         taskId: root.taskId, state: root.state, release: root.release, projection: root.projection,
+        externalRunIds: [...externalRunIds].sort(),
+        pipelineBuildIds: [...pipelineBuildIds].sort(),
         events: visibleEvents,
         actions,
         editHistory: visibleHistory,
@@ -175,34 +415,81 @@ export class ExecutionTrace {
       const row = (await db.query<{ id: string; release: string; projection: string; state: string }>(`SELECT t.id,t.release,p.projection,t.state
         FROM ${db.schema}.tasks t JOIN ${db.schema}.releases p ON p.digest=t.release
         WHERE t.id=$1 AND t.owner=$2 AND p.body->>'id'=$3`, [input.taskId, owner, ontology])).rows[0];
-      if (row) return { taskId: row.id, release: row.release, projection: row.projection, state: row.state };
-    } else {
+      if (row) return { taskId: row.id, taskIds: [row.id], requestIds: [], release: row.release, releases: [row.release], projection: row.projection, state: row.state };
+    } else if (input.requestId) {
       const row = (await db.query<ActionRow>(`SELECT a.action,a.task_id,a.release,p.projection FROM ${db.schema}.actions a
         JOIN ${db.schema}.releases p ON p.digest=a.release WHERE a.owner=$1 AND a.request_id=$2 AND p.body->>'id'=$3`,
         [owner, input.requestId, ontology])).rows[0];
       if (row && access.allows({ ontology, permission: 'apply_action', resource: resource(ontology, 'action', row.action) }))
-        return { taskId: row.task_id, release: row.release, projection: row.projection };
+        return {
+          taskId: row.task_id,
+          taskIds: row.task_id ? [row.task_id] : [],
+          requestIds: [input.requestId],
+          release: row.release,
+          releases: [row.release],
+          projection: row.projection,
+        };
+    } else if (input.externalRunId || input.pipelineBuildId) {
+      if (input.pipelineBuildId) {
+        const buildRow = (await db.query<{ output_classification: unknown }>(
+          `SELECT output_classification FROM ${db.schema}.pipeline_builds
+           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+          [input.pipelineBuildId, owner, ontology],
+        )).rows[0];
+        if (!buildRow) throw new NotFound('Execution trace is unavailable');
+        try {
+          access.requireDataClassification(classificationSchema.parse(buildRow.output_classification));
+        } catch {
+          throw new NotFound('Execution trace is unavailable');
+        }
+      }
+      const matches = (await db.query<{ release: string; projection: string; task_id: string | null; request_id: string | null }>(
+        `SELECT t.release, p.projection, t.task_id, t.request_id
+         FROM ${db.schema}.execution_trace t
+         JOIN ${db.schema}.releases p ON p.digest=t.release
+         WHERE t.owner=$1 AND p.body->>'id'=$2
+           AND (($3::text IS NOT NULL AND t.external_run_id=$3) OR ($4::uuid IS NOT NULL AND t.pipeline_build_id=$4))
+         ORDER BY t.sequence ASC
+         LIMIT 100`,
+        [owner, ontology, input.externalRunId ?? null, input.pipelineBuildId ?? null],
+      )).rows;
+      if (matches.length) {
+        const first = matches[0]!;
+        const taskIds = [...new Set(matches.map(m => m.task_id).filter((v): v is string => Boolean(v)))];
+        const requestIds = [...new Set(matches.map(m => m.request_id).filter((v): v is string => Boolean(v)))];
+        const releases = [...new Set(matches.map(m => m.release))];
+        return {
+          taskId: taskIds[0] ?? null,
+          taskIds,
+          requestIds,
+          release: first.release,
+          releases,
+          projection: first.projection,
+        };
+      }
     }
     throw new NotFound('Execution trace is unavailable');
   }
 
-  private async actions(access: Access, ontology: string, root: Root, requestId: string | null, scenarios: string[]) {
+  private async actions(access: Access, ontology: string, root: Root, scenarios: string[]) {
     const { db } = this, schema = db.schema;
     const rows = (await db.query<ActionRow>(`SELECT a.request_id,a.action,a.release,p.projection,
       coalesce(a.task_id,history.task_id) AS task_id,a.applied_at,a.executor_kind,a.executor_id,a.result,
       EXISTS(SELECT 1 FROM ${schema}.action_changes j WHERE j.owner=a.owner AND j.request_id=a.request_id) AS changes
       FROM ${schema}.actions a JOIN ${schema}.releases p ON p.digest=a.release
       LEFT JOIN LATERAL (
-        SELECT $3::uuid AS task_id FROM ${schema}.edit_history h
+        SELECT h.task_id::uuid AS task_id FROM ${schema}.edit_history h
         WHERE a.task_id IS NULL AND h.owner=a.owner AND h.release=a.release AND h.request_id=a.request_id
-          AND h.task_id=$3::uuid::text LIMIT 1
+          AND h.task_id=ANY($3::text[]) LIMIT 1
       ) history ON true
-      WHERE a.owner=$1 AND a.release=$2
-        AND (a.task_id=$3 OR a.request_id=$4 OR history.task_id IS NOT NULL
+      WHERE a.owner=$1 AND a.release=ANY($2::text[])
+        AND (a.task_id=ANY($4::uuid[]) OR a.request_id=ANY($5::text[]) OR history.task_id IS NOT NULL
           OR EXISTS(SELECT 1 FROM ${schema}.execution_trace trace
-          WHERE trace.owner=a.owner AND trace.release=a.release AND trace.request_id=a.request_id AND trace.scenario_id=ANY($5::uuid[])
+          WHERE trace.owner=a.owner AND trace.release=a.release AND trace.request_id=a.request_id AND trace.scenario_id=ANY($6::uuid[])
             AND trace.event->>'kind'='merge'))
-      ORDER BY a.applied_at,a.request_id LIMIT 100`, [access.principal.owner, root.release, root.taskId, requestId, scenarios])).rows;
+      ORDER BY a.applied_at,a.request_id LIMIT 100`, [
+      access.principal.owner, root.releases, root.taskIds, root.taskIds, root.requestIds, scenarios,
+    ])).rows;
     return rows.filter(row => {
       const actionResource = resource(ontology, 'action', row.action);
       if (!access.allows({ ontology, permission: 'apply_action', resource: actionResource })) return false;
@@ -215,7 +502,7 @@ export class ExecutionTrace {
     const { db } = this, { owner } = access.principal;
     const rows = (await db.query<{ id: string; request_id: string; state: string; attempts: number; requirements: Requirement[] }>(
       `SELECT id,request_id,state,attempts,requirements FROM ${db.schema}.action_effects
-        WHERE owner=$1 AND release=$2 AND request_id=ANY($3::text[]) ORDER BY id LIMIT 100`, [owner, root.release, requestIds])).rows;
+        WHERE owner=$1 AND release=ANY($2::text[]) AND request_id=ANY($3::text[]) ORDER BY id LIMIT 100`, [owner, root.releases, requestIds])).rows;
     const effects = [];
     for (const row of rows)
       if (Array.isArray(row.requirements) && await access.canReturn(row.requirements))
@@ -226,8 +513,8 @@ export class ExecutionTrace {
       effect.id AS effect_id,op.state,op.created_at,op.updated_at,op.requirements
       FROM ${db.schema}.external_operations op LEFT JOIN ${db.schema}.action_effects effect
         ON effect.owner=op.owner AND effect.id=op.operation_key AND effect.id=ANY($4::text[])
-      WHERE op.owner=$1 AND (op.task_id=$2 OR op.request_id=ANY($3::text[]) OR effect.id IS NOT NULL)
-        ORDER BY op.created_at,op.operation_key LIMIT 100`, [owner, root.taskId, requestIds, effects.map(row => row.id)])).rows;
+      WHERE op.owner=$1 AND (op.task_id=ANY($2::uuid[]) OR op.request_id=ANY($3::text[]) OR effect.id IS NOT NULL)
+        ORDER BY op.created_at,op.operation_key LIMIT 100`, [owner, root.taskIds, requestIds, effects.map(row => row.id)])).rows;
     const external = [];
     for (const row of receipts)
       if (Array.isArray(row.requirements) && await access.canReturn(row.requirements))

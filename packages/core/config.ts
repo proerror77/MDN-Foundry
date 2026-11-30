@@ -82,6 +82,8 @@ export const configSchema = z.object({
   EIGOS_METRICS_PATH: z.string().regex(/^\/\S*$/, 'Metrics path must start with /').optional(),
   EIGOS_HARNESS_BIN: z.string().optional(), EIGOS_HARNESS_CREDENTIAL_FILE: z.string().optional(),
   EIGOS_AGENT_SANDBOX_ENABLED: z.enum(['true', 'false']).optional(),
+  EIGOS_PIPELINE_INPUT_ROOTS: z.string().optional(),
+  EIGOS_PIPELINE_SNAPSHOT_DIR: z.string().optional(),
   EIGOS_HARNESS_MODEL: z.string().default('gpt-6.1-sol'), EIGOS_HARNESS_REASONING_EFFORT: z.string().default('low'),
 });
 export type Config = z.infer<typeof configSchema>;
