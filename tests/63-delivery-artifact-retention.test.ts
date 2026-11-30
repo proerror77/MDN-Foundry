@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { CandidateBundles } from '../packages/runtime/candidate-bundles.js';
+import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { DeliveryArtifactRetention } from '../packages/runtime/log-retention.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
+import { fixture } from './platform-fixture.js';
+
+const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+
+const retentionOntology: OntologyDocument = {
+  id: 'RetentionLab',
+  version: '1',
+  objectTypes: [
+    {
+      apiName: 'Shipment',
+      displayName: 'Shipment',
+      description: 'Retention test shipment',
+      primaryKey: 'id',
+      titleProperty: 'code',
+      properties: {
+        id: { description: 'Shipment ID', schema: { type: 'string', minLength: 1 }, required: true },
+        code: { description: 'Shipment code', schema: { type: 'string', minLength: 1 }, required: true },
+        etaHours: { description: 'ETA hours', schema: { type: 'number' }, required: true },
+      },
+      interfaces: {},
+    },
+  ],
+  interfaceTypes: [],
+  linkTypes: [],
+  functionTypes: [
+    {
+      apiName: 'ReadShipmentFeed',
+      description: 'Source reader for shipments',
+      parameters: { type: 'object' },
+      returns: { type: 'object' },
+      source: 'FreightFeed',
+    },
+  ],
+  dataSources: [
+    {
+      apiName: 'ShipmentFeed',
+      objectType: 'Shipment',
+      function: 'ReadShipmentFeed',
+      properties: { id: 'id', code: 'code', etaHours: 'etaHours' },
+    },
+  ],
+  actionTypes: [],
+};
+
+const bindings = {
+  describe: () => ({
+    functions: { ReadShipmentFeed: 'ReadShipmentFeed:v1' },
+    sources: { FreightFeed: 'FreightFeed:v1' },
+  }),
+};
+
+test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving latest builds, open quarantine, ancestor chains, recent traces, and active bundle evaluations', async t => {
+  const f = await fixture();
+  t.after(f.close);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-retention-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  await setGrants(f.db, 'publisher', [
+    { resource: 'PlatformFixture', permission: 'manage_definition' },
+    { resource: 'RetentionLab', permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metadata = new Metadata(f.db, 'RetentionLab');
+  const model = await metadata.publish(retentionOntology, bindings, f.publisher);
+
+  const ownerA = 'retention-owner-a';
+  const ownerB = 'retention-owner-b';
+  for (const owner of [ownerA, ownerB]) {
+    await setGrants(f.db, owner, [
+      ...businessGrants(model),
+      { resource: 'RetentionLab', permission: 'view_definition' },
+      { resource: 'RetentionLab', permission: 'edit_definition' },
+      { resource: 'RetentionLab', permission: 'manage_definition' },
+      { resource: resource('RetentionLab', 'datasource', 'ShipmentFeed'), permission: 'ingest_source' },
+    ]);
+  }
+  const accessA = await Access.load(f.db, { owner: ownerA, scopes: ['ontology:read', 'ontology:write'] });
+  const accessB = await Access.load(f.db, { owner: ownerB, scopes: ['ontology:read', 'ontology:write'] });
+
+  writeFileSync(
+    join(allowedDir, 'shipments.csv'),
+    'id,code,etaHours\ns1,SHP-1,12\ns2,SHP-2,\n',
+    'utf8',
+  );
+
+  const opts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir };
+  const connections = new DataConnections(f.db, opts);
+  const snapshots = new InputSnapshots(f.db, opts);
+  const pipelines = new Pipelines(f.db, opts);
+  const bundles = new CandidateBundles(f.db, opts);
+
+  const registerAndRun = async (access: Access, connName: string, observedAt: string) => {
+    await connections.register(access, model, {
+      name: connName,
+      kind: 'file_csv',
+      datasource: 'ShipmentFeed',
+      config: { path: 'shipments.csv' },
+    });
+    const snap = await snapshots.capture(access, model, { connectionName: connName, observedAt });
+    const pipe = await pipelines.register(access, model, {
+      name: `pipe-${connName}`,
+      version: '1.0.0',
+      targetDatasource: 'ShipmentFeed',
+      definition: {
+        primaryInput: 'raw',
+        inputs: [{ alias: 'raw', connectionName: connName }],
+        steps: [{ id: 'parse', kind: 'normalize', rules: [{ field: 'etaHours', parseNumber: true }] }],
+        expectations: [{ name: 'eta-not-null', kind: 'not_null', field: 'etaHours', onFailure: 'quarantine_row' }],
+      },
+    });
+    return { snap, pipe };
+  };
+
+  // Owner A: builds on one pipeline:
+  // b1 + b1Replay (old, resolved quarantine -> fully prunable)
+  // b2 (old, has OPEN quarantine -> must be preserved!)
+  // b3 + b3Replay (old, b3 referenced by recent execution_trace -> must be preserved!)
+  // b4 (latest build -> must be preserved even if old!)
+  const { snap: snapA, pipe: pipeA } = await registerAndRun(accessA, 'conn-a', '2026-01-01T00:00:00Z');
+  const b1 = await pipelines.run(accessA, model, { pipelineId: pipeA.id, inputSnapshots: { raw: snapA.id }, mode: 'full' });
+  const q1 = (await pipelines.listQuarantined(accessA, model, b1.id))[0]!;
+  const b1Replay = await pipelines.replayQuarantined(accessA, model, {
+    quarantinedRowIds: [q1.id],
+    patches: { [q1.id]: { etaHours: '20' } },
+    resolutionNote: 'resolved old row',
+  });
+
+  const b2 = await pipelines.run(accessA, model, { pipelineId: pipeA.id, inputSnapshots: { raw: snapA.id }, mode: 'full' });
+  const b3 = await pipelines.run(accessA, model, { pipelineId: pipeA.id, inputSnapshots: { raw: snapA.id }, mode: 'full' });
+  const q3 = (await pipelines.listQuarantined(accessA, model, b3.id))[0]!;
+  await pipelines.replayQuarantined(accessA, model, {
+    quarantinedRowIds: [q3.id],
+    patches: { [q3.id]: { etaHours: '25' } },
+    resolutionNote: 'resolved for trace test',
+  });
+  const b4 = await pipelines.run(accessA, model, { pipelineId: pipeA.id, inputSnapshots: { raw: snapA.id }, mode: 'full' });
+
+  // Owner B: old build (must stay untouched when pruning with owner: ownerA)
+  const { snap: snapB, pipe: pipeB } = await registerAndRun(accessB, 'conn-b', '2026-01-01T00:00:00Z');
+  const bOtherOld = await pipelines.run(accessB, model, { pipelineId: pipeB.id, inputSnapshots: { raw: snapB.id }, mode: 'full' });
+  const qOther = (await pipelines.listQuarantined(accessB, model, bOtherOld.id))[0]!;
+  await pipelines.replayQuarantined(accessB, model, {
+    quarantinedRowIds: [qOther.id],
+    patches: { [qOther.id]: { etaHours: '30' } },
+  });
+
+  // Candidate bundles & evaluations for ownerA:
+  // activeBundle: 2 evaluations for same policy -> old non-latest pruned, latest preserved!
+  // supersededBundle: 1 old evaluation -> pruned because bundle is superseded & unactivated!
+  const activeBundle = await bundles.create(accessA, model, {
+    name: 'active-bundle',
+    ontologyRelease: model.release,
+    agentConfigDigest: sha256Hex('agent-active'),
+  });
+  const evalOldStale = await bundles.recordEvaluation(accessA, model, {
+    bundleDigest: activeBundle.bundleDigest,
+    policy: 'semantic_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: false,
+    checks: [{ name: 'first', passed: false }],
+  });
+  const evalLatest = await bundles.recordEvaluation(accessA, model, {
+    bundleDigest: activeBundle.bundleDigest,
+    policy: 'semantic_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'second', passed: true }],
+  });
+
+  const supersededBundle = await bundles.create(accessA, model, {
+    name: 'superseded-bundle',
+    ontologyRelease: model.release,
+    agentConfigDigest: sha256Hex('agent-old'),
+  });
+  const evalSuperseded = await bundles.recordEvaluation(accessA, model, {
+    bundleDigest: supersededBundle.bundleDigest,
+    policy: 'semantic_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'old', passed: true }],
+  });
+  await bundles.supersede(accessA, model, supersededBundle.bundleDigest);
+
+  // Backdate all pipeline builds, quarantined rows, and evaluations to 120 days ago,
+  // keeping b4 as the latest build (still 110 days ago, older than 90d cutoff).
+  const oldTs = '2026-01-10T00:00:00Z';
+  const latestOldTs = '2026-01-20T00:00:00Z';
+  const s = f.db.schema;
+  await f.db.query(`UPDATE ${s}.pipeline_builds SET started_at=$1, finished_at=$1 WHERE id <> $2`, [oldTs, b4.id]);
+  await f.db.query(`UPDATE ${s}.pipeline_builds SET started_at=$1, finished_at=$1 WHERE id = $2`, [latestOldTs, b4.id]);
+  await f.db.query(`UPDATE ${s}.quarantined_rows SET created_at=$1::timestamptz, resolved_at=CASE WHEN resolved_at IS NOT NULL THEN $1::timestamptz ELSE NULL END`, [oldTs]);
+  await f.db.query(`UPDATE ${s}.candidate_bundle_evaluations SET recorded_at=$1`, [oldTs]);
+
+  // Attach a recent execution_trace row referencing b3 -> b3 must NOT be pruned!
+  await f.db.query(
+    `INSERT INTO ${s}.execution_trace (owner, release, projection, request_id, pipeline_build_id, event, requirements, occurred_at)
+     VALUES ($1,$2,$3,$4,$5,'{"kind":"pipeline_correlated"}'::jsonb,'[]'::jsonb,$6)`,
+    [ownerA, model.release, model.projection, `req-${randomUUID()}`, b3.id, '2026-05-15T00:00:00Z'],
+  );
+
+  const retention = new DeliveryArtifactRetention(f.db);
+  const now = new Date('2026-06-01T00:00:00Z'); // cutoff = 2026-03-03 (90 days)
+
+  // 1. Dry-run returns exact counts without mutating any rows
+  const preview = await retention.prune({ days: 90, now, owner: ownerA, dryRun: true });
+  assert.equal(preview.dryRun, true);
+  assert.ok(preview.deleted.pipelineBuilds >= 2, 'b1 and b1Replay should be prunable');
+  assert.ok(preview.deleted.quarantinedRows >= 1, 'resolved q1 should be prunable');
+  assert.ok(preview.deleted.pipelineRowOutcomes >= 2);
+  assert.ok(preview.deleted.lineageEdges >= 1);
+  assert.equal(preview.deleted.candidateBundleEvaluations, 2, 'evalOldStale + evalSuperseded');
+
+  // Verify dry-run deleted nothing
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b1.id])).rowCount, 1);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.candidate_bundle_evaluations WHERE id=$1`, [evalOldStale.evaluation.id])).rowCount, 1);
+
+  // 2. Live prune scoped to ownerA
+  const actual = await retention.prune({ days: 90, now, owner: ownerA });
+  assert.equal(actual.dryRun, false);
+  assert.deepEqual(actual.deleted, preview.deleted);
+
+  // Pruned rows are gone
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b1.id])).rowCount, 0);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b1Replay.id])).rowCount, 0);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.quarantined_rows WHERE id=$1`, [q1.id])).rowCount, 0);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.candidate_bundle_evaluations WHERE id=$1`, [evalOldStale.evaluation.id])).rowCount, 0);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.candidate_bundle_evaluations WHERE id=$1`, [evalSuperseded.evaluation.id])).rowCount, 0);
+
+  // Protected invariants preserved!
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b2.id])).rowCount, 1, 'build with open quarantine preserved');
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.quarantined_rows WHERE build_id=$1 AND state='open'`, [b2.id])).rowCount, 1, 'open quarantined row preserved');
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b3.id])).rowCount, 1, 'build referenced by recent trace preserved');
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b4.id])).rowCount, 1, 'latest pipeline build preserved');
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.candidate_bundle_evaluations WHERE id=$1`, [evalLatest.evaluation.id])).rowCount, 1, 'latest evaluation on active bundle preserved');
+
+  // Owner B completely untouched
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [bOtherOld.id])).rowCount, 1, 'other owner untouched');
+});
