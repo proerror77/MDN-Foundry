@@ -8,7 +8,7 @@
 
 - **数据模型**：`organizations`（`id`, `display_name`, `status: active | suspended`）与 `organization_members`（`viewer | editor | admin`），对象与业务表通过 `owner = 'org:<id>'` 共享分区，公共目录使用 `owner = 'shared:public'`。
 - **PostgreSQL 严格 RLS（`packages/runtime/owner-isolation.ts`）**：
-  - 39 张租户数据表启用 `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` + 严格（`AS RESTRICTIVE`）策略 `eigos_owner_isolation`。
+  - 38 张租户数据表启用 `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` + 严格（`AS RESTRICTIVE`）策略 `eigos_owner_isolation`。
   - 辅助函数 `rls_can_read_scope` / `rls_can_write_scope` 在数据库层校验 `current_setting('eigos.owner')` 及其活跃组织成员角色，阻断跨租户读取与越权写入。
 - **Gateway 与 SDK 作用域切换**：
   - 所有 `/ontology/services/:operation` 与 MCP `ontology_*` 工具支持可选参数 `_organization`。
@@ -31,8 +31,8 @@
 - 每条输入行在 `pipeline_row_outcomes` 中可守恒追踪（`emitted` / `merged` / `dropped` / `quarantined`）；失败行进入 `quarantined_rows`，支持按行 JSON 修补后选择性重放（`replay_quarantined_rows`），同时在 `lineage_edges` 写入完整属性与对象血缘。
 
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
-- `pipeline_sync_schedules`（受严格 RLS 保护）记录管道周期同步配置、水位模式（`full` / `incremental`）与退避状态。
-- `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程，实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，自动沿用最新快照的 `watermarkTo` 作为下一次 `watermarkFrom`，并在失败时执行指数退避。可作为可选调度器注入 `apps/worker/worker.ts`。
+- `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态。
+- `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(actor)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。可作为可选调度器注入 `apps/worker/worker.ts`。
 
 ---
 
