@@ -41,7 +41,7 @@ import { Tasks, publicTask, type TaskResultProjection } from './tasks.js';
 import type { Actions } from './actions.js';
 import { z } from 'zod';
 import type { Principal } from '../core/identity.js';
-import { Conflict, PermissionDenied, requireScope } from '../core/identity.js';
+import { Conflict, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import { machineryModelSchema, objectRefSchema, ontologyName } from '../ontology/schema.js';
 import { MachineryExecution, machineryNextActionsInput, machineryReplanInput } from './machinery-execution.js';
 import { Access } from './access.js';
@@ -75,7 +75,35 @@ import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './
 import { asOfSchema } from './bitemporal.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
-import { ExecutionTrace, executionTraceSchema } from './execution-trace.js';
+import { ExecutionTrace, executionTraceSchema, recordTraceCorrelationSchema } from './execution-trace.js';
+import {
+  DataConnections,
+  InputSnapshots,
+  type DataConnectionOptions,
+  registerDataConnectionSchema,
+  captureInputSnapshotSchema,
+  previewInputSnapshotSchema,
+  dataConnectionKindSchema,
+  syncModeSchema,
+} from './data-connections.js';
+import {
+  Pipelines,
+  Lineage,
+  registerPipelineSchema,
+  runPipelineSchema,
+  previewPipelineSchema,
+  replayQuarantinedSchema,
+} from './pipelines.js';
+import {
+  CandidateBundles,
+  setBundlePolicySchema,
+  createCandidateBundleSchema,
+  recordBundleEvaluationSchema,
+  analyzeImpactSchema,
+  compareSampleBuildsSchema,
+  policyRequirementInputSchema,
+} from './candidate-bundles.js';
+import { classificationSchema } from '../ontology/classification.js';
 import { actionBatchSchema, actionCallSchema } from '../ontology/invocation.js';
 import { actionLogSchema, listActionLog } from './action-log.js';
 import {
@@ -90,6 +118,7 @@ import {
 import { Effects } from './effects.js';
 import {
   Organizations,
+  organizationIdSchema,
   createOrganizationSchema,
   getOrganizationSchema,
   listOrganizationsSchema,
@@ -104,7 +133,7 @@ export type ServiceRegistration = <S extends z.ZodType>(name: string, descriptio
   run: (access: Access, input: z.output<S>) => Promise<unknown>) => void;
 export type RegisterServices = (register: ServiceRegistration, db: Database, metadata: Metadata, actions: Actions) => void;
 
-const mcpOntologyExtension = { _ontology: z.string().optional() };
+const mcpOntologyExtension = { _ontology: z.string().optional(), _organization: organizationIdSchema.optional() };
 function buildMcpServiceSchema(schema: z.ZodType) {
   return (schema as z.ZodObject).safeExtend(mcpOntologyExtension);
 }
@@ -119,12 +148,16 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
   return extended;
 }
 
+export interface OntologyServicesOptions {
+  dataConnections?: DataConnectionOptions;
+}
+
 export type OntologyService = {
   schema: z.ZodType;
   mcpInputSchema: McpServiceInputSchema;
   description: string;
-  invoke: (principal: Principal, input: unknown) => Promise<unknown>;
-  invokeForMcpOperator?: (principal: Principal, input: unknown) => Promise<unknown>;
+  invoke: (principal: Principal, input: unknown, organizationId?: string) => Promise<unknown>;
+  invokeForMcpOperator?: (principal: Principal, input: unknown, organizationId?: string) => Promise<unknown>;
 };
 export type OntologyServiceMap = Map<string, OntologyService>;
 
@@ -234,6 +267,35 @@ const machineryProposeModelSchema = z.strictObject({
 });
 const refreshMachineryProposalEvidenceSchema = branchRevisionSchema.extend({ analysis: machineryAnalysisSchema });
 
+const connectionNameSchema = z.strictObject({ connectionName: z.string().min(1).max(80) });
+const listSnapshotsServiceSchema = z.strictObject({ connectionName: z.string().min(1).max(80).optional() });
+const registerDataConnectionServiceSchema = z.strictObject({
+  name: z.string().min(1).max(80),
+  kind: dataConnectionKindSchema,
+  datasource: ontologyName.optional(),
+  syncMode: syncModeSchema.optional(),
+  watermarkColumn: z.string().min(1).max(128).optional(),
+  secretRef: z.string().min(1).max(128).optional(),
+  classification: classificationSchema.optional(),
+  config: z.record(z.string(), z.unknown()),
+});
+const pipelineIdSchema = z.strictObject({ pipelineId: z.uuid() });
+const buildIdSchema = z.strictObject({ buildId: z.uuid() });
+const traceObjectLineageSchema = z.strictObject({ object: objectRefSchema });
+const tracePropertyLineageSchema = z.strictObject({ objectType: ontologyName, property: ontologyName });
+const bundleDigestSchema = z.strictObject({ bundleDigest: z.string().min(1).max(128) });
+const evaluateBundleGateSchema = z.strictObject({
+  bundleDigest: z.string().min(1).max(128),
+  requiredPolicies: z.array(policyRequirementInputSchema).max(32).optional(),
+});
+const analyzeImpactServiceSchema = analyzeImpactSchema.safeExtend({
+  ontologyRelease: z.string().min(1).max(128).optional(),
+});
+const compareSampleBuildsServiceSchema = compareSampleBuildsSchema.safeExtend({
+  baselineRelease: z.string().min(1).max(128).optional(),
+  candidateRelease: z.string().min(1).max(128).optional(),
+});
+
 export function ontologyServices(
   db: Database,
   metadata: Metadata,
@@ -242,8 +304,18 @@ export function ontologyServices(
   effects: Effects,
   actions: Actions,
   ontologyId = metadata.ontologyId,
+  serviceOptions?: OntologyServicesOptions,
 ): OntologyServiceMap {
   const active = () => metadata.active(ontologyId);
+  const resolveRelease = async (access: Access, release?: string) => {
+    if (!release) return active();
+    access.require(ontologyId, 'view_definition', ontologyId);
+    const model = await metadata.get(release);
+    if (model.document.id !== ontologyId) {
+      throw new NotFound('Ontology release is unavailable');
+    }
+    return model;
+  };
   const evaluations = new ScenarioEvaluations(db, actions, functions);
   const applications = new Applications(db),
     automation = new Automation(db, metadata, actions),
@@ -258,7 +330,28 @@ export function ontologyServices(
     timeSeries = new TimeSeriesSync(db),
     materializations = new Materializations(db),
     organizations = new Organizations(db),
-    governance = new Governance(db, metadata, bindings);
+    governance = new Governance(db, metadata, bindings),
+    lineage = new Lineage(db);
+  const connOpts = serviceOptions?.dataConnections;
+  const dataConnections = new DataConnections(db, {
+    allowedInputRoots: connOpts?.allowedInputRoots ?? [],
+    secrets: connOpts?.secrets,
+  });
+  const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
+  const pipelines = connOpts ? new Pipelines(db, { ...connOpts, functions }) : undefined;
+  const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
+  const requireSnapshots = () => {
+    if (!inputSnapshots) {
+      throw new Conflict('Pipeline snapshot storage is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    return inputSnapshots;
+  };
+  const requirePipelines = () => {
+    if (!pipelines) {
+      throw new Conflict('Pipeline runtime is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    return pipelines;
+  };
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
   const services: OntologyServiceMap = new Map();
   const register = <S extends z.ZodType>(
@@ -269,9 +362,14 @@ export function ontologyServices(
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
     options?: { mcpOperatorRead: true },
   ) => {
-    const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean) => {
+    const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
-      const access = await Access.load(db, principal);
+      let access = await Access.load(db, principal);
+      if (organizationId !== undefined) {
+        access = access.forOrganization(organizationId);
+        if (write) access.requireWriteScope(access.principal.owner);
+        else access.requireReadScope(access.principal.owner);
+      }
       if (mcpOperatorRead) access.require(ontologyId, 'view_definition', ontologyId, true);
       const result = await run(access, schema.parse(raw));
       if (!write && !(await access.canReturn(access.dataRequirements())))
@@ -282,9 +380,9 @@ export function ontologyServices(
       schema,
       mcpInputSchema: extendMcpServiceSchema(schema),
       description,
-      invoke: (principal, raw) => invoke(principal, raw, false),
+      invoke: (principal, raw, organizationId) => invoke(principal, raw, false, organizationId),
       ...(!write && options?.mcpOperatorRead && ontologyId === 'Eigos' && {
-        invokeForMcpOperator: (principal, raw) => invoke(principal, raw, true),
+        invokeForMcpOperator: (principal, raw, organizationId) => invoke(principal, raw, true, organizationId),
       }),
     });
   };
@@ -491,10 +589,17 @@ export function ontologyServices(
   );
   register(
     'execution_trace',
-    'Read causal identities and states for an owned task or committed Action.',
+    'Read causal identities and states for an owned task, committed Action, externalRunId, or pipelineBuildId.',
     executionTraceSchema,
     false,
     (a, input) => new ExecutionTrace(db, metadata).read(a, ontologyId, input),
+  );
+  register(
+    'record_trace_correlation',
+    'Attach a durable externalRunId, upstream pipelineBuildId, or bundleDigest correlation anchor to an owned task, Scenario, or Action.',
+    recordTraceCorrelationSchema,
+    true,
+    async (a, input) => new ExecutionTrace(db, metadata).recordCorrelation(a, await active(), input),
   );
   register(
     'validate_action',
@@ -1124,6 +1229,183 @@ export function ontologyServices(
     setOrganizationStatusSchema,
     true,
     (a, input) => organizations.setStatus(a, input),
+  );
+  // D1: Data Connections & Immutable Input Snapshots
+  register(
+    'register_data_connection',
+    'Register an external data connection (file_csv, file_parquet, or postgres_readonly) bound to a published DataSource.',
+    registerDataConnectionServiceSchema,
+    true,
+    async (a, input) => dataConnections.register(a, await active(), registerDataConnectionSchema.parse(input)),
+  );
+  register(
+    'list_data_connections',
+    'List data connections visible in the active owner or Organization scope.',
+    emptyObjectSchema,
+    false,
+    async a => ({ items: await dataConnections.list(a, await active()) }),
+  );
+  register(
+    'probe_data_connection',
+    'Probe schema column names, inferred types, and sample statistics for a registered data connection.',
+    connectionNameSchema,
+    false,
+    async (a, input) => dataConnections.probeSchema(a, await active(), input.connectionName),
+  );
+  register(
+    'capture_input_snapshot',
+    'Capture an immutable SHA-256 input snapshot from a registered data connection.',
+    captureInputSnapshotSchema,
+    true,
+    async (a, input) => requireSnapshots().capture(a, await active(), input),
+  );
+  register(
+    'list_input_snapshots',
+    'List immutable input snapshots visible in the active scope, optionally filtered by connectionName.',
+    listSnapshotsServiceSchema,
+    false,
+    async (a, input) => ({ items: await requireSnapshots().list(a, await active(), input.connectionName) }),
+  );
+  register(
+    'preview_input_snapshot',
+    'Preview bounded rows from an immutable input snapshot under classification controls.',
+    previewInputSnapshotSchema,
+    false,
+    async (a, input) => requireSnapshots().previewRows(a, await active(), input),
+  );
+  // D1: Pipelines, Data Expectations, Quarantine, Replay & Lineage
+  register(
+    'register_pipeline',
+    'Register an immutable versioned data pipeline definition with transforms, EntityResolution, and Data Expectations.',
+    registerPipelineSchema,
+    true,
+    async (a, input) => requirePipelines().register(a, await active(), input),
+  );
+  register(
+    'get_pipeline',
+    'Read an immutable pipeline definition by ID.',
+    pipelineIdSchema,
+    false,
+    async (a, input) => requirePipelines().get(a, await active(), input.pipelineId),
+  );
+  register(
+    'preview_pipeline',
+    'Dry-run a pipeline against fixed input snapshots without writing to live Ontology state.',
+    previewPipelineSchema,
+    false,
+    async (a, input) => requirePipelines().preview(a, await active(), input),
+  );
+  register(
+    'run_pipeline',
+    'Execute a pipeline against fixed input snapshots, emitting valid rows to Indexing and quarantining failing rows.',
+    runPipelineSchema,
+    true,
+    async (a, input) => requirePipelines().run(a, await active(), input),
+  );
+  register(
+    'get_pipeline_build',
+    'Read a pipeline build record including row conservation counts and Data Expectation results.',
+    buildIdSchema,
+    false,
+    async (a, input) => requirePipelines().getBuild(a, await active(), input.buildId),
+  );
+  register(
+    'list_quarantined_rows',
+    'List quarantined rows for a pipeline build under classification and datasource permissions.',
+    buildIdSchema,
+    false,
+    async (a, input) => ({ items: await requirePipelines().listQuarantined(a, await active(), input.buildId) }),
+  );
+  register(
+    'replay_quarantined_rows',
+    'Selectively replay quarantined rows with optional field patches without re-running the entire build.',
+    replayQuarantinedSchema,
+    true,
+    async (a, input) => requirePipelines().replayQuarantined(a, await active(), input),
+  );
+  register(
+    'trace_object_lineage',
+    'Trace an Ontology object back to its upstream pipeline builds, immutable input snapshots, row locators, and field edges.',
+    traceObjectLineageSchema,
+    false,
+    async (a, input) => lineage.traceObject(a, await active(), input.object),
+  );
+  register(
+    'trace_property_lineage',
+    'Trace an Ontology property backward to its upstream source fields and transform edges.',
+    tracePropertyLineageSchema,
+    false,
+    async (a, input) => lineage.traceProperty(a, await active(), input.objectType, input.property),
+  );
+  // D2: Cross-Layer Candidate Bundles, Impact Analysis, Sample Diff & Activation Gate
+  register(
+    'set_bundle_policy',
+    'Configure required evaluation policies (and trusted evaluatorKind bindings) gating Ontology release activation.',
+    setBundlePolicySchema,
+    true,
+    async (a, input) => candidateBundles.setPolicy(a, await active(), input),
+  );
+  register(
+    'get_bundle_policy',
+    'Read required evaluation policies configured for the active Ontology.',
+    emptyObjectSchema,
+    false,
+    async a => ({ ontology: ontologyId, requiredPolicies: await candidateBundles.getPolicy(a, await active()) }),
+  );
+  register(
+    'create_candidate_bundle',
+    'Create an immutable cross-layer Candidate Bundle manifest bound to an Ontology release, pipelines, Wasm components, and agent/solution digests.',
+    createCandidateBundleSchema,
+    true,
+    async (a, input) => candidateBundles.create(a, await resolveRelease(a, input.ontologyRelease), input),
+  );
+  register(
+    'get_candidate_bundle',
+    'Read a Candidate Bundle manifest and its current approval state.',
+    bundleDigestSchema,
+    false,
+    async (a, input) => candidateBundles.get(a, await active(), input.bundleDigest),
+  );
+  register(
+    'supersede_candidate_bundle',
+    'Explicitly mark a Candidate Bundle as superseded so it can no longer receive attestations or satisfy activation gates.',
+    bundleDigestSchema,
+    true,
+    async (a, input) => candidateBundles.supersede(a, await active(), input.bundleDigest),
+  );
+  register(
+    'record_bundle_evaluation',
+    'Record an immutable evaluation attestation (pipeline_diff, agent_eval, static_check, or human_signoff) for a Candidate Bundle.',
+    recordBundleEvaluationSchema,
+    true,
+    async (a, input) => candidateBundles.recordEvaluation(a, await active(), input),
+  );
+  register(
+    'evaluate_bundle_gate',
+    'Evaluate whether a Candidate Bundle currently satisfies all required activation policies.',
+    evaluateBundleGateSchema,
+    false,
+    async (a, input) => candidateBundles.evaluateGate(a, await active(), input.bundleDigest, input.requiredPolicies),
+  );
+  register(
+    'analyze_change_impact',
+    'Compute the cross-layer blast radius of changing upstream source fields, pipelines, or Ontology properties across derived properties, interfaces, functions, actions, agents, processes, decision policies, and automation rules.',
+    analyzeImpactServiceSchema,
+    false,
+    async (a, { ontologyRelease, ...input }) => candidateBundles.analyzeImpact(a, await resolveRelease(a, ontologyRelease), input),
+  );
+  register(
+    'compare_sample_builds',
+    'Dual dry-run baseline and candidate pipelines on fixed historical snapshots and return the per-object business diff without mutating live Ontology state.',
+    compareSampleBuildsServiceSchema,
+    false,
+    async (a, { baselineRelease, candidateRelease, ...input }) =>
+      candidateBundles.compareSampleBuilds(
+        a,
+        await resolveRelease(a, baselineRelease),
+        await resolveRelease(a, candidateRelease),
+        input,
+      ),
   );
   return services;
 }

@@ -4,6 +4,8 @@ import { FunctionInvocations, functionInvocationsQuery } from '../../packages/ru
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import {Applications} from '../../packages/runtime/applications.js';
 import { ontologyServices, OntologyServiceCache } from '../../packages/runtime/services.js';
+import type { DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import { organizationIdSchema } from '../../packages/runtime/organizations.js';
 import express, { type Request } from 'express';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -160,6 +162,8 @@ export interface HostAppOptions {
   metricsRequireAuth?: boolean;
   /** Maximum number of non-default ontologies cached in the per-host service LRU cache (default: 32). */
   maxCachedOntologies?: number;
+  /** Optional D1/D2 DataConnections & Pipelines runtime options (allowedInputRoots, snapshotStorageRoot, secrets). */
+  dataConnections?: DataConnectionOptions;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
@@ -321,9 +325,27 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         throw new PermissionDenied('This EIGOS account is suspended or its client authorization was revoked');
     };
   if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
+  const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
+    ?? (config.EIGOS_PIPELINE_SNAPSHOT_DIR
+      ? {
+          snapshotStorageRoot: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+          allowedInputRoots: config.EIGOS_PIPELINE_INPUT_ROOTS
+            ? config.EIGOS_PIPELINE_INPUT_ROOTS.split(',').map(s => s.trim()).filter(Boolean)
+            : [],
+        }
+      : undefined);
   const serviceCache = new OntologyServiceCache(
     ontologyId,
-    name => ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, name),
+    name => ontologyServices(
+      db,
+      metadata,
+      capabilities,
+      capabilities.functions,
+      capabilities.effects,
+      capabilities.actions,
+      name,
+      configuredDataConnections ? { dataConnections: configuredDataConnections } : undefined,
+    ),
     options?.maxCachedOntologies,
   );
   const services = serviceCache.defaultServices;
@@ -338,11 +360,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   };
   const codeMode = new CodeMode();
   app.post('/ontology/services/:operation',async(req,res)=>{
-    const {_ontology,...input}=serviceRequestBody.parse(req.body);
+    const {_ontology,_organization,...input}=serviceRequestBody.parse(req.body);
     const name=_ontology===undefined?ontologyId:ontologyName.parse(_ontology);
+    const org=_organization===undefined?undefined:organizationIdSchema.parse(_organization);
     const service=serviceCache.get(name).get(String(req.params.operation));
     if(!service)throw new NotFound('Ontology service is unavailable');
-    res.json(await service.invoke(principal(req),input));
+    res.json(await service.invoke(principal(req),input,org));
   });
   // Authenticated Stream Proxy: pushes batches without caller-managed monotonic offsets, idempotent by batchId.
   app.post('/ingest/streams/:ontology/:datasource/:stream', async (req, res) => {
@@ -664,13 +687,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     }
     for (const { name, toolName, toolConfig } of mcpServiceTools) {
       server.registerTool(toolName, toolConfig, input => response(() => {
-        const { _ontology, ...args } = input;
+        const { _ontology, _organization, ...args } = input;
         const selected = _ontology ? serviceCache.get(ontologyName.parse(_ontology)) : services;
+        const org = _organization === undefined ? undefined : organizationIdSchema.parse(_organization);
         const operation = selected.get(name);
         if (!operation) throw new NotFound('Ontology service is unavailable');
         if (!readScope && operation.invokeForMcpOperator && matchesOperator(config.EIGOS_MCP_OPERATOR_MACHINERY))
-          return operation.invokeForMcpOperator(p, args);
-        return operation.invoke(p, args);
+          return operation.invokeForMcpOperator(p, args, org);
+        return operation.invoke(p, args, org);
       }));
     }
     server.registerTool('submit_task', submitTaskToolConfig, input => response(async () => publicTask(await tasks.submit(p, input))));
