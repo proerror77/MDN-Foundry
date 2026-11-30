@@ -166,10 +166,15 @@ export class OntologyClient {
   }
   query<T = ObjectData>(
     query: Query,
-    options: { scenarioId?: string; taskId?: string; signal?: AbortSignal } = {},
+    options: { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal } = {},
   ): Promise<QueryResult<T>> {
-    const { signal, ...scope } = options;
-    return this.request('ontology/query', { query, ontology: this.ontology, ...scope }, signal);
+    const { signal, organization, ...scope } = options;
+    const org = organization ?? this.options.organization;
+    return this.request(
+      'ontology/query',
+      { query, ontology: this.ontology, ...(org !== undefined ? { organization: org } : {}), ...scope },
+      signal,
+    );
   }
   async *evaluateStream<T>(name: string, input: Record<string, unknown>,
     options: { scenarioId?:string; taskId?:string; signal?:AbortSignal } = {}): AsyncGenerator<{type:'chunk';text:string}|{type:'result';value:T}> {

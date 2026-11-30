@@ -210,6 +210,7 @@ const query = (input) =>
     ontology: state.ontology,
     query: input,
     ...(state.scenario ? { scenarioId: state.scenario } : {}),
+    ...(state.organization ? { organization: state.organization } : {}),
   });
 // The relationship service rejects more than 100 objects, so related objects page through
 // the authorized Link query. A short page does not end the read; only an empty cursor does.
@@ -230,6 +231,7 @@ async function relatedObjects(object, link, { scenarioId = state.scenario, compl
       ontology: state.ontology,
       query: { type, from: { object, link }, limit: 100, ...(cursor ? { cursor } : {}) },
       ...(scenarioId ? { scenarioId } : {}),
+      ...(state.organization ? { organization: state.organization } : {}),
     });
     items.push(...page.items);
     cursor = page.cursor;
@@ -2539,7 +2541,19 @@ async function refreshOrganizations() {
   scopeSelect.value = state.organization ?? '';
 }
 async function setOrganization(orgId) {
-  state.organization = orgId || null;
+  const next = orgId || null;
+  if (state.organization !== next) {
+    // Close any active scenario session under the previous organization scope before switching.
+    if (state.session) {
+      await service('close_scenario_session', { sessionId: state.session }).catch(() => {});
+    }
+    state.session = null;
+    state.scenario = null;
+    state.selected = null;
+    state.rows = [];
+    state.cursor = undefined;
+  }
+  state.organization = next;
   if (state.organization) sessionStorage.setItem('foundry_workbench_org', state.organization);
   else sessionStorage.removeItem('foundry_workbench_org');
   const scopeSelect = $('#organization-scope');
