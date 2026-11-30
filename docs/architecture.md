@@ -30,6 +30,9 @@ flowchart LR
 | AIP 的受治理工具访问 | AgentDriver 在同一 Principal 和数据可见范围内调用查询、Function 和 Action。确定性调用可跳过模型 | Agent、Worker 与 Gateway 属于 Engine。模型供应商、账号和业务提示由安装或业务包提供。[AIP](https://www.palantir.com/docs/foundry/aip/overview/) |
 | OSDK 和 Developer Console | 公共 TypeScript 客户端、PA 任务生命周期、从定义生成业务类型。客户端选择安装地址和凭据 | SDK 单独发包。应用消费自己的类型包，服务端每次执行仍复核权限。应用资源选择和 SDK 发布当前通过代码与构建工具完成。[OSDK](https://www.palantir.com/docs/foundry/ontology-sdk/overview/) · [应用限制](https://www.palantir.com/docs/foundry/developer-console/application-restrictions) |
 | Apollo 的按环境交付 | 固定 Engine、Solution、数据库、原生协议和内容摘要，记录安装身份、发布和验证回执 | Foundry 产出核心制品，EIGOS 组装自己的 VM 配置。每个客户独立升级。集中式发布控制台属于后续产品范围。[Apollo](https://www.palantir.com/docs/apollo/core/overview/) |
+| Organizations 与共享对象图谱（`0.9.0+`） | `organizations`、`organization_members`（`viewer`/`editor`/`admin`）、`org:<id>` 与 `shared:public` 作用域；39 张租户受保护表统一启用 PostgreSQL 严格 `eigos_owner_isolation` RLS；原地增量发布与跨作用域链接 | Engine、Gateway（`_organization`）、Query Kernel v4 与 Workbench（`组织与协作`）。详见 [数据集成与交付平台](delivery-platform.md) |
+| Data Connection、Pipeline Builder 与 Lineage（`0.10.0+`） | `file_csv` / `file_parquet` / `postgres_readonly` / `http_json`（SSRF 保护）只读连接、SHA-256 不可变快照、声明式管道与 Data Expectations、行级隔离重放、字段血缘追溯、`PipelineSyncScheduler` 周期增量同步 | Engine（`data-connections.ts`、`pipelines.ts`、`pipeline-sync.ts`）、Worker、Gateway HTTP/MCP、SDK 与 Workbench（`数据管道`）。详见 [数据集成与交付平台](delivery-platform.md) |
+| Candidate Bundles、跨层影响分析与 Solution 封装（`0.10.0+`） | 跨层 `analyzeImpact`、历史快照双跑 `compareSampleBuilds`、`CandidateBundle` 与 `Metadata.activate` 同步门禁、参数化 `SolutionPackage` / 客户 Overlay 与 `SolutionInstaller`、跨系统 `execution_trace` 关联、`DeliveryArtifactRetention` 留存清理 | Engine（`candidate-bundles.ts`、`solution-packages.ts`、`log-retention.ts`）、Gateway HTTP/MCP、SDK 与 Workbench（`变更与门禁`）。详见 [数据集成与交付平台](delivery-platform.md) |
 
 ## 仓库与版本
 
