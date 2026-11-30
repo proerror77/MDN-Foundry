@@ -628,7 +628,11 @@ test('D2 Candidate Bundle manifest, monotonic attestations, fail-closed latest b
       /Permission|denied|manage_definition/i,
     );
     await bundles.setPolicy(managerAccess, modelV1, {
-      requiredPolicies: ['pipeline_sample_diff', 'agent_eval', 'semantic_signoff'],
+      requiredPolicies: [
+        { policy: 'pipeline_sample_diff', evaluatorKind: 'pipeline_diff' },
+        { policy: 'agent_eval', evaluatorKind: 'agent_eval' },
+        { policy: 'semantic_signoff', evaluatorKind: 'human_signoff' },
+      ],
     });
 
     // Prepare candidate Ontology release v2
@@ -694,6 +698,30 @@ test('D2 Candidate Bundle manifest, monotonic attestations, fail-closed latest b
         checks: [{ name: 'signoff', passed: true }],
       }),
       /Permission|denied|manage_definition/i,
+    );
+
+    // Editor CANNOT bypass semantic_signoff by spoofing evaluatorKind='static_check' (P1 regression test)
+    await assert.rejects(
+      () => bundles.recordEvaluation(editorAccess, preparedV2, {
+        bundleDigest: bundleB1.bundleDigest,
+        policy: 'semantic_signoff',
+        evaluatorKind: 'static_check',
+        passed: true,
+        checks: [{ name: 'spoofed-signoff', passed: true }],
+      }),
+      /Permission|denied|manage_definition|requires evaluatorKind/i,
+    );
+
+    // Even a manager cannot satisfy a human_signoff policy with a mismatched evaluatorKind
+    await assert.rejects(
+      () => bundles.recordEvaluation(managerAccess, preparedV2, {
+        bundleDigest: bundleB1.bundleDigest,
+        policy: 'semantic_signoff',
+        evaluatorKind: 'static_check',
+        passed: true,
+        checks: [{ name: 'wrong-kind', passed: true }],
+      }),
+      /requires evaluatorKind "human_signoff"/,
     );
 
     // Record passing pipeline_sample_diff (future expiry) + expired agent_eval + human signoff
@@ -1025,6 +1053,348 @@ test('D2 Organizations RLS isolation, cross-tenant baseBundleDigest rejection, a
     await f.db.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
     await f.db.query(`REVOKE ALL ON SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
     await f.db.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
+    rmSync(rootDir, { recursive: true, force: true });
+    await f.close();
+  }
+});
+
+test('D2 regressions: pre-policy evaluator_mismatch gate, saved workflow UUIDs, Shared Properties & interface-aliased derived paths, absent-vs-null sample diff, and supersede concurrency lock', async () => {
+  const f = await fixture();
+  const rootDir = mkdtempSync(join(tmpdir(), 'eigos-d2-reg-'));
+  const allowedDir = join(rootDir, 'allowed');
+  const snapshotDir = join(rootDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  try {
+    const regDoc: OntologyDocument = {
+      id: 'RegressionOps',
+      version: '1.0.0',
+      sharedProperties: [
+        {
+          apiName: 'SharedMargin',
+          description: 'Shared derived property compiled onto resolvedDocument',
+          schema: { type: 'number' },
+          required: false,
+          derived: {
+            op: 'subtract',
+            left: { op: 'property', property: 'slaHours' },
+            right: { op: 'property', property: 'etaHours' },
+          },
+        },
+      ],
+      objectTypes: [
+        {
+          apiName: 'Parcel',
+          displayName: 'Parcel',
+          description: 'Parcel with shared derived property and optional nullable note',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+            etaHours: { description: 'ETA', schema: { type: 'number' }, required: true },
+            slaHours: { description: 'SLA', schema: { type: 'number' }, required: true },
+            sharedMargin: { description: 'Inherited margin', schema: { type: 'number' }, required: false, sharedProperty: 'SharedMargin' },
+            note: { description: 'Optional nullable note', schema: { type: ['string', 'null'] }, required: false },
+          },
+          interfaces: {},
+        },
+        {
+          apiName: 'ManifestOrder',
+          displayName: 'Manifest Order',
+          description: 'Order linked to Parcel via interface navigation alias',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+            maxParcelEta: {
+              description: 'Derived via interface navigation alias',
+              schema: { type: 'number' },
+              required: false,
+              derived: {
+                op: 'linked',
+                path: [{ link: 'cargo', as: 'CargoCarrier' }],
+                aggregate: 'max',
+                property: 'etaHours',
+              },
+            },
+          },
+          interfaces: {
+            CargoCarrier: {
+              properties: {},
+              links: { cargo: 'parcels' },
+              actions: {},
+            },
+          },
+        },
+        {
+          apiName: 'UnrelatedAudit',
+          displayName: 'Unrelated Audit',
+          description: 'Unrelated trigger type for saved workflow rule test',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+          },
+          interfaces: {},
+        },
+      ],
+      interfaceTypes: [
+        {
+          apiName: 'CargoCarrier',
+          description: 'Carrier interface aliasing parcels link as cargo',
+          properties: {},
+          optionalProperties: [],
+          links: { cargo: { target: 'Parcel', cardinality: 'many', required: true } },
+          actions: {},
+        },
+      ],
+      linkTypes: [
+        {
+          apiName: 'OrderParcels',
+          description: 'Links ManifestOrder to Parcel',
+          from: { type: 'ManifestOrder', name: 'parcels', cardinality: 'many' },
+          to: { type: 'Parcel', name: 'order', cardinality: 'one' },
+        },
+      ],
+      functionTypes: [
+        {
+          apiName: 'ReadParcelFeed',
+          description: 'Parcel feed source',
+          parameters: { type: 'object' },
+          returns: { type: 'object' },
+          source: 'ParcelSrc',
+        },
+      ],
+      actionTypes: [
+        {
+          apiName: 'MarkParcelNote',
+          description: 'Action targeting Parcel',
+          parameters: {
+            type: 'object',
+            properties: { parcel: { type: 'object' }, expectedRevision: { type: 'integer' } },
+            required: ['parcel', 'expectedRevision'],
+          },
+          objectParameters: { parcel: 'Parcel' },
+          submissionCriteria: [],
+          rules: [
+            {
+              op: 'editObject',
+              object: { parameter: 'parcel' },
+              expectedRevision: { parameter: 'expectedRevision' },
+              properties: { note: { literal: 'checked' } },
+            },
+          ],
+          result: { type: 'Parcel', id: { parameter: 'parcel', path: ['id'] } },
+        },
+      ],
+      dataSources: [
+        {
+          apiName: 'ParcelFeed',
+          objectType: 'Parcel',
+          function: 'ReadParcelFeed',
+          properties: {
+            id: 'id',
+            etaHours: 'etaHours',
+            slaHours: 'slaHours',
+            note: 'note',
+          },
+        },
+      ],
+    };
+
+    const regBindings = {
+      describe: () => ({
+        functions: { ReadParcelFeed: 'ReadParcelFeed:v1' },
+        sources: { ParcelSrc: 'ParcelSrc:v1' },
+      }),
+    };
+
+    await setGrants(f.db, 'publisher', [
+      { resource: 'PlatformFixture', permission: 'manage_definition' },
+      { resource: 'RegressionOps', permission: 'manage_definition' },
+    ]);
+    await f.publisher.refresh();
+    const meta = new Metadata(f.db, 'RegressionOps');
+    const model = await meta.publish(regDoc, regBindings, f.publisher);
+
+    const owner = 'user:reg-lead';
+    await setGrants(f.db, owner, [
+      ...businessGrants(model),
+      { resource: 'RegressionOps', permission: 'view_definition' },
+      { resource: 'RegressionOps', permission: 'edit_definition' },
+      { resource: 'RegressionOps', permission: 'manage_definition' },
+      { resource: resource('RegressionOps', 'datasource', 'ParcelFeed'), permission: 'ingest_source' },
+    ]);
+    const access = await Access.load(f.db, {
+      owner,
+      scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+    });
+
+    // Insert a saved workflow whose step invokes MarkParcelNote, referenced by UUID from an UnrelatedAudit rule
+    const workflowId = randomUUID();
+    const ruleId = randomUUID();
+    await f.db.query(
+      `INSERT INTO ${f.schema}.workflows (id, owner, ontology, name, body, revision)
+       VALUES ($1,$2,$3,$4,$5,1)`,
+      [
+        workflowId,
+        owner,
+        'RegressionOps',
+        'parcel-note-workflow',
+        JSON.stringify({
+          name: 'parcel-note-workflow',
+          steps: [{ name: 'step1', action: 'MarkParcelNote', input: {} }],
+        }),
+      ],
+    );
+    await f.db.query(
+      `INSERT INTO ${f.schema}.object_rules (id, owner, ontology, name, body, revision, enabled, scopes)
+       VALUES ($1,$2,$3,$4,$5,1,true,$6)`,
+      [
+        ruleId,
+        owner,
+        'RegressionOps',
+        'audit-calls-parcel-workflow',
+        JSON.stringify({
+          query: { type: 'UnrelatedAudit' },
+          workflow: workflowId,
+        }),
+        JSON.stringify(['data:read', 'data:write']),
+      ],
+    );
+
+    const opts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir };
+    const connections = new DataConnections(f.db, opts);
+    const snapshots = new InputSnapshots(f.db, opts);
+    const pipelines = new Pipelines(f.db, opts);
+    const bundles = new CandidateBundles(f.db, opts);
+
+    // 1. Impact analysis must resolve:
+    //    - Shared Property derived expression (`Parcel.sharedMargin`) via resolvedDocument
+    //    - Interface-aliased linked derived expression (`ManifestOrder.maxParcelEta` via `{ link: 'cargo', as: 'CargoCarrier' }`)
+    //    - Saved workflow UUID referenced by an automation rule on an unrelated trigger type (`audit-calls-parcel-workflow`)
+    const impact = await bundles.analyzeImpact(access, model, {
+      changedProperties: [{ objectType: 'Parcel', property: 'etaHours' }],
+    });
+    assert.deepEqual(impact.affectedDerivedProperties, [
+      { objectType: 'ManifestOrder', property: 'maxParcelEta' },
+      { objectType: 'Parcel', property: 'sharedMargin' },
+    ]);
+    assert.deepEqual(impact.affectedActions, ['MarkParcelNote']);
+    assert.deepEqual(impact.affectedAutomationRules, [
+      { id: ruleId, name: 'audit-calls-parcel-workflow', enabled: true },
+    ]);
+
+    // 2. Absent vs explicit null in compareSampleBuilds
+    writeFileSync(join(allowedDir, 'parcels.csv'), 'id,etaHours,slaHours,flag\nP-1,10,48,CLEAR\n');
+    await connections.register(access, model, {
+      name: 'parcel-csv',
+      kind: 'file_csv',
+      datasource: 'ParcelFeed',
+      config: { path: 'parcels.csv' },
+    });
+    const snap = await snapshots.capture(access, model, {
+      connectionName: 'parcel-csv',
+      observedAt: '2026-11-30T04:00:00Z',
+    });
+
+    // Baseline leaves `note` ABSENT; candidate sets `note` explicitly to `null`
+    const pipeAbsent = await pipelines.register(access, model, {
+      name: 'parcel-pipe',
+      version: '1.0.0',
+      targetDatasource: 'ParcelFeed',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: 'parcel-csv' }],
+        steps: [
+          {
+            id: 'nums',
+            kind: 'normalize',
+            rules: [
+              { field: 'etaHours', parseNumber: true },
+              { field: 'slaHours', parseNumber: true },
+            ],
+          },
+        ],
+      },
+    });
+    const pipeExplicitNull = await pipelines.register(access, model, {
+      name: 'parcel-pipe',
+      version: '2.0.0',
+      targetDatasource: 'ParcelFeed',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: 'parcel-csv' }],
+        steps: [
+          {
+            id: 'nums-and-null',
+            kind: 'normalize',
+            rules: [
+              { field: 'etaHours', parseNumber: true },
+              { field: 'slaHours', parseNumber: true },
+              { field: 'flag', targetField: 'note', mapValues: { CLEAR: null } },
+            ],
+          },
+        ],
+      },
+    });
+
+    const nullDiff = await bundles.compareSampleBuilds(access, model, model, {
+      baselinePipelineId: pipeAbsent.id,
+      candidatePipelineId: pipeExplicitNull.id,
+      inputSnapshots: { src: snap.id },
+    });
+    assert.equal(nullDiff.totalChangedCount, 1, 'Absent -> explicit null must be detected as a change');
+    assert.deepEqual(nullDiff.changed[0]!.changedFields, ['note']);
+    assert.equal(Object.hasOwn(nullDiff.changed[0]!.before, 'note'), false);
+    assert.equal(Object.hasOwn(nullDiff.changed[0]!.after, 'note'), true);
+    assert.equal(nullDiff.changed[0]!.after.note, null);
+
+    // 3. Pre-policy static_check attestation cannot satisfy a later human_signoff policy binding (evaluator_mismatch)
+    const preparedV2 = await meta.prepare({ ...regDoc, version: '2.0.0' }, regBindings, f.publisher);
+    const bundlePre = await bundles.create(access, preparedV2, {
+      name: 'pre-policy-bundle',
+      ontologyRelease: preparedV2.release,
+      agentConfigDigest: sha256Hex('reg-agent-v1'),
+    });
+    // Record static_check BEFORE setting policy
+    await bundles.recordEvaluation(access, preparedV2, {
+      bundleDigest: bundlePre.bundleDigest,
+      policy: 'semantic_signoff',
+      evaluatorKind: 'static_check',
+      passed: true,
+      checks: [{ name: 'pre-existing', passed: true }],
+    });
+    // Now bind semantic_signoff to human_signoff
+    await bundles.setPolicy(access, model, {
+      requiredPolicies: [{ policy: 'semantic_signoff', evaluatorKind: 'human_signoff' }],
+    });
+    const mismatchGate = await bundles.evaluateGate(access, preparedV2, bundlePre.bundleDigest);
+    assert.equal(mismatchGate.passed, false);
+    assert.equal(mismatchGate.policies[0]!.status, 'evaluator_mismatch');
+    await assert.rejects(
+      () => meta.activate(preparedV2.release, regBindings, f.publisher),
+      /semantic_signoff:evaluator_mismatch/,
+    );
+
+    // 4. Transactional lock: concurrent supersede() cannot be revived by recordEvaluation()
+    const [evalOutcome, supersedeOutcome] = await Promise.allSettled([
+      bundles.recordEvaluation(access, preparedV2, {
+        bundleDigest: bundlePre.bundleDigest,
+        policy: 'semantic_signoff',
+        evaluatorKind: 'human_signoff',
+        passed: true,
+        checks: [{ name: 'concurrent-signoff', passed: true }],
+      }),
+      bundles.supersede(access, preparedV2, bundlePre.bundleDigest),
+    ]);
+    assert.equal(supersedeOutcome.status, 'fulfilled');
+    const finalBundle = await bundles.get(access, preparedV2, bundlePre.bundleDigest);
+    if (evalOutcome.status === 'rejected') {
+      assert.match(String(evalOutcome.reason), /superseded/);
+    }
+    assert.equal(finalBundle.state, 'superseded', 'Superseded bundle must never be revived to approved/evaluated/draft');
+  } finally {
     rmSync(rootDir, { recursive: true, force: true });
     await f.close();
   }

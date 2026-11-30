@@ -9,6 +9,7 @@ import type { Database, Sql } from './database.js';
 import { resolveSourcePath } from './indexing.js';
 import type { PublishedOntology } from './metadata.js';
 import { Pipelines, type PipelinesOptions } from './pipelines.js';
+import { readWorkflowRecord } from './workflow-records.js';
 
 /**
  * Cross-layer Candidate Bundle Manifest, Impact Analysis, Historical Sample Diff, and Synchronous Activation Gate (D2).
@@ -23,8 +24,8 @@ import { Pipelines, type PipelinesOptions } from './pipelines.js';
  *   and write immutable attestations bound to the exact Candidate Bundle digest (`bundle_digest`).
  * - Activation / merge runs `requireBundleEvaluation()` synchronously inside the database transaction in O(1),
  *   verifying that the latest non-superseded Candidate Bundle for `(ontology, release, projectionFingerprint)` has a
- *   latest passing, non-expired attestation for every required policy, and that its manifest, Wasm component digests,
- *   and referenced pipeline definitions remain intact.
+ *   latest passing, non-expired attestation matching each required policy's trusted evaluator kind, and that its
+ *   manifest, Wasm component digests, and referenced pipeline definitions remain intact.
  * - Changing ANY layer (pipeline version, Ontology release, projection fingerprint, Wasm component, Agent config, or
  *   solution config) yields a new `bundle_digest`, automatically invalidating stale attestations.
  */
@@ -32,6 +33,22 @@ import { Pipelines, type PipelinesOptions } from './pipelines.js';
 const policyNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
 const digestHexSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const bundleNameSchema = z.string().min(1).max(120);
+
+export const evaluatorKindSchema = z.enum(['pipeline_diff', 'agent_eval', 'static_check', 'human_signoff']);
+export type EvaluatorKind = z.infer<typeof evaluatorKindSchema>;
+
+export interface RequiredPolicySpec {
+  policy: string;
+  evaluatorKind?: EvaluatorKind;
+}
+
+export const policyRequirementInputSchema = z.union([
+  policyNameSchema.transform((policy): RequiredPolicySpec => ({ policy })),
+  z.strictObject({
+    policy: policyNameSchema,
+    evaluatorKind: evaluatorKindSchema,
+  }),
+]);
 
 export const pipelineRefSchema = z.strictObject({
   pipelineId: z.uuid(),
@@ -60,7 +77,7 @@ export const evaluationCheckSchema = z.strictObject({
 export const recordBundleEvaluationSchema = z.strictObject({
   bundleDigest: z.string().min(1).max(128),
   policy: policyNameSchema,
-  evaluatorKind: z.enum(['pipeline_diff', 'agent_eval', 'static_check', 'human_signoff']),
+  evaluatorKind: evaluatorKindSchema,
   evalSuiteDigest: z.string().min(1).max(128).optional(),
   passed: z.boolean(),
   checks: z.array(evaluationCheckSchema).min(1).max(200),
@@ -69,7 +86,7 @@ export const recordBundleEvaluationSchema = z.strictObject({
 });
 
 export const setBundlePolicySchema = z.strictObject({
-  requiredPolicies: z.array(policyNameSchema).max(32),
+  requiredPolicies: z.array(policyRequirementInputSchema).max(32),
 });
 
 export const analyzeImpactSchema = z.strictObject({
@@ -122,7 +139,7 @@ export interface BundleEvaluationRecord {
   owner: string;
   ontology: string;
   policy: string;
-  evaluatorKind: 'pipeline_diff' | 'agent_eval' | 'static_check' | 'human_signoff';
+  evaluatorKind: EvaluatorKind;
   evalSuiteDigest: string | null;
   passed: boolean;
   checks: z.output<typeof evaluationCheckSchema>[];
@@ -221,6 +238,29 @@ export async function initializeCandidateBundles(db: Database): Promise<void> {
   `);
 }
 
+function normalizeRequiredPolicies(raw: unknown): RequiredPolicySpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RequiredPolicySpec[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push({ policy: item });
+      }
+    } else if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).policy === 'string') {
+      const rec = item as Record<string, unknown>;
+      const pol = rec.policy as string;
+      if (!seen.has(pol)) {
+        seen.add(pol);
+        const kind = rec.evaluatorKind !== undefined ? evaluatorKindSchema.parse(rec.evaluatorKind) : undefined;
+        out.push(kind ? { policy: pol, evaluatorKind: kind } : { policy: pol });
+      }
+    }
+  }
+  return out;
+}
+
 function canonicalManifest(manifest: CandidateBundleManifest): CandidateBundleManifest {
   const sortedPipelines = Object.fromEntries(
     Object.keys(manifest.pipelines).sort().map(k => [k, manifest.pipelines[k]!]),
@@ -266,7 +306,7 @@ function mapEvalRow(row: Record<string, unknown>): BundleEvaluationRecord {
     owner: String(row.owner),
     ontology: String(row.ontology),
     policy: String(row.policy),
-    evaluatorKind: row.evaluator_kind as BundleEvaluationRecord['evaluatorKind'],
+    evaluatorKind: row.evaluator_kind as EvaluatorKind,
     evalSuiteDigest: row.eval_suite_digest ? String(row.eval_suite_digest) : null,
     passed: Boolean(row.passed),
     checks: row.checks as z.output<typeof evaluationCheckSchema>[],
@@ -284,18 +324,10 @@ function resolveLinkedPathTarget(
 ): string | null {
   let current = startType;
   for (const step of path) {
-    const link = model.document.linkTypes.find(
-      lt =>
-        (lt.from.type === current && lt.from.name === step.link)
-        || (lt.to.type === current && lt.to.name === step.link)
-        || lt.apiName === step.link,
-    );
-    if (!link) return null;
-    if (link.from.type === current && (link.from.name === step.link || link.apiName === step.link)) {
-      current = link.to.type;
-    } else if (link.to.type === current && (link.to.name === step.link || link.apiName === step.link)) {
-      current = link.from.type;
-    } else {
+    try {
+      const nav = model.navigation(current, step.link, step.as ?? current);
+      current = nav.target;
+    } catch {
       return null;
     }
   }
@@ -331,12 +363,41 @@ function derivedExprTouches(
   }
 }
 
-function automationRuleTouches(
-  body: unknown,
+function workflowBodyTouches(
+  wfBody: unknown,
   typeSet: ReadonlySet<string>,
   ifaceSet: ReadonlySet<string>,
   actionSet: ReadonlySet<string>,
 ): boolean {
+  if (!wfBody || typeof wfBody !== 'object') return false;
+  const wf = wfBody as Record<string, unknown>;
+  if (Array.isArray(wf.steps)) {
+    for (const s of wf.steps) {
+      if (s && typeof s === 'object' && typeof (s as Record<string, unknown>).action === 'string') {
+        if (actionSet.has((s as Record<string, unknown>).action as string)) return true;
+      }
+    }
+  }
+  if (wf.proposal && typeof wf.proposal === 'object') {
+    const prop = wf.proposal as Record<string, unknown>;
+    if (Array.isArray(prop.actions) && prop.actions.some(a => typeof a === 'string' && actionSet.has(a))) return true;
+    if (Array.isArray(prop.objects) && prop.objects.some(o => typeof o === 'string' && typeSet.has(o))) return true;
+    if (Array.isArray(prop.interfaces) && prop.interfaces.some(i => typeof i === 'string' && ifaceSet.has(i))) return true;
+  }
+  return false;
+}
+
+async function automationRuleTouches(
+  db: Database,
+  scopeOwner: string,
+  ontology: string,
+  body: unknown,
+  typeSet: ReadonlySet<string>,
+  ifaceSet: ReadonlySet<string>,
+  actionSet: ReadonlySet<string>,
+  workflowCache: Map<string, unknown>,
+  client?: Sql,
+): Promise<boolean> {
   if (!body || typeof body !== 'object') return false;
   const obj = body as Record<string, unknown>;
   const checkTypeName = (val: unknown) => typeof val === 'string' && (typeSet.has(val) || ifaceSet.has(val));
@@ -365,13 +426,20 @@ function automationRuleTouches(
       }
     }
   }
-  if (obj.workflow && typeof obj.workflow === 'object') {
-    const wf = obj.workflow as Record<string, unknown>;
-    if (Array.isArray(wf.steps)) {
-      for (const s of wf.steps) {
-        if (s && typeof s === 'object' && checkActionName((s as Record<string, unknown>).action)) return true;
-      }
+  if (typeof obj.workflow === 'string') {
+    let wfBody = workflowCache.get(obj.workflow);
+    if (!workflowCache.has(obj.workflow)) {
+      const record = await readWorkflowRecord(
+        db,
+        { id: obj.workflow, owner: scopeOwner, ontology },
+        client,
+      );
+      wfBody = record?.body ?? null;
+      workflowCache.set(obj.workflow, wfBody);
     }
+    if (workflowBodyTouches(wfBody, typeSet, ifaceSet, actionSet)) return true;
+  } else if (obj.workflow && typeof obj.workflow === 'object') {
+    if (workflowBodyTouches(obj.workflow, typeSet, ifaceSet, actionSet)) return true;
   }
   return false;
 }
@@ -380,8 +448,8 @@ function automationRuleTouches(
  * Synchronous O(1) activation gate invoked inside `requireReleaseEvaluation()` during `Metadata.activate()`.
  * Verifies that when `bundle_evaluation_policy` is configured for an Ontology, the latest non-superseded Candidate
  * Bundle bound to `(ontology, model.release, projectionFingerprint)` has intact manifest/component/pipeline digests
- * and a latest passing, non-expired attestation for every required policy. Fails closed on the latest bundle so an
- * unevaluated newer bundle cannot silently fall back to an older approved bundle.
+ * and a latest passing, non-expired attestation matching each required policy's trusted evaluatorKind. Fails closed
+ * on the latest bundle so an unevaluated newer bundle cannot silently fall back to an older approved bundle.
  */
 export async function requireBundleEvaluation(
   db: Database,
@@ -389,15 +457,15 @@ export async function requireBundleEvaluation(
   model: PublishedOntology,
   projectionFingerprint: string,
 ): Promise<void> {
-  const { rows: [policyRow] } = await db.query<{ required_policies: string[] }>(
+  const { rows: [policyRow] } = await db.query<{ required_policies: unknown }>(
     `SELECT required_policies FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
     [model.document.id],
     client,
   );
-  if (!policyRow || !Array.isArray(policyRow.required_policies) || policyRow.required_policies.length === 0) {
+  const requiredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
+  if (requiredPolicies.length === 0) {
     return;
   }
-  const requiredPolicies = [...new Set(policyRow.required_policies)];
 
   const { rows: [bRow] } = await db.query<Record<string, unknown>>(
     `SELECT * FROM ${db.schema}.candidate_bundles
@@ -420,8 +488,8 @@ export async function requireBundleEvaluation(
     );
   }
 
-  // Ensure bundle covers every Wasm component Function in the candidate model with exact SHA-256
-  for (const fn of model.document.functionTypes) {
+  // Ensure bundle covers every Wasm component Function in the resolved candidate model with exact SHA-256
+  for (const fn of model.resolvedDocument.functionTypes) {
     if (fn.implementation?.kind === 'component') {
       if (bundle.manifest.componentDigests[fn.apiName] !== fn.implementation.sha256) {
         throw new Conflict(
@@ -448,7 +516,7 @@ export async function requireBundleEvaluation(
 
   // Fetch latest evaluation attestation per policy for this exact bundle_digest & owner
   const { rows: evalRows } = await db.query<Record<string, unknown>>(
-    `SELECT DISTINCT ON (policy) policy, passed, expires_at, sequence
+    `SELECT DISTINCT ON (policy) policy, evaluator_kind, passed, expires_at, sequence
      FROM ${db.schema}.candidate_bundle_evaluations
      WHERE bundle_digest=$1 AND owner=$2
      ORDER BY policy, sequence DESC`,
@@ -458,14 +526,16 @@ export async function requireBundleEvaluation(
   const latestByPolicy = new Map(evalRows.map(r => [String(r.policy), r]));
   const now = Date.now();
   const missingOrFailed: string[] = [];
-  for (const pol of requiredPolicies) {
-    const latest = latestByPolicy.get(pol);
+  for (const req of requiredPolicies) {
+    const latest = latestByPolicy.get(req.policy);
     if (!latest) {
-      missingOrFailed.push(`${pol}:missing`);
+      missingOrFailed.push(`${req.policy}:missing`);
+    } else if (req.evaluatorKind && String(latest.evaluator_kind) !== req.evaluatorKind) {
+      missingOrFailed.push(`${req.policy}:evaluator_mismatch`);
     } else if (latest.passed !== true) {
-      missingOrFailed.push(`${pol}:failed`);
+      missingOrFailed.push(`${req.policy}:failed`);
     } else if (latest.expires_at && Date.parse(String(latest.expires_at)) <= now) {
-      missingOrFailed.push(`${pol}:expired`);
+      missingOrFailed.push(`${req.policy}:expired`);
     }
   }
   if (missingOrFailed.length > 0) {
@@ -482,7 +552,7 @@ export async function requireBundleEvaluation(
        projection_fingerprint = excluded.projection_fingerprint,
        verified_policies = excluded.verified_policies,
        activated_at = clock_timestamp()`,
-    [model.release, bundle.bundleDigest, projectionFingerprint, JSON.stringify(requiredPolicies)],
+    [model.release, bundle.bundleDigest, projectionFingerprint, JSON.stringify(requiredPolicies.map(r => r.policy))],
     client,
   );
 }
@@ -496,11 +566,19 @@ export class CandidateBundles {
 
   async setPolicy(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
     ontology: string;
-    requiredPolicies: string[];
+    requiredPolicies: RequiredPolicySpec[];
   }> {
     const input = setBundlePolicySchema.parse(raw);
     access.require(model.document.id, 'manage_definition', model.document.id);
-    const unique = [...new Set(input.requiredPolicies)];
+    const seen = new Set<string>();
+    const normalized: RequiredPolicySpec[] = [];
+    for (const req of input.requiredPolicies) {
+      if (seen.has(req.policy)) {
+        throw new InvalidInput(`Duplicate policy name "${req.policy}" in requiredPolicies`);
+      }
+      seen.add(req.policy);
+      normalized.push(req.evaluatorKind ? { policy: req.policy, evaluatorKind: req.evaluatorKind } : { policy: req.policy });
+    }
     await this.db.query(
       `INSERT INTO ${this.db.schema}.bundle_evaluation_policy (ontology, required_policies, updated_by, updated_at)
        VALUES ($1,$2,$3,now())
@@ -508,20 +586,20 @@ export class CandidateBundles {
          required_policies = excluded.required_policies,
          updated_by = excluded.updated_by,
          updated_at = now()`,
-      [model.document.id, JSON.stringify(unique), access.actorOwner],
+      [model.document.id, JSON.stringify(normalized), access.actorOwner],
       client,
     );
-    return { ontology: model.document.id, requiredPolicies: unique };
+    return { ontology: model.document.id, requiredPolicies: normalized };
   }
 
-  async getPolicy(access: Access, model: PublishedOntology, client?: Sql): Promise<string[]> {
+  async getPolicy(access: Access, model: PublishedOntology, client?: Sql): Promise<RequiredPolicySpec[]> {
     access.require(model.document.id, 'view_definition', model.document.id);
-    const { rows: [row] } = await this.db.query<{ required_policies: string[] }>(
+    const { rows: [row] } = await this.db.query<{ required_policies: unknown }>(
       `SELECT required_policies FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
       [model.document.id],
       client,
     );
-    return row ? [...row.required_policies] : [];
+    return normalizeRequiredPolicies(row?.required_policies);
   }
 
   async create(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<CandidateBundleRecord> {
@@ -588,9 +666,9 @@ export class CandidateBundles {
       }
     });
 
-    // Auto-include Wasm component digests from model if not explicitly provided, and reject mismatches
+    // Auto-include Wasm component digests from resolved model if not explicitly provided, and reject mismatches
     const mergedComponents: Record<string, string> = { ...input.componentDigests };
-    for (const fn of model.document.functionTypes) {
+    for (const fn of model.resolvedDocument.functionTypes) {
       if (fn.implementation?.kind === 'component') {
         if (mergedComponents[fn.apiName] && mergedComponents[fn.apiName] !== fn.implementation.sha256) {
           throw new Conflict(`Component digest for ${fn.apiName} does not match Ontology release`);
@@ -698,13 +776,36 @@ export class CandidateBundles {
       throw new InvalidInput('Cannot record passed=true when one or more checks failed');
     }
 
-    const bundle = await this.get(access, model, input.bundleDigest, client);
-    if (bundle.state === 'superseded') {
-      throw new Conflict('Cannot record evaluations on a superseded candidate bundle');
-    }
-
     const id = randomUUID();
     const runTx = async (tx: Sql) => {
+      // Lock the bundle row inside the transaction so concurrent supersede() cannot be overwritten.
+      const { rows: [lockedRow] } = await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.candidate_bundles
+         WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3
+         FOR UPDATE`,
+        [input.bundleDigest, scopeOwner, model.document.id],
+        tx,
+      );
+      if (!lockedRow) throw new NotFound('Candidate bundle not found');
+      const bundle = mapBundleRow(lockedRow, false);
+      if (bundle.state === 'superseded') {
+        throw new Conflict('Cannot record evaluations on a superseded candidate bundle');
+      }
+
+      // Enforce required policy's configured evaluatorKind (and manage_definition for human_signoff)
+      const requiredPolicies = await this.getPolicy(access, model, tx);
+      const policySpec = requiredPolicies.find(p => p.policy === input.policy);
+      if (policySpec?.evaluatorKind) {
+        if (policySpec.evaluatorKind === 'human_signoff') {
+          access.require(model.document.id, 'manage_definition', model.document.id);
+        }
+        if (input.evaluatorKind !== policySpec.evaluatorKind) {
+          throw new Conflict(
+            `Policy "${input.policy}" requires evaluatorKind "${policySpec.evaluatorKind}", received "${input.evaluatorKind}"`,
+          );
+        }
+      }
+
       const { rows: [evalRow] } = await this.db.query(
         `INSERT INTO ${this.db.schema}.candidate_bundle_evaluations
           (id, bundle_digest, owner, ontology, policy, evaluator_kind, eval_suite_digest, passed, checks, summary, recorded_by, expires_at)
@@ -728,7 +829,6 @@ export class CandidateBundles {
       );
 
       // Recompute bundle state against ontology bundle_evaluation_policy
-      const requiredPolicies = await this.getPolicy(access, model, tx);
       let nextState: CandidateBundleRecord['state'] = input.passed ? 'evaluated' : 'draft';
       if (requiredPolicies.length > 0) {
         const gate = await this.evaluateGateInternal(bundle.bundleDigest, scopeOwner, requiredPolicies, tx);
@@ -737,11 +837,16 @@ export class CandidateBundles {
         nextState = 'approved';
       }
 
-      await this.db.query(
-        `UPDATE ${this.db.schema}.candidate_bundles SET state=$2 WHERE bundle_digest=$1 AND owner=$3`,
+      const updated = await this.db.query(
+        `UPDATE ${this.db.schema}.candidate_bundles
+         SET state=$2
+         WHERE bundle_digest=$1 AND owner=$3 AND state <> 'superseded'`,
         [bundle.bundleDigest, nextState, scopeOwner],
         tx,
       );
+      if (updated.rowCount !== 1) {
+        throw new Conflict('Cannot record evaluations on a superseded candidate bundle');
+      }
       return { evaluation: mapEvalRow(evalRow!), bundleState: nextState };
     };
 
@@ -751,11 +856,15 @@ export class CandidateBundles {
   private async evaluateGateInternal(
     bundleDigest: string,
     owner: string,
-    requiredPolicies: readonly string[],
+    requiredPolicies: readonly RequiredPolicySpec[],
     client?: Sql,
   ): Promise<{
     passed: boolean;
-    policies: { policy: string; status: 'passed' | 'failed' | 'missing' | 'expired'; evaluation?: BundleEvaluationRecord }[];
+    policies: {
+      policy: string;
+      status: 'passed' | 'failed' | 'missing' | 'expired' | 'evaluator_mismatch';
+      evaluation?: BundleEvaluationRecord;
+    }[];
   }> {
     const { rows } = await this.db.query<Record<string, unknown>>(
       `SELECT DISTINCT ON (policy) *
@@ -767,14 +876,17 @@ export class CandidateBundles {
     );
     const latestByPolicy = new Map(rows.map(r => [String(r.policy), mapEvalRow(r)]));
     const now = Date.now();
-    const policies = requiredPolicies.map(policy => {
-      const latest = latestByPolicy.get(policy);
-      if (!latest) return { policy, status: 'missing' as const };
-      if (!latest.passed) return { policy, status: 'failed' as const, evaluation: latest };
-      if (latest.expiresAt && Date.parse(latest.expiresAt) <= now) {
-        return { policy, status: 'expired' as const, evaluation: latest };
+    const policies = requiredPolicies.map(req => {
+      const latest = latestByPolicy.get(req.policy);
+      if (!latest) return { policy: req.policy, status: 'missing' as const };
+      if (req.evaluatorKind && latest.evaluatorKind !== req.evaluatorKind) {
+        return { policy: req.policy, status: 'evaluator_mismatch' as const, evaluation: latest };
       }
-      return { policy, status: 'passed' as const, evaluation: latest };
+      if (!latest.passed) return { policy: req.policy, status: 'failed' as const, evaluation: latest };
+      if (latest.expiresAt && Date.parse(latest.expiresAt) <= now) {
+        return { policy: req.policy, status: 'expired' as const, evaluation: latest };
+      }
+      return { policy: req.policy, status: 'passed' as const, evaluation: latest };
     });
     return {
       passed: policies.every(p => p.status === 'passed'),
@@ -786,15 +898,21 @@ export class CandidateBundles {
     access: Access,
     model: PublishedOntology,
     bundleDigest: string,
-    overrideRequiredPolicies?: readonly string[],
+    overrideRequiredPolicies?: readonly (string | RequiredPolicySpec)[],
     client?: Sql,
   ): Promise<{
     bundleDigest: string;
     passed: boolean;
-    policies: { policy: string; status: 'passed' | 'failed' | 'missing' | 'expired'; evaluation?: BundleEvaluationRecord }[];
+    policies: {
+      policy: string;
+      status: 'passed' | 'failed' | 'missing' | 'expired' | 'evaluator_mismatch';
+      evaluation?: BundleEvaluationRecord;
+    }[];
   }> {
     const bundle = await this.get(access, model, bundleDigest, client);
-    const required = overrideRequiredPolicies ? [...overrideRequiredPolicies] : await this.getPolicy(access, model, client);
+    const required = overrideRequiredPolicies
+      ? normalizeRequiredPolicies(overrideRequiredPolicies)
+      : await this.getPolicy(access, model, client);
     const result = await this.db.withOwner(access.actorOwner, () =>
       this.evaluateGateInternal(bundle.bundleDigest, bundle.owner, required, client),
     );
@@ -802,8 +920,9 @@ export class CandidateBundles {
   }
 
   /**
-   * Walks D1 lineage_edges + Ontology definition graph + Machinery processes + DecisionPolicies + persisted
-   * Automate rules to compute the full cross-layer blast radius of changing a source field, pipeline, or property.
+   * Walks D1 lineage_edges + resolved Ontology definition graph (expanded imports + Shared Properties) +
+   * Machinery processes + DecisionPolicies + persisted Automate rules & saved workflows to compute the full
+   * cross-layer blast radius of changing a source field, pipeline, or property.
    */
   async analyzeImpact(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<ImpactReport> {
     const input = analyzeImpactSchema.parse(raw);
@@ -811,6 +930,7 @@ export class CandidateBundles {
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
+    const doc = model.resolvedDocument;
     const propSet = new Set<string>(input.changedProperties.map(p => `${p.objectType}.${p.property}`));
     const typeSet = new Set<string>(input.changedProperties.map(p => p.objectType));
 
@@ -877,9 +997,9 @@ export class CandidateBundles {
       }
     }
 
-    // 2. Match dataSources mapping those properties or sourceFields
+    // 2. Match dataSources in resolved ontology mapping those properties or sourceFields
     const affectedDataSources = new Set<string>();
-    for (const ds of model.document.dataSources) {
+    for (const ds of doc.dataSources) {
       for (const [propName, sourcePath] of Object.entries(ds.properties)) {
         const root = sourcePath.split('.')[0]!;
         if (
@@ -894,12 +1014,12 @@ export class CandidateBundles {
       }
     }
 
-    // 3. Exact AST walk over derived properties to fixed point (handles chained & linked derived properties)
+    // 3. Exact AST walk over resolved derived properties to fixed point (handles inherited Shared Properties & interface aliases)
     const affectedDerivedMap = new Map<string, { objectType: string; property: string }>();
     let derivedChanged = true;
     while (derivedChanged) {
       derivedChanged = false;
-      for (const ot of model.document.objectTypes) {
+      for (const ot of doc.objectTypes) {
         for (const [propName, propDef] of Object.entries(ot.properties)) {
           if (!propDef.derived) continue;
           const key = `${ot.apiName}.${propName}`;
@@ -916,7 +1036,7 @@ export class CandidateBundles {
 
     // 4. Match Interfaces implemented by affected ObjectTypes (and transitive extends parents)
     const affectedInterfaces = new Set<string>();
-    for (const ot of model.document.objectTypes) {
+    for (const ot of doc.objectTypes) {
       if (!typeSet.has(ot.apiName)) continue;
       for (const [ifaceName, mapping] of Object.entries(ot.interfaces ?? {})) {
         const mapsAffectedProp = Object.values(mapping.properties).some(p => propSet.has(`${ot.apiName}.${p}`));
@@ -928,7 +1048,7 @@ export class CandidateBundles {
     let ifaceChanged = true;
     while (ifaceChanged) {
       ifaceChanged = false;
-      for (const iface of model.document.interfaceTypes) {
+      for (const iface of doc.interfaceTypes) {
         if (!affectedInterfaces.has(iface.apiName)) continue;
         for (const parent of iface.extends ?? []) {
           if (!affectedInterfaces.has(parent)) {
@@ -939,13 +1059,13 @@ export class CandidateBundles {
       }
     }
 
-    // 5. Match Functions & Actions to fixed point
+    // 5. Match Functions & Actions in resolved ontology to fixed point
     const affectedFunctions = new Set<string>();
     const affectedActions = new Set<string>();
     let graphChanged = true;
     while (graphChanged) {
       graphChanged = false;
-      for (const fn of model.document.functionTypes) {
+      for (const fn of doc.functionTypes) {
         if (affectedFunctions.has(fn.apiName)) continue;
         const deps = fn.dependencies;
         const touchesObject = deps?.objectTypes?.some(t => typeSet.has(t));
@@ -959,7 +1079,7 @@ export class CandidateBundles {
         }
       }
 
-      for (const act of model.document.actionTypes) {
+      for (const act of doc.actionTypes) {
         if (affectedActions.has(act.apiName)) continue;
         const touchesParam = Object.values(act.objectParameters).some(
           t => typeSet.has(t) || affectedInterfaces.has(t),
@@ -982,7 +1102,7 @@ export class CandidateBundles {
 
     // 6. Match AgentProfiles referencing any affected ObjectType, Interface, Function, Action, or DataSource
     const affectedAgentProfiles = new Set<string>();
-    for (const prof of model.document.agentProfiles ?? []) {
+    for (const prof of doc.agentProfiles ?? []) {
       const hitsObj = prof.objects?.some(o => typeSet.has(o));
       const hitsIface = prof.interfaces?.some(i => affectedInterfaces.has(i));
       const hitsFn = prof.functions?.some(fn => affectedFunctions.has(fn));
@@ -998,7 +1118,7 @@ export class CandidateBundles {
 
     // 7. Match Machinery processes (ProcessLog object types with `machinery` definitions)
     const affectedProcesses = new Set<string>();
-    for (const ot of model.document.objectTypes) {
+    for (const ot of doc.objectTypes) {
       if (!ot.machinery) continue;
       const target = processLogTarget(model, ot.apiName);
       const tracksAffectedType = Boolean(target && typeSet.has(target.objectType));
@@ -1015,7 +1135,7 @@ export class CandidateBundles {
 
     // 8. Match DecisionPolicies referencing affected types, sources, functions, or processes
     const affectedDecisionPolicies = new Set<string>();
-    for (const dp of model.document.decisionPolicies ?? []) {
+    for (const dp of doc.decisionPolicies ?? []) {
       if (
         typeSet.has(dp.decisionType)
         || typeSet.has(dp.observationType)
@@ -1028,22 +1148,32 @@ export class CandidateBundles {
       }
     }
 
-    // 9. Match persisted Automate object_rules referencing affected ObjectTypes, Interfaces, Processes, or Actions
+    // 9. Match persisted Automate object_rules (including resolving saved workflow UUIDs)
     const affectedAutomationRules: { id: string; name: string; enabled: boolean }[] = [];
-    const ruleRows = await this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<{ id: string; name: string; body: unknown; enabled: boolean }>(
+    await this.db.withOwner(access.actorOwner, async () => {
+      const ruleRows = (await this.db.query<{ id: string; name: string; body: unknown; enabled: boolean }>(
         `SELECT id, name, body, enabled FROM ${this.db.schema}.object_rules WHERE owner=$1 AND ontology=$2 ORDER BY name`,
         [scopeOwner, model.document.id],
         client,
-      );
-      return res.rows;
-    });
-    const ruleTypes = new Set([...typeSet, ...affectedProcesses]);
-    for (const r of ruleRows) {
-      if (automationRuleTouches(r.body, ruleTypes, affectedInterfaces, affectedActions)) {
-        affectedAutomationRules.push({ id: String(r.id), name: String(r.name), enabled: Boolean(r.enabled) });
+      )).rows;
+      const ruleTypes = new Set([...typeSet, ...affectedProcesses]);
+      const workflowCache = new Map<string, unknown>();
+      for (const r of ruleRows) {
+        if (await automationRuleTouches(
+          this.db,
+          scopeOwner,
+          model.document.id,
+          r.body,
+          ruleTypes,
+          affectedInterfaces,
+          affectedActions,
+          workflowCache,
+          client,
+        )) {
+          affectedAutomationRules.push({ id: String(r.id), name: String(r.name), enabled: Boolean(r.enabled) });
+        }
       }
-    }
+    });
 
     const affectedProperties = [...propSet].sort().map(key => {
       const dot = key.indexOf('.');
@@ -1070,6 +1200,7 @@ export class CandidateBundles {
   /**
    * Dual-runs baseline and candidate pipelines in dry-run mode against the exact same fixed historical snapshots
    * and returns the deterministic per-object business diff without mutating live Ontology state.
+   * Preserves the distinction between absent fields (omitted) and explicit `null` values.
    */
   async compareSampleBuilds(
     access: Access,
@@ -1100,12 +1231,15 @@ export class CandidateBundles {
       throw new Conflict(`Cannot compare pipelines targeting different object types (${baseSource.objectType} vs ${candSource.objectType})`);
     }
 
-    const projectRow = (sourceProps: Record<string, string>, data: Record<string, unknown>) =>
-      Object.fromEntries(
-        Object.entries(sourceProps)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([field, path]) => [field, resolveSourcePath(data, path) ?? null]),
-      );
+    // Preserve absent (omitted) vs explicit null to match Indexing / resolveObjectState semantics
+    const projectRow = (sourceProps: Record<string, string>, data: Record<string, unknown>) => {
+      const projected: Record<string, unknown> = {};
+      for (const [field, path] of Object.entries(sourceProps).sort(([a], [b]) => a.localeCompare(b))) {
+        const val = resolveSourcePath(data, path);
+        if (val !== undefined) projected[field] = val;
+      }
+      return projected;
+    };
 
     const baseMap = new Map<string, Record<string, unknown>>();
     for (const item of baseline.emitted) {
@@ -1131,7 +1265,12 @@ export class CandidateBundles {
         allRemoved.push({ objectId, before });
       } else if (before && after) {
         const fields = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
-        const changedFields = fields.filter(f => digest(before[f] ?? null) !== digest(after[f] ?? null));
+        const changedFields = fields.filter(f => {
+          const inBefore = Object.hasOwn(before, f);
+          const inAfter = Object.hasOwn(after, f);
+          if (inBefore !== inAfter) return true;
+          return digest(before[f]) !== digest(after[f]);
+        });
         if (changedFields.length === 0) {
           unchangedCount += 1;
         } else {
