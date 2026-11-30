@@ -332,6 +332,12 @@ export class Access {
     if (!this.canSeeModelData(label)) throw new ModelEgressDenied();
     this.observeClassification(label);
   }
+  requireDataClassification(label: Classification) {
+    if (label.compartments.some(tag => !this.security.markings.includes(tag))) {
+      throw new PermissionDenied('Required data classification markings are unavailable');
+    }
+    this.useModelData(label);
+  }
   private recordData(key: string, requirement: Requirement) {
     this.data.set(key, requirement);
     this.egress.getStore()?.requirements.set(key, requirement);
