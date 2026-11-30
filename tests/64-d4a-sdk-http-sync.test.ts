@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { Worker } from '../apps/worker/worker.js';
@@ -733,6 +734,47 @@ test('Foundry 0.11.1 hardening: DNS-rebinding connect-time SSRF pinning, redirec
     /redirects are forbidden/,
   );
   assert.equal(redirectTargetHit, false, 'Built-in pinned HTTP client must never follow redirects');
+
+  // 2b. Built-in pinned HTTP client decodes gzip Content-Encoding and enforces maxBytes on decompressed output
+  const gzipServer = createServer((req, res) => {
+    if (req.url === '/bomb') {
+      const huge = JSON.stringify([{ id: 'b1', code: 'A'.repeat(4096) }]);
+      const gz = gzipSync(Buffer.from(huge, 'utf8'));
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+      res.end(gz);
+      return;
+    }
+    const payload = JSON.stringify([{ id: 'ord-gz', code: 'ORD-GZIP', updatedAt: '2026-11-30T09:00:00Z' }]);
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+    res.end(gzipSync(Buffer.from(payload, 'utf8')));
+  });
+  gzipServer.listen(0, '127.0.0.1');
+  await once(gzipServer, 'listening');
+  t.after(() => new Promise<void>(resolve => gzipServer.close(() => resolve())));
+  const gzipPort = (gzipServer.address() as AddressInfo).port;
+
+  await localConns.register(access, model, {
+    name: 'gzip-feed',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    config: { url: `http://127.0.0.1:${gzipPort}/items`, headers: { 'Accept-Encoding': 'gzip' } },
+  });
+  const gzSnap = await localSnaps.capture(access, model, { connectionName: 'gzip-feed' });
+  assert.equal(gzSnap.rowCount, 1);
+  const gzPreview = await localSnaps.previewRows(access, model, { snapshotId: gzSnap.id });
+  assert.equal(gzPreview.rows[0]?.code, 'ORD-GZIP');
+
+  await localConns.register(access, model, {
+    name: 'gzip-bomb',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    config: { url: `http://127.0.0.1:${gzipPort}/bomb`, headers: { 'Accept-Encoding': 'gzip' }, maxBytes: 1024 },
+  });
+  await assert.rejects(
+    () => localSnaps.capture(access, model, { connectionName: 'gzip-bomb' }),
+    /exceeded maxBytes/,
+    'Decompressed gzip payload exceeding maxBytes must be rejected',
+  );
 
   // 3. Shipped createWorker() factory wires PipelineSyncScheduler from EIGOS_PIPELINE_SNAPSHOT_DIR / EIGOS_PIPELINE_INPUT_ROOTS
   const csvPath = join(allowedDir, 'worker-orders.csv');

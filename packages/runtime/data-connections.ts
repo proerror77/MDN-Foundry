@@ -6,6 +6,8 @@ import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
+import type { Readable } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import pg from 'pg';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
@@ -1067,21 +1069,74 @@ async function pinnedHttpGet(
         req.destroy();
         return;
       }
+      const rawEncoding = res.headers['content-encoding'];
+      const encodings = (Array.isArray(rawEncoding) ? rawEncoding.join(',') : (rawEncoding ?? ''))
+        .split(',')
+        .map(v => v.trim().toLowerCase())
+        .filter(v => v.length > 0 && v !== 'identity');
+      if (encodings.length > 3) {
+        finish(new Conflict('http_json response has too many Content-Encoding layers'));
+        res.destroy();
+        req.destroy();
+        return;
+      }
+
+      const activeStreams: Readable[] = [res];
+      const destroyAll = () => {
+        for (const stream of activeStreams) {
+          if (!stream.destroyed) stream.destroy();
+        }
+        if (!req.destroyed) req.destroy();
+      };
+
+      let outputStream: Readable = res;
+      for (const enc of [...encodings].reverse()) {
+        let decoder: Readable & NodeJS.WritableStream;
+        if (enc === 'gzip' || enc === 'x-gzip') {
+          decoder = createGunzip();
+        } else if (enc === 'deflate') {
+          decoder = createInflate();
+        } else if (enc === 'br') {
+          decoder = createBrotliDecompress();
+        } else {
+          finish(new Conflict(`Unsupported http_json Content-Encoding "${enc}"`));
+          destroyAll();
+          return;
+        }
+        activeStreams.push(decoder);
+        decoder.on('error', err => {
+          finish(new Conflict(`Failed to decompress http_json response: ${err.message}`));
+          destroyAll();
+        });
+        outputStream = outputStream.pipe(decoder);
+      }
+
+      let wireTotal = 0;
+      if (encodings.length > 0) {
+        res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          wireTotal += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+          if (wireTotal > options.maxBytes) {
+            finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+            destroyAll();
+          }
+        });
+      }
+
       const chunks: Buffer[] = [];
       let total = 0;
-      res.on('data', (chunk: Buffer | string) => {
+      outputStream.on('data', (chunk: Buffer | string) => {
         if (settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
         if (total > options.maxBytes) {
           finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
-          res.destroy();
-          req.destroy();
+          destroyAll();
           return;
         }
         chunks.push(buf);
       });
-      res.on('end', () => {
+      outputStream.on('end', () => {
         if (!res.complete) {
           finish(new Conflict('http_json upstream terminated response prematurely'));
           return;
@@ -1092,9 +1147,11 @@ async function pinnedHttpGet(
       });
       res.on('aborted', () => {
         finish(new Conflict('http_json upstream aborted response'));
+        destroyAll();
       });
       res.on('error', err => {
         finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream error: ${err.message}`));
+        destroyAll();
       });
     });
 
