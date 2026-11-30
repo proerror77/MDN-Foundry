@@ -23,6 +23,7 @@ import { initializeEffects } from './effects.js';
 import { initializeIndexing } from './indexing.js';
 import { initializeDataConnections } from './data-connections.js';
 import { initializePipelines } from './pipelines.js';
+import { initializeCandidateBundles } from './candidate-bundles.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeTimeSeries } from './time-series-sync.js';
 import { initializeEditHistory } from './edit-history.js';
@@ -751,6 +752,7 @@ export class Database {
     await initializeIndexing(this);
     await initializeDataConnections(this);
     await initializePipelines(this);
+    await initializeCandidateBundles(this);
     await initializeInboundListeners(this);
     await initializeTimeSeries(this);
     await initializeMaterializations(this);

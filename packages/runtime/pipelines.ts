@@ -1346,7 +1346,13 @@ export class Pipelines {
     return { snapshotsByAlias, primaryRows, rightRowsByAlias, outputClassification };
   }
 
-  async preview(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
+  async evaluateDryRun(
+    access: Access,
+    model: PublishedOntology,
+    pipelineId: string,
+    inputSnapshots: Record<string, string>,
+    client?: Sql,
+  ): Promise<{
     pipeline: PipelineDefinitionRecord;
     inputRows: number;
     emittedRows: number;
@@ -1356,16 +1362,15 @@ export class Pipelines {
     aborted: boolean;
     outputClassification: Classification;
     expectationReport: ExpectationResult[];
-    sampleEmitted: Record<string, unknown>[];
-    sampleQuarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
+    emitted: { objectType: string; objectId: string; data: Record<string, unknown>; rowLocator: string }[];
+    quarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
   }> {
-    const input = previewPipelineSchema.parse(raw);
-    const pipeline = await this.get(access, model, input.pipelineId, client);
+    const pipeline = await this.get(access, model, pipelineId, client);
     const { primaryRows, rightRowsByAlias, outputClassification } = await this.loadSnapshotsForPipeline(
       access,
       model,
       pipeline,
-      input.inputSnapshots,
+      inputSnapshots,
       client,
     );
     const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
@@ -1390,13 +1395,48 @@ export class Pipelines {
       aborted,
       outputClassification,
       expectationReport,
-      sampleEmitted: emitted.slice(0, input.sampleLimit).map(o => o.emittedData!),
-      sampleQuarantined: quarantined.slice(0, input.sampleLimit).map(o => ({
+      emitted: emitted.map(o => ({
+        objectType: o.objectType!,
+        objectId: o.objectId!,
+        data: o.emittedData!,
+        rowLocator: o.rowLocator,
+      })),
+      quarantined: quarantined.map(o => ({
         rowLocator: o.rowLocator,
         reasonCode: o.reasonCode ?? 'quarantined',
         reasonDetail: o.reasonDetail ?? '',
         rawRow: o.rawRow,
       })),
+    };
+  }
+
+  async preview(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
+    pipeline: PipelineDefinitionRecord;
+    inputRows: number;
+    emittedRows: number;
+    mergedRows: number;
+    droppedRows: number;
+    quarantinedRows: number;
+    aborted: boolean;
+    outputClassification: Classification;
+    expectationReport: ExpectationResult[];
+    sampleEmitted: Record<string, unknown>[];
+    sampleQuarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
+  }> {
+    const input = previewPipelineSchema.parse(raw);
+    const result = await this.evaluateDryRun(access, model, input.pipelineId, input.inputSnapshots, client);
+    return {
+      pipeline: result.pipeline,
+      inputRows: result.inputRows,
+      emittedRows: result.emittedRows,
+      mergedRows: result.mergedRows,
+      droppedRows: result.droppedRows,
+      quarantinedRows: result.quarantinedRows,
+      aborted: result.aborted,
+      outputClassification: result.outputClassification,
+      expectationReport: result.expectationReport,
+      sampleEmitted: result.emitted.slice(0, input.sampleLimit).map(o => o.data),
+      sampleQuarantined: result.quarantined.slice(0, input.sampleLimit),
     };
   }
 
