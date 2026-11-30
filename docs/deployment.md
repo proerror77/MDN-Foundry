@@ -33,3 +33,24 @@ Use deployment/kubernetes/eigos-kubernetes as the controller adapter on a Linux 
 In CI, wrap the verified VM tarball in a runtime image once. Use the same architecture and compatible Linux libraries as the native build. The Kubernetes Dockerfile takes the tarball as its build context input and requires NODE_IMAGE and ARCHIVE_SHA256 build arguments. Pin the Node base by digest. Publish the resulting image through the operator's trusted registry, then record its full repository@sha256 reference in the shared, write-once image catalog /etc/mdn-deploy/kubernetes/images/ARCHIVE_DIGEST. Promote this immutable image together with the original archive digest. Each target also needs a values.yaml specifying an existing stateClaim, adminSecret and runtimeSecret, plus executable before-upgrade, backup and health-check hooks with the same requirements as the VM profile. The runtime secret and administration secret contain the corresponding EIGOS environment variables. Mount registry credentials via the namespace service account if required.
 
 Apply scales the old workload to zero, waits for pod termination, invokes backup, runs one migration Job, then installs or upgrades the runtime chart. Only the Job consumes the administration secret. Its retry limit is zero. A persistent migration-in-progress directory fences duplicate Job pods. If a migration dies, retain the directory until the database and receipt have been reconciled, then remove it during site recovery. An unresolved Job blocks further reconciliation. Verify checks rollout readiness, replicas, image digests, the archive identity embedded at image build, site readiness and the EIGOS runtime receipt. The same controller plan, promotion, recovery and history commands apply. Site recovery must restore the PVC, database and previous workload together. This profile uses maintenance windows; multi-replica Worker scheduling and zero-downtime schema changes require separate runtime contracts.
+
+## Multi-customer Fleet Registry (Apollo D1)
+
+Keep `deployment/deploy.mjs` scoped to one customer's promotion chain. For multi-customer visibility across isolated installations, generate signed read-only status snapshots on each installation with `deployment/fleet-report.mjs` (`mdn-fleet-report-v1`, Ed25519 signature over canonical JSON) and ingest them into a Hub SQLite registry with `deployment/fleet.mjs`:
+
+```sh
+node deployment/fleet.mjs register-installation /var/lib/mdn-fleet/registry.sqlite \
+  --installation-id=cust-a-prod --customer=customer-a --stage=production --channel=release \
+  --solution=mdn-crm --desired-version=1.1.0 --desired-digest="$SHA256" --public-key=/etc/mdn-fleet/cust-a.pub.pem
+
+node deployment/fleet-report.mjs --installation-id=cust-a-prod --customer=customer-a --stage=production \
+  --solution=mdn-crm --solution-version=1.1.0 --archive-digest="$SHA256" \
+  --health-status=healthy --sign-key=/etc/eigos/fleet-report.key.pem > report.json
+
+node deployment/fleet.mjs ingest-report /var/lib/mdn-fleet/registry.sqlite --report=report.json
+node deployment/fleet.mjs status /var/lib/mdn-fleet/registry.sqlite
+node deployment/fleet.mjs pause /var/lib/mdn-fleet/registry.sqlite --installation-id=cust-b-prod --reason="health_check_failed"
+node deployment/fleet.mjs check-gate /var/lib/mdn-fleet/registry.sqlite --installation-id=cust-b-prod
+```
+
+Each customer installation maintains independent desired versions, channels (`dev`, `rc`, `release`), health observations, blocked reasons, and pause gates. Pausing one installation fails `check-gate` only for that installation without interrupting other customers.
