@@ -650,3 +650,224 @@ test('Gateway _organization scoping enforces member RBAC and classification-filt
   assert.deepEqual(bobByReq.data.pipelineBuildIds, []);
   assert.equal(bobByReq.data.events.some((e: { kind: string }) => e.kind === 'external-run'), false);
 });
+
+test('Gateway regressions: cross-ontology externalRunId isolation, secretRef/watermarkColumn registration, datasource read_source gating on build correlations, and >100 correlation rows anchor discovery', async t => {
+  const f = await fixture();
+  t.after(f.close);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'mdn-gw-reg-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+  writeFileSync(join(allowedDir, 'inc.csv'), 'id,name,updated_at\nI-1,One,2026-11-30T01:00:00Z\n');
+
+  const docA = gatewayTestDoc('1');
+  const docB: OntologyDocument = { ...gatewayTestDoc('1'), id: 'OtherOps' };
+  const capA = assembleRuntime(
+    f.db,
+    docA.functionTypes,
+    new Map([['ReadInventory', async () => ({})]]),
+    new Map([['TestInventory', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }]]),
+  );
+  const capB = assembleRuntime(
+    f.db,
+    docB.functionTypes,
+    new Map([['ReadInventory', async () => ({})]]),
+    new Map([['TestInventory', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }]]),
+  );
+  await setGrants(f.db, 'publisher', [
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: 'GatewayOps', permission: 'manage_definition' },
+    { resource: 'OtherOps', permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metaA = new Metadata(f.db, 'GatewayOps');
+  const metaB = new Metadata(f.db, 'OtherOps');
+  const modelA = await metaA.publish(docA, capA, f.publisher);
+  const modelB = await metaB.publish(docB, capB, f.publisher);
+
+  const leadToken = 'reg-lead-token-'.repeat(3);
+  const noSourceToken = 'reg-nosrc-token-'.repeat(3);
+  const principals = new Map<string, Principal>([
+    [leadToken, { owner: 'lead', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] }],
+    [noSourceToken, { owner: 'nosrc', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] }],
+  ]);
+
+  await setGrants(f.db, 'lead', [
+    ...businessGrants(modelA),
+    ...businessGrants(modelB),
+    { resource: 'GatewayOps', permission: 'view_definition' },
+    { resource: 'GatewayOps', permission: 'edit_definition' },
+    { resource: 'OtherOps', permission: 'view_definition' },
+    { resource: 'OtherOps', permission: 'edit_definition' },
+    { resource: resource('GatewayOps', 'datasource', 'TestInventory'), permission: 'ingest_source' },
+  ]);
+  // `nosrc` is in the same org with PII marking + view_definition + apply_action, but NO read_source on TestInventory!
+  await setGrants(f.db, 'nosrc', [
+    { resource: 'GatewayOps', permission: 'view_definition' },
+    { resource: resource('GatewayOps', 'object', 'TestRecord'), permission: 'view_objects' },
+    { resource: resource('GatewayOps', 'action', 'CreateTestRecord'), permission: 'apply_action' },
+    { resource: resource('GatewayOps', 'datasource', 'TestInventory'), permission: 'view_definition' },
+  ]);
+  await f.db.query(`INSERT INTO ${f.schema}.security_memberships(subject, kind, name) VALUES ('nosrc', 'marking', 'PII') ON CONFLICT DO NOTHING`);
+
+  const orgs = new Organizations(f.db);
+  const leadAccess = await Access.load(f.db, principals.get(leadToken)!);
+  await orgs.create(leadAccess, {
+    id: 'reg-org',
+    displayName: 'Reg Org',
+    members: [
+      { memberOwner: 'lead', role: 'editor' },
+      { memberOwner: 'nosrc', role: 'viewer' },
+    ],
+  });
+
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: leadToken,
+  });
+  const runtime = { ...capA, projectTaskResult: (result: unknown) => result };
+  const host = createHostApp(
+    config,
+    f.db,
+    runtime,
+    'GatewayOps',
+    async (supplied) => {
+      const p = principals.get(supplied);
+      if (!p) throw new Error('Unauthorized');
+      return p;
+    },
+    undefined,
+    { dataConnections: { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir } },
+  );
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 1. P2: register_data_connection accepts watermarkColumn (incremental CSV) and secretRef (postgres_readonly)
+  const incConn = await postJson(baseUrl, '/ontology/services/register_data_connection', leadToken, {
+    _organization: 'reg-org',
+    name: 'inc-csv',
+    kind: 'file_csv',
+    datasource: 'TestInventory',
+    syncMode: 'incremental',
+    watermarkColumn: 'updated_at',
+    config: { path: 'inc.csv' },
+  });
+  assert.equal(incConn.status, 200);
+  assert.equal(incConn.data.watermarkColumn, 'updated_at');
+
+  const pgConn = await postJson(baseUrl, '/ontology/services/register_data_connection', leadToken, {
+    _organization: 'reg-org',
+    name: 'pg-ro',
+    kind: 'postgres_readonly',
+    datasource: 'TestInventory',
+    syncMode: 'incremental',
+    watermarkColumn: 'updated_at',
+    secretRef: 'pg-ro-dsn-secret',
+    config: { host: '127.0.0.1', database: 'crm_ro', schema: 'public', table: 'accounts' },
+  });
+  assert.equal(pgConn.status, 200);
+  assert.equal(pgConn.data.secretRef, 'pg-ro-dsn-secret');
+
+  // Create a pipeline build under org:reg-org
+  const snapRes = await postJson(baseUrl, '/ontology/services/capture_input_snapshot', leadToken, {
+    _organization: 'reg-org',
+    connectionName: 'inc-csv',
+    observedAt: '2026-11-30T08:00:00Z',
+  });
+  assert.equal(snapRes.status, 200);
+  const pipeRes = await postJson(baseUrl, '/ontology/services/register_pipeline', leadToken, {
+    _organization: 'reg-org',
+    name: 'reg-pipe',
+    version: '1.0.0',
+    targetDatasource: 'TestInventory',
+    definition: { primaryInput: 'src', inputs: [{ alias: 'src', connectionName: 'inc-csv' }], steps: [] },
+  });
+  assert.equal(pipeRes.status, 200);
+  const buildRes = await postJson(baseUrl, '/ontology/services/run_pipeline', leadToken, {
+    _organization: 'reg-org',
+    pipelineId: pipeRes.data.id,
+    inputSnapshots: { src: snapRes.data.id },
+    observedAt: '2026-11-30T08:01:00Z',
+  });
+  assert.equal(buildRes.status, 200);
+  const buildId = buildRes.data.id as string;
+
+  // 2. P1: Cross-ontology externalRunId isolation — same externalRunId recorded on BOTH GatewayOps and OtherOps
+  const leadOrg = leadAccess.forOrganization('reg-org');
+  const reqA1 = `req-a1-${randomUUID()}`;
+  const reqA2 = `req-a2-${randomUUID()}`;
+  const reqB = `req-b-${randomUUID()}`;
+  await capA.actions.apply(leadOrg, modelA, 'CreateTestRecord', { id: 'A-1', name: 'A1' }, reqA1);
+  await capA.actions.apply(leadOrg, modelA, 'CreateTestRecord', { id: 'A-2', name: 'A2' }, reqA2);
+  await capB.actions.apply(leadOrg, modelB, 'CreateTestRecord', { id: 'B-1', name: 'B1' }, reqB);
+
+  const sharedRunId = 'shared-ext-run-777';
+  const corrA1 = await postJson(baseUrl, '/ontology/services/record_trace_correlation', leadToken, {
+    _organization: 'reg-org',
+    requestId: reqA1,
+    externalRunId: sharedRunId,
+    pipelineBuildId: buildId,
+  });
+  assert.equal(corrA1.status, 200);
+
+  const corrB = await postJson(baseUrl, '/ontology/services/record_trace_correlation', leadToken, {
+    _ontology: 'OtherOps',
+    _organization: 'reg-org',
+    requestId: reqB,
+    externalRunId: sharedRunId,
+    sourceSystem: 'other-ontology-agent',
+  });
+  assert.equal(corrB.status, 200);
+
+  // 3. P2: >100 correlation rows on reqA1 before reqA2 — DISTINCT anchor discovery must still find reqA2!
+  const dupEvent = JSON.stringify({ kind: 'external-run', externalRunId: sharedRunId });
+  await f.db.query(
+    `INSERT INTO ${f.schema}.execution_trace(owner,release,projection,request_id,external_run_id,event,requirements)
+     SELECT 'org:reg-org',$1,$2,$3,$4,$5::jsonb,'[]'::jsonb FROM generate_series(1, 105)`,
+    [modelA.release, modelA.projection, reqA1, sharedRunId, dupEvent],
+  );
+  const corrA2 = await postJson(baseUrl, '/ontology/services/record_trace_correlation', leadToken, {
+    _organization: 'reg-org',
+    requestId: reqA2,
+    externalRunId: sharedRunId,
+  });
+  assert.equal(corrA2.status, 200);
+
+  const traceA = await postJson(baseUrl, '/ontology/services/execution_trace', leadToken, {
+    _organization: 'reg-org',
+    externalRunId: sharedRunId,
+  });
+  assert.equal(traceA.status, 200);
+  const actionReqIds = traceA.data.actions.map((a: { requestId: string }) => a.requestId).sort();
+  assert.deepEqual(actionReqIds, [reqA1, reqA2].sort(), 'Must discover reqA2 beyond 100 rows AND exclude OtherOps reqB');
+  assert.equal(
+    traceA.data.events.some((e: { sourceSystem?: string }) => e.sourceSystem === 'other-ontology-agent'),
+    false,
+    'Must never leak events from OtherOps when querying GatewayOps',
+  );
+
+  // 4. P2: `nosrc` lacks read_source on TestInventory -> cannot view build correlation via pipelineBuildId OR requestId
+  const noSrcByBuild = await postJson(baseUrl, '/ontology/services/execution_trace', noSourceToken, {
+    _organization: 'reg-org',
+    pipelineBuildId: buildId,
+  });
+  assert.equal(noSrcByBuild.status, 404);
+
+  const noSrcByReq = await postJson(baseUrl, '/ontology/services/execution_trace', noSourceToken, {
+    _organization: 'reg-org',
+    requestId: reqA1,
+  });
+  assert.equal(noSrcByReq.status, 200);
+  assert.deepEqual(noSrcByReq.data.pipelineBuildIds, []);
+  assert.equal(
+    noSrcByReq.data.events.some((e: { pipelineBuildId?: string }) => e.pipelineBuildId === buildId),
+    false,
+    'Caller without read_source must not see build-linked correlation events',
+  );
+});

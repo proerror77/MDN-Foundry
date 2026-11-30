@@ -272,8 +272,10 @@ const listSnapshotsServiceSchema = z.strictObject({ connectionName: z.string().m
 const registerDataConnectionServiceSchema = z.strictObject({
   name: z.string().min(1).max(80),
   kind: dataConnectionKindSchema,
-  datasource: ontologyName,
+  datasource: ontologyName.optional(),
   syncMode: syncModeSchema.optional(),
+  watermarkColumn: z.string().min(1).max(128).optional(),
+  secretRef: z.string().min(1).max(128).optional(),
   classification: classificationSchema.optional(),
   config: z.record(z.string(), z.unknown()),
 });

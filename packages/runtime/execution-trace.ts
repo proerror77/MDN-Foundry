@@ -151,6 +151,20 @@ type Root = {
   state?: string;
 };
 
+function authorizePipelineBuild(
+  access: Access,
+  model: PublishedOntology,
+  targetDatasource: string,
+  outputClassification: unknown,
+): void {
+  access.definition(model, 'datasource', targetDatasource);
+  const sourceDef = model.sources.get(targetDatasource);
+  if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
+  const provider = model.functions.get(sourceDef.function)?.source;
+  if (provider) access.source(model, provider);
+  access.requireDataClassification(classificationSchema.parse(outputClassification));
+}
+
 export class ExecutionTrace {
   constructor(private readonly db: Database, private readonly metadata: Metadata) {}
 
@@ -226,13 +240,15 @@ export class ExecutionTrace {
       }
 
       if (input.pipelineBuildId) {
-        const buildRow = (await this.db.query<{ output_classification: unknown }>(
-          `SELECT output_classification FROM ${schema}.pipeline_builds
-           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        const buildRow = (await this.db.query<{ output_classification: unknown; target_datasource: string }>(
+          `SELECT b.output_classification, p.target_datasource
+           FROM ${schema}.pipeline_builds b
+           JOIN ${schema}.pipeline_definitions p ON p.id = b.pipeline_id
+           WHERE b.id=$1 AND b.owner=$2 AND b.ontology=$3`,
           [input.pipelineBuildId, owner, model.document.id],
         )).rows[0];
         if (!buildRow) throw new NotFound('Referenced pipeline build not found');
-        access.requireDataClassification(classificationSchema.parse(buildRow.output_classification));
+        authorizePipelineBuild(access, model, buildRow.target_datasource, buildRow.output_classification);
       }
 
       if (input.bundleDigest) {
@@ -308,19 +324,21 @@ export class ExecutionTrace {
         owner, root.releases, root.taskIds, root.requestIds, input.externalRunId ?? null, input.pipelineBuildId ?? null,
       ])).rows.map(row => row.scenario_id);
 
-      const rows = (await db.query<TraceRow>(`SELECT sequence::text,release,projection,task_id,scenario_id,request_id,external_run_id,pipeline_build_id,occurred_at,event,requirements
-        FROM ${schema}.execution_trace WHERE owner=$1 AND sequence>$8::bigint
+      const rows = (await db.query<TraceRow>(`SELECT t.sequence::text,t.release,t.projection,t.task_id,t.scenario_id,t.request_id,t.external_run_id,t.pipeline_build_id,t.occurred_at,t.event,t.requirements
+        FROM ${schema}.execution_trace t
+        JOIN ${schema}.releases p ON p.digest=t.release
+        WHERE t.owner=$1 AND p.body->>'id'=$11 AND t.sequence>$8::bigint
           AND (
-            ($10::boolean AND task_id=ANY($3::uuid[]))
-            OR ($6::text IS NOT NULL AND external_run_id=$6)
-            OR ($7::uuid IS NOT NULL AND pipeline_build_id=$7)
-            OR (release=ANY($2::text[]) AND (task_id=ANY($3::uuid[]) OR request_id=ANY($4::text[]) OR scenario_id=ANY($5::uuid[])))
+            ($10::boolean AND t.task_id=ANY($3::uuid[]))
+            OR ($6::text IS NOT NULL AND t.external_run_id=$6)
+            OR ($7::uuid IS NOT NULL AND t.pipeline_build_id=$7)
+            OR (t.release=ANY($2::text[]) AND (t.task_id=ANY($3::uuid[]) OR t.request_id=ANY($4::text[]) OR t.scenario_id=ANY($5::uuid[])))
           )
-        ORDER BY sequence::bigint LIMIT $9`,
+        ORDER BY t.sequence::bigint LIMIT $9`,
         [
           owner, root.releases, root.taskIds, root.requestIds, scenarios,
           input.externalRunId ?? null, input.pipelineBuildId ?? null,
-          input.after, input.limit + 1, Boolean(input.taskId),
+          input.after, input.limit + 1, Boolean(input.taskId), ontology,
         ])).rows;
 
       const model = await this.metadata.active(ontology);
@@ -342,15 +360,17 @@ export class ExecutionTrace {
       const canSeePipelineBuild = async (buildId: string): Promise<boolean> => {
         const cached = buildClearanceCache.get(buildId);
         if (cached !== undefined) return cached;
-        const buildRow = (await db.query<{ output_classification: unknown }>(
-          `SELECT output_classification FROM ${schema}.pipeline_builds
-           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        const buildRow = (await db.query<{ output_classification: unknown; target_datasource: string }>(
+          `SELECT b.output_classification, p.target_datasource
+           FROM ${schema}.pipeline_builds b
+           JOIN ${schema}.pipeline_definitions p ON p.id = b.pipeline_id
+           WHERE b.id=$1 AND b.owner=$2 AND b.ontology=$3`,
           [buildId, owner, ontology],
         )).rows[0];
         let allowed = false;
         if (buildRow) {
           try {
-            access.requireDataClassification(classificationSchema.parse(buildRow.output_classification));
+            authorizePipelineBuild(access, model, buildRow.target_datasource, buildRow.output_classification);
             allowed = true;
           } catch {
             allowed = false;
@@ -431,26 +451,27 @@ export class ExecutionTrace {
         };
     } else if (input.externalRunId || input.pipelineBuildId) {
       if (input.pipelineBuildId) {
-        const buildRow = (await db.query<{ output_classification: unknown }>(
-          `SELECT output_classification FROM ${db.schema}.pipeline_builds
-           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        const buildRow = (await db.query<{ output_classification: unknown; target_datasource: string }>(
+          `SELECT b.output_classification, p.target_datasource
+           FROM ${db.schema}.pipeline_builds b
+           JOIN ${db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+           WHERE b.id=$1 AND b.owner=$2 AND b.ontology=$3`,
           [input.pipelineBuildId, owner, ontology],
         )).rows[0];
         if (!buildRow) throw new NotFound('Execution trace is unavailable');
         try {
-          access.requireDataClassification(classificationSchema.parse(buildRow.output_classification));
+          const activeModel = await this.metadata.active(ontology);
+          authorizePipelineBuild(access, activeModel, buildRow.target_datasource, buildRow.output_classification);
         } catch {
           throw new NotFound('Execution trace is unavailable');
         }
       }
       const matches = (await db.query<{ release: string; projection: string; task_id: string | null; request_id: string | null }>(
-        `SELECT t.release, p.projection, t.task_id, t.request_id
+        `SELECT DISTINCT t.release, p.projection, t.task_id, t.request_id
          FROM ${db.schema}.execution_trace t
          JOIN ${db.schema}.releases p ON p.digest=t.release
          WHERE t.owner=$1 AND p.body->>'id'=$2
-           AND (($3::text IS NOT NULL AND t.external_run_id=$3) OR ($4::uuid IS NOT NULL AND t.pipeline_build_id=$4))
-         ORDER BY t.sequence ASC
-         LIMIT 100`,
+           AND (($3::text IS NOT NULL AND t.external_run_id=$3) OR ($4::uuid IS NOT NULL AND t.pipeline_build_id=$4))`,
         [owner, ontology, input.externalRunId ?? null, input.pipelineBuildId ?? null],
       )).rows;
       if (matches.length) {
