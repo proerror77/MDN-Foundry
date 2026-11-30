@@ -1,0 +1,1190 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdir, open as openFile, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { extname, isAbsolute, join, resolve, sep } from 'node:path';
+import pg from 'pg';
+import { z } from 'zod';
+import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
+import {
+  classificationSchema,
+  combineClassification,
+  internalClassification,
+  type Classification,
+} from '../ontology/classification.js';
+import type { PublishedOntology } from './metadata.js';
+import { Access, resource } from './access.js';
+import type { Database, Sql } from './database.js';
+
+/**
+ * Palantir Data Connection aligned source registry, schema probing, and immutable input snapshots (D1 PR-1).
+ *
+ * References:
+ * - Data Connection Overview: https://www.palantir.com/docs/foundry/data-connection/overview
+ * - Organizations and Spaces: https://www.palantir.com/docs/foundry/security/orgs-and-spaces
+ * - Markings: https://www.palantir.com/docs/foundry/security/markings
+ */
+
+const identifierRegex = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+const connectionNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
+const secretRefSchema = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
+const sqlIdentifierSchema = z.string().regex(identifierRegex, 'Invalid SQL identifier');
+
+const fileCsvConfigSchema = z.strictObject({
+  path: z.string().min(1).max(1024),
+  delimiter: z.string().length(1).default(','),
+  hasHeader: z.boolean().default(true),
+  encoding: z.enum(['utf8']).default('utf8'),
+});
+
+const fileParquetConfigSchema = z.strictObject({
+  path: z.string().min(1).max(1024),
+});
+
+const postgresReadOnlyConfigSchema = z.strictObject({
+  host: z.string().min(1).max(255),
+  port: z.number().int().min(1).max(65535).default(5432),
+  database: z.string().min(1).max(128),
+  schema: sqlIdentifierSchema.default('public'),
+  table: sqlIdentifierSchema.optional(),
+  query: z.string().min(1).max(4096).optional(),
+  ssl: z.boolean().default(false),
+  statementTimeoutMs: z.number().int().min(100).max(60_000).default(10_000),
+}).refine(
+  config => Boolean(config.table) !== Boolean(config.query),
+  { message: 'Specify exactly one of table or query for postgres_readonly connections' },
+);
+
+export const dataConnectionKindSchema = z.enum(['file_csv', 'file_parquet', 'postgres_readonly']);
+export type DataConnectionKind = z.infer<typeof dataConnectionKindSchema>;
+
+export const syncModeSchema = z.enum(['snapshot', 'incremental']);
+export type SyncMode = z.infer<typeof syncModeSchema>;
+
+export const registerDataConnectionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    name: connectionNameSchema,
+    kind: z.literal('file_csv'),
+    datasource: z.string().min(1).max(80).optional(),
+    config: fileCsvConfigSchema,
+    secretRef: secretRefSchema.optional(),
+    classification: classificationSchema.default(internalClassification),
+    syncMode: syncModeSchema.default('snapshot'),
+    watermarkColumn: sqlIdentifierSchema.optional(),
+  }),
+  z.strictObject({
+    name: connectionNameSchema,
+    kind: z.literal('file_parquet'),
+    datasource: z.string().min(1).max(80).optional(),
+    config: fileParquetConfigSchema,
+    secretRef: secretRefSchema.optional(),
+    classification: classificationSchema.default(internalClassification),
+    syncMode: syncModeSchema.default('snapshot'),
+    watermarkColumn: sqlIdentifierSchema.optional(),
+  }),
+  z.strictObject({
+    name: connectionNameSchema,
+    kind: z.literal('postgres_readonly'),
+    datasource: z.string().min(1).max(80).optional(),
+    config: postgresReadOnlyConfigSchema,
+    secretRef: secretRefSchema,
+    classification: classificationSchema.default(internalClassification),
+    syncMode: syncModeSchema.default('snapshot'),
+    watermarkColumn: sqlIdentifierSchema.optional(),
+  }),
+]);
+
+export const captureInputSnapshotSchema = z.strictObject({
+  connectionName: connectionNameSchema,
+  observedAt: z.iso.datetime({ offset: true }).optional(),
+  watermarkFrom: z.string().max(256).optional(),
+  watermarkTo: z.string().max(256).optional(),
+  classification: classificationSchema.optional(),
+  maxRows: z.number().int().min(1).max(100_000).default(50_000),
+});
+
+export const previewInputSnapshotSchema = z.strictObject({
+  snapshotId: z.uuid(),
+  limit: z.number().int().min(1).max(200).default(20),
+});
+
+export const probedColumnTypeSchema = z.enum(['integer', 'number', 'boolean', 'timestamp', 'string', 'binary', 'json', 'unknown']);
+export type ProbedColumnType = z.infer<typeof probedColumnTypeSchema>;
+
+export const probedColumnSchema = z.strictObject({
+  name: z.string().min(1).max(256),
+  type: probedColumnTypeSchema,
+  nullable: z.boolean(),
+});
+export type ProbedColumn = z.infer<typeof probedColumnSchema>;
+
+export const probedSchemaSchema = z.strictObject({
+  format: z.enum(['csv', 'parquet', 'postgres']),
+  columns: z.array(probedColumnSchema),
+});
+export type ProbedSchema = z.infer<typeof probedSchemaSchema>;
+
+export interface DataConnectionRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  name: string;
+  datasource: string | null;
+  kind: DataConnectionKind;
+  config: Record<string, unknown>;
+  secretRef: string | null;
+  classification: Classification;
+  syncMode: SyncMode;
+  watermarkColumn: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InputSnapshotRecord {
+  id: string;
+  connectionId: string;
+  connectionName: string;
+  owner: string;
+  ontology: string;
+  snapshotDigest: string;
+  schema: ProbedSchema;
+  rowCount: number;
+  watermarkFrom: string | null;
+  watermarkTo: string | null;
+  observedAt: string;
+  storageUri: string;
+  classification: Classification;
+  createdBy: string;
+  createdAt: string;
+  duplicate: boolean;
+}
+
+export interface DataConnectionSecretResolver {
+  get(name: string): Promise<string>;
+}
+
+export interface DataConnectionOptions {
+  /** Operator-configured root directories permitted for file_csv / file_parquet inputs. */
+  allowedInputRoots?: readonly string[];
+  /** Operator-configured root directory where immutable snapshot artifacts are stored. */
+  snapshotStorageRoot: string;
+  /** Encrypted secret resolver (e.g., ComponentSourceSecrets) for postgres_readonly credentials. */
+  secrets?: DataConnectionSecretResolver;
+}
+
+const READONLY_FORBIDDEN_SQL = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|CALL|DO|SET|RESET|LOCK|VACUUM|ANALYZE|EXECUTE|PREPARE|DEALLOCATE|LISTEN|NOTIFY|DISCARD)\b/i;
+
+function validateReadOnlySelectQuery(query: string): string {
+  const trimmed = query.trim();
+  if (!trimmed || trimmed.includes(';')) {
+    throw new InvalidInput('postgres_readonly query must be a single SELECT statement without semicolons');
+  }
+  if (!/^(?:SELECT|WITH)\b/i.test(trimmed)) {
+    throw new InvalidInput('postgres_readonly query must start with SELECT or WITH');
+  }
+  if (READONLY_FORBIDDEN_SQL.test(trimmed)) {
+    throw new InvalidInput('postgres_readonly query contains a forbidden non-read-only keyword');
+  }
+  return trimmed;
+}
+
+function quoteIdent(name: string): string {
+  sqlIdentifierSchema.parse(name);
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+async function resolveContainedFile(rawPath: string, allowedRoots: readonly string[]): Promise<string> {
+  if (!allowedRoots.length) {
+    throw new PermissionDenied('File data connections require operator-configured allowedInputRoots');
+  }
+  const candidate = isAbsolute(rawPath) ? rawPath : resolve(allowedRoots[0]!, rawPath);
+  let resolvedFile: string;
+  try {
+    resolvedFile = await realpath(candidate);
+  } catch {
+    throw new NotFound('Source input file is unavailable');
+  }
+  const canonicalRoots: string[] = [];
+  for (const root of allowedRoots) {
+    try {
+      canonicalRoots.push(await realpath(root));
+    } catch {
+      // Ignore nonexistent optional roots
+    }
+  }
+  const permitted = canonicalRoots.some(root =>
+    resolvedFile === root || resolvedFile.startsWith(root.endsWith(sep) ? root : root + sep),
+  );
+  if (!permitted) {
+    throw new PermissionDenied('Source input file escapes allowedInputRoots');
+  }
+  const info = await stat(resolvedFile);
+  if (!info.isFile()) {
+    throw new InvalidInput('Source input path must refer to a regular file');
+  }
+  return resolvedFile;
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest('hex');
+}
+
+/** RFC 4180 CSV parser supporting quoted fields, escaped quotes (""), and CRLF/LF newlines. */
+export function parseCsvRecords(content: string, delimiter = ','): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let i = 0;
+  // Strip UTF-8 BOM if present
+  if (content.charCodeAt(0) === 0xfeff) i = 1;
+  while (i < content.length) {
+    const ch = content[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (content[i + 1] === '"') {
+          field += '"';
+          i += 2;
+        } else {
+          inQuotes = false;
+          i += 1;
+        }
+      } else {
+        field += ch;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+      i += 1;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+      i += 1;
+    } else if (ch === '\r' || ch === '\n') {
+      row.push(field);
+      field = '';
+      if (row.length > 1 || row[0] !== '') rows.push(row);
+      row = [];
+      if (ch === '\r' && content[i + 1] === '\n') i += 2;
+      else i += 1;
+    } else {
+      field += ch;
+      i += 1;
+    }
+  }
+  if (inQuotes) throw new InvalidInput('Malformed CSV: unterminated quoted field');
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    if (row.length > 1 || row[0] !== '') rows.push(row);
+  }
+  return rows;
+}
+
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function classifyCsvValue(value: string): ProbedColumnType {
+  const trimmed = value.trim();
+  if (/^[+-]?\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isSafeInteger(num)) return 'integer';
+  }
+  if (/^[+-]?(?:\d+\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)$/.test(trimmed)) {
+    if (Number.isFinite(Number(trimmed))) return 'number';
+  }
+  if (/^(?:true|false)$/i.test(trimmed)) return 'boolean';
+  if (ISO_TIMESTAMP_RE.test(trimmed) && !Number.isNaN(Date.parse(trimmed))) return 'timestamp';
+  return 'string';
+}
+
+function widenType(current: ProbedColumnType | undefined, next: ProbedColumnType): ProbedColumnType {
+  if (!current) return next;
+  if (current === next) return current;
+  if ((current === 'integer' && next === 'number') || (current === 'number' && next === 'integer')) return 'number';
+  return 'string';
+}
+
+function probeCsvContent(content: string, delimiter: string, hasHeader: boolean): { schema: ProbedSchema; rowCount: number; rows: Record<string, unknown>[] } {
+  const parsed = parseCsvRecords(content, delimiter);
+  if (!parsed.length) {
+    return { schema: { format: 'csv', columns: [] }, rowCount: 0, rows: [] };
+  }
+  const headers = hasHeader
+    ? parsed[0]!.map((name, idx) => name.trim() || `column_${idx + 1}`)
+    : parsed[0]!.map((_, idx) => `column_${idx + 1}`);
+  if (new Set(headers).size !== headers.length) {
+    throw new InvalidInput('CSV header contains duplicate column names');
+  }
+  const dataRows = hasHeader ? parsed.slice(1) : parsed;
+  const inferred: (ProbedColumnType | undefined)[] = headers.map(() => undefined);
+  const nullable: boolean[] = headers.map(() => false);
+  const objects: Record<string, unknown>[] = [];
+  for (const rawRow of dataRows) {
+    const record: Record<string, unknown> = {};
+    for (let c = 0; c < headers.length; c++) {
+      const cell = rawRow[c];
+      if (cell === undefined || cell === '') {
+        nullable[c] = true;
+        record[headers[c]!] = null;
+      } else {
+        inferred[c] = widenType(inferred[c], classifyCsvValue(cell));
+        record[headers[c]!] = cell;
+      }
+    }
+    objects.push(record);
+  }
+  const columns: ProbedColumn[] = headers.map((name, idx) => ({
+    name,
+    type: inferred[idx] ?? 'string',
+    nullable: nullable[idx]!,
+  }));
+  return { schema: { format: 'csv', columns }, rowCount: objects.length, rows: objects };
+}
+
+/**
+ * Minimal zero-dependency Thrift Compact Protocol reader for Parquet FileMetaData footer.
+ * Reads FileMetaData.schema (field 2: list<SchemaElement>) and FileMetaData.num_rows (field 3: i64).
+ */
+class CompactReader {
+  offset = 0;
+  constructor(private readonly buf: Buffer) {}
+
+  readByte(): number {
+    if (this.offset >= this.buf.length) throw new InvalidInput('Unexpected EOF reading Parquet metadata');
+    return this.buf[this.offset++]!;
+  }
+
+  readVarint(): bigint {
+    let shift = 0n;
+    let result = 0n;
+    for (;;) {
+      const b = this.readByte();
+      result |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return result;
+      shift += 7n;
+      if (shift > 64n) throw new InvalidInput('Malformed Parquet varint');
+    }
+  }
+
+  readZigZag(): bigint {
+    const n = this.readVarint();
+    return (n >> 1n) ^ -(n & 1n);
+  }
+
+  readBinary(): Buffer {
+    const len = Number(this.readVarint());
+    if (len < 0 || this.offset + len > this.buf.length) throw new InvalidInput('Malformed Parquet binary length');
+    const slice = this.buf.subarray(this.offset, this.offset + len);
+    this.offset += len;
+    return slice;
+  }
+
+  readFieldHeader(lastFieldId: number): { fieldId: number; type: number } | null {
+    const byte = this.readByte();
+    if (byte === 0) return null;
+    const type = byte & 0x0f;
+    const delta = (byte >> 4) & 0x0f;
+    const fieldId = delta === 0 ? Number(this.readZigZag()) : lastFieldId + delta;
+    return { fieldId, type };
+  }
+
+  readListHeader(): { elemType: number; count: number } {
+    const byte = this.readByte();
+    const elemType = byte & 0x0f;
+    let count = (byte >> 4) & 0x0f;
+    if (count === 15) count = Number(this.readVarint());
+    return { elemType, count };
+  }
+
+  skip(type: number): void {
+    switch (type) {
+      case 1: // TRUE
+      case 2: // FALSE
+        return;
+      case 3: // BYTE
+        this.readByte();
+        return;
+      case 4: // I16
+      case 5: // I32
+      case 6: // I64
+        this.readVarint();
+        return;
+      case 7: // DOUBLE
+        this.offset += 8;
+        if (this.offset > this.buf.length) throw new InvalidInput('Unexpected EOF skipping Parquet double');
+        return;
+      case 8: // BINARY
+        this.readBinary();
+        return;
+      case 9: // LIST
+      case 10: { // SET
+        const { elemType, count } = this.readListHeader();
+        for (let i = 0; i < count; i++) this.skip(elemType);
+        return;
+      }
+      case 11: { // MAP
+        const count = Number(this.readVarint());
+        if (count === 0) return;
+        const kv = this.readByte();
+        const kType = (kv >> 4) & 0x0f;
+        const vType = kv & 0x0f;
+        for (let i = 0; i < count; i++) {
+          this.skip(kType);
+          this.skip(vType);
+        }
+        return;
+      }
+      case 12: { // STRUCT
+        let last = 0;
+        for (;;) {
+          const h = this.readFieldHeader(last);
+          if (!h) break;
+          last = h.fieldId;
+          this.skip(h.type);
+        }
+        return;
+      }
+      default:
+        throw new InvalidInput(`Unsupported Parquet Thrift compact type: ${type}`);
+    }
+  }
+}
+
+function mapParquetPhysicalType(physicalType: number | undefined, convertedType: number | undefined): ProbedColumnType {
+  // ConvertedType: UTF8=0, DATE=6, TIME_MILLIS=7, TIME_MICROS=8, TIMESTAMP_MILLIS=9, TIMESTAMP_MICROS=10, JSON=22
+  if (convertedType === 0) return 'string';
+  if (convertedType === 6 || convertedType === 9 || convertedType === 10) return 'timestamp';
+  if (convertedType === 22) return 'json';
+  switch (physicalType) {
+    case 0: return 'boolean';
+    case 1: // INT32
+    case 2: // INT64
+      return 'integer';
+    case 3: // INT96 (legacy timestamp)
+      return 'timestamp';
+    case 4: // FLOAT
+    case 5: // DOUBLE
+      return 'number';
+    case 6: // BYTE_ARRAY
+    case 7: // FIXED_LEN_BYTE_ARRAY
+      return 'binary';
+    default:
+      return 'unknown';
+  }
+}
+
+export async function probeParquetFile(filePath: string): Promise<{ schema: ProbedSchema; rowCount: number }> {
+  const fh = await openFile(filePath, 'r');
+  try {
+    const info = await fh.stat();
+    if (info.size < 12) throw new InvalidInput('File is too small to be a valid Parquet file');
+    const head = Buffer.alloc(4);
+    await fh.read(head, 0, 4, 0);
+    if (head.toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet header magic');
+    const tail = Buffer.alloc(8);
+    await fh.read(tail, 0, 8, info.size - 8);
+    if (tail.subarray(4, 8).toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet footer magic');
+    const footerLen = tail.readUInt32LE(0);
+    if (footerLen === 0 || footerLen + 12 > info.size || footerLen > 16 * 1024 * 1024) {
+      throw new InvalidInput('Invalid Parquet footer length');
+    }
+    const footer = Buffer.alloc(footerLen);
+    await fh.read(footer, 0, footerLen, info.size - 8 - footerLen);
+    const reader = new CompactReader(footer);
+    let lastField = 0;
+    let rowCount = 0;
+    const columns: ProbedColumn[] = [];
+    for (;;) {
+      const header = reader.readFieldHeader(lastField);
+      if (!header) break;
+      lastField = header.fieldId;
+      if (header.fieldId === 2 && header.type === 9) {
+        const { count } = reader.readListHeader();
+        for (let i = 0; i < count; i++) {
+          let elemLast = 0;
+          let physicalType: number | undefined;
+          let repetitionType: number | undefined;
+          let name: string | undefined;
+          let numChildren: number | undefined;
+          let convertedType: number | undefined;
+          for (;;) {
+            const eh = reader.readFieldHeader(elemLast);
+            if (!eh) break;
+            elemLast = eh.fieldId;
+            if (eh.fieldId === 1 && eh.type === 5) physicalType = Number(reader.readZigZag());
+            else if (eh.fieldId === 3 && eh.type === 5) repetitionType = Number(reader.readZigZag());
+            else if (eh.fieldId === 4 && eh.type === 8) name = reader.readBinary().toString('utf8');
+            else if (eh.fieldId === 5 && eh.type === 5) numChildren = Number(reader.readZigZag());
+            else if (eh.fieldId === 6 && eh.type === 5) convertedType = Number(reader.readZigZag());
+            else reader.skip(eh.type);
+          }
+          // Skip root schema element (which has numChildren > 0 and no physicalType)
+          if (name && physicalType !== undefined && (numChildren === undefined || numChildren === 0)) {
+            columns.push({
+              name,
+              type: mapParquetPhysicalType(physicalType, convertedType),
+              nullable: repetitionType !== 0, // REQUIRED = 0, OPTIONAL = 1, REPEATED = 2
+            });
+          }
+        }
+      } else if (header.fieldId === 3 && header.type === 6) {
+        rowCount = Number(reader.readZigZag());
+      } else {
+        reader.skip(header.type);
+      }
+    }
+    return { schema: { format: 'parquet', columns }, rowCount };
+  } finally {
+    await fh.close();
+  }
+}
+
+function mapPgOidToColumnType(oid: number): ProbedColumnType {
+  switch (oid) {
+    case 16: return 'boolean'; // bool
+    case 20: // int8
+    case 21: // int2
+    case 23: // int4
+      return 'integer';
+    case 700: // float4
+    case 701: // float8
+    case 1700: // numeric
+      return 'number';
+    case 1082: // date
+    case 1114: // timestamp
+    case 1184: // timestamptz
+      return 'timestamp';
+    case 114: // json
+    case 3802: // jsonb
+      return 'json';
+    case 17: // bytea
+      return 'binary';
+    default:
+      return 'string';
+  }
+}
+
+const postgresSecretPayloadSchema = z.union([
+  z.string().min(1),
+  z.strictObject({
+    user: z.string().min(1).max(128),
+    password: z.string().max(4096),
+  }),
+]);
+
+async function withReadOnlyPostgres<T>(
+  config: z.infer<typeof postgresReadOnlyConfigSchema>,
+  secretRef: string,
+  secrets: DataConnectionSecretResolver | undefined,
+  fn: (client: pg.Client) => Promise<T>,
+): Promise<T> {
+  if (!secrets) {
+    throw new PermissionDenied('postgres_readonly connection requires a configured secret resolver');
+  }
+  const rawSecret = await secrets.get(secretRef);
+  let clientConfig: pg.ClientConfig;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawSecret);
+  } catch {
+    parsedJson = rawSecret;
+  }
+  const secret = postgresSecretPayloadSchema.parse(parsedJson);
+  if (typeof secret === 'string') {
+    if (secret.startsWith('postgres://') || secret.startsWith('postgresql://')) {
+      const parsedUrl = new URL(secret);
+      clientConfig = {
+        host: config.host,
+        port: config.port,
+        database: config.database,
+        user: decodeURIComponent(parsedUrl.username),
+        password: decodeURIComponent(parsedUrl.password),
+        ssl: config.ssl ? { rejectUnauthorized: true } : false,
+        connectionTimeoutMillis: 5000,
+      };
+    } else {
+      throw new InvalidInput('postgres_readonly secret must be a JSON {user,password} object or postgres URL');
+    }
+  } else {
+    clientConfig = {
+      host: config.host,
+      port: config.port,
+      database: config.database,
+      user: secret.user,
+      password: secret.password,
+      ssl: config.ssl ? { rejectUnauthorized: true } : false,
+      connectionTimeoutMillis: 5000,
+    };
+  }
+  const client = new pg.Client(clientConfig);
+  await client.connect();
+  try {
+    await client.query('BEGIN TRANSACTION READ ONLY');
+    await client.query(`SET LOCAL default_transaction_read_only = on`);
+    await client.query(`SET LOCAL statement_timeout = ${config.statementTimeoutMs}`);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+function buildPostgresSourceSql(config: z.infer<typeof postgresReadOnlyConfigSchema>): string {
+  if (config.table) {
+    return `SELECT * FROM ${quoteIdent(config.schema)}.${quoteIdent(config.table)}`;
+  }
+  return validateReadOnlySelectQuery(config.query!);
+}
+
+export async function initializeDataConnections(db: Database): Promise<void> {
+  const s = db.schema;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS ${s}.data_connections (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      name text NOT NULL,
+      datasource text,
+      kind text NOT NULL CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly')),
+      config jsonb NOT NULL,
+      secret_ref text,
+      classification jsonb NOT NULL,
+      sync_mode text NOT NULL CHECK (sync_mode IN ('snapshot', 'incremental')),
+      watermark_column text,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (owner, ontology, name)
+    );
+    CREATE TABLE IF NOT EXISTS ${s}.input_snapshots (
+      id uuid PRIMARY KEY,
+      connection_id uuid NOT NULL REFERENCES ${s}.data_connections(id) ON DELETE CASCADE,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      snapshot_digest text NOT NULL,
+      schema_json jsonb NOT NULL,
+      row_count bigint NOT NULL,
+      watermark_from text,
+      watermark_to text,
+      observed_at timestamptz NOT NULL,
+      storage_uri text NOT NULL,
+      classification jsonb NOT NULL,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (connection_id, snapshot_digest, observed_at)
+    );
+    CREATE INDEX IF NOT EXISTS input_snapshots_owner_lookup
+      ON ${s}.input_snapshots (owner, ontology, connection_id, observed_at DESC);
+  `);
+}
+
+function authorizeDatasourceAccess(access: Access, model: PublishedOntology, datasource: string | null, write: boolean): void {
+  if (!datasource) return;
+  access.definition(model, 'datasource', datasource);
+  if (write) {
+    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', datasource));
+  }
+  const sourceDef = model.sources.get(datasource);
+  if (!sourceDef) {
+    throw new NotFound('Datasource mapping is unavailable');
+  }
+  const provider = model.functions.get(sourceDef.function)?.source;
+  if (provider) {
+    access.source(model, provider);
+  }
+}
+
+function mapConnectionRow(row: Record<string, unknown>): DataConnectionRecord {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    name: String(row.name),
+    datasource: row.datasource ? String(row.datasource) : null,
+    kind: dataConnectionKindSchema.parse(row.kind),
+    config: row.config as Record<string, unknown>,
+    secretRef: row.secret_ref ? String(row.secret_ref) : null,
+    classification: classificationSchema.parse(row.classification),
+    syncMode: syncModeSchema.parse(row.sync_mode),
+    watermarkColumn: row.watermark_column ? String(row.watermark_column) : null,
+    createdBy: String(row.created_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, duplicate = false): InputSnapshotRecord {
+  return {
+    id: String(row.id),
+    connectionId: String(row.connection_id),
+    connectionName,
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    snapshotDigest: String(row.snapshot_digest),
+    schema: probedSchemaSchema.parse(row.schema_json),
+    rowCount: Number(row.row_count),
+    watermarkFrom: row.watermark_from !== null && row.watermark_from !== undefined ? String(row.watermark_from) : null,
+    watermarkTo: row.watermark_to !== null && row.watermark_to !== undefined ? String(row.watermark_to) : null,
+    observedAt: new Date(String(row.observed_at)).toISOString(),
+    storageUri: String(row.storage_uri),
+    classification: classificationSchema.parse(row.classification),
+    createdBy: String(row.created_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    duplicate,
+  };
+}
+
+export class DataConnections {
+  private readonly allowedInputRoots: readonly string[];
+  private readonly secrets?: DataConnectionSecretResolver;
+
+  constructor(private readonly db: Database, options: Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets'> = {}) {
+    this.allowedInputRoots = options.allowedInputRoots ?? [];
+    this.secrets = options.secrets;
+  }
+
+  async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<DataConnectionRecord> {
+    const input = registerDataConnectionSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+    if (input.datasource) {
+      authorizeDatasourceAccess(access, model, input.datasource, true);
+    }
+    if (input.syncMode === 'incremental' && !input.watermarkColumn) {
+      throw new InvalidInput('Incremental syncMode requires watermarkColumn');
+    }
+    if (input.kind === 'postgres_readonly' && input.config.query) {
+      validateReadOnlySelectQuery(input.config.query);
+    }
+    if (input.kind === 'file_csv' || input.kind === 'file_parquet') {
+      await resolveContainedFile(input.config.path, this.allowedInputRoots);
+    }
+    const effectiveClassification = combineClassification(model.document.classification, input.classification);
+    access.requireDataClassification(effectiveClassification);
+
+    const id = randomUUID();
+    const row = await this.db.withOwner(access.actorOwner, async () => {
+      const result = await this.db.query(
+        `INSERT INTO ${this.db.schema}.data_connections
+          (id, owner, ontology, name, datasource, kind, config, secret_ref, classification, sync_mode, watermark_column, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (owner, ontology, name) DO UPDATE SET
+           datasource = excluded.datasource,
+           kind = excluded.kind,
+           config = excluded.config,
+           secret_ref = excluded.secret_ref,
+           classification = excluded.classification,
+           sync_mode = excluded.sync_mode,
+           watermark_column = excluded.watermark_column,
+           updated_at = now()
+         RETURNING *`,
+        [
+          id,
+          scopeOwner,
+          model.document.id,
+          input.name,
+          input.datasource ?? null,
+          input.kind,
+          JSON.stringify(input.config),
+          input.secretRef ?? null,
+          JSON.stringify(effectiveClassification),
+          input.syncMode,
+          input.watermarkColumn ?? null,
+          access.actorOwner,
+        ],
+        client,
+      );
+      return result.rows[0]!;
+    });
+    return mapConnectionRow(row);
+  }
+
+  async get(access: Access, model: PublishedOntology, name: string, client?: Sql): Promise<DataConnectionRecord> {
+    const parsedName = connectionNameSchema.parse(name);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const row = await this.db.withOwner(access.actorOwner, async () => {
+      const result = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3`,
+        [scopeOwner, model.document.id, parsedName],
+        client,
+      );
+      return result.rows[0];
+    });
+    if (!row) throw new NotFound('Data connection not found');
+    const record = mapConnectionRow(row);
+    authorizeDatasourceAccess(access, model, record.datasource, false);
+    access.requireDataClassification(record.classification);
+    return record;
+  }
+
+  async list(access: Access, model: PublishedOntology, client?: Sql): Promise<DataConnectionRecord[]> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const result = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 ORDER BY name`,
+        [scopeOwner, model.document.id],
+        client,
+      );
+      return result.rows;
+    });
+    const visible: DataConnectionRecord[] = [];
+    for (const row of rows) {
+      const record = mapConnectionRow(row);
+      try {
+        authorizeDatasourceAccess(access, model, record.datasource, false);
+        access.requireDataClassification(record.classification);
+        visible.push(record);
+      } catch {
+        // Omit connections the caller lacks source or classification clearance to inspect
+      }
+    }
+    return visible;
+  }
+
+  async probeSchema(access: Access, model: PublishedOntology, name: string, client?: Sql): Promise<{
+    connection: DataConnectionRecord;
+    schema: ProbedSchema;
+    rowCount: number;
+  }> {
+    const connection = await this.get(access, model, name, client);
+    if (connection.kind === 'file_csv') {
+      const config = fileCsvConfigSchema.parse(connection.config);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      const content = await readFile(resolvedPath, config.encoding);
+      const { schema, rowCount } = probeCsvContent(content, config.delimiter, config.hasHeader);
+      return { connection, schema, rowCount };
+    }
+    if (connection.kind === 'file_parquet') {
+      const config = fileParquetConfigSchema.parse(connection.config);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      const { schema, rowCount } = await probeParquetFile(resolvedPath);
+      return { connection, schema, rowCount };
+    }
+    const config = postgresReadOnlyConfigSchema.parse(connection.config);
+    const baseSql = buildPostgresSourceSql(config);
+    return withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
+      const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 0`);
+      const countRes = await pgClient.query<{ cnt: string }>(`SELECT count(*)::text AS cnt FROM (${baseSql}) AS _cnt`);
+      let nullableMap = new Map<string, boolean>();
+      if (config.table) {
+        const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
+          `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+          [config.schema, config.table],
+        );
+        nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
+      }
+      const columns: ProbedColumn[] = probeRes.fields.map(field => ({
+        name: field.name,
+        type: mapPgOidToColumnType(field.dataTypeID),
+        nullable: nullableMap.get(field.name) ?? true,
+      }));
+      return {
+        connection,
+        schema: { format: 'postgres', columns },
+        rowCount: Number(countRes.rows[0]?.cnt ?? 0),
+      };
+    });
+  }
+}
+
+export class InputSnapshots {
+  private readonly connections: DataConnections;
+  private readonly allowedInputRoots: readonly string[];
+  private readonly snapshotStorageRoot: string;
+  private readonly secrets?: DataConnectionSecretResolver;
+
+  constructor(private readonly db: Database, options: DataConnectionOptions) {
+    if (!options.snapshotStorageRoot || !isAbsolute(options.snapshotStorageRoot)) {
+      throw new InvalidInput('snapshotStorageRoot must be an absolute path');
+    }
+    this.allowedInputRoots = options.allowedInputRoots ?? [];
+    this.snapshotStorageRoot = resolve(options.snapshotStorageRoot);
+    this.secrets = options.secrets;
+    this.connections = new DataConnections(db, options);
+  }
+
+  private async persistArtifact(owner: string, snapshotDigest: string, extension: string, payload: Buffer): Promise<string> {
+    const ownerDir = createHash('sha256').update(owner).digest('hex').slice(0, 24);
+    const targetDir = join(this.snapshotStorageRoot, ownerDir);
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const fileName = `${snapshotDigest}${extension}`;
+    const targetPath = join(targetDir, fileName);
+    try {
+      await stat(targetPath);
+      return targetPath;
+    } catch {
+      const tmpPath = join(targetDir, `.${fileName}.${randomUUID()}.tmp`);
+      await writeFile(tmpPath, payload, { mode: 0o600 });
+      try {
+        await rename(tmpPath, targetPath);
+      } catch (err) {
+        await unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+      return targetPath;
+    }
+  }
+
+  async capture(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<InputSnapshotRecord> {
+    const input = captureInputSnapshotSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    const connection = await this.connections.get(access, model, input.connectionName, client);
+    authorizeDatasourceAccess(access, model, connection.datasource, true);
+
+    const effectiveClassification = combineClassification(
+      model.document.classification,
+      connection.classification,
+      input.classification,
+    );
+    access.requireDataClassification(effectiveClassification);
+
+    const observedAt = input.observedAt ?? new Date().toISOString();
+    let snapshotDigest: string;
+    let schema: ProbedSchema;
+    let rowCount: number;
+    let storageUri: string;
+    let watermarkFrom: string | null = input.watermarkFrom ?? null;
+    let watermarkTo: string | null = input.watermarkTo ?? null;
+
+    if (connection.kind === 'file_csv') {
+      const config = fileCsvConfigSchema.parse(connection.config);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      const bytes = await readFile(resolvedPath);
+      snapshotDigest = createHash('sha256').update(bytes).digest('hex');
+      const probed = probeCsvContent(bytes.toString(config.encoding), config.delimiter, config.hasHeader);
+      schema = probed.schema;
+      rowCount = probed.rowCount;
+      if (connection.watermarkColumn && probed.rows.length > 0) {
+        const vals = probed.rows
+          .map(r => r[connection.watermarkColumn!])
+          .filter(v => v !== null && v !== undefined)
+          .map(String)
+          .sort();
+        if (vals.length) {
+          watermarkFrom ??= vals[0]!;
+          watermarkTo ??= vals[vals.length - 1]!;
+        }
+      }
+      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytes);
+    } else if (connection.kind === 'file_parquet') {
+      const config = fileParquetConfigSchema.parse(connection.config);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      snapshotDigest = await sha256File(resolvedPath);
+      const probed = await probeParquetFile(resolvedPath);
+      schema = probed.schema;
+      rowCount = probed.rowCount;
+      const bytes = await readFile(resolvedPath);
+      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.parquet', bytes);
+    } else {
+      const config = postgresReadOnlyConfigSchema.parse(connection.config);
+      const baseSql = buildPostgresSourceSql(config);
+      const captured = await withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
+        const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 0`);
+        const fieldTypes = new Map(probeRes.fields.map(field => [field.name, mapPgOidToColumnType(field.dataTypeID)]));
+        const params: unknown[] = [];
+        let querySql = `SELECT * FROM (${baseSql}) AS _src`;
+        if (connection.syncMode === 'incremental' && connection.watermarkColumn) {
+          const wmCol = quoteIdent(connection.watermarkColumn);
+          const wmType = fieldTypes.get(connection.watermarkColumn);
+          const cast = wmType === 'timestamp' ? '::timestamptz'
+            : wmType === 'integer' ? '::bigint'
+              : wmType === 'number' ? '::numeric'
+                : '::text';
+          const lhs = wmType === 'timestamp' || wmType === 'integer' || wmType === 'number' ? wmCol : `${wmCol}::text`;
+          const clauses: string[] = [];
+          if (watermarkFrom !== null) {
+            params.push(watermarkFrom);
+            clauses.push(`${lhs} > $${params.length}${cast}`);
+          }
+          if (watermarkTo !== null) {
+            params.push(watermarkTo);
+            clauses.push(`${lhs} <= $${params.length}${cast}`);
+          }
+          if (clauses.length) querySql += ` WHERE ${clauses.join(' AND ')}`;
+          querySql += ` ORDER BY ${wmCol} ASC`;
+        }
+        params.push(input.maxRows + 1);
+        querySql += ` LIMIT $${params.length}`;
+        const res = await pgClient.query(querySql, params);
+        if (res.rows.length > input.maxRows) {
+          throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
+        }
+        let nullableMap = new Map<string, boolean>();
+        if (config.table) {
+          const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
+            `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+            [config.schema, config.table],
+          );
+          nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
+        }
+        const columns: ProbedColumn[] = res.fields.map(field => ({
+          name: field.name,
+          type: mapPgOidToColumnType(field.dataTypeID),
+          nullable: nullableMap.get(field.name) ?? true,
+        }));
+        const ndjson = res.rows.map(row => JSON.stringify(row)).join('\n') + (res.rows.length ? '\n' : '');
+        const bytes = Buffer.from(ndjson, 'utf8');
+        let observedMinWm = watermarkFrom;
+        let observedMaxWm = watermarkTo;
+        if (connection.watermarkColumn && res.rows.length > 0) {
+          const firstVal = res.rows[0]![connection.watermarkColumn];
+          const lastVal = res.rows[res.rows.length - 1]![connection.watermarkColumn];
+          if (observedMinWm === null && firstVal !== null && firstVal !== undefined) {
+            observedMinWm = firstVal instanceof Date ? firstVal.toISOString() : String(firstVal);
+          }
+          if (lastVal !== null && lastVal !== undefined) {
+            observedMaxWm = lastVal instanceof Date ? lastVal.toISOString() : String(lastVal);
+          }
+        }
+        return {
+          bytes,
+          schema: { format: 'postgres' as const, columns },
+          rowCount: res.rows.length,
+          watermarkFrom: observedMinWm,
+          watermarkTo: observedMaxWm,
+        };
+      });
+      snapshotDigest = createHash('sha256').update(captured.bytes).digest('hex');
+      schema = captured.schema;
+      rowCount = captured.rowCount;
+      watermarkFrom = captured.watermarkFrom;
+      watermarkTo = captured.watermarkTo;
+      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', captured.bytes);
+    }
+
+    const id = randomUUID();
+    return this.db.withOwner(access.actorOwner, async () => {
+      const inserted = await this.db.query(
+        `INSERT INTO ${this.db.schema}.input_snapshots
+          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, classification, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (connection_id, snapshot_digest, observed_at) DO NOTHING
+         RETURNING *`,
+        [
+          id,
+          connection.id,
+          scopeOwner,
+          model.document.id,
+          snapshotDigest,
+          JSON.stringify(schema),
+          rowCount,
+          watermarkFrom,
+          watermarkTo,
+          observedAt,
+          storageUri,
+          JSON.stringify(effectiveClassification),
+          access.actorOwner,
+        ],
+        client,
+      );
+      if (inserted.rows[0]) {
+        return mapSnapshotRow(inserted.rows[0], connection.name, false);
+      }
+      const existing = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.input_snapshots
+         WHERE connection_id=$1 AND snapshot_digest=$2 AND observed_at=$3`,
+        [connection.id, snapshotDigest, observedAt],
+        client,
+      );
+      if (!existing.rows[0]) throw new Conflict('Failed to load existing input snapshot');
+      return mapSnapshotRow(existing.rows[0], connection.name, true);
+    });
+  }
+
+  async get(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql): Promise<InputSnapshotRecord> {
+    const id = z.uuid().parse(snapshotId);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const row = await this.db.withOwner(access.actorOwner, async () => {
+      const result = await this.db.query(
+        `SELECT s.*, c.name AS connection_name, c.datasource AS connection_datasource
+         FROM ${this.db.schema}.input_snapshots s
+         JOIN ${this.db.schema}.data_connections c ON c.id = s.connection_id
+         WHERE s.id=$1 AND s.owner=$2 AND s.ontology=$3`,
+        [id, scopeOwner, model.document.id],
+        client,
+      );
+      return result.rows[0];
+    });
+    if (!row) throw new NotFound('Input snapshot not found');
+    const datasource = row.connection_datasource ? String(row.connection_datasource) : null;
+    authorizeDatasourceAccess(access, model, datasource, false);
+    const record = mapSnapshotRow(row, String(row.connection_name), false);
+    access.requireDataClassification(record.classification);
+    return record;
+  }
+
+  async list(access: Access, model: PublishedOntology, connectionName?: string, client?: Sql): Promise<InputSnapshotRecord[]> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const parsedName = connectionName !== undefined ? connectionNameSchema.parse(connectionName) : undefined;
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const params: unknown[] = [scopeOwner, model.document.id];
+      let sql = `SELECT s.*, c.name AS connection_name, c.datasource AS connection_datasource
+        FROM ${this.db.schema}.input_snapshots s
+        JOIN ${this.db.schema}.data_connections c ON c.id = s.connection_id
+        WHERE s.owner=$1 AND s.ontology=$2`;
+      if (parsedName) {
+        params.push(parsedName);
+        sql += ` AND c.name=$${params.length}`;
+      }
+      sql += ` ORDER BY s.observed_at DESC, s.created_at DESC`;
+      return (await this.db.query(sql, params, client)).rows;
+    });
+    const visible: InputSnapshotRecord[] = [];
+    for (const row of rows) {
+      const record = mapSnapshotRow(row, String(row.connection_name), false);
+      try {
+        authorizeDatasourceAccess(access, model, row.connection_datasource ? String(row.connection_datasource) : null, false);
+        access.requireDataClassification(record.classification);
+        visible.push(record);
+      } catch {
+        // Omit snapshots the caller lacks clearance to view
+      }
+    }
+    return visible;
+  }
+
+  async previewRows(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
+    snapshot: InputSnapshotRecord;
+    rows: Record<string, unknown>[];
+  }> {
+    const input = previewInputSnapshotSchema.parse(raw);
+    const snapshot = await this.get(access, model, input.snapshotId, client);
+    const connRow = await this.db.withOwner(access.actorOwner, async () => {
+      const result = await this.db.query(
+        `SELECT kind, config FROM ${this.db.schema}.data_connections WHERE id=$1`,
+        [snapshot.connectionId],
+        client,
+      );
+      return result.rows[0];
+    });
+    if (!connRow) throw new NotFound('Data connection not found');
+    const kind = dataConnectionKindSchema.parse(connRow.kind);
+    if (kind === 'file_parquet') {
+      throw new Conflict('Row-level preview for Parquet snapshots requires the DataFusion pipeline executor (D1 PR-2)');
+    }
+    const content = await readFile(snapshot.storageUri, 'utf8');
+    if (kind === 'file_csv') {
+      const config = fileCsvConfigSchema.parse(connRow.config);
+      const { rows } = probeCsvContent(content, config.delimiter, config.hasHeader);
+      return { snapshot, rows: rows.slice(0, input.limit) };
+    }
+    const lines = content.split('\n').filter(Boolean).slice(0, input.limit);
+    const rows = lines.map(line => JSON.parse(line) as Record<string, unknown>);
+    return { snapshot, rows };
+  }
+}

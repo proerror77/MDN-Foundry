@@ -21,6 +21,7 @@ import { flushFunctionInvocations, initializeFunctionInvocations } from './funct
 import { initializeGovernance } from './governance.js';
 import { initializeEffects } from './effects.js';
 import { initializeIndexing } from './indexing.js';
+import { initializeDataConnections } from './data-connections.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeTimeSeries } from './time-series-sync.js';
 import { initializeEditHistory } from './edit-history.js';
@@ -747,6 +748,7 @@ export class Database {
     await initializeFunctionInvocations(this);
     await initializeExecutionTrace(this);
     await initializeIndexing(this);
+    await initializeDataConnections(this);
     await initializeInboundListeners(this);
     await initializeTimeSeries(this);
     await initializeMaterializations(this);
