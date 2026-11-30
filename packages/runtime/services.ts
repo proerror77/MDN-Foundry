@@ -366,6 +366,7 @@ export function ontologyServices(
     secrets: connOpts?.secrets,
     allowLocalHttp: connOpts?.allowLocalHttp,
     httpFetch: connOpts?.httpFetch,
+    dnsLookup: connOpts?.dnsLookup,
   });
   const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
   const pipelines = connOpts ? new Pipelines(db, { ...connOpts, functions }) : undefined;

@@ -4,7 +4,7 @@ import { FunctionInvocations, functionInvocationsQuery } from '../../packages/ru
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import {Applications} from '../../packages/runtime/applications.js';
 import { ontologyServices, OntologyServiceCache } from '../../packages/runtime/services.js';
-import type { DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
 import { organizationIdSchema } from '../../packages/runtime/organizations.js';
 import express, { type Request } from 'express';
 import type { CallToolResult } from '@modelcontextprotocol/server';
@@ -326,14 +326,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     };
   if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
   const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
-    ?? (config.EIGOS_PIPELINE_SNAPSHOT_DIR
-      ? {
-          snapshotStorageRoot: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
-          allowedInputRoots: config.EIGOS_PIPELINE_INPUT_ROOTS
-            ? config.EIGOS_PIPELINE_INPUT_ROOTS.split(',').map(s => s.trim()).filter(Boolean)
-            : [],
-        }
-      : undefined);
+    ?? configuredDataConnectionOptions({
+      EIGOS_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+      EIGOS_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+      EIGOS_COMPONENT_SOURCE_SECRETS_FILE: process.env.EIGOS_COMPONENT_SOURCE_SECRETS_FILE,
+      EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE: process.env.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE,
+    });
   const serviceCache = new OntologyServiceCache(
     ontologyId,
     name => ontologyServices(
