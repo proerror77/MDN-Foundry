@@ -23,6 +23,7 @@ import { initializeEffects } from './effects.js';
 import { initializeIndexing } from './indexing.js';
 import { initializeDataConnections } from './data-connections.js';
 import { initializePipelines } from './pipelines.js';
+import { initializePipelineSyncSchedules } from './pipeline-sync.js';
 import { initializeCandidateBundles } from './candidate-bundles.js';
 import { initializeSolutionPackages } from './solution-packages.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
@@ -753,6 +754,7 @@ export class Database {
     await initializeIndexing(this);
     await initializeDataConnections(this);
     await initializePipelines(this);
+    await initializePipelineSyncSchedules(this);
     await initializeCandidateBundles(this);
     await initializeSolutionPackages(this);
     await initializeInboundListeners(this);

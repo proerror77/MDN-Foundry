@@ -748,6 +748,28 @@ export class CandidateBundles {
     return mapBundleRow(row, false);
   }
 
+  async list(
+    access: Access,
+    model: PublishedOntology,
+    filter: { state?: 'draft' | 'evaluated' | 'approved' | 'superseded'; limit?: number } = {},
+    client?: Sql,
+  ): Promise<CandidateBundleRecord[]> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT * FROM ${this.db.schema}.candidate_bundles WHERE owner=$1 AND ontology=$2`;
+    if (filter.state) {
+      params.push(filter.state);
+      sql += ` AND state=$${params.length}`;
+    }
+    params.push(limit);
+    sql += ` ORDER BY sequence DESC LIMIT $${params.length}`;
+    const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query(sql, params, client));
+    return rows.map(row => mapBundleRow(row, false));
+  }
+
   async supersede(access: Access, model: PublishedOntology, bundleDigest: string, client?: Sql): Promise<CandidateBundleRecord> {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);

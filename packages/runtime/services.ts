@@ -95,6 +95,11 @@ import {
   replayQuarantinedSchema,
 } from './pipelines.js';
 import {
+  PipelineSyncScheduler,
+  configurePipelineSyncScheduleSchema,
+  setPipelineSyncScheduleEnabledSchema,
+} from './pipeline-sync.js';
+import {
   CandidateBundles,
   setBundlePolicySchema,
   createCandidateBundleSchema,
@@ -103,6 +108,12 @@ import {
   compareSampleBuildsSchema,
   policyRequirementInputSchema,
 } from './candidate-bundles.js';
+import {
+  SolutionInstaller,
+  getSolutionInstallation,
+  listSolutionInstallations,
+  resolveSolutionForCustomer,
+} from './solution-packages.js';
 import { classificationSchema } from '../ontology/classification.js';
 import { actionBatchSchema, actionCallSchema } from '../ontology/invocation.js';
 import { actionLogSchema, listActionLog } from './action-log.js';
@@ -281,6 +292,23 @@ const registerDataConnectionServiceSchema = z.strictObject({
 });
 const pipelineIdSchema = z.strictObject({ pipelineId: z.uuid() });
 const buildIdSchema = z.strictObject({ buildId: z.uuid() });
+const listPipelineBuildsServiceSchema = z.strictObject({
+  pipelineId: z.uuid().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+const listCandidateBundlesServiceSchema = z.strictObject({
+  state: z.enum(['draft', 'evaluated', 'approved', 'superseded']).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+const solutionPackageAndOverlaySchema = z.strictObject({
+  package: z.record(z.string(), z.unknown()),
+  overlay: z.record(z.string(), z.unknown()),
+});
+const solutionInstallationIdSchema = z.strictObject({ installationId: z.uuid() });
+const listSolutionInstallationsServiceSchema = z.strictObject({
+  customerId: z.string().min(1).max(80).optional(),
+  solutionId: z.string().min(1).max(80).optional(),
+});
 const traceObjectLineageSchema = z.strictObject({ object: objectRefSchema });
 const tracePropertyLineageSchema = z.strictObject({ objectType: ontologyName, property: ontologyName });
 const bundleDigestSchema = z.strictObject({ bundleDigest: z.string().min(1).max(128) });
@@ -336,9 +364,15 @@ export function ontologyServices(
   const dataConnections = new DataConnections(db, {
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
     secrets: connOpts?.secrets,
+    allowLocalHttp: connOpts?.allowLocalHttp,
+    httpFetch: connOpts?.httpFetch,
   });
   const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
   const pipelines = connOpts ? new Pipelines(db, { ...connOpts, functions }) : undefined;
+  const pipelineSync = connOpts ? new PipelineSyncScheduler(db, { ...connOpts, functions }) : undefined;
+  const solutionInstaller = connOpts
+    ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
+    : undefined;
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
   const requireSnapshots = () => {
     if (!inputSnapshots) {
@@ -351,6 +385,18 @@ export function ontologyServices(
       throw new Conflict('Pipeline runtime is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
     }
     return pipelines;
+  };
+  const requirePipelineSync = () => {
+    if (!pipelineSync) {
+      throw new Conflict('Pipeline sync scheduler is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    return pipelineSync;
+  };
+  const requireSolutionInstaller = () => {
+    if (!solutionInstaller) {
+      throw new Conflict('Solution installer is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    return solutionInstaller;
   };
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
   const services: OntologyServiceMap = new Map();
@@ -1233,7 +1279,7 @@ export function ontologyServices(
   // D1: Data Connections & Immutable Input Snapshots
   register(
     'register_data_connection',
-    'Register an external data connection (file_csv, file_parquet, or postgres_readonly) bound to a published DataSource.',
+    'Register an external data connection (file_csv, file_parquet, postgres_readonly, or http_json) bound to a published DataSource.',
     registerDataConnectionServiceSchema,
     true,
     async (a, input) => dataConnections.register(a, await active(), registerDataConnectionSchema.parse(input)),
@@ -1287,6 +1333,41 @@ export function ontologyServices(
     pipelineIdSchema,
     false,
     async (a, input) => requirePipelines().get(a, await active(), input.pipelineId),
+  );
+  register(
+    'list_pipelines',
+    'List immutable pipeline definitions visible in the active owner or Organization scope.',
+    emptyObjectSchema,
+    false,
+    async a => ({ items: await requirePipelines().list(a, await active()) }),
+  );
+  register(
+    'list_pipeline_builds',
+    'List pipeline build records visible in the active scope, optionally filtered by pipelineId.',
+    listPipelineBuildsServiceSchema,
+    false,
+    async (a, input) => ({ items: await requirePipelines().listBuilds(a, await active(), input) }),
+  );
+  register(
+    'configure_pipeline_sync_schedule',
+    'Configure or update a periodic automated snapshot & pipeline sync schedule.',
+    configurePipelineSyncScheduleSchema,
+    true,
+    async (a, input) => requirePipelineSync().configure(a, await active(), input),
+  );
+  register(
+    'list_pipeline_sync_schedules',
+    'List configured automated pipeline sync schedules in the active scope.',
+    emptyObjectSchema,
+    false,
+    async a => ({ items: await requirePipelineSync().list(a, await active()) }),
+  );
+  register(
+    'set_pipeline_sync_schedule_enabled',
+    'Enable or pause an automated pipeline sync schedule.',
+    setPipelineSyncScheduleEnabledSchema,
+    true,
+    async (a, input) => requirePipelineSync().setEnabled(a, await active(), input),
   );
   register(
     'preview_pipeline',
@@ -1367,6 +1448,13 @@ export function ontologyServices(
     async (a, input) => candidateBundles.get(a, await active(), input.bundleDigest),
   );
   register(
+    'list_candidate_bundles',
+    'List Candidate Bundles in the active owner or Organization scope, optionally filtered by state.',
+    listCandidateBundlesServiceSchema,
+    false,
+    async (a, input) => ({ items: await candidateBundles.list(a, await active(), input) }),
+  );
+  register(
     'supersede_candidate_bundle',
     'Explicitly mark a Candidate Bundle as superseded so it can no longer receive attestations or satisfy activation gates.',
     bundleDigestSchema,
@@ -1406,6 +1494,90 @@ export function ontologyServices(
         await resolveRelease(a, candidateRelease),
         input,
       ),
+  );
+  // D4a: Parameterized Solution Packages & Multi-Customer Installation
+  register(
+    'resolve_solution_for_customer',
+    'Verify a sealed SolutionPackage and resolve its parameterized Ontology, connections, pipelines, policies, and views for a customer overlay without mutating state.',
+    solutionPackageAndOverlaySchema,
+    false,
+    async (a, input) => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      return resolveSolutionForCustomer(input.package, input.overlay);
+    },
+  );
+  register(
+    'install_solution_package',
+    'Install a sealed SolutionPackage with a customer overlay into the active owner or Organization scope, publishing the resolved Ontology, D1 connections/pipelines, D2 policy, and baseline Candidate Bundle.',
+    solutionPackageAndOverlaySchema,
+    true,
+    async (a, input) => {
+      const resolved = resolveSolutionForCustomer(input.package, input.overlay);
+      const targetMeta = resolved.resolvedDocument.id === ontologyId ? metadata : new Metadata(db, resolved.resolvedDocument.id);
+      const result = await requireSolutionInstaller().install(a, targetMeta, bindings, a, input.package, input.overlay);
+      return {
+        installation: result.installation,
+        ontologyRelease: result.model.release,
+        bundleDigest: result.bundle.bundleDigest,
+        connections: result.connections.map(c => c.name),
+        pipelines: Object.keys(result.pipelines),
+        solutionConfigDigest: result.resolved.solutionConfigDigest,
+      };
+    },
+  );
+  register(
+    'prepare_solution_upgrade',
+    'Prepare a candidate SolutionPackage upgrade for a customer overlay, returning the prepared Ontology release and Candidate Bundle awaiting evaluation before activation.',
+    solutionPackageAndOverlaySchema,
+    true,
+    async (a, input) => {
+      const resolved = resolveSolutionForCustomer(input.package, input.overlay);
+      const targetMeta = resolved.resolvedDocument.id === ontologyId ? metadata : new Metadata(db, resolved.resolvedDocument.id);
+      const result = await requireSolutionInstaller().prepareUpgrade(a, targetMeta, bindings, a, input.package, input.overlay);
+      return {
+        installation: result.installation,
+        preparedRelease: result.preparedModel.release,
+        bundleDigest: result.bundle.bundleDigest,
+        connections: result.connections.map(c => c.name),
+        pipelines: Object.keys(result.pipelines),
+        solutionConfigDigest: result.resolved.solutionConfigDigest,
+      };
+    },
+  );
+  register(
+    'activate_solution_upgrade',
+    'Activate a prepared SolutionPackage upgrade installation once its bound Candidate Bundle satisfies all required activation policies.',
+    solutionInstallationIdSchema,
+    true,
+    async (a, input) => {
+      const pending = await getSolutionInstallation(db, a, input.installationId);
+      const targetMeta = pending.ontology === ontologyId ? metadata : new Metadata(db, pending.ontology);
+      const result = await requireSolutionInstaller().activateUpgrade(a, targetMeta, bindings, a, input.installationId);
+      return {
+        installation: result.installation,
+        ontologyRelease: result.model.release,
+      };
+    },
+  );
+  register(
+    'get_solution_installation',
+    'Read a Solution installation receipt by ID in the active owner or Organization scope.',
+    solutionInstallationIdSchema,
+    false,
+    async (a, input) => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      return getSolutionInstallation(db, a, input.installationId);
+    },
+  );
+  register(
+    'list_solution_installations',
+    'List Solution installation receipts in the active owner or Organization scope, optionally filtered by customerId or solutionId.',
+    listSolutionInstallationsServiceSchema,
+    false,
+    async (a, input) => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      return { items: await listSolutionInstallations(db, a, input) };
+    },
   );
   return services;
 }

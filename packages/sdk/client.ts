@@ -62,8 +62,11 @@ export interface ClientOptions {
   baseUrl: string;
   token: string | (() => string | Promise<string>);
   ontology?: string;
+  /** Optional default Organization ID injected as `_organization` on scoped service calls. */
+  organization?: string;
   fetch?: typeof fetch;
 }
+export type ServiceCallOptions = AbortSignal | { signal?: AbortSignal; organization?: string };
 export interface QueryResult<T = ObjectData> {
   items: T[];
   cursor?: string;
@@ -127,6 +130,13 @@ export class OntologyClient {
   }
   get ontology() {
     return this.options.ontology;
+  }
+  get organization() {
+    return this.options.organization;
+  }
+  /** Returns a new client sharing configuration & credentials, scoped to the given Organization (or private scope if omitted). */
+  withOrganization(organization?: string): OntologyClient {
+    return new OntologyClient({ ...this.options, organization });
   }
   async request<T>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string,string>): Promise<T> {
     const url = new URL(path, this.base);
@@ -202,10 +212,17 @@ export class OntologyClient {
   listActionLog(input: ActionLogInput = {}, signal?: AbortSignal) {
     return this.service<QueryResult<ActionLogEntry> & { release: string }>('list_action_log', input, signal);
   }
-  service<T>(operation: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  service<T>(operation: string, input: Record<string, unknown>, options?: ServiceCallOptions): Promise<T> {
+    const isSignal = options instanceof AbortSignal;
+    const signal = isSignal ? options : options?.signal;
+    const org = isSignal ? this.options.organization : (options?.organization ?? this.options.organization);
+    const payload: Record<string, unknown> = { ...input, _ontology: this.ontology };
+    if (org !== undefined && !Object.hasOwn(payload, '_organization')) {
+      payload._organization = org;
+    }
     return this.request(
       `ontology/services/${encodeURIComponent(operation)}`,
-      { ...input, _ontology: this.ontology },
+      payload,
       signal,
     );
   }
@@ -271,6 +288,205 @@ export class OntologyClient {
       result: ObjectRef;
       externalEffectsReversed: false;
     }>('undo_action', { originalRequestId, requestId }, signal);
+  }
+
+  // --- Organizations (0.9.0+) ---
+  createOrganization<T = Record<string, unknown>>(
+    input: { id: string; displayName: string; description?: string | null; members?: { memberOwner: string; role: 'viewer' | 'editor' | 'admin' }[] },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('create_organization', input, options);
+  }
+  getOrganization<T = Record<string, unknown>>(organizationId: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_organization', { organizationId }, options);
+  }
+  listOrganizations<T = Record<string, unknown>>(input: { includeSuspended?: boolean } = {}, options?: ServiceCallOptions) {
+    return this.service<T[]>('list_organizations', input, options);
+  }
+  listOrganizationMembers<T = Record<string, unknown>>(organizationId: string, options?: ServiceCallOptions) {
+    return this.service<T[]>('list_organization_members', { organizationId }, options);
+  }
+  setOrganizationMember<T = Record<string, unknown>>(
+    input: { organizationId: string; memberOwner: string; role: 'viewer' | 'editor' | 'admin' },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('set_organization_member', input, options);
+  }
+  removeOrganizationMember<T = Record<string, unknown>>(
+    input: { organizationId: string; memberOwner: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('remove_organization_member', input, options);
+  }
+  setOrganizationStatus<T = Record<string, unknown>>(
+    input: { organizationId: string; status: 'active' | 'suspended' },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('set_organization_status', input, options);
+  }
+
+  // --- D1: Data Connections, Input Snapshots, Pipelines, Quarantine, Lineage & Sync Schedules ---
+  registerDataConnection<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('register_data_connection', input, options);
+  }
+  listDataConnections<T = Record<string, unknown>>(options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_data_connections', {}, options);
+  }
+  probeDataConnection<T = Record<string, unknown>>(connectionName: string, options?: ServiceCallOptions) {
+    return this.service<T>('probe_data_connection', { connectionName }, options);
+  }
+  captureInputSnapshot<T = Record<string, unknown>>(
+    input: { connectionName: string; observedAt?: string; watermarkFrom?: string; watermarkTo?: string; maxRows?: number; classification?: Record<string, unknown> },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('capture_input_snapshot', input, options);
+  }
+  listInputSnapshots<T = Record<string, unknown>>(connectionName?: string, options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_input_snapshots', connectionName ? { connectionName } : {}, options);
+  }
+  previewInputSnapshot<T = Record<string, unknown>>(input: { snapshotId: string; limit?: number }, options?: ServiceCallOptions) {
+    return this.service<T>('preview_input_snapshot', input, options);
+  }
+  registerPipeline<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('register_pipeline', input, options);
+  }
+  getPipeline<T = Record<string, unknown>>(pipelineId: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_pipeline', { pipelineId }, options);
+  }
+  listPipelines<T = Record<string, unknown>>(options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_pipelines', {}, options);
+  }
+  previewPipeline<T = Record<string, unknown>>(
+    input: { pipelineId: string; inputSnapshots: Record<string, string>; sampleLimit?: number },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('preview_pipeline', input, options);
+  }
+  runPipeline<T = Record<string, unknown>>(
+    input: { pipelineId: string; inputSnapshots: Record<string, string>; mode?: 'full' | 'incremental'; observedAt?: string; stream?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('run_pipeline', input, options);
+  }
+  getPipelineBuild<T = Record<string, unknown>>(buildId: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_pipeline_build', { buildId }, options);
+  }
+  listPipelineBuilds<T = Record<string, unknown>>(input: { pipelineId?: string; limit?: number } = {}, options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_pipeline_builds', input, options);
+  }
+  listQuarantinedRows<T = Record<string, unknown>>(buildId: string, options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_quarantined_rows', { buildId }, options);
+  }
+  replayQuarantinedRows<T = Record<string, unknown>>(
+    input: { quarantinedRowIds: string[]; patches?: Record<string, Record<string, unknown>>; pipelineId?: string; observedAt?: string; resolutionNote?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('replay_quarantined_rows', input, options);
+  }
+  traceObjectLineage<T = Record<string, unknown>>(object: ObjectRef, options?: ServiceCallOptions) {
+    return this.service<T>('trace_object_lineage', { object }, options);
+  }
+  tracePropertyLineage<T = Record<string, unknown>>(objectType: string, property: string, options?: ServiceCallOptions) {
+    return this.service<T>('trace_property_lineage', { objectType, property }, options);
+  }
+  configurePipelineSyncSchedule<T = Record<string, unknown>>(
+    input: { pipelineId: string; intervalSeconds: number; mode?: 'full' | 'incremental'; enabled?: boolean; startImmediately?: boolean },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('configure_pipeline_sync_schedule', input, options);
+  }
+  listPipelineSyncSchedules<T = Record<string, unknown>>(options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_pipeline_sync_schedules', {}, options);
+  }
+  setPipelineSyncScheduleEnabled<T = Record<string, unknown>>(
+    input: { pipelineId: string; enabled: boolean },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('set_pipeline_sync_schedule_enabled', input, options);
+  }
+
+  // --- D2: Cross-Layer Candidate Bundles, Impact Analysis, Sample Diff & Activation Gate ---
+  getBundlePolicy<T = { ontology: string; requiredPolicies: { policy: string; evaluatorKind?: string }[] }>(options?: ServiceCallOptions) {
+    return this.service<T>('get_bundle_policy', {}, options);
+  }
+  setBundlePolicy<T = Record<string, unknown>>(
+    input: { requiredPolicies: ({ policy: string; evaluatorKind?: 'pipeline_diff' | 'agent_eval' | 'static_check' | 'human_signoff' } | string)[] },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('set_bundle_policy', input, options);
+  }
+  createCandidateBundle<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('create_candidate_bundle', input, options);
+  }
+  getCandidateBundle<T = Record<string, unknown>>(bundleDigest: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_candidate_bundle', { bundleDigest }, options);
+  }
+  listCandidateBundles<T = Record<string, unknown>>(
+    input: { state?: 'draft' | 'evaluated' | 'approved' | 'superseded'; limit?: number } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_candidate_bundles', input, options);
+  }
+  supersedeCandidateBundle<T = Record<string, unknown>>(bundleDigest: string, options?: ServiceCallOptions) {
+    return this.service<T>('supersede_candidate_bundle', { bundleDigest }, options);
+  }
+  recordBundleEvaluation<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('record_bundle_evaluation', input, options);
+  }
+  evaluateBundleGate<T = Record<string, unknown>>(
+    input: { bundleDigest: string; requiredPolicies?: ({ policy: string; evaluatorKind?: string } | string)[] },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('evaluate_bundle_gate', input, options);
+  }
+  analyzeChangeImpact<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('analyze_change_impact', input, options);
+  }
+  compareSampleBuilds<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('compare_sample_builds', input, options);
+  }
+
+  // --- D4a: Parameterized Solution Packages & Multi-Customer Installation ---
+  resolveSolutionForCustomer<T = Record<string, unknown>>(
+    input: { package: Record<string, unknown>; overlay: Record<string, unknown> },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('resolve_solution_for_customer', input, options);
+  }
+  installSolutionPackage<T = Record<string, unknown>>(
+    input: { package: Record<string, unknown>; overlay: Record<string, unknown> },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('install_solution_package', input, options);
+  }
+  prepareSolutionUpgrade<T = Record<string, unknown>>(
+    input: { package: Record<string, unknown>; overlay: Record<string, unknown> },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('prepare_solution_upgrade', input, options);
+  }
+  activateSolutionUpgrade<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
+    return this.service<T>('activate_solution_upgrade', { installationId }, options);
+  }
+  getSolutionInstallation<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_solution_installation', { installationId }, options);
+  }
+  listSolutionInstallations<T = Record<string, unknown>>(
+    input: { customerId?: string; solutionId?: string } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_solution_installations', input, options);
+  }
+
+  // --- Cross-System Execution Trace ---
+  recordTraceCorrelation<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('record_trace_correlation', input, options);
+  }
+  executionTrace<T = Record<string, unknown>>(
+    input: { taskId?: string; scenarioId?: string; requestId?: string; externalRunId?: string; pipelineBuildId?: string; after?: string; limit?: number },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('execution_trace', input, options);
   }
 }
 

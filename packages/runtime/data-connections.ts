@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
 import pg from 'pg';
 import { z } from 'zod';
@@ -53,7 +55,19 @@ const postgresReadOnlyConfigSchema = z.strictObject({
   { message: 'Specify exactly one of table or query for postgres_readonly connections' },
 );
 
-export const dataConnectionKindSchema = z.enum(['file_csv', 'file_parquet', 'postgres_readonly']);
+const httpJsonConfigSchema = z.strictObject({
+  url: z.url().max(2048),
+  itemsPath: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).optional(),
+  watermarkParam: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/).optional(),
+  watermarkToParam: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/).optional(),
+  headers: z.record(z.string().min(1).max(64), z.string().max(512)).optional(),
+  authHeader: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).default('Authorization'),
+  authPrefix: z.string().max(32).default('Bearer '),
+  timeoutMs: z.number().int().min(500).max(30_000).default(10_000),
+  maxBytes: z.number().int().min(1024).max(25 * 1024 * 1024).default(10 * 1024 * 1024),
+});
+
+export const dataConnectionKindSchema = z.enum(['file_csv', 'file_parquet', 'postgres_readonly', 'http_json']);
 export type DataConnectionKind = z.infer<typeof dataConnectionKindSchema>;
 
 export const syncModeSchema = z.enum(['snapshot', 'incremental']);
@@ -90,6 +104,16 @@ export const registerDataConnectionSchema = z.discriminatedUnion('kind', [
     syncMode: syncModeSchema.default('snapshot'),
     watermarkColumn: sqlIdentifierSchema.optional(),
   }),
+  z.strictObject({
+    name: connectionNameSchema,
+    kind: z.literal('http_json'),
+    datasource: z.string().min(1).max(80).optional(),
+    config: httpJsonConfigSchema,
+    secretRef: secretRefSchema.optional(),
+    classification: classificationSchema.default(internalClassification),
+    syncMode: syncModeSchema.default('snapshot'),
+    watermarkColumn: sqlIdentifierSchema.optional(),
+  }),
 ]);
 
 export const captureInputSnapshotSchema = z.strictObject({
@@ -117,7 +141,7 @@ export const probedColumnSchema = z.strictObject({
 export type ProbedColumn = z.infer<typeof probedColumnSchema>;
 
 export const probedSchemaSchema = z.strictObject({
-  format: z.enum(['csv', 'parquet', 'postgres']),
+  format: z.enum(['csv', 'parquet', 'postgres', 'json']),
   columns: z.array(probedColumnSchema),
 });
 export type ProbedSchema = z.infer<typeof probedSchemaSchema>;
@@ -167,8 +191,12 @@ export interface DataConnectionOptions {
   allowedInputRoots?: readonly string[];
   /** Operator-configured root directory where immutable snapshot artifacts are stored. */
   snapshotStorageRoot: string;
-  /** Encrypted secret resolver (e.g., ComponentSourceSecrets) for postgres_readonly credentials. */
+  /** Encrypted secret resolver (e.g., ComponentSourceSecrets) for postgres_readonly and http_json credentials. */
   secrets?: DataConnectionSecretResolver;
+  /** Allow loopback/private IPs and plain HTTP for http_json connections (testing/development only). */
+  allowLocalHttp?: boolean;
+  /** Optional custom fetch implementation for http_json connections. */
+  httpFetch?: typeof fetch;
 }
 
 const READONLY_FORBIDDEN_SQL = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|CALL|DO|SET|RESET|LOCK|VACUUM|ANALYZE|EXECUTE|PREPARE|DEALLOCATE|LISTEN|NOTIFY|DISCARD)\b/i;
@@ -721,6 +749,225 @@ function buildPostgresSourceSql(config: z.infer<typeof postgresReadOnlyConfigSch
   return validateReadOnlySelectQuery(config.query!);
 }
 
+function isPrivateOrLoopbackIp(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) {
+    const parts = address.split('.').map(Number);
+    const [a, b] = parts as [number, number];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (family === 6) {
+    const lower = address.toLowerCase();
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
+      return true;
+    }
+    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped?.[1]) return isPrivateOrLoopbackIp(mapped[1]);
+    return false;
+  }
+  return true;
+}
+
+const FORBIDDEN_HTTP_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
+
+async function validateHttpJsonUrl(rawUrl: string, allowLocalHttp: boolean): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' && !(allowLocalHttp && parsed.protocol === 'http:')) {
+    throw new InvalidInput('http_json connection URL must use https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new InvalidInput('http_json connection URL must not embed credentials; use secretRef');
+  }
+  if (!allowLocalHttp) {
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+      throw new InvalidInput('http_json connection cannot target localhost or local domains');
+    }
+    if (isIP(host)) {
+      if (isPrivateOrLoopbackIp(host)) {
+        throw new InvalidInput('http_json connection cannot target private or loopback IP addresses');
+      }
+    } else {
+      const records = await lookup(host, { all: true });
+      if (!records.length || records.some(r => isPrivateOrLoopbackIp(r.address))) {
+        throw new InvalidInput('http_json connection host resolved to a private or loopback IP address');
+      }
+    }
+  }
+  return parsed;
+}
+
+function inferJsonValueType(value: unknown): ProbedColumnType {
+  if (value === null || value === undefined) return 'unknown';
+  if (typeof value === 'boolean') return 'boolean';
+  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'number';
+  if (typeof value === 'string') {
+    if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value)) {
+      return 'timestamp';
+    }
+    return 'string';
+  }
+  return 'json';
+}
+
+function mergeProbedTypes(a: ProbedColumnType, b: ProbedColumnType): ProbedColumnType {
+  if (a === 'unknown') return b;
+  if (b === 'unknown' || a === b) return a;
+  if ((a === 'integer' && b === 'number') || (a === 'number' && b === 'integer')) return 'number';
+  return 'string';
+}
+
+function probeJsonRows(rows: Record<string, unknown>[]): ProbedSchema {
+  const order: string[] = [];
+  const types = new Map<string, ProbedColumnType>();
+  const nullable = new Map<string, boolean>();
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      if (!types.has(key)) {
+        order.push(key);
+        types.set(key, 'unknown');
+        nullable.set(key, false);
+      }
+    }
+  }
+  for (const row of rows) {
+    for (const key of order) {
+      const value = row[key];
+      if (value === null || value === undefined) {
+        nullable.set(key, true);
+      } else {
+        types.set(key, mergeProbedTypes(types.get(key)!, inferJsonValueType(value)));
+      }
+    }
+  }
+  return {
+    format: 'json',
+    columns: order.map(name => ({
+      name,
+      type: types.get(name) ?? 'unknown',
+      nullable: nullable.get(name) ?? true,
+    })),
+  };
+}
+
+function extractItemsAtPath(payload: unknown, itemsPath?: string): Record<string, unknown>[] {
+  let target: unknown = payload;
+  if (itemsPath) {
+    for (const segment of itemsPath.split('.')) {
+      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+        throw new Conflict(`http_json itemsPath "${itemsPath}" did not resolve to an array`);
+      }
+      target = Reflect.get(target, segment);
+    }
+  }
+  if (!Array.isArray(target)) {
+    throw new Conflict('http_json response must be a JSON array (or specify itemsPath pointing to an array)');
+  }
+  const rows: Record<string, unknown>[] = [];
+  for (const item of target) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Conflict('http_json items must be JSON objects');
+    }
+    rows.push(item as Record<string, unknown>);
+  }
+  return rows;
+}
+
+async function fetchHttpJsonRows(
+  config: z.output<typeof httpJsonConfigSchema>,
+  secretRef: string | null,
+  secrets: DataConnectionSecretResolver | undefined,
+  options: { allowLocalHttp: boolean; httpFetch: typeof fetch; watermarkFrom?: string | null; watermarkTo?: string | null; maxRows?: number },
+): Promise<{ rows: Record<string, unknown>[]; schema: ProbedSchema }> {
+  const url = await validateHttpJsonUrl(config.url, options.allowLocalHttp);
+  if (config.watermarkParam && options.watermarkFrom) {
+    url.searchParams.set(config.watermarkParam, options.watermarkFrom);
+  }
+  if (config.watermarkToParam && options.watermarkTo) {
+    url.searchParams.set(config.watermarkToParam, options.watermarkTo);
+  }
+  const headers: Record<string, string> = { Accept: 'application/json, application/x-ndjson' };
+  for (const [key, value] of Object.entries(config.headers ?? {})) {
+    if (FORBIDDEN_HTTP_HEADERS.has(key.toLowerCase())) {
+      throw new InvalidInput(`Header "${key}" is forbidden on http_json connections`);
+    }
+    headers[key] = value;
+  }
+  if (secretRef) {
+    if (!secrets) {
+      throw new Conflict('Data connection secret resolver is not configured for http_json secretRef');
+    }
+    const secret = await secrets.get(secretRef);
+    headers[config.authHeader] = `${config.authPrefix}${secret}`;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+  timer.unref();
+  try {
+    const response = await options.httpFetch(url.toString(), {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Conflict(`http_json upstream returned HTTP ${response.status}`);
+    }
+    const reader = response.body?.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > config.maxBytes) {
+          throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } else {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength > config.maxBytes) {
+        throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
+      }
+      chunks.push(buf);
+    }
+    const rawText = Buffer.concat(chunks).toString('utf8').trim();
+    if (!rawText) return { rows: [], schema: { format: 'json', columns: [] } };
+    let rows: Record<string, unknown>[];
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!config.itemsPath && (contentType.includes('ndjson') || (!rawText.startsWith('[') && !rawText.startsWith('{')) || (rawText.startsWith('{') && rawText.includes('\n')))) {
+      try {
+        const parsed = JSON.parse(rawText);
+        rows = extractItemsAtPath(parsed, config.itemsPath);
+      } catch {
+        rows = rawText.split(/\r?\n/).filter(Boolean).map(line => {
+          const item = JSON.parse(line);
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Conflict('http_json NDJSON lines must be JSON objects');
+          }
+          return item as Record<string, unknown>;
+        });
+      }
+    } else {
+      rows = extractItemsAtPath(JSON.parse(rawText), config.itemsPath);
+    }
+    if (options.maxRows !== undefined && rows.length > options.maxRows) {
+      throw new Conflict(`Snapshot exceeds maxRows limit (${options.maxRows})`);
+    }
+    return { rows, schema: probeJsonRows(rows) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function initializeDataConnections(db: Database): Promise<void> {
   const s = db.schema;
   await db.query(`
@@ -730,7 +977,7 @@ export async function initializeDataConnections(db: Database): Promise<void> {
       ontology text NOT NULL,
       name text NOT NULL,
       datasource text,
-      kind text NOT NULL CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly')),
+      kind text NOT NULL CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json')),
       config jsonb NOT NULL,
       secret_ref text,
       classification jsonb NOT NULL,
@@ -741,6 +988,9 @@ export async function initializeDataConnections(db: Database): Promise<void> {
       updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (owner, ontology, name)
     );
+    ALTER TABLE ${s}.data_connections DROP CONSTRAINT IF EXISTS data_connections_kind_check;
+    ALTER TABLE ${s}.data_connections ADD CONSTRAINT data_connections_kind_check
+      CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json'));
     CREATE TABLE IF NOT EXISTS ${s}.input_snapshots (
       id uuid PRIMARY KEY,
       connection_id uuid NOT NULL REFERENCES ${s}.data_connections(id) ON DELETE CASCADE,
@@ -824,10 +1074,17 @@ function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, du
 export class DataConnections {
   private readonly allowedInputRoots: readonly string[];
   private readonly secrets?: DataConnectionSecretResolver;
+  private readonly allowLocalHttp: boolean;
+  private readonly httpFetch: typeof fetch;
 
-  constructor(private readonly db: Database, options: Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets'> = {}) {
+  constructor(
+    private readonly db: Database,
+    options: Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowLocalHttp' | 'httpFetch'> = {},
+  ) {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.secrets = options.secrets;
+    this.allowLocalHttp = options.allowLocalHttp ?? false;
+    this.httpFetch = options.httpFetch ?? globalThis.fetch;
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<DataConnectionRecord> {
@@ -846,6 +1103,14 @@ export class DataConnections {
     }
     if (input.kind === 'file_csv' || input.kind === 'file_parquet') {
       await resolveContainedFile(input.config.path, this.allowedInputRoots);
+    }
+    if (input.kind === 'http_json') {
+      await validateHttpJsonUrl(input.config.url, this.allowLocalHttp);
+      for (const key of Object.keys(input.config.headers ?? {})) {
+        if (FORBIDDEN_HTTP_HEADERS.has(key.toLowerCase())) {
+          throw new InvalidInput(`Header "${key}" is forbidden on http_json connections`);
+        }
+      }
     }
     const effectiveClassification = combineClassification(model.document.classification, input.classification);
     access.requireDataClassification(effectiveClassification);
@@ -950,6 +1215,14 @@ export class DataConnections {
       const { schema, rowCount } = await probeParquetFile(resolvedPath);
       return { connection, schema, rowCount };
     }
+    if (connection.kind === 'http_json') {
+      const config = httpJsonConfigSchema.parse(connection.config);
+      const { rows, schema } = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
+        allowLocalHttp: this.allowLocalHttp,
+        httpFetch: this.httpFetch,
+      });
+      return { connection, schema, rowCount: rows.length };
+    }
     const config = postgresReadOnlyConfigSchema.parse(connection.config);
     const baseSql = buildPostgresSourceSql(config);
     return withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
@@ -982,6 +1255,8 @@ export class InputSnapshots {
   private readonly allowedInputRoots: readonly string[];
   private readonly snapshotStorageRoot: string;
   private readonly secrets?: DataConnectionSecretResolver;
+  private readonly allowLocalHttp: boolean;
+  private readonly httpFetch: typeof fetch;
 
   constructor(private readonly db: Database, options: DataConnectionOptions) {
     if (!options.snapshotStorageRoot || !isAbsolute(options.snapshotStorageRoot)) {
@@ -990,6 +1265,8 @@ export class InputSnapshots {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.snapshotStorageRoot = resolve(options.snapshotStorageRoot);
     this.secrets = options.secrets;
+    this.allowLocalHttp = options.allowLocalHttp ?? false;
+    this.httpFetch = options.httpFetch ?? globalThis.fetch;
     this.connections = new DataConnections(db, options);
   }
 
@@ -1094,6 +1371,46 @@ export class InputSnapshots {
       rowCount = probed.rowCount;
       captureOptions = { storageFormat: 'parquet' };
       storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.parquet', bytes);
+    } else if (connection.kind === 'http_json') {
+      const config = httpJsonConfigSchema.parse(connection.config);
+      const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
+        allowLocalHttp: this.allowLocalHttp,
+        httpFetch: this.httpFetch,
+        watermarkFrom,
+        watermarkTo,
+        maxRows: input.maxRows,
+      });
+      let finalRows = fetched.rows;
+      if (connection.watermarkColumn) {
+        const wmCol = connection.watermarkColumn;
+        const wmColType = fetched.schema.columns.find(c => c.name === wmCol)?.type;
+        if (connection.syncMode === 'incremental' && (watermarkFrom !== null || watermarkTo !== null)) {
+          finalRows = fetched.rows.filter(r => {
+            const rawVal = r[wmCol];
+            if (rawVal === null || rawVal === undefined) return false;
+            const s = String(rawVal);
+            if (watermarkFrom !== null && compareWatermark(s, watermarkFrom, wmColType) <= 0) return false;
+            if (watermarkTo !== null && compareWatermark(s, watermarkTo, wmColType) > 0) return false;
+            return true;
+          });
+        }
+        const vals = finalRows
+          .map(r => r[wmCol])
+          .filter(v => v !== null && v !== undefined)
+          .map(String)
+          .sort((a, b) => compareWatermark(a, b, wmColType));
+        if (vals.length) {
+          watermarkFrom ??= vals[0]!;
+          watermarkTo ??= vals[vals.length - 1]!;
+        }
+      }
+      const ndjson = finalRows.map(row => JSON.stringify(row)).join('\n') + (finalRows.length ? '\n' : '');
+      const bytes = Buffer.from(ndjson, 'utf8');
+      snapshotDigest = createHash('sha256').update(bytes).digest('hex');
+      schema = fetched.schema;
+      rowCount = finalRows.length;
+      captureOptions = { storageFormat: 'ndjson' };
+      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', bytes);
     } else {
       const config = postgresReadOnlyConfigSchema.parse(connection.config);
       const baseSql = buildPostgresSourceSql(config);
