@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
 import {
+  allowsClassification,
   classificationSchema,
   combineClassification,
+  internalClassification,
   type Classification,
 } from '../ontology/classification.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
@@ -11,7 +13,7 @@ import { Access, resource } from './access.js';
 import type { Database, Sql } from './database.js';
 import { InputSnapshots, type DataConnectionOptions, type InputSnapshotRecord } from './data-connections.js';
 import type { Functions } from './functions.js';
-import { Indexing } from './indexing.js';
+import { Indexing, resolveSourcePath } from './indexing.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
 
@@ -518,12 +520,38 @@ function mapQuarantinedRow(row: Record<string, unknown>): QuarantinedRowRecord {
   };
 }
 
+function setNestedSourcePath(row: Record<string, unknown>, path: string, value: unknown): void {
+  const parts = path.split('.');
+  let cursor: Record<string, unknown> = row;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i]!;
+    const existing = cursor[key];
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      cursor[key] = {};
+    }
+    cursor = cursor[key] as Record<string, unknown>;
+  }
+  cursor[parts[parts.length - 1]!] = value;
+}
+
+interface MergedSibling {
+  inputSnapshotId: string;
+  rowLocator: string;
+  rawRow: Record<string, unknown>;
+  detail: string;
+  entityBindingRevision?: number | null;
+  sourceQuarantinedRowId?: string;
+}
+
 interface WorkingRow {
   inputSnapshotId: string;
   rowLocator: string;
   rawRow: Record<string, unknown>;
   data: Record<string, unknown>;
   sourceQuarantinedRowId?: string;
+  originalReasonCode?: string;
+  originalAmbiguityValue?: string;
+  mergedSiblings?: MergedSibling[];
 }
 
 interface PendingOutcome {
@@ -608,11 +636,15 @@ function buildLineageGraph(
         }
       }
     } else if (step.kind === 'wasm_row_transform') {
-      for (const field of step.inputFields ?? []) {
-        const upstream = fieldProducer.get(field);
-        if (upstream) {
-          add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'pipeline_step', targetRef: stepRef });
-        }
+      const upstreamSources = step.inputFields
+        ? step.inputFields
+            .map(field => fieldProducer.get(field) ?? (
+              primarySnap ? { kind: 'input_field' as const, ref: `snapshot:${primarySnap.id}:col:${field}` } : undefined
+            ))
+            .filter((u): u is { kind: 'input_field' | 'pipeline_step'; ref: string } => Boolean(u))
+        : [...fieldProducer.values()];
+      for (const upstream of upstreamSources) {
+        add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'pipeline_step', targetRef: stepRef });
       }
       for (const outField of step.outputFields) {
         fieldProducer.set(outField, { kind: 'pipeline_step', ref: stepRef });
@@ -770,7 +802,11 @@ export class Pipelines {
     pipeline: PipelineDefinitionRecord,
     primaryRows: WorkingRow[],
     rightRowsByAlias: Map<string, Record<string, unknown>[]>,
-    client?: Sql,
+    options: {
+      outputClassification: Classification;
+      parentAmbiguousValues?: ReadonlySet<string>;
+      client?: Sql;
+    },
   ): Promise<{
     outcomes: PendingOutcome[];
     expectationReport: ExpectationResult[];
@@ -780,11 +816,88 @@ export class Pipelines {
     if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
     const objType = model.object(sourceDef.objectType);
 
+    // Enforce classification preservation BEFORE any row can be emitted into an under-classified object type
+    const targetStaticClassification = (model.document.classification || objType.classification)
+      ? combineClassification(model.document.classification, objType.classification)
+      : internalClassification;
+    const needsDynamicClassification = !allowsClassification(targetStaticClassification, options.outputClassification);
+    const dynamicClassificationPath = objType.classificationProperty
+      ? sourceDef.properties[objType.classificationProperty]
+      : undefined;
+    if (needsDynamicClassification && !dynamicClassificationPath) {
+      throw new PermissionDenied(
+        `Target object type ${objType.apiName} cannot preserve input classification (${options.outputClassification.sensitivity}`
+        + `${options.outputClassification.compartments.length ? `[${options.outputClassification.compartments.join(',')}]` : ''}); `
+        + `declare a matching object classification or mapped classificationProperty`,
+      );
+    }
+
     let active: WorkingRow[] = primaryRows.map(r => ({
       ...r,
       data: structuredClone(r.data),
+      mergedSiblings: r.mergedSiblings ? [...r.mergedSiblings] : [],
     }));
     const finalized: PendingOutcome[] = [];
+
+    const flushSiblingsAsQuarantined = (row: WorkingRow, detail: string) => {
+      for (const sib of row.mergedSiblings ?? []) {
+        finalized.push({
+          inputSnapshotId: sib.inputSnapshotId,
+          rowLocator: sib.rowLocator,
+          rawRow: sib.rawRow,
+          outcome: 'quarantined',
+          objectType: null,
+          objectId: null,
+          reasonCode: 'merge_target_failed',
+          reasonDetail: detail,
+          sourceQuarantinedRowId: sib.sourceQuarantinedRowId,
+        });
+      }
+    };
+
+    const dropRow = (row: WorkingRow, detail: string) => {
+      finalized.push({
+        inputSnapshotId: row.inputSnapshotId,
+        rowLocator: row.rowLocator,
+        rawRow: row.rawRow,
+        outcome: 'dropped',
+        objectType: null,
+        objectId: null,
+        detail,
+        sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+      });
+      flushSiblingsAsQuarantined(row, `Merge winner (${row.rowLocator}) was dropped: ${detail}`);
+    };
+
+    const quarantineRow = (row: WorkingRow, reasonCode: string, reasonDetail: string) => {
+      finalized.push({
+        inputSnapshotId: row.inputSnapshotId,
+        rowLocator: row.rowLocator,
+        rawRow: row.rawRow,
+        outcome: 'quarantined',
+        objectType: null,
+        objectId: null,
+        reasonCode,
+        reasonDetail,
+        sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+      });
+      flushSiblingsAsQuarantined(row, `Merge winner (${row.rowLocator}) failed validation (${reasonCode}): ${reasonDetail}`);
+    };
+
+    const attachMergedSibling = (winner: WorkingRow, dup: WorkingRow, detail: string, entityBindingRevision?: number | null) => {
+      winner.mergedSiblings ??= [];
+      winner.mergedSiblings.push({
+        inputSnapshotId: dup.inputSnapshotId,
+        rowLocator: dup.rowLocator,
+        rawRow: dup.rawRow,
+        detail,
+        entityBindingRevision,
+        sourceQuarantinedRowId: dup.sourceQuarantinedRowId,
+      });
+      for (const nested of dup.mergedSiblings ?? []) {
+        winner.mergedSiblings.push(nested);
+      }
+    };
 
     // Execute declarative + Wasm transform steps
     for (const step of pipeline.definition.steps) {
@@ -794,16 +907,7 @@ export class Pipelines {
           if (evaluatePredicate(row.data, step.predicate)) {
             next.push(row);
           } else {
-            finalized.push({
-              inputSnapshotId: row.inputSnapshotId,
-              rowLocator: row.rowLocator,
-              rawRow: row.rawRow,
-              outcome: 'dropped',
-              objectType: null,
-              objectId: null,
-              detail: `${step.id}:${step.dropReason}`,
-              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-            });
+            dropRow(row, `${step.id}:${step.dropReason}`);
           }
         }
         active = next;
@@ -849,16 +953,7 @@ export class Pipelines {
           const matched = leftVal !== null && leftVal !== undefined ? index.get(String(leftVal)) : undefined;
           if (!matched) {
             if (step.joinType === 'inner') {
-              finalized.push({
-                inputSnapshotId: row.inputSnapshotId,
-                rowLocator: row.rowLocator,
-                rawRow: row.rawRow,
-                outcome: 'dropped',
-                objectType: null,
-                objectId: null,
-                detail: `${step.id}:${step.dropReason}`,
-                sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-              });
+              dropRow(row, `${step.id}:${step.dropReason}`);
               continue;
             }
             for (const outCol of Object.values(step.selectRight)) {
@@ -902,16 +997,12 @@ export class Pipelines {
           const winner = bucket[0]!;
           next.push(winner);
           for (const dup of bucket.slice(1)) {
-            finalized.push({
-              inputSnapshotId: dup.inputSnapshotId,
-              rowLocator: dup.rowLocator,
-              rawRow: dup.rawRow,
-              outcome: step.onDuplicate === 'merge_into_winner' ? 'merged' : 'dropped',
-              objectType: step.onDuplicate === 'merge_into_winner' ? objType.apiName : null,
-              objectId: step.onDuplicate === 'merge_into_winner' ? String(winner.data[objType.primaryKey] ?? winner.rowLocator) : null,
-              detail: `${step.id}:${step.reason} -> ${winner.rowLocator}`,
-              sourceQuarantinedRowId: dup.sourceQuarantinedRowId,
-            });
+            const detail = `${step.id}:${step.reason} -> ${winner.rowLocator}`;
+            if (step.onDuplicate === 'merge_into_winner') {
+              attachMergedSibling(winner, dup, detail);
+            } else {
+              dropRow(dup, detail);
+            }
           }
         }
         active = next;
@@ -921,28 +1012,9 @@ export class Pipelines {
           if (evaluatePredicate(row.data, step.predicate)) {
             next.push(row);
           } else if (step.onFalse === 'drop') {
-            finalized.push({
-              inputSnapshotId: row.inputSnapshotId,
-              rowLocator: row.rowLocator,
-              rawRow: row.rawRow,
-              outcome: 'dropped',
-              objectType: null,
-              objectId: null,
-              detail: `${step.id}:${step.reasonCode}`,
-              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-            });
+            dropRow(row, `${step.id}:${step.reasonCode}`);
           } else {
-            finalized.push({
-              inputSnapshotId: row.inputSnapshotId,
-              rowLocator: row.rowLocator,
-              rawRow: row.rawRow,
-              outcome: 'quarantined',
-              objectType: null,
-              objectId: null,
-              reasonCode: step.reasonCode,
-              reasonDetail: step.reasonDetail,
-              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-            });
+            quarantineRow(row, step.reasonCode, step.reasonDetail);
           }
         }
         active = next;
@@ -950,7 +1022,7 @@ export class Pipelines {
         if (!this.functions) {
           throw new Conflict('Pipeline uses wasm_row_transform but no Functions runtime was provided');
         }
-        const fnGraph = new Objects(this.db, model, access, client);
+        const fnGraph = new Objects(this.db, model, access, options.client);
         const fnSignal = new AbortController().signal;
         const next: WorkingRow[] = [];
         for (const row of active) {
@@ -973,17 +1045,11 @@ export class Pipelines {
             }
             next.push(row);
           } catch (error) {
-            finalized.push({
-              inputSnapshotId: row.inputSnapshotId,
-              rowLocator: row.rowLocator,
-              rawRow: row.rawRow,
-              outcome: 'quarantined',
-              objectType: null,
-              objectId: null,
-              reasonCode: 'wasm_transform_error',
-              reasonDetail: error instanceof Error ? error.message : 'Transform function failed',
-              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-            });
+            quarantineRow(
+              row,
+              'wasm_transform_error',
+              error instanceof Error ? error.message : 'Transform function failed',
+            );
           }
         }
         active = next;
@@ -993,28 +1059,21 @@ export class Pipelines {
     // Apply EntityResolution confirmed bindings & ambiguity check
     if (pipeline.definition.entityResolution) {
       const er = pipeline.definition.entityResolution;
-      const bindings = await this.loadEntityBindings(access, model, pipeline.targetDatasource, client);
+      const bindings = await this.loadEntityBindings(access, model, pipeline.targetDatasource, options.client);
       const seenCanonical = new Map<string, WorkingRow>();
       const next: WorkingRow[] = [];
 
-      // First resolve confirmed entity_bindings so canonical IDs are known
       const resolvedList: { row: WorkingRow; extId: string | null; binding?: { targetType: string; targetId: string; revision: number } }[] = [];
       for (const row of active) {
         const rawExt = row.data[er.externalIdField];
         const extId = rawExt !== null && rawExt !== undefined && String(rawExt).trim() !== '' ? String(rawExt).trim() : null;
         const binding = extId ? bindings.get(extId) : undefined;
         if (binding && binding.targetType !== objType.apiName) {
-          finalized.push({
-            inputSnapshotId: row.inputSnapshotId,
-            rowLocator: row.rowLocator,
-            rawRow: row.rawRow,
-            outcome: 'quarantined',
-            objectType: null,
-            objectId: null,
-            reasonCode: 'entity_binding_type_mismatch',
-            reasonDetail: `Binding for ${extId} targets ${binding.targetType}, expected ${objType.apiName}`,
-            sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-          });
+          quarantineRow(
+            row,
+            'entity_binding_type_mismatch',
+            `Binding for ${extId} targets ${binding.targetType}, expected ${objType.apiName}`,
+          );
           continue;
         }
         if (binding) {
@@ -1023,7 +1082,6 @@ export class Pipelines {
         resolvedList.push({ row, extId, binding });
       }
 
-      // Check for unbound ambiguous rows sharing the same ambiguity key (e.g. same-name companies without confirmed binding)
       const ambiguousCounts = new Map<string, Set<string>>();
       if (er.quarantineAmbiguousOnField) {
         for (const item of resolvedList) {
@@ -1044,37 +1102,34 @@ export class Pipelines {
         if (er.quarantineAmbiguousOnField && !binding) {
           const val = row.data[er.quarantineAmbiguousOnField];
           const norm = val !== null && val !== undefined ? String(val).trim().toLowerCase() : '';
-          if (norm && (ambiguousCounts.get(norm)?.size ?? 0) > 1) {
-            finalized.push({
-              inputSnapshotId: row.inputSnapshotId,
-              rowLocator: row.rowLocator,
-              rawRow: row.rawRow,
-              outcome: 'quarantined',
-              objectType: null,
-              objectId: null,
-              reasonCode: 'ambiguous_entity_identity',
-              reasonDetail: `Multiple unbound rows share ${er.quarantineAmbiguousOnField}="${val}"; bind via EntityResolution before ingest`,
-              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-            });
+          const isBatchAmbiguous = Boolean(norm && (ambiguousCounts.get(norm)?.size ?? 0) > 1);
+          const isParentAmbiguous = Boolean(norm && options.parentAmbiguousValues?.has(norm));
+          const isUnresolvedPriorAmbiguity = Boolean(
+            row.originalReasonCode === 'ambiguous_entity_identity'
+            && row.originalAmbiguityValue !== undefined
+            && norm === row.originalAmbiguityValue,
+          );
+          if (isBatchAmbiguous || isParentAmbiguous || isUnresolvedPriorAmbiguity) {
+            quarantineRow(
+              row,
+              'ambiguous_entity_identity',
+              `Unbound row shares ambiguous ${er.quarantineAmbiguousOnField}="${val}"; bind via EntityResolution before ingest`,
+            );
             continue;
           }
         }
         const pkRaw = row.data[er.primaryKeyField];
         const canonicalId = pkRaw !== null && pkRaw !== undefined && String(pkRaw).trim() !== '' ? String(pkRaw).trim() : null;
         if (canonicalId && seenCanonical.has(canonicalId)) {
-          finalized.push({
-            inputSnapshotId: row.inputSnapshotId,
-            rowLocator: row.rowLocator,
-            rawRow: row.rawRow,
-            outcome: 'merged',
-            objectType: objType.apiName,
-            objectId: canonicalId,
-            entityBindingRevision: binding?.revision ?? null,
-            detail: binding
+          const winner = seenCanonical.get(canonicalId)!;
+          attachMergedSibling(
+            winner,
+            row,
+            binding
               ? `Merged into canonical ${objType.apiName}/${canonicalId} via EntityResolution revision ${binding.revision}`
               : `Merged duplicate canonical key ${canonicalId}`,
-            sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-          });
+            binding?.revision ?? null,
+          );
           continue;
         }
         if (canonicalId) seenCanonical.set(canonicalId, row);
@@ -1138,17 +1193,7 @@ export class Pipelines {
           survivors.push(row);
         } else {
           failedCount += 1;
-          finalized.push({
-            inputSnapshotId: row.inputSnapshotId,
-            rowLocator: row.rowLocator,
-            rawRow: row.rawRow,
-            outcome: 'quarantined',
-            objectType: null,
-            objectId: null,
-            reasonCode: `expectation:${exp.kind}`,
-            reasonDetail,
-            sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-          });
+          quarantineRow(row, `expectation:${exp.kind}`, reasonDetail);
         }
       }
 
@@ -1165,12 +1210,23 @@ export class Pipelines {
       active = survivors;
     }
 
-    // Validate Ontology datasource mapping & primary key BEFORE Indexing.submitNext so Indexing never blocks on bad rows
+    // Validate Ontology datasource mapping & primary key using Indexing's exact resolveSourcePath semantics
     const emittedKeys = new Set<string>();
     for (const row of active) {
       try {
+        if (needsDynamicClassification && dynamicClassificationPath) {
+          const existingRaw = resolveSourcePath(row.data, dynamicClassificationPath);
+          const existingCls = existingRaw !== undefined && existingRaw !== null
+            ? classificationSchema.parse(existingRaw)
+            : undefined;
+          setNestedSourcePath(
+            row.data,
+            dynamicClassificationPath,
+            combineClassification(existingCls, options.outputClassification),
+          );
+        }
         const mappedProperties = Object.fromEntries(
-          Object.entries(sourceDef.properties).map(([field, path]) => [field, getNestedField(row.data, path)]),
+          Object.entries(sourceDef.properties).map(([field, path]) => [field, resolveSourcePath(row.data, path)]),
         );
         const rawId = mappedProperties[objType.primaryKey];
         const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : typeof rawId === 'string' ? rawId.trim() : '';
@@ -1189,18 +1245,26 @@ export class Pipelines {
           emittedData: row.data,
           sourceQuarantinedRowId: row.sourceQuarantinedRowId,
         });
+        // Winner passed validation: flush deferred merged siblings targeting the validated canonical object
+        for (const sib of row.mergedSiblings ?? []) {
+          finalized.push({
+            inputSnapshotId: sib.inputSnapshotId,
+            rowLocator: sib.rowLocator,
+            rawRow: sib.rawRow,
+            outcome: 'merged',
+            objectType: objType.apiName,
+            objectId: id,
+            entityBindingRevision: sib.entityBindingRevision ?? null,
+            detail: sib.detail,
+            sourceQuarantinedRowId: sib.sourceQuarantinedRowId,
+          });
+        }
       } catch (error) {
-        finalized.push({
-          inputSnapshotId: row.inputSnapshotId,
-          rowLocator: row.rowLocator,
-          rawRow: row.rawRow,
-          outcome: 'quarantined',
-          objectType: null,
-          objectId: null,
-          reasonCode: 'ontology_mapping_error',
-          reasonDetail: error instanceof Error ? error.message : 'Failed Ontology datasource mapping validation',
-          sourceQuarantinedRowId: row.sourceQuarantinedRowId,
-        });
+        quarantineRow(
+          row,
+          'ontology_mapping_error',
+          error instanceof Error ? error.message : 'Failed Ontology datasource mapping validation',
+        );
       }
     }
 
@@ -1310,7 +1374,7 @@ export class Pipelines {
       pipeline,
       primaryRows,
       rightRowsByAlias,
-      client,
+      { outputClassification, client },
     );
     const emitted = outcomes.filter(o => o.outcome === 'emitted');
     const merged = outcomes.filter(o => o.outcome === 'merged');
@@ -1497,15 +1561,25 @@ export class Pipelines {
             client,
           );
 
-          // If replaying a quarantined row and it succeeded (emitted or merged), mark original row replayed
-          if (!params.aborted && item.sourceQuarantinedRowId && (item.outcome === 'emitted' || item.outcome === 'merged')) {
-            await this.db.query(
-              `UPDATE ${this.db.schema}.quarantined_rows
-               SET state='replayed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
-               WHERE id=$1 AND owner=$4 AND state='open'`,
-              [item.sourceQuarantinedRowId, buildId, params.resolutionNote ?? null, scopeOwner],
-              client,
-            );
+          // Update source quarantined row atomically: mark replayed on success, or supersede on failed replay so only one open record exists
+          if (!params.aborted && item.sourceQuarantinedRowId) {
+            if (item.outcome === 'emitted' || item.outcome === 'merged') {
+              await this.db.query(
+                `UPDATE ${this.db.schema}.quarantined_rows
+                 SET state='replayed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+                 WHERE id=$1 AND owner=$4 AND state='open'`,
+                [item.sourceQuarantinedRowId, buildId, params.resolutionNote ?? null, scopeOwner],
+                client,
+              );
+            } else if (item.outcome === 'quarantined' && quarantinedRowId) {
+              await this.db.query(
+                `UPDATE ${this.db.schema}.quarantined_rows
+                 SET state='dismissed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+                 WHERE id=$1 AND owner=$4 AND state='open'`,
+                [item.sourceQuarantinedRowId, buildId, `superseded_by:${quarantinedRowId}`, scopeOwner],
+                client,
+              );
+            }
           }
         }
 
@@ -1554,6 +1628,7 @@ export class Pipelines {
       pipeline,
       primaryRows,
       rightRowsByAlias,
+      { outputClassification },
     );
 
     const observedAt = input.observedAt ?? new Date().toISOString();
@@ -1706,14 +1781,40 @@ export class Pipelines {
     const outputClassification = combineClassification(...classifications);
     access.requireDataClassification(outputClassification);
 
+    // Preserve unresolved ambiguity across partial replays by inspecting sibling open ambiguous rows in the parent build
+    const ambField = pipeline.definition.entityResolution?.quarantineAmbiguousOnField;
+    const parentAmbiguousValues = new Set<string>();
+    if (ambField) {
+      const siblingAmb = await this.db.withOwner(access.actorOwner, async () => {
+        const res = await this.db.query<{ raw_row: Record<string, unknown> }>(
+          `SELECT raw_row FROM ${this.db.schema}.quarantined_rows
+           WHERE build_id=$1 AND owner=$2 AND ontology=$3 AND state='open' AND reason_code='ambiguous_entity_identity' AND NOT (id = ANY($4::uuid[]))`,
+          [parentBuildId, scopeOwner, model.document.id, input.quarantinedRowIds],
+        );
+        return res.rows;
+      });
+      for (const sRow of siblingAmb) {
+        const val = sRow.raw_row[ambField];
+        if (val !== null && val !== undefined && String(val).trim() !== '') {
+          parentAmbiguousValues.add(String(val).trim().toLowerCase());
+        }
+      }
+    }
+
     const workingRows: WorkingRow[] = qRows.map(qRow => {
       const patched = { ...qRow.rawRow, ...(input.patches[qRow.id] ?? {}) };
+      const origAmbRaw = ambField ? qRow.rawRow[ambField] : undefined;
+      const originalAmbiguityValue = origAmbRaw !== null && origAmbRaw !== undefined && String(origAmbRaw).trim() !== ''
+        ? String(origAmbRaw).trim().toLowerCase()
+        : undefined;
       return {
         inputSnapshotId: qRow.inputSnapshotId,
         rowLocator: qRow.rowLocator,
         rawRow: patched,
         data: structuredClone(patched),
         sourceQuarantinedRowId: qRow.id,
+        originalReasonCode: qRow.reasonCode,
+        originalAmbiguityValue,
       };
     });
 
@@ -1731,13 +1832,18 @@ export class Pipelines {
       replayPipeline,
       workingRows,
       rightRowsByAlias,
+      { outputClassification, parentAmbiguousValues },
     );
 
     const observedAt = input.observedAt ?? new Date().toISOString();
+    const replaySnapshotIds = [...new Set([
+      ...qRows.map(r => r.inputSnapshotId),
+      ...[...snapshotsByAlias.values()].map(s => s.id),
+    ])];
     return this.persistBuildAndEmit(access, model, pipeline, {
       mode: 'replay_quarantined',
       parentBuildId,
-      inputSnapshotIds: [...new Set(qRows.map(r => r.inputSnapshotId))],
+      inputSnapshotIds: replaySnapshotIds,
       snapshotsByAlias,
       outputClassification,
       outcomes,

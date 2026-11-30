@@ -49,12 +49,16 @@ function authorize(access: Access, model: PublishedOntology, name: string) {
   if (provider) access.source(model,provider);
   return source;
 }
+export function resolveSourcePath(row: Record<string, unknown>, path: string): unknown {
+  return path.split('.').reduce<unknown>((value, key) => (value && typeof value === 'object' ? Reflect.get(value, key) : undefined), row);
+}
+
 function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputSchema>) {
   const source = model.sources.get(input.source);
   if (!source) throw new NotFound('Datasource mapping is unavailable');
   const type = model.object(source.objectType);
   const rows = input.rows.map(row => {
-    const properties = Object.fromEntries(Object.entries(source.properties).map(([field,path]) => [field,path.split('.').reduce<unknown>((value,key) => value && typeof value === 'object' ? Reflect.get(value,key) : undefined,row)]));
+    const properties = Object.fromEntries(Object.entries(source.properties).map(([field,path]) => [field, resolveSourcePath(row, path)]));
     const rawId = properties[type.primaryKey];
     const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (typeof id !== 'string' || !id) throw new Conflict('Datasource row requires its declared primary key');

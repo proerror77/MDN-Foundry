@@ -271,18 +271,25 @@ const snapshotCaptureOptionsSchema = z.discriminatedUnion('storageFormat', [
 ]);
 type SnapshotCaptureOptions = z.infer<typeof snapshotCaptureOptionsSchema>;
 
-/** RFC 4180 CSV parser supporting quoted fields, escaped quotes (""), and CRLF/LF newlines. */
-export function parseCsvRecords(content: string, delimiter = ','): string[][] {
-  const rows: string[][] = [];
+/** RFC 4180 CSV parser preserving exact 1-based physical starting line numbers across multiline quoted fields and blank lines. */
+export function parseCsvRecordsWithLines(content: string, delimiter = ','): { fields: string[]; startLine: number }[] {
+  const rows: { fields: string[]; startLine: number }[] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
   let sawQuoted = false;
+  let line = 1;
+  let recordStartLine = 1;
+  let recordStarted = false;
   let i = 0;
   // Strip UTF-8 BOM if present
   if (content.charCodeAt(0) === 0xfeff) i = 1;
   while (i < content.length) {
     const ch = content[i]!;
+    if (!recordStarted && ch !== '\r' && ch !== '\n') {
+      recordStartLine = line;
+      recordStarted = true;
+    }
     if (inQuotes) {
       if (ch === '"') {
         if (content[i + 1] === '"') {
@@ -293,8 +300,23 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
           i += 1;
         }
       } else {
-        field += ch;
-        i += 1;
+        if (ch === '\r') {
+          field += ch;
+          if (content[i + 1] === '\n') {
+            field += '\n';
+            i += 2;
+          } else {
+            i += 1;
+          }
+          line += 1;
+        } else if (ch === '\n') {
+          field += ch;
+          i += 1;
+          line += 1;
+        } else {
+          field += ch;
+          i += 1;
+        }
       }
       continue;
     }
@@ -309,11 +331,15 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
     } else if (ch === '\r' || ch === '\n') {
       row.push(field);
       field = '';
-      if (row.length > 1 || row[0] !== '' || sawQuoted) rows.push(row);
+      if (row.length > 1 || row[0] !== '' || sawQuoted) {
+        rows.push({ fields: row, startLine: recordStartLine });
+      }
       row = [];
       sawQuoted = false;
+      recordStarted = false;
       if (ch === '\r' && content[i + 1] === '\n') i += 2;
       else i += 1;
+      line += 1;
     } else {
       field += ch;
       i += 1;
@@ -322,9 +348,16 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
   if (inQuotes) throw new InvalidInput('Malformed CSV: unterminated quoted field');
   if (field.length > 0 || row.length > 0 || sawQuoted) {
     row.push(field);
-    if (row.length > 1 || row[0] !== '' || sawQuoted) rows.push(row);
+    if (row.length > 1 || row[0] !== '' || sawQuoted) {
+      rows.push({ fields: row, startLine: recordStartLine });
+    }
   }
   return rows;
+}
+
+/** RFC 4180 CSV parser supporting quoted fields, escaped quotes (""), and CRLF/LF newlines. */
+export function parseCsvRecords(content: string, delimiter = ','): string[][] {
+  return parseCsvRecordsWithLines(content, delimiter).map(r => r.fields);
 }
 
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
@@ -350,14 +383,19 @@ function widenType(current: ProbedColumnType | undefined, next: ProbedColumnType
   return 'string';
 }
 
-function probeCsvContent(content: string, delimiter: string, hasHeader: boolean): { schema: ProbedSchema; rowCount: number; rows: Record<string, unknown>[] } {
-  const parsed = parseCsvRecords(content, delimiter);
+function probeCsvContent(content: string, delimiter: string, hasHeader: boolean): {
+  schema: ProbedSchema;
+  rowCount: number;
+  rows: Record<string, unknown>[];
+  lineNumbers: number[];
+} {
+  const parsed = parseCsvRecordsWithLines(content, delimiter);
   if (!parsed.length) {
-    return { schema: { format: 'csv', columns: [] }, rowCount: 0, rows: [] };
+    return { schema: { format: 'csv', columns: [] }, rowCount: 0, rows: [], lineNumbers: [] };
   }
   const headers = hasHeader
-    ? parsed[0]!.map((name, idx) => name.trim() || `column_${idx + 1}`)
-    : parsed[0]!.map((_, idx) => `column_${idx + 1}`);
+    ? parsed[0]!.fields.map((name, idx) => name.trim() || `column_${idx + 1}`)
+    : parsed[0]!.fields.map((_, idx) => `column_${idx + 1}`);
   if (new Set(headers).size !== headers.length) {
     throw new InvalidInput('CSV header contains duplicate column names');
   }
@@ -365,7 +403,9 @@ function probeCsvContent(content: string, delimiter: string, hasHeader: boolean)
   const inferred: (ProbedColumnType | undefined)[] = headers.map(() => undefined);
   const nullable: boolean[] = headers.map(() => false);
   const objects: Record<string, unknown>[] = [];
-  for (const rawRow of dataRows) {
+  const lineNumbers: number[] = [];
+  for (const entry of dataRows) {
+    const rawRow = entry.fields;
     const record: Record<string, unknown> = {};
     for (let c = 0; c < headers.length; c++) {
       const cell = rawRow[c];
@@ -378,13 +418,14 @@ function probeCsvContent(content: string, delimiter: string, hasHeader: boolean)
       }
     }
     objects.push(record);
+    lineNumbers.push(entry.startLine);
   }
   const columns: ProbedColumn[] = headers.map((name, idx) => ({
     name,
     type: inferred[idx] ?? 'string',
     nullable: nullable[idx]!,
   }));
-  return { schema: { format: 'csv', columns }, rowCount: objects.length, rows: objects };
+  return { schema: { format: 'csv', columns }, rowCount: objects.length, rows: objects, lineNumbers };
 }
 
 /**
@@ -1247,11 +1288,10 @@ export class InputSnapshots {
     }
     const content = await readFile(snapshot.storageUri, opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
     if (opts.storageFormat === 'csv') {
-      const { rows } = probeCsvContent(content, opts.delimiter, opts.hasHeader);
-      const lineOffset = opts.hasHeader ? 2 : 1;
+      const { rows, lineNumbers } = probeCsvContent(content, opts.delimiter, opts.hasHeader);
       return {
         snapshot,
-        rows: rows.map((data, idx) => ({ rowLocator: `csv:line=${idx + lineOffset}`, data })),
+        rows: rows.map((data, idx) => ({ rowLocator: `csv:line=${lineNumbers[idx]!}`, data })),
       };
     }
     const lines = content.split('\n').filter(Boolean);

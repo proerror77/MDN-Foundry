@@ -4,11 +4,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
-import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { DataConnections, InputSnapshots, parseCsvRecordsWithLines } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
 import { EntityResolution } from '../packages/runtime/entity-resolution.js';
 import { Indexing } from '../packages/runtime/indexing.js';
+import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
@@ -21,6 +24,134 @@ async function drainIndexing(indexing: Indexing) {
   return processed;
 }
 
+const classifiedDefinition: OntologyDocument = {
+  id: 'ClassifiedPipelineFixture',
+  version: '1',
+  objectTypes: [
+    {
+      apiName: 'ClassifiedCustomer',
+      displayName: 'Classified Customer',
+      description: 'Customer with dynamic row classification',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      classificationProperty: 'dataClassification',
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        name: { description: 'Name', schema: { type: 'string' }, required: true },
+        tier: { description: 'Tier', schema: { type: 'string' }, required: false },
+        dataClassification: {
+          description: 'Row classification',
+          required: false,
+          schema: {
+            type: 'object',
+            properties: {
+              sensitivity: { type: 'string' },
+              compartments: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['sensitivity'],
+          },
+        },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'UnclassifiedCustomer',
+      displayName: 'Unclassified Customer',
+      description: 'Customer without classification property',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        name: { description: 'Name', schema: { type: 'string' }, required: true },
+      },
+      interfaces: {},
+    },
+  ],
+  interfaceTypes: [],
+  linkTypes: [],
+  actionTypes: [],
+  functionTypes: [
+    {
+      apiName: 'ReadClassified',
+      description: 'Synthetic classified source',
+      parameters: { type: 'object' },
+      returns: { type: 'object' },
+      source: 'ClassifiedSrc',
+    },
+    {
+      apiName: 'EnrichCustomerRow',
+      description: 'Synthetic row transform function',
+      parameters: { type: 'object' },
+      returns: { type: 'object' },
+    },
+  ],
+  dataSources: [
+    {
+      apiName: 'ClassifiedInventory',
+      objectType: 'ClassifiedCustomer',
+      function: 'ReadClassified',
+      properties: {
+        id: 'id',
+        name: 'name',
+        tier: 'tier',
+        dataClassification: 'dataClassification',
+      },
+    },
+    {
+      apiName: 'UnclassifiedInventory',
+      objectType: 'UnclassifiedCustomer',
+      function: 'ReadClassified',
+      properties: {
+        id: 'id',
+        name: 'name',
+      },
+    },
+    {
+      apiName: 'NestedPathInventory',
+      objectType: 'UnclassifiedCustomer',
+      function: 'ReadClassified',
+      properties: {
+        id: 'customer.id',
+        name: 'name',
+      },
+    },
+  ],
+};
+
+async function classifiedFixture() {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  const schema = 'eigos_d1_cls_' + randomUUID().replaceAll('-', '');
+  const db = new Database(url, schema);
+  const close = async () => {
+    try { await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE'); }
+    finally { await db.close(); }
+  };
+  try {
+    await db.initialize();
+    const metadata = new Metadata(db, classifiedDefinition.id);
+    const capabilities = assembleRuntime(
+      db,
+      classifiedDefinition.functionTypes,
+      new Map<string, (input: Record<string, unknown>) => Promise<Record<string, unknown>>>([
+        ['ReadClassified', async () => ({})],
+        ['EnrichCustomerRow', async (input: Record<string, unknown>) => ({ name: `FX:${String(input.company ?? '')}` })],
+      ]),
+      new Map([
+        ['ClassifiedInventory', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }],
+        ['UnclassifiedInventory', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }],
+        ['NestedPathInventory', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }],
+      ]),
+    );
+    await setGrants(db, 'publisher', [{ resource: classifiedDefinition.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(db, { owner: 'publisher', scopes: [] });
+    const model = await metadata.publish(classifiedDefinition, capabilities, publisher);
+    return { db, schema, metadata, capabilities, model, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
 test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution merged + 3 quarantined), targeted replay, lineage, and user_wins preservation', async t => {
   const f = await fixture();
   t.after(f.close);
@@ -31,7 +162,6 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
   mkdirSync(allowedDir, { recursive: true });
   t.after(() => rmSync(workDir, { recursive: true, force: true }));
 
-  // Grant full ingest + definition permissions to platform-owner
   await setGrants(f.db, 'platform-owner', [
     ...businessGrants(f.model),
     { resource: f.model.document.id, permission: 'edit_definition' },
@@ -39,7 +169,6 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
   ]);
   const access = await Access.load(f.db, { owner: 'platform-owner', scopes: ['ontology:read', 'ontology:write'] });
 
-  // Seed canonical target objects C-001..C-004 so EntityResolution can confirm bindings for 4 duplicate external IDs
   const graph = new Objects(f.db, f.model, access);
   const er = new EntityResolution(f.db);
   for (let i = 1; i <= 4; i++) {
@@ -54,10 +183,7 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
     });
   }
 
-  // Construct exact 100-row CRM CSV:
-  // - 93 valid unique rows (C-001..C-093)
-  // - 4 confirmed EntityResolution duplicate rows (EXT-DUP-1..EXT-DUP-4 -> merge into C-001..C-004)
-  // - 3 bad rows (2 missing primary key, 1 missing required name)
+  // Exact 100-row CRM CSV: 93 unique + 4 EntityResolution duplicates + 3 bad rows
   const lines = ['ext_id,raw_name'];
   for (let i = 1; i <= 93; i++) {
     const cid = `C-${String(i).padStart(3, '0')}`;
@@ -149,20 +275,18 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
 
   assert.equal(await drainIndexing(indexing), 1);
 
-  // Verify exact 93 formal objects in Ontology
   const allAfterRun = await graph.query({ type: 'TestRecord', limit: 100 });
   assert.equal(allAfterRun.items.length, 93);
   const c10 = await graph.read({ type: 'TestRecord', id: 'C-010' });
   assert.equal(c10.properties.name, 'Customer 10');
 
-  // Verify every single input row is explainable
   const outcomes = await pipelines.listRowOutcomes(access, f.model, build.id);
   assert.equal(outcomes.length, 100);
   const mergedOutcomes = outcomes.filter(o => o.outcome === 'merged');
   assert.equal(mergedOutcomes.length, 4);
   assert.ok(mergedOutcomes.every(o => o.entityBindingRevision === 1));
 
-  // Verify object-level and field-level lineage
+  // Object-level & field-level lineage
   const objTrace = await lineage.traceObject(access, f.model, { type: 'TestRecord', id: 'C-010' });
   assert.equal(objTrace.records.length, 1);
   assert.equal(objTrace.records[0]!.inputSnapshotId, snap.id);
@@ -174,13 +298,13 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
   assert.equal(propTrace.target, 'object:TestRecord:prop:name');
   assert.ok(propTrace.inputFields.includes(`snapshot:${snap.id}:col:raw_name`));
 
-  // Manually edit 2 objects (default conflict policy is user_wins)
+  // Manually edit 2 objects (user_wins)
   const c05 = await graph.read({ type: 'TestRecord', id: 'C-005' });
   await graph.edit({ type: 'TestRecord', id: 'C-005' }, c05.revision, { name: 'Human Confirmed C-005' });
   const c06 = await graph.read({ type: 'TestRecord', id: 'C-006' });
   await graph.edit({ type: 'TestRecord', id: 'C-006' }, c06.revision, { name: 'Human Confirmed C-006' });
 
-  // Inspect the 3 quarantined rows, patch them, and run targeted replayQuarantined
+  // Patch & replay the 3 quarantined rows
   const qRows = await pipelines.listQuarantined(access, f.model, build.id, 'open');
   assert.equal(qRows.length, 3);
   const patches: Record<string, Record<string, unknown>> = {};
@@ -205,10 +329,8 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
   assert.equal(replayBuild.inputRows, 3);
   assert.equal(replayBuild.emittedRows, 3);
   assert.equal(replayBuild.quarantinedRows, 0);
-
   assert.equal(await drainIndexing(indexing), 1);
 
-  // Original 3 quarantined rows are now marked replayed; replaying again must fail
   assert.equal((await pipelines.listQuarantined(access, f.model, build.id, 'open')).length, 0);
   const replayedRows = await pipelines.listQuarantined(access, f.model, build.id, 'replayed');
   assert.equal(replayedRows.length, 3);
@@ -218,7 +340,7 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
     /already replayed/,
   );
 
-  // Re-run original 100-row snapshot (newer observedAt) -> no duplicates AND user_wins edits remain preserved
+  // Re-run original 100-row snapshot -> zero duplicates & user_wins preserved
   const rerunBuild = await pipelines.run(access, f.model, {
     pipelineId: pipeline.id,
     inputSnapshots: { raw: snap.id },
@@ -234,9 +356,14 @@ test('D1 PR-2 & PR-3: 100-row CRM conservation (93 emitted + 4 EntityResolution 
   assert.equal((await graph.read({ type: 'TestRecord', id: 'C-096' })).properties.name, 'Recovered C-096');
 });
 
-test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quarantine, abort_build expectations, and classification upper-bound join', async t => {
-  const f = await fixture();
+test('D1 PR-2 & PR-3: classification preservation & fail-closed guard, multi-step transforms, ambiguity replay, superseding failed replays, deferred merge quarantine, dotted mapping, Wasm lineage, and physical CSV lines', async t => {
+  const f = await classifiedFixture();
   t.after(f.close);
+
+  // Regression: physical CSV line numbers across multiline quoted fields and blank lines
+  const multilineCsv = 'id,note\n1,"line two\nline three"\n\n2,"line five"\n';
+  const parsedLines = parseCsvRecordsWithLines(multilineCsv);
+  assert.deepEqual(parsedLines.map(r => r.startLine), [1, 2, 5]);
 
   const workDir = mkdtempSync(join(tmpdir(), 'mdn-d1-steps-'));
   const allowedDir = join(workDir, 'allowed');
@@ -247,12 +374,13 @@ test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quaran
   await setGrants(f.db, 'platform-owner', [
     ...businessGrants(f.model),
     { resource: f.model.document.id, permission: 'edit_definition' },
-    { resource: resource(f.model.document.id, 'datasource', 'TestInventory'), permission: 'ingest_source' },
+    { resource: resource(f.model.document.id, 'datasource', 'ClassifiedInventory'), permission: 'ingest_source' },
+    { resource: resource(f.model.document.id, 'datasource', 'UnclassifiedInventory'), permission: 'ingest_source' },
+    { resource: resource(f.model.document.id, 'datasource', 'NestedPathInventory'), permission: 'ingest_source' },
   ]);
   await f.db.query(`INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ('platform-owner', 'marking', 'PII') ON CONFLICT DO NOTHING`);
   const access = await Access.load(f.db, { owner: 'platform-owner', scopes: ['ontology:read', 'ontology:write'] });
 
-  // Primary CSV (INTERNAL): includes inactive row to filter, duplicate id to deduplicate, and 2 same-name unbound companies
   writeFileSync(
     join(allowedDir, 'accounts.csv'),
     [
@@ -263,22 +391,20 @@ test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quaran
       'A-3,Acme Holdings,active,1',
       'A-4,Acme Holdings,active,1',
       'A-5,Beta Corp,active,1',
+      'A-6,Valid Older,active,1',
+      'A-6,,active,2',
     ].join('\n') + '\n',
   );
-  // Secondary CSV (CONFIDENTIAL + [PII]): enrichment table
   writeFileSync(
     join(allowedDir, 'enrich.csv'),
-    [
-      'id,tier',
-      'A-1,Enterprise',
-      'A-5,Growth',
-    ].join('\n') + '\n',
+    ['id,tier', 'A-1,Enterprise', 'A-3,MidMarket', 'A-5,Growth'].join('\n') + '\n',
   );
 
-  const opts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: storageDir };
+  const opts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: storageDir, functions: f.capabilities.functions };
   const connections = new DataConnections(f.db, opts);
   const snapshots = new InputSnapshots(f.db, opts);
   const pipelines = new Pipelines(f.db, opts);
+  const indexing = new Indexing(f.db);
   const lineage = new Lineage(f.db);
 
   await connections.register(access, f.model, {
@@ -297,10 +423,38 @@ test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quaran
   const snapAccounts = await snapshots.capture(access, f.model, { connectionName: 'accounts-src', observedAt: '2026-11-30T02:00:00Z' });
   const snapEnrich = await snapshots.capture(access, f.model, { connectionName: 'enrich-src', observedAt: '2026-11-30T02:00:00Z' });
 
-  const pipeline = await pipelines.register(access, f.model, {
-    name: 'crm-enriched',
+  // P1 Regression: writing CONFIDENTIAL[PII] joined input into UnclassifiedCustomer MUST FAIL CLOSED
+  const unsafePipeline = await pipelines.register(access, f.model, {
+    name: 'unsafe-downgrade',
     version: '1.0.0',
-    targetDatasource: 'TestInventory',
+    targetDatasource: 'UnclassifiedInventory',
+    definition: {
+      primaryInput: 'accounts',
+      inputs: [
+        { alias: 'accounts', connectionName: 'accounts-src' },
+        { alias: 'enrich', connectionName: 'enrich-src' },
+      ],
+      steps: [
+        { id: 'join-tier', kind: 'join', rightInput: 'enrich', leftKey: 'id', rightKey: 'id', joinType: 'left', selectRight: { tier: 'tier' } },
+        { id: 'norm', kind: 'normalize', rules: [{ field: 'company', targetField: 'name', trim: true }] },
+      ],
+      expectations: [],
+    },
+  });
+  await assert.rejects(
+    () => pipelines.run(access, f.model, {
+      pipelineId: unsafePipeline.id,
+      inputSnapshots: { accounts: snapAccounts.id, enrich: snapEnrich.id },
+      observedAt: '2026-11-30T02:02:00Z',
+    }),
+    /cannot preserve input classification/i,
+  );
+
+  // ClassifiedCustomer carries mapped classificationProperty -> succeeds and preserves CONFIDENTIAL[PII] on emitted objects!
+  const safePipeline = await pipelines.register(access, f.model, {
+    name: 'crm-classified-enriched',
+    version: '1.0.0',
+    targetDatasource: 'ClassifiedInventory',
     definition: {
       primaryInput: 'accounts',
       inputs: [
@@ -310,7 +464,7 @@ test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quaran
       steps: [
         { id: 'only-active', kind: 'filter', predicate: { op: 'eq', field: 'status', value: 'active' }, dropReason: 'inactive_account' },
         { id: 'dedup-id', kind: 'deduplicate', keys: ['id'], orderBy: { field: 'seq', direction: 'desc' }, onDuplicate: 'merge_into_winner' },
-        { id: 'join-tier', kind: 'join', rightInput: 'enrich', leftKey: 'id', rightKey: 'id', joinType: 'left', selectRight: { tier: 'name_suffix' } },
+        { id: 'join-tier', kind: 'join', rightInput: 'enrich', leftKey: 'id', rightKey: 'id', joinType: 'left', selectRight: { tier: 'tier' } },
         { id: 'norm', kind: 'normalize', rules: [{ field: 'company', targetField: 'name', trim: true }] },
       ],
       entityResolution: {
@@ -320,46 +474,141 @@ test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quaran
       },
       expectations: [
         { name: 'pk-ok', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'name-ok', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
       ],
     },
   });
 
   const build = await pipelines.run(access, f.model, {
-    pipelineId: pipeline.id,
+    pipelineId: safePipeline.id,
     inputSnapshots: { accounts: snapAccounts.id, enrich: snapEnrich.id },
     observedAt: '2026-11-30T02:05:00Z',
   });
-  // 6 input rows: 1 dropped (inactive A-2), 1 merged (older A-1 seq=1), 2 quarantined (ambiguous Acme Holdings A-3 & A-4), 2 emitted (A-1 seq=2, A-5)
+  // 8 input rows:
+  // - 1 dropped (A-2 inactive)
+  // - 1 merged (A-1 seq=1 merged into validated winner A-1 seq=2)
+  // - 2 emitted (A-1 seq=2, A-5)
+  // - 4 quarantined: A-3 & A-4 (ambiguous_entity_identity), A-6 seq=2 (not_null winner failure) + A-6 seq=1 (merge_target_failed!)
   assert.equal(build.state, 'succeeded');
-  assert.equal(build.inputRows, 6);
+  assert.equal(build.inputRows, 8);
   assert.equal(build.droppedRows, 1);
   assert.equal(build.mergedRows, 1);
-  assert.equal(build.quarantinedRows, 2);
   assert.equal(build.emittedRows, 2);
-  // Classification upper bound must inherit CONFIDENTIAL + [PII] from joined enrichment snapshot
+  assert.equal(build.quarantinedRows, 4);
   assert.deepEqual(build.outputClassification, { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] });
 
-  const qRows = await pipelines.listQuarantined(access, f.model, build.id, 'open');
-  assert.equal(qRows.length, 2);
-  assert.ok(qRows.every(r => r.reasonCode === 'ambiguous_entity_identity'));
-  assert.ok(qRows.every(r => r.classification.sensitivity === 'CONFIDENTIAL' && r.classification.compartments.includes('PII')));
+  assert.equal(await drainIndexing(indexing), 1);
 
-  // Lineage traces property across join & normalize
-  const trace = await lineage.traceProperty(access, f.model, 'TestRecord', 'name');
-  assert.ok(trace.inputFields.includes(`snapshot:${snapAccounts.id}:col:company`));
+  // Verify emitted ClassifiedCustomer carries CONFIDENTIAL[PII] and is blocked under INTERNAL model egress clearance!
+  const graph = new Objects(f.db, f.model, access);
+  const a1 = await graph.read({ type: 'ClassifiedCustomer', id: 'A-1' });
+  assert.deepEqual(a1.properties.dataClassification, { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] });
+  assert.equal(a1.properties.tier, 'Enterprise');
+  await assert.rejects(
+    () => access.measureEgress(
+      () => graph.read({ type: 'ClassifiedCustomer', id: 'A-1' }),
+      { sensitivity: 'INTERNAL', compartments: [] },
+    ),
+    /denied/i,
+  );
+
+  // Verify deferred merge quarantine: A-6 seq=1 was quarantined as merge_target_failed instead of falsely merged
+  const qRows = await pipelines.listQuarantined(access, f.model, build.id, 'open');
+  assert.ok(qRows.some(r => r.reasonCode === 'merge_target_failed'));
+
+  // P1 & P2 Regressions on partial replay of ambiguous row:
+  // Replaying ONLY A-3 unchanged MUST STILL quarantine as ambiguous_entity_identity, supersede old row, AND preserve secondary snapshots!
+  const ambA3 = qRows.find(r => r.reasonCode === 'ambiguous_entity_identity' && r.rawRow.id === 'A-3')!;
+  const failedReplay = await pipelines.replayQuarantined(access, f.model, {
+    quarantinedRowIds: [ambA3.id],
+    observedAt: '2026-11-30T02:06:00Z',
+  });
+  assert.equal(failedReplay.emittedRows, 0);
+  assert.equal(failedReplay.quarantinedRows, 1);
+  // Secondary snapshot (enrich) MUST be retained in replay build metadata for chained retries!
+  assert.ok(failedReplay.inputSnapshotIds.includes(snapEnrich.id));
+  // Original quarantine row MUST be superseded ('dismissed') so only ONE open record exists!
+  const oldAfterFailed = await pipelines.listQuarantined(access, f.model, build.id, 'dismissed');
+  assert.ok(oldAfterFailed.some(r => r.id === ambA3.id && r.resolutionNote?.startsWith('superseded_by:')));
+  await assert.rejects(
+    () => pipelines.replayQuarantined(access, f.model, { quarantinedRowIds: [ambA3.id] }),
+    /already dismissed/,
+  );
+
+  // Chained replay from failedReplay's new open row with disambiguated company name recovers BOTH row AND joined tier='MidMarket'!
+  const newOpenA3 = (await pipelines.listQuarantined(access, f.model, failedReplay.id, 'open'))[0]!;
+  const recoveredA3 = await pipelines.replayQuarantined(access, f.model, {
+    quarantinedRowIds: [newOpenA3.id],
+    patches: { [newOpenA3.id]: { company: 'Acme Holdings West' } },
+    observedAt: '2026-11-30T02:07:00Z',
+  });
+  assert.equal(recoveredA3.emittedRows, 1);
+  assert.equal(await drainIndexing(indexing), 1);
+  const a3Obj = await graph.read({ type: 'ClassifiedCustomer', id: 'A-3' });
+  assert.equal(a3Obj.properties.tier, 'MidMarket');
+
+  // Regression: dotted datasource mapping ('customer.id') rejects flat literal key 'customer.id' & quarantines instead of failing build
+  writeFileSync(join(allowedDir, 'dotted.csv'), 'customer.id,name\nFLAT-1,Flat Key\n');
+  await connections.register(access, f.model, {
+    name: 'dotted-src',
+    kind: 'file_csv',
+    config: { path: 'dotted.csv' },
+  });
+  const snapDotted = await snapshots.capture(access, f.model, { connectionName: 'dotted-src', observedAt: '2026-11-30T02:08:00Z' });
+  const dottedPipe = await pipelines.register(access, f.model, {
+    name: 'dotted-path-test',
+    version: '1.0.0',
+    targetDatasource: 'NestedPathInventory',
+    definition: {
+      primaryInput: 'src',
+      inputs: [{ alias: 'src', connectionName: 'dotted-src' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+  const dottedBuild = await pipelines.run(access, f.model, {
+    pipelineId: dottedPipe.id,
+    inputSnapshots: { src: snapDotted.id },
+    observedAt: '2026-11-30T02:08:30Z',
+  });
+  assert.equal(dottedBuild.state, 'succeeded');
+  assert.equal(dottedBuild.emittedRows, 0);
+  assert.equal(dottedBuild.quarantinedRows, 1);
+
+  // Regression: wasm_row_transform omitting inputFields records implicit upstream input fields in lineage
+  const fxPipe = await pipelines.register(access, f.model, {
+    name: 'fx-implicit-lineage',
+    version: '1.0.0',
+    targetDatasource: 'UnclassifiedInventory',
+    definition: {
+      primaryInput: 'accounts',
+      inputs: [{ alias: 'accounts', connectionName: 'accounts-src' }],
+      steps: [
+        { id: 'only-a5', kind: 'filter', predicate: { op: 'eq', field: 'id', value: 'A-5' }, dropReason: 'other' },
+        { id: 'fx-step', kind: 'wasm_row_transform', functionName: 'EnrichCustomerRow', outputFields: ['name'] },
+      ],
+      expectations: [],
+    },
+  });
+  const fxBuild = await pipelines.run(access, f.model, {
+    pipelineId: fxPipe.id,
+    inputSnapshots: { accounts: snapAccounts.id },
+    observedAt: '2026-11-30T02:09:00Z',
+  });
+  assert.equal(fxBuild.emittedRows, 1);
+  const fxTrace = await lineage.traceProperty(access, f.model, 'UnclassifiedCustomer', 'name');
+  assert.ok(fxTrace.inputFields.includes(`snapshot:${snapAccounts.id}:col:company`));
 
   // Build-level row_count_bounds abort_build prevents any Indexing submission
   const strictPipeline = await pipelines.register(access, f.model, {
     name: 'crm-strict-min',
     version: '1.0.0',
-    targetDatasource: 'TestInventory',
+    targetDatasource: 'UnclassifiedInventory',
     definition: {
       primaryInput: 'accounts',
       inputs: [{ alias: 'accounts', connectionName: 'accounts-src' }],
       steps: [{ id: 'norm', kind: 'normalize', rules: [{ field: 'company', targetField: 'name', trim: true }] }],
-      expectations: [
-        { name: 'min-100', kind: 'row_count_bounds', minRows: 100, onFailure: 'abort_build' },
-      ],
+      expectations: [{ name: 'min-100', kind: 'row_count_bounds', minRows: 100, onFailure: 'abort_build' }],
     },
   });
   const abortedBuild = await pipelines.run(access, f.model, {
@@ -374,7 +623,7 @@ test('D1 PR-2: multi-step filter/join/deduplicate/split, ambiguous entity quaran
 });
 
 test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runOne actor_owner, and PostgreSQL Owner RLS', async t => {
-  const f = await fixture();
+  const f = await classifiedFixture();
   let roleName: string | undefined;
   let isolatedDb: Database | undefined;
   const workDir = mkdtempSync(join(tmpdir(), 'mdn-d1-org-rls-'));
@@ -399,7 +648,7 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
   await setGrants(f.db, 'alice', [
     ...businessGrants(f.model),
     { resource: f.model.document.id, permission: 'edit_definition' },
-    { resource: resource(f.model.document.id, 'datasource', 'TestInventory'), permission: 'ingest_source' },
+    { resource: resource(f.model.document.id, 'datasource', 'ClassifiedInventory'), permission: 'ingest_source' },
   ]);
   await setGrants(f.db, 'bob', businessGrants(f.model));
   await setGrants(f.db, 'charlie', businessGrants(f.model));
@@ -442,7 +691,7 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
   await isoConns.register(aliceOrg, f.model, {
     name: 'org-crm-csv',
     kind: 'file_csv',
-    datasource: 'TestInventory',
+    datasource: 'ClassifiedInventory',
     config: { path: 'org_crm.csv' },
     classification: { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] },
   });
@@ -453,7 +702,7 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
   const pipe = await isoPipelines.register(aliceOrg, f.model, {
     name: 'org-crm-pipe',
     version: '1.0.0',
-    targetDatasource: 'TestInventory',
+    targetDatasource: 'ClassifiedInventory',
     definition: {
       primaryInput: 'src',
       inputs: [{ alias: 'src', connectionName: 'org-crm-csv' }],
@@ -471,14 +720,13 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
   assert.equal(build.emittedRows, 1);
   assert.equal(build.quarantinedRows, 1);
 
-  // Indexing.runOne() runs with isolatedDb under active PostgreSQL RLS using persisted actor_owner!
   const isoIndexing = new Indexing(isolatedDb);
   assert.equal(await drainIndexing(isoIndexing), 1);
 
-  // Verify object landed in org:crm-org and is readable by Alice under RLS
   const aliceGraph = new Objects(isolatedDb, f.model, aliceOrg);
-  const orgObj = await isolatedDb.withOwner('alice', () => aliceGraph.read({ type: 'TestRecord', id: 'ORG-1' }));
+  const orgObj = await isolatedDb.withOwner('alice', () => aliceGraph.read({ type: 'ClassifiedCustomer', id: 'ORG-1' }));
   assert.equal(orgObj.properties.name, 'Org Alpha');
+  assert.deepEqual(orgObj.properties.dataClassification, { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] });
 
   // Bob (org viewer WITHOUT PII marking) cannot view PII build or quarantined rows
   const bobOrg = (await loadIso('bob')).forOrganization('crm-org');
@@ -490,7 +738,7 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
   const bobMarked = (await loadIso('bob')).forOrganization('crm-org');
   const bobQRows = await isoPipelines.listQuarantined(bobMarked, f.model, build.id);
   assert.equal(bobQRows.length, 1);
-  const bobTrace = await isoLineage.traceObject(bobMarked, f.model, { type: 'TestRecord', id: 'ORG-1' });
+  const bobTrace = await isoLineage.traceObject(bobMarked, f.model, { type: 'ClassifiedCustomer', id: 'ORG-1' });
   assert.equal(bobTrace.records.length, 1);
 
   await assert.rejects(
@@ -498,7 +746,6 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
     /Write access denied/,
   );
 
-  // Outsider Charlie sees 0 rows across all pipeline tables under PostgreSQL RLS
   const rlsDb = isolatedDb;
   for (const tbl of ['pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges']) {
     const q = await rlsDb.withOwner('charlie', () =>
