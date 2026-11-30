@@ -304,3 +304,221 @@ export async function auditHistory(db: Database, archive: string | undefined, co
   }
   return [...archived, ...live].sort((a, b) => Number(BigInt(a.sequence!) - BigInt(b.sequence!)));
 }
+
+export interface DeliveryArtifactRetentionOptions {
+  days: number;
+  now?: Date;
+  owner?: string;
+  dryRun?: boolean;
+  /** Minimum latest builds retained per (owner, ontology, pipeline_id) regardless of age. Defaults to 1. */
+  preserveLatestBuildsPerPipeline?: number;
+}
+
+export interface DeliveryArtifactRetentionResult {
+  dryRun: boolean;
+  cutoff: string;
+  deleted: {
+    pipelineRowOutcomes: number;
+    quarantinedRows: number;
+    lineageEdges: number;
+    pipelineBuilds: number;
+    candidateBundleEvaluations: number;
+  };
+}
+
+/**
+ * Maintenance retention for Foundry 0.10.0 D1/D2 high-volume tables (`pipeline_row_outcomes`, resolved
+ * `quarantined_rows`, `lineage_edges`, `pipeline_builds`, and superseded/stale `candidate_bundle_evaluations`).
+ *
+ * Safety invariants (never deleted regardless of age):
+ * - Open `quarantined_rows` (`state = 'open'`);
+ * - The latest `preserveLatestBuildsPerPipeline` (default 1) builds of every pipeline and all ancestors referenced
+ *   via `parent_build_id` by any kept build;
+ * - Any build referenced by an open or non-expired quarantined row, or by a recent `execution_trace` row;
+ * - The latest evaluation per `(bundle_digest, policy)` for any non-superseded bundle or any bundle referenced by
+ *   `bundle_activation_receipts`;
+ * - `bundle_activation_receipts`, `pipeline_definitions`, `data_connections`, and `solution_installations`.
+ */
+export class DeliveryArtifactRetention {
+  constructor(private readonly db: Database) {}
+
+  async prune(options: DeliveryArtifactRetentionOptions): Promise<DeliveryArtifactRetentionResult> {
+    if (!Number.isInteger(options.days) || options.days < 1) {
+      throw new Error('Delivery artifact retention needs a positive integer number of days');
+    }
+    const preserveLatest = options.preserveLatestBuildsPerPipeline ?? 1;
+    if (!Number.isInteger(preserveLatest) || preserveLatest < 1) {
+      throw new Error('preserveLatestBuildsPerPipeline must be a positive integer');
+    }
+    const now = options.now ?? new Date();
+    const cutoff = new Date(now.getTime() - options.days * 86_400_000);
+    const owner = options.owner ?? null;
+    const dryRun = options.dryRun ?? false;
+    const s = this.db.schema;
+
+    return this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+
+      // 1. Identify builds eligible for pruning: older than cutoff, not in latest N per pipeline,
+      //    not referenced by open/recent quarantined rows, recent execution_trace, or any kept descendant build.
+      const { rows: buildRows } = await this.db.query<{ id: string }>(
+        `WITH RECURSIVE ranked AS (
+           SELECT id, parent_build_id, owner,
+             ROW_NUMBER() OVER (PARTITION BY owner, ontology, pipeline_id ORDER BY started_at DESC, id DESC) AS rn,
+             coalesce(finished_at, started_at) AS completed_at
+           FROM ${s}.pipeline_builds
+           WHERE ($1::text IS NULL OR owner = $1)
+         ),
+         directly_kept AS (
+           SELECT r.id
+           FROM ranked r
+           WHERE r.rn <= $2
+             OR r.completed_at >= $3
+             OR EXISTS (
+               SELECT 1 FROM ${s}.quarantined_rows q
+               WHERE (q.build_id = r.id OR q.replayed_build_id = r.id)
+                 AND (q.state = 'open' OR coalesce(q.resolved_at, q.created_at) >= $3)
+             )
+             OR EXISTS (
+               SELECT 1 FROM ${s}.execution_trace t
+               WHERE t.pipeline_build_id = r.id AND t.occurred_at >= $3
+             )
+         ),
+         build_links AS (
+           SELECT id AS from_id, parent_build_id AS to_id
+           FROM ${s}.pipeline_builds WHERE parent_build_id IS NOT NULL
+           UNION
+           SELECT build_id AS from_id, replayed_build_id AS to_id
+           FROM ${s}.quarantined_rows WHERE replayed_build_id IS NOT NULL
+         ),
+         kept_chain AS (
+           SELECT id FROM directly_kept
+           UNION
+           SELECT bl.to_id
+           FROM build_links bl
+           JOIN kept_chain kc ON kc.id = bl.from_id
+         )
+         SELECT r.id
+         FROM ranked r
+         WHERE NOT EXISTS (SELECT 1 FROM kept_chain kc WHERE kc.id = r.id)`,
+        [owner, preserveLatest, cutoff],
+        client,
+      );
+      const prunableBuildIds = buildRows.map(r => r.id);
+
+      // 2. Count / delete dependent row outcomes for prunable builds first (frees FK to quarantined_rows).
+      const { rows: [outcomeRow] } = await this.db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM ${s}.pipeline_row_outcomes WHERE build_id = ANY($1::uuid[])`,
+        [prunableBuildIds],
+        client,
+      );
+      const pipelineRowOutcomes = outcomeRow?.n ?? 0;
+
+      // 3. Identify resolved & expired quarantined_rows whose referencing outcomes are all being pruned.
+      const { rows: quarantinedRowsToDelete } = await this.db.query<{ id: string }>(
+        `SELECT q.id
+         FROM ${s}.quarantined_rows q
+         WHERE ($1::text IS NULL OR q.owner = $1)
+           AND q.state IN ('replayed', 'dismissed')
+           AND coalesce(q.resolved_at, q.created_at) < $2
+           AND NOT EXISTS (
+             SELECT 1 FROM ${s}.pipeline_row_outcomes o
+             WHERE o.quarantined_row_id = q.id
+               AND NOT (o.build_id = ANY($3::uuid[]))
+           )`,
+        [owner, cutoff, prunableBuildIds],
+        client,
+      );
+      const prunableQuarantinedIds = quarantinedRowsToDelete.map(r => r.id);
+
+      // 4. Count lineage_edges attached to prunable builds.
+      const { rows: [lineageRow] } = await this.db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM ${s}.lineage_edges WHERE build_id = ANY($1::uuid[])`,
+        [prunableBuildIds],
+        client,
+      );
+      const lineageEdges = lineageRow?.n ?? 0;
+
+      // 5. Identify prunable candidate_bundle_evaluations: older than cutoff, never removing the latest
+      //    evaluation per (bundle_digest, policy) of any non-superseded or activated bundle.
+      const { rows: evalRowsToDelete } = await this.db.query<{ id: string }>(
+        `WITH ranked_evals AS (
+           SELECT e.id, e.bundle_digest, e.owner, e.recorded_at, e.expires_at,
+             ROW_NUMBER() OVER (PARTITION BY e.bundle_digest, e.policy ORDER BY e.sequence DESC) AS rn
+           FROM ${s}.candidate_bundle_evaluations e
+           WHERE ($1::text IS NULL OR e.owner = $1)
+         )
+         SELECT re.id
+         FROM ranked_evals re
+         JOIN ${s}.candidate_bundles cb ON cb.bundle_digest = re.bundle_digest
+         WHERE re.recorded_at < $2
+           AND (
+             re.rn > 1
+             OR (
+               cb.state = 'superseded'
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${s}.bundle_activation_receipts r WHERE r.bundle_digest = cb.bundle_digest
+               )
+             )
+           )`,
+        [owner, cutoff],
+        client,
+      );
+      const prunableEvalIds = evalRowsToDelete.map(r => r.id);
+
+      if (!dryRun) {
+        if (prunableBuildIds.length) {
+          await this.db.query(
+            `DELETE FROM ${s}.pipeline_row_outcomes WHERE build_id = ANY($1::uuid[])`,
+            [prunableBuildIds],
+            client,
+          );
+          await this.db.query(
+            `DELETE FROM ${s}.lineage_edges WHERE build_id = ANY($1::uuid[])`,
+            [prunableBuildIds],
+            client,
+          );
+        }
+        if (prunableQuarantinedIds.length) {
+          await this.db.query(
+            `DELETE FROM ${s}.quarantined_rows WHERE id = ANY($1::uuid[])`,
+            [prunableQuarantinedIds],
+            client,
+          );
+        }
+        if (prunableBuildIds.length) {
+          // Clear internal parent pointers among doomed builds before deleting to avoid self-FK ordering failures.
+          await this.db.query(
+            `UPDATE ${s}.pipeline_builds SET parent_build_id = NULL WHERE id = ANY($1::uuid[])`,
+            [prunableBuildIds],
+            client,
+          );
+          await this.db.query(
+            `DELETE FROM ${s}.pipeline_builds WHERE id = ANY($1::uuid[])`,
+            [prunableBuildIds],
+            client,
+          );
+        }
+        if (prunableEvalIds.length) {
+          await this.db.query(
+            `DELETE FROM ${s}.candidate_bundle_evaluations WHERE id = ANY($1::uuid[])`,
+            [prunableEvalIds],
+            client,
+          );
+        }
+      }
+
+      return {
+        dryRun,
+        cutoff: cutoff.toISOString(),
+        deleted: {
+          pipelineRowOutcomes,
+          quarantinedRows: prunableQuarantinedIds.length,
+          lineageEdges,
+          pipelineBuilds: prunableBuildIds.length,
+          candidateBundleEvaluations: prunableEvalIds.length,
+        },
+      };
+    });
+  }
+}
