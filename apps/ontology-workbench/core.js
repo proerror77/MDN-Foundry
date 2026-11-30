@@ -247,6 +247,7 @@ async function applyAction(action, input, scenarioId = state.scenario) {
     input,
     requestId,
     ...(scenarioId ? { scenarioId } : {}),
+    ...(state.organization ? { organization: state.organization } : {}),
   });
   sessionStorage.setItem(solution.actionKey, requestId);
   return result;
@@ -259,7 +260,9 @@ function displayPublication(membership) {
 }
 async function connected() {
   const identity = await request('/identity');
-  const membership = await service('workbench_access');
+  // Validate/refresh saved organization before any org-scoped requests so suspended or removed orgs never block login.
+  await refreshOrganizations();
+  const membership = await service('workbench_access', { _organization: undefined });
   state.membership = membership;
   state.model = membership.role === 'member' ? null
     : await request('/ontology?ontology=' + encodeURIComponent(state.ontology));
@@ -276,7 +279,6 @@ async function connected() {
   $('#account').hidden = false;
   $('#logout').hidden = false;
   displayPublication(membership);
-  await refreshOrganizations();
   state.raw = null;
   await render();
   return identity;
