@@ -1252,7 +1252,13 @@ export class Metadata {
     void runsToAdvance;
   }
 
-  async activate(release: string, bindings: Bindings, access: Access, transaction?: Sql) {
+  async activate(
+    release: string,
+    bindings: Bindings,
+    access: Access,
+    transaction?: Sql,
+    options?: { expectedBundleDigest?: string },
+  ) {
     const model = await this.get(release);
     await access.refresh();
     access.require(model.document.id, 'manage_definition', model.document.id);
@@ -1354,6 +1360,7 @@ export class Metadata {
         bindings,
         current ?? null,
         prepared.projection_fingerprint ?? digest({ projection: model.projection, definition: model.digest }),
+        options?.expectedBundleDigest,
       );
 
       if (inPlace && live) {
