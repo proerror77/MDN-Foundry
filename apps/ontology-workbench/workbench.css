@@ -615,3 +615,10 @@ input { accent-color:var(--accent); }
 .machinery-graph rect.tone-green { fill: #e5f4e8; stroke: #2f7d45; }
 .machinery-graph rect.tone-amber { fill: #fdf1d6; stroke: #a86b00; }
 .machinery-graph rect.tone-red { fill: #fbe3e1; stroke: #b3261e; }
+
+.actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}

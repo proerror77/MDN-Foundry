@@ -3,6 +3,8 @@ const state = {
   token: null,
   identity: null,
   ontology: null,
+  organization: null,
+  organizations: [],
   page: 'objects',
   model: null,
   membership: null,
@@ -194,13 +196,21 @@ async function request(path, input, options = {}) {
   }
   return body;
 }
-const service = (name, input = {}) =>
-  request('/ontology/services/' + name, { ...input, _ontology: state.ontology });
+const service = (name, input = {}) => {
+  const payload = { ...input, _ontology: state.ontology };
+  if (state.organization && !Object.hasOwn(payload, '_organization')) {
+    payload._organization = state.organization;
+  } else if (Object.hasOwn(payload, '_organization') && payload._organization === undefined) {
+    delete payload._organization;
+  }
+  return request('/ontology/services/' + name, payload);
+};
 const query = (input) =>
   request('/ontology/query', {
     ontology: state.ontology,
     query: input,
     ...(state.scenario ? { scenarioId: state.scenario } : {}),
+    ...(state.organization ? { organization: state.organization } : {}),
   });
 // The relationship service rejects more than 100 objects, so related objects page through
 // the authorized Link query. A short page does not end the read; only an empty cursor does.
@@ -221,6 +231,7 @@ async function relatedObjects(object, link, { scenarioId = state.scenario, compl
       ontology: state.ontology,
       query: { type, from: { object, link }, limit: 100, ...(cursor ? { cursor } : {}) },
       ...(scenarioId ? { scenarioId } : {}),
+      ...(state.organization ? { organization: state.organization } : {}),
     });
     items.push(...page.items);
     cursor = page.cursor;
@@ -238,6 +249,7 @@ async function applyAction(action, input, scenarioId = state.scenario) {
     input,
     requestId,
     ...(scenarioId ? { scenarioId } : {}),
+    ...(state.organization ? { organization: state.organization } : {}),
   });
   sessionStorage.setItem(solution.actionKey, requestId);
   return result;
@@ -250,7 +262,9 @@ function displayPublication(membership) {
 }
 async function connected() {
   const identity = await request('/identity');
-  const membership = await service('workbench_access');
+  // Validate/refresh saved organization before any org-scoped requests so suspended or removed orgs never block login.
+  await refreshOrganizations();
+  const membership = await service('workbench_access', { _organization: undefined });
   state.membership = membership;
   state.model = membership.role === 'member' ? null
     : await request('/ontology?ontology=' + encodeURIComponent(state.ontology));
@@ -2505,6 +2519,64 @@ async function renderProcesses(reviewPage = 1) {
     ),
   );
 }
+async function refreshOrganizations() {
+  const scopeSelect = $('#organization-scope');
+  if (!scopeSelect) return;
+  try {
+    const orgs = await service('list_organizations', { _organization: undefined });
+    state.organizations = Array.isArray(orgs) ? orgs : [];
+  } catch {
+    state.organizations = [];
+  }
+  if (state.organization && !state.organizations.some((o) => o.id === state.organization)) {
+    state.organization = null;
+    sessionStorage.removeItem('foundry_workbench_org');
+  }
+  scopeSelect.replaceChildren(
+    element('option', { value: '' }, '个人私有空间'),
+    ...state.organizations.map((org) =>
+      element('option', { value: org.id, selected: org.id === state.organization }, `${org.displayName} (${org.role})`),
+    ),
+  );
+  scopeSelect.value = state.organization ?? '';
+}
+async function setOrganization(orgId) {
+  const next = orgId || null;
+  if (state.organization !== next) {
+    // Close any active scenario session under the previous organization scope before switching.
+    if (state.session) {
+      await service('close_scenario_session', { sessionId: state.session }).catch(() => {});
+    }
+    state.session = null;
+    state.scenario = null;
+    state.selected = null;
+    state.rows = [];
+    state.cursor = undefined;
+  }
+  state.organization = next;
+  if (state.organization) sessionStorage.setItem('foundry_workbench_org', state.organization);
+  else sessionStorage.removeItem('foundry_workbench_org');
+  const scopeSelect = $('#organization-scope');
+  if (scopeSelect) scopeSelect.value = state.organization ?? '';
+}
+async function renderOrganizationsPage() {
+  const { renderOrganizations } = await import('./organizations.js');
+  await renderOrganizations($('#main'), {
+    element, field, button, heading, surface, table, empty, notice, modal, select, service, state, setOrganization, refreshOrganizations,
+  });
+}
+async function renderPipelinesPage() {
+  const { renderPipelines } = await import('./pipelines.js');
+  await renderPipelines($('#main'), {
+    element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
+  });
+}
+async function renderGovernanceBundlesPage() {
+  const { renderGovernanceBundles } = await import('./governance-bundles.js');
+  await renderGovernanceBundles($('#main'), {
+    element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
+  });
+}
 let solution;
 const pages = {
   published: renderPublishedWorkflows,
@@ -2515,6 +2587,9 @@ const pages = {
   graph: renderGraph,
   rules: renderRules,
   processes: renderProcesses,
+  organizations: renderOrganizationsPage,
+  pipelines: renderPipelinesPage,
+  governanceBundles: renderGovernanceBundlesPage,
 };
 async function render() {
   cleanup();
@@ -2543,7 +2618,15 @@ function startWorkbench(options = {}) {
   solution = { tokenKey: 'foundry_workbench_token', actionKey: 'foundry_workbench_action', ...options };
   Object.assign(pages, solution.pages);
   state.ontology = $('#ontology-name').value;
+  state.organization = sessionStorage.getItem('foundry_workbench_org') || null;
   state.token = sessionStorage.getItem(solution.tokenKey);
+  const scopeSelect = $('#organization-scope');
+  if (scopeSelect) {
+    scopeSelect.onchange = async () => {
+      await setOrganization(scopeSelect.value || null);
+      await render();
+    };
+  }
   document
     .querySelectorAll('[data-page]')
     .forEach((button) => (button.onclick = () => navigate(button.dataset.page)));
@@ -2565,7 +2648,9 @@ function startWorkbench(options = {}) {
   $('#logout').onclick = async () => {
     if (state.session) await service('close_scenario_session', { sessionId: state.session }).catch(() => {});
     sessionStorage.removeItem(solution.tokenKey);
+    sessionStorage.removeItem('foundry_workbench_org');
     state.token = null;
+    state.organization = null;
     location.reload();
   };
   $('#reload').onclick = async () => {

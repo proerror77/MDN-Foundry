@@ -396,12 +396,19 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     await access.refresh(undefined, ontologies.length ? ontologies : undefined);
     if (!await access.checkReturnRequirements(requirements)) throw new PermissionDenied('Result permissions changed');
   };
+  const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
   const query = async (p: Principal, raw: unknown, req?: Request) => {
-    requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = queryInput.parse(raw);
+    requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = scopedQueryInput.parse(raw);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
     const scoped = !input.taskId && !input.scenarioId;
-    const model = scoped ? await metadata.active(input.ontology ?? ontologyId) : await modelFor(p, input.taskId, input.scenarioId, undefined, input.ontology);
-    const access = await Access.load(db, p, undefined, [model.document.id]);
+    const requestedOntology = input.ontology ?? ontologyId;
+    let access = await Access.load(db, p, undefined, [requestedOntology]);
+    if (input.organization !== undefined) access = access.forOrganization(input.organization);
+    const model = scoped ? await metadata.active(requestedOntology) : await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
+    if (model.document.id !== requestedOntology) {
+      access = await Access.load(db, p, undefined, [model.document.id]);
+      if (input.organization !== undefined) access = access.forOrganization(input.organization);
+    }
     const result = await new Objects(db, model, access).query(input.query);
     await confirmReadAccess(access);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));

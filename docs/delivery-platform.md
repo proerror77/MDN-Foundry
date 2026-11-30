@@ -1,0 +1,77 @@
+# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.10.0`）
+
+本文档记录 MDN Foundry 自 `0.9.0` 与 `0.10.0` 起新增的共享组织图谱、D1 数据集成与管道、D2 跨层变更治理门禁、D4a 参数化 Solution 封装及配套 SDK / 工作台 / 维护留存契约。
+
+---
+
+## 1. Organizations 与共享对象图谱（`0.9.0`）
+
+- **数据模型**：`organizations`（`id`, `display_name`, `status: active | suspended`）与 `organization_members`（`viewer | editor | admin`），对象与业务表通过 `owner = 'org:<id>'` 共享分区，公共目录使用 `owner = 'shared:public'`。
+- **PostgreSQL 严格 RLS（`packages/runtime/owner-isolation.ts`）**：
+  - 38 张租户数据表启用 `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` + 严格（`AS RESTRICTIVE`）策略 `eigos_owner_isolation`。
+  - 辅助函数 `rls_can_read_scope` / `rls_can_write_scope` 在数据库层校验 `current_setting('eigos.owner')` 及其活跃组织成员角色，阻断跨租户读取与越权写入。
+- **Gateway 与 SDK 作用域切换**：
+  - 所有 `/ontology/services/:operation` 与 MCP `ontology_*` 工具支持可选参数 `_organization`。
+  - `@mdn-foundry/sdk` 提供 `new OntologyClient({ ..., organization })` 与 `client.withOrganization(orgId)`。
+  - 工作台 `apps/ontology-workbench/organizations.js` 提供侧边栏作用域切换器与成员管理面板。
+
+---
+
+## 2. D1 数据连接、不可变快照、管道与自动增量同步
+
+### 2.1 只读数据连接（`packages/runtime/data-connections.ts`）
+支持四类只读外部连接，均受数据源 `ingest_source` 权限、密级标记（`classification`）及 `eigos_owner_isolation` RLS 保护：
+- `file_csv` / `file_parquet`：受限于运维配置的 `allowedInputRoots` 根目录（防路径穿越与符号链接逃逸）。
+- `postgres_readonly`：强制单条只读 `SELECT` / `WITH` 语句（拒绝写关键字与多语句），凭据仅通过 `secretRef` 解析。
+- `http_json`：默认强制 HTTPS、禁止内嵌凭据、禁止重定向（`redirect: 'error'`）、DNS 解析校验阻断环回与私网/元数据 IP（SSRF 防护）、支持 `itemsPath` 嵌套数组路径、NDJSON、字节上限与超时控制，并支持 `watermarkParam` / `watermarkToParam` 增量水位查询。
+
+### 2.2 不可变快照与管道执行（`packages/runtime/pipelines.ts`）
+- `InputSnapshots.capture` 将抓取结果内容寻址落盘（SHA-256 摘要，不可变），记录 schema 探测与水位区间（`watermark_from` / `watermark_to`）。
+- `Pipelines` 支持版本化不可变管道定义（`pipeline_definitions`）、变换步骤、实体解析（`EntityResolution`）与数据质量期望（`Data Expectations`）。
+- 每条输入行在 `pipeline_row_outcomes` 中可守恒追踪（`emitted` / `merged` / `dropped` / `quarantined`）；失败行进入 `quarantined_rows`，支持按行 JSON 修补后选择性重放（`replay_quarantined_rows`），同时在 `lineage_edges` 写入完整属性与对象血缘。
+
+### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
+- `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态。
+- `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(actor)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。可作为可选调度器注入 `apps/worker/worker.ts`。
+
+---
+
+## 3. D2 跨层影响分析、样本 Diff 与 CandidateBundle 激活门禁
+
+- **跨层影响分析（`analyze_change_impact`）**：从上游源字段、管道或 Ontology 属性出发，沿派生属性、接口、函数、操作（Actions）、Agent Profiles、Machinery ProcessLogs、决策策略与自动化规则计算完整影响半径。
+- **样本构建对比（`compare_sample_builds`）**：在固定历史快照上双跑基线与候选管道（无副作用 dry-run），返回新增/删除/变更对象与隔离行差值及 `diffDigest`。
+- **同步激活门禁（`packages/runtime/candidate-bundles.ts`）**：
+  - `bundle_evaluation_policy` 按 Ontology 配置必需策略与可信 `evaluatorKind`（`pipeline_diff` / `agent_eval` / `static_check` / `human_signoff`）。
+  - `Metadata.activate(...)` 在激活前同步校验最新非作废 `CandidateBundle`（或显式 `expectedBundleDigest`）是否满足全部策略，并写入不可篡改的 `bundle_activation_receipts`。
+  - `bundle_activation_receipts` 对低权限 VM 运行时角色保持**只读（仅 `SELECT`）**，与 `releases` / `ontology` 同级保护。
+
+---
+
+## 4. D4a 参数化 Solution 封装与多客户隔离安装
+
+- `packageSolution` 封装不可变 `mdn-solution-package-v1`（含 Ontology 包摘要、参数声明、连接/管道模板、必需门禁策略与视图定义）。
+- `resolveSolutionForCustomer` 验证包摘要并将客户 `mdn-solution-overlay-v1` 确定性解析为客户专属定义与 `solutionConfigDigest`。
+- `SolutionInstaller`（`solution_installations`，受严格 RLS 保护）支持多客户独立 schema 或独立 Organization 作用域的安装、升级准备（`prepare_solution_upgrade`）与 D2 门禁激活（`activate_solution_upgrade`）。
+
+---
+
+## 5. Gateway HTTP / MCP 服务与 `@mdn-foundry/sdk`
+
+| 领域 | Gateway / MCP 服务名（MCP 前缀 `ontology_`） | SDK 方法（`OntologyClient`） |
+| --- | --- | --- |
+| Organizations | `create_organization`, `get_organization`, `list_organizations`, `list_organization_members`, `set_organization_member`, `remove_organization_member`, `set_organization_status` | `createOrganization`, `getOrganization`, `listOrganizations`, `listOrganizationMembers`, `setOrganizationMember`, `removeOrganizationMember`, `setOrganizationStatus`, `withOrganization` |
+| D1 数据与管道 | `register_data_connection`, `list_data_connections`, `probe_data_connection`, `capture_input_snapshot`, `list_input_snapshots`, `preview_input_snapshot`, `register_pipeline`, `get_pipeline`, `list_pipelines`, `preview_pipeline`, `run_pipeline`, `get_pipeline_build`, `list_pipeline_builds`, `list_quarantined_rows`, `replay_quarantined_rows`, `trace_object_lineage`, `trace_property_lineage`, `configure_pipeline_sync_schedule`, `list_pipeline_sync_schedules`, `set_pipeline_sync_schedule_enabled` | 同名驼峰方法（如 `registerDataConnection`, `runPipeline`, `replayQuarantinedRows`, `configurePipelineSyncSchedule`） |
+| D2 变更与门禁 | `get_bundle_policy`, `set_bundle_policy`, `create_candidate_bundle`, `get_candidate_bundle`, `list_candidate_bundles`, `supersede_candidate_bundle`, `record_bundle_evaluation`, `evaluate_bundle_gate`, `analyze_change_impact`, `compare_sample_builds` | 同名驼峰方法（如 `analyzeChangeImpact`, `compareSampleBuilds`, `createCandidateBundle`, `recordBundleEvaluation`） |
+| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations` | `resolveSolutionForCustomer`, `installSolutionPackage`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations` |
+| 跨系统追踪 | `record_trace_correlation`, `execution_trace`（支持 `externalRunId` / `pipelineBuildId`） | `recordTraceCorrelation`, `executionTrace` |
+
+---
+
+## 6. 维护留存清理（`DeliveryArtifactRetention`）
+
+`packages/runtime/log-retention.ts` 中的 `DeliveryArtifactRetention` 面向运维/schema 所有者角色，在单个 `REPEATABLE READ` 事务内清理超过保留期的 D1/D2 高频表，并强制保护：
+1. 所有未解决（`state = 'open'`）的 `quarantined_rows` 及其关联构建；
+2. 每条管道最新 `preserveLatestBuildsPerPipeline`（默认 `1`）次构建，以及所有保留构建沿 `parent_build_id` 与 `quarantined_rows.replayed_build_id` 的传递闭包；
+3. 被保留期内 `execution_trace` 引用的构建；
+4. 非作废或已被 `bundle_activation_receipts` 引用的候选包在每个 `(bundle_digest, policy)` 下的最新评估记录；
+5. 永不删除 `bundle_activation_receipts`、`pipeline_definitions`、`data_connections` 与 `solution_installations`。

@@ -24,11 +24,15 @@
           <button data-page="published">已发布流程</button><button data-page="objects" class="active">对象探索</button
           ><button data-page="model">本体建模</button><button data-page="functionInvocations">函数调用</button><button data-page="scenarios">方案比较</button
           ><button data-page="graph">关系与模拟</button><button data-page="rules">规则与监测</button><button data-page="processes">流程运行</button
+          ><button data-page="organizations">组织与协作</button><button data-page="pipelines">数据管道</button><button data-page="governanceBundles">变更与门禁</button
           ><!-- solution-pages -->
         </nav>
         <div class="sidebar-bottom">
           <label for="ontology-name">本体</label
-          ><input id="ontology-name" value="__INSTALLATION_ONTOLOGY__" autocomplete="off" /><button id="reload">刷新定义</button
+          ><input id="ontology-name" value="__INSTALLATION_ONTOLOGY__" autocomplete="off" />
+          <label for="organization-scope">作用域</label
+          ><select id="organization-scope"><option value="">个人私有空间</option></select>
+          <button id="reload">刷新定义</button
           ><small id="definition-status">连接后加载已授权的定义</small>
         </div>
       </aside>
