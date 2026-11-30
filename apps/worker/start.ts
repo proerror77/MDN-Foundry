@@ -1,21 +1,45 @@
-import type { Installation } from '../../packages/runtime/installation.js';
+import type { Installation, InstalledRuntime } from '../../packages/runtime/installation.js';
 import { checkInstallation, openInstallation } from '../../packages/runtime/open-installation.js';
 import { Tasks } from '../../packages/runtime/tasks.js';
-import { OntologyAgent } from '../../packages/runtime/agent.js';
+import { OntologyAgent, type AgentDriver } from '../../packages/runtime/agent.js';
 import { Worker } from './worker.js';
 import { ScheduledActions, ScheduledActionRunner } from '../../packages/runtime/scheduled-actions.js';
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
+import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
+import type { Database } from '../../packages/runtime/database.js';
+import type { Metadata } from '../../packages/runtime/metadata.js';
+
+export function createWorker(
+  db: Database,
+  metadata: Metadata,
+  capabilities: InstalledRuntime,
+  driver: AgentDriver,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { dataConnections?: DataConnectionOptions },
+): Worker {
+  const tasks = new Tasks(db, metadata);
+  const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
+  const pipelineSync = connOpts
+    ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
+    : undefined;
+  return new Worker(
+    tasks,
+    new OntologyAgent(db, metadata, tasks, capabilities, driver, { sandbox: db.sandboxEnabled }),
+    new ScheduledActions(db, metadata, capabilities.scheduledTerminals),
+    new ScheduledActionRunner(db, metadata, tasks, capabilities.actions),
+    undefined,
+    pipelineSync ? { tickOne: () => pipelineSync.tickOne(metadata) } : undefined,
+  );
+}
 
 export async function startWorker(installation: Installation) {
   const { db, metadata } = openInstallation(installation);
   await assertOwnerIsolation(db);
-  const tasks = new Tasks(db, metadata);
   const capabilities = installation.assemble(db);
   await checkInstallation(installation, metadata, capabilities);
   const driver = installation.driver();
-  const worker = new Worker(tasks, new OntologyAgent(db, metadata, tasks, capabilities, driver, {
-    sandbox: db.sandboxEnabled,
-  }),new ScheduledActions(db,metadata,capabilities.scheduledTerminals),new ScheduledActionRunner(db,metadata,tasks,capabilities.actions));
+  const worker = createWorker(db, metadata, capabilities, driver);
   process.on('SIGTERM', () => { void worker.stop(); });
   process.on('SIGINT', () => { void worker.stop(); });
   try { await worker.run(); } finally { await db.close(); }

@@ -151,6 +151,14 @@ test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving lates
     patches: { [q3.id]: { etaHours: '25' } },
     resolutionNote: 'resolved for trace test',
   });
+  // bSched: old build referenced by a paused pipeline_sync_schedules.last_build_id -> must NOT be pruned (FK safety)
+  const bSched = await pipelines.run(accessA, model, { pipelineId: pipeA.id, inputSnapshots: { raw: snapA.id }, mode: 'full' });
+  const qSched = (await pipelines.listQuarantined(accessA, model, bSched.id))[0]!;
+  await pipelines.replayQuarantined(accessA, model, {
+    quarantinedRowIds: [qSched.id],
+    patches: { [qSched.id]: { etaHours: '26' } },
+    resolutionNote: 'resolved for schedule last_build_id test',
+  });
   const b4 = await pipelines.run(accessA, model, { pipelineId: pipeA.id, inputSnapshots: { raw: snapA.id }, mode: 'full' });
 
   // Owner B: old build (must stay untouched when pruning with owner: ownerA)
@@ -216,6 +224,14 @@ test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving lates
     [ownerA, model.release, model.projection, `req-${randomUUID()}`, b3.id, '2026-05-15T00:00:00Z'],
   );
 
+  // Attach a paused pipeline_sync_schedules row whose last_build_id references bSched -> bSched must NOT be pruned!
+  await f.db.query(
+    `INSERT INTO ${s}.pipeline_sync_schedules
+       (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, last_run_at, last_build_id, created_by)
+     VALUES ($1,$2,$3,$4,300,'incremental',false,$5,$5,$6,$2)`,
+    [randomUUID(), ownerA, model.document.id, pipeA.id, oldTs, bSched.id],
+  );
+
   const retention = new DeliveryArtifactRetention(f.db);
   const now = new Date('2026-06-01T00:00:00Z'); // cutoff = 2026-03-03 (90 days)
 
@@ -248,6 +264,7 @@ test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving lates
   assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b2.id])).rowCount, 1, 'build with open quarantine preserved');
   assert.equal((await f.db.query(`SELECT 1 FROM ${s}.quarantined_rows WHERE build_id=$1 AND state='open'`, [b2.id])).rowCount, 1, 'open quarantined row preserved');
   assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b3.id])).rowCount, 1, 'build referenced by recent trace preserved');
+  assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [bSched.id])).rowCount, 1, 'build referenced by pipeline_sync_schedules.last_build_id preserved');
   assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [b4.id])).rowCount, 1, 'latest pipeline build preserved');
   assert.equal((await f.db.query(`SELECT 1 FROM ${s}.candidate_bundle_evaluations WHERE id=$1`, [evalLatest.evaluation.id])).rowCount, 1, 'latest evaluation on active bundle preserved');
 

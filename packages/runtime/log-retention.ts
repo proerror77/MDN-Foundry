@@ -334,7 +334,8 @@ export interface DeliveryArtifactRetentionResult {
  * - Open `quarantined_rows` (`state = 'open'`);
  * - The latest `preserveLatestBuildsPerPipeline` (default 1) builds of every pipeline and all ancestors referenced
  *   via `parent_build_id` by any kept build;
- * - Any build referenced by an open or non-expired quarantined row, or by a recent `execution_trace` row;
+ * - Any build referenced by an open or non-expired quarantined row, by a recent `execution_trace` row, or by
+ *   `pipeline_sync_schedules.last_build_id`;
  * - The latest evaluation per `(bundle_digest, policy)` for any non-superseded bundle or any bundle referenced by
  *   `bundle_activation_receipts`;
  * - `bundle_activation_receipts`, `pipeline_definitions`, `data_connections`, and `solution_installations`.
@@ -382,6 +383,10 @@ export class DeliveryArtifactRetention {
              OR EXISTS (
                SELECT 1 FROM ${s}.execution_trace t
                WHERE t.pipeline_build_id = r.id AND t.occurred_at >= $3
+             )
+             OR EXISTS (
+               SELECT 1 FROM ${s}.pipeline_sync_schedules ps
+               WHERE ps.last_build_id = r.id
              )
          ),
          build_links AS (

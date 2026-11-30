@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { createHostApp } from '../apps/gateway/host.js';
+import { createWorker } from '../apps/worker/start.js';
 import { Worker } from '../apps/worker/worker.js';
 import { readConfig } from '../packages/core/config.js';
 import type { Principal } from '../packages/core/identity.js';
@@ -626,4 +628,202 @@ test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NO
     await f.db.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
     await f.close();
   }
+});
+
+test('Foundry 0.11.1 hardening: DNS-rebinding connect-time SSRF pinning, redirect rejection, and createWorker PipelineSyncScheduler wiring', async t => {
+  const f = await fixture();
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-0111-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(async () => {
+    rmSync(workDir, { recursive: true, force: true });
+    await f.close();
+  });
+
+  const doc = baseDoc('HardeningOps', '1');
+  await setGrants(f.db, 'publisher', [
+    { resource: 'PlatformFixture', permission: 'manage_definition' },
+    { resource: 'HardeningOps', permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metadata = new Metadata(f.db, 'HardeningOps');
+  const model = await metadata.publish(doc, emptyBindings, f.publisher);
+
+  const owner = 'user:hardening-owner';
+  await setGrants(f.db, owner, [
+    ...businessGrants(model),
+    { resource: 'HardeningOps', permission: 'view_definition' },
+    { resource: 'HardeningOps', permission: 'edit_definition' },
+    { resource: 'HardeningOps', permission: 'manage_definition' },
+    { resource: resource('HardeningOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
+  ]);
+  const access = await Access.load(f.db, {
+    owner,
+    scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+  });
+
+  // 1. DNS rebinding SSRF defense: first lookup during register() returns a public IP,
+  //    then connect-time lookup during capture() rebinds to 127.0.0.1 -> MUST be blocked at socket connect time!
+  let lookupCalls = 0;
+  const rebindingLookup = async () => {
+    lookupCalls++;
+    if (lookupCalls === 1) return [{ address: '93.184.216.34', family: 4 }];
+    if (lookupCalls === 2) return [{ address: '127.0.0.1', family: 4 }];
+    return [{ address: '::ffff:127.0.0.1', family: 6 }];
+  };
+  const strictOpts = {
+    allowedInputRoots: [allowedDir],
+    snapshotStorageRoot: snapshotDir,
+    dnsLookup: rebindingLookup,
+  };
+  const strictConns = new DataConnections(f.db, strictOpts);
+  const strictSnaps = new InputSnapshots(f.db, strictOpts);
+
+  await strictConns.register(access, model, {
+    name: 'rebind-feed',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    config: { url: 'https://rebind.example.test/orders' },
+  });
+  assert.equal(lookupCalls, 1, 'register() performed initial DNS check');
+
+  await assert.rejects(
+    () => strictSnaps.capture(access, model, { connectionName: 'rebind-feed' }),
+    /private or loopback IP address/,
+    'connect-time DNS rebinding to 127.0.0.1 must be rejected',
+  );
+  assert.equal(lookupCalls, 2, 'capture() performed a single connect-time DNS lookup without double resolution');
+
+  await assert.rejects(
+    () => strictConns.probeSchema(access, model, 'rebind-feed'),
+    /private or loopback IP address/,
+    'connect-time DNS rebinding to ::ffff:127.0.0.1 must be rejected',
+  );
+  assert.equal(lookupCalls, 3);
+
+  // 2. Built-in pinned HTTP client must reject 3xx redirects without following them
+  let redirectTargetHit = false;
+  const redirectServer = createServer((req, res) => {
+    if (req.url === '/target') {
+      redirectTargetHit = true;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'ord-r', code: 'REDIRECTED' }]));
+      return;
+    }
+    res.writeHead(302, { location: '/target' });
+    res.end();
+  });
+  redirectServer.listen(0, '127.0.0.1');
+  await once(redirectServer, 'listening');
+  t.after(() => new Promise<void>(resolve => redirectServer.close(() => resolve())));
+  const redirectUrl = `http://127.0.0.1:${(redirectServer.address() as AddressInfo).port}/start`;
+
+  const localOpts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir, allowLocalHttp: true };
+  const localConns = new DataConnections(f.db, localOpts);
+  const localSnaps = new InputSnapshots(f.db, localOpts);
+  await localConns.register(access, model, {
+    name: 'redirect-feed',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    config: { url: redirectUrl },
+  });
+  await assert.rejects(
+    () => localSnaps.capture(access, model, { connectionName: 'redirect-feed' }),
+    /redirects are forbidden/,
+  );
+  assert.equal(redirectTargetHit, false, 'Built-in pinned HTTP client must never follow redirects');
+
+  // 2b. Built-in pinned HTTP client decodes gzip Content-Encoding and enforces maxBytes on decompressed output
+  const gzipServer = createServer((req, res) => {
+    if (req.url === '/bomb') {
+      const huge = JSON.stringify([{ id: 'b1', code: 'A'.repeat(4096) }]);
+      const gz = gzipSync(Buffer.from(huge, 'utf8'));
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+      res.end(gz);
+      return;
+    }
+    const payload = JSON.stringify([{ id: 'ord-gz', code: 'ORD-GZIP', updatedAt: '2026-11-30T09:00:00Z' }]);
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+    res.end(gzipSync(Buffer.from(payload, 'utf8')));
+  });
+  gzipServer.listen(0, '127.0.0.1');
+  await once(gzipServer, 'listening');
+  t.after(() => new Promise<void>(resolve => gzipServer.close(() => resolve())));
+  const gzipPort = (gzipServer.address() as AddressInfo).port;
+
+  await localConns.register(access, model, {
+    name: 'gzip-feed',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    config: { url: `http://127.0.0.1:${gzipPort}/items`, headers: { 'Accept-Encoding': 'gzip' } },
+  });
+  const gzSnap = await localSnaps.capture(access, model, { connectionName: 'gzip-feed' });
+  assert.equal(gzSnap.rowCount, 1);
+  const gzPreview = await localSnaps.previewRows(access, model, { snapshotId: gzSnap.id });
+  assert.equal(gzPreview.rows[0]?.code, 'ORD-GZIP');
+
+  await localConns.register(access, model, {
+    name: 'gzip-bomb',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    config: { url: `http://127.0.0.1:${gzipPort}/bomb`, headers: { 'Accept-Encoding': 'gzip' }, maxBytes: 1024 },
+  });
+  await assert.rejects(
+    () => localSnaps.capture(access, model, { connectionName: 'gzip-bomb' }),
+    /exceeded maxBytes/,
+    'Decompressed gzip payload exceeding maxBytes must be rejected',
+  );
+
+  // 3. Shipped createWorker() factory wires PipelineSyncScheduler from EIGOS_PIPELINE_SNAPSHOT_DIR / EIGOS_PIPELINE_INPUT_ROOTS
+  const csvPath = join(allowedDir, 'worker-orders.csv');
+  writeFileSync(csvPath, 'id,code,updatedAt\nord-w1,ORD-WORKER-1,2026-11-30T08:00:00Z\n', 'utf8');
+  await localConns.register(access, model, {
+    name: 'worker-csv',
+    kind: 'file_csv',
+    datasource: 'OrdersFeed',
+    config: { path: csvPath },
+  });
+  const pipes = new Pipelines(f.db, localOpts);
+  const pipe = await pipes.register(access, model, {
+    name: 'worker-csv-pipe',
+    version: '1.0.0',
+    targetDatasource: 'OrdersFeed',
+    definition: {
+      primaryInput: 'raw',
+      inputs: [{ alias: 'raw', connectionName: 'worker-csv' }],
+      steps: [],
+    },
+  });
+  const scheduler = new PipelineSyncScheduler(f.db, localOpts);
+  await scheduler.configure(access, model, {
+    pipelineId: pipe.id,
+    intervalSeconds: 60,
+    mode: 'full',
+    enabled: true,
+    startImmediately: true,
+  });
+
+  const capabilities = {
+    ...assembleRuntime(f.db, doc.functionTypes, new Map(), new Map()),
+    projectTaskResult: (value: unknown) => value,
+  };
+  const worker = createWorker(
+    f.db,
+    metadata,
+    capabilities,
+    { model: 'test-noop', async run() {} },
+    {
+      EIGOS_PIPELINE_SNAPSHOT_DIR: snapshotDir,
+      EIGOS_PIPELINE_INPUT_ROOTS: allowedDir,
+    },
+  );
+  const didWork = await worker.runOne('scheduled');
+  assert.equal(didWork, true, 'createWorker() must wire PipelineSyncScheduler and execute due schedules');
+
+  const schedulesAfter = await scheduler.list(access, model);
+  assert.equal(schedulesAfter.length, 1);
+  assert.ok(schedulesAfter[0]!.lastBuildId, 'Scheduled sync must record lastBuildId after worker.runOne()');
+  assert.equal(schedulesAfter[0]!.lastError, null);
 });

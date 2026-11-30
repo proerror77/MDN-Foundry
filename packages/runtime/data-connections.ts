@@ -1,8 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { isIP } from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
+import type { Readable } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import pg from 'pg';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
@@ -14,6 +19,7 @@ import {
 } from '../ontology/classification.js';
 import type { PublishedOntology } from './metadata.js';
 import { Access, resource } from './access.js';
+import { ComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database, Sql } from './database.js';
 
 /**
@@ -186,6 +192,10 @@ export interface DataConnectionSecretResolver {
   get(name: string): Promise<string>;
 }
 
+export type DataConnectionDnsLookup = (hostname: string) => Promise<LookupAddress[]>;
+
+const defaultDnsLookup: DataConnectionDnsLookup = hostname => lookup(hostname, { all: true, verbatim: true });
+
 export interface DataConnectionOptions {
   /** Operator-configured root directories permitted for file_csv / file_parquet inputs. */
   allowedInputRoots?: readonly string[];
@@ -195,8 +205,31 @@ export interface DataConnectionOptions {
   secrets?: DataConnectionSecretResolver;
   /** Allow loopback/private IPs and plain HTTP for http_json connections (testing/development only). */
   allowLocalHttp?: boolean;
-  /** Optional custom fetch implementation for http_json connections. */
+  /** Optional custom fetch implementation for http_json connections (bypasses built-in pinned HTTP client). */
   httpFetch?: typeof fetch;
+  /** Optional custom DNS resolver for http_json connect-time SSRF validation (defaults to `dns/promises.lookup`). */
+  dnsLookup?: DataConnectionDnsLookup;
+}
+
+export function configuredDataConnectionOptions(
+  env: NodeJS.ProcessEnv = process.env,
+): DataConnectionOptions | undefined {
+  const snapshotStorageRoot = env.EIGOS_PIPELINE_SNAPSHOT_DIR?.trim();
+  if (!snapshotStorageRoot) return undefined;
+  const allowedInputRoots = env.EIGOS_PIPELINE_INPUT_ROOTS
+    ? env.EIGOS_PIPELINE_INPUT_ROOTS.split(',').map(s => s.trim()).filter(Boolean)
+    : [];
+  const bundle = env.EIGOS_COMPONENT_SOURCE_SECRETS_FILE?.trim();
+  const key = env.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE?.trim();
+  if (Boolean(bundle) !== Boolean(key)) {
+    throw new Error('Configure both EIGOS_COMPONENT_SOURCE_SECRETS_FILE and EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE');
+  }
+  const secrets = bundle && key ? new ComponentSourceSecrets(bundle, key) : undefined;
+  return {
+    snapshotStorageRoot,
+    allowedInputRoots,
+    ...(secrets ? { secrets } : {}),
+  };
 }
 
 const READONLY_FORBIDDEN_SQL = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|CALL|DO|SET|RESET|LOCK|VACUUM|ANALYZE|EXECUTE|PREPARE|DEALLOCATE|LISTEN|NOTIFY|DISCARD)\b/i;
@@ -820,7 +853,7 @@ function isPrivateOrLoopbackIp(address: string): boolean {
 
 const FORBIDDEN_HTTP_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
 
-async function validateHttpJsonUrl(rawUrl: string, allowLocalHttp: boolean): Promise<URL> {
+function validateHttpJsonUrlBase(rawUrl: string, allowLocalHttp: boolean): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'https:' && !(allowLocalHttp && parsed.protocol === 'http:')) {
     throw new InvalidInput('http_json connection URL must use https://');
@@ -829,20 +862,55 @@ async function validateHttpJsonUrl(rawUrl: string, allowLocalHttp: boolean): Pro
     throw new InvalidInput('http_json connection URL must not embed credentials; use secretRef');
   }
   if (!allowLocalHttp) {
-    const host = parsed.hostname.replace(/^\[|\]$/g, '');
-    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '');
+    const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
+    if (normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost') || normalizedHost.endsWith('.local')) {
       throw new InvalidInput('http_json connection cannot target localhost or local domains');
     }
-    if (isIP(host)) {
-      if (isPrivateOrLoopbackIp(host)) {
-        throw new InvalidInput('http_json connection cannot target private or loopback IP addresses');
-      }
-    } else {
-      const records = await lookup(host, { all: true });
-      if (!records.length || records.some(r => isPrivateOrLoopbackIp(r.address))) {
-        throw new InvalidInput('http_json connection host resolved to a private or loopback IP address');
-      }
+    if (isIP(cleanHost) && isPrivateOrLoopbackIp(cleanHost)) {
+      throw new InvalidInput('http_json connection cannot target private or loopback IP addresses');
     }
+  }
+  return parsed;
+}
+
+async function resolveValidatedAddresses(
+  hostname: string,
+  allowLocalHttp: boolean,
+  dnsLookup: DataConnectionDnsLookup,
+): Promise<LookupAddress[]> {
+  const cleanHost = hostname.replace(/^\[|\]$/g, '');
+  if (!allowLocalHttp) {
+    const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
+    if (normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost') || normalizedHost.endsWith('.local')) {
+      throw new InvalidInput('http_json connection cannot target localhost or local domains');
+    }
+  }
+  const ipFamily = isIP(cleanHost);
+  if (ipFamily) {
+    if (!allowLocalHttp && isPrivateOrLoopbackIp(cleanHost)) {
+      throw new InvalidInput('http_json connection cannot target private or loopback IP addresses');
+    }
+    return [{ address: cleanHost, family: ipFamily }];
+  }
+  const records = await dnsLookup(cleanHost);
+  if (!records.length) {
+    throw new InvalidInput('http_json connection host did not resolve to any IP address');
+  }
+  if (!allowLocalHttp && records.some(r => isPrivateOrLoopbackIp(r.address))) {
+    throw new InvalidInput('http_json connection host resolved to a private or loopback IP address');
+  }
+  return records;
+}
+
+async function validateHttpJsonUrl(
+  rawUrl: string,
+  allowLocalHttp: boolean,
+  dnsLookup: DataConnectionDnsLookup = defaultDnsLookup,
+): Promise<URL> {
+  const parsed = validateHttpJsonUrlBase(rawUrl, allowLocalHttp);
+  if (!allowLocalHttp) {
+    await resolveValidatedAddresses(parsed.hostname, allowLocalHttp, dnsLookup);
   }
   return parsed;
 }
@@ -923,40 +991,197 @@ function extractItemsAtPath(payload: unknown, itemsPath?: string): Record<string
   return rows;
 }
 
-async function fetchHttpJsonRows(
+type HttpJsonRawResponse = {
+  body: Buffer;
+  contentType: string;
+};
+
+async function pinnedHttpGet(
+  url: URL,
+  headers: Record<string, string>,
+  options: {
+    timeoutMs: number;
+    maxBytes: number;
+    allowLocalHttp: boolean;
+    dnsLookup: DataConnectionDnsLookup;
+  },
+): Promise<HttpJsonRawResponse> {
+  const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
+  const transport = url.protocol === 'https:' ? https : http;
+  const customLookup: LookupFunction = (hostname, lookupOpts, cb) => {
+    const opts = typeof lookupOpts === 'number' ? { family: lookupOpts } : lookupOpts;
+    resolveValidatedAddresses(hostname, options.allowLocalHttp, options.dnsLookup).then(records => {
+      const filtered = opts.family && opts.family !== 0
+        ? records.filter(r => r.family === opts.family)
+        : records;
+      if (!filtered.length) {
+        cb(new InvalidInput('http_json connection host did not resolve to a compatible IP address') as NodeJS.ErrnoException, '', 4);
+        return;
+      }
+      if (opts.all) {
+        (cb as (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void)(null, filtered);
+      } else {
+        cb(null, filtered[0]!.address, filtered[0]!.family);
+      }
+    }, err => {
+      cb(err as NodeJS.ErrnoException, '', 4);
+    });
+  };
+
+  return new Promise<HttpJsonRawResponse>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (err?: unknown, result?: HttpJsonRawResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err !== undefined) rejectPromise(err);
+      else resolvePromise(result!);
+    };
+
+    const reqOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: cleanHost,
+      port: url.port ? Number(url.port) : undefined,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers,
+      agent: false,
+      lookup: customLookup,
+      ...(url.protocol === 'https:'
+        ? {
+            rejectUnauthorized: true,
+            ...(isIP(cleanHost) ? {} : { servername: cleanHost }),
+          }
+        : {}),
+    };
+
+    const req = transport.request(reqOptions, res => {
+      const statusCode = res.statusCode ?? 0;
+      if (statusCode >= 300 && statusCode < 400) {
+        finish(new Conflict('http_json upstream redirects are forbidden'));
+        res.destroy();
+        req.destroy();
+        return;
+      }
+      if (statusCode < 200 || statusCode >= 300) {
+        finish(new Conflict(`http_json upstream returned HTTP ${statusCode}`));
+        res.destroy();
+        req.destroy();
+        return;
+      }
+      const rawEncoding = res.headers['content-encoding'];
+      const encodings = (Array.isArray(rawEncoding) ? rawEncoding.join(',') : (rawEncoding ?? ''))
+        .split(',')
+        .map(v => v.trim().toLowerCase())
+        .filter(v => v.length > 0 && v !== 'identity');
+      if (encodings.length > 3) {
+        finish(new Conflict('http_json response has too many Content-Encoding layers'));
+        res.destroy();
+        req.destroy();
+        return;
+      }
+
+      const activeStreams: Readable[] = [res];
+      const destroyAll = () => {
+        for (const stream of activeStreams) {
+          if (!stream.destroyed) stream.destroy();
+        }
+        if (!req.destroyed) req.destroy();
+      };
+
+      let outputStream: Readable = res;
+      for (const enc of [...encodings].reverse()) {
+        let decoder: Readable & NodeJS.WritableStream;
+        if (enc === 'gzip' || enc === 'x-gzip') {
+          decoder = createGunzip();
+        } else if (enc === 'deflate') {
+          decoder = createInflate();
+        } else if (enc === 'br') {
+          decoder = createBrotliDecompress();
+        } else {
+          finish(new Conflict(`Unsupported http_json Content-Encoding "${enc}"`));
+          destroyAll();
+          return;
+        }
+        activeStreams.push(decoder);
+        decoder.on('error', err => {
+          finish(new Conflict(`Failed to decompress http_json response: ${err.message}`));
+          destroyAll();
+        });
+        outputStream = outputStream.pipe(decoder);
+      }
+
+      let wireTotal = 0;
+      if (encodings.length > 0) {
+        res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          wireTotal += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+          if (wireTotal > options.maxBytes) {
+            finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+            destroyAll();
+          }
+        });
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      outputStream.on('data', (chunk: Buffer | string) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > options.maxBytes) {
+          finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+          destroyAll();
+          return;
+        }
+        chunks.push(buf);
+      });
+      outputStream.on('end', () => {
+        if (!res.complete) {
+          finish(new Conflict('http_json upstream terminated response prematurely'));
+          return;
+        }
+        const rawCt = res.headers['content-type'];
+        const contentType = Array.isArray(rawCt) ? rawCt.join(', ') : (rawCt ?? '');
+        finish(undefined, { body: Buffer.concat(chunks), contentType });
+      });
+      res.on('aborted', () => {
+        finish(new Conflict('http_json upstream aborted response'));
+        destroyAll();
+      });
+      res.on('error', err => {
+        finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream error: ${err.message}`));
+        destroyAll();
+      });
+    });
+
+    const timer = setTimeout(() => {
+      const err = new Conflict(`http_json upstream timed out after ${options.timeoutMs}ms`);
+      finish(err);
+      req.destroy(err);
+    }, options.timeoutMs);
+    timer.unref();
+
+    req.on('error', err => {
+      finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream request failed: ${err.message}`));
+    });
+    req.end();
+  });
+}
+
+async function fetchWithCustomClient(
+  url: URL,
+  headers: Record<string, string>,
   config: z.output<typeof httpJsonConfigSchema>,
-  secretRef: string | null,
-  secrets: DataConnectionSecretResolver | undefined,
-  options: { allowLocalHttp: boolean; httpFetch: typeof fetch; watermarkFrom?: string | null; watermarkTo?: string | null; maxRows?: number },
-): Promise<{ rows: Record<string, unknown>[]; schema: ProbedSchema }> {
-  const url = await validateHttpJsonUrl(config.url, options.allowLocalHttp);
-  if (config.watermarkParam && options.watermarkFrom) {
-    url.searchParams.set(config.watermarkParam, options.watermarkFrom);
-  }
-  if (config.watermarkToParam && options.watermarkTo) {
-    url.searchParams.set(config.watermarkToParam, options.watermarkTo);
-  }
-  const headers: Record<string, string> = { Accept: 'application/json, application/x-ndjson' };
-  for (const [key, value] of Object.entries(config.headers ?? {})) {
-    if (FORBIDDEN_HTTP_HEADERS.has(key.toLowerCase())) {
-      throw new InvalidInput(`Header "${key}" is forbidden on http_json connections`);
-    }
-    headers[key] = value;
-  }
-  if (secretRef) {
-    if (!secrets) {
-      throw new Conflict('Data connection secret resolver is not configured for http_json secretRef');
-    }
-    const secret = await secrets.get(secretRef);
-    headers[config.authHeader] = `${config.authPrefix}${secret}`;
-  }
+  httpFetch: typeof fetch,
+): Promise<HttpJsonRawResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   timer.unref();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let completed = false;
   try {
-    const response = await options.httpFetch(url.toString(), {
+    const response = await httpFetch(url.toString(), {
       method: 'GET',
       headers,
       redirect: 'error',
@@ -990,30 +1215,10 @@ async function fetchHttpJsonRows(
       chunks.push(buf);
     }
     completed = true;
-    const rawText = Buffer.concat(chunks).toString('utf8').trim();
-    if (!rawText) return { rows: [], schema: { format: 'json', columns: [] } };
-    let rows: Record<string, unknown>[];
-    const contentType = response.headers.get('content-type') ?? '';
-    if (!config.itemsPath && (contentType.includes('ndjson') || (!rawText.startsWith('[') && !rawText.startsWith('{')) || (rawText.startsWith('{') && rawText.includes('\n')))) {
-      try {
-        const parsed = JSON.parse(rawText);
-        rows = extractItemsAtPath(parsed, config.itemsPath);
-      } catch {
-        rows = rawText.split(/\r?\n/).filter(Boolean).map(line => {
-          const item = JSON.parse(line);
-          if (!item || typeof item !== 'object' || Array.isArray(item)) {
-            throw new Conflict('http_json NDJSON lines must be JSON objects');
-          }
-          return item as Record<string, unknown>;
-        });
-      }
-    } else {
-      rows = extractItemsAtPath(JSON.parse(rawText), config.itemsPath);
-    }
-    if (options.maxRows !== undefined && rows.length > options.maxRows) {
-      throw new Conflict(`Snapshot exceeds maxRows limit (${options.maxRows})`);
-    }
-    return { rows, schema: probeJsonRows(rows) };
+    return {
+      body: Buffer.concat(chunks),
+      contentType: response.headers.get('content-type') ?? '',
+    };
   } finally {
     clearTimeout(timer);
     if (!completed) {
@@ -1021,6 +1226,78 @@ async function fetchHttpJsonRows(
       await reader?.cancel().catch(() => {});
     }
   }
+}
+
+async function fetchHttpJsonRows(
+  config: z.output<typeof httpJsonConfigSchema>,
+  secretRef: string | null,
+  secrets: DataConnectionSecretResolver | undefined,
+  options: {
+    allowLocalHttp: boolean;
+    httpFetch?: typeof fetch;
+    dnsLookup?: DataConnectionDnsLookup;
+    watermarkFrom?: string | null;
+    watermarkTo?: string | null;
+    maxRows?: number;
+  },
+): Promise<{ rows: Record<string, unknown>[]; schema: ProbedSchema }> {
+  const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+  // When using the default pinned client, DNS validation executes directly inside the connect-time socket lookup
+  // so there is no second resolution vulnerable to DNS rebinding. Custom fetch implementations still run preflight.
+  const url = options.httpFetch
+    ? await validateHttpJsonUrl(config.url, options.allowLocalHttp, dnsLookup)
+    : validateHttpJsonUrlBase(config.url, options.allowLocalHttp);
+  if (config.watermarkParam && options.watermarkFrom) {
+    url.searchParams.set(config.watermarkParam, options.watermarkFrom);
+  }
+  if (config.watermarkToParam && options.watermarkTo) {
+    url.searchParams.set(config.watermarkToParam, options.watermarkTo);
+  }
+  const headers: Record<string, string> = { Accept: 'application/json, application/x-ndjson' };
+  for (const [key, value] of Object.entries(config.headers ?? {})) {
+    if (FORBIDDEN_HTTP_HEADERS.has(key.toLowerCase())) {
+      throw new InvalidInput(`Header "${key}" is forbidden on http_json connections`);
+    }
+    headers[key] = value;
+  }
+  if (secretRef) {
+    if (!secrets) {
+      throw new Conflict('Data connection secret resolver is not configured for http_json secretRef');
+    }
+    const secret = await secrets.get(secretRef);
+    headers[config.authHeader] = `${config.authPrefix}${secret}`;
+  }
+  const { body, contentType } = options.httpFetch
+    ? await fetchWithCustomClient(url, headers, config, options.httpFetch)
+    : await pinnedHttpGet(url, headers, {
+        timeoutMs: config.timeoutMs,
+        maxBytes: config.maxBytes,
+        allowLocalHttp: options.allowLocalHttp,
+        dnsLookup,
+      });
+  const rawText = body.toString('utf8').trim();
+  if (!rawText) return { rows: [], schema: { format: 'json', columns: [] } };
+  let rows: Record<string, unknown>[];
+  if (!config.itemsPath && (contentType.includes('ndjson') || (!rawText.startsWith('[') && !rawText.startsWith('{')) || (rawText.startsWith('{') && rawText.includes('\n')))) {
+    try {
+      const parsed = JSON.parse(rawText);
+      rows = extractItemsAtPath(parsed, config.itemsPath);
+    } catch {
+      rows = rawText.split(/\r?\n/).filter(Boolean).map(line => {
+        const item = JSON.parse(line);
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Conflict('http_json NDJSON lines must be JSON objects');
+        }
+        return item as Record<string, unknown>;
+      });
+    }
+  } else {
+    rows = extractItemsAtPath(JSON.parse(rawText), config.itemsPath);
+  }
+  if (options.maxRows !== undefined && rows.length > options.maxRows) {
+    throw new Conflict(`Snapshot exceeds maxRows limit (${options.maxRows})`);
+  }
+  return { rows, schema: probeJsonRows(rows) };
 }
 
 export async function initializeDataConnections(db: Database): Promise<void> {
@@ -1130,16 +1407,18 @@ export class DataConnections {
   private readonly allowedInputRoots: readonly string[];
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowLocalHttp: boolean;
-  private readonly httpFetch: typeof fetch;
+  private readonly httpFetch?: typeof fetch;
+  private readonly dnsLookup?: DataConnectionDnsLookup;
 
   constructor(
     private readonly db: Database,
-    options: Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowLocalHttp' | 'httpFetch'> = {},
+    options: Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowLocalHttp' | 'httpFetch' | 'dnsLookup'> = {},
   ) {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.secrets = options.secrets;
     this.allowLocalHttp = options.allowLocalHttp ?? false;
-    this.httpFetch = options.httpFetch ?? globalThis.fetch;
+    this.httpFetch = options.httpFetch;
+    this.dnsLookup = options.dnsLookup;
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<DataConnectionRecord> {
@@ -1160,7 +1439,7 @@ export class DataConnections {
       await resolveContainedFile(input.config.path, this.allowedInputRoots);
     }
     if (input.kind === 'http_json') {
-      await validateHttpJsonUrl(input.config.url, this.allowLocalHttp);
+      await validateHttpJsonUrl(input.config.url, this.allowLocalHttp, this.dnsLookup);
       for (const key of Object.keys(input.config.headers ?? {})) {
         if (FORBIDDEN_HTTP_HEADERS.has(key.toLowerCase())) {
           throw new InvalidInput(`Header "${key}" is forbidden on http_json connections`);
@@ -1275,6 +1554,7 @@ export class DataConnections {
       const { rows, schema } = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
         allowLocalHttp: this.allowLocalHttp,
         httpFetch: this.httpFetch,
+        dnsLookup: this.dnsLookup,
       });
       return { connection, schema, rowCount: rows.length };
     }
@@ -1311,7 +1591,8 @@ export class InputSnapshots {
   private readonly snapshotStorageRoot: string;
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowLocalHttp: boolean;
-  private readonly httpFetch: typeof fetch;
+  private readonly httpFetch?: typeof fetch;
+  private readonly dnsLookup?: DataConnectionDnsLookup;
 
   constructor(private readonly db: Database, options: DataConnectionOptions) {
     if (!options.snapshotStorageRoot || !isAbsolute(options.snapshotStorageRoot)) {
@@ -1321,7 +1602,8 @@ export class InputSnapshots {
     this.snapshotStorageRoot = resolve(options.snapshotStorageRoot);
     this.secrets = options.secrets;
     this.allowLocalHttp = options.allowLocalHttp ?? false;
-    this.httpFetch = options.httpFetch ?? globalThis.fetch;
+    this.httpFetch = options.httpFetch;
+    this.dnsLookup = options.dnsLookup;
     this.connections = new DataConnections(db, options);
   }
 
@@ -1431,6 +1713,7 @@ export class InputSnapshots {
       const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
         allowLocalHttp: this.allowLocalHttp,
         httpFetch: this.httpFetch,
+        dnsLookup: this.dnsLookup,
         watermarkFrom,
         watermarkTo,
         maxRows: input.maxRows,
