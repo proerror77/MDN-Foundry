@@ -1227,12 +1227,11 @@ export class InputSnapshots {
     return visible;
   }
 
-  async previewRows(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
+  async readAllRows(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql): Promise<{
     snapshot: InputSnapshotRecord;
-    rows: Record<string, unknown>[];
+    rows: { rowLocator: string; data: Record<string, unknown> }[];
   }> {
-    const input = previewInputSnapshotSchema.parse(raw);
-    const snapshot = await this.get(access, model, input.snapshotId, client);
+    const snapshot = await this.get(access, model, snapshotId, client);
     const metaRow = await this.db.withOwner(access.actorOwner, async () => {
       const result = await this.db.query(
         `SELECT capture_options FROM ${this.db.schema}.input_snapshots WHERE id=$1`,
@@ -1244,15 +1243,33 @@ export class InputSnapshots {
     if (!metaRow) throw new NotFound('Input snapshot not found');
     const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
     if (opts.storageFormat === 'parquet') {
-      throw new Conflict('Row-level preview for Parquet snapshots requires the DataFusion pipeline executor (D1 PR-2)');
+      throw new Conflict('Row-level reading for Parquet snapshots requires the DataFusion pipeline executor');
     }
     const content = await readFile(snapshot.storageUri, opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
     if (opts.storageFormat === 'csv') {
       const { rows } = probeCsvContent(content, opts.delimiter, opts.hasHeader);
-      return { snapshot, rows: rows.slice(0, input.limit) };
+      const lineOffset = opts.hasHeader ? 2 : 1;
+      return {
+        snapshot,
+        rows: rows.map((data, idx) => ({ rowLocator: `csv:line=${idx + lineOffset}`, data })),
+      };
     }
-    const lines = content.split('\n').filter(Boolean).slice(0, input.limit);
-    const rows = lines.map(line => JSON.parse(line) as Record<string, unknown>);
-    return { snapshot, rows };
+    const lines = content.split('\n').filter(Boolean);
+    return {
+      snapshot,
+      rows: lines.map((line, idx) => ({
+        rowLocator: `ndjson:line=${idx + 1}`,
+        data: JSON.parse(line) as Record<string, unknown>,
+      })),
+    };
+  }
+
+  async previewRows(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
+    snapshot: InputSnapshotRecord;
+    rows: Record<string, unknown>[];
+  }> {
+    const input = previewInputSnapshotSchema.parse(raw);
+    const { snapshot, rows } = await this.readAllRows(access, model, input.snapshotId, client);
+    return { snapshot, rows: rows.slice(0, input.limit).map(item => item.data) };
   }
 }

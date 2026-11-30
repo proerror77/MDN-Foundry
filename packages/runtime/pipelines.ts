@@ -1,0 +1,1927 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import {
+  classificationSchema,
+  combineClassification,
+  type Classification,
+} from '../ontology/classification.js';
+import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
+import { Access, resource } from './access.js';
+import type { Database, Sql } from './database.js';
+import { InputSnapshots, type DataConnectionOptions, type InputSnapshotRecord } from './data-connections.js';
+import type { Functions } from './functions.js';
+import { Indexing } from './indexing.js';
+import type { PublishedOntology } from './metadata.js';
+import { Objects } from './objects.js';
+
+/**
+ * Palantir Pipeline Builder + Data Expectations + Lineage aligned runtime (D1 PR-2 & PR-3).
+ *
+ * References:
+ * - Pipeline Builder Overview: https://www.palantir.com/docs/foundry/pipeline-builder/overview
+ * - Data Expectations Overview: https://www.palantir.com/docs/foundry/data-expectations/overview
+ * - Organizations and Spaces: https://www.palantir.com/docs/foundry/security/orgs-and-spaces
+ *
+ * Invariants:
+ * 1. Row-level quarantine (`quarantined_rows`) happens strictly BEFORE `Indexing.submitNext` so malformed rows
+ *    never block the ordered Indexing stream.
+ * 2. Every primary input row produces exactly one outcome in { emitted, merged, dropped, quarantined }:
+ *      `inputRows === emittedRows + mergedRows + droppedRows + quarantinedRows`.
+ * 3. Confirmed identity merges read `entity_bindings` (EntityResolution); ambiguous unbound matches quarantine
+ *    explicitly instead of silently merging.
+ * 4. Multi-input joins monotonically combine `Classification` upper bounds (sensitivity + compartments union).
+ */
+
+const pipelineNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
+const semverSchema = z.string().regex(/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/);
+const stepIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+const fieldNameSchema = z.string().min(1).max(128);
+const aliasSchema = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/);
+
+const scalarValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+
+export const rowPredicateSchema = z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('eq'), field: fieldNameSchema, value: scalarValueSchema }),
+  z.strictObject({ op: z.literal('neq'), field: fieldNameSchema, value: scalarValueSchema }),
+  z.strictObject({ op: z.literal('gt'), field: fieldNameSchema, value: z.union([z.number(), z.string()]) }),
+  z.strictObject({ op: z.literal('gte'), field: fieldNameSchema, value: z.union([z.number(), z.string()]) }),
+  z.strictObject({ op: z.literal('lt'), field: fieldNameSchema, value: z.union([z.number(), z.string()]) }),
+  z.strictObject({ op: z.literal('lte'), field: fieldNameSchema, value: z.union([z.number(), z.string()]) }),
+  z.strictObject({ op: z.literal('in'), field: fieldNameSchema, values: z.array(scalarValueSchema).min(1).max(200) }),
+  z.strictObject({ op: z.literal('not_null'), field: fieldNameSchema }),
+  z.strictObject({ op: z.literal('is_null'), field: fieldNameSchema }),
+  z.strictObject({ op: z.literal('regex'), field: fieldNameSchema, pattern: z.string().min(1).max(256) }),
+]);
+export type RowPredicate = z.infer<typeof rowPredicateSchema>;
+
+const normalizeRuleSchema = z.strictObject({
+  field: fieldNameSchema,
+  targetField: fieldNameSchema.optional(),
+  trim: z.boolean().optional(),
+  lowercase: z.boolean().optional(),
+  uppercase: z.boolean().optional(),
+  unicodeNfc: z.boolean().optional(),
+  parseNumber: z.boolean().optional(),
+  parseBoolean: z.boolean().optional(),
+  mapValues: z.record(z.string(), scalarValueSchema).optional(),
+});
+
+export const pipelineStepSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('filter'),
+    predicate: rowPredicateSchema,
+    dropReason: z.string().min(1).max(200).default('filtered_out'),
+  }),
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('normalize'),
+    rules: z.array(normalizeRuleSchema).min(1).max(100),
+  }),
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('join'),
+    rightInput: aliasSchema,
+    leftKey: fieldNameSchema,
+    rightKey: fieldNameSchema,
+    joinType: z.enum(['left', 'inner']).default('left'),
+    selectRight: z.record(fieldNameSchema, fieldNameSchema),
+    dropReason: z.string().min(1).max(200).default('join_unmatched'),
+  }),
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('deduplicate'),
+    keys: z.array(fieldNameSchema).min(1).max(10),
+    orderBy: z.strictObject({
+      field: fieldNameSchema,
+      direction: z.enum(['asc', 'desc']).default('desc'),
+    }).optional(),
+    onDuplicate: z.enum(['merge_into_winner', 'drop']).default('merge_into_winner'),
+    reason: z.string().min(1).max(200).default('batch_deduplicated'),
+  }),
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('split'),
+    predicate: rowPredicateSchema,
+    onFalse: z.enum(['drop', 'quarantine']),
+    reasonCode: z.string().min(1).max(80).default('split_rejected'),
+    reasonDetail: z.string().min(1).max(300).default('Row did not match split condition'),
+  }),
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('wasm_row_transform'),
+    functionName: z.string().min(1).max(120),
+    inputFields: z.array(fieldNameSchema).min(1).max(50).optional(),
+    outputFields: z.array(fieldNameSchema).min(1).max(50),
+  }),
+]);
+export type PipelineStep = z.infer<typeof pipelineStepSchema>;
+
+export const dataExpectationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('primary_key'),
+    field: fieldNameSchema,
+    onFailure: z.enum(['quarantine_row', 'abort_build']).default('quarantine_row'),
+  }),
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('not_null'),
+    field: fieldNameSchema,
+    onFailure: z.enum(['quarantine_row', 'abort_build']).default('quarantine_row'),
+  }),
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('enum_in'),
+    field: fieldNameSchema,
+    values: z.array(scalarValueSchema).min(1).max(200),
+    onFailure: z.enum(['quarantine_row', 'abort_build']).default('quarantine_row'),
+  }),
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('regex'),
+    field: fieldNameSchema,
+    pattern: z.string().min(1).max(256),
+    onFailure: z.enum(['quarantine_row', 'abort_build']).default('quarantine_row'),
+  }),
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('range'),
+    field: fieldNameSchema,
+    min: z.number().optional(),
+    max: z.number().optional(),
+    onFailure: z.enum(['quarantine_row', 'abort_build']).default('quarantine_row'),
+  }),
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('row_expression'),
+    predicate: rowPredicateSchema,
+    onFailure: z.enum(['quarantine_row', 'abort_build']).default('quarantine_row'),
+  }),
+  z.strictObject({
+    name: z.string().min(1).max(100),
+    kind: z.literal('row_count_bounds'),
+    minRows: z.number().int().min(0).optional(),
+    maxRows: z.number().int().min(0).optional(),
+    maxQuarantineRatio: z.number().min(0).max(1).optional(),
+    onFailure: z.literal('abort_build').default('abort_build'),
+  }),
+]);
+export type DataExpectation = z.infer<typeof dataExpectationSchema>;
+
+export const pipelineEntityResolutionSchema = z.strictObject({
+  externalIdField: fieldNameSchema,
+  primaryKeyField: fieldNameSchema,
+  quarantineAmbiguousOnField: fieldNameSchema.optional(),
+});
+
+export const pipelineDefinitionBodySchema = z.strictObject({
+  primaryInput: aliasSchema,
+  inputs: z.array(z.strictObject({
+    alias: aliasSchema,
+    connectionName: z.string().min(1).max(80),
+  })).min(1).max(16),
+  steps: z.array(pipelineStepSchema).max(64).default([]),
+  entityResolution: pipelineEntityResolutionSchema.optional(),
+  expectations: z.array(dataExpectationSchema).max(64).default([]),
+});
+export type PipelineDefinitionBody = z.infer<typeof pipelineDefinitionBodySchema>;
+
+export const registerPipelineSchema = z.strictObject({
+  name: pipelineNameSchema,
+  version: semverSchema,
+  targetDatasource: z.string().min(1).max(80),
+  definition: pipelineDefinitionBodySchema,
+});
+
+export const runPipelineSchema = z.strictObject({
+  pipelineId: z.uuid(),
+  inputSnapshots: z.record(aliasSchema, z.uuid()),
+  mode: z.enum(['full', 'incremental']).default('full'),
+  observedAt: z.iso.datetime({ offset: true }).optional(),
+  stream: z.string().min(1).max(128).optional(),
+});
+
+export const previewPipelineSchema = z.strictObject({
+  pipelineId: z.uuid(),
+  inputSnapshots: z.record(aliasSchema, z.uuid()),
+  sampleLimit: z.number().int().min(1).max(200).default(20),
+});
+
+export const replayQuarantinedSchema = z.strictObject({
+  quarantinedRowIds: z.array(z.uuid()).min(1).max(1000),
+  patches: z.record(z.uuid(), z.record(z.string(), z.unknown())).default({}),
+  pipelineId: z.uuid().optional(),
+  observedAt: z.iso.datetime({ offset: true }).optional(),
+  resolutionNote: z.string().max(500).optional(),
+});
+
+export interface PipelineDefinitionRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  name: string;
+  version: string;
+  definitionDigest: string;
+  definition: PipelineDefinitionBody;
+  targetDatasource: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ExpectationResult {
+  name: string;
+  kind: DataExpectation['kind'];
+  passed: boolean;
+  failedCount: number;
+  onFailure: 'quarantine_row' | 'abort_build';
+  detail?: string;
+}
+
+export interface PipelineBuildRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  release: string;
+  pipelineId: string;
+  inputSnapshotIds: string[];
+  parentBuildId: string | null;
+  mode: 'full' | 'incremental' | 'replay_quarantined';
+  state: 'running' | 'succeeded' | 'aborted' | 'failed';
+  inputRows: number;
+  droppedRows: number;
+  mergedRows: number;
+  quarantinedRows: number;
+  emittedRows: number;
+  expectationReport: ExpectationResult[];
+  indexTxIds: string[];
+  outputClassification: Classification;
+  startedBy: string;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface QuarantinedRowRecord {
+  id: string;
+  buildId: string;
+  owner: string;
+  ontology: string;
+  datasource: string;
+  inputSnapshotId: string;
+  rowLocator: string;
+  rawRow: Record<string, unknown>;
+  reasonCode: string;
+  reasonDetail: string;
+  classification: Classification;
+  state: 'open' | 'replayed' | 'dismissed';
+  replayedBuildId: string | null;
+  resolutionNote: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface RowOutcomeRecord {
+  id: string;
+  buildId: string;
+  inputSnapshotId: string;
+  rowLocator: string;
+  outcome: 'emitted' | 'merged' | 'dropped' | 'quarantined';
+  objectType: string | null;
+  objectId: string | null;
+  indexTxId: string | null;
+  quarantinedRowId: string | null;
+  entityBindingRevision: number | null;
+  detail: string | null;
+  createdAt: string;
+}
+
+export interface LineageEdgeRecord {
+  id: string;
+  buildId: string;
+  sourceKind: 'input_field' | 'pipeline_step' | 'output_field';
+  sourceRef: string;
+  targetKind: 'pipeline_step' | 'output_field' | 'ontology_property';
+  targetRef: string;
+  transformVersion: string;
+}
+
+export async function initializePipelines(db: Database): Promise<void> {
+  const s = db.schema;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS ${s}.pipeline_definitions (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      name text NOT NULL,
+      version text NOT NULL,
+      definition_digest text NOT NULL,
+      definition jsonb NOT NULL,
+      target_datasource text NOT NULL,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (owner, ontology, name, version)
+    );
+    CREATE TABLE IF NOT EXISTS ${s}.pipeline_builds (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      release text NOT NULL REFERENCES ${s}.releases(digest),
+      pipeline_id uuid NOT NULL REFERENCES ${s}.pipeline_definitions(id),
+      input_snapshot_ids uuid[] NOT NULL,
+      parent_build_id uuid REFERENCES ${s}.pipeline_builds(id),
+      mode text NOT NULL CHECK (mode IN ('full', 'incremental', 'replay_quarantined')),
+      state text NOT NULL CHECK (state IN ('running', 'succeeded', 'aborted', 'failed')),
+      input_rows bigint NOT NULL DEFAULT 0,
+      dropped_rows bigint NOT NULL DEFAULT 0,
+      merged_rows bigint NOT NULL DEFAULT 0,
+      quarantined_rows bigint NOT NULL DEFAULT 0,
+      emitted_rows bigint NOT NULL DEFAULT 0,
+      expectation_report jsonb NOT NULL,
+      index_tx_ids uuid[] NOT NULL DEFAULT '{}',
+      output_classification jsonb NOT NULL,
+      started_by text NOT NULL,
+      started_at timestamptz NOT NULL DEFAULT now(),
+      finished_at timestamptz
+    );
+    CREATE INDEX IF NOT EXISTS pipeline_builds_lookup
+      ON ${s}.pipeline_builds (owner, ontology, pipeline_id, started_at DESC);
+    CREATE TABLE IF NOT EXISTS ${s}.quarantined_rows (
+      id uuid PRIMARY KEY,
+      build_id uuid NOT NULL REFERENCES ${s}.pipeline_builds(id) ON DELETE CASCADE,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      datasource text NOT NULL,
+      input_snapshot_id uuid NOT NULL REFERENCES ${s}.input_snapshots(id),
+      row_locator text NOT NULL,
+      raw_row jsonb NOT NULL,
+      reason_code text NOT NULL,
+      reason_detail text NOT NULL,
+      classification jsonb NOT NULL,
+      state text NOT NULL CHECK (state IN ('open', 'replayed', 'dismissed')) DEFAULT 'open',
+      replayed_build_id uuid REFERENCES ${s}.pipeline_builds(id),
+      resolution_note text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      resolved_at timestamptz
+    );
+    CREATE INDEX IF NOT EXISTS quarantined_rows_lookup
+      ON ${s}.quarantined_rows (owner, ontology, build_id, state);
+    CREATE TABLE IF NOT EXISTS ${s}.pipeline_row_outcomes (
+      id uuid PRIMARY KEY,
+      build_id uuid NOT NULL REFERENCES ${s}.pipeline_builds(id) ON DELETE CASCADE,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      input_snapshot_id uuid NOT NULL REFERENCES ${s}.input_snapshots(id),
+      row_locator text NOT NULL,
+      outcome text NOT NULL CHECK (outcome IN ('emitted', 'merged', 'dropped', 'quarantined')),
+      object_type text,
+      object_id text,
+      index_tx_id uuid,
+      quarantined_row_id uuid REFERENCES ${s}.quarantined_rows(id),
+      entity_binding_revision bigint,
+      detail text,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS pipeline_row_outcomes_object
+      ON ${s}.pipeline_row_outcomes (owner, ontology, object_type, object_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS pipeline_row_outcomes_build
+      ON ${s}.pipeline_row_outcomes (build_id, outcome);
+    CREATE TABLE IF NOT EXISTS ${s}.lineage_edges (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      build_id uuid NOT NULL REFERENCES ${s}.pipeline_builds(id) ON DELETE CASCADE,
+      source_kind text NOT NULL CHECK (source_kind IN ('input_field', 'pipeline_step', 'output_field')),
+      source_ref text NOT NULL,
+      target_kind text NOT NULL CHECK (target_kind IN ('pipeline_step', 'output_field', 'ontology_property')),
+      target_ref text NOT NULL,
+      transform_version text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS lineage_edges_target
+      ON ${s}.lineage_edges (owner, ontology, target_kind, target_ref);
+    CREATE INDEX IF NOT EXISTS lineage_edges_build
+      ON ${s}.lineage_edges (build_id);
+  `);
+}
+
+function getNestedField(row: Record<string, unknown>, path: string): unknown {
+  if (Object.hasOwn(row, path)) return row[path];
+  return path.split('.').reduce<unknown>(
+    (acc, key) => (acc && typeof acc === 'object' ? Reflect.get(acc, key) : undefined),
+    row,
+  );
+}
+
+function compareValues(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+  if (a === null || a === undefined) return -1;
+  if (b === null || b === undefined) return 1;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  const na = Number(a);
+  const nb = Number(b);
+  if (typeof a !== 'boolean' && typeof b !== 'boolean' && a !== '' && b !== '' && Number.isFinite(na) && Number.isFinite(nb)) {
+    return na - nb;
+  }
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function evaluatePredicate(row: Record<string, unknown>, predicate: RowPredicate): boolean {
+  const val = getNestedField(row, predicate.field);
+  switch (predicate.op) {
+    case 'eq': return val === predicate.value;
+    case 'neq': return val !== predicate.value;
+    case 'gt': return val !== null && val !== undefined && compareValues(val, predicate.value) > 0;
+    case 'gte': return val !== null && val !== undefined && compareValues(val, predicate.value) >= 0;
+    case 'lt': return val !== null && val !== undefined && compareValues(val, predicate.value) < 0;
+    case 'lte': return val !== null && val !== undefined && compareValues(val, predicate.value) <= 0;
+    case 'in': return predicate.values.some(candidate => candidate === val);
+    case 'not_null': return val !== null && val !== undefined && val !== '';
+    case 'is_null': return val === null || val === undefined || val === '';
+    case 'regex':
+      if (typeof val !== 'string') return false;
+      return new RegExp(predicate.pattern).test(val);
+  }
+}
+
+function authorizeDatasource(access: Access, model: PublishedOntology, datasource: string, write: boolean): void {
+  access.definition(model, 'datasource', datasource);
+  if (write) {
+    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', datasource));
+  }
+  const sourceDef = model.sources.get(datasource);
+  if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
+  const provider = model.functions.get(sourceDef.function)?.source;
+  if (provider) access.source(model, provider);
+}
+
+function mapPipelineRow(row: Record<string, unknown>): PipelineDefinitionRecord {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    name: String(row.name),
+    version: String(row.version),
+    definitionDigest: String(row.definition_digest),
+    definition: pipelineDefinitionBodySchema.parse(row.definition),
+    targetDatasource: String(row.target_datasource),
+    createdBy: String(row.created_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+  };
+}
+
+function mapBuildRow(row: Record<string, unknown>): PipelineBuildRecord {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    release: String(row.release),
+    pipelineId: String(row.pipeline_id),
+    inputSnapshotIds: (row.input_snapshot_ids as string[]).map(String),
+    parentBuildId: row.parent_build_id ? String(row.parent_build_id) : null,
+    mode: row.mode as PipelineBuildRecord['mode'],
+    state: row.state as PipelineBuildRecord['state'],
+    inputRows: Number(row.input_rows),
+    droppedRows: Number(row.dropped_rows),
+    mergedRows: Number(row.merged_rows),
+    quarantinedRows: Number(row.quarantined_rows),
+    emittedRows: Number(row.emitted_rows),
+    expectationReport: (row.expectation_report as ExpectationResult[]) ?? [],
+    indexTxIds: ((row.index_tx_ids as string[]) ?? []).map(String),
+    outputClassification: classificationSchema.parse(row.output_classification),
+    startedBy: String(row.started_by),
+    startedAt: new Date(String(row.started_at)).toISOString(),
+    finishedAt: row.finished_at ? new Date(String(row.finished_at)).toISOString() : null,
+  };
+}
+
+function mapQuarantinedRow(row: Record<string, unknown>): QuarantinedRowRecord {
+  return {
+    id: String(row.id),
+    buildId: String(row.build_id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    datasource: String(row.datasource),
+    inputSnapshotId: String(row.input_snapshot_id),
+    rowLocator: String(row.row_locator),
+    rawRow: row.raw_row as Record<string, unknown>,
+    reasonCode: String(row.reason_code),
+    reasonDetail: String(row.reason_detail),
+    classification: classificationSchema.parse(row.classification),
+    state: row.state as QuarantinedRowRecord['state'],
+    replayedBuildId: row.replayed_build_id ? String(row.replayed_build_id) : null,
+    resolutionNote: row.resolution_note ? String(row.resolution_note) : null,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    resolvedAt: row.resolved_at ? new Date(String(row.resolved_at)).toISOString() : null,
+  };
+}
+
+interface WorkingRow {
+  inputSnapshotId: string;
+  rowLocator: string;
+  rawRow: Record<string, unknown>;
+  data: Record<string, unknown>;
+  sourceQuarantinedRowId?: string;
+}
+
+interface PendingOutcome {
+  inputSnapshotId: string;
+  rowLocator: string;
+  rawRow: Record<string, unknown>;
+  outcome: 'emitted' | 'merged' | 'dropped' | 'quarantined';
+  objectType: string | null;
+  objectId: string | null;
+  reasonCode?: string;
+  reasonDetail?: string;
+  entityBindingRevision?: number | null;
+  detail?: string;
+  emittedData?: Record<string, unknown>;
+  sourceQuarantinedRowId?: string;
+}
+
+interface LineageEdgeSpec {
+  sourceKind: 'input_field' | 'pipeline_step' | 'output_field';
+  sourceRef: string;
+  targetKind: 'pipeline_step' | 'output_field' | 'ontology_property';
+  targetRef: string;
+}
+
+function buildLineageGraph(
+  model: PublishedOntology,
+  pipeline: PipelineDefinitionRecord,
+  snapshotsByAlias: Map<string, InputSnapshotRecord>,
+): LineageEdgeSpec[] {
+  const edges: LineageEdgeSpec[] = [];
+  const seen = new Set<string>();
+  const add = (edge: LineageEdgeSpec) => {
+    const key = `${edge.sourceKind}|${edge.sourceRef}|${edge.targetKind}|${edge.targetRef}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push(edge);
+  };
+
+  // Track the latest upstream producer reference for each column name
+  const fieldProducer = new Map<string, { kind: 'input_field' | 'pipeline_step'; ref: string }>();
+  const primarySnap = snapshotsByAlias.get(pipeline.definition.primaryInput);
+  if (primarySnap) {
+    for (const col of primarySnap.schema.columns) {
+      fieldProducer.set(col.name, { kind: 'input_field', ref: `snapshot:${primarySnap.id}:col:${col.name}` });
+    }
+  }
+
+  for (const step of pipeline.definition.steps) {
+    const stepRef = `pipeline:${pipeline.name}@${pipeline.version}:step:${step.id}`;
+    if (step.kind === 'normalize') {
+      for (const rule of step.rules) {
+        const upstream = fieldProducer.get(rule.field) ?? (
+          primarySnap ? { kind: 'input_field' as const, ref: `snapshot:${primarySnap.id}:col:${rule.field}` } : undefined
+        );
+        if (upstream) {
+          add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'pipeline_step', targetRef: stepRef });
+        }
+        const target = rule.targetField ?? rule.field;
+        fieldProducer.set(target, { kind: 'pipeline_step', ref: stepRef });
+      }
+    } else if (step.kind === 'join') {
+      const rightSnap = snapshotsByAlias.get(step.rightInput);
+      const leftUpstream = fieldProducer.get(step.leftKey);
+      if (leftUpstream) {
+        add({ sourceKind: leftUpstream.kind, sourceRef: leftUpstream.ref, targetKind: 'pipeline_step', targetRef: stepRef });
+      }
+      if (rightSnap) {
+        add({
+          sourceKind: 'input_field',
+          sourceRef: `snapshot:${rightSnap.id}:col:${step.rightKey}`,
+          targetKind: 'pipeline_step',
+          targetRef: stepRef,
+        });
+        for (const [rightCol, outCol] of Object.entries(step.selectRight)) {
+          add({
+            sourceKind: 'input_field',
+            sourceRef: `snapshot:${rightSnap.id}:col:${rightCol}`,
+            targetKind: 'pipeline_step',
+            targetRef: stepRef,
+          });
+          fieldProducer.set(outCol, { kind: 'pipeline_step', ref: stepRef });
+        }
+      }
+    } else if (step.kind === 'wasm_row_transform') {
+      for (const field of step.inputFields ?? []) {
+        const upstream = fieldProducer.get(field);
+        if (upstream) {
+          add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'pipeline_step', targetRef: stepRef });
+        }
+      }
+      for (const outField of step.outputFields) {
+        fieldProducer.set(outField, { kind: 'pipeline_step', ref: stepRef });
+      }
+    }
+  }
+
+  const sourceDef = model.sources.get(pipeline.targetDatasource);
+  if (sourceDef) {
+    for (const [propName, sourcePath] of Object.entries(sourceDef.properties)) {
+      const rootField = sourcePath.split('.')[0]!;
+      const outputRef = `pipeline:${pipeline.name}@${pipeline.version}:out:${sourcePath}`;
+      const upstream = fieldProducer.get(rootField) ?? (
+        primarySnap ? { kind: 'input_field' as const, ref: `snapshot:${primarySnap.id}:col:${rootField}` } : undefined
+      );
+      if (upstream) {
+        add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'output_field', targetRef: outputRef });
+      }
+      add({
+        sourceKind: 'output_field',
+        sourceRef: outputRef,
+        targetKind: 'ontology_property',
+        targetRef: `object:${sourceDef.objectType}:prop:${propName}`,
+      });
+    }
+  }
+  return edges;
+}
+
+export interface PipelinesOptions extends DataConnectionOptions {
+  functions?: Functions;
+}
+
+export class Pipelines {
+  private readonly snapshots: InputSnapshots;
+  private readonly indexing: Indexing;
+  private readonly functions?: Functions;
+
+  constructor(private readonly db: Database, options: PipelinesOptions) {
+    this.snapshots = new InputSnapshots(db, options);
+    this.indexing = new Indexing(db);
+    this.functions = options.functions;
+  }
+
+  async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<PipelineDefinitionRecord> {
+    const input = registerPipelineSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+    authorizeDatasource(access, model, input.targetDatasource, true);
+
+    const aliases = new Set(input.definition.inputs.map(i => i.alias));
+    if (aliases.size !== input.definition.inputs.length) {
+      throw new InvalidInput('Pipeline input aliases must be unique');
+    }
+    if (!aliases.has(input.definition.primaryInput)) {
+      throw new InvalidInput('primaryInput must reference a declared input alias');
+    }
+    const stepIds = new Set<string>();
+    for (const step of input.definition.steps) {
+      if (stepIds.has(step.id)) throw new InvalidInput(`Duplicate pipeline step id: ${step.id}`);
+      stepIds.add(step.id);
+      if (step.kind === 'join' && !aliases.has(step.rightInput)) {
+        throw new InvalidInput(`Join step references undeclared input alias: ${step.rightInput}`);
+      }
+      if (step.kind === 'wasm_row_transform' && !model.functions.has(step.functionName)) {
+        throw new InvalidInput(`Transform references unknown published Function: ${step.functionName}`);
+      }
+    }
+
+    const defDigest = digest({ targetDatasource: input.targetDatasource, definition: input.definition });
+    const id = randomUUID();
+    return this.db.withOwner(access.actorOwner, async () => {
+      const existing = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.pipeline_definitions WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4`,
+        [scopeOwner, model.document.id, input.name, input.version],
+        client,
+      );
+      if (existing.rows[0]) {
+        if (existing.rows[0].definition_digest !== defDigest) {
+          throw new Conflict(`Pipeline ${input.name}@${input.version} is immutable; bump version for changes`);
+        }
+        return mapPipelineRow(existing.rows[0]);
+      }
+      const inserted = await this.db.query(
+        `INSERT INTO ${this.db.schema}.pipeline_definitions
+          (id, owner, ontology, name, version, definition_digest, definition, target_datasource, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         RETURNING *`,
+        [
+          id,
+          scopeOwner,
+          model.document.id,
+          input.name,
+          input.version,
+          defDigest,
+          JSON.stringify(input.definition),
+          input.targetDatasource,
+          access.actorOwner,
+        ],
+        client,
+      );
+      return mapPipelineRow(inserted.rows[0]!);
+    });
+  }
+
+  async get(access: Access, model: PublishedOntology, pipelineId: string, client?: Sql): Promise<PipelineDefinitionRecord> {
+    const id = z.uuid().parse(pipelineId);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const row = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.pipeline_definitions WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        [id, scopeOwner, model.document.id],
+        client,
+      );
+      return res.rows[0];
+    });
+    if (!row) throw new NotFound('Pipeline definition not found');
+    const record = mapPipelineRow(row);
+    authorizeDatasource(access, model, record.targetDatasource, false);
+    return record;
+  }
+
+  private async loadEntityBindings(
+    access: Access,
+    model: PublishedOntology,
+    datasource: string,
+    client?: Sql,
+  ): Promise<Map<string, { targetType: string; targetId: string; revision: number }>> {
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT external_id, target_type, target_id, revision
+         FROM ${this.db.schema}.entity_bindings
+         WHERE ontology=$1 AND owner=$2 AND source=$3`,
+        [model.document.id, access.principal.owner, datasource],
+        client,
+      );
+      return res.rows;
+    });
+    const map = new Map<string, { targetType: string; targetId: string; revision: number }>();
+    for (const row of rows) {
+      map.set(String(row.external_id), {
+        targetType: String(row.target_type),
+        targetId: String(row.target_id),
+        revision: Number(row.revision),
+      });
+    }
+    return map;
+  }
+
+  private async evaluatePipelineRows(
+    access: Access,
+    model: PublishedOntology,
+    pipeline: PipelineDefinitionRecord,
+    primaryRows: WorkingRow[],
+    rightRowsByAlias: Map<string, Record<string, unknown>[]>,
+    client?: Sql,
+  ): Promise<{
+    outcomes: PendingOutcome[];
+    expectationReport: ExpectationResult[];
+    aborted: boolean;
+  }> {
+    const sourceDef = model.sources.get(pipeline.targetDatasource);
+    if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
+    const objType = model.object(sourceDef.objectType);
+
+    let active: WorkingRow[] = primaryRows.map(r => ({
+      ...r,
+      data: structuredClone(r.data),
+    }));
+    const finalized: PendingOutcome[] = [];
+
+    // Execute declarative + Wasm transform steps
+    for (const step of pipeline.definition.steps) {
+      if (step.kind === 'filter') {
+        const next: WorkingRow[] = [];
+        for (const row of active) {
+          if (evaluatePredicate(row.data, step.predicate)) {
+            next.push(row);
+          } else {
+            finalized.push({
+              inputSnapshotId: row.inputSnapshotId,
+              rowLocator: row.rowLocator,
+              rawRow: row.rawRow,
+              outcome: 'dropped',
+              objectType: null,
+              objectId: null,
+              detail: `${step.id}:${step.dropReason}`,
+              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+            });
+          }
+        }
+        active = next;
+      } else if (step.kind === 'normalize') {
+        for (const row of active) {
+          for (const rule of step.rules) {
+            let val: unknown = row.data[rule.field];
+            if (typeof val === 'string') {
+              let text = val;
+              if (rule.unicodeNfc) text = text.normalize('NFC');
+              if (rule.trim) text = text.trim();
+              if (rule.lowercase) text = text.toLowerCase();
+              if (rule.uppercase) text = text.toUpperCase();
+              if (rule.mapValues && Object.hasOwn(rule.mapValues, text)) {
+                val = rule.mapValues[text];
+              } else if (rule.parseNumber) {
+                if (text === '') val = null;
+                else {
+                  const num = Number(text);
+                  val = Number.isFinite(num) ? num : text;
+                }
+              } else if (rule.parseBoolean) {
+                if (text.toLowerCase() === 'true') val = true;
+                else if (text.toLowerCase() === 'false') val = false;
+                else val = text;
+              } else {
+                val = text;
+              }
+            }
+            row.data[rule.targetField ?? rule.field] = val;
+          }
+        }
+      } else if (step.kind === 'join') {
+        const rightRows = rightRowsByAlias.get(step.rightInput) ?? [];
+        const index = new Map<string, Record<string, unknown>>();
+        for (const r of rightRows) {
+          const key = r[step.rightKey];
+          if (key !== null && key !== undefined) index.set(String(key), r);
+        }
+        const next: WorkingRow[] = [];
+        for (const row of active) {
+          const leftVal = row.data[step.leftKey];
+          const matched = leftVal !== null && leftVal !== undefined ? index.get(String(leftVal)) : undefined;
+          if (!matched) {
+            if (step.joinType === 'inner') {
+              finalized.push({
+                inputSnapshotId: row.inputSnapshotId,
+                rowLocator: row.rowLocator,
+                rawRow: row.rawRow,
+                outcome: 'dropped',
+                objectType: null,
+                objectId: null,
+                detail: `${step.id}:${step.dropReason}`,
+                sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+              });
+              continue;
+            }
+            for (const outCol of Object.values(step.selectRight)) {
+              row.data[outCol] = null;
+            }
+          } else {
+            for (const [rightCol, outCol] of Object.entries(step.selectRight)) {
+              row.data[outCol] = matched[rightCol] ?? null;
+            }
+          }
+          next.push(row);
+        }
+        active = next;
+      } else if (step.kind === 'deduplicate') {
+        const groups = new Map<string, WorkingRow[]>();
+        const unkeyed: WorkingRow[] = [];
+        for (const row of active) {
+          const keyParts = step.keys.map(k => row.data[k]);
+          if (keyParts.some(p => p === null || p === undefined || p === '')) {
+            unkeyed.push(row);
+            continue;
+          }
+          const key = JSON.stringify(keyParts);
+          const bucket = groups.get(key) ?? [];
+          bucket.push(row);
+          groups.set(key, bucket);
+        }
+        const next: WorkingRow[] = [...unkeyed];
+        for (const bucket of groups.values()) {
+          if (bucket.length === 1) {
+            next.push(bucket[0]!);
+            continue;
+          }
+          if (step.orderBy) {
+            const { field, direction } = step.orderBy;
+            bucket.sort((a, b) => {
+              const cmp = compareValues(a.data[field], b.data[field]);
+              return direction === 'desc' ? -cmp : cmp;
+            });
+          }
+          const winner = bucket[0]!;
+          next.push(winner);
+          for (const dup of bucket.slice(1)) {
+            finalized.push({
+              inputSnapshotId: dup.inputSnapshotId,
+              rowLocator: dup.rowLocator,
+              rawRow: dup.rawRow,
+              outcome: step.onDuplicate === 'merge_into_winner' ? 'merged' : 'dropped',
+              objectType: step.onDuplicate === 'merge_into_winner' ? objType.apiName : null,
+              objectId: step.onDuplicate === 'merge_into_winner' ? String(winner.data[objType.primaryKey] ?? winner.rowLocator) : null,
+              detail: `${step.id}:${step.reason} -> ${winner.rowLocator}`,
+              sourceQuarantinedRowId: dup.sourceQuarantinedRowId,
+            });
+          }
+        }
+        active = next;
+      } else if (step.kind === 'split') {
+        const next: WorkingRow[] = [];
+        for (const row of active) {
+          if (evaluatePredicate(row.data, step.predicate)) {
+            next.push(row);
+          } else if (step.onFalse === 'drop') {
+            finalized.push({
+              inputSnapshotId: row.inputSnapshotId,
+              rowLocator: row.rowLocator,
+              rawRow: row.rawRow,
+              outcome: 'dropped',
+              objectType: null,
+              objectId: null,
+              detail: `${step.id}:${step.reasonCode}`,
+              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+            });
+          } else {
+            finalized.push({
+              inputSnapshotId: row.inputSnapshotId,
+              rowLocator: row.rowLocator,
+              rawRow: row.rawRow,
+              outcome: 'quarantined',
+              objectType: null,
+              objectId: null,
+              reasonCode: step.reasonCode,
+              reasonDetail: step.reasonDetail,
+              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+            });
+          }
+        }
+        active = next;
+      } else if (step.kind === 'wasm_row_transform') {
+        if (!this.functions) {
+          throw new Conflict('Pipeline uses wasm_row_transform but no Functions runtime was provided');
+        }
+        const fnGraph = new Objects(this.db, model, access, client);
+        const fnSignal = new AbortController().signal;
+        const next: WorkingRow[] = [];
+        for (const row of active) {
+          const payload = step.inputFields
+            ? Object.fromEntries(step.inputFields.map(f => [f, row.data[f]]))
+            : row.data;
+          try {
+            const out = await this.functions.invoke(model, step.functionName, payload, {
+              principal: access.principal,
+              objects: fnGraph,
+              signal: fnSignal,
+            });
+            if (!out || typeof out !== 'object' || Array.isArray(out)) {
+              throw new Error('Transform function must return an object');
+            }
+            for (const outField of step.outputFields) {
+              if (Object.hasOwn(out, outField)) {
+                row.data[outField] = (out as Record<string, unknown>)[outField];
+              }
+            }
+            next.push(row);
+          } catch (error) {
+            finalized.push({
+              inputSnapshotId: row.inputSnapshotId,
+              rowLocator: row.rowLocator,
+              rawRow: row.rawRow,
+              outcome: 'quarantined',
+              objectType: null,
+              objectId: null,
+              reasonCode: 'wasm_transform_error',
+              reasonDetail: error instanceof Error ? error.message : 'Transform function failed',
+              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+            });
+          }
+        }
+        active = next;
+      }
+    }
+
+    // Apply EntityResolution confirmed bindings & ambiguity check
+    if (pipeline.definition.entityResolution) {
+      const er = pipeline.definition.entityResolution;
+      const bindings = await this.loadEntityBindings(access, model, pipeline.targetDatasource, client);
+      const seenCanonical = new Map<string, WorkingRow>();
+      const next: WorkingRow[] = [];
+
+      // First resolve confirmed entity_bindings so canonical IDs are known
+      const resolvedList: { row: WorkingRow; extId: string | null; binding?: { targetType: string; targetId: string; revision: number } }[] = [];
+      for (const row of active) {
+        const rawExt = row.data[er.externalIdField];
+        const extId = rawExt !== null && rawExt !== undefined && String(rawExt).trim() !== '' ? String(rawExt).trim() : null;
+        const binding = extId ? bindings.get(extId) : undefined;
+        if (binding && binding.targetType !== objType.apiName) {
+          finalized.push({
+            inputSnapshotId: row.inputSnapshotId,
+            rowLocator: row.rowLocator,
+            rawRow: row.rawRow,
+            outcome: 'quarantined',
+            objectType: null,
+            objectId: null,
+            reasonCode: 'entity_binding_type_mismatch',
+            reasonDetail: `Binding for ${extId} targets ${binding.targetType}, expected ${objType.apiName}`,
+            sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+          });
+          continue;
+        }
+        if (binding) {
+          row.data[er.primaryKeyField] = binding.targetId;
+        }
+        resolvedList.push({ row, extId, binding });
+      }
+
+      // Check for unbound ambiguous rows sharing the same ambiguity key (e.g. same-name companies without confirmed binding)
+      const ambiguousCounts = new Map<string, Set<string>>();
+      if (er.quarantineAmbiguousOnField) {
+        for (const item of resolvedList) {
+          if (item.binding) continue;
+          const val = item.row.data[er.quarantineAmbiguousOnField];
+          const pk = item.row.data[er.primaryKeyField];
+          if (val !== null && val !== undefined && String(val).trim() !== '' && pk !== null && pk !== undefined && String(pk).trim() !== '') {
+            const norm = String(val).trim().toLowerCase();
+            const set = ambiguousCounts.get(norm) ?? new Set<string>();
+            set.add(String(pk));
+            ambiguousCounts.set(norm, set);
+          }
+        }
+      }
+
+      for (const item of resolvedList) {
+        const { row, binding } = item;
+        if (er.quarantineAmbiguousOnField && !binding) {
+          const val = row.data[er.quarantineAmbiguousOnField];
+          const norm = val !== null && val !== undefined ? String(val).trim().toLowerCase() : '';
+          if (norm && (ambiguousCounts.get(norm)?.size ?? 0) > 1) {
+            finalized.push({
+              inputSnapshotId: row.inputSnapshotId,
+              rowLocator: row.rowLocator,
+              rawRow: row.rawRow,
+              outcome: 'quarantined',
+              objectType: null,
+              objectId: null,
+              reasonCode: 'ambiguous_entity_identity',
+              reasonDetail: `Multiple unbound rows share ${er.quarantineAmbiguousOnField}="${val}"; bind via EntityResolution before ingest`,
+              sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+            });
+            continue;
+          }
+        }
+        const pkRaw = row.data[er.primaryKeyField];
+        const canonicalId = pkRaw !== null && pkRaw !== undefined && String(pkRaw).trim() !== '' ? String(pkRaw).trim() : null;
+        if (canonicalId && seenCanonical.has(canonicalId)) {
+          finalized.push({
+            inputSnapshotId: row.inputSnapshotId,
+            rowLocator: row.rowLocator,
+            rawRow: row.rawRow,
+            outcome: 'merged',
+            objectType: objType.apiName,
+            objectId: canonicalId,
+            entityBindingRevision: binding?.revision ?? null,
+            detail: binding
+              ? `Merged into canonical ${objType.apiName}/${canonicalId} via EntityResolution revision ${binding.revision}`
+              : `Merged duplicate canonical key ${canonicalId}`,
+            sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+          });
+          continue;
+        }
+        if (canonicalId) seenCanonical.set(canonicalId, row);
+        next.push(row);
+      }
+      active = next;
+    }
+
+    // Evaluate row-level Data Expectations
+    const expectationReport: ExpectationResult[] = [];
+    let aborted = false;
+
+    for (const exp of pipeline.definition.expectations) {
+      if (exp.kind === 'row_count_bounds') continue;
+      let failedCount = 0;
+      const seenKeys = new Set<string>();
+      const survivors: WorkingRow[] = [];
+
+      for (const row of active) {
+        let ok = true;
+        let reasonDetail = `Failed expectation ${exp.name}`;
+        const val = getNestedField(row.data, exp.kind === 'row_expression' ? exp.predicate.field : exp.field);
+
+        if (exp.kind === 'primary_key') {
+          const strVal = typeof val === 'number' && Number.isSafeInteger(val) ? String(val) : typeof val === 'string' ? val.trim() : '';
+          if (!strVal) {
+            ok = false;
+            reasonDetail = `Missing primary key in field "${exp.field}"`;
+          } else if (seenKeys.has(strVal)) {
+            ok = false;
+            reasonDetail = `Duplicate primary key "${strVal}" in field "${exp.field}"`;
+          } else {
+            seenKeys.add(strVal);
+          }
+        } else if (exp.kind === 'not_null') {
+          if (val === null || val === undefined || val === '') {
+            ok = false;
+            reasonDetail = `Null or empty value in required field "${exp.field}"`;
+          }
+        } else if (exp.kind === 'enum_in') {
+          if (!exp.values.some(candidate => candidate === val)) {
+            ok = false;
+            reasonDetail = `Value "${String(val)}" is not in allowed enum for "${exp.field}"`;
+          }
+        } else if (exp.kind === 'regex') {
+          if (typeof val !== 'string' || !new RegExp(exp.pattern).test(val)) {
+            ok = false;
+            reasonDetail = `Value "${String(val)}" does not match pattern ${exp.pattern} for "${exp.field}"`;
+          }
+        } else if (exp.kind === 'range') {
+          const num = typeof val === 'number' ? val : (typeof val === 'string' && val.trim() !== '' ? Number(val) : Number.NaN);
+          if (!Number.isFinite(num) || (exp.min !== undefined && num < exp.min) || (exp.max !== undefined && num > exp.max)) {
+            ok = false;
+            reasonDetail = `Value "${String(val)}" outside allowed range for "${exp.field}"`;
+          }
+        } else if (exp.kind === 'row_expression') {
+          ok = evaluatePredicate(row.data, exp.predicate);
+        }
+
+        if (ok) {
+          survivors.push(row);
+        } else {
+          failedCount += 1;
+          finalized.push({
+            inputSnapshotId: row.inputSnapshotId,
+            rowLocator: row.rowLocator,
+            rawRow: row.rawRow,
+            outcome: 'quarantined',
+            objectType: null,
+            objectId: null,
+            reasonCode: `expectation:${exp.kind}`,
+            reasonDetail,
+            sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+          });
+        }
+      }
+
+      if (failedCount > 0 && exp.onFailure === 'abort_build') {
+        aborted = true;
+      }
+      expectationReport.push({
+        name: exp.name,
+        kind: exp.kind,
+        passed: failedCount === 0,
+        failedCount,
+        onFailure: exp.onFailure,
+      });
+      active = survivors;
+    }
+
+    // Validate Ontology datasource mapping & primary key BEFORE Indexing.submitNext so Indexing never blocks on bad rows
+    const emittedKeys = new Set<string>();
+    for (const row of active) {
+      try {
+        const mappedProperties = Object.fromEntries(
+          Object.entries(sourceDef.properties).map(([field, path]) => [field, getNestedField(row.data, path)]),
+        );
+        const rawId = mappedProperties[objType.primaryKey];
+        const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : typeof rawId === 'string' ? rawId.trim() : '';
+        if (!id) throw new Conflict('Datasource row requires its declared primary key');
+        if (emittedKeys.has(id)) throw new Conflict(`Duplicate primary key "${id}" in emitted batch`);
+        const ref = { type: objType.apiName, id };
+        model.parseObject(ref, mappedProperties);
+        emittedKeys.add(id);
+        finalized.push({
+          inputSnapshotId: row.inputSnapshotId,
+          rowLocator: row.rowLocator,
+          rawRow: row.rawRow,
+          outcome: 'emitted',
+          objectType: objType.apiName,
+          objectId: id,
+          emittedData: row.data,
+          sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+        });
+      } catch (error) {
+        finalized.push({
+          inputSnapshotId: row.inputSnapshotId,
+          rowLocator: row.rowLocator,
+          rawRow: row.rawRow,
+          outcome: 'quarantined',
+          objectType: null,
+          objectId: null,
+          reasonCode: 'ontology_mapping_error',
+          reasonDetail: error instanceof Error ? error.message : 'Failed Ontology datasource mapping validation',
+          sourceQuarantinedRowId: row.sourceQuarantinedRowId,
+        });
+      }
+    }
+
+    // Evaluate build-level expectations (row_count_bounds)
+    const emittedCount = finalized.filter(o => o.outcome === 'emitted').length;
+    const quarantinedCount = finalized.filter(o => o.outcome === 'quarantined').length;
+    const totalCount = primaryRows.length;
+    for (const exp of pipeline.definition.expectations) {
+      if (exp.kind !== 'row_count_bounds') continue;
+      const issues: string[] = [];
+      if (exp.minRows !== undefined && emittedCount < exp.minRows) {
+        issues.push(`emittedRows ${emittedCount} < minRows ${exp.minRows}`);
+      }
+      if (exp.maxRows !== undefined && emittedCount > exp.maxRows) {
+        issues.push(`emittedRows ${emittedCount} > maxRows ${exp.maxRows}`);
+      }
+      if (exp.maxQuarantineRatio !== undefined && totalCount > 0 && quarantinedCount / totalCount > exp.maxQuarantineRatio) {
+        issues.push(`quarantineRatio ${(quarantinedCount / totalCount).toFixed(3)} > maxQuarantineRatio ${exp.maxQuarantineRatio}`);
+      }
+      const passed = issues.length === 0;
+      if (!passed) aborted = true;
+      expectationReport.push({
+        name: exp.name,
+        kind: exp.kind,
+        passed,
+        failedCount: passed ? 0 : 1,
+        onFailure: 'abort_build',
+        ...(issues.length ? { detail: issues.join('; ') } : {}),
+      });
+    }
+
+    return { outcomes: finalized, expectationReport, aborted };
+  }
+
+  private async loadSnapshotsForPipeline(
+    access: Access,
+    model: PublishedOntology,
+    pipeline: PipelineDefinitionRecord,
+    snapshotIdsByAlias: Record<string, string>,
+    client?: Sql,
+  ): Promise<{
+    snapshotsByAlias: Map<string, InputSnapshotRecord>;
+    primaryRows: WorkingRow[];
+    rightRowsByAlias: Map<string, Record<string, unknown>[]>;
+    outputClassification: Classification;
+  }> {
+    const snapshotsByAlias = new Map<string, InputSnapshotRecord>();
+    const rightRowsByAlias = new Map<string, Record<string, unknown>[]>();
+    let primaryRows: WorkingRow[] = [];
+    const classifications: (Classification | undefined)[] = [model.document.classification];
+
+    for (const inputDecl of pipeline.definition.inputs) {
+      const snapId = snapshotIdsByAlias[inputDecl.alias];
+      if (!snapId) {
+        throw new InvalidInput(`Missing input snapshot for alias "${inputDecl.alias}"`);
+      }
+      const { snapshot, rows } = await this.snapshots.readAllRows(access, model, snapId, client);
+      if (snapshot.connectionName !== inputDecl.connectionName) {
+        throw new Conflict(
+          `Snapshot ${snapId} belongs to connection "${snapshot.connectionName}", expected "${inputDecl.connectionName}"`,
+        );
+      }
+      snapshotsByAlias.set(inputDecl.alias, snapshot);
+      classifications.push(snapshot.classification);
+      if (inputDecl.alias === pipeline.definition.primaryInput) {
+        primaryRows = rows.map(r => ({
+          inputSnapshotId: snapshot.id,
+          rowLocator: r.rowLocator,
+          rawRow: structuredClone(r.data),
+          data: r.data,
+        }));
+      } else {
+        rightRowsByAlias.set(inputDecl.alias, rows.map(r => r.data));
+      }
+    }
+
+    const outputClassification = combineClassification(...classifications);
+    access.requireDataClassification(outputClassification);
+    return { snapshotsByAlias, primaryRows, rightRowsByAlias, outputClassification };
+  }
+
+  async preview(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
+    pipeline: PipelineDefinitionRecord;
+    inputRows: number;
+    emittedRows: number;
+    mergedRows: number;
+    droppedRows: number;
+    quarantinedRows: number;
+    aborted: boolean;
+    outputClassification: Classification;
+    expectationReport: ExpectationResult[];
+    sampleEmitted: Record<string, unknown>[];
+    sampleQuarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
+  }> {
+    const input = previewPipelineSchema.parse(raw);
+    const pipeline = await this.get(access, model, input.pipelineId, client);
+    const { primaryRows, rightRowsByAlias, outputClassification } = await this.loadSnapshotsForPipeline(
+      access,
+      model,
+      pipeline,
+      input.inputSnapshots,
+      client,
+    );
+    const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
+      access,
+      model,
+      pipeline,
+      primaryRows,
+      rightRowsByAlias,
+      client,
+    );
+    const emitted = outcomes.filter(o => o.outcome === 'emitted');
+    const merged = outcomes.filter(o => o.outcome === 'merged');
+    const dropped = outcomes.filter(o => o.outcome === 'dropped');
+    const quarantined = outcomes.filter(o => o.outcome === 'quarantined');
+    return {
+      pipeline,
+      inputRows: primaryRows.length,
+      emittedRows: emitted.length,
+      mergedRows: merged.length,
+      droppedRows: dropped.length,
+      quarantinedRows: quarantined.length,
+      aborted,
+      outputClassification,
+      expectationReport,
+      sampleEmitted: emitted.slice(0, input.sampleLimit).map(o => o.emittedData!),
+      sampleQuarantined: quarantined.slice(0, input.sampleLimit).map(o => ({
+        rowLocator: o.rowLocator,
+        reasonCode: o.reasonCode ?? 'quarantined',
+        reasonDetail: o.reasonDetail ?? '',
+        rawRow: o.rawRow,
+      })),
+    };
+  }
+
+  private async persistBuildAndEmit(
+    access: Access,
+    model: PublishedOntology,
+    pipeline: PipelineDefinitionRecord,
+    params: {
+      mode: 'full' | 'incremental' | 'replay_quarantined';
+      parentBuildId: string | null;
+      inputSnapshotIds: string[];
+      snapshotsByAlias: Map<string, InputSnapshotRecord>;
+      outputClassification: Classification;
+      outcomes: PendingOutcome[];
+      expectationReport: ExpectationResult[];
+      aborted: boolean;
+      observedAt: string;
+      stream: string;
+      resolutionNote?: string;
+    },
+  ): Promise<PipelineBuildRecord> {
+    const scopeOwner = access.principal.owner;
+    const buildId = randomUUID();
+    const effectiveOutcomes: PendingOutcome[] = params.aborted
+      ? params.outcomes.map(o =>
+          o.outcome === 'emitted'
+            ? {
+                ...o,
+                outcome: 'dropped',
+                objectType: null,
+                objectId: null,
+                emittedData: undefined,
+                detail: 'build_aborted_by_expectation',
+              }
+            : o,
+        )
+      : params.outcomes;
+    const emitted = effectiveOutcomes.filter(o => o.outcome === 'emitted');
+    const merged = effectiveOutcomes.filter(o => o.outcome === 'merged');
+    const dropped = effectiveOutcomes.filter(o => o.outcome === 'dropped');
+    const quarantined = effectiveOutcomes.filter(o => o.outcome === 'quarantined');
+    const inputRows = effectiveOutcomes.length;
+
+    const state: PipelineBuildRecord['state'] = params.aborted ? 'aborted' : 'succeeded';
+    const lineageEdges = buildLineageGraph(model, pipeline, params.snapshotsByAlias);
+
+    return this.db.withOwner(access.actorOwner, () =>
+      this.db.transaction(async client => {
+        // Lock source quarantined rows first so concurrent replays cannot double-emit the same row
+        const replayIds = effectiveOutcomes
+          .map(o => o.sourceQuarantinedRowId)
+          .filter((id): id is string => Boolean(id));
+        if (replayIds.length > 0) {
+          const locked = await this.db.query<{ id: string; state: string }>(
+            `SELECT id, state FROM ${this.db.schema}.quarantined_rows WHERE id = ANY($1::uuid[]) AND owner=$2 FOR UPDATE`,
+            [replayIds, scopeOwner],
+            client,
+          );
+          if (locked.rows.length !== replayIds.length || locked.rows.some(r => r.state !== 'open')) {
+            throw new Conflict('One or more quarantined rows were already resolved concurrently');
+          }
+        }
+
+        const indexTxIds: string[] = [];
+        const txByOutcomeIndex = new Map<PendingOutcome, string>();
+        if (!params.aborted && emitted.length > 0) {
+          // Submit passing rows atomically in batches of <= 1000 via standard Indexing.submitNext
+          for (let i = 0; i < emitted.length; i += 1000) {
+            const slice = emitted.slice(i, i + 1000);
+            const submitted = await this.indexing.submitNext(
+              access,
+              model,
+              {
+                source: pipeline.targetDatasource,
+                stream: params.stream,
+                mode: 'batch',
+                observedAt: params.observedAt,
+                rows: slice.map(item => item.emittedData!),
+                deleted: [],
+              },
+              { client, provenance: `pipeline_build:${buildId}` },
+            );
+            indexTxIds.push(submitted.id);
+            for (const item of slice) txByOutcomeIndex.set(item, submitted.id);
+          }
+        }
+
+        const buildRow = (await this.db.query(
+          `INSERT INTO ${this.db.schema}.pipeline_builds
+            (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
+             input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
+             index_tx_ids, output_classification, started_by, finished_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
+           RETURNING *`,
+          [
+            buildId,
+            scopeOwner,
+            model.document.id,
+            model.release,
+            pipeline.id,
+            params.inputSnapshotIds,
+            params.parentBuildId,
+            params.mode,
+            state,
+            inputRows,
+            dropped.length,
+            merged.length,
+            quarantined.length,
+            emitted.length,
+            JSON.stringify(params.expectationReport),
+            indexTxIds,
+            JSON.stringify(params.outputClassification),
+            access.actorOwner,
+          ],
+          client,
+        )).rows[0]!;
+
+        for (const item of effectiveOutcomes) {
+          let quarantinedRowId: string | null = null;
+          if (item.outcome === 'quarantined') {
+            quarantinedRowId = randomUUID();
+            await this.db.query(
+              `INSERT INTO ${this.db.schema}.quarantined_rows
+                (id, build_id, owner, ontology, datasource, input_snapshot_id, row_locator, raw_row, reason_code, reason_detail, classification, state)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'open')`,
+              [
+                quarantinedRowId,
+                buildId,
+                scopeOwner,
+                model.document.id,
+                pipeline.targetDatasource,
+                item.inputSnapshotId,
+                item.rowLocator,
+                JSON.stringify(item.rawRow),
+                item.reasonCode ?? 'quarantined',
+                item.reasonDetail ?? 'Row quarantined during pipeline build',
+                JSON.stringify(params.outputClassification),
+              ],
+              client,
+            );
+          }
+
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.pipeline_row_outcomes
+              (id, build_id, owner, ontology, input_snapshot_id, row_locator, outcome, object_type, object_id, index_tx_id, quarantined_row_id, entity_binding_revision, detail)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+            [
+              randomUUID(),
+              buildId,
+              scopeOwner,
+              model.document.id,
+              item.inputSnapshotId,
+              item.rowLocator,
+              item.outcome,
+              item.objectType,
+              item.objectId,
+              txByOutcomeIndex.get(item) ?? null,
+              quarantinedRowId,
+              item.entityBindingRevision ?? null,
+              item.detail ?? item.reasonDetail ?? null,
+            ],
+            client,
+          );
+
+          // If replaying a quarantined row and it succeeded (emitted or merged), mark original row replayed
+          if (!params.aborted && item.sourceQuarantinedRowId && (item.outcome === 'emitted' || item.outcome === 'merged')) {
+            await this.db.query(
+              `UPDATE ${this.db.schema}.quarantined_rows
+               SET state='replayed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+               WHERE id=$1 AND owner=$4 AND state='open'`,
+              [item.sourceQuarantinedRowId, buildId, params.resolutionNote ?? null, scopeOwner],
+              client,
+            );
+          }
+        }
+
+        for (const edge of lineageEdges) {
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.lineage_edges
+              (id, owner, ontology, build_id, source_kind, source_ref, target_kind, target_ref, transform_version)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [
+              randomUUID(),
+              scopeOwner,
+              model.document.id,
+              buildId,
+              edge.sourceKind,
+              edge.sourceRef,
+              edge.targetKind,
+              edge.targetRef,
+              `${pipeline.name}@${pipeline.version}`,
+            ],
+            client,
+          );
+        }
+
+        return mapBuildRow(buildRow);
+      }),
+    );
+  }
+
+  async run(access: Access, model: PublishedOntology, raw: unknown): Promise<PipelineBuildRecord> {
+    const input = runPipelineSchema.parse(raw);
+    if (model.scenario) throw new Conflict('Pipeline builds require a live publication');
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    const pipeline = await this.get(access, model, input.pipelineId);
+    authorizeDatasource(access, model, pipeline.targetDatasource, true);
+
+    const { snapshotsByAlias, primaryRows, rightRowsByAlias, outputClassification } = await this.loadSnapshotsForPipeline(
+      access,
+      model,
+      pipeline,
+      input.inputSnapshots,
+    );
+    const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
+      access,
+      model,
+      pipeline,
+      primaryRows,
+      rightRowsByAlias,
+    );
+
+    const observedAt = input.observedAt ?? new Date().toISOString();
+    const stream = input.stream ?? `pipeline:${pipeline.name}`;
+    return this.persistBuildAndEmit(access, model, pipeline, {
+      mode: input.mode,
+      parentBuildId: null,
+      inputSnapshotIds: [...snapshotsByAlias.values()].map(s => s.id),
+      snapshotsByAlias,
+      outputClassification,
+      outcomes,
+      expectationReport,
+      aborted,
+      observedAt,
+      stream,
+    });
+  }
+
+  async getBuild(access: Access, model: PublishedOntology, buildId: string, client?: Sql): Promise<PipelineBuildRecord> {
+    const id = z.uuid().parse(buildId);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const row = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT b.*, p.target_datasource
+         FROM ${this.db.schema}.pipeline_builds b
+         JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+         WHERE b.id=$1 AND b.owner=$2 AND b.ontology=$3`,
+        [id, scopeOwner, model.document.id],
+        client,
+      );
+      return res.rows[0];
+    });
+    if (!row) throw new NotFound('Pipeline build not found');
+    authorizeDatasource(access, model, String(row.target_datasource), false);
+    const record = mapBuildRow(row);
+    access.requireDataClassification(record.outputClassification);
+    return record;
+  }
+
+  async listRowOutcomes(access: Access, model: PublishedOntology, buildId: string, client?: Sql): Promise<RowOutcomeRecord[]> {
+    const build = await this.getBuild(access, model, buildId, client);
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.pipeline_row_outcomes WHERE build_id=$1 AND owner=$2 ORDER BY created_at, row_locator`,
+        [build.id, build.owner],
+        client,
+      );
+      return res.rows;
+    });
+    return rows.map(row => ({
+      id: String(row.id),
+      buildId: String(row.build_id),
+      inputSnapshotId: String(row.input_snapshot_id),
+      rowLocator: String(row.row_locator),
+      outcome: row.outcome as RowOutcomeRecord['outcome'],
+      objectType: row.object_type ? String(row.object_type) : null,
+      objectId: row.object_id ? String(row.object_id) : null,
+      indexTxId: row.index_tx_id ? String(row.index_tx_id) : null,
+      quarantinedRowId: row.quarantined_row_id ? String(row.quarantined_row_id) : null,
+      entityBindingRevision: row.entity_binding_revision !== null && row.entity_binding_revision !== undefined ? Number(row.entity_binding_revision) : null,
+      detail: row.detail ? String(row.detail) : null,
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+  }
+
+  async listQuarantined(
+    access: Access,
+    model: PublishedOntology,
+    buildId: string,
+    state?: 'open' | 'replayed' | 'dismissed',
+    client?: Sql,
+  ): Promise<QuarantinedRowRecord[]> {
+    const build = await this.getBuild(access, model, buildId, client);
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const params: unknown[] = [build.id, build.owner];
+      let sql = `SELECT * FROM ${this.db.schema}.quarantined_rows WHERE build_id=$1 AND owner=$2`;
+      if (state) {
+        params.push(state);
+        sql += ` AND state=$${params.length}`;
+      }
+      sql += ' ORDER BY created_at, row_locator';
+      return (await this.db.query(sql, params, client)).rows;
+    });
+    const visible: QuarantinedRowRecord[] = [];
+    for (const row of rows) {
+      const rec = mapQuarantinedRow(row);
+      authorizeDatasource(access, model, rec.datasource, false);
+      access.requireDataClassification(rec.classification);
+      visible.push(rec);
+    }
+    return visible;
+  }
+
+  async replayQuarantined(access: Access, model: PublishedOntology, raw: unknown): Promise<PipelineBuildRecord> {
+    const input = replayQuarantinedSchema.parse(raw);
+    if (model.scenario) throw new Conflict('Replaying quarantined rows requires a live publication');
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+
+    const qRows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.quarantined_rows WHERE id = ANY($1::uuid[]) AND owner=$2 AND ontology=$3 ORDER BY created_at, row_locator`,
+        [input.quarantinedRowIds, scopeOwner, model.document.id],
+      );
+      return res.rows.map(mapQuarantinedRow);
+    });
+    if (qRows.length !== input.quarantinedRowIds.length) {
+      throw new NotFound('One or more quarantined rows were not found');
+    }
+    for (const qRow of qRows) {
+      if (qRow.state !== 'open') {
+        throw new Conflict(`Quarantined row ${qRow.id} is already ${qRow.state}`);
+      }
+      authorizeDatasource(access, model, qRow.datasource, true);
+      access.requireDataClassification(qRow.classification);
+    }
+
+    const parentBuildIds = new Set(qRows.map(r => r.buildId));
+    if (parentBuildIds.size !== 1) {
+      throw new InvalidInput('All replayed quarantined rows must belong to the same parent build');
+    }
+    const parentBuildId = [...parentBuildIds][0]!;
+    const parentBuild = await this.getBuild(access, model, parentBuildId);
+    const pipeline = await this.get(access, model, input.pipelineId ?? parentBuild.pipelineId);
+    authorizeDatasource(access, model, pipeline.targetDatasource, true);
+
+    // Load secondary join snapshots if the pipeline has any, from the parent build's snapshots
+    const snapshotsByAlias = new Map<string, InputSnapshotRecord>();
+    const rightRowsByAlias = new Map<string, Record<string, unknown>[]>();
+    const classifications: (Classification | undefined)[] = [
+      model.document.classification,
+      parentBuild.outputClassification,
+      ...qRows.map(r => r.classification),
+    ];
+
+    for (const snapId of parentBuild.inputSnapshotIds) {
+      const snap = await this.snapshots.get(access, model, snapId);
+      const decl = pipeline.definition.inputs.find(i => i.connectionName === snap.connectionName);
+      if (decl && !snapshotsByAlias.has(decl.alias)) {
+        snapshotsByAlias.set(decl.alias, snap);
+        classifications.push(snap.classification);
+        if (decl.alias !== pipeline.definition.primaryInput) {
+          const loaded = await this.snapshots.readAllRows(access, model, snap.id);
+          rightRowsByAlias.set(decl.alias, loaded.rows.map(r => r.data));
+        }
+      }
+    }
+
+    const outputClassification = combineClassification(...classifications);
+    access.requireDataClassification(outputClassification);
+
+    const workingRows: WorkingRow[] = qRows.map(qRow => {
+      const patched = { ...qRow.rawRow, ...(input.patches[qRow.id] ?? {}) };
+      return {
+        inputSnapshotId: qRow.inputSnapshotId,
+        rowLocator: qRow.rowLocator,
+        rawRow: patched,
+        data: structuredClone(patched),
+        sourceQuarantinedRowId: qRow.id,
+      };
+    });
+
+    // For replay, skip build-level minRows check on partial batches (keep row-level expectations & maxQuarantineRatio)
+    const replayPipeline: PipelineDefinitionRecord = {
+      ...pipeline,
+      definition: {
+        ...pipeline.definition,
+        expectations: pipeline.definition.expectations.filter(e => e.kind !== 'row_count_bounds'),
+      },
+    };
+    const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
+      access,
+      model,
+      replayPipeline,
+      workingRows,
+      rightRowsByAlias,
+    );
+
+    const observedAt = input.observedAt ?? new Date().toISOString();
+    return this.persistBuildAndEmit(access, model, pipeline, {
+      mode: 'replay_quarantined',
+      parentBuildId,
+      inputSnapshotIds: [...new Set(qRows.map(r => r.inputSnapshotId))],
+      snapshotsByAlias,
+      outputClassification,
+      outcomes,
+      expectationReport,
+      aborted,
+      observedAt,
+      stream: `pipeline:${pipeline.name}`,
+      resolutionNote: input.resolutionNote,
+    });
+  }
+}
+
+export class Lineage {
+  constructor(private readonly db: Database) {}
+
+  async traceObject(
+    access: Access,
+    model: PublishedOntology,
+    rawRef: ObjectRef,
+    client?: Sql,
+  ): Promise<{
+    ref: ObjectRef;
+    records: {
+      buildId: string;
+      pipelineId: string;
+      pipelineName: string;
+      transformVersion: string;
+      mode: string;
+      inputSnapshotId: string;
+      rowLocator: string;
+      outcome: string;
+      indexTxId: string | null;
+      entityBindingRevision: number | null;
+      detail: string | null;
+      createdAt: string;
+    }[];
+    edges: LineageEdgeRecord[];
+  }> {
+    const ref = objectRefSchema.parse(rawRef);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.read(model, ref.type);
+
+    const outcomeRows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT o.*, b.pipeline_id, b.mode, b.output_classification, p.name AS pipeline_name, p.version AS pipeline_version, p.target_datasource
+         FROM ${this.db.schema}.pipeline_row_outcomes o
+         JOIN ${this.db.schema}.pipeline_builds b ON b.id = o.build_id
+         JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+         WHERE o.owner=$1 AND o.ontology=$2 AND o.object_type=$3 AND o.object_id=$4
+         ORDER BY o.created_at DESC`,
+        [scopeOwner, model.document.id, ref.type, ref.id],
+        client,
+      );
+      return res.rows;
+    });
+
+    const records = [];
+    const buildIds = new Set<string>();
+    for (const row of outcomeRows) {
+      const cls = classificationSchema.parse(row.output_classification);
+      try {
+        authorizeDatasource(access, model, String(row.target_datasource), false);
+        access.requireDataClassification(cls);
+      } catch {
+        continue;
+      }
+      buildIds.add(String(row.build_id));
+      records.push({
+        buildId: String(row.build_id),
+        pipelineId: String(row.pipeline_id),
+        pipelineName: String(row.pipeline_name),
+        transformVersion: `${row.pipeline_name}@${row.pipeline_version}`,
+        mode: String(row.mode),
+        inputSnapshotId: String(row.input_snapshot_id),
+        rowLocator: String(row.row_locator),
+        outcome: String(row.outcome),
+        indexTxId: row.index_tx_id ? String(row.index_tx_id) : null,
+        entityBindingRevision: row.entity_binding_revision !== null && row.entity_binding_revision !== undefined ? Number(row.entity_binding_revision) : null,
+        detail: row.detail ? String(row.detail) : null,
+        createdAt: new Date(String(row.created_at)).toISOString(),
+      });
+    }
+
+    const edges: LineageEdgeRecord[] = [];
+    if (buildIds.size > 0) {
+      const edgeRows = await this.db.withOwner(access.actorOwner, async () => {
+        const res = await this.db.query(
+          `SELECT * FROM ${this.db.schema}.lineage_edges WHERE owner=$1 AND ontology=$2 AND build_id = ANY($3::uuid[]) ORDER BY created_at`,
+          [scopeOwner, model.document.id, [...buildIds]],
+          client,
+        );
+        return res.rows;
+      });
+      for (const row of edgeRows) {
+        edges.push({
+          id: String(row.id),
+          buildId: String(row.build_id),
+          sourceKind: row.source_kind as LineageEdgeRecord['sourceKind'],
+          sourceRef: String(row.source_ref),
+          targetKind: row.target_kind as LineageEdgeRecord['targetKind'],
+          targetRef: String(row.target_ref),
+          transformVersion: String(row.transform_version),
+        });
+      }
+    }
+
+    return { ref, records, edges };
+  }
+
+  async traceProperty(
+    access: Access,
+    model: PublishedOntology,
+    objectType: string,
+    property: string,
+    client?: Sql,
+  ): Promise<{
+    target: string;
+    edges: LineageEdgeRecord[];
+    inputFields: string[];
+  }> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.read(model, objectType);
+    const targetRef = `object:${objectType}:prop:${property}`;
+
+    const allEdges = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT e.*, b.output_classification, p.target_datasource
+         FROM ${this.db.schema}.lineage_edges e
+         JOIN ${this.db.schema}.pipeline_builds b ON b.id = e.build_id
+         JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+         WHERE e.owner=$1 AND e.ontology=$2
+         ORDER BY e.created_at DESC`,
+        [scopeOwner, model.document.id],
+        client,
+      );
+      return res.rows;
+    });
+
+    const authorized: LineageEdgeRecord[] = [];
+    for (const row of allEdges) {
+      try {
+        authorizeDatasource(access, model, String(row.target_datasource), false);
+        access.requireDataClassification(classificationSchema.parse(row.output_classification));
+      } catch {
+        continue;
+      }
+      authorized.push({
+        id: String(row.id),
+        buildId: String(row.build_id),
+        sourceKind: row.source_kind as LineageEdgeRecord['sourceKind'],
+        sourceRef: String(row.source_ref),
+        targetKind: row.target_kind as LineageEdgeRecord['targetKind'],
+        targetRef: String(row.target_ref),
+        transformVersion: String(row.transform_version),
+      });
+    }
+
+    // Walk backward from targetRef scoped per buildId through output_field <- pipeline_step <- input_field
+    const frontierByBuild = new Map<string, Set<string>>();
+    for (const edge of authorized) {
+      if (edge.targetRef === targetRef) {
+        const set = frontierByBuild.get(edge.buildId) ?? new Set<string>();
+        set.add(targetRef);
+        frontierByBuild.set(edge.buildId, set);
+      }
+    }
+    const visitedEdges = new Map<string, LineageEdgeRecord>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const edge of authorized) {
+        const frontier = frontierByBuild.get(edge.buildId);
+        if (frontier && frontier.has(edge.targetRef) && !visitedEdges.has(edge.id)) {
+          visitedEdges.set(edge.id, edge);
+          frontier.add(edge.sourceRef);
+          changed = true;
+        }
+      }
+    }
+
+    const edges = [...visitedEdges.values()];
+    const inputFields = [...new Set(edges.filter(e => e.sourceKind === 'input_field').map(e => e.sourceRef))].sort();
+    return { target: targetRef, edges, inputFields };
+  }
+}

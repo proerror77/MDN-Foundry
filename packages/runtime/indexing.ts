@@ -36,6 +36,7 @@ export async function initializeIndexing(db: Database) {
       UNIQUE(owner,ontology,source,stream,offset_value));
     ALTER TABLE ${db.schema}.index_transactions DROP CONSTRAINT IF EXISTS index_transactions_state_check;
     ALTER TABLE ${db.schema}.index_transactions ADD CONSTRAINT index_transactions_state_check CHECK(state IN('pending','applied','failed','canceled'));
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS actor_owner text;
     CREATE INDEX IF NOT EXISTS index_transactions_queue ON ${db.schema}.index_transactions(state,submitted_at);`);
 }
 
@@ -82,8 +83,8 @@ export class Indexing {
         mapRows(model,input);
         await this.db.query(`INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`SELECT applied_offset FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,[access.principal.owner,model.document.id,input.source,input.stream],client);
-        await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes)],client);
+        await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes)],client);
         row = (await findPrevious()).rows[0]!;
       }
       // Producer identity is the immutable payload at this offset. Its original publication stays pinned across retries.
@@ -136,9 +137,9 @@ export class Indexing {
       const id = randomUUID();
       const fingerprint = digest({ input, release: model.release });
       await this.db.query(
-        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-        [id, access.principal.owner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes)],
+        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes)],
         client,
       );
       await access.refresh(client);
@@ -207,8 +208,14 @@ export class Indexing {
           await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET applied_at=now() WHERE id=$1`,[row.id],client);
           return true;
         }
-        await this.db.setOwner(client, String(row.owner));
-        const model=await this.metadata.get(row.release,client), access=await Access.load(this.db,{owner:row.owner,scopes:row.scopes},client,[String(row.ontology)]);
+        const actorOwner = row.actor_owner ? String(row.actor_owner) : String(row.owner);
+        await this.db.setOwner(client, actorOwner);
+        const model=await this.metadata.get(row.release,client);
+        const principalInput = row.actor_owner
+          ? { owner: String(row.owner), actorOwner, scopes: row.scopes }
+          : { owner: String(row.owner), scopes: row.scopes };
+        const access=await Access.load(this.db,principalInput,client,[String(row.ontology)]);
+        access.requireWriteScope(String(row.owner));
         const input=indexingInputSchema.parse(row.input); authorize(access,model,input.source);
         const graph=new Objects(this.db,model,access,client,{requestId:String(row.id),executor:{kind:'indexer',id:'eigos-indexer'}});
         await graph.lockWrites();

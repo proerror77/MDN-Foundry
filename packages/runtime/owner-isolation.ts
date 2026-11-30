@@ -12,6 +12,7 @@ const protectedTables = [
   'machinery_history', 'scenario_evaluation_suites', 'scenario_evaluation_runs',
   'inbound_deliveries', 'inbound_stream_batches', 'time_series_points',
   'data_connections', 'input_snapshots',
+  'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stream_batches']);
