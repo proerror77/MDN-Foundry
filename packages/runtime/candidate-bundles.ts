@@ -1237,17 +1237,22 @@ export class CandidateBundles {
     while (ifaceChanged) {
       ifaceChanged = false;
       for (const iface of doc.interfaceTypes) {
-        if (!affectedInterfaces.has(iface.apiName)) continue;
-        for (const parent of iface.extends ?? []) {
-          if (!affectedInterfaces.has(parent)) {
-            affectedInterfaces.add(parent);
-            ifaceChanged = true;
+        if (affectedInterfaces.has(iface.apiName)) {
+          for (const parent of iface.extends ?? []) {
+            if (!affectedInterfaces.has(parent)) {
+              affectedInterfaces.add(parent);
+              ifaceChanged = true;
+            }
           }
+        } else if ((iface.extends ?? []).some(parent => affectedInterfaces.has(parent))) {
+          affectedInterfaces.add(iface.apiName);
+          ifaceChanged = true;
         }
       }
     }
 
     // 5. Match Functions & Actions in resolved ontology to fixed point
+    const knownFunctions = new Set(doc.functionTypes.map(fn => fn.apiName));
     const affectedFunctions = new Set<string>(input.changedFunctions);
     const affectedActions = new Set<string>(input.changedActions);
     const affectedComputeEndpointIds = new Set<string>();
@@ -1273,7 +1278,7 @@ export class CandidateBundles {
           affectedComputeEndpointIds.add(String(row.id));
           if (Array.isArray(row.bound_functions)) {
             for (const fnName of row.bound_functions) {
-              if (typeof fnName === 'string') affectedFunctions.add(fnName);
+              if (typeof fnName === 'string' && knownFunctions.has(fnName)) affectedFunctions.add(fnName);
             }
           }
         }

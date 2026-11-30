@@ -84,7 +84,7 @@ export function buildMdnRid(parts: {
     throw new InvalidInput(`Invalid Forge RID type "${parts.type}"`);
   }
   const locator = parts.locator.trim();
-  if (!LOCATOR_RE.test(locator) || locator.includes('..')) {
+  if (!LOCATOR_RE.test(locator) || locator.includes('..') || locator.endsWith('.')) {
     throw new InvalidInput(`Invalid RID locator "${parts.locator}"`);
   }
   return `${MDN_RID_PREFIX}.${parts.service}.${instance}.${parts.type}.${locator}`;
@@ -92,7 +92,8 @@ export function buildMdnRid(parts: {
 
 export function parseMdnRid(raw: string): ParsedMdnRid | null {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
+  if (raw !== raw.trim()) return null;
+  const trimmed = raw;
   if (!trimmed.startsWith(`${MDN_RID_PREFIX}.`)) return null;
   const rest = trimmed.slice(MDN_RID_PREFIX.length + 1);
   const firstDot = rest.indexOf('.');
@@ -115,7 +116,7 @@ export function parseMdnRid(raw: string): ParsedMdnRid | null {
   }
 
   const locator = afterInstance.slice(thirdDot + 1);
-  if (!LOCATOR_RE.test(locator) || locator.includes('..')) return null;
+  if (!LOCATOR_RE.test(locator) || locator.includes('..') || locator.endsWith('.')) return null;
 
   return {
     rid: trimmed,

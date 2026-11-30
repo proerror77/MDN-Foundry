@@ -182,6 +182,8 @@ test('MDN RID helpers construct, parse, and validate Foundry & Forge RIDs strict
   assert.equal(isValidMdnRid('rid.mdn.forge.main.object-type.CatalogOps.Shipment'), false);
   assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps..Bad'), false);
   assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps/Bad'), false);
+  assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps.TrailingDot.'), false);
+  assert.equal(isValidMdnRid(` ${fnRid}`), false);
   assert.throws(() => buildMdnRid({ service: 'foundry', type: 'agent', locator: 'abc' }));
   assert.throws(() => requireMdnRid('not-a-rid'));
 });
@@ -328,8 +330,19 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
   }
   assert.ok(ridMap.get(pipeRid)!.dependencies.includes(connRid));
   assert.ok(ridMap.get(dsRid)!.dependencies.includes(pipeRid));
+  assert.equal(ridMap.get(connRid)!.dependencies.includes(dsRid), false, 'data-connection must not create cycle to data-source');
   assert.ok(ridMap.get(actRid)!.dependencies.includes(recFnRid));
   assert.ok(ridMap.get(profRid)!.dependencies.includes(actRid));
+
+  // Verify upstream lineage from data-connection does NOT loop back into downstream data-source/pipeline
+  const connUpstream = await alice.resourceLineage<{ nodes: { rid: string }[] }>({
+    rid: connRid,
+    direction: 'upstream',
+    maxDepth: 5,
+  });
+  const connUpstreamRids = new Set(connUpstream.nodes.map(n => n.rid));
+  assert.equal(connUpstreamRids.has(dsRid), false);
+  assert.equal(connUpstreamRids.has(pipeRid), false);
 
   // 4. Verify owner isolation: Bob sees shared Ontology definitions but NOT Alice's data connection or pipeline
   const bobCatalog = await bob.listResources<{ rid: string; kind: string }>();

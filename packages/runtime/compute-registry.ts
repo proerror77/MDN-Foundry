@@ -2,11 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
-import type { LookupFunction } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { foundryComputeEndpointRid } from '../core/rid.js';
-import { classificationSchema, internalClassification, type Classification } from '../ontology/classification.js';
+import {
+  classificationSchema,
+  combineClassification,
+  internalClassification,
+  type Classification,
+} from '../ontology/classification.js';
 import { Access } from './access.js';
 import {
   type DataConnectionDnsLookup,
@@ -123,6 +128,7 @@ export interface ComputeInvocationRecord {
   functionName: string | null;
   externalJobId: string | null;
   status: 'succeeded' | 'failed' | 'queued' | 'running';
+  classification: Classification;
   inputDigest: string;
   outputDigest: string | null;
   durationMs: number;
@@ -179,6 +185,7 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       function_name text,
       external_job_id text,
       status text NOT NULL CHECK (status IN ('succeeded', 'failed', 'queued', 'running')),
+      classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
       input_digest text NOT NULL,
       output_digest text,
       duration_ms integer NOT NULL DEFAULT 0,
@@ -188,6 +195,8 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       created_at timestamptz NOT NULL DEFAULT now(),
       completed_at timestamptz
     );
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb;
     CREATE INDEX IF NOT EXISTS compute_invocations_lookup
       ON ${s}.compute_invocations (owner, ontology, endpoint_id, created_at DESC);
   `);
@@ -232,6 +241,7 @@ function mapInvocationRow(row: Record<string, unknown>): ComputeInvocationRecord
     functionName: row.function_name ? String(row.function_name) : null,
     externalJobId: row.external_job_id ? String(row.external_job_id) : null,
     status: row.status as ComputeInvocationRecord['status'],
+    classification: (row.classification as Classification) ?? internalClassification,
     inputDigest: String(row.input_digest),
     outputDigest: row.output_digest ? String(row.output_digest) : null,
     durationMs: Number(row.duration_ms),
@@ -301,27 +311,44 @@ async function pinnedHttpPostJson(
         },
         agent: false,
         lookup: customLookup,
-        ...(url.protocol === 'https:' ? { servername: cleanHost } : {}),
+        ...(url.protocol === 'https:'
+          ? {
+            rejectUnauthorized: true,
+            ...(isIP(cleanHost) ? {} : { servername: cleanHost }),
+          }
+          : {}),
       },
       res => {
         const statusCode = res.statusCode ?? 0;
         if (statusCode >= 300 && statusCode < 400) {
           res.destroy();
+          req.destroy();
           finish(new Conflict(`Compute endpoint returned redirect (${statusCode}); redirects are forbidden`));
           return;
         }
         const chunks: Buffer[] = [];
         let total = 0;
         res.on('data', (chunk: Buffer) => {
+          if (settled) return;
           total += chunk.byteLength;
           if (total > options.maxBytes) {
             res.destroy();
+            req.destroy();
             finish(new Conflict(`Compute endpoint response exceeded maxResponseBytes (${options.maxBytes})`));
             return;
           }
           chunks.push(chunk);
         });
-        res.on('end', () => finish(undefined, { statusCode, body: Buffer.concat(chunks) }));
+        res.on('aborted', () => {
+          finish(new Conflict('Compute endpoint response stream aborted before completion'));
+        });
+        res.on('end', () => {
+          if (!res.complete) {
+            finish(new Conflict('Compute endpoint closed connection before completing response'));
+            return;
+          }
+          finish(undefined, { statusCode, body: Buffer.concat(chunks) });
+        });
         res.on('error', err => finish(err));
       },
     );
@@ -329,6 +356,7 @@ async function pinnedHttpPostJson(
     const timer = setTimeout(() => {
       req.destroy(new Conflict(`Compute endpoint timed out after ${options.timeoutMs}ms`));
     }, options.timeoutMs);
+    timer.unref();
 
     req.on('error', err => finish(err));
     req.write(bodyBytes);
@@ -352,7 +380,11 @@ export class ComputeRegistry {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
-    access.requireDataClassification(input.classification);
+    const effectiveClassification = combineClassification(
+      model.document.classification ?? internalClassification,
+      input.classification,
+    );
+    access.requireDataClassification(effectiveClassification);
 
     if (FORBIDDEN_HEADERS.has(input.authHeader.toLowerCase())) {
       throw new InvalidInput(`Header "${input.authHeader}" cannot be configured as authHeader`);
@@ -383,15 +415,26 @@ export class ComputeRegistry {
       authPrefix: input.authPrefix,
       timeoutMs: input.timeoutMs,
       maxResponseBytes: input.maxResponseBytes,
-      classification: input.classification,
+      classification: effectiveClassification,
       inputSchema: input.inputSchema,
       outputSchema: input.outputSchema,
       boundFunctions,
     });
 
     const id = randomUUID();
-    const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
-      this.db.query(
+    const runUpsert = async (tx: Sql) => {
+      const existing = (await this.db.query<{ classification: Classification }>(
+        `SELECT classification FROM ${this.db.schema}.compute_endpoints
+         WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4
+         FOR UPDATE`,
+        [scopeOwner, model.document.id, input.name, input.version],
+        tx,
+      )).rows[0];
+      if (existing) {
+        access.requireDataClassification(existing.classification);
+      }
+
+      const { rows: [row] } = await this.db.query(
         `INSERT INTO ${this.db.schema}.compute_endpoints
           (id, owner, ontology, name, version, kind, execution_mode, endpoint_url, secret_ref,
            auth_header, auth_prefix, timeout_ms, max_response_bytes, classification,
@@ -427,17 +470,18 @@ export class ComputeRegistry {
           input.authPrefix,
           input.timeoutMs,
           input.maxResponseBytes,
-          JSON.stringify(input.classification),
+          JSON.stringify(effectiveClassification),
           JSON.stringify(input.inputSchema),
           JSON.stringify(input.outputSchema),
           JSON.stringify(boundFunctions),
           configDigest,
           access.actorOwner,
         ],
-        client,
-      ),
-    );
-    return mapEndpointRow(row!);
+        tx,
+      );
+      return mapEndpointRow(row!);
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runUpsert(client) : this.db.transaction(runUpsert)));
   }
 
   async list(
@@ -465,8 +509,7 @@ export class ComputeRegistry {
       params.push(input.name);
       sql += ` AND name=$${params.length}`;
     }
-    params.push(input.limit);
-    sql += ` ORDER BY name, version LIMIT $${params.length}`;
+    sql += ' ORDER BY name, version';
 
     const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query(sql, params, client));
     return rows
@@ -478,7 +521,8 @@ export class ComputeRegistry {
         } catch {
           return false;
         }
-      });
+      })
+      .slice(0, input.limit);
   }
 
   async get(access: Access, model: PublishedOntology, endpointId: string, client?: Sql): Promise<ComputeEndpointRecord> {
@@ -508,18 +552,28 @@ export class ComputeRegistry {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
-    const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
-      this.db.query(
+    const runUpdate = async (tx: Sql) => {
+      const existing = (await this.db.query<{ classification: Classification }>(
+        `SELECT classification FROM ${this.db.schema}.compute_endpoints
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         FOR UPDATE`,
+        [input.endpointId, scopeOwner, model.document.id],
+        tx,
+      )).rows[0];
+      if (!existing) throw new NotFound('Compute endpoint not found');
+      access.requireDataClassification(existing.classification);
+      const { rows: [row] } = await this.db.query(
         `UPDATE ${this.db.schema}.compute_endpoints
          SET status=$4, updated_at=now()
          WHERE id=$1 AND owner=$2 AND ontology=$3
          RETURNING *`,
         [input.endpointId, scopeOwner, model.document.id, input.status],
-        client,
-      ),
-    );
-    if (!row) throw new NotFound('Compute endpoint not found');
-    return mapEndpointRow(row);
+        tx,
+      );
+      if (!row) throw new NotFound('Compute endpoint not found');
+      return mapEndpointRow(row);
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runUpdate(client) : this.db.transaction(runUpdate)));
   }
 
   async invoke(
@@ -538,7 +592,7 @@ export class ComputeRegistry {
     }
 
     if (input.functionName) {
-      if (ep.boundFunctions.length > 0 && !ep.boundFunctions.includes(input.functionName)) {
+      if (!ep.boundFunctions.includes(input.functionName)) {
         throw new Conflict(`Compute endpoint "${ep.name}" is not bound to function "${input.functionName}"`);
       }
       access.require(model.document.id, 'execute_function', `${model.document.id}/function/${input.functionName}`);
@@ -620,8 +674,8 @@ export class ComputeRegistry {
       this.db.query(
         `INSERT INTO ${this.db.schema}.compute_invocations
           (id, owner, ontology, endpoint_id, endpoint_rid, function_name, external_job_id,
-           status, input_digest, output_digest, duration_ms, result, error, actor, completed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+           status, classification, input_digest, output_digest, duration_ms, result, error, actor, completed_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          RETURNING *`,
         [
           invocationId,
@@ -632,6 +686,7 @@ export class ComputeRegistry {
           input.functionName ?? null,
           externalJobId,
           status,
+          JSON.stringify(ep.classification),
           inputDigest,
           outputDigest,
           durationMs,
@@ -663,6 +718,8 @@ export class ComputeRegistry {
       ),
     );
     if (!row) throw new NotFound('Compute invocation not found');
-    return mapInvocationRow(row);
+    const record = mapInvocationRow(row);
+    access.requireDataClassification(record.classification);
+    return record;
   }
 }

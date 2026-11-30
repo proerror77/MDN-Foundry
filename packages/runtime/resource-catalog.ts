@@ -163,6 +163,8 @@ export class ResourceCatalog {
 
     // 1. Persisted D1 DataConnections, Pipelines, and External Compute/Model Endpoints (RLS + classification filtered)
     const connectionByName = new Map<string, string>();
+    const authorizedConnectionIds = new Set<string>();
+    const dataSourceToDirectConnections = new Map<string, string[]>();
     const dataSourceToPipelines = new Map<string, string[]>();
     const functionToComputeEndpoints = new Map<string, string[]>();
 
@@ -191,9 +193,11 @@ export class ResourceCatalog {
         }
         const rid = foundryDataConnectionRid(row.id);
         connectionByName.set(row.name, rid);
-        const deps: string[] = [ontRid];
+        authorizedConnectionIds.add(row.id);
         if (row.datasource && knownDataSources.has(row.datasource)) {
-          deps.push(foundryDataSourceRid(ontologyId, row.datasource));
+          const list = dataSourceToDirectConnections.get(row.datasource) ?? [];
+          list.push(rid);
+          dataSourceToDirectConnections.set(row.datasource, list);
         }
         put({
           rid,
@@ -203,7 +207,7 @@ export class ResourceCatalog {
           owner: scopeOwner,
           version: null,
           status: row.sync_mode,
-          dependencies: deps,
+          dependencies: [ontRid],
           metadata: {
             connectionId: row.id,
             connectionKind: row.kind,
@@ -242,7 +246,7 @@ export class ResourceCatalog {
             if (typeof rec.connectionName === 'string' && connectionByName.has(rec.connectionName)) {
               deps.push(connectionByName.get(rec.connectionName)!);
             }
-            if (typeof rec.connectionId === 'string') {
+            if (typeof rec.connectionId === 'string' && authorizedConnectionIds.has(rec.connectionId)) {
               deps.push(foundryDataConnectionRid(rec.connectionId));
             }
           }
@@ -334,11 +338,13 @@ export class ResourceCatalog {
       }
     });
 
-    // 2. DataSources
+    // 2. DataSources (depend on mediating pipelines, or directly on bound data connections if no pipeline mediates)
     const objectTypeToDataSources = new Map<string, string[]>();
     for (const ds of doc.dataSources) {
       const rid = foundryDataSourceRid(ontologyId, ds.apiName);
-      const deps = [ontRid, ...(dataSourceToPipelines.get(ds.apiName) ?? [])];
+      const pipeDeps = dataSourceToPipelines.get(ds.apiName) ?? [];
+      const connDeps = pipeDeps.length > 0 ? [] : (dataSourceToDirectConnections.get(ds.apiName) ?? []);
+      const deps = [ontRid, ...pipeDeps, ...connDeps];
       const list = objectTypeToDataSources.get(ds.objectType) ?? [];
       list.push(rid);
       objectTypeToDataSources.set(ds.objectType, list);
@@ -633,6 +639,14 @@ export class ResourceCatalog {
         for (const ref of Object.values(pipelines)) {
           if (ref && typeof ref === 'object' && typeof (ref as Record<string, unknown>).pipelineId === 'string') {
             deps.push(foundryPipelineRid((ref as Record<string, unknown>).pipelineId as string));
+          }
+        }
+        const externalArtifacts = manifest.externalArtifacts && typeof manifest.externalArtifacts === 'object'
+          ? (manifest.externalArtifacts as Record<string, unknown>)
+          : {};
+        for (const ext of Object.values(externalArtifacts)) {
+          if (ext && typeof ext === 'object' && typeof (ext as Record<string, unknown>).rid === 'string') {
+            deps.push((ext as Record<string, unknown>).rid as string);
           }
         }
         put({

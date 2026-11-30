@@ -360,6 +360,22 @@ test('ComputeRegistry (sync + async + SSRF + RLS + lineage + impact) and Unified
   assert.deepEqual(diff.externalArtifacts.changed, ['fwaAgent']);
   assert.deepEqual(diff.externalArtifacts.removed, []);
 
+  // Unbound compute endpoint cannot be invoked by spoofing an unbound functionName
+  const unboundEp = await alice.registerComputeEndpoint<{ id: string }>({
+    name: 'unbound-scorer',
+    kind: 'ml_model',
+    endpointUrl: `${computeBaseUrl}/score`,
+    secretRef: 'vault:compute/fwa#token',
+    boundFunctions: [],
+  });
+  await assert.rejects(() =>
+    alice.invokeComputeEndpoint({
+      endpointId: unboundEp.id,
+      functionName: 'ScoreFwaRisk',
+      input: { claimId: 'X' },
+    }),
+  );
+
   // Disabling endpoint blocks further invocations
   await alice.setComputeEndpointStatus({ endpointId: fwaModel.id, status: 'disabled' });
   await assert.rejects(() =>
