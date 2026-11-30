@@ -1322,6 +1322,82 @@ export class CandidateBundles {
       }
     }
 
+    // 5b. Propagate affectedFunctions into pipelines executing them via wasm_row_transform steps,
+    // then expand target datasources/objectTypes and re-run function/action convergence if needed.
+    if (affectedFunctions.size > 0) {
+      const pipeRows = await this.db.withOwner(access.actorOwner, async () =>
+        (await this.db.query<{ id: string; definition: Record<string, unknown>; target_datasource: string }>(
+          `SELECT id, definition, target_datasource
+           FROM ${this.db.schema}.pipeline_definitions
+           WHERE owner=$1 AND ontology=$2`,
+          [scopeOwner, model.document.id],
+          client,
+        )).rows,
+      );
+      let expandedFromPipelines = false;
+      for (const row of pipeRows) {
+        const steps = Array.isArray(row.definition?.steps) ? row.definition.steps : [];
+        const usesAffectedFn = steps.some(
+          step => step && typeof step === 'object'
+            && (step as Record<string, unknown>).kind === 'wasm_row_transform'
+            && typeof (step as Record<string, unknown>).functionName === 'string'
+            && affectedFunctions.has((step as Record<string, unknown>).functionName as string),
+        );
+        if (!usesAffectedFn) continue;
+        affectedPipelineIds.add(String(row.id));
+        const ds = doc.dataSources.find(d => d.apiName === row.target_datasource);
+        if (ds) {
+          if (!affectedDataSources.has(ds.apiName)) {
+            affectedDataSources.add(ds.apiName);
+            expandedFromPipelines = true;
+          }
+          if (!typeSet.has(ds.objectType)) {
+            typeSet.add(ds.objectType);
+            expandedFromPipelines = true;
+          }
+        }
+      }
+      if (expandedFromPipelines) {
+        let converge = true;
+        while (converge) {
+          converge = false;
+          for (const fn of doc.functionTypes) {
+            if (affectedFunctions.has(fn.apiName)) continue;
+            const deps = fn.dependencies;
+            if (
+              deps?.objectTypes?.some(t => typeSet.has(t))
+              || deps?.interfaceTypes?.some(i => affectedInterfaces.has(i))
+              || deps?.dataSources?.some(d => affectedDataSources.has(d))
+              || deps?.functions?.some(f => affectedFunctions.has(f))
+              || deps?.actions?.some(a => affectedActions.has(a))
+            ) {
+              affectedFunctions.add(fn.apiName);
+              converge = true;
+            }
+          }
+          for (const act of doc.actionTypes) {
+            if (affectedActions.has(act.apiName)) continue;
+            const touchesParam = Object.values(act.objectParameters).some(
+              t => typeSet.has(t) || affectedInterfaces.has(t),
+            );
+            const touchesFn = Boolean(act.function && affectedFunctions.has(act.function));
+            const touchesCriteria = act.submissionCriteria.some(c => affectedFunctions.has(c.function));
+            const touchesRules = (act.rules ?? []).some(rule => {
+              if (rule.op === 'createObject') return typeSet.has(rule.object.type);
+              if (rule.op === 'addLink' || rule.op === 'removeLink') {
+                return typeSet.has(rule.from.type) || typeSet.has(rule.to.type);
+              }
+              return false;
+            });
+            if (touchesParam || touchesFn || touchesCriteria || touchesRules) {
+              affectedActions.add(act.apiName);
+              converge = true;
+            }
+          }
+        }
+      }
+    }
+
     // 6. Match AgentProfiles referencing any affected ObjectType, Interface, Function, Action, or DataSource
     const affectedAgentProfiles = new Set<string>();
     for (const prof of doc.agentProfiles ?? []) {

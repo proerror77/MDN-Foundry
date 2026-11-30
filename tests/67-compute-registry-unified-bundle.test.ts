@@ -268,6 +268,24 @@ test('ComputeRegistry (sync + async + SSRF + RLS + lineage + impact) and Unified
   assert.equal(asyncInv.status, 'queued');
   assert.equal(asyncInv.externalJobId, 'gpu-job-9001');
 
+  // Complete async invocation via governed completion path and verify terminal state + duplicate rejection
+  const completedAsync = await alice.completeComputeInvocation<{
+    id: string;
+    status: string;
+    result: { optimizedCount: number };
+    completedAt: string | null;
+  }>({
+    invocationId: asyncInv.id,
+    status: 'succeeded',
+    result: { optimizedCount: 500 },
+  });
+  assert.equal(completedAsync.status, 'succeeded');
+  assert.equal(completedAsync.result.optimizedCount, 500);
+  assert.ok(completedAsync.completedAt);
+  await assert.rejects(() =>
+    alice.completeComputeInvocation({ invocationId: asyncInv.id, status: 'succeeded', result: {} }),
+  );
+
   // Redirect rejection
   const redirEp = await alice.registerComputeEndpoint<{ id: string }>({
     name: 'redirect-test',

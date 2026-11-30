@@ -11,18 +11,21 @@ import {
   foundryDataConnectionRid,
   foundryDataSourceRid,
   foundryDecisionPolicyRid,
+  foundryDerivedPropertyRid,
   foundryFunctionRid,
   foundryInterfaceRid,
   foundryObjectTypeRid,
   foundryOntologyRid,
   foundryPipelineRid,
   foundryProcessRid,
+  foundryPropertyRid,
   foundrySolutionInstallationRid,
   requireMdnRid,
 } from '../core/rid.js';
 import type { Classification } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
+import { authorizeDatasourceAccess } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 
@@ -188,6 +191,7 @@ export class ResourceCatalog {
       for (const row of connRows) {
         try {
           access.requireDataClassification(row.classification);
+          authorizeDatasourceAccess(access, model, row.datasource, false);
         } catch {
           continue;
         }
@@ -408,6 +412,29 @@ export class ResourceCatalog {
           hasMachinery: Boolean(ot.machinery),
         },
       });
+
+      for (const [propName, propDef] of Object.entries(ot.properties)) {
+        const isDerived = Boolean(propDef.derived);
+        const propRid = isDerived
+          ? foundryDerivedPropertyRid(ontologyId, ot.apiName, propName)
+          : foundryPropertyRid(ontologyId, ot.apiName, propName);
+        put({
+          rid: propRid,
+          kind: isDerived ? 'derived-property' : 'property',
+          name: `${ot.apiName}.${propName}`,
+          ontology: ontologyId,
+          owner: scopeOwner,
+          version: model.release,
+          status: 'active',
+          dependencies: [rid],
+          metadata: {
+            objectType: ot.apiName,
+            property: propName,
+            derived: isDerived,
+            required: Boolean(propDef.required),
+          },
+        });
+      }
 
       if (ot.machinery) {
         const procRid = foundryProcessRid(ontologyId, ot.apiName);

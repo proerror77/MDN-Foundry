@@ -389,14 +389,23 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
   assert.ok(impact.affectedRids.includes(actRid));
   assert.ok(impact.affectedRids.includes(profRid));
 
-  // 7. Verify property-seeded impact also emits canonical property RIDs
+  // 7. Verify property-seeded impact also emits canonical property RIDs that resolve in resourceLineage
+  const propRid = foundryPropertyRid(doc.id, 'Shipment', 'etaHours');
   const propImpact = await alice.analyzeChangeImpact<{
     affectedRids: string[];
     affectedAgentProfiles: string[];
   }>({
     changedProperties: [{ objectType: 'Shipment', property: 'etaHours' }],
   });
-  assert.ok(propImpact.affectedRids.includes(foundryPropertyRid(doc.id, 'Shipment', 'etaHours')));
+  assert.ok(propImpact.affectedRids.includes(propRid));
   assert.ok(propImpact.affectedRids.includes(objRid));
   assert.deepEqual(propImpact.affectedAgentProfiles, ['DispatchCoordinator']);
+
+  const propLineage = await alice.resourceLineage<{ root: { rid: string }; nodes: { rid: string }[] }>({
+    rid: propRid,
+    direction: 'upstream',
+    maxDepth: 2,
+  });
+  assert.equal(propLineage.root.rid, propRid);
+  assert.ok(propLineage.nodes.some(n => n.rid === objRid));
 });

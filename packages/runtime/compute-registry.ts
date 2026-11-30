@@ -93,6 +93,16 @@ export const getComputeInvocationSchema = z.strictObject({
   invocationId: z.uuid(),
 });
 
+export const completeComputeInvocationSchema = z.strictObject({
+  invocationId: z.uuid(),
+  status: z.enum(['succeeded', 'failed']),
+  result: z.unknown().optional(),
+  error: z.string().min(1).max(2000).optional(),
+}).refine(
+  v => (v.status === 'failed' ? Boolean(v.error) : v.error === undefined),
+  { message: 'Failed completions require an error message; succeeded completions must not include error' },
+);
+
 export interface ComputeEndpointRecord {
   id: string;
   rid: string;
@@ -600,9 +610,11 @@ export class ComputeRegistry {
       access.require(model.document.id, 'edit_definition', model.document.id);
     }
 
+    const invocationId = randomUUID();
     const headers: Record<string, string> = {
       'x-mdn-ontology': model.document.id,
       'x-mdn-compute-endpoint-rid': ep.rid,
+      'x-mdn-compute-invocation-id': invocationId,
     };
     if (input.idempotencyKey) {
       headers['x-idempotency-key'] = input.idempotencyKey;
@@ -620,6 +632,7 @@ export class ComputeRegistry {
 
     const requestBody = Buffer.from(
       JSON.stringify({
+        invocationId,
         ontology: model.document.id,
         ontologyRelease: model.release,
         endpointRid: ep.rid,
@@ -667,7 +680,6 @@ export class ComputeRegistry {
     }
 
     const durationMs = Math.max(0, Date.now() - startedAt);
-    const invocationId = randomUUID();
     const completedAt = status === 'succeeded' || status === 'failed' ? new Date().toISOString() : null;
 
     const { rows: [invRow] } = await this.db.withOwner(access.actorOwner, () =>
@@ -721,5 +733,60 @@ export class ComputeRegistry {
     const record = mapInvocationRow(row);
     access.requireDataClassification(record.classification);
     return record;
+  }
+
+  async completeInvocation(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ComputeInvocationRecord> {
+    const input = completeComputeInvocationSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+
+    const runComplete = async (tx: Sql) => {
+      const existingRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.compute_invocations
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         FOR UPDATE`,
+        [input.invocationId, scopeOwner, model.document.id],
+        tx,
+      )).rows[0];
+      if (!existingRow) throw new NotFound('Compute invocation not found');
+      const existing = mapInvocationRow(existingRow);
+      access.requireDataClassification(existing.classification);
+      if (existing.status !== 'queued' && existing.status !== 'running') {
+        throw new Conflict(`Compute invocation "${existing.id}" is already terminal (${existing.status})`);
+      }
+
+      const resultVal = input.status === 'succeeded' ? (input.result ?? {}) : null;
+      const outputDigest = resultVal !== null ? digest(resultVal) : null;
+      const errorMessage = input.status === 'failed' ? (input.error ?? 'Async compute job failed') : null;
+      const completedAt = new Date().toISOString();
+      const totalDurationMs = Math.max(existing.durationMs, Date.now() - Date.parse(existing.createdAt));
+
+      const { rows: [updated] } = await this.db.query(
+        `UPDATE ${this.db.schema}.compute_invocations
+         SET status=$4, result=$5, output_digest=$6, error=$7, duration_ms=$8, completed_at=$9
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         RETURNING *`,
+        [
+          input.invocationId,
+          scopeOwner,
+          model.document.id,
+          input.status,
+          resultVal !== null ? JSON.stringify(resultVal) : null,
+          outputDigest,
+          errorMessage,
+          totalDurationMs,
+          completedAt,
+        ],
+        tx,
+      );
+      return mapInvocationRow(updated!);
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runComplete(client) : this.db.transaction(runComplete)));
   }
 }

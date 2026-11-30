@@ -116,6 +116,7 @@ import {
   setComputeEndpointStatusSchema,
   invokeComputeEndpointSchema,
   getComputeInvocationSchema,
+  completeComputeInvocationSchema,
 } from './compute-registry.js';
 import {
   SolutionInstaller,
@@ -1545,6 +1546,13 @@ export function ontologyServices(
     getComputeInvocationSchema,
     false,
     async (a, input) => computeRegistry.getInvocation(a, await active(), input.invocationId),
+  );
+  register(
+    'complete_compute_invocation',
+    'Record the terminal result or error for a queued/running async_callback Compute/Model invocation.',
+    completeComputeInvocationSchema,
+    true,
+    async (a, input) => computeRegistry.completeInvocation(a, await active(), input),
   );
   register(
     'analyze_change_impact',

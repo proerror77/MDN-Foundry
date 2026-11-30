@@ -1347,7 +1347,7 @@ export async function initializeDataConnections(db: Database): Promise<void> {
   `);
 }
 
-function authorizeDatasourceAccess(access: Access, model: PublishedOntology, datasource: string | null, write: boolean): void {
+export function authorizeDatasourceAccess(access: Access, model: PublishedOntology, datasource: string | null, write: boolean): void {
   if (!datasource) return;
   access.definition(model, 'datasource', datasource);
   if (write) {
