@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { mkdir, open as openFile, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
 import pg from 'pg';
 import { z } from 'zod';
@@ -225,13 +224,52 @@ async function resolveContainedFile(rawPath: string, allowedRoots: readonly stri
   return resolvedFile;
 }
 
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk);
+function compareWatermark(a: string, b: string, colType: ProbedColumnType | undefined): number {
+  if (colType === 'timestamp') {
+    const ta = Date.parse(a);
+    const tb = Date.parse(b);
+    if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  } else if (colType === 'integer' || colType === 'number') {
+    const na = Number(a);
+    const nb = Number(b);
+    if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
   }
-  return hash.digest('hex');
+  return a < b ? -1 : a > b ? 1 : 0;
 }
+
+function encodeCsvField(value: unknown, delimiter: string): string {
+  if (value === null || value === undefined) return '';
+  const text = String(value);
+  if (text.includes(delimiter) || text.includes('"') || text.includes('\n') || text.includes('\r')) {
+    return `"${text.replaceAll('"', '""')}"`;
+  }
+  return text;
+}
+
+function encodeCsvSnapshot(headers: string[], rows: Record<string, unknown>[], delimiter: string, hasHeader: boolean): Buffer {
+  const lines: string[] = [];
+  if (hasHeader) lines.push(headers.map(h => encodeCsvField(h, delimiter)).join(delimiter));
+  for (const row of rows) {
+    lines.push(headers.map(h => encodeCsvField(row[h], delimiter)).join(delimiter));
+  }
+  return Buffer.from(lines.join('\n') + (lines.length ? '\n' : ''), 'utf8');
+}
+
+const snapshotCaptureOptionsSchema = z.discriminatedUnion('storageFormat', [
+  z.strictObject({
+    storageFormat: z.literal('csv'),
+    delimiter: z.string().length(1),
+    hasHeader: z.boolean(),
+    encoding: z.enum(['utf8']),
+  }),
+  z.strictObject({
+    storageFormat: z.literal('parquet'),
+  }),
+  z.strictObject({
+    storageFormat: z.literal('ndjson'),
+  }),
+]);
+type SnapshotCaptureOptions = z.infer<typeof snapshotCaptureOptionsSchema>;
 
 /** RFC 4180 CSV parser supporting quoted fields, escaped quotes (""), and CRLF/LF newlines. */
 export function parseCsvRecords(content: string, delimiter = ','): string[][] {
@@ -239,6 +277,7 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let sawQuoted = false;
   let i = 0;
   // Strip UTF-8 BOM if present
   if (content.charCodeAt(0) === 0xfeff) i = 1;
@@ -261,6 +300,7 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
     }
     if (ch === '"' && field.length === 0) {
       inQuotes = true;
+      sawQuoted = true;
       i += 1;
     } else if (ch === delimiter) {
       row.push(field);
@@ -269,8 +309,9 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
     } else if (ch === '\r' || ch === '\n') {
       row.push(field);
       field = '';
-      if (row.length > 1 || row[0] !== '') rows.push(row);
+      if (row.length > 1 || row[0] !== '' || sawQuoted) rows.push(row);
       row = [];
+      sawQuoted = false;
       if (ch === '\r' && content[i + 1] === '\n') i += 2;
       else i += 1;
     } else {
@@ -279,9 +320,9 @@ export function parseCsvRecords(content: string, delimiter = ','): string[][] {
     }
   }
   if (inQuotes) throw new InvalidInput('Malformed CSV: unterminated quoted field');
-  if (field.length > 0 || row.length > 0) {
+  if (field.length > 0 || row.length > 0 || sawQuoted) {
     row.push(field);
-    if (row.length > 1 || row[0] !== '') rows.push(row);
+    if (row.length > 1 || row[0] !== '' || sawQuoted) rows.push(row);
   }
   return rows;
 }
@@ -478,70 +519,64 @@ function mapParquetPhysicalType(physicalType: number | undefined, convertedType:
   }
 }
 
-export async function probeParquetFile(filePath: string): Promise<{ schema: ProbedSchema; rowCount: number }> {
-  const fh = await openFile(filePath, 'r');
-  try {
-    const info = await fh.stat();
-    if (info.size < 12) throw new InvalidInput('File is too small to be a valid Parquet file');
-    const head = Buffer.alloc(4);
-    await fh.read(head, 0, 4, 0);
-    if (head.toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet header magic');
-    const tail = Buffer.alloc(8);
-    await fh.read(tail, 0, 8, info.size - 8);
-    if (tail.subarray(4, 8).toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet footer magic');
-    const footerLen = tail.readUInt32LE(0);
-    if (footerLen === 0 || footerLen + 12 > info.size || footerLen > 16 * 1024 * 1024) {
-      throw new InvalidInput('Invalid Parquet footer length');
-    }
-    const footer = Buffer.alloc(footerLen);
-    await fh.read(footer, 0, footerLen, info.size - 8 - footerLen);
-    const reader = new CompactReader(footer);
-    let lastField = 0;
-    let rowCount = 0;
-    const columns: ProbedColumn[] = [];
-    for (;;) {
-      const header = reader.readFieldHeader(lastField);
-      if (!header) break;
-      lastField = header.fieldId;
-      if (header.fieldId === 2 && header.type === 9) {
-        const { count } = reader.readListHeader();
-        for (let i = 0; i < count; i++) {
-          let elemLast = 0;
-          let physicalType: number | undefined;
-          let repetitionType: number | undefined;
-          let name: string | undefined;
-          let numChildren: number | undefined;
-          let convertedType: number | undefined;
-          for (;;) {
-            const eh = reader.readFieldHeader(elemLast);
-            if (!eh) break;
-            elemLast = eh.fieldId;
-            if (eh.fieldId === 1 && eh.type === 5) physicalType = Number(reader.readZigZag());
-            else if (eh.fieldId === 3 && eh.type === 5) repetitionType = Number(reader.readZigZag());
-            else if (eh.fieldId === 4 && eh.type === 8) name = reader.readBinary().toString('utf8');
-            else if (eh.fieldId === 5 && eh.type === 5) numChildren = Number(reader.readZigZag());
-            else if (eh.fieldId === 6 && eh.type === 5) convertedType = Number(reader.readZigZag());
-            else reader.skip(eh.type);
-          }
-          // Skip root schema element (which has numChildren > 0 and no physicalType)
-          if (name && physicalType !== undefined && (numChildren === undefined || numChildren === 0)) {
-            columns.push({
-              name,
-              type: mapParquetPhysicalType(physicalType, convertedType),
-              nullable: repetitionType !== 0, // REQUIRED = 0, OPTIONAL = 1, REPEATED = 2
-            });
-          }
-        }
-      } else if (header.fieldId === 3 && header.type === 6) {
-        rowCount = Number(reader.readZigZag());
-      } else {
-        reader.skip(header.type);
-      }
-    }
-    return { schema: { format: 'parquet', columns }, rowCount };
-  } finally {
-    await fh.close();
+export function probeParquetBuffer(bytes: Buffer): { schema: ProbedSchema; rowCount: number } {
+  if (bytes.length < 12) throw new InvalidInput('File is too small to be a valid Parquet file');
+  if (bytes.subarray(0, 4).toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet header magic');
+  if (bytes.subarray(bytes.length - 4).toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet footer magic');
+  const footerLen = bytes.readUInt32LE(bytes.length - 8);
+  if (footerLen === 0 || footerLen + 12 > bytes.length || footerLen > 16 * 1024 * 1024) {
+    throw new InvalidInput('Invalid Parquet footer length');
   }
+  const footer = bytes.subarray(bytes.length - 8 - footerLen, bytes.length - 8);
+  const reader = new CompactReader(footer);
+  let lastField = 0;
+  let rowCount = 0;
+  const columns: ProbedColumn[] = [];
+  for (;;) {
+    const header = reader.readFieldHeader(lastField);
+    if (!header) break;
+    lastField = header.fieldId;
+    if (header.fieldId === 2 && header.type === 9) {
+      const { count } = reader.readListHeader();
+      for (let i = 0; i < count; i++) {
+        let elemLast = 0;
+        let physicalType: number | undefined;
+        let repetitionType: number | undefined;
+        let name: string | undefined;
+        let numChildren: number | undefined;
+        let convertedType: number | undefined;
+        for (;;) {
+          const eh = reader.readFieldHeader(elemLast);
+          if (!eh) break;
+          elemLast = eh.fieldId;
+          if (eh.fieldId === 1 && eh.type === 5) physicalType = Number(reader.readZigZag());
+          else if (eh.fieldId === 3 && eh.type === 5) repetitionType = Number(reader.readZigZag());
+          else if (eh.fieldId === 4 && eh.type === 8) name = reader.readBinary().toString('utf8');
+          else if (eh.fieldId === 5 && eh.type === 5) numChildren = Number(reader.readZigZag());
+          else if (eh.fieldId === 6 && eh.type === 5) convertedType = Number(reader.readZigZag());
+          else reader.skip(eh.type);
+        }
+        // Skip root schema element (which has numChildren > 0 and no physicalType)
+        if (name && physicalType !== undefined && (numChildren === undefined || numChildren === 0)) {
+          columns.push({
+            name,
+            type: mapParquetPhysicalType(physicalType, convertedType),
+            nullable: repetitionType !== 0, // REQUIRED = 0, OPTIONAL = 1, REPEATED = 2
+          });
+        }
+      }
+    } else if (header.fieldId === 3 && header.type === 6) {
+      rowCount = Number(reader.readZigZag());
+    } else {
+      reader.skip(header.type);
+    }
+  }
+  return { schema: { format: 'parquet', columns }, rowCount };
+}
+
+export async function probeParquetFile(filePath: string): Promise<{ schema: ProbedSchema; rowCount: number }> {
+  const bytes = await readFile(filePath);
+  return probeParquetBuffer(bytes);
 }
 
 function mapPgOidToColumnType(oid: number): ProbedColumnType {
@@ -677,11 +712,13 @@ export async function initializeDataConnections(db: Database): Promise<void> {
       watermark_to text,
       observed_at timestamptz NOT NULL,
       storage_uri text NOT NULL,
+      capture_options jsonb NOT NULL DEFAULT '{}'::jsonb,
       classification jsonb NOT NULL,
       created_by text NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (connection_id, snapshot_digest, observed_at)
     );
+    ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS capture_options jsonb NOT NULL DEFAULT '{}'::jsonb;
     CREATE INDEX IF NOT EXISTS input_snapshots_owner_lookup
       ON ${s}.input_snapshots (owner, ontology, connection_id, observed_at DESC);
   `);
@@ -956,37 +993,65 @@ export class InputSnapshots {
     let schema: ProbedSchema;
     let rowCount: number;
     let storageUri: string;
+    let captureOptions: SnapshotCaptureOptions;
     let watermarkFrom: string | null = input.watermarkFrom ?? null;
     let watermarkTo: string | null = input.watermarkTo ?? null;
 
     if (connection.kind === 'file_csv') {
       const config = fileCsvConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
-      const bytes = await readFile(resolvedPath);
-      snapshotDigest = createHash('sha256').update(bytes).digest('hex');
-      const probed = probeCsvContent(bytes.toString(config.encoding), config.delimiter, config.hasHeader);
-      schema = probed.schema;
-      rowCount = probed.rowCount;
-      if (connection.watermarkColumn && probed.rows.length > 0) {
-        const vals = probed.rows
-          .map(r => r[connection.watermarkColumn!])
+      const rawBytes = await readFile(resolvedPath);
+      const probed = probeCsvContent(rawBytes.toString(config.encoding), config.delimiter, config.hasHeader);
+      let finalRows = probed.rows;
+      let bytesToStore: Buffer = rawBytes;
+      if (connection.watermarkColumn) {
+        const wmCol = connection.watermarkColumn;
+        const wmColType = probed.schema.columns.find(c => c.name === wmCol)?.type;
+        if (connection.syncMode === 'incremental' && (watermarkFrom !== null || watermarkTo !== null)) {
+          finalRows = probed.rows.filter(r => {
+            const rawVal = r[wmCol];
+            if (rawVal === null || rawVal === undefined) return false;
+            const s = String(rawVal);
+            if (watermarkFrom !== null && compareWatermark(s, watermarkFrom, wmColType) <= 0) return false;
+            if (watermarkTo !== null && compareWatermark(s, watermarkTo, wmColType) > 0) return false;
+            return true;
+          });
+          bytesToStore = encodeCsvSnapshot(
+            probed.schema.columns.map(c => c.name),
+            finalRows,
+            config.delimiter,
+            config.hasHeader,
+          );
+        }
+        const vals = finalRows
+          .map(r => r[wmCol])
           .filter(v => v !== null && v !== undefined)
           .map(String)
-          .sort();
+          .sort((a, b) => compareWatermark(a, b, wmColType));
         if (vals.length) {
           watermarkFrom ??= vals[0]!;
           watermarkTo ??= vals[vals.length - 1]!;
         }
       }
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytes);
+      schema = probed.schema;
+      rowCount = finalRows.length;
+      snapshotDigest = createHash('sha256').update(bytesToStore).digest('hex');
+      captureOptions = {
+        storageFormat: 'csv',
+        delimiter: config.delimiter,
+        hasHeader: config.hasHeader,
+        encoding: config.encoding,
+      };
+      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytesToStore);
     } else if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
-      snapshotDigest = await sha256File(resolvedPath);
-      const probed = await probeParquetFile(resolvedPath);
+      const bytes = await readFile(resolvedPath);
+      snapshotDigest = createHash('sha256').update(bytes).digest('hex');
+      const probed = probeParquetBuffer(bytes);
       schema = probed.schema;
       rowCount = probed.rowCount;
-      const bytes = await readFile(resolvedPath);
+      captureOptions = { storageFormat: 'parquet' };
       storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.parquet', bytes);
     } else {
       const config = postgresReadOnlyConfigSchema.parse(connection.config);
@@ -1062,6 +1127,7 @@ export class InputSnapshots {
       rowCount = captured.rowCount;
       watermarkFrom = captured.watermarkFrom;
       watermarkTo = captured.watermarkTo;
+      captureOptions = { storageFormat: 'ndjson' };
       storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', captured.bytes);
     }
 
@@ -1069,8 +1135,8 @@ export class InputSnapshots {
     return this.db.withOwner(access.actorOwner, async () => {
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.input_snapshots
-          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, classification, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          ON CONFLICT (connection_id, snapshot_digest, observed_at) DO NOTHING
          RETURNING *`,
         [
@@ -1085,6 +1151,7 @@ export class InputSnapshots {
           watermarkTo,
           observedAt,
           storageUri,
+          JSON.stringify(captureOptions),
           JSON.stringify(effectiveClassification),
           access.actorOwner,
         ],
@@ -1100,7 +1167,9 @@ export class InputSnapshots {
         client,
       );
       if (!existing.rows[0]) throw new Conflict('Failed to load existing input snapshot');
-      return mapSnapshotRow(existing.rows[0], connection.name, true);
+      const existingRecord = mapSnapshotRow(existing.rows[0], connection.name, true);
+      access.requireDataClassification(existingRecord.classification);
+      return existingRecord;
     });
   }
 
@@ -1164,23 +1233,22 @@ export class InputSnapshots {
   }> {
     const input = previewInputSnapshotSchema.parse(raw);
     const snapshot = await this.get(access, model, input.snapshotId, client);
-    const connRow = await this.db.withOwner(access.actorOwner, async () => {
+    const metaRow = await this.db.withOwner(access.actorOwner, async () => {
       const result = await this.db.query(
-        `SELECT kind, config FROM ${this.db.schema}.data_connections WHERE id=$1`,
-        [snapshot.connectionId],
+        `SELECT capture_options FROM ${this.db.schema}.input_snapshots WHERE id=$1`,
+        [snapshot.id],
         client,
       );
       return result.rows[0];
     });
-    if (!connRow) throw new NotFound('Data connection not found');
-    const kind = dataConnectionKindSchema.parse(connRow.kind);
-    if (kind === 'file_parquet') {
+    if (!metaRow) throw new NotFound('Input snapshot not found');
+    const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
+    if (opts.storageFormat === 'parquet') {
       throw new Conflict('Row-level preview for Parquet snapshots requires the DataFusion pipeline executor (D1 PR-2)');
     }
-    const content = await readFile(snapshot.storageUri, 'utf8');
-    if (kind === 'file_csv') {
-      const config = fileCsvConfigSchema.parse(connRow.config);
-      const { rows } = probeCsvContent(content, config.delimiter, config.hasHeader);
+    const content = await readFile(snapshot.storageUri, opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
+    if (opts.storageFormat === 'csv') {
+      const { rows } = probeCsvContent(content, opts.delimiter, opts.hasHeader);
       return { snapshot, rows: rows.slice(0, input.limit) };
     }
     const lines = content.split('\n').filter(Boolean).slice(0, input.limit);

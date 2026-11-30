@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { ComponentSourceSecrets, sealSourceSecrets } from '../packages/runtime/component-source-secrets.js';
-import { DataConnections, InputSnapshots, probeParquetFile } from '../packages/runtime/data-connections.js';
+import { DataConnections, InputSnapshots, parseCsvRecords, probeParquetFile } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
@@ -446,4 +446,97 @@ test('D1 PR-1: Classification inheritance, markings/egress clearance, and Organi
     isolatedDb!.query(`SELECT id FROM ${f.db.schema}.input_snapshots WHERE id=$1`, [snap.id]),
   );
   assert.equal(rawSelect.rowCount, 0);
+});
+
+test('D1 PR-1 regressions: quoted empty CSV rows, CSV incremental watermarks, immutable preview options, and duplicate snapshot classification check', async t => {
+  const f = await fixture();
+  t.after(f.close);
+
+  // 1. Explicitly quoted empty single-column CSV records survive newline & EOF
+  assert.deepEqual(parseCsvRecords('id\n""\n'), [['id'], ['']]);
+  assert.deepEqual(parseCsvRecords('id\n""'), [['id'], ['']]);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'mdn-d1-reg-'));
+  const allowedDir = join(workDir, 'allowed');
+  const storageDir = join(workDir, 'snapshots');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(allowedDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const csvPath = join(allowedDir, 'events.csv');
+  writeFileSync(
+    csvPath,
+    'id,name,updated_at\nE-1,One,2026-11-29T08:00:00Z\nE-2,Two,2026-11-29T09:00:00Z\nE-3,Three,2026-11-29T10:00:00Z\n',
+  );
+
+  // Setup org with two editors: editorA (has PII) and editorB (no PII)
+  const orgs = new Organizations(f.db);
+  for (const user of ['editor-a', 'editor-b']) {
+    await setGrants(f.db, user, [
+      ...businessGrants(f.model),
+      { resource: f.model.document.id, permission: 'edit_definition' },
+    ]);
+  }
+  await f.db.query(`INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ('editor-a', 'marking', 'PII') ON CONFLICT DO NOTHING`);
+  const accA = await Access.load(f.db, { owner: 'editor-a', scopes: ['ontology:read', 'ontology:write'] });
+  await orgs.create(accA, {
+    id: 'reg-org',
+    displayName: 'Regression Org',
+    members: [
+      { memberOwner: 'editor-a', role: 'editor' },
+      { memberOwner: 'editor-b', role: 'editor' },
+    ],
+  });
+  const orgA = (await Access.load(f.db, { owner: 'editor-a', scopes: ['ontology:read', 'ontology:write'] })).forOrganization('reg-org');
+  const orgB = (await Access.load(f.db, { owner: 'editor-b', scopes: ['ontology:read', 'ontology:write'] })).forOrganization('reg-org');
+
+  const connections = new DataConnections(f.db, { allowedInputRoots: [allowedDir] });
+  const snapshots = new InputSnapshots(f.db, { allowedInputRoots: [allowedDir], snapshotStorageRoot: storageDir });
+
+  // Register unmarked CSV connection with incremental watermark
+  await connections.register(orgA, f.model, {
+    name: 'events-csv',
+    kind: 'file_csv',
+    config: { path: 'events.csv', delimiter: ',', hasHeader: true },
+    syncMode: 'incremental',
+    watermarkColumn: 'updated_at',
+  });
+
+  // 2. Incremental CSV capture respects watermarkFrom/watermarkTo bounds
+  const incSnap = await snapshots.capture(orgA, f.model, {
+    connectionName: 'events-csv',
+    watermarkFrom: '2026-11-29T08:00:00Z',
+    watermarkTo: '2026-11-29T09:30:00Z',
+    observedAt: '2026-11-30T05:00:00Z',
+  });
+  assert.equal(incSnap.rowCount, 1);
+  const incPreview = await snapshots.previewRows(orgA, f.model, { snapshotId: incSnap.id });
+  assert.deepEqual(incPreview.rows.map(r => r.id), ['E-2']);
+
+  // 3. Re-register connection with a different delimiter -> older snapshot preview MUST still use comma
+  await connections.register(orgA, f.model, {
+    name: 'events-csv',
+    kind: 'file_csv',
+    config: { path: 'events.csv', delimiter: ';', hasHeader: true },
+    syncMode: 'incremental',
+    watermarkColumn: 'updated_at',
+  });
+  const oldPreviewAfterReconfig = await snapshots.previewRows(orgA, f.model, { snapshotId: incSnap.id });
+  assert.equal(oldPreviewAfterReconfig.rows.length, 1);
+  assert.equal(oldPreviewAfterReconfig.rows[0]!.id, 'E-2');
+  assert.equal(oldPreviewAfterReconfig.rows[0]!.name, 'Two');
+
+  // 4. Duplicate snapshot return path enforces existing snapshot's PII classification
+  const obsPii = '2026-11-30T06:00:00Z';
+  const piiSnap = await snapshots.capture(orgA, f.model, {
+    connectionName: 'events-csv',
+    classification: { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] },
+    observedAt: obsPii,
+  });
+  assert.deepEqual(piiSnap.classification, { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] });
+  // Editor B (without PII marking) capturing the exact same bytes & observedAt MUST NOT receive the PII duplicate
+  await assert.rejects(
+    () => snapshots.capture(orgB, f.model, { connectionName: 'events-csv', observedAt: obsPii }),
+    /markings/i,
+  );
 });
