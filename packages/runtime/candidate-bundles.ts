@@ -46,7 +46,7 @@ export const policyRequirementInputSchema = z.union([
   policyNameSchema.transform((policy): RequiredPolicySpec => ({ policy })),
   z.strictObject({
     policy: policyNameSchema,
-    evaluatorKind: evaluatorKindSchema,
+    evaluatorKind: evaluatorKindSchema.optional(),
   }),
 ]);
 
@@ -456,6 +456,7 @@ export async function requireBundleEvaluation(
   client: Sql,
   model: PublishedOntology,
   projectionFingerprint: string,
+  expectedBundleDigest?: string,
 ): Promise<void> {
   const { rows: [policyRow] } = await db.query<{ required_policies: unknown }>(
     `SELECT required_policies FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
@@ -467,17 +468,27 @@ export async function requireBundleEvaluation(
     return;
   }
 
-  const { rows: [bRow] } = await db.query<Record<string, unknown>>(
-    `SELECT * FROM ${db.schema}.candidate_bundles
-     WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND state <> 'superseded'
-     ORDER BY sequence DESC
-     LIMIT 1`,
-    [model.document.id, model.release, projectionFingerprint],
-    client,
-  );
+  const { rows: [bRow] } = expectedBundleDigest
+    ? await db.query<Record<string, unknown>>(
+        `SELECT * FROM ${db.schema}.candidate_bundles
+         WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND bundle_digest=$4 AND state <> 'superseded'
+         LIMIT 1`,
+        [model.document.id, model.release, projectionFingerprint, expectedBundleDigest],
+        client,
+      )
+    : await db.query<Record<string, unknown>>(
+        `SELECT * FROM ${db.schema}.candidate_bundles
+         WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND state <> 'superseded'
+         ORDER BY sequence DESC
+         LIMIT 1`,
+        [model.document.id, model.release, projectionFingerprint],
+        client,
+      );
   if (!bRow) {
     throw new Conflict(
-      `Bundle evaluation gate blocked activation: no active candidate bundle registered for release ${model.release} and projection ${projectionFingerprint}`,
+      expectedBundleDigest
+        ? `Bundle evaluation gate blocked activation: expected active candidate bundle ${expectedBundleDigest.slice(0, 12)} not found for release ${model.release} and projection ${projectionFingerprint}`
+        : `Bundle evaluation gate blocked activation: no active candidate bundle registered for release ${model.release} and projection ${projectionFingerprint}`,
     );
   }
 

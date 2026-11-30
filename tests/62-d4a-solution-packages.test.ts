@@ -514,3 +514,219 @@ test('D4a file-based loadCustomerSolution and Organizations PostgreSQL Owner RLS
   });
   assert.equal(outsiderCount, 0);
 });
+
+test('D4a regressions: shared-schema org isolation, staged connection updates, exact bundle binding on activateUpgrade, overlapping column remaps, untyped string policies, and >80-char pipeline names', async t => {
+  const workDir = mkdtempSync(join(tmpdir(), 'mdn-d4a-reg-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  // Overlapping column names: `name` holds the ID, `company_name` holds the company name!
+  writeFileSync(join(allowedDir, 'v1.csv'), 'company_name,name,arrUsd,tier\nAcme Corp,ID-42,1000,gold\n');
+  writeFileSync(join(allowedDir, 'v2.csv'), 'company_name,name,arrUsd,tier\nAcme V2,ID-42,2000,platinum\n');
+
+  const env = await createIsolatedCustomerEnv('reg');
+  t.after(env.close);
+
+  // Build package with:
+  // - 75-char pipeline template name (appending customerId would exceed 80 chars without bounding)
+  // - Untyped string requiredPolicies: ['semantic_signoff']
+  const longTemplateName = 'p'.repeat(75);
+  const docV1 = crmOntologyDoc('1.0.0');
+  const compiledV1 = new Ontology(docV1);
+  const pkgV1 = packageSolution({
+    solutionId: 'crm-reg',
+    version: '1.0.0',
+    description: 'Regression test solution v1',
+    ontologyPackage: {
+      format: 'eigos-ontology-package-v1',
+      ontology: docV1.id,
+      version: docV1.version,
+      digest: compiledV1.digest,
+      document: docV1,
+    },
+    pipelineTemplates: [
+      {
+        alias: 'accounts',
+        name: longTemplateName,
+        version: '1.0.0',
+        targetDatasource: 'CrmFeed',
+        definition: {
+          primaryInput: 'raw',
+          inputs: [{ alias: 'raw', connectionName: 'cust-csv' }],
+          steps: [
+            { id: 'nums', kind: 'normalize', rules: [{ field: 'arrUsd', parseNumber: true }] },
+          ],
+        },
+      },
+    ],
+    requiredPolicies: ['semantic_signoff'],
+  });
+  const docV2 = crmOntologyDoc('1.1.0', true);
+  const compiledV2 = new Ontology(docV2);
+  const pkgV2 = packageSolution({
+    solutionId: 'crm-reg',
+    version: '1.1.0',
+    description: 'Regression test solution v2',
+    ontologyPackage: {
+      format: 'eigos-ontology-package-v1',
+      ontology: docV2.id,
+      version: docV2.version,
+      digest: compiledV2.digest,
+      document: docV2,
+    },
+    pipelineTemplates: [
+      {
+        alias: 'accounts',
+        name: longTemplateName,
+        version: '1.1.0',
+        targetDatasource: 'CrmFeed',
+        definition: {
+          primaryInput: 'raw',
+          inputs: [{ alias: 'raw', connectionName: 'cust-csv' }],
+          steps: [
+            { id: 'nums', kind: 'normalize', rules: [{ field: 'arrUsd', parseNumber: true }] },
+          ],
+        },
+      },
+    ],
+    requiredPolicies: [{ policy: 'semantic_signoff', evaluatorKind: 'human_signoff' }],
+  });
+
+  const opGrants = [
+    ...businessGrants(compiledV1),
+    { resource: 'CrmRevenue', permission: 'view_definition' as const },
+    { resource: 'CrmRevenue', permission: 'edit_definition' as const },
+    { resource: 'CrmRevenue', permission: 'manage_definition' as const },
+    { resource: resource('CrmRevenue', 'datasource', 'CrmFeed'), permission: 'ingest_source' as const },
+  ];
+  await setGrants(env.db, 'op-a', opGrants);
+  await setGrants(env.db, 'op-b', [
+    ...opGrants,
+    { resource: 'CrmRevenueBeta', permission: 'view_definition' },
+    { resource: 'CrmRevenueBeta', permission: 'edit_definition' },
+    { resource: 'CrmRevenueBeta', permission: 'manage_definition' },
+    { resource: resource('CrmRevenueBeta', 'object', 'CustomerAccount'), permission: 'view_objects' },
+    { resource: resource('CrmRevenueBeta', 'datasource', 'CrmFeed'), permission: 'view_definition' },
+    { resource: resource('CrmRevenueBeta', 'datasource', 'CrmFeed'), permission: 'ingest_source' },
+    { resource: resource('CrmRevenueBeta', 'source', 'CrmSource'), permission: 'read_source' },
+  ]);
+  await setGrants(env.db, 'publisher', [
+    { resource: 'CrmRevenue', permission: 'view_definition' },
+    { resource: 'CrmRevenue', permission: 'edit_definition' },
+    { resource: 'CrmRevenue', permission: 'manage_definition' },
+    { resource: 'CrmRevenueBeta', permission: 'view_definition' },
+    { resource: 'CrmRevenueBeta', permission: 'edit_definition' },
+    { resource: 'CrmRevenueBeta', permission: 'manage_definition' },
+  ]);
+  await env.publisher.refresh();
+
+  const opA = await Access.load(env.db, { owner: 'op-a', scopes: ['ontology:read', 'ontology:write'] });
+  const opB = await Access.load(env.db, { owner: 'op-b', scopes: ['ontology:read', 'ontology:write'] });
+  const opts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapDir };
+  const installer = new SolutionInstaller(env.db, { dataConnections: opts });
+
+  const overlayV1 = {
+    format: 'mdn-solution-overlay-v1' as const,
+    customerId: 'customer-long-id',
+    dataConnections: [
+      { name: 'cust-csv', kind: 'file_csv' as const, datasource: 'CrmFeed', config: { path: 'v1.csv' } },
+    ],
+    pipelineInputOverrides: {
+      accounts: {
+        connectionNames: { raw: 'cust-csv' },
+        // Overlapping mapping: `company_name` -> `name`, `name` -> `id`!
+        columnMappings: { company_name: 'name', name: 'id' },
+      },
+    },
+  };
+
+  // 1. P2 untyped string policy + >80-char template name + overlapping column remap all succeed cleanly!
+  const instA = await installer.install(opA, env.metadata, env.capabilities, env.publisher, pkgV1, overlayV1);
+  assert.ok(instA.pipelines.accounts!.name.length <= 80, 'Generated pipeline name must stay within 80 chars');
+
+  // Verify overlapping column remap preserved original `name` ("ID-42") into `id` and `company_name` ("Acme Corp") into `name`!
+  const snap1 = await new InputSnapshots(env.db, opts).capture(opA, instA.model, {
+    connectionName: 'cust-csv',
+    observedAt: '2026-11-30T09:00:00Z',
+  });
+  await new Pipelines(env.db, opts).run(opA, instA.model, {
+    pipelineId: instA.pipelines.accounts!.id,
+    inputSnapshots: { raw: snap1.id },
+    observedAt: '2026-11-30T09:01:00Z',
+  });
+  await drainIndexing(new Indexing(env.db));
+  const row = await new Objects(env.db, instA.model, opA).read({ type: 'CustomerAccount', id: 'ID-42' });
+  assert.equal(row.properties.name, 'Acme Corp');
+
+  // 2. P1 shared-schema ontology isolation: second customer CANNOT overwrite CrmRevenue in same schema
+  await assert.rejects(
+    () => installer.install(opB, env.metadata, env.capabilities, env.publisher, pkgV1, {
+      ...overlayV1,
+      customerId: 'customer-beta',
+    }),
+    /already published in this schema/,
+  );
+  // Supplying a distinct overlay.ontologyId succeeds cleanly in the same schema!
+  const metaBeta = new Metadata(env.db, 'CrmRevenueBeta');
+  const instBeta = await installer.install(opB, metaBeta, env.capabilities, env.publisher, pkgV1, {
+    ...overlayV1,
+    customerId: 'customer-beta',
+    ontologyId: 'CrmRevenueBeta',
+  });
+  assert.equal(instBeta.installation.ontology, 'CrmRevenueBeta');
+
+  // 3. P1 staged connection changes: prepareUpgrade changing `cust-csv` from v1.csv -> v2.csv MUST NOT overwrite live connection before activation
+  const prepV2 = await installer.prepareUpgrade(opA, env.metadata, env.capabilities, env.publisher, pkgV2, {
+    ...overlayV1,
+    dataConnections: [
+      { name: 'cust-csv', kind: 'file_csv' as const, datasource: 'CrmFeed', config: { path: 'v2.csv' } },
+    ],
+  });
+  const liveConnBefore = await (await import('../packages/runtime/data-connections.js')).DataConnections.prototype.get.call(
+    new (await import('../packages/runtime/data-connections.js')).DataConnections(env.db, opts),
+    opA,
+    instA.model,
+    'cust-csv',
+  );
+  assert.equal((liveConnBefore.config as { path: string }).path, 'v1.csv', 'Live connection must NOT be mutated before upgrade activation');
+
+  // 4. P1 exact bundle binding: approving a DIFFERENT bundle for the same release MUST NOT allow prepV2 to activate!
+  const bundles = new CandidateBundles(env.db, opts);
+  const decoyBundle = await bundles.create(opA, prepV2.preparedModel, {
+    name: 'decoy-different-config-bundle',
+    ontologyRelease: prepV2.preparedModel.release,
+    agentConfigDigest: 'a'.repeat(64),
+  });
+  assert.notEqual(decoyBundle.bundleDigest, prepV2.bundle.bundleDigest);
+  await bundles.recordEvaluation(opA, prepV2.preparedModel, {
+    bundleDigest: decoyBundle.bundleDigest,
+    policy: 'semantic_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'decoy-approved', passed: true }],
+  });
+
+  // Decoy bundle passed, but prepV2's OWN bundle has NOT passed -> activateUpgrade MUST FAIL!
+  await assert.rejects(
+    () => installer.activateUpgrade(opA, env.metadata, env.capabilities, env.publisher, prepV2.installation.id),
+    /semantic_signoff:missing/,
+  );
+
+  // Now evaluate prepV2's EXACT bundle -> activateUpgrade SUCCEEDS and applies staged connection v2.csv!
+  await bundles.recordEvaluation(opA, prepV2.preparedModel, {
+    bundleDigest: prepV2.bundle.bundleDigest,
+    policy: 'semantic_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'real-approved', passed: true }],
+  });
+  const activated = await installer.activateUpgrade(opA, env.metadata, env.capabilities, env.publisher, prepV2.installation.id);
+  assert.equal(activated.installation.state, 'installed');
+
+  const { DataConnections } = await import('../packages/runtime/data-connections.js');
+  const liveConnAfter = await new DataConnections(env.db, opts).get(opA, activated.model, 'cust-csv');
+  assert.equal((liveConnAfter.config as { path: string }).path, 'v2.csv', 'Staged connection must apply after upgrade activation');
+});

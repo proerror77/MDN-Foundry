@@ -25,6 +25,7 @@ import { organizationIdSchema } from './organizations.js';
 import {
   Pipelines,
   pipelineDefinitionBodySchema,
+  registerPipelineSchema,
   type PipelineDefinitionRecord,
   type PipelinesOptions,
 } from './pipelines.js';
@@ -120,6 +121,8 @@ export const solutionOverlaySchema = z.strictObject({
   format: z.literal('mdn-solution-overlay-v1'),
   customerId: slugSchema,
   organizationId: organizationIdSchema.optional(),
+  /** Optional customer-specific Ontology ID when multiple organizations share a PostgreSQL schema. */
+  ontologyId: ontologyName.optional(),
   parameters: z.record(paramNameSchema, scalarParamValueSchema).default({}),
   dataConnections: z.array(registerDataConnectionSchema).max(64).default([]),
   datasourcePropertyOverrides: z.record(ontologyName, z.record(ontologyName, z.string().min(1).max(256))).default({}),
@@ -169,11 +172,47 @@ export interface SolutionInstallationRecord {
   details: {
     parameters: Record<string, string | number | boolean>;
     connectionNames: string[];
+    stagedConnections?: z.output<typeof registerDataConnectionSchema>[];
     pipelines: Record<string, { pipelineId: string; version: string; definitionDigest: string }>;
     views: z.output<typeof solutionViewSpecSchema>[];
   };
   installedBy: string;
   installedAt: string;
+}
+
+function boundedPipelineName(templateName: string, customerId: string): string {
+  const direct = `${templateName}-${customerId}`;
+  if (direct.length <= 80) return direct;
+  const suffix = digest([templateName, customerId]).slice(0, 12);
+  return `${templateName.slice(0, 48)}-${customerId.slice(0, 17)}-${suffix}`;
+}
+
+function serializePolicyInputs(policies: readonly RequiredPolicySpec[]): (string | { policy: string; evaluatorKind: RequiredPolicySpec['evaluatorKind'] })[] {
+  return policies.map(p => (p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy));
+}
+
+function connectionConfigDigest(conn: z.output<typeof registerDataConnectionSchema>): string {
+  return digest({
+    kind: conn.kind,
+    datasource: conn.datasource ?? null,
+    config: conn.config,
+    secretRef: conn.secretRef ?? null,
+    classification: conn.classification,
+    syncMode: conn.syncMode,
+    watermarkColumn: conn.watermarkColumn ?? null,
+  });
+}
+
+function existingConnectionConfigDigest(existing: DataConnectionRecord): string {
+  return digest({
+    kind: existing.kind,
+    datasource: existing.datasource,
+    config: existing.config,
+    secretRef: existing.secretRef,
+    classification: existing.classification,
+    syncMode: existing.syncMode,
+    watermarkColumn: existing.watermarkColumn,
+  });
 }
 
 function checkParamValueKind(name: string, kind: z.output<typeof solutionParameterSpecSchema>['kind'], value: unknown): void {
@@ -331,8 +370,11 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     resolvedParameters[spec.name] = val;
   }
 
-  // 2. Apply datasourcePropertyOverrides to a fresh OntologyDocument clone & compile to guarantee validity
+  // 2. Apply optional ontologyId override and datasourcePropertyOverrides to a fresh OntologyDocument clone & compile
   const resolvedDoc: OntologyDocument = structuredClone(pkg.ontologyPackage.document);
+  if (overlay.ontologyId) {
+    resolvedDoc.id = overlay.ontologyId;
+  }
   for (const [dsName, propOverrides] of Object.entries(overlay.datasourcePropertyOverrides)) {
     const ds = resolvedDoc.dataSources.find(d => d.apiName === dsName);
     if (!ds) throw new InvalidInput(`Datasource override targets unknown DataSource "${dsName}"`);
@@ -378,18 +420,49 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
       }
       const colEntries = Object.entries(override.columnMappings).sort(([a], [b]) => a.localeCompare(b));
       if (colEntries.length > 0) {
-        const remapStep = {
-          id: 'customer_column_remap',
-          kind: 'normalize' as const,
-          rules: colEntries.map(([customerCol, templateCol]) => ({
-            field: customerCol,
-            targetField: templateCol,
-          })),
-        };
-        if (def.steps.some(s => s.id === remapStep.id)) {
-          throw new Conflict(`Pipeline template "${tpl.alias}" reserves step id "${remapStep.id}"`);
+        const REMAP_PREFIX = '__solution_remap_';
+        for (const [customerCol, templateCol] of colEntries) {
+          if (customerCol.startsWith(REMAP_PREFIX) || templateCol.startsWith(REMAP_PREFIX)) {
+            throw new InvalidInput(`Column mapping cannot use reserved prefix "${REMAP_PREFIX}"`);
+          }
         }
-        def.steps = [remapStep, ...def.steps];
+        const sources = new Set(colEntries.map(([src]) => src));
+        const hasOverlap = colEntries.some(([src, tgt]) => src !== tgt && sources.has(tgt));
+        const remapSteps = hasOverlap
+          ? [
+              {
+                id: 'customer_column_remap_stage',
+                kind: 'normalize' as const,
+                rules: colEntries.map(([customerCol], idx) => ({
+                  field: customerCol,
+                  targetField: `${REMAP_PREFIX}${idx}`,
+                })),
+              },
+              {
+                id: 'customer_column_remap',
+                kind: 'normalize' as const,
+                rules: colEntries.map(([, templateCol], idx) => ({
+                  field: `${REMAP_PREFIX}${idx}`,
+                  targetField: templateCol,
+                })),
+              },
+            ]
+          : [
+              {
+                id: 'customer_column_remap',
+                kind: 'normalize' as const,
+                rules: colEntries.map(([customerCol, templateCol]) => ({
+                  field: customerCol,
+                  targetField: templateCol,
+                })),
+              },
+            ];
+        for (const step of remapSteps) {
+          if (def.steps.some(s => s.id === step.id)) {
+            throw new Conflict(`Pipeline template "${tpl.alias}" reserves step id "${step.id}"`);
+          }
+        }
+        def.steps = [...remapSteps, ...def.steps];
       }
     }
     for (const inp of def.inputs) {
@@ -399,9 +472,17 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
         );
       }
     }
+    const pipelineName = boundedPipelineName(tpl.name, overlay.customerId);
+    // Validate full registration payload eagerly so resolution never accepts a pipeline that would fail at register()
+    registerPipelineSchema.parse({
+      name: pipelineName,
+      version: tpl.version,
+      targetDatasource: tpl.targetDatasource,
+      definition: def,
+    });
     return {
       alias: tpl.alias,
-      name: `${tpl.name}-${overlay.customerId}`,
+      name: pipelineName,
       version: tpl.version,
       targetDatasource: tpl.targetDatasource,
       definition: def,
@@ -434,6 +515,7 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     format: overlay.format,
     customerId: overlay.customerId,
     organizationId: overlay.organizationId ?? null,
+    ontologyId: overlay.ontologyId ?? null,
     parameters: resolvedParameters,
     dataConnections: overlay.dataConnections,
     datasourcePropertyOverrides: overlay.datasourcePropertyOverrides,
@@ -581,6 +663,19 @@ export class SolutionInstaller {
       throw new Conflict(`Overlay targets organization "${resolved.organizationId}" but Access scope is "${scopeOwner}"`);
     }
 
+    // Fail closed if this Ontology ID is already published in this schema: a single schema-global
+    // Ontology cannot be independently owned by multiple customer organizations. Use an isolated
+    // database schema per customer or supply a unique `overlay.ontologyId`.
+    const alreadyActive = await this.db.query<{ release: string }>(
+      `SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`,
+      [resolved.resolvedDocument.id],
+    );
+    if (alreadyActive.rows.length > 0) {
+      throw new Conflict(
+        `Ontology "${resolved.resolvedDocument.id}" is already published in this schema; use an isolated database schema per customer or supply a unique overlay.ontologyId`,
+      );
+    }
+
     // Initial install publishes the customer's resolved Ontology release
     const model = await metadata.publish(resolved.resolvedDocument, bindings, publisher);
 
@@ -612,7 +707,9 @@ export class SolutionInstaller {
 
     // Configure D2 required activation policies (for subsequent upgrades!)
     if (resolved.requiredPolicies.length > 0) {
-      await this.bundles.setPolicy(publisher, model, { requiredPolicies: resolved.requiredPolicies });
+      await this.bundles.setPolicy(publisher, model, {
+        requiredPolicies: serializePolicyInputs(resolved.requiredPolicies),
+      });
     }
 
     const bundle = await this.bundles.create(access, model, {
@@ -714,9 +811,23 @@ export class SolutionInstaller {
 
     const preparedModel = await metadata.prepare(resolved.resolvedDocument, bindings, publisher);
 
+    // Stage mutated connection configs rather than overwriting live connections before activation.
+    // Brand-new connection names are registered immediately; unchanged existing connections are reused.
+    const existingConnections = new Map(
+      (await this.connections.list(access, preparedModel)).map(c => [c.name, c]),
+    );
     const registeredConnections: DataConnectionRecord[] = [];
+    const stagedConnections: z.output<typeof registerDataConnectionSchema>[] = [];
     for (const connSpec of resolved.dataConnections) {
-      registeredConnections.push(await this.connections.register(access, preparedModel, connSpec));
+      const existing = existingConnections.get(connSpec.name);
+      if (!existing) {
+        registeredConnections.push(await this.connections.register(access, preparedModel, connSpec));
+      } else if (existingConnectionConfigDigest(existing) === connectionConfigDigest(connSpec)) {
+        registeredConnections.push(existing);
+      } else {
+        stagedConnections.push(connSpec);
+        registeredConnections.push(existing);
+      }
     }
 
     const registeredPipelines: Record<string, PipelineDefinitionRecord> = {};
@@ -737,7 +848,9 @@ export class SolutionInstaller {
     }
 
     if (resolved.requiredPolicies.length > 0) {
-      await this.bundles.setPolicy(publisher, preparedModel, { requiredPolicies: resolved.requiredPolicies });
+      await this.bundles.setPolicy(publisher, preparedModel, {
+        requiredPolicies: serializePolicyInputs(resolved.requiredPolicies),
+      });
     }
 
     const bundle = await this.bundles.create(access, preparedModel, {
@@ -751,7 +864,8 @@ export class SolutionInstaller {
     const id = randomUUID();
     const details: SolutionInstallationRecord['details'] = {
       parameters: resolved.resolvedParameters,
-      connectionNames: registeredConnections.map(c => c.name),
+      connectionNames: resolved.dataConnections.map(c => c.name),
+      ...(stagedConnections.length > 0 ? { stagedConnections } : {}),
       pipelines: bundlePipelineRefs,
       views: resolved.views,
     };
@@ -822,8 +936,19 @@ export class SolutionInstaller {
       }
     }
 
-    // Synchronous D2 activation gate runs inside Metadata.activate()!
-    const model = await metadata.activate(pending.ontologyRelease, bindings, publisher);
+    // Synchronous D2 activation gate runs atomically inside Metadata.activate(), bound to this exact bundleDigest!
+    const model = await metadata.activate(
+      pending.ontologyRelease,
+      bindings,
+      publisher,
+      undefined,
+      pending.bundleDigest ? { expectedBundleDigest: pending.bundleDigest } : undefined,
+    );
+
+    // Apply any staged connection updates ONLY after activation succeeded
+    for (const stagedConn of pending.details.stagedConnections ?? []) {
+      await this.connections.register(access, model, stagedConn);
+    }
 
     const updated = await this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async tx => {
