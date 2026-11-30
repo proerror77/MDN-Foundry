@@ -769,6 +769,32 @@ export class Pipelines {
     return record;
   }
 
+  async list(access: Access, model: PublishedOntology, client?: Sql): Promise<PipelineDefinitionRecord[]> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.pipeline_definitions
+         WHERE owner=$1 AND ontology=$2
+         ORDER BY name ASC, created_at DESC`,
+        [scopeOwner, model.document.id],
+        client,
+      );
+      return res.rows;
+    });
+    const visible: PipelineDefinitionRecord[] = [];
+    for (const row of rows) {
+      const record = mapPipelineRow(row);
+      try {
+        authorizeDatasource(access, model, record.targetDatasource, false);
+        visible.push(record);
+      } catch {
+        // Omit pipelines the caller lacks datasource permission to inspect
+      }
+    }
+    return visible;
+  }
+
   private async loadEntityBindings(
     access: Access,
     model: PublishedOntology,
@@ -1707,6 +1733,41 @@ export class Pipelines {
     const record = mapBuildRow(row);
     access.requireDataClassification(record.outputClassification);
     return record;
+  }
+
+  async listBuilds(
+    access: Access,
+    model: PublishedOntology,
+    filter: { pipelineId?: string; limit?: number } = {},
+    client?: Sql,
+  ): Promise<PipelineBuildRecord[]> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT b.*, p.target_datasource
+      FROM ${this.db.schema}.pipeline_builds b
+      JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+      WHERE b.owner=$1 AND b.ontology=$2`;
+    if (filter.pipelineId) {
+      params.push(z.uuid().parse(filter.pipelineId));
+      sql += ` AND b.pipeline_id=$${params.length}`;
+    }
+    params.push(limit);
+    sql += ` ORDER BY b.started_at DESC LIMIT $${params.length}`;
+    const rows = await this.db.withOwner(access.actorOwner, async () => (await this.db.query(sql, params, client)).rows);
+    const visible: PipelineBuildRecord[] = [];
+    for (const row of rows) {
+      try {
+        authorizeDatasource(access, model, String(row.target_datasource), false);
+        const record = mapBuildRow(row);
+        access.requireDataClassification(record.outputClassification);
+        visible.push(record);
+      } catch {
+        // Omit builds the caller lacks datasource or classification clearance to inspect
+      }
+    }
+    return visible;
   }
 
   async listRowOutcomes(access: Access, model: PublishedOntology, buildId: string, client?: Sql): Promise<RowOutcomeRecord[]> {

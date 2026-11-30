@@ -16,11 +16,21 @@ export class Worker {
   private readonly waiters = new Set<() => void>();
   private notifications = 0;
   private readonly deadLetterReapIntervalMs: number;
-  constructor(private readonly tasks: Tasks, private readonly agent: { run(task: Task, signal: AbortSignal): Promise<unknown> }, private readonly schedules?: {promoteOne():Promise<boolean>}, private readonly scheduledRunner?: {run(task:Task,signal:AbortSignal):Promise<unknown>}, deadLetterReapIntervalMs = Math.max(100, Number(process.env.EIGOS_TASK_REAP_INTERVAL_MS ?? 5000) || 5000)) {
+  constructor(
+    private readonly tasks: Tasks,
+    private readonly agent: { run(task: Task, signal: AbortSignal): Promise<unknown> },
+    private readonly schedules?: { promoteOne(): Promise<boolean> },
+    private readonly scheduledRunner?: { run(task: Task, signal: AbortSignal): Promise<unknown> },
+    deadLetterReapIntervalMs = Math.max(100, Number(process.env.EIGOS_TASK_REAP_INTERVAL_MS ?? 5000) || 5000),
+    private readonly pipelineSync?: { tickOne(): Promise<unknown> },
+  ) {
     this.deadLetterReapIntervalMs = deadLetterReapIntervalMs;
   }
   async runOne(lane?: TaskLane): Promise<boolean> {
-    if (lane !== 'interactive') await this.schedules?.promoteOne();
+    if (lane !== 'interactive') {
+      await this.schedules?.promoteOne();
+      if (this.pipelineSync && (await this.pipelineSync.tickOne())) return true;
+    }
     const task = await this.tasks.claim(lane);
     if (!task) return false;
     const correlation = { taskId: task.id, workerRunId: randomUUID() };

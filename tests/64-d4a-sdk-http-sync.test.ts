@@ -1,0 +1,629 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createHostApp } from '../apps/gateway/host.js';
+import { Worker } from '../apps/worker/worker.js';
+import { readConfig } from '../packages/core/config.js';
+import type { Principal } from '../packages/core/identity.js';
+import { Ontology } from '../packages/ontology/model.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { Database } from '../packages/runtime/database.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { PipelineSyncScheduler } from '../packages/runtime/pipeline-sync.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
+import { packageSolution } from '../packages/runtime/solution-packages.js';
+import { Tasks } from '../packages/runtime/tasks.js';
+import { OntologyClient } from '../packages/sdk/client.js';
+import { fixture } from './platform-fixture.js';
+
+function baseDoc(id: string, version: string): OntologyDocument {
+  return {
+    id,
+    version,
+    objectTypes: [
+      {
+        apiName: 'Order',
+        displayName: 'Order',
+        description: 'Order record',
+        primaryKey: 'id',
+        titleProperty: 'code',
+        properties: {
+          id: { description: 'Order ID', schema: { type: 'string', minLength: 1 }, required: true },
+          code: { description: 'Order code', schema: { type: 'string', minLength: 1 }, required: true },
+          updatedAt: { description: 'Update timestamp', schema: { type: 'string', format: 'date-time' }, required: true },
+        },
+        interfaces: {},
+      },
+    ],
+    interfaceTypes: [],
+    linkTypes: [],
+    functionTypes: [
+      {
+        apiName: 'ReadOrders',
+        description: 'Source reader for orders',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+        source: 'OrderApi',
+      },
+    ],
+    dataSources: [
+      {
+        apiName: 'OrdersFeed',
+        objectType: 'Order',
+        function: 'ReadOrders',
+        properties: { id: 'id', code: 'code', updatedAt: 'updatedAt' },
+      },
+    ],
+    actionTypes: [],
+  };
+}
+
+const emptyBindings = {
+  describe: () => ({
+    functions: { ReadOrders: 'ReadOrders:v1' },
+    sources: { OrderApi: 'OrderApi:v1' },
+  }),
+};
+
+test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncScheduler, D4a Gateway/MCP SolutionInstaller, and @mdn-foundry/sdk typed client', async t => {
+  const f = await fixture();
+  t.after(f.close);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-p1-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const doc = baseDoc('SyncOps', '1');
+  await setGrants(f.db, 'publisher', [
+    { resource: 'PlatformFixture', permission: 'manage_definition' },
+    { resource: 'SyncOps', permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metadata = new Metadata(f.db, 'SyncOps');
+  const model = await metadata.publish(doc, emptyBindings, f.publisher);
+
+  const adminOwner = 'user:p1-admin';
+  await setGrants(f.db, adminOwner, [
+    ...businessGrants(model),
+    { resource: 'SyncOps', permission: 'view_definition' },
+    { resource: 'SyncOps', permission: 'edit_definition' },
+    { resource: 'SyncOps', permission: 'manage_definition' },
+    { resource: 'CustomerAlphaOps', permission: 'view_definition' },
+    { resource: 'CustomerAlphaOps', permission: 'edit_definition' },
+    { resource: 'CustomerAlphaOps', permission: 'manage_definition' },
+    { resource: resource('SyncOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
+    { resource: resource('CustomerAlphaOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
+    { resource: resource('CustomerAlphaOps', 'source', 'OrderApi'), permission: 'read_source' },
+  ]);
+  const adminAccess = await Access.load(f.db, {
+    owner: adminOwner,
+    scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+  });
+
+  // 1. Default http_json SSRF protection blocks loopback/HTTP URLs
+  const strictConnections = new DataConnections(f.db, { allowedInputRoots: [allowedDir] });
+  await assert.rejects(
+    () =>
+      strictConnections.register(adminAccess, model, {
+        name: 'blocked-local',
+        kind: 'http_json',
+        datasource: 'OrdersFeed',
+        config: { url: 'http://127.0.0.1:9999/orders' },
+      }),
+    /must use https/,
+  );
+  await assert.rejects(
+    () =>
+      strictConnections.register(adminAccess, model, {
+        name: 'blocked-private-https',
+        kind: 'http_json',
+        datasource: 'OrdersFeed',
+        config: { url: 'https://169.254.169.254/latest/meta-data/' },
+      }),
+    /private or loopback/,
+  );
+
+  // 2. Local mock upstream HTTP JSON API with Bearer token & incremental ?since= watermark
+  const rows: { id: string; code: string; updatedAt: string }[] = [
+    { id: 'ord-1', code: 'ORD-001', updatedAt: '2026-11-30T01:00:00Z' },
+    { id: 'ord-2', code: 'ORD-002', updatedAt: '2026-11-30T02:00:00Z' },
+  ];
+  const seenSinceParams: (string | null)[] = [];
+  const upstream = createServer((req, res) => {
+    if (req.headers.authorization !== 'Bearer secret-api-key-123') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const since = u.searchParams.get('since');
+    seenSinceParams.push(since);
+    const items = since ? rows.filter(r => r.updatedAt > since) : rows;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: { items } }));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise<void>(resolve => upstream.close(() => resolve())));
+  const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/orders`;
+
+  const secrets = {
+    async get(name: string) {
+      if (name === 'orders_api_key') return 'secret-api-key-123';
+      throw new Error('Unknown secret');
+    },
+  };
+  const dataConnectionsOpts = {
+    allowedInputRoots: [allowedDir],
+    snapshotStorageRoot: snapshotDir,
+    secrets,
+    allowLocalHttp: true,
+  };
+
+  // 3. Start Gateway host with D1/D2/D4a/Sync services and connect via @mdn-foundry/sdk OntologyClient
+  const devToken = 'foundry-p1-sdk-token-'.repeat(2);
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+  });
+  const principal: Principal = {
+    owner: adminOwner,
+    scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+  };
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map([['ReadOrders', async () => []]]),
+    new Map([['OrdersFeed', { version: 'v1', assertCurrent: async () => {}, apply: async () => ({ receipt: { type: 'Order', id: '0' }, objects: [] }) }]]),
+  );
+  const runtime = { ...capabilities, projectTaskResult: (value: unknown) => value };
+  const host = createHostApp(
+    config,
+    f.db,
+    runtime,
+    'SyncOps',
+    async token => {
+      if (token === devToken) return principal;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    { dataConnections: dataConnectionsOpts },
+  );
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // Verify MCP tool surface exposes new D4a + D1 sync + list tools
+  const mcpRes = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${devToken}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list', params: {} }),
+  });
+  assert.equal(mcpRes.status, 200);
+  const mcpTools = new Set(
+    (((await mcpRes.json()) as { result?: { tools?: { name: string }[] } }).result?.tools ?? []).map(x => x.name),
+  );
+  for (const name of [
+    'ontology_list_pipelines',
+    'ontology_list_pipeline_builds',
+    'ontology_configure_pipeline_sync_schedule',
+    'ontology_list_pipeline_sync_schedules',
+    'ontology_set_pipeline_sync_schedule_enabled',
+    'ontology_list_candidate_bundles',
+    'ontology_resolve_solution_for_customer',
+    'ontology_install_solution_package',
+    'ontology_prepare_solution_upgrade',
+    'ontology_activate_solution_upgrade',
+    'ontology_get_solution_installation',
+    'ontology_list_solution_installations',
+  ]) {
+    assert.ok(mcpTools.has(name), `MCP must expose ${name}`);
+  }
+
+  // 4. Exercise Organizations + D1 http_json + PipelineSyncScheduler via @mdn-foundry/sdk OntologyClient
+  const sdk = new OntologyClient({ baseUrl, token: devToken, ontology: 'SyncOps' });
+  await sdk.createOrganization({ id: 'org-alpha', displayName: 'Alpha Org' });
+  const orgs = await sdk.listOrganizations();
+  assert.ok(orgs.some(o => o.id === 'org-alpha'));
+
+  const orgSdk = sdk.withOrganization('org-alpha');
+  await orgSdk.registerDataConnection({
+    name: 'orders-http',
+    kind: 'http_json',
+    datasource: 'OrdersFeed',
+    syncMode: 'incremental',
+    watermarkColumn: 'updatedAt',
+    secretRef: 'orders_api_key',
+    config: {
+      url: upstreamUrl,
+      itemsPath: 'data.items',
+      watermarkParam: 'since',
+    },
+  });
+
+  const probed = await orgSdk.probeDataConnection<{ rowCount: number; schema: { format: string; columns: { name: string }[] } }>('orders-http');
+  assert.equal(probed.schema.format, 'json');
+  assert.equal(probed.rowCount, 2);
+
+  const pipe = await orgSdk.registerPipeline<{ id: string }>({
+    name: 'orders-incremental-pipe',
+    version: '1.0.0',
+    targetDatasource: 'OrdersFeed',
+    definition: {
+      primaryInput: 'orders',
+      inputs: [{ alias: 'orders', connectionName: 'orders-http' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+  const listedPipes = await orgSdk.listPipelines();
+  assert.equal(listedPipes.items.length, 1);
+
+  const sched = await orgSdk.configurePipelineSyncSchedule<{ id: string; enabled: boolean }>({
+    pipelineId: pipe.id,
+    intervalSeconds: 60,
+    mode: 'incremental',
+    enabled: true,
+    startImmediately: true,
+  });
+  assert.equal(sched.enabled, true);
+
+  // Run Worker tick #1 (initial incremental sync captures 2 rows, watermarkTo = 02:00:00Z)
+  const syncScheduler = new PipelineSyncScheduler(f.db, dataConnectionsOpts);
+  const worker = new Worker(
+    new Tasks(f.db, metadata),
+    { run: async () => null },
+    undefined,
+    undefined,
+    5000,
+    { tickOne: () => syncScheduler.tickOne(metadata) },
+  );
+  assert.equal(await worker.runOne('scheduled'), true);
+
+  const buildsAfter1 = await orgSdk.listPipelineBuilds<{ id: string; emittedRows: number }>({ pipelineId: pipe.id });
+  assert.equal(buildsAfter1.items.length, 1);
+  assert.equal(buildsAfter1.items[0]!.emittedRows, 2);
+
+  // Add 1 new row upstream, advance schedule due time, and run Worker tick #2 -> should fetch ONLY ?since=02:00:00Z (1 row)!
+  rows.push({ id: 'ord-3', code: 'ORD-003', updatedAt: '2026-11-30T03:00:00Z' });
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_sync_schedules SET next_run_at = now() - interval '1 second' WHERE id=$1`, [sched.id]);
+  assert.equal(await worker.runOne('scheduled'), true);
+
+  const buildsAfter2 = await orgSdk.listPipelineBuilds<{ id: string; emittedRows: number }>({ pipelineId: pipe.id });
+  assert.equal(buildsAfter2.items.length, 2);
+  assert.equal(buildsAfter2.items[0]!.emittedRows, 1, 'incremental tick #2 should emit only the 1 new row');
+  assert.ok(seenSinceParams.includes('2026-11-30T02:00:00Z'), 'incremental sync must pass prior watermarkTo as ?since=');
+
+  // Pause schedule via SDK
+  const paused = await orgSdk.setPipelineSyncScheduleEnabled<{ enabled: boolean }>({ pipelineId: pipe.id, enabled: false });
+  assert.equal(paused.enabled, false);
+
+  // 5. D4a SolutionInstaller lifecycle end-to-end via @mdn-foundry/sdk over HTTP!
+  const v1Doc = baseDoc('SolutionTemplate', '1');
+  const v1Compiled = new Ontology(v1Doc);
+  const pkgV1 = packageSolution({
+    solutionId: 'order-suite',
+    version: '1.0.0',
+    description: 'Order suite v1',
+    ontologyPackage: {
+      format: 'eigos-ontology-package-v1',
+      ontology: v1Doc.id,
+      version: v1Doc.version,
+      digest: v1Compiled.digest,
+      document: v1Doc,
+    },
+    parameters: [{ name: 'region', kind: 'string', required: true, description: 'Region' }],
+    requiredPolicies: [{ policy: 'semantic_signoff', evaluatorKind: 'human_signoff' }],
+  });
+  const overlayAlpha = {
+    format: 'mdn-solution-overlay-v1',
+    customerId: 'customer-alpha',
+    ontologyId: 'CustomerAlphaOps',
+    parameters: { region: 'cn-shanghai' },
+  };
+
+  const resolvedPreview = await sdk.resolveSolutionForCustomer<{ solutionConfigDigest: string }>({
+    package: pkgV1 as unknown as Record<string, unknown>,
+    overlay: overlayAlpha,
+  });
+  assert.ok(resolvedPreview.solutionConfigDigest);
+
+  const installed = await sdk.installSolutionPackage<{
+    installation: { id: string; state: string };
+    ontologyRelease: string;
+    bundleDigest: string;
+  }>({
+    package: pkgV1 as unknown as Record<string, unknown>,
+    overlay: overlayAlpha,
+  });
+  assert.equal(installed.installation.state, 'installed');
+
+  const listedInstalls = await sdk.listSolutionInstallations({ customerId: 'customer-alpha' });
+  assert.equal(listedInstalls.items.length, 1);
+  const fetchedInstall = await sdk.getSolutionInstallation<{ id: string; state: string }>(installed.installation.id);
+  assert.equal(fetchedInstall.id, installed.installation.id);
+
+  // Upgrade to v2 via prepareSolutionUpgrade -> recordBundleEvaluation -> activateSolutionUpgrade
+  const v2Doc = baseDoc('SolutionTemplate', '2');
+  const v2Compiled = new Ontology(v2Doc);
+  const pkgV2 = packageSolution({
+    solutionId: 'order-suite',
+    version: '2.0.0',
+    description: 'Order suite v2',
+    ontologyPackage: {
+      format: 'eigos-ontology-package-v1',
+      ontology: v2Doc.id,
+      version: v2Doc.version,
+      digest: v2Compiled.digest,
+      document: v2Doc,
+    },
+    parameters: [{ name: 'region', kind: 'string', required: true, description: 'Region' }],
+    requiredPolicies: [{ policy: 'semantic_signoff', evaluatorKind: 'human_signoff' }],
+  });
+  const preparedUpgrade = await sdk.prepareSolutionUpgrade<{
+    installation: { id: string; state: string };
+    bundleDigest: string;
+  }>({
+    package: pkgV2 as unknown as Record<string, unknown>,
+    overlay: overlayAlpha,
+  });
+  assert.equal(preparedUpgrade.installation.state, 'upgrade_prepared');
+
+  // Record signoff for the customer ontology's candidate bundle using a client pointing at CustomerAlphaOps
+  const alphaSdk = new OntologyClient({ baseUrl, token: devToken, ontology: 'CustomerAlphaOps' });
+  const bundlesList = await alphaSdk.listCandidateBundles<{ bundleDigest: string }>();
+  assert.ok(bundlesList.items.some(b => b.bundleDigest === preparedUpgrade.bundleDigest));
+
+  await alphaSdk.recordBundleEvaluation({
+    bundleDigest: preparedUpgrade.bundleDigest,
+    policy: 'semantic_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'qa-approved', passed: true }],
+  });
+
+  const activated = await sdk.activateSolutionUpgrade<{ installation: { id: string; state: string } }>(
+    preparedUpgrade.installation.id,
+  );
+  assert.equal(activated.installation.state, 'installed');
+});
+
+test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NOBYPASSRLS schedule tick, per-schedule checkpoints on failure, and claim_token lease fencing', async t => {
+  const f = await fixture();
+  const rlsRole = 'rls_sync_' + randomUUID().replaceAll('-', '').slice(0, 14);
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-p1-reg-'));
+  const allowedDir = join(workDir, 'allowed');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  try {
+    const doc = baseDoc('SyncRegOps', '1');
+    await setGrants(f.db, 'publisher', [
+      { resource: 'PlatformFixture', permission: 'manage_definition' },
+      { resource: 'SyncRegOps', permission: 'manage_definition' },
+    ]);
+    await f.publisher.refresh();
+    const metadata = new Metadata(f.db, 'SyncRegOps');
+    const model = await metadata.publish(doc, emptyBindings, f.publisher);
+
+    const owner = 'user:sync-reg-owner';
+    await setGrants(f.db, owner, [
+      ...businessGrants(model),
+      { resource: 'SyncRegOps', permission: 'view_definition' },
+      { resource: 'SyncRegOps', permission: 'edit_definition' },
+      { resource: 'SyncRegOps', permission: 'manage_definition' },
+      { resource: resource('SyncRegOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
+    ]);
+    const access = await Access.load(f.db, {
+      owner,
+      scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+    });
+
+    // 1. IPv4-mapped IPv6 and NAT64 SSRF addresses must be rejected
+    const strictConnections = new DataConnections(f.db, { allowedInputRoots: [allowedDir] });
+    for (const badUrl of [
+      'https://[::ffff:127.0.0.1]/orders',
+      'https://[::ffff:10.0.0.1]/orders',
+      'https://[::ffff:169.254.169.254]/latest/meta-data/',
+      'https://[64:ff9b::127.0.0.1]/orders',
+    ]) {
+      await assert.rejects(
+        () =>
+          strictConnections.register(access, model, {
+            name: 'bad-v6',
+            kind: 'http_json',
+            datasource: 'OrdersFeed',
+            config: { url: badUrl },
+          }),
+        /private or loopback/,
+        `Must reject SSRF URL ${badUrl}`,
+      );
+    }
+
+    // 2. Oversized HTTP stream must abort the upstream connection promptly
+    let upstreamClosed = false;
+    const oversizedServer = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = 'x'.repeat(2048);
+      const iv = setInterval(() => {
+        if (!res.destroyed) res.write(chunk);
+      }, 10);
+      req.on('close', () => {
+        upstreamClosed = true;
+        clearInterval(iv);
+      });
+    });
+    oversizedServer.listen(0, '127.0.0.1');
+    await once(oversizedServer, 'listening');
+    t.after(() => new Promise<void>(resolve => oversizedServer.close(() => resolve())));
+    const oversizedUrl = `http://127.0.0.1:${(oversizedServer.address() as AddressInfo).port}/stream`;
+
+    const localOpts = { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir, allowLocalHttp: true };
+    const localConns = new DataConnections(f.db, localOpts);
+    const localSnaps = new InputSnapshots(f.db, localOpts);
+    await localConns.register(access, model, {
+      name: 'oversized-http',
+      kind: 'http_json',
+      datasource: 'OrdersFeed',
+      config: { url: oversizedUrl, maxBytes: 1024, timeoutMs: 10_000 },
+    });
+    await assert.rejects(
+      () => localSnaps.capture(access, model, { connectionName: 'oversized-http' }),
+      /exceeded maxBytes/,
+    );
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(upstreamClosed, true, 'Upstream HTTP connection must be aborted on maxBytes violation');
+
+    // 3. Real NOBYPASSRLS role + ownerIsolation=true: tickOne discovers schedules, ignores manual snapshots,
+    //    preserves checkpoints when a build aborts, and advances only on succeeded builds!
+    let batchMode: 'abort' | 'good' = 'abort';
+    const feedServer = createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const since = u.searchParams.get('since');
+      const items =
+        batchMode === 'abort'
+          ? [{ id: 'bad-1', code: '', updatedAt: '2026-11-30T05:00:00Z' }]
+          : [{ id: 'good-1', code: 'ORD-GOOD', updatedAt: '2026-11-30T05:00:00Z' }];
+      const filtered = since ? items.filter(r => r.updatedAt > since) : items;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(filtered));
+    });
+    feedServer.listen(0, '127.0.0.1');
+    await once(feedServer, 'listening');
+    t.after(() => new Promise<void>(resolve => feedServer.close(() => resolve())));
+    const feedUrl = `http://127.0.0.1:${(feedServer.address() as AddressInfo).port}/feed`;
+
+    await installOwnerIsolation(f.db);
+    await f.db.query(`CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'rls-sync-pw' NOSUPERUSER NOBYPASSRLS`);
+    await f.db.query(`
+      GRANT USAGE ON SCHEMA ${f.schema} TO "${rlsRole}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.schema} TO "${rlsRole}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.schema} TO "${rlsRole}";
+    `);
+
+    const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    rlsUrl.username = rlsRole;
+    rlsUrl.password = 'rls-sync-pw';
+    const rlsDb = new Database(rlsUrl.href, f.schema, f.db.runtimeId, undefined, true);
+    try {
+      const rlsAccess = await Access.load(rlsDb, {
+        owner,
+        scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+      });
+      const rlsConns = new DataConnections(rlsDb, localOpts);
+      const rlsSnaps = new InputSnapshots(rlsDb, localOpts);
+      const rlsPipes = new Pipelines(rlsDb, localOpts);
+      const rlsSched = new PipelineSyncScheduler(rlsDb, localOpts);
+      const rlsMeta = new Metadata(rlsDb, 'SyncRegOps');
+
+      await rlsConns.register(rlsAccess, model, {
+        name: 'feed-http',
+        kind: 'http_json',
+        datasource: 'OrdersFeed',
+        syncMode: 'incremental',
+        watermarkColumn: 'updatedAt',
+        config: { url: feedUrl, watermarkParam: 'since' },
+      });
+      // Unrelated manual capture must NOT advance the schedule's checkpoint!
+      await rlsSnaps.capture(rlsAccess, model, { connectionName: 'feed-http', observedAt: '2026-11-30T04:00:00Z' });
+
+      const pipe = await rlsPipes.register(rlsAccess, model, {
+        name: 'strict-orders-pipe',
+        version: '1.0.0',
+        targetDatasource: 'OrdersFeed',
+        definition: {
+          primaryInput: 'raw',
+          inputs: [{ alias: 'raw', connectionName: 'feed-http' }],
+          steps: [],
+          expectations: [{ name: 'code-required', kind: 'not_null', field: 'code', onFailure: 'abort_build' }],
+        },
+      });
+      const sched = await rlsSched.configure(rlsAccess, model, {
+        pipelineId: pipe.id,
+        intervalSeconds: 60,
+        mode: 'incremental',
+        enabled: true,
+        startImmediately: true,
+      });
+
+      const baseNow = Date.now() + 10_000;
+      // Tick #1: build aborts because code is empty -> checkpoints MUST remain empty!
+      const tick1 = await rlsSched.tickOne(rlsMeta, new Date(baseNow));
+      assert.ok(tick1);
+      assert.equal(tick1.ok, false);
+      assert.equal(tick1.build?.state, 'aborted');
+      const afterAbort = (await rlsSched.list(rlsAccess, model))[0]!;
+      assert.deepEqual(afterAbort.checkpoints, {}, 'Aborted build must NOT advance incremental checkpoints');
+
+      // Tick #2: upstream fixes row -> schedule retries from empty checkpoint (NOT skipped by manual snapshot or aborted build!)
+      batchMode = 'good';
+      const tick2 = await rlsSched.tickOne(rlsMeta, new Date(baseNow + 5 * 60_000));
+      assert.ok(tick2);
+      assert.equal(tick2.ok, true);
+      assert.equal(tick2.build?.emittedRows, 1);
+      const afterSuccess = (await rlsSched.list(rlsAccess, model))[0]!;
+      assert.equal(afterSuccess.checkpoints['feed-http'], '2026-11-30T05:00:00Z');
+      assert.equal(afterSuccess.consecutiveFailures, 0);
+
+      // 4. Claim-token fencing: simulate lease hijack mid-run by replacing claim_token while upstream responds
+      let slowRelease!: () => void;
+      const slowBarrier = new Promise<void>(resolve => {
+        slowRelease = resolve;
+      });
+      const slowOpts = {
+        ...localOpts,
+        httpFetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          await slowBarrier;
+          return fetch(input, init);
+        }) as typeof fetch,
+      };
+      const slowSched = new PipelineSyncScheduler(rlsDb, slowOpts);
+      const tick3Promise = slowSched.tickOne(rlsMeta, new Date(baseNow + 10 * 60_000));
+      // Wait for claim_token to be written, then simulate another worker taking over the lease
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const newToken = randomUUID();
+      await f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules SET claim_token=$2 WHERE id=$1`, [sched.id, newToken]);
+      slowRelease();
+      const tick3 = await tick3Promise;
+      assert.ok(tick3);
+      assert.equal(tick3.fenced, true, 'Stale execution with superseded claim_token must be fenced');
+      const rowAfterFence = (
+        await f.db.query<{ claim_token: string; last_build_id: string }>(
+          `SELECT claim_token, last_build_id FROM ${f.schema}.pipeline_sync_schedules WHERE id=$1`,
+          [sched.id],
+        )
+      ).rows[0]!;
+      assert.equal(rowAfterFence.claim_token, newToken, 'Fenced worker must not clear the newer worker claim_token');
+      assert.equal(rowAfterFence.last_build_id, tick2.build?.id, 'Fenced worker must not overwrite last_build_id');
+    } finally {
+      await rlsDb.close();
+    }
+  } finally {
+    await f.db.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
+    await f.db.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
+    await f.db.query(`REVOKE ALL ON SCHEMA ${f.schema} FROM "${rlsRole}"`).catch(() => {});
+    await f.db.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
+    await f.close();
+  }
+});

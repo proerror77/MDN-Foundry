@@ -1,0 +1,402 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { Conflict, NotFound } from '../core/identity.js';
+import { Access, resource } from './access.js';
+import {
+  DataConnections,
+  InputSnapshots,
+  type DataConnectionOptions,
+} from './data-connections.js';
+import type { Database, Sql } from './database.js';
+import type { Metadata, PublishedOntology } from './metadata.js';
+import { Pipelines, type PipelineBuildRecord, type PipelinesOptions } from './pipelines.js';
+
+export const configurePipelineSyncScheduleSchema = z.strictObject({
+  pipelineId: z.uuid(),
+  intervalSeconds: z.number().int().min(10).max(86_400 * 30),
+  mode: z.enum(['full', 'incremental']).default('incremental'),
+  enabled: z.boolean().default(true),
+  startImmediately: z.boolean().default(false),
+});
+
+export const setPipelineSyncScheduleEnabledSchema = z.strictObject({
+  pipelineId: z.uuid(),
+  enabled: z.boolean(),
+});
+
+export interface PipelineSyncScheduleRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  pipelineId: string;
+  intervalSeconds: number;
+  mode: 'full' | 'incremental';
+  enabled: boolean;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  lastBuildId: string | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  checkpoints: Record<string, string>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const LEASE_DURATION_MS = 60_000;
+const LEASE_RENEW_INTERVAL_MS = 20_000;
+
+/**
+ * Dispatch/scheduling table for periodic D1 pipeline sync (like `scheduled_actions`, `tasks`, and `object_rules`,
+ * discovery runs across due schedules while all data reads/writes re-authenticate the configuring actor and
+ * execute inside `db.withOwner(actor)` under PostgreSQL restrictive RLS).
+ */
+export async function initializePipelineSyncSchedules(db: Database): Promise<void> {
+  const s = db.schema;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS ${s}.pipeline_sync_schedules (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      pipeline_id uuid NOT NULL REFERENCES ${s}.pipeline_definitions(id) ON DELETE CASCADE,
+      interval_seconds integer NOT NULL CHECK (interval_seconds >= 10),
+      mode text NOT NULL CHECK (mode IN ('full', 'incremental')) DEFAULT 'incremental',
+      enabled boolean NOT NULL DEFAULT true,
+      next_run_at timestamptz NOT NULL,
+      last_run_at timestamptz,
+      last_build_id uuid REFERENCES ${s}.pipeline_builds(id),
+      last_error text,
+      consecutive_failures integer NOT NULL DEFAULT 0,
+      checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb,
+      claim_token uuid,
+      lease_until timestamptz,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (owner, ontology, pipeline_id)
+    );
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS claim_token uuid;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+    CREATE INDEX IF NOT EXISTS pipeline_sync_schedules_due
+      ON ${s}.pipeline_sync_schedules (enabled, next_run_at ASC);
+  `);
+}
+
+function parseCheckpoints(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' && v.length > 0) out[k] = v;
+  }
+  return out;
+}
+
+function mapScheduleRow(row: Record<string, unknown>): PipelineSyncScheduleRecord {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    pipelineId: String(row.pipeline_id),
+    intervalSeconds: Number(row.interval_seconds),
+    mode: row.mode as 'full' | 'incremental',
+    enabled: Boolean(row.enabled),
+    nextRunAt: new Date(String(row.next_run_at)).toISOString(),
+    lastRunAt: row.last_run_at ? new Date(String(row.last_run_at)).toISOString() : null,
+    lastBuildId: row.last_build_id ? String(row.last_build_id) : null,
+    lastError: row.last_error ? String(row.last_error) : null,
+    consecutiveFailures: Number(row.consecutive_failures ?? 0),
+    checkpoints: parseCheckpoints(row.checkpoints),
+    createdBy: String(row.created_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+export interface PipelineSyncTickResult {
+  scheduleId: string;
+  pipelineId: string;
+  owner: string;
+  ontology: string;
+  ok: boolean;
+  fenced?: boolean;
+  build?: PipelineBuildRecord;
+  error?: string;
+}
+
+export class PipelineSyncScheduler {
+  private readonly connections: DataConnections;
+  private readonly snapshots: InputSnapshots;
+  private readonly pipelines: Pipelines;
+
+  constructor(
+    private readonly db: Database,
+    options: DataConnectionOptions & Partial<PipelinesOptions>,
+  ) {
+    this.connections = new DataConnections(db, options);
+    this.snapshots = new InputSnapshots(db, options);
+    this.pipelines = new Pipelines(db, options);
+  }
+
+  async configure(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<PipelineSyncScheduleRecord> {
+    const input = configurePipelineSyncScheduleSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
+    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
+
+    const nextRunAt = input.startImmediately
+      ? new Date()
+      : new Date(Date.now() + input.intervalSeconds * 1000);
+    const id = randomUUID();
+    const res = await this.db.query(
+      `INSERT INTO ${this.db.schema}.pipeline_sync_schedules
+        (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (owner, ontology, pipeline_id) DO UPDATE SET
+         interval_seconds = excluded.interval_seconds,
+         mode = excluded.mode,
+         enabled = excluded.enabled,
+         next_run_at = excluded.next_run_at,
+         created_by = excluded.created_by,
+         updated_at = now()
+       RETURNING *`,
+      [
+        id,
+        scopeOwner,
+        model.document.id,
+        pipeline.id,
+        input.intervalSeconds,
+        input.mode,
+        input.enabled,
+        nextRunAt,
+        access.actorOwner,
+      ],
+      client,
+    );
+    return mapScheduleRow(res.rows[0]!);
+  }
+
+  async list(access: Access, model: PublishedOntology, client?: Sql): Promise<PipelineSyncScheduleRecord[]> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    const res = await this.db.query(
+      `SELECT * FROM ${this.db.schema}.pipeline_sync_schedules
+       WHERE owner=$1 AND ontology=$2
+       ORDER BY created_at DESC`,
+      [scopeOwner, model.document.id],
+      client,
+    );
+    return res.rows.map(mapScheduleRow);
+  }
+
+  async setEnabled(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<PipelineSyncScheduleRecord> {
+    const input = setPipelineSyncScheduleEnabledSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
+    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
+    const res = await this.db.query(
+      `UPDATE ${this.db.schema}.pipeline_sync_schedules
+       SET enabled=$4, updated_at=now()
+       WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+       RETURNING *`,
+      [scopeOwner, model.document.id, pipeline.id, input.enabled],
+      client,
+    );
+    if (!res.rows[0]) throw new NotFound('Pipeline sync schedule not found');
+    return mapScheduleRow(res.rows[0]);
+  }
+
+  /**
+   * Claims one due enabled schedule with a fenced `claim_token` and renewable `lease_until`, captures fresh
+   * snapshots using ONLY this schedule's own last-successful-build checkpoints (never skipping rows on prior
+   * failed builds or unrelated snapshots), runs the pipeline under the configuring actor's live permissions,
+   * and atomically updates checkpoints & schedule state fenced by `claim_token`.
+   */
+  async tickOne(
+    metadata: Metadata,
+    now = new Date(),
+    options: { leaseDurationMs?: number; renewIntervalMs?: number } = {},
+  ): Promise<PipelineSyncTickResult | null> {
+    const s = this.db.schema;
+    const leaseDurationMs = Math.max(1000, options.leaseDurationMs ?? LEASE_DURATION_MS);
+    const renewIntervalMs = Math.max(250, options.renewIntervalMs ?? LEASE_RENEW_INTERVAL_MS);
+    const claimToken = randomUUID();
+    const leaseUntil = new Date(now.getTime() + leaseDurationMs);
+
+    const claimed = await this.db.transaction(async client => {
+      const { rows } = await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${s}.pipeline_sync_schedules
+         WHERE enabled = true
+           AND next_run_at <= $1
+           AND (lease_until IS NULL OR lease_until <= $1)
+         ORDER BY next_run_at ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1`,
+        [now],
+        client,
+      );
+      if (!rows[0]) return null;
+      const schedule = mapScheduleRow(rows[0]);
+      await this.db.query(
+        `UPDATE ${s}.pipeline_sync_schedules
+         SET claim_token=$2, lease_until=$3, updated_at=now()
+         WHERE id=$1`,
+        [schedule.id, claimToken, leaseUntil],
+        client,
+      );
+      return schedule;
+    });
+    if (!claimed) return null;
+
+    let leaseLost = false;
+    let renewing: Promise<void> | undefined;
+    const renewTimer = setInterval(() => {
+      if (renewing || leaseLost) return;
+      const extended = new Date(Date.now() + leaseDurationMs);
+      renewing = this.db
+        .query(
+          `UPDATE ${s}.pipeline_sync_schedules SET lease_until=$3, updated_at=now() WHERE id=$1 AND claim_token=$2`,
+          [claimed.id, claimToken, extended],
+        )
+        .then(res => {
+          if (res.rowCount !== 1) leaseLost = true;
+        })
+        .catch(() => {})
+        .finally(() => {
+          renewing = undefined;
+        });
+    }, renewIntervalMs);
+    renewTimer.unref();
+
+    const observedAt = now.toISOString();
+    try {
+      const model = await metadata.active(claimed.ontology);
+      const baseAccess = await Access.load(this.db, {
+        owner: claimed.createdBy,
+        scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+      });
+      const access = claimed.owner.startsWith('org:')
+        ? baseAccess.forOrganization(claimed.owner.slice(4))
+        : baseAccess;
+      if (access.principal.owner !== claimed.owner) {
+        throw new Conflict('Schedule actor scope does not match target owner');
+      }
+
+      const pipeline = await this.pipelines.get(access, model, claimed.pipelineId);
+      const inputSnapshots: Record<string, string> = {};
+      const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
+      for (const inputDef of pipeline.definition.inputs) {
+        const conn = await this.connections.get(access, model, inputDef.connectionName);
+        const watermarkFrom =
+          claimed.mode === 'incremental' && conn.syncMode === 'incremental'
+            ? claimed.checkpoints[conn.name]
+            : undefined;
+        const snap = await this.snapshots.capture(access, model, {
+          connectionName: conn.name,
+          observedAt,
+          ...(watermarkFrom ? { watermarkFrom } : {}),
+        });
+        inputSnapshots[inputDef.alias] = snap.id;
+        if (snap.watermarkTo) {
+          nextCheckpoints[conn.name] = snap.watermarkTo;
+        }
+      }
+
+      const build = await this.pipelines.run(access, model, {
+        pipelineId: pipeline.id,
+        inputSnapshots,
+        mode: claimed.mode,
+        observedAt,
+      });
+
+      const succeeded = build.state === 'succeeded';
+      const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
+      const nextRunAt = new Date(now.getTime() + claimed.intervalSeconds * 1000);
+      const updateRes = await this.db.query(
+        `UPDATE ${s}.pipeline_sync_schedules
+         SET last_run_at=$3,
+             last_build_id=$4,
+             last_error=$5,
+             consecutive_failures=$6,
+             checkpoints=$7,
+             next_run_at=$8,
+             claim_token=NULL,
+             lease_until=NULL,
+             updated_at=now()
+         WHERE id=$1 AND claim_token=$2`,
+        [
+          claimed.id,
+          claimToken,
+          now,
+          build.id,
+          succeeded ? null : `Pipeline build ended in state "${build.state}"`,
+          succeeded ? 0 : claimed.consecutiveFailures + 1,
+          JSON.stringify(updatedCheckpoints),
+          nextRunAt,
+        ],
+      );
+      if (updateRes.rowCount !== 1) {
+        return {
+          scheduleId: claimed.id,
+          pipelineId: claimed.pipelineId,
+          owner: claimed.owner,
+          ontology: claimed.ontology,
+          ok: false,
+          fenced: true,
+          build,
+          error: 'Schedule lease was superseded before completion',
+        };
+      }
+      return {
+        scheduleId: claimed.id,
+        pipelineId: claimed.pipelineId,
+        owner: claimed.owner,
+        ontology: claimed.ontology,
+        ok: succeeded,
+        build,
+        ...(succeeded ? {} : { error: `Pipeline build ended in state "${build.state}"` }),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message.slice(0, 500) : 'Pipeline sync failed';
+      const failures = claimed.consecutiveFailures + 1;
+      const backoffSeconds = Math.min(3600, claimed.intervalSeconds * Math.pow(2, Math.min(failures - 1, 4)));
+      const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000);
+      // Preserve prior checkpoints untouched on failure so rows are never skipped on retry!
+      await this.db.query(
+        `UPDATE ${s}.pipeline_sync_schedules
+         SET last_run_at=$3,
+             last_error=$4,
+             consecutive_failures=$5,
+             next_run_at=$6,
+             claim_token=NULL,
+             lease_until=NULL,
+             updated_at=now()
+         WHERE id=$1 AND claim_token=$2`,
+        [claimed.id, claimToken, now, message, failures, nextRunAt],
+      );
+      return {
+        scheduleId: claimed.id,
+        pipelineId: claimed.pipelineId,
+        owner: claimed.owner,
+        ontology: claimed.ontology,
+        ok: false,
+        error: message,
+      };
+    } finally {
+      clearInterval(renewTimer);
+      await renewing;
+    }
+  }
+}

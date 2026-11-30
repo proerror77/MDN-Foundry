@@ -976,18 +976,7 @@ export class SolutionInstaller {
   }
 
   async getInstallation(access: Access, installationId: string, client?: Sql): Promise<SolutionInstallationRecord> {
-    const scopeOwner = access.principal.owner;
-    access.requireReadScope(scopeOwner);
-    const row = await this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.solution_installations WHERE id=$1 AND owner=$2`,
-        [installationId, scopeOwner],
-        client,
-      );
-      return res.rows[0];
-    });
-    if (!row) throw new NotFound('Solution installation not found');
-    return mapInstallationRow(row);
+    return getSolutionInstallation(this.db, access, installationId, client);
   }
 
   async listInstallations(
@@ -995,22 +984,51 @@ export class SolutionInstaller {
     filter?: { customerId?: string; solutionId?: string },
     client?: Sql,
   ): Promise<SolutionInstallationRecord[]> {
-    const scopeOwner = access.principal.owner;
-    access.requireReadScope(scopeOwner);
-    const rows = await this.db.withOwner(access.actorOwner, async () => {
-      const params: unknown[] = [scopeOwner];
-      let sql = `SELECT * FROM ${this.db.schema}.solution_installations WHERE owner=$1`;
-      if (filter?.customerId) {
-        params.push(filter.customerId);
-        sql += ` AND customer_id=$${params.length}`;
-      }
-      if (filter?.solutionId) {
-        params.push(filter.solutionId);
-        sql += ` AND solution_id=$${params.length}`;
-      }
-      sql += ' ORDER BY sequence DESC LIMIT 100';
-      return (await this.db.query<Record<string, unknown>>(sql, params, client)).rows;
-    });
-    return rows.map(mapInstallationRow);
+    return listSolutionInstallations(this.db, access, filter, client);
   }
+}
+
+export async function getSolutionInstallation(
+  db: Database,
+  access: Access,
+  installationId: string,
+  client?: Sql,
+): Promise<SolutionInstallationRecord> {
+  const scopeOwner = access.principal.owner;
+  access.requireReadScope(scopeOwner);
+  const row = await db.withOwner(access.actorOwner, async () => {
+    const res = await db.query<Record<string, unknown>>(
+      `SELECT * FROM ${db.schema}.solution_installations WHERE id=$1 AND owner=$2`,
+      [installationId, scopeOwner],
+      client,
+    );
+    return res.rows[0];
+  });
+  if (!row) throw new NotFound('Solution installation not found');
+  return mapInstallationRow(row);
+}
+
+export async function listSolutionInstallations(
+  db: Database,
+  access: Access,
+  filter?: { customerId?: string; solutionId?: string },
+  client?: Sql,
+): Promise<SolutionInstallationRecord[]> {
+  const scopeOwner = access.principal.owner;
+  access.requireReadScope(scopeOwner);
+  const rows = await db.withOwner(access.actorOwner, async () => {
+    const params: unknown[] = [scopeOwner];
+    let sql = `SELECT * FROM ${db.schema}.solution_installations WHERE owner=$1`;
+    if (filter?.customerId) {
+      params.push(filter.customerId);
+      sql += ` AND customer_id=$${params.length}`;
+    }
+    if (filter?.solutionId) {
+      params.push(filter.solutionId);
+      sql += ` AND solution_id=$${params.length}`;
+    }
+    sql += ' ORDER BY sequence DESC LIMIT 100';
+    return (await db.query<Record<string, unknown>>(sql, params, client)).rows;
+  });
+  return rows.map(mapInstallationRow);
 }
