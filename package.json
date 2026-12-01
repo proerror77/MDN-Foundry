@@ -1,6 +1,6 @@
 {
   "name": "@mdn-foundry/engine",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "private": true,
   "type": "module",
   "description": "MDN Foundry — ontology, governed execution and agent runtime",
