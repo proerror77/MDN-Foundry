@@ -11,8 +11,8 @@ import { readConfig } from '../packages/core/config.js';
 import type { Principal } from '../packages/core/identity.js';
 import {
   buildMdnRid,
-  forgeAgentRid,
-  forgeEvalDatasetRid,
+  agentsAgentRid,
+  agentsEvalDatasetRid,
   foundryActionRid,
   foundryAgentProfileRid,
   foundryDataConnectionRid,
@@ -160,7 +160,7 @@ async function callMcp(baseUrl: string, token: string, method: string, params?: 
   return { status: res.status, data };
 }
 
-test('MDN RID helpers construct, parse, and validate Foundry & Forge RIDs strictly', () => {
+test('MDN RID helpers construct, parse, and validate Foundry & Agents RIDs strictly', () => {
   const fnRid = foundryFunctionRid('CatalogOps', 'ScoreDelayRisk');
   assert.equal(fnRid, 'rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk');
   const parsed = requireMdnRid(fnRid);
@@ -172,14 +172,15 @@ test('MDN RID helpers construct, parse, and validate Foundry & Forge RIDs strict
     locator: 'CatalogOps.ScoreDelayRisk',
   });
 
-  const agentRid = forgeAgentRid('00000000-0000-4000-8000-000000000001');
-  assert.equal(agentRid, 'rid.mdn.forge.main.agent.00000000-0000-4000-8000-000000000001');
-  assert.equal(parseMdnRid(agentRid)?.service, 'forge');
-  assert.equal(parseMdnRid(forgeEvalDatasetRid('00000000-0000-4000-8000-000000000002'))?.type, 'eval-dataset');
+  const agentRid = agentsAgentRid('00000000-0000-4000-8000-000000000001');
+  assert.equal(agentRid, 'rid.mdn.agents.main.agent.00000000-0000-4000-8000-000000000001');
+  assert.equal(parseMdnRid(agentRid)?.service, 'agents');
+  assert.equal(parseMdnRid(agentsEvalDatasetRid('00000000-0000-4000-8000-000000000002'))?.type, 'eval-dataset');
 
   assert.equal(isValidMdnRid(fnRid), true);
   assert.equal(isValidMdnRid('rid.mdn.foundry.main.agent.abc'), false);
-  assert.equal(isValidMdnRid('rid.mdn.forge.main.object-type.CatalogOps.Shipment'), false);
+  assert.equal(isValidMdnRid('rid.mdn.agents.main.object-type.CatalogOps.Shipment'), false);
+  assert.equal(isValidMdnRid('rid.mdn.forge.main.agent.00000000-0000-4000-8000-000000000001'), false);
   assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps..Bad'), false);
   assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps/Bad'), false);
   assert.equal(isValidMdnRid('rid.mdn.foundry.main.function.CatalogOps.TrailingDot.'), false);

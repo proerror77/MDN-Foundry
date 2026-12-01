@@ -1507,7 +1507,7 @@ export function ontologyServices(
   );
   register(
     'diff_candidate_bundles',
-    'Compute a structured cross-layer diff between two Candidate Bundles (Ontology release, pipelines, Wasm components, agent/solution digests, and external MandoForge/compute artifacts).',
+    'Compute a structured cross-layer diff between two Candidate Bundles (Ontology release, pipelines, Wasm components, agent/solution digests, and external MDN Agents/compute artifacts).',
     diffCandidateBundlesSchema,
     false,
     async (a, input) => candidateBundles.diffBundles(a, await active(), input),
