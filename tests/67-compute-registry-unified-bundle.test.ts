@@ -7,8 +7,8 @@ import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import type { Principal } from '../packages/core/identity.js';
 import {
-  forgeAgentVersionRid,
-  forgePolicyRevisionRid,
+  agentsAgentVersionRid,
+  agentsPolicyRevisionRid,
   foundryActionRid,
   foundryAgentProfileRid,
   foundryComputeEndpointRid,
@@ -339,8 +339,8 @@ test('ComputeRegistry (sync + async + SSRF + RLS + lineage + impact) and Unified
   assert.ok(impact.affectedRids.includes(investigatorRid));
 
   // 4. Unified cross-repo CandidateBundle with externalArtifacts + diff_candidate_bundles
-  const agentVersionRid = forgeAgentVersionRid('00000000-0000-4000-8000-000000000010');
-  const policyRevRid = forgePolicyRevisionRid('00000000-0000-4000-8000-000000000020');
+  const agentVersionRid = agentsAgentVersionRid('00000000-0000-4000-8000-000000000010');
+  const policyRevRid = agentsPolicyRevisionRid('00000000-0000-4000-8000-000000000020');
 
   const bundleV1 = await alice.createCandidateBundle<{ bundleDigest: string }>({
     name: 'unified-fwa-v1',

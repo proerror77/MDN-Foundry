@@ -1,6 +1,6 @@
-# MDN Man Do Nothing Foundry
+# MDN Foundry
 
-MDN Man Do Nothing Foundry 为客户提供可安装的 Ontology 引擎和 TypeScript SDK。EIGOS 是它的生活服务应用。每个安装独立管理身份、数据库、队列、投影、模型和 PA 授权。
+MDN Foundry 为客户提供可安装的 Ontology 引擎和 TypeScript SDK。EIGOS 是它的生活服务应用。每个安装独立管理身份、数据库、队列、投影、模型和 PA 授权。
 
 ## 构建
 

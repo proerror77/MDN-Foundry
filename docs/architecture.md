@@ -1,4 +1,4 @@
-# MDN Man Do Nothing Foundry 产品架构
+# MDN Foundry 产品架构
 
 ## 一次服务请求
 

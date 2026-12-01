@@ -3,7 +3,7 @@
   "version": "0.12.1",
   "private": true,
   "type": "module",
-  "description": "MDN Man Do Nothing Foundry — ontology, governed execution and agent runtime",
+  "description": "MDN Foundry — ontology, governed execution and agent runtime",
   "engines": {
     "node": ">=22.13.0"
   },
