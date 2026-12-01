@@ -1061,8 +1061,10 @@ export class Metadata {
     model: PublishedOntology,
     release: string,
     client: Sql,
+    options?: { includeSubmitted?: boolean },
   ) {
     const s = db.schema;
+    const taskStates = options?.includeSubmitted ? ['input-required', 'submitted'] : ['input-required'];
     const openTasks = (
       await db.query<{
         id: string;
@@ -1073,9 +1075,9 @@ export class Metadata {
       }>(
         `SELECT id, owner, release, input, cognitive_context
          FROM ${s}.tasks
-         WHERE ontology=$1 AND state='input-required'
+         WHERE ontology=$1 AND state = ANY($2::text[])
          FOR UPDATE`,
-        [model.document.id],
+        [model.document.id, taskStates],
         client,
       )
     ).rows;
@@ -1309,17 +1311,20 @@ export class Metadata {
         await ensurePgOwnerContext(targetDb, client, access.actorOwner);
       }
 
-      if (!online) {
-        const activeTasks = await targetDb.query(
-          inPlace
-            ? `SELECT 1 FROM ${targetDb.schema}.tasks t WHERE t.ontology=$1 AND t.state IN ('submitted','working') LIMIT 1`
-            : `SELECT 1 FROM ${targetDb.schema}.tasks t JOIN ${targetDb.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state IN ('submitted','working','input-required') LIMIT 1`,
-          [model.document.id],
-          client,
-        );
-        if (activeTasks.rowCount) {
-          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
-        }
+      const blockingTaskStates = online
+        ? ['working']
+        : inPlace
+          ? ['submitted', 'working']
+          : ['submitted', 'working', 'input-required'];
+      const activeTasks = await targetDb.query(
+        inPlace
+          ? `SELECT 1 FROM ${targetDb.schema}.tasks t WHERE t.ontology=$1 AND t.state = ANY($2::text[]) LIMIT 1`
+          : `SELECT 1 FROM ${targetDb.schema}.tasks t JOIN ${targetDb.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state = ANY($2::text[]) LIMIT 1`,
+        [model.document.id, blockingTaskStates],
+        client,
+      );
+      if (activeTasks.rowCount) {
+        throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
       }
 
       const indexingStates = online ? ['failed'] : ['pending', 'failed'];
@@ -1382,7 +1387,9 @@ export class Metadata {
       );
 
       if (inPlace && live) {
-        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client);
+        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, {
+          includeSubmitted: online,
+        });
         const knownOwners = rls.restricted
           ? await collectKnownSemanticOwners(targetDb, client, access.actorOwner)
           : undefined;

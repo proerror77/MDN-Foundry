@@ -254,33 +254,72 @@ export async function ensureCheckConstraintOnline(
 
   let retries = 0;
   if (existing && !existing.def.includes(expectedNeedle)) {
-    // Expand-safe constraint widening: add new NOT VALID constraint under a staging name, validate it,
-    // then drop the narrower old constraint and rename under bounded lock_timeout.
+    // Expand-safe, resumable constraint widening: add/resume staging NOT VALID constraint, validate it,
+    // then atomically drop the narrower old constraint and rename inside one lock-bounded transaction.
     const tmpName = `${constraint}_next`;
-    const r1 = await runLockSafeDdl(
-      db,
-      `ALTER TABLE ${db.schema}.${table} ADD CONSTRAINT ${tmpName} CHECK (${spec.checkExpression}) NOT VALID`,
-      { ...options, enforceOnlineSafe: true },
-    );
-    retries += r1.retries;
-    const r2 = await runLockSafeDdl(
-      db,
-      `ALTER TABLE ${db.schema}.${table} VALIDATE CONSTRAINT ${tmpName}`,
-      { ...options, enforceOnlineSafe: true },
-    );
-    retries += r2.retries;
-    const r3 = await runLockSafeDdl(
-      db,
-      `ALTER TABLE ${db.schema}.${table} DROP CONSTRAINT IF EXISTS ${constraint}`,
-      { ...options, enforceOnlineSafe: false },
-    );
-    retries += r3.retries;
-    const r4 = await runLockSafeDdl(
-      db,
-      `ALTER TABLE ${db.schema}.${table} RENAME CONSTRAINT ${tmpName} TO ${constraint}`,
-      { ...options, enforceOnlineSafe: false },
-    );
-    retries += r4.retries;
+    const staging = (await db.query<{ def: string; validated: boolean }>(
+      `WITH target AS MATERIALIZED (
+         SELECT c.oid, c.convalidated AS validated
+           FROM pg_constraint c
+           JOIN pg_class rel ON rel.oid = c.conrelid
+           JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+          WHERE ns.nspname = $1 AND rel.relname = $2 AND c.conname = $3
+       )
+       SELECT pg_get_constraintdef(oid) AS def, validated FROM target`,
+      [schemaName, table, tmpName],
+    )).rows[0];
+
+    if (staging && !staging.def.includes(expectedNeedle)) {
+      const rDropStale = await runLockSafeDdl(
+        db,
+        `ALTER TABLE ${db.schema}.${table} DROP CONSTRAINT IF EXISTS ${tmpName}`,
+        { ...options, enforceOnlineSafe: false },
+      );
+      retries += rDropStale.retries;
+    }
+    if (!staging || !staging.def.includes(expectedNeedle)) {
+      const r1 = await runLockSafeDdl(
+        db,
+        `ALTER TABLE ${db.schema}.${table} ADD CONSTRAINT ${tmpName} CHECK (${spec.checkExpression}) NOT VALID`,
+        { ...options, enforceOnlineSafe: true },
+      );
+      retries += r1.retries;
+    }
+    if (!staging || !staging.validated || !staging.def.includes(expectedNeedle)) {
+      const r2 = await runLockSafeDdl(
+        db,
+        `ALTER TABLE ${db.schema}.${table} VALIDATE CONSTRAINT ${tmpName}`,
+        { ...options, enforceOnlineSafe: true },
+      );
+      retries += r2.retries;
+    }
+    const opts = resolveOnlineMigrationOptions(options);
+    let swapped = false;
+    for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
+      try {
+        await db.transaction(async client => {
+          await db.query(`SET LOCAL lock_timeout = '${opts.lockTimeoutMs}ms'`, [], client);
+          await db.query(`SET LOCAL statement_timeout = '${opts.statementTimeoutMs}ms'`, [], client);
+          await db.query(`ALTER TABLE ${db.schema}.${table} DROP CONSTRAINT IF EXISTS ${constraint}`, [], client);
+          await db.query(`ALTER TABLE ${db.schema}.${table} RENAME CONSTRAINT ${tmpName} TO ${constraint}`, [], client);
+        });
+        swapped = true;
+        break;
+      } catch (error) {
+        if ((error as { code?: string })?.code === '55P03' && attempt < opts.maxLockAttempts) {
+          retries++;
+          await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
+          continue;
+        }
+        if ((error as { code?: string })?.code === '55P03') {
+          throw new Conflict(
+            `Online constraint swap could not acquire lock on ${table} within ${opts.lockTimeoutMs}ms after ${opts.maxLockAttempts} attempts`,
+          );
+        }
+        throw error;
+      }
+    }
+    if (!swapped) throw new Conflict(`Failed to swap constraint ${constraint} on ${table}`);
     return { updated: true, retries };
   }
 

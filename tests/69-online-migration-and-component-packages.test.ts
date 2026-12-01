@@ -227,21 +227,22 @@ test('online-migration: static DDL guard, release mode assessment, concurrent lo
   const appliedList = await listAppliedSchemaMigrations(f.db);
   assert.ok(appliedList.some(m => m.id === '0.13.0-applied-component-packages'));
 
-  // 4. Online Metadata.publish succeeds even while an in-flight 'working' task exists on the same projection
-  const taskId = randomUUID();
+  // 4. Online Metadata.publish migrates queued 'submitted' tasks to the new release, while still protecting
+  //    in-flight 'working' tasks from hitting Historical-Actions-are-read-only mid-execution!
+  const submittedTaskId = randomUUID();
   await f.db.query(
     `INSERT INTO ${f.db.schema}.tasks (id, owner, ontology, release, state, request_id, input_digest, scopes, input)
-     VALUES ($1, 'user:concurrent', 'OnlineOps', $2, 'working', $3, $4, '[]'::jsonb, '{}'::jsonb)`,
-    [taskId, publishedV1.release, `req-${taskId}`, '0'.repeat(64)],
+     VALUES ($1, 'user:concurrent', 'OnlineOps', $2, 'submitted', $3, $4, '[]'::jsonb, '{}'::jsonb)`,
+    [submittedTaskId, publishedV1.release, `req-${submittedTaskId}`, '0'.repeat(64)],
   );
 
-  // Maintenance publish rejects due to active task
+  // Maintenance publish rejects due to queued submitted task
   await assert.rejects(
     () => metadata.publish(sampleOntology('2', { optionalNote: true }), emptyBindings, f.publisher),
     /unfinished tasks/,
   );
 
-  // Online publish succeeds in-place and preserves active task!
+  // Online publish succeeds in-place AND migrates the queued submitted task to v2's release!
   const publishedV2 = await metadata.publish(
     sampleOntology('2', { optionalNote: true }),
     emptyBindings,
@@ -251,12 +252,40 @@ test('online-migration: static DDL guard, release mode assessment, concurrent lo
   );
   assert.equal(publishedV2.projection, publishedV1.projection, 'Online publish must reuse active projection');
   assert.equal(publishedV2.document.version, '2');
+  const migratedRow = (await f.db.query<{ release: string }>(`SELECT release FROM ${f.db.schema}.tasks WHERE id=$1`, [submittedTaskId])).rows[0]!;
+  assert.equal(migratedRow.release, publishedV2.release, 'Queued submitted task must advance to the newly activated release');
+
+  // Active 'working' task still blocks online publish until drained
+  const workingTaskId = randomUUID();
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.tasks (id, owner, ontology, release, state, request_id, input_digest, scopes, input)
+     VALUES ($1, 'user:concurrent', 'OnlineOps', $2, 'working', $3, $4, '[]'::jsonb, '{}'::jsonb)`,
+    [workingTaskId, publishedV2.release, `req-${workingTaskId}`, '0'.repeat(64)],
+  );
+  await assert.rejects(
+    () => metadata.publish(sampleOntology('2.1', { optionalNote: true }), emptyBindings, f.publisher, undefined, { online: true }),
+    /unfinished tasks/,
+  );
+  await f.db.query(`UPDATE ${f.db.schema}.tasks SET state='completed' WHERE id=$1`, [workingTaskId]);
 
   // Breaking change MUST fail closed in online mode!
   await assert.rejects(
     () => metadata.publish(sampleOntology('3', { dropCode: true }), emptyBindings, f.publisher, undefined, { online: true }),
     /in-place compatible projection/,
   );
+
+  // 5. Resumable ensureCheckConstraintOnline when a leftover _next staging constraint exists
+  await f.db.query(`CREATE TABLE ${f.db.schema}._chk_resume_test (id int PRIMARY KEY, kind text)`);
+  await f.db.query(`ALTER TABLE ${f.db.schema}._chk_resume_test ADD CONSTRAINT _chk_kind CHECK (kind IN ('a'))`);
+  await f.db.query(`ALTER TABLE ${f.db.schema}._chk_resume_test ADD CONSTRAINT _chk_kind_next CHECK (kind IN ('a','b')) NOT VALID`);
+  const resumed = await ensureCheckConstraintOnline(f.db, {
+    table: '_chk_resume_test',
+    constraint: '_chk_kind',
+    checkExpression: `kind IN ('a','b')`,
+    matchSubstring: `'b'`,
+  });
+  assert.equal(resumed.updated, true);
+  await f.db.query(`INSERT INTO ${f.db.schema}._chk_resume_test VALUES (1, 'b')`);
 });
 
 test('component-packages: hot-apply independent WASM Function (mdn-function-v1) and Customer Overlay (mdn-overlay-v1) online + instant rollback', async t => {
@@ -333,12 +362,12 @@ test('component-packages: hot-apply independent WASM Function (mdn-function-v1) 
     /SHA-256 mismatch/,
   );
 
-  // Hot-apply WASM function while an in-flight working task is running!
-  const inflightTaskId = randomUUID();
+  // Hot-apply WASM function while a queued submitted task exists (migrated to new release automatically)
+  const queuedTaskId = randomUUID();
   await f.db.query(
     `INSERT INTO ${f.db.schema}.tasks (id, owner, ontology, release, state, request_id, input_digest, scopes, input)
-     VALUES ($1, $2, 'OnlineOps', $3, 'working', $4, $5, '[]'::jsonb, '{}'::jsonb)`,
-    [inflightTaskId, owner, v1.release, `req-${inflightTaskId}`, '0'.repeat(64)],
+     VALUES ($1, $2, 'OnlineOps', $3, 'submitted', $4, $5, '[]'::jsonb, '{}'::jsonb)`,
+    [queuedTaskId, owner, v1.release, `req-${queuedTaskId}`, '0'.repeat(64)],
   );
 
   const fnReceipt = await applier.applyFunctionPackage(metadata, emptyBindings, access, {
@@ -394,23 +423,60 @@ test('component-packages: hot-apply independent WASM Function (mdn-function-v1) 
   assert.ok(applied.some(c => c.kind === 'function' && c.product === 'onlineops-fn-pricing'));
   assert.ok(applied.some(c => c.kind === 'overlay' && c.product === 'onlineops-overlay-acme'));
 
-  // 3. Instant online rollback of the overlay component restores datasource mapping while preserving ScoreOrder!
-  const rbReceipt = await applier.rollbackComponentPackage(metadata, emptyBindings, access, {
+  // 2b. Unsupported pipelineInputOverrides must be rejected fail-closed
+  const unsupportedOverlay = createOverlayPackageManifest({
+    product: 'onlineops-overlay-bad',
+    version: '1.0.0',
+    solutionId: 'onlineops',
+    ontology: 'OnlineOps',
+    overlay: {
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'acme',
+      parameters: {},
+      dataConnections: [],
+      datasourcePropertyOverrides: {},
+      pipelineInputOverrides: { raw: { connectionNames: { src: 'conn-a' }, columnMappings: {} } },
+      extraRequiredPolicies: [],
+    },
+    compatibility: { foundry: '>=0.13.0 <1.0.0' },
+  });
+  await assert.rejects(
+    () => applier.applyOverlayPackage(metadata, emptyBindings, access, { manifest: unsupportedOverlay }),
+    /do not support pipelineInputOverrides/,
+  );
+
+  // 2c. Idempotent reapply of Overlay preserves rollback baseline!
+  const idempotentRes = await applier.applyOverlayPackage(metadata, emptyBindings, access, { manifest: overlayManifest });
+  assert.equal(idempotentRes.idempotent, true);
+  assert.equal(idempotentRes.previousRelease, fnReceipt.release, 'Idempotent reapply must preserve original previousRelease');
+
+  // 3. Isolated per-component rollback: rolling back Function A MUST preserve intervening Overlay B!
+  const rbFnReceipt = await applier.rollbackComponentPackage(metadata, emptyBindings, access, {
+    ontology: 'OnlineOps',
+    kind: 'function',
+    product: 'onlineops-fn-pricing',
+  });
+  assert.equal(rbFnReceipt.inPlace, true);
+  assert.equal(rbFnReceipt.projection, v1.projection);
+  const afterFnRollback = await metadata.active('OnlineOps');
+  assert.ok(!afterFnRollback.document.functionTypes.some(fn => fn.apiName === 'ScoreOrder'), 'Function A must be removed');
+  assert.equal(
+    afterFnRollback.document.dataSources?.[0]?.properties.code,
+    'acme_order_code',
+    'Intervening Overlay B must remain intact after rolling back Function A',
+  );
+
+  // Now roll back Overlay B as well (baseline preserved even after idempotent reapply!)
+  await applier.rollbackComponentPackage(metadata, emptyBindings, access, {
     ontology: 'OnlineOps',
     kind: 'overlay',
     product: 'onlineops-overlay-acme',
   });
-  assert.equal(rbReceipt.inPlace, true);
-  assert.equal(rbReceipt.projection, v1.projection);
-  const afterRollback = await metadata.active('OnlineOps');
-  assert.equal(afterRollback.document.dataSources?.[0]?.properties.code, 'code');
-  assert.ok(afterRollback.document.functionTypes.some(fn => fn.apiName === 'ScoreOrder'));
+  const afterBothRollback = await metadata.active('OnlineOps');
+  assert.equal(afterBothRollback.document.dataSources?.[0]?.properties.code, 'code');
+  assert.equal((await listAppliedComponentPackages(f.db, 'OnlineOps')).length, 0);
 
-  const appliedAfterRb = await listAppliedComponentPackages(f.db, 'OnlineOps');
-  assert.equal(appliedAfterRb.length, 1);
-  assert.equal(appliedAfterRb[0]?.product, 'onlineops-fn-pricing');
-
-  // 4. Overlay with extraRequiredPolicies monotonically arms the D2 evaluation policy
+  // 4. Overlay with extraRequiredPolicies arms D2 gate; subsequent hot-apply uses two-phase prepare -> evaluate -> activatePreparedComponent!
   const gatedOverlay = createOverlayPackageManifest({
     product: 'onlineops-overlay-acme',
     version: '1.0.2',
@@ -429,6 +495,30 @@ test('component-packages: hot-apply independent WASM Function (mdn-function-v1) 
   });
   await applier.applyOverlayPackage(metadata, emptyBindings, access, { manifest: gatedOverlay });
   const bundles = new CandidateBundles(f.db);
-  const policy = await bundles.getPolicy(access, await metadata.active('OnlineOps'));
+  const activeGated = await metadata.active('OnlineOps');
+  const policy = await bundles.getPolicy(access, activeGated);
   assert.ok(policy.some(p => p.policy === 'acme_signoff'));
+
+  // Two-phase hot-apply through the armed D2 bundle evaluation gate:
+  const preparedFn = await applier.prepareFunctionPackage(metadata, emptyBindings, access, {
+    manifest: fnManifest,
+    wasmBytes,
+  });
+  const preparedModel = await metadata.get(preparedFn.preparedRelease);
+  const bundle = await bundles.create(access, preparedModel, {
+    name: 'fn-pricing-v1',
+    ontologyRelease: preparedFn.preparedRelease,
+  });
+  await bundles.recordEvaluation(access, preparedModel, {
+    bundleDigest: bundle.bundleDigest,
+    policy: 'acme_signoff',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'approved', passed: true }],
+  });
+  const activatedGated = await applier.activatePreparedComponent(metadata, emptyBindings, access, preparedFn, {
+    expectedBundleDigest: bundle.bundleDigest,
+  });
+  assert.equal(activatedGated.release, preparedFn.preparedRelease);
+  assert.ok((await metadata.active('OnlineOps')).document.functionTypes.some(fn => fn.apiName === 'ScoreOrder'));
 });
