@@ -169,7 +169,6 @@ export interface HostAppOptions {
 const refusal: Record<Denial, string> = {
   signup_closed: 'EIGOS sign-up is closed',
   invite_required: 'Sign in on the account page to join the EIGOS waiting list. Access opens after review.',
-  operator_account: 'Operator accounts use their existing client',
   account_suspended: 'This EIGOS account is suspended',
   client_not_allowed: 'This client is not allowed for EIGOS accounts',
   client_not_authorized: 'Authorize this client on the EIGOS account page',

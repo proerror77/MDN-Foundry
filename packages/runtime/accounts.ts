@@ -16,7 +16,7 @@ export interface Account {
 }
 type VerifiedSession = { owner: string; email_hash: string };
 export interface AccountApplication { owner: string; email: string; purpose: string; applied_at: Date; invited_until: Date | null }
-export type ProvisionRefusal = 'signup_closed' | 'invite_required' | 'operator_account';
+export type ProvisionRefusal = 'signup_closed' | 'invite_required';
 export type Denial = ProvisionRefusal | 'account_suspended' | 'client_not_allowed' | 'client_not_authorized' | 'insufficient_scope';
 export type Authorization = { kind: 'account' } | { kind: 'existing' } | { kind: 'denied'; reason: Denial };
 export const newAccountSecret = () => randomBytes(32).toString('base64url');
@@ -74,7 +74,7 @@ export async function hasBetaReadAccess(db: Database, owner: string, signup?: Si
   const result = await db.query(`SELECT 1 FROM ${db.schema}.accounts a
     WHERE a.owner=$1 AND a.status='active' AND a.email_hash IS NOT NULL
       AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL
-      AND ($2::boolean OR a.signup_mode='open' OR EXISTS (SELECT 1 FROM ${db.schema}.member_invitations i WHERE i.redeemed_by=a.owner))`,
+      AND ($2::boolean OR a.signup_mode IN ('open','operator') OR EXISTS (SELECT 1 FROM ${db.schema}.member_invitations i WHERE i.redeemed_by=a.owner))`,
     [owner, openMode]);
   return Boolean(result.rowCount);
 }
@@ -208,7 +208,7 @@ export class Accounts {
       [byOwner ? ownerOrEmail : emailDigest(ownerOrEmail)])).rows[0];
   }
 
-  /** Subjects with Eigos definition grants are operators. They keep their own grants and never become accounts. */
+  /** Existing definition grants identify an admitted operator, including grants inherited through groups. */
   async isOperator(owner: string, client?: Sql): Promise<boolean> {
     const legacy = await this.db.query(`SELECT 1 FROM ${this.db.schema}.resource_grants
       WHERE (subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))
@@ -227,26 +227,26 @@ export class Accounts {
         WHERE owner=$1
         RETURNING ${accountColumns}`, [owner, emailHash ?? null, this.signup], client)).rows[0] ?? existing;
     }
-    if (await this.isOperator(owner, client)) return 'operator_account';
-    if (this.signup === 'invite') return 'invite_required';
     if (this.signup === 'closed') return 'signup_closed';
+    const operator = await this.isOperator(owner, client);
+    if (this.signup === 'invite' && !operator) return 'invite_required';
     // A concurrent first login or first request for the same owner converges on the same row.
-    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash,signup_mode) VALUES($1,$2,'open')
+    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash,signup_mode) VALUES($1,$2,$3)
       ON CONFLICT(owner) DO UPDATE SET
         email_hash=COALESCE(excluded.email_hash,accounts.email_hash),
         signup_mode=COALESCE(accounts.signup_mode,excluded.signup_mode)
-      RETURNING ${accountColumns}`, [owner, emailHash ?? null], client)).rows[0]!;
+      RETURNING ${accountColumns}`, [owner, emailHash ?? null, operator ? 'operator' : 'open'], client)).rows[0]!;
     notifySecurityCacheInvalidated(this.db);
     return account;
   }
 
-  async activate(session: VerifiedSession, code: string): Promise<'activated' | 'invalid' | 'operator_account'> {
+  async activate(session: VerifiedSession, code: string): Promise<'activated' | 'invalid'> {
     if (this.signup === 'closed') return 'invalid';
     const { owner, email_hash } = session, s = this.db.schema;
     return this.db.transaction(async client => {
-      if (await this.isOperator(owner, client)) return 'operator_account' as const;
       await this.lockApplication(owner, client);
       if (await this.account(owner, client)) return 'activated' as const;
+      if (await this.isOperator(owner, client)) return 'invalid' as const;
       // Legacy invitations had no applicant owner.
       const invite = (await this.db.query<{ redeemed_by: string | null }>(`SELECT redeemed_by FROM ${s}.member_invitations
         WHERE code_hash=$1 AND email_hash=$2 AND NOT automatic AND expires_at>now()
@@ -323,16 +323,18 @@ export class Accounts {
       if (typeof provisioned === 'string') return denied(provisioned);
       account = provisioned;
     }
+    if (account?.status === 'suspended') return denied('account_suspended');
+    // One owner can use both clients. Only the original audience and an explicitly
+    // admitted legacy client may exercise the operator's definition grants.
+    if (!principal.memberAudience && principal.clientId && principal.clientId !== clientId &&
+        legacyClientIds.includes(principal.clientId) && await this.isOperator(principal.owner)) return { kind: 'existing' };
     if (account || principal.memberAudience || principal.clientId === clientId) {
-      if (account?.status === 'suspended') return denied('account_suspended');
       if (!forAccounts) return denied('client_not_allowed');
       if (!account?.approved_at || account.revoked_at || principal.issuedAt === undefined ||
           principal.issuedAt < Math.floor(account.approved_at.getTime() / 1000)) return denied('client_not_authorized');
       if (!accountTaskScopes.every(scope => principal.scopes.includes(scope))) return denied('insufficient_scope');
       return { kind: 'account' };
     }
-    // Existing operator identities retain their grants. Unprovisioned subjects cannot use a legacy client to bypass onboarding.
-    if (principal.clientId && legacyClientIds.includes(principal.clientId) && await this.isOperator(principal.owner)) return { kind: 'existing' };
     return denied('client_not_allowed');
   }
 }
