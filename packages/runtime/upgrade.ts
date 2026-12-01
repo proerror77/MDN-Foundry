@@ -3,10 +3,73 @@ import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
 
-/** Offline, in-place upgrade of the existing schema. No database or task store is created. */
-export async function upgradePublicationStorage(db: Database) {
-  const columns = await db.query(`SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped`, [`${db.schema}.objects`]);
-  if (!columns.rowCount) { await db.initialize(); return; }
+export type StorageUpgradeMode = 'maintenance' | 'online';
+
+export interface StorageUpgradeClassification {
+  mode: StorageUpgradeMode;
+  freshDatabase: boolean;
+  legacyProjectionRewrite: boolean;
+  legacyTaskOntologyRewrite: boolean;
+  legacyLinksScopeRewrite: boolean;
+  legacyReleaseBackfill: boolean;
+  missingCoreColumns: string[];
+  reasons: string[];
+}
+
+export interface StorageUpgradeOptions {
+  /**
+   * - `maintenance` (default): permits offline legacy table rewrites (`ACCESS EXCLUSIVE` locks and backfill)
+   *   and runs `db.initialize()` to apply any pending DDL.
+   * - `online`: zero-locking verification path for modern, already-migrated schemas serving live traffic.
+   *   Verifies via read-only `pg_attribute` catalog queries that all required core tables/columns exist and
+   *   zero legacy rewrites or backfills are pending — NEVER executes `ALTER TABLE` or `db.initialize()` so
+   *   no `ACCESS EXCLUSIVE` locks are acquired against concurrent readers/writers. Fails closed with `Conflict`
+   *   if any DDL or legacy rewrite is still required.
+   */
+  mode?: StorageUpgradeMode;
+}
+
+const REQUIRED_CORE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  objects: ['projection', 'owner', 'type', 'id', 'revision', 'properties'],
+  releases: [
+    'digest', 'body', 'definition_digest', 'transform_id', 'projection', 'runtime_id',
+    'bindings', 'state', 'prepared_from', 'source_fingerprint', 'projection_fingerprint', 'affected_types',
+  ],
+  links: ['projection', 'owner', 'type', 'from_type', 'from_id', 'to_type', 'to_id', 'properties', 'from_scope', 'to_scope', 'from_owner', 'to_owner'],
+  actions: ['owner', 'request_id', 'digest', 'action', 'release', 'executor_kind', 'executor_id', 'task_id'],
+  tasks: ['id', 'owner', 'request_id', 'release', 'state', 'ontology', 'result_permissions', 'available_at', 'execution_step', 'conversation_id', 'conversation_batch', 'message_count', 'workflow_trace'],
+  task_inbox_events: ['ontology', 'owner', 'request_id', 'task_id'],
+  source_calls: ['task_id', 'name', 'lease_token'],
+  scenarios: ['id', 'owner', 'created_by'],
+  scenario_links: ['scenario_id', 'properties', 'base_properties', 'from_scope', 'to_scope'],
+  scheduled_actions: ['id', 'owner', 'machinery_retry_at', 'continue_at'],
+  external_operations: ['owner', 'operation_key', 'requirements'],
+  function_artifacts: ['sha256', 'bytes', 'size', 'world'],
+};
+
+async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {
+  const schemaName = db.schema.slice(1, -1);
+  const res = await db.query<{ relname: string; attname: string }>(
+    `SELECT c.relname, a.attname
+       FROM pg_attribute a
+       JOIN pg_class c ON c.oid = a.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped`,
+    [schemaName],
+  );
+  const map = new Map<string, Set<string>>();
+  for (const row of res.rows) {
+    let set = map.get(row.relname);
+    if (!set) {
+      set = new Set();
+      map.set(row.relname, set);
+    }
+    set.add(row.attname);
+  }
+  return map;
+}
+
+async function assertUnrestrictedUpgradeRole(db: Database): Promise<void> {
   const rls = (await db.query<{ restricted: boolean }>(
     `SELECT coalesce(row_security_active(to_regclass($1)), false)
        AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid=to_regclass($1) AND NOT p.polpermissive) AS restricted`,
@@ -15,8 +78,108 @@ export async function upgradePublicationStorage(db: Database) {
   if (rls?.restricted) {
     throw new Conflict('Storage upgrade requires the schema owner or catalog admin role without restrictive owner RLS');
   }
-  const legacy = !columns.rows.some(row => row.attname === 'projection');
-  if (legacy) await db.transaction(async client => {
+}
+
+/**
+ * Classifies whether upgrading this installation's publication storage can execute safely in
+ * zero-downtime `online` mode (read-only catalog check, zero `ACCESS EXCLUSIVE` locks) or requires
+ * a `maintenance` window (pending DDL, legacy table rewrites, or release projection backfill).
+ */
+export async function classifyPublicationStorageUpgrade(db: Database): Promise<StorageUpgradeClassification> {
+  const colsByTable = await schemaColumnsMap(db);
+  const objectCols = colsByTable.get('objects');
+  if (!objectCols || objectCols.size === 0) {
+    return {
+      mode: 'maintenance',
+      freshDatabase: true,
+      legacyProjectionRewrite: false,
+      legacyTaskOntologyRewrite: false,
+      legacyLinksScopeRewrite: false,
+      legacyReleaseBackfill: false,
+      missingCoreColumns: [],
+      reasons: ['fresh_database_requires_install'],
+    };
+  }
+  await assertUnrestrictedUpgradeRole(db);
+
+  const legacyProjectionRewrite = !objectCols.has('projection');
+  const taskCols = colsByTable.get('tasks');
+  const legacyTaskOntologyRewrite = Boolean(taskCols?.size) && !taskCols!.has('ontology');
+  const linkCols = colsByTable.get('links');
+  const legacyLinksScopeRewrite = Boolean(linkCols?.size) && (!linkCols!.has('from_owner') || !linkCols!.has('to_owner'));
+
+  const releaseCols = colsByTable.get('releases');
+  let legacyReleaseBackfill = false;
+  if (releaseCols && releaseCols.size > 0) {
+    if (!releaseCols.has('projection')) {
+      legacyReleaseBackfill = true;
+    } else {
+      const pending = await db.query(`SELECT 1 FROM ${db.schema}.releases WHERE projection IS NULL LIMIT 1`);
+      legacyReleaseBackfill = Boolean(pending.rowCount);
+    }
+  }
+
+  const missingCoreColumns: string[] = [];
+  for (const [table, required] of Object.entries(REQUIRED_CORE_COLUMNS)) {
+    const present = colsByTable.get(table);
+    for (const col of required) {
+      if (!present || !present.has(col)) {
+        missingCoreColumns.push(`${table}.${col}`);
+      }
+    }
+  }
+
+  const reasons: string[] = [];
+  if (legacyProjectionRewrite) reasons.push('legacy_projection_table_rewrite');
+  if (legacyTaskOntologyRewrite) reasons.push('legacy_task_ontology_pk_rewrite');
+  if (legacyLinksScopeRewrite) reasons.push('legacy_links_scope_generated_columns_rewrite');
+  if (legacyReleaseBackfill) reasons.push('legacy_release_projection_backfill');
+  if (missingCoreColumns.length > 0) reasons.push(`pending_core_schema_ddl:${missingCoreColumns.slice(0, 5).join(',')}`);
+
+  return {
+    mode: reasons.length === 0 ? 'online' : 'maintenance',
+    freshDatabase: false,
+    legacyProjectionRewrite,
+    legacyTaskOntologyRewrite,
+    legacyLinksScopeRewrite,
+    legacyReleaseBackfill,
+    missingCoreColumns,
+    reasons,
+  };
+}
+
+/**
+ * Upgrades publication storage in place.
+ *
+ * - Default (`mode: 'maintenance'`): preserves offline legacy table rewrites, full `db.initialize()`, and release backfill.
+ * - Zero-downtime (`mode: 'online'`): uses a dedicated non-locking verification path that checks via read-only
+ *   `pg_attribute` catalog inspection that all required core tables/columns exist and no legacy rewrite/backfill is
+ *   pending, NEVER replaying `ALTER TABLE` against live tables; fails closed with `Conflict` if maintenance DDL is needed.
+ */
+export async function upgradePublicationStorage(
+  db: Database,
+  options: StorageUpgradeOptions = {},
+): Promise<StorageUpgradeClassification> {
+  const requestedMode: StorageUpgradeMode = options.mode ?? 'maintenance';
+  const classification = await classifyPublicationStorageUpgrade(db);
+
+  if (requestedMode === 'online') {
+    if (classification.mode !== 'online') {
+      throw new Conflict(
+        `Online storage upgrade refused: schema requires maintenance mode (${classification.reasons.join(', ')})`,
+      );
+    }
+    // Dedicated online path: schema is already verified up-to-date via read-only catalog inspection.
+    // Skip db.initialize() so zero ALTER TABLE / ACCESS EXCLUSIVE locks are acquired on live tables.
+    return classification;
+  }
+
+  if (classification.freshDatabase) {
+    await db.initialize();
+    return classification;
+  }
+
+  if (classification.legacyProjectionRewrite) await db.transaction(async client => {
     await db.query(`LOCK TABLE ${db.schema}.objects,${db.schema}.links,${db.schema}.tasks IN ACCESS EXCLUSIVE MODE`, [], client);
     if ((await db.query(`SELECT 1 FROM ${db.schema}.tasks WHERE state IN('submitted','working','input-required') LIMIT 1`, [], client)).rowCount) throw new Error('Drain unfinished tasks before upgrading storage');
     const active = (await db.query(`SELECT release FROM ${db.schema}.ontology`, [], client)).rows;
@@ -38,7 +201,7 @@ export async function upgradePublicationStorage(db: Database) {
   });
   await db.initialize();
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;
-  if (!releases.length) return;
+  if (!releases.length) return classification;
   const current = (await db.query(`SELECT release FROM ${db.schema}.ontology`)).rows[0]!.release;
   await db.transaction(async client => {
     const objects = (await db.query(`SELECT owner,type,id,revision,properties FROM ${db.schema}.objects WHERE projection=$1`, [current], client)).rows;
@@ -62,4 +225,5 @@ export async function upgradePublicationStorage(db: Database) {
       await db.query(`UPDATE ${db.schema}.tasks SET result_permissions=$2 WHERE release=$1 AND result_permissions IS NULL`, [release.digest, JSON.stringify(requirements)], client);
     }
   });
+  return classification;
 }
