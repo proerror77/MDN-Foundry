@@ -38,10 +38,10 @@
 
 ## 3. D2 跨层影响分析、样本 Diff 与 CandidateBundle 激活门禁
 
-- **跨层影响分析（`analyze_change_impact`）**：支持从上游源字段、管道、`changedProperties`、`changedInterfaces`、`changedFunctions`、`changedActions` 任意入口出发，沿派生属性、接口、函数、操作（Actions）、Agent Profiles、Machinery ProcessLogs、决策策略与自动化规则计算完整影响半径，并输出规范的跨平台资源标识符 `affectedRids`（`rid.mdn.foundry.main.<type>.<locator>`）与确定性 `impactDigest`，供 MandoForge 自动路由受影响的 Evolve 评测套件。
+- **跨层影响分析（`analyze_change_impact`）**：支持从上游源字段、管道、`changedProperties`、`changedInterfaces`、`changedFunctions`、`changedActions` 任意入口出发，沿派生属性、接口、函数、操作（Actions）、Agent Profiles、Machinery ProcessLogs、决策策略与自动化规则计算完整影响半径，并输出规范的跨平台资源标识符 `affectedRids`（`rid.mdn.foundry.main.<type>.<locator>`）与确定性 `impactDigest`，供 MDN Agents 自动路由受影响的 Evolve 评测套件。
 - **统一资源目录与血缘图（`list_resources` / `resource_lineage`）**：在当前 owner/Organization 权限与数据密级边界内，将本体定义、D1 数据连接/管道、外部计算/模型端点（`compute-endpoint`）、自动化规则、CandidateBundle 与 Solution 安装统一投影为规范 MDN RID 节点与 `depends_on` 依赖边，支持上下游多跳血缘遍历。
 - **外部计算与模型注册中心（`packages/runtime/compute-registry.ts`）**：将外部 ML 模型（如 FWA 风控）、路径/排程优化器、LLM/GPU 推理与向量服务注册为受 RLS 与密级保护的 `compute-endpoint` 资源，支持 `sync` 与 `async_callback` 模式、DNS 固定防 SSRF（禁重定向）、`secretRef` 鉴权与不可变调用回执（`compute_invocations`），并自动接入资源血缘与 `analyze_change_impact`（`changedComputeEndpoints`）。
-- **跨仓统一变更清单与对比（`externalArtifacts` / `diff_candidate_bundles`）**：`CandidateBundle` 支持在 `externalArtifacts` 中按规范 RID 绑定 MandoForge `agent_version`/`policy_revision` 及外部 `compute_endpoint` 摘要，任一层变化都会生成新的 `bundleDigest` 并自动作废旧评估；`diff_candidate_bundles` 提供跨层结构化差异对比。
+- **跨仓统一变更清单与对比（`externalArtifacts` / `diff_candidate_bundles`）**：`CandidateBundle` 支持在 `externalArtifacts` 中按规范 RID 绑定 MDN Agents `agent_version`/`policy_revision` 及外部 `compute_endpoint` 摘要，任一层变化都会生成新的 `bundleDigest` 并自动作废旧评估；`diff_candidate_bundles` 提供跨层结构化差异对比。
 - **样本构建对比（`compare_sample_builds`）**：在固定历史快照上双跑基线与候选管道（无副作用 dry-run），返回新增/删除/变更对象与隔离行差值及 `diffDigest`。
 - **同步激活门禁（`packages/runtime/candidate-bundles.ts`）**：
   - `bundle_evaluation_policy` 按 Ontology 配置必需策略与可信 `evaluatorKind`（`pipeline_diff` / `agent_eval` / `static_check` / `human_signoff`）。

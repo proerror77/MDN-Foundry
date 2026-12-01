@@ -1,6 +1,6 @@
 # MDN Foundry 动态感知本体架构蓝图（P1–P5）
 
-本文记录 MDN Man Do Nothing Foundry 在 `0.3.0` 基线（已完成查询内核 C1–C6、Wasm 函数宿主 F1–F5、Scenarios S1–S4、Machinery M1–M3 与 Funnel 05.4/05.5）之上，对标 Palantir Foundry + AIP 动态感知本体范式的 5 根平台演进支柱与分期发版计划。
+本文记录 MDN Foundry 在 `0.3.0` 基线（已完成查询内核 C1–C6、Wasm 函数宿主 F1–F5、Scenarios S1–S4、Machinery M1–M3 与 Funnel 05.4/05.5）之上，对标 Palantir Foundry + AIP 动态感知本体范式的 5 根平台演进支柱与分期发版计划。
 
 所有演进遵守单权威约束：复用同一 PostgreSQL Schema、发布治理（分支→候选准备→审阅→原子激活）、`change_commits` 提交序号、RLS 与行/列权限策略、Action Engine、Query Kernel 与 Wasm Function Host，不新增平行引擎。
 

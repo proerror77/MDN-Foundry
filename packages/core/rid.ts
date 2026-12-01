@@ -1,7 +1,7 @@
 import { InvalidInput } from './identity.js';
 
 /**
- * Canonical MDN Platform Resource Identifier (RID) contract shared across MDN Foundry and MandoForge.
+ * Canonical MDN Platform Resource Identifier (RID) contract shared across MDN Foundry and MDN Agents.
  *
  * Format: `rid.mdn.<service>.<instance>.<type>.<locator>`
  * Mirrors Palantir Foundry RID conventions (`ri.<service>.<instance>.<type>.<locator>`).
@@ -30,7 +30,7 @@ export const FOUNDRY_RID_TYPES = [
   'solution-installation',
 ] as const;
 
-export const FORGE_RID_TYPES = [
+export const AGENTS_RID_TYPES = [
   'agent',
   'agent-version',
   'eval-dataset',
@@ -42,9 +42,9 @@ export const FORGE_RID_TYPES = [
 ] as const;
 
 export type FoundryRidType = (typeof FOUNDRY_RID_TYPES)[number];
-export type ForgeRidType = (typeof FORGE_RID_TYPES)[number];
-export type MdnRidService = 'foundry' | 'forge';
-export type MdnRidType = FoundryRidType | ForgeRidType;
+export type AgentsRidType = (typeof AGENTS_RID_TYPES)[number];
+export type MdnRidService = 'foundry' | 'agents';
+export type MdnRidType = FoundryRidType | AgentsRidType;
 
 export interface ParsedMdnRid {
   rid: string;
@@ -57,7 +57,7 @@ export interface ParsedMdnRid {
 const INSTANCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const LOCATOR_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,239}$/;
 const FOUNDRY_TYPE_SET = new Set<string>(FOUNDRY_RID_TYPES);
-const FORGE_TYPE_SET = new Set<string>(FORGE_RID_TYPES);
+const AGENTS_TYPE_SET = new Set<string>(AGENTS_RID_TYPES);
 
 function validateLocatorSegment(value: string, label: string): string {
   const trimmed = value.trim();
@@ -80,8 +80,8 @@ export function buildMdnRid(parts: {
   if (parts.service === 'foundry' && !FOUNDRY_TYPE_SET.has(parts.type)) {
     throw new InvalidInput(`Invalid Foundry RID type "${parts.type}"`);
   }
-  if (parts.service === 'forge' && !FORGE_TYPE_SET.has(parts.type)) {
-    throw new InvalidInput(`Invalid Forge RID type "${parts.type}"`);
+  if (parts.service === 'agents' && !AGENTS_TYPE_SET.has(parts.type)) {
+    throw new InvalidInput(`Invalid MDN Agents RID type "${parts.type}"`);
   }
   const locator = parts.locator.trim();
   if (!LOCATOR_RE.test(locator) || locator.includes('..') || locator.endsWith('.')) {
@@ -99,7 +99,7 @@ export function parseMdnRid(raw: string): ParsedMdnRid | null {
   const firstDot = rest.indexOf('.');
   if (firstDot <= 0) return null;
   const service = rest.slice(0, firstDot);
-  if (service !== 'foundry' && service !== 'forge') return null;
+  if (service !== 'foundry' && service !== 'agents') return null;
 
   const afterService = rest.slice(firstDot + 1);
   const secondDot = afterService.indexOf('.');
@@ -111,7 +111,7 @@ export function parseMdnRid(raw: string): ParsedMdnRid | null {
   const thirdDot = afterInstance.indexOf('.');
   if (thirdDot <= 0) return null;
   const type = afterInstance.slice(0, thirdDot);
-  if (service === 'foundry' ? !FOUNDRY_TYPE_SET.has(type) : !FORGE_TYPE_SET.has(type)) {
+  if (service === 'foundry' ? !FOUNDRY_TYPE_SET.has(type) : !AGENTS_TYPE_SET.has(type)) {
     return null;
   }
 
@@ -280,62 +280,62 @@ export const foundrySolutionInstallationRid = (installationId: string, instance 
     locator: validateLocatorSegment(installationId, 'installationId'),
   });
 
-// --- Typed Forge RID constructors ---
+// --- Typed MDN Agents RID constructors ---
 
-export const forgeAgentRid = (agentId: string, instance = DEFAULT_RID_INSTANCE): string =>
-  buildMdnRid({ service: 'forge', instance, type: 'agent', locator: validateLocatorSegment(agentId, 'agentId') });
+export const agentsAgentRid = (agentId: string, instance = DEFAULT_RID_INSTANCE): string =>
+  buildMdnRid({ service: 'agents', instance, type: 'agent', locator: validateLocatorSegment(agentId, 'agentId') });
 
-export const forgeAgentVersionRid = (versionId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsAgentVersionRid = (versionId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'agent-version',
     locator: validateLocatorSegment(versionId, 'versionId'),
   });
 
-export const forgeEvalDatasetRid = (datasetId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsEvalDatasetRid = (datasetId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'eval-dataset',
     locator: validateLocatorSegment(datasetId, 'datasetId'),
   });
 
-export const forgeEvalRunRid = (evalRunId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsEvalRunRid = (evalRunId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'eval-run',
     locator: validateLocatorSegment(evalRunId, 'evalRunId'),
   });
 
-export const forgeEvolveProposalRid = (proposalId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsEvolveProposalRid = (proposalId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'evolve-proposal',
     locator: validateLocatorSegment(proposalId, 'proposalId'),
   });
 
-export const forgeWorkflowRunRid = (workflowRunId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsWorkflowRunRid = (workflowRunId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'workflow-run',
     locator: validateLocatorSegment(workflowRunId, 'workflowRunId'),
   });
 
-export const forgeMcpServerRid = (mcpServerId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsMcpServerRid = (mcpServerId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'mcp-server',
     locator: validateLocatorSegment(mcpServerId, 'mcpServerId'),
   });
 
-export const forgePolicyRevisionRid = (policyRevisionId: string, instance = DEFAULT_RID_INSTANCE): string =>
+export const agentsPolicyRevisionRid = (policyRevisionId: string, instance = DEFAULT_RID_INSTANCE): string =>
   buildMdnRid({
-    service: 'forge',
+    service: 'agents',
     instance,
     type: 'policy-revision',
     locator: validateLocatorSegment(policyRevisionId, 'policyRevisionId'),
