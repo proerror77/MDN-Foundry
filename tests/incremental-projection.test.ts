@@ -24,7 +24,7 @@ import { semanticFingerprint } from '../packages/runtime/semantic-publication.js
 import { SemanticSearch } from '../packages/runtime/semantic.js';
 import { Tasks } from '../packages/runtime/tasks.js';
 import { TimeSeriesSync } from '../packages/runtime/time-series-sync.js';
-import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { classifyPublicationStorageUpgrade, upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 
 let startedContainer: string | undefined;
 
@@ -1421,5 +1421,66 @@ test('Regression (PR #17 Finding 3): fallback catchUp() preserves affectedTypes 
     assert.equal(paxSource?.properties.name, 'Passenger 1', 'Unaffected Passenger source_values must remain intact');
   } finally {
     await env.close();
+  }
+});
+
+test('Zero-downtime online storage upgrade classification and fail-closed guard', async () => {
+  const schema = `eigos_online_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const rawDb = new Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+  try {
+    await rawDb.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+
+    // 1. Fresh uninitialized schema classifies as maintenance and refuses online upgrade fail-closed.
+    const freshClass = await classifyPublicationStorageUpgrade(rawDb);
+    assert.equal(freshClass.mode, 'maintenance');
+    assert.equal(freshClass.freshDatabase, true);
+    assert.deepEqual(freshClass.reasons, ['fresh_database_requires_install']);
+    await assert.rejects(
+      upgradePublicationStorage(rawDb, { mode: 'online' }),
+      (err: unknown) => err instanceof Conflict && /fresh_database_requires_install/.test(err.message),
+    );
+
+    // 2. Once initialized (modern schema), classification becomes 'online' and online upgrade succeeds
+    // WITHOUT acquiring ACCESS EXCLUSIVE locks — proven by holding active ACCESS SHARE locks on
+    // objects, releases, links, and tasks concurrently on a second PG connection!
+    await rawDb.initialize();
+    const modernClass = await classifyPublicationStorageUpgrade(rawDb);
+    assert.equal(modernClass.mode, 'online');
+    assert.equal(modernClass.freshDatabase, false);
+    assert.deepEqual(modernClass.missingCoreColumns, []);
+    assert.deepEqual(modernClass.reasons, []);
+
+    const reader = new pg.Client({ connectionString: process.env.EIGOS_TEST_DATABASE_URL! });
+    await reader.connect();
+    try {
+      await reader.query('BEGIN');
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.objects LIMIT 1`);
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.releases LIMIT 1`);
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.links LIMIT 1`);
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.tasks LIMIT 1`);
+      // If online upgrade issued ALTER TABLE on any of these tables, it would block and hit lock_timeout!
+      const onlineResult = await upgradePublicationStorage(rawDb, { mode: 'online' });
+      assert.equal(onlineResult.mode, 'online');
+      await reader.query('ROLLBACK');
+    } finally {
+      await reader.end();
+    }
+
+    // 3. Simulated legacy unbackfilled release (projection IS NULL) forces maintenance and refuses online upgrade!
+    await rawDb.query(
+      `INSERT INTO ${rawDb.schema}.releases (digest, body, projection) VALUES ($1, $2::jsonb, NULL)`,
+      ['legacy-release-digest-0001', JSON.stringify({ id: 'LegacyOnt', version: '0.1.0', objectTypes: [], linkTypes: [], actionTypes: [], functionTypes: [] })],
+    );
+    const legacyClass = await classifyPublicationStorageUpgrade(rawDb);
+    assert.equal(legacyClass.mode, 'maintenance');
+    assert.equal(legacyClass.legacyReleaseBackfill, true);
+    assert.ok(legacyClass.reasons.includes('legacy_release_projection_backfill'));
+    await assert.rejects(
+      upgradePublicationStorage(rawDb, { mode: 'online' }),
+      (err: unknown) => err instanceof Conflict && /legacy_release_projection_backfill/.test(err.message),
+    );
+  } finally {
+    await rawDb.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await rawDb.close();
   }
 });
