@@ -192,8 +192,10 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       const computeReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.compute_invocations`])).rows[0]?.reg;
       if (computeReg) {
         await ensureColumnOnline(db, { table: 'compute_invocations', column: 'idempotency_key', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'output_schema', definition: 'jsonb' }, opts);
         await ensureColumnOnline(db, { table: 'compute_invocations', column: 'endpoint_config_digest', definition: 'text' }, opts);
         await ensureColumnOnline(db, { table: 'compute_invocations', column: 'request_payload', definition: 'jsonb' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'reconciled_at', definition: 'timestamptz' }, opts);
         await ensureCheckConstraintOnline(
           db,
           {

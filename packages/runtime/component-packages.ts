@@ -192,10 +192,21 @@ export function verifyFunctionPackageManifest(raw: unknown): FunctionPackageMani
   return manifest;
 }
 
+function assertUniqueOverlayDataConnections(overlay: SolutionOverlay): void {
+  const seen = new Set<string>();
+  for (const conn of overlay.dataConnections) {
+    if (seen.has(conn.name)) {
+      throw new InvalidInput(`Overlay declares duplicate dataConnection name "${conn.name}"`);
+    }
+    seen.add(conn.name);
+  }
+}
+
 export function createOverlayPackageManifest(
   raw: z.input<typeof overlayPackageManifestInputSchema>,
 ): OverlayPackageManifest {
   const input = overlayPackageManifestInputSchema.parse(raw);
+  assertUniqueOverlayDataConnections(input.overlay);
   const body = {
     format: 'mdn-overlay-v1' as const,
     kind: 'overlay' as const,
@@ -209,6 +220,7 @@ export function createOverlayPackageManifest(
 
 export function verifyOverlayPackageManifest(raw: unknown): OverlayPackageManifest {
   const manifest = overlayPackageManifestSchema.parse(raw);
+  assertUniqueOverlayDataConnections(manifest.overlay);
   const expected = computeOverlayPackageDigest({
     format: manifest.format,
     kind: manifest.kind,
@@ -882,6 +894,7 @@ export class ComponentPackageApplier {
         const overlayManifest = prepared.manifest as OverlayPackageManifest;
         const overlayRollback = freshRollback as OverlayRollbackState;
         if (overlayManifest.overlay.dataConnections.length > 0) {
+          assertUniqueOverlayDataConnections(overlayManifest.overlay);
           if (!this.options.dataConnections) {
             throw new Conflict('Overlay declares dataConnections but pipeline DataConnectionOptions are not configured');
           }
@@ -889,6 +902,14 @@ export class ComponentPackageApplier {
           const connections = new DataConnections(this.db, this.options.dataConnections);
           const previousDataConnections: Record<string, Record<string, unknown> | null> = {};
           const appliedDataConnectionDigests: Record<string, string> = {};
+          const sortedConnNames = [...new Set(overlayManifest.overlay.dataConnections.map(c => c.name))].sort();
+          for (const connName of sortedConnNames) {
+            await this.db.query(
+              'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+              [this.db.lockKey(`overlay-conn:${targetModel.document.id}:${connName}`)],
+              client,
+            );
+          }
           for (const conn of overlayManifest.overlay.dataConnections) {
             const priorConnRow = (
               await this.db.withOwner(access.actorOwner, () =>
@@ -901,7 +922,9 @@ export class ComponentPackageApplier {
                 ),
               )
             ).rows[0];
-            previousDataConnections[conn.name] = priorConnRow ? snapshotConnectionRow(priorConnRow) : null;
+            if (!(conn.name in previousDataConnections)) {
+              previousDataConnections[conn.name] = priorConnRow ? snapshotConnectionRow(priorConnRow) : null;
+            }
             const registered = await connections.register(access, targetModel, conn, client);
             const afterConnRow = (
               await this.db.withOwner(access.actorOwner, () =>
@@ -1097,6 +1120,14 @@ export class ComponentPackageApplier {
         if (rollbackState.kind === 'overlay') {
           if (rollbackState.previousDataConnections) {
             const connOwner = rollbackState.dataConnectionOwner ?? access.principal.owner;
+            const sortedConnNames = Object.keys(rollbackState.previousDataConnections).sort();
+            for (const connName of sortedConnNames) {
+              await this.db.query(
+                'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+                [this.db.lockKey(`overlay-conn:${input.ontology}:${connName}`)],
+                client,
+              );
+            }
             await this.db.withOwner(access.actorOwner, async () => {
               for (const [connName, prevConn] of Object.entries(rollbackState.previousDataConnections!)) {
                 const currentConnRow = (

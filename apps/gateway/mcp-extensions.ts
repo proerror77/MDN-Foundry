@@ -137,14 +137,24 @@ function toMcpTask(task: Task, projectedRaw: unknown): McpTask {
   };
 }
 
-function encodeTaskCursor(createdAt: Date | string, id: string): string {
-  return Buffer.from(JSON.stringify({ createdAt: toIsoTimestamp(createdAt), id }), 'utf8').toString('base64url');
+const PG_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+
+function encodeTaskCursor(cursorCreatedAt: string, id: string): string {
+  return Buffer.from(JSON.stringify({ createdAt: cursorCreatedAt, id }), 'utf8').toString('base64url');
 }
 
 function decodeTaskCursor(cursor: string): { createdAt: string; id: string } {
   try {
     const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
-    const parsed = z.strictObject({ createdAt: z.iso.datetime(), id: z.uuid() }).parse(decoded);
+    const parsed = z
+      .strictObject({
+        createdAt: z.string().regex(PG_UTC_TIMESTAMP_RE),
+        id: z.uuid(),
+      })
+      .parse(decoded);
+    if (!Number.isFinite(Date.parse(parsed.createdAt))) {
+      throw new InvalidInput('Invalid task pagination cursor');
+    }
     return parsed;
   } catch {
     throw new InvalidInput('Invalid task pagination cursor');
@@ -667,17 +677,20 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
       const pageSize = params.limit ?? 50;
       const cursor = params.cursor ? decodeTaskCursor(params.cursor) : undefined;
       const table = `${db.schema}.tasks`;
+      type CursorTaskRow = Task & { cursor_created_at: string };
       const queryResult = cursor
-        ? await db.query<Task>(
-            `SELECT * FROM ${table}
+        ? await db.query<CursorTaskRow>(
+            `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+               FROM ${table}
               WHERE owner = $1 AND ontology = $2
                 AND (created_at, id) < ($3::timestamptz, $4::uuid)
               ORDER BY created_at DESC, id DESC
               LIMIT $5`,
             [principal.owner, ontologyId, cursor.createdAt, cursor.id, pageSize + 1],
           )
-        : await db.query<Task>(
-            `SELECT * FROM ${table}
+        : await db.query<CursorTaskRow>(
+            `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+               FROM ${table}
               WHERE owner = $1 AND ontology = $2
               ORDER BY created_at DESC, id DESC
               LIMIT $3`,
@@ -694,7 +707,7 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
       const lastRow = pageRows[pageRows.length - 1];
       return {
         tasks: mapped,
-        ...(hasMore && lastRow ? { nextCursor: encodeTaskCursor(lastRow.created_at, lastRow.id) } : {}),
+        ...(hasMore && lastRow ? { nextCursor: encodeTaskCursor(lastRow.cursor_created_at, lastRow.id) } : {}),
       };
     } catch (error) {
       rethrowAsMcpError(error);

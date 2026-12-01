@@ -502,6 +502,7 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
       input_digest text NOT NULL,
       output_digest text,
+      output_schema jsonb,
       endpoint_config_digest text,
       idempotency_key text,
       request_payload jsonb,
@@ -510,16 +511,21 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       error text,
       actor text NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now(),
+      reconciled_at timestamptz,
       completed_at timestamptz
     );
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS output_schema jsonb;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS endpoint_config_digest text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS idempotency_key text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS request_payload jsonb;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS reconciled_at timestamptz;
 
     DO $ci_status$
     DECLARE
@@ -1067,9 +1073,9 @@ export class ComputeRegistry {
         const inserted = await this.db.query<Record<string, unknown>>(
           `INSERT INTO ${this.db.schema}.compute_invocations
             (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
-             classification, input_digest, endpoint_config_digest, idempotency_key,
+             classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
              request_payload, duration_ms, actor)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,0,$12)
+           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,0,$13)
            ON CONFLICT (owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
            DO NOTHING
            RETURNING *`,
@@ -1082,6 +1088,7 @@ export class ComputeRegistry {
             input.functionName ?? null,
             JSON.stringify(ep.classification),
             inputDigest,
+            JSON.stringify(ep.outputSchema),
             ep.configDigest,
             input.idempotencyKey,
             JSON.stringify(requestPayload),
@@ -1114,9 +1121,9 @@ export class ComputeRegistry {
       await this.db.query(
         `INSERT INTO ${this.db.schema}.compute_invocations
           (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
-           classification, input_digest, endpoint_config_digest, idempotency_key,
+           classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
            request_payload, duration_ms, actor)
-         VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,NULL,$10,0,$11)`,
+         VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,0,$12)`,
         [
           invocationId,
           scopeOwner,
@@ -1126,6 +1133,7 @@ export class ComputeRegistry {
           input.functionName ?? null,
           JSON.stringify(ep.classification),
           inputDigest,
+          JSON.stringify(ep.outputSchema),
           ep.configDigest,
           JSON.stringify(requestPayload),
           access.actorOwner,
@@ -1243,7 +1251,8 @@ export class ComputeRegistry {
         throw new NotFound('Compute invocation record disappeared before settlement');
       }
       const currentStatus = String(locked.status) as ComputeInvocationStatus;
-      if (currentStatus === 'succeeded' || currentStatus === 'failed') {
+      if (currentStatus !== 'pending' || (locked.reconciled_at !== null && locked.reconciled_at !== undefined)) {
+        outputSchemaError = undefined;
         const { rows: [backfilled] } = await this.db.query<Record<string, unknown>>(
           `UPDATE ${this.db.schema}.compute_invocations
            SET external_job_id = COALESCE(external_job_id, $4),
@@ -1427,6 +1436,7 @@ export class ComputeRegistry {
           `UPDATE ${this.db.schema}.compute_invocations
            SET status=$4,
                external_job_id=COALESCE($5, external_job_id),
+               reconciled_at=now(),
                error=NULL
            WHERE id=$1 AND owner=$2 AND ontology=$3
            RETURNING *`,
@@ -1437,14 +1447,18 @@ export class ComputeRegistry {
       }
 
       if (input.status === 'succeeded') {
-        const epRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT output_schema FROM ${this.db.schema}.compute_endpoints
-           WHERE id=$1 AND owner=$2 AND ontology=$3`,
-          [existing.endpointId, scopeOwner, model.document.id],
-          tx,
-        )).rows[0];
-        if (epRow?.output_schema) {
-          validateComputeJsonSchema(epRow.output_schema, resultVal, 'output');
+        let schemaToValidate: unknown = existingRow.output_schema;
+        if (schemaToValidate === null || schemaToValidate === undefined) {
+          const epRow = (await this.db.query<Record<string, unknown>>(
+            `SELECT output_schema FROM ${this.db.schema}.compute_endpoints
+             WHERE id=$1 AND owner=$2 AND ontology=$3`,
+            [existing.endpointId, scopeOwner, model.document.id],
+            tx,
+          )).rows[0];
+          schemaToValidate = epRow?.output_schema;
+        }
+        if (schemaToValidate !== null && schemaToValidate !== undefined) {
+          validateComputeJsonSchema(schemaToValidate, resultVal, 'output');
         }
       }
 

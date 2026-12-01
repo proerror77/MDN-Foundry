@@ -1260,6 +1260,27 @@ export class ProviderResilience {
 
     let recordedOutcome: RecordedOutcome | undefined;
     let releasePromise: Promise<void> | undefined;
+    let releasing = false;
+    let renewInFlight: Promise<void> | undefined;
+
+    const renewIntervalMs = Math.max(50, Math.floor(this.leaseTtlMs / 3));
+    const renewTimer = setInterval(() => {
+      if (releasing || renewInFlight) return;
+      const renewAt = this.now();
+      renewInFlight = db
+        .query(
+          `UPDATE ${db.schema}.provider_concurrency_leases
+              SET expires_at_ms = $3
+            WHERE provider = $1 AND lease_id = $2`,
+          [provider, decision.leaseId, renewAt + this.leaseTtlMs],
+        )
+        .then(() => {})
+        .catch(() => {})
+        .finally(() => {
+          renewInFlight = undefined;
+        });
+    }, renewIntervalMs);
+    renewTimer.unref?.();
 
     const recordOutcomeMetrics = (outcome: string) => {
       const elapsedMs = Math.max(0, performance.now() - startedPerf);
@@ -1269,7 +1290,12 @@ export class ProviderResilience {
 
     const settleAndRelease = (): Promise<void> => {
       if (releasePromise) return releasePromise;
+      releasing = true;
+      clearInterval(renewTimer);
       releasePromise = (async () => {
+        if (renewInFlight) {
+          await renewInFlight;
+        }
         const releaseAt = recordedOutcome?.at ?? this.now();
         await db.transaction(async client => {
           await db.query(`SELECT pg_advisory_xact_lock(hashtext('mdn_resilience:' || $1))`, [lockTarget], client);

@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
-import { Conflict, InvalidInput, type Principal } from '../packages/core/identity.js';
+import { Conflict, digest, InvalidInput, type Principal } from '../packages/core/identity.js';
 import { buildMdnRid } from '../packages/core/rid.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -18,6 +18,7 @@ import {
   createFunctionPackageManifest,
   createOverlayPackageManifest,
   listAppliedComponentPackages,
+  verifyOverlayPackageManifest,
 } from '../packages/runtime/component-packages.js';
 import { ComputeRegistry } from '../packages/runtime/compute-registry.js';
 import { DataConnections, type DataConnectionOptions } from '../packages/runtime/data-connections.js';
@@ -1291,4 +1292,465 @@ test('IV.4: MCP Tasks (tasks/get, list, result, cancel) & governed Ontology Skil
     name: 'fwa-investigator',
   });
   assert.doesNotMatch(carolPromptGet.result!.messages[0]!.content.text, /EscalateClaim/);
+});
+
+test('PR #38 review regressions: lease renewal, outputSchema snapshot, mid-flight reconcile, microsecond task cursors, concurrent absent-connection overlays & duplicate conn rejection', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+
+  const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+  // --- 1. ProviderResilience background lease renewal keeps lease alive past initial leaseTtlMs ---
+  const leasePolicy = {
+    'renew-provider': {
+      maxConcurrent: 1,
+      concurrencyBackoffMs: 100,
+    },
+  };
+  const resNodeA = new ProviderResilience(leasePolicy, {
+    db: f.db,
+    leaseTtlMs: 150,
+    instanceId: 'renew-node-a',
+    emitEvents: false,
+  });
+  const resNodeB = new ProviderResilience(leasePolicy, {
+    db: f.db,
+    leaseTtlMs: 150,
+    instanceId: 'renew-node-b',
+    emitEvents: false,
+  });
+
+  let notifyLongStarted!: () => void;
+  const longStarted = new Promise<void>(resolve => {
+    notifyLongStarted = resolve;
+  });
+  const longCall = resNodeA.execute('renew-provider', { owner: 'tenant-a' }, async () => {
+    notifyLongStarted();
+    await sleep(450);
+    return 'renewed-complete';
+  });
+  await longStarted;
+  // Wait 320ms (> 2x initial 150ms leaseTtlMs) while longCall is still executing on Node A!
+  await sleep(320);
+  await assert.rejects(
+    () => resNodeB.execute('renew-provider', { owner: 'tenant-b' }, async () => 'intruded'),
+    (err: unknown) => err instanceof ProviderBudgetExceeded && err.reason === 'concurrency',
+    'Periodic lease renewal must prevent a second instance from pruning an active long-running call',
+  );
+  assert.equal(await longCall, 'renewed-complete');
+  // Once longCall finishes, lease is deleted immediately and Node B succeeds!
+  assert.equal(await resNodeB.execute('renew-provider', { owner: 'tenant-b' }, async () => 'after-release'), 'after-release');
+
+  // --- 2 & 3. ComputeRegistry outputSchema snapshot & mid-flight nonterminal reconciliation preservation ---
+  let onMidFlightHangArrival: ((invocationId: string) => void) | undefined;
+  const reviewComputeServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { invocationId: string };
+      if (req.url === '/async-evolve') {
+        res.statusCode = 202;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ jobId: 'evolve-job-1', status: 'queued' }));
+        return;
+      }
+      if (req.url === '/hang-reconcile') {
+        onMidFlightHangArrival?.(payload.invocationId);
+        // Hang past timeoutMs (500ms) without responding
+        return;
+      }
+      res.statusCode = 200;
+      res.end('{}');
+    });
+  });
+  reviewComputeServer.listen(0, '127.0.0.1');
+  await once(reviewComputeServer, 'listening');
+  t.after(() => new Promise<void>(resolve => reviewComputeServer.close(() => resolve())));
+  const reviewComputeUrl = `http://127.0.0.1:${(reviewComputeServer.address() as AddressInfo).port}`;
+
+  const doc = mcpComputeOntology('1');
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map<string, () => Promise<Record<string, unknown>>>([
+      ['ScoreFwaRisk', async () => ({ riskScore: 0.5 })],
+      ['FlagSuspiciousClaim', async () => ({ flagged: true })],
+    ]),
+    new Map(),
+  );
+  await setGrants(f.db, 'publisher', [
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+    { resource: 'GateRollbackOps', permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const computeMeta = new Metadata(f.db, doc.id);
+  const computeModel = await computeMeta.publish(doc, capabilities, f.publisher);
+
+  const reviewOwner = 'review-regression-owner';
+  const reviewPrincipal: Principal = {
+    owner: reviewOwner,
+    scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write', 'data:read', 'data:write'],
+  };
+  await setGrants(f.db, reviewOwner, [
+    ...businessGrants(computeModel),
+    { resource: doc.id, permission: 'view_definition' },
+    { resource: doc.id, permission: 'edit_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+  ]);
+  const reviewAccess = await Access.load(f.db, reviewPrincipal);
+  const computeReg = new ComputeRegistry(f.db, { allowLocalHttp: true });
+
+  // 2. Snapshot outputSchema at dispatch: re-registering endpoint mid-flight must NOT change in-flight callback schema!
+  const evolvingEp = await computeReg.register(reviewAccess, computeModel, {
+    name: 'evolving-async-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    executionMode: 'async_callback',
+    endpointUrl: `${reviewComputeUrl}/async-evolve`,
+    inputSchema: { type: 'object', additionalProperties: true },
+    outputSchema: {
+      type: 'object',
+      required: ['scoreV1'],
+      additionalProperties: false,
+      properties: { scoreV1: { type: 'number' } },
+    },
+  });
+  const inflightInv = await computeReg.invoke(reviewAccess, computeModel, {
+    endpointId: evolvingEp.id,
+    input: { claimId: 'CLM-EVOLVE' },
+  });
+  assert.equal(inflightInv.status, 'queued');
+
+  // Mutate endpoint outputSchema in place to require scoreV2 while inflightInv is still queued!
+  await computeReg.register(reviewAccess, computeModel, {
+    name: 'evolving-async-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    executionMode: 'async_callback',
+    endpointUrl: `${reviewComputeUrl}/async-evolve`,
+    inputSchema: { type: 'object', additionalProperties: true },
+    outputSchema: {
+      type: 'object',
+      required: ['scoreV2'],
+      additionalProperties: false,
+      properties: { scoreV2: { type: 'number' } },
+    },
+  });
+
+  // Callback carrying scoreV2 MUST fail against inflightInv's snapshotted scoreV1 outputSchema!
+  await assert.rejects(
+    () =>
+      computeReg.completeInvocation(reviewAccess, computeModel, {
+        invocationId: inflightInv.id,
+        status: 'succeeded',
+        result: { scoreV2: 0.88 },
+      }),
+    (err: unknown) => err instanceof InvalidInput && /scoreV1|additional property/i.test(err.message),
+  );
+  // Callback matching original scoreV1 contract succeeds!
+  const completedV1 = await computeReg.completeInvocation(reviewAccess, computeModel, {
+    invocationId: inflightInv.id,
+    status: 'succeeded',
+    result: { scoreV1: 0.88 },
+  });
+  assert.equal(completedV1.status, 'succeeded');
+  assert.deepEqual(completedV1.result, { scoreV1: 0.88 });
+
+  // 3. Mid-flight nonterminal reconciliation ('running' + externalJobId) preserved when dispatch POST times out!
+  const hangReconcileEp = await computeReg.register(reviewAccess, computeModel, {
+    name: 'hang-reconcile-ep',
+    version: '1.0.0',
+    kind: 'optimizer',
+    executionMode: 'async_callback',
+    endpointUrl: `${reviewComputeUrl}/hang-reconcile`,
+    timeoutMs: 500,
+    inputSchema: { type: 'object', additionalProperties: true },
+    outputSchema: { type: 'object', additionalProperties: true },
+  });
+
+  let arrivedInvId!: string;
+  let notifyHangArrived!: () => void;
+  const hangArrived = new Promise<void>(resolve => {
+    notifyHangArrived = resolve;
+  });
+  onMidFlightHangArrival = id => {
+    arrivedInvId = id;
+    notifyHangArrived();
+  };
+
+  const pendingDispatch = computeReg.invoke(reviewAccess, computeModel, {
+    endpointId: hangReconcileEp.id,
+    input: { batch: 1 },
+  });
+  await hangArrived;
+
+  // Reconcile to 'running' with confirmed externalJobId BEFORE the 500ms POST timeout fires!
+  const midFlightReconciled = await computeReg.reconcileInvocation(reviewAccess, computeModel, {
+    invocationId: arrivedInvId,
+    status: 'running',
+    externalJobId: 'confirmed-running-job-999',
+  });
+  assert.equal(midFlightReconciled.status, 'running');
+  assert.equal(midFlightReconciled.externalJobId, 'confirmed-running-job-999');
+
+  const settledAfterTimeout = await pendingDispatch;
+  assert.equal(
+    settledAfterTimeout.status,
+    'running',
+    'Dispatch timeout settlement must not overwrite nonterminal reconciled status with unknown',
+  );
+  assert.equal(
+    settledAfterTimeout.externalJobId,
+    'confirmed-running-job-999',
+    'Dispatch timeout settlement must not clobber reconciled externalJobId with null',
+  );
+
+  // --- 4. MCP tasks/list cursor preserves full PostgreSQL microsecond precision across same-millisecond tasks ---
+  const microToken = 'micro-cursor-token-'.repeat(3);
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: microToken,
+  });
+  const host = createHostApp(
+    config,
+    f.db,
+    { ...capabilities, projectTaskResult: (r: unknown) => r },
+    doc.id,
+    async supplied => {
+      if (supplied === microToken) return reviewPrincipal;
+      throw new Error('Unauthorized');
+    },
+  );
+  const mcpServer = host.app.listen(0, '127.0.0.1');
+  await once(mcpServer, 'listening');
+  t.after(() => new Promise<void>(resolve => mcpServer.close(() => resolve())));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+
+  const t1Id = '00000000-0000-4000-8000-000000000901';
+  const t2Id = '00000000-0000-4000-8000-000000000902';
+  const t3Id = '00000000-0000-4000-8000-000000000903';
+  const microTimestamps = [
+    [t1Id, '2026-12-01T12:00:00.123900Z', 'req-micro-1'],
+    [t2Id, '2026-12-01T12:00:00.123500Z', 'req-micro-2'],
+    [t3Id, '2026-12-01T12:00:00.123100Z', 'req-micro-3'],
+  ] as const;
+  for (const [id, ts, reqId] of microTimestamps) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.tasks
+         (id, owner, ontology, release, state, request_id, input_digest, scopes, input, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'submitted', $5, $6, $7::jsonb, $8::jsonb, $9::timestamptz, $9::timestamptz)`,
+      [
+        id,
+        reviewOwner,
+        doc.id,
+        computeModel.release,
+        reqId,
+        digest(reqId),
+        JSON.stringify(reviewPrincipal.scopes),
+        JSON.stringify({ requestId: reqId, message: reqId }),
+        ts,
+      ],
+    );
+  }
+
+  let seq = 1;
+  const callListTasks = async (cursor?: string) => {
+    const resp = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${microToken}`,
+        host: 'localhost',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: seq++,
+        method: 'tasks/list',
+        params: { limit: 1, ...(cursor ? { cursor } : {}) },
+      }),
+    });
+    assert.equal(resp.status, 200);
+    return (await resp.json()) as { result: { tasks: Array<{ taskId: string }>; nextCursor?: string } };
+  };
+
+  const p1 = await callListTasks();
+  assert.equal(p1.result.tasks[0]?.taskId, t1Id);
+  assert.ok(p1.result.nextCursor);
+  const p2 = await callListTasks(p1.result.nextCursor);
+  assert.equal(p2.result.tasks[0]?.taskId, t2Id, 'Same-millisecond task .123500Z must not be skipped after .123900Z');
+  assert.ok(p2.result.nextCursor);
+  const p3 = await callListTasks(p2.result.nextCursor);
+  assert.equal(p3.result.tasks[0]?.taskId, t3Id, 'Same-millisecond task .123100Z must not be skipped after .123500Z');
+  assert.equal(p3.result.nextCursor, undefined);
+
+  // --- 5 & 6. ComponentPackageApplier duplicate connection rejection + concurrent absent-connection serialization ---
+  const gateMeta = new Metadata(f.db, 'GateRollbackOps');
+  const gateModel = await gateMeta.publish(overlayGateOntology('1'), emptyBindings, f.publisher);
+  await setGrants(f.db, reviewOwner, [
+    ...businessGrants(gateModel),
+    { resource: 'GateRollbackOps', permission: 'view_definition' },
+    { resource: 'GateRollbackOps', permission: 'edit_definition' },
+    { resource: 'GateRollbackOps', permission: 'manage_definition' },
+  ]);
+  const gateAccess = await Access.load(f.db, reviewPrincipal);
+
+  // 6. Reject duplicate dataConnection names in both createOverlayPackageManifest and verifyOverlayPackageManifest!
+  assert.throws(
+    () =>
+      createOverlayPackageManifest({
+        product: 'dup-conn-overlay',
+        version: '1.0.0',
+        solutionId: 'gaterollback',
+        ontology: 'GateRollbackOps',
+        overlay: {
+          format: 'mdn-solution-overlay-v1',
+          customerId: 'dup',
+          parameters: {},
+          dataConnections: [
+            { name: 'dup_conn', kind: 'http_json', config: { url: 'http://127.0.0.1:19300/a' } },
+            { name: 'dup_conn', kind: 'http_json', config: { url: 'http://127.0.0.1:19300/b' } },
+          ],
+          datasourcePropertyOverrides: {},
+          pipelineInputOverrides: {},
+          extraRequiredPolicies: [],
+        },
+        compatibility: { foundry: '>=0.14.0 <1.0.0' },
+      }),
+    (err: unknown) => err instanceof InvalidInput && /duplicate dataConnection name/i.test(err.message),
+  );
+
+  const validSingle = createOverlayPackageManifest({
+    product: 'dup-conn-overlay',
+    version: '1.0.0',
+    solutionId: 'gaterollback',
+    ontology: 'GateRollbackOps',
+    overlay: {
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'dup',
+      parameters: {},
+      dataConnections: [{ name: 'dup_conn', kind: 'http_json', config: { url: 'http://127.0.0.1:19300/a' } }],
+      datasourcePropertyOverrides: {},
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    },
+    compatibility: { foundry: '>=0.14.0 <1.0.0' },
+  });
+  const tamperedDupOverlay = {
+    ...validSingle.overlay,
+    dataConnections: [
+      ...validSingle.overlay.dataConnections,
+      { ...validSingle.overlay.dataConnections[0]!, config: { ...validSingle.overlay.dataConnections[0]!.config, url: 'http://127.0.0.1:19300/b' } },
+    ],
+  };
+  const tamperedRaw = {
+    ...validSingle,
+    overlay: tamperedDupOverlay,
+    packageDigest: digest({
+      format: validSingle.format,
+      kind: validSingle.kind,
+      product: validSingle.product,
+      version: validSingle.version,
+      solutionId: validSingle.solutionId,
+      ontology: validSingle.ontology,
+      overlay: tamperedDupOverlay,
+      compatibility: validSingle.compatibility,
+      migration: validSingle.migration,
+    }),
+  };
+  assert.throws(
+    () => verifyOverlayPackageManifest(tamperedRaw),
+    (err: unknown) => err instanceof InvalidInput && /duplicate dataConnection name/i.test(err.message),
+  );
+
+  // 5. Two concurrent connection-only overlays with different products registering the same absent DataConnection!
+  const dcOpts: DataConnectionOptions = {
+    allowedInputRoots: [],
+    snapshotStorageRoot: '/tmp',
+    allowLocalHttp: true,
+  };
+  const dcs = new DataConnections(f.db, { allowedInputRoots: [], allowLocalHttp: true });
+  const applier = new ComponentPackageApplier(f.db, { dataConnections: dcOpts });
+
+  const concurrentOverlayOne = createOverlayPackageManifest({
+    product: 'concurrent-overlay-one',
+    version: '1.0.0',
+    solutionId: 'gaterollback',
+    ontology: 'GateRollbackOps',
+    overlay: {
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'one',
+      parameters: {},
+      dataConnections: [
+        { name: 'shared_absent_conn', kind: 'http_json', config: { url: 'http://127.0.0.1:19301/one' } },
+      ],
+      datasourcePropertyOverrides: {},
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    },
+    compatibility: { foundry: '>=0.14.0 <1.0.0' },
+  });
+  const concurrentOverlayTwo = createOverlayPackageManifest({
+    product: 'concurrent-overlay-two',
+    version: '1.0.0',
+    solutionId: 'gaterollback',
+    ontology: 'GateRollbackOps',
+    overlay: {
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'two',
+      parameters: {},
+      dataConnections: [
+        { name: 'shared_absent_conn', kind: 'http_json', config: { url: 'http://127.0.0.1:19302/two' } },
+      ],
+      datasourcePropertyOverrides: {},
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    },
+    compatibility: { foundry: '>=0.14.0 <1.0.0' },
+  });
+
+  const prepOne = await applier.prepareOverlayPackage(gateMeta, emptyBindings, gateAccess, {
+    manifest: concurrentOverlayOne,
+  });
+  const prepTwo = await applier.prepareOverlayPackage(gateMeta, emptyBindings, gateAccess, {
+    manifest: concurrentOverlayTwo,
+  });
+
+  // Activate both concurrently when shared_absent_conn does not exist yet!
+  await Promise.all([
+    applier.activatePreparedComponent(gateMeta, emptyBindings, gateAccess, prepOne),
+    applier.activatePreparedComponent(gateMeta, emptyBindings, gateAccess, prepTwo),
+  ]);
+
+  const activeConnsAfterBoth = await dcs.list(gateAccess, gateModel);
+  assert.equal(activeConnsAfterBoth.length, 1);
+  const winningUrl = (activeConnsAfterBoth[0]!.config as { url: string }).url;
+  const [firstProduct, secondProduct, firstExpectedUrl] =
+    winningUrl === 'http://127.0.0.1:19302/two'
+      ? ['concurrent-overlay-one', 'concurrent-overlay-two', 'http://127.0.0.1:19301/one']
+      : ['concurrent-overlay-two', 'concurrent-overlay-one', 'http://127.0.0.1:19302/two'];
+
+  // Rolling back the second-committed overlay MUST restore the first overlay's connection (NOT delete it!)
+  await applier.rollbackComponentPackage(gateMeta, emptyBindings, gateAccess, {
+    ontology: 'GateRollbackOps',
+    kind: 'overlay',
+    product: secondProduct,
+  });
+  const afterSecondRollback = await dcs.list(gateAccess, gateModel);
+  assert.equal(
+    afterSecondRollback.length,
+    1,
+    'Advisory lock serialization must preserve first concurrent overlay connection on second overlay rollback',
+  );
+  assert.equal((afterSecondRollback[0]!.config as { url: string }).url, firstExpectedUrl);
+
+  // Rolling back the first-committed overlay now deletes shared_absent_conn cleanly!
+  await applier.rollbackComponentPackage(gateMeta, emptyBindings, gateAccess, {
+    ontology: 'GateRollbackOps',
+    kind: 'overlay',
+    product: firstProduct,
+  });
+  assert.equal((await dcs.list(gateAccess, gateModel)).length, 0);
 });
