@@ -1440,14 +1440,31 @@ test('Zero-downtime online storage upgrade classification and fail-closed guard'
       (err: unknown) => err instanceof Conflict && /fresh_database_requires_install/.test(err.message),
     );
 
-    // 2. Once initialized (modern schema), classification becomes 'online' and online upgrade succeeds.
+    // 2. Once initialized (modern schema), classification becomes 'online' and online upgrade succeeds
+    // WITHOUT acquiring ACCESS EXCLUSIVE locks — proven by holding active ACCESS SHARE locks on
+    // objects, releases, links, and tasks concurrently on a second PG connection!
     await rawDb.initialize();
     const modernClass = await classifyPublicationStorageUpgrade(rawDb);
     assert.equal(modernClass.mode, 'online');
     assert.equal(modernClass.freshDatabase, false);
+    assert.deepEqual(modernClass.missingCoreColumns, []);
     assert.deepEqual(modernClass.reasons, []);
-    const onlineResult = await upgradePublicationStorage(rawDb, { mode: 'online' });
-    assert.equal(onlineResult.mode, 'online');
+
+    const reader = new pg.Client({ connectionString: process.env.EIGOS_TEST_DATABASE_URL! });
+    await reader.connect();
+    try {
+      await reader.query('BEGIN');
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.objects LIMIT 1`);
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.releases LIMIT 1`);
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.links LIMIT 1`);
+      await reader.query(`SELECT 1 FROM ${rawDb.schema}.tasks LIMIT 1`);
+      // If online upgrade issued ALTER TABLE on any of these tables, it would block and hit lock_timeout!
+      const onlineResult = await upgradePublicationStorage(rawDb, { mode: 'online' });
+      assert.equal(onlineResult.mode, 'online');
+      await reader.query('ROLLBACK');
+    } finally {
+      await reader.end();
+    }
 
     // 3. Simulated legacy unbackfilled release (projection IS NULL) forces maintenance and refuses online upgrade!
     await rawDb.query(
