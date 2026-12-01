@@ -539,6 +539,15 @@ export class OntologyClient {
   ) {
     return this.service<{ items: T[] }>('list_solution_installations', input, options);
   }
+  listAppliedComponents<T = Record<string, unknown>>(
+    input: { kind?: 'function' | 'overlay'; product?: string } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_applied_components', input, options);
+  }
+  listSchemaMigrations<T = Record<string, unknown>>(options?: ServiceCallOptions) {
+    return this.service<{ items: T[] }>('list_schema_migrations', {}, options);
+  }
 
   // --- Cross-System Execution Trace ---
   recordTraceCorrelation<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {

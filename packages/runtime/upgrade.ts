@@ -2,6 +2,17 @@ import { Conflict } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
+import {
+  applySchemaMigrations,
+  createIndexConcurrently,
+  ensureCheckConstraintOnline,
+  ensureColumnOnline,
+  initializeSchemaMigrations,
+  recordSchemaMigration,
+  runLockSafeDdl,
+  type OnlineMigrationOptions,
+  type SchemaMigrationStep,
+} from './online-migration.js';
 
 export type StorageUpgradeMode = 'maintenance' | 'online';
 
@@ -16,17 +27,24 @@ export interface StorageUpgradeClassification {
   reasons: string[];
 }
 
-export interface StorageUpgradeOptions {
+export interface StorageUpgradeOptions extends OnlineMigrationOptions {
   /**
    * - `maintenance` (default): permits offline legacy table rewrites (`ACCESS EXCLUSIVE` locks and backfill)
    *   and runs `db.initialize()` to apply any pending DDL.
-   * - `online`: zero-locking verification path for modern, already-migrated schemas serving live traffic.
+   * - `online`: zero-locking verification & expand-only migration path for modern schemas serving live traffic.
    *   Verifies via read-only `pg_attribute` catalog queries that all required core tables/columns exist and
-   *   zero legacy rewrites or backfills are pending — NEVER executes `ALTER TABLE` or `db.initialize()` so
-   *   no `ACCESS EXCLUSIVE` locks are acquired against concurrent readers/writers. Fails closed with `Conflict`
-   *   if any DDL or legacy rewrite is still required.
+   *   zero legacy rewrites or backfills are pending, runs only lock-bounded additive expand migrations
+   *   (never touching active core tables), and fails closed with `Conflict` if maintenance DDL is needed.
    */
   mode?: StorageUpgradeMode;
+}
+
+export type UpgradeStorageOptions = StorageUpgradeOptions;
+
+export interface StorageUpgradeResult extends StorageUpgradeClassification {
+  applied: string[];
+  skipped: string[];
+  lockRetries: number;
 }
 
 const REQUIRED_CORE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
@@ -46,6 +64,125 @@ const REQUIRED_CORE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   external_operations: ['owner', 'operation_key', 'requirements'],
   function_artifacts: ['sha256', 'bytes', 'size', 'world'],
 };
+
+const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
+  {
+    id: '0.11.0-pipeline-sync-schedules',
+    phase: 'expand',
+    description: 'Create pipeline_sync_schedules table and concurrent due index',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.pipeline_sync_schedules (
+           id uuid PRIMARY KEY,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           pipeline_id uuid NOT NULL REFERENCES ${s}.pipeline_definitions(id) ON DELETE CASCADE,
+           interval_seconds integer NOT NULL CHECK (interval_seconds >= 10),
+           mode text NOT NULL CHECK (mode IN ('full', 'incremental')) DEFAULT 'incremental',
+           enabled boolean NOT NULL DEFAULT true,
+           next_run_at timestamptz NOT NULL,
+           last_run_at timestamptz,
+           last_build_id uuid REFERENCES ${s}.pipeline_builds(id),
+           last_error text,
+           consecutive_failures integer NOT NULL DEFAULT 0,
+           checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb,
+           claim_token uuid,
+           lease_until timestamptz,
+           created_by text NOT NULL,
+           created_at timestamptz NOT NULL DEFAULT now(),
+           updated_at timestamptz NOT NULL DEFAULT now(),
+           UNIQUE (owner, ontology, pipeline_id)
+         )`,
+        opts,
+      );
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'checkpoints', definition: `jsonb NOT NULL DEFAULT '{}'::jsonb` }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'claim_token', definition: 'uuid' }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'lease_until', definition: 'timestamptz' }, opts);
+      await createIndexConcurrently(
+        db,
+        { name: 'pipeline_sync_schedules_due', table: 'pipeline_sync_schedules', definition: '(enabled, next_run_at ASC)' },
+        opts,
+      );
+    },
+  },
+  {
+    id: '0.11.0-data-connections-http-json-check',
+    phase: 'expand',
+    description: 'Ensure data_connections_kind_check allows http_json via NOT VALID + VALIDATE',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${db.schema}.data_connections`])).rows[0]?.reg;
+      if (!reg) return;
+      await ensureCheckConstraintOnline(
+        db,
+        {
+          table: 'data_connections',
+          constraint: 'data_connections_kind_check',
+          checkExpression: `kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json')`,
+          matchSubstring: 'http_json',
+        },
+        opts,
+      );
+    },
+  },
+  {
+    id: '0.13.0-applied-component-packages',
+    phase: 'expand',
+    description: 'Create applied_component_packages and applied_component_history tables for independent WASM/Overlay hot-apply',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.applied_component_packages (
+           ontology text NOT NULL,
+           kind text NOT NULL CHECK (kind IN ('function', 'overlay')),
+           product text NOT NULL,
+           version text NOT NULL,
+           package_digest text NOT NULL,
+           archive_digest text,
+           active_release text NOT NULL REFERENCES ${s}.releases(digest),
+           previous_release text REFERENCES ${s}.releases(digest),
+           manifest jsonb NOT NULL,
+           applied_by text NOT NULL,
+           applied_at timestamptz NOT NULL DEFAULT now(),
+           PRIMARY KEY (ontology, kind, product)
+         )`,
+        opts,
+      );
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.applied_component_history (
+           sequence bigserial PRIMARY KEY,
+           ontology text NOT NULL,
+           kind text NOT NULL CHECK (kind IN ('function', 'overlay')),
+           product text NOT NULL,
+           action text NOT NULL CHECK (action IN ('apply', 'rollback')),
+           version text NOT NULL,
+           package_digest text NOT NULL,
+           archive_digest text,
+           active_release text NOT NULL REFERENCES ${s}.releases(digest),
+           previous_release text REFERENCES ${s}.releases(digest),
+           applied_by text NOT NULL,
+           applied_at timestamptz NOT NULL DEFAULT now()
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'applied_component_history_lookup',
+          table: 'applied_component_history',
+          definition: '(ontology, kind, product, sequence DESC)',
+        },
+        opts,
+      );
+    },
+  },
+];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {
   const schemaName = db.schema.slice(1, -1);
@@ -82,8 +219,8 @@ async function assertUnrestrictedUpgradeRole(db: Database): Promise<void> {
 
 /**
  * Classifies whether upgrading this installation's publication storage can execute safely in
- * zero-downtime `online` mode (read-only catalog check, zero `ACCESS EXCLUSIVE` locks) or requires
- * a `maintenance` window (pending DDL, legacy table rewrites, or release projection backfill).
+ * zero-downtime `online` mode (read-only catalog check, zero `ACCESS EXCLUSIVE` locks on core tables)
+ * or requires a `maintenance` window (pending core DDL, legacy table rewrites, or release projection backfill).
  */
 export async function classifyPublicationStorageUpgrade(db: Database): Promise<StorageUpgradeClassification> {
   const colsByTable = await schemaColumnsMap(db);
@@ -152,14 +289,14 @@ export async function classifyPublicationStorageUpgrade(db: Database): Promise<S
  * Upgrades publication storage in place.
  *
  * - Default (`mode: 'maintenance'`): preserves offline legacy table rewrites, full `db.initialize()`, and release backfill.
- * - Zero-downtime (`mode: 'online'`): uses a dedicated non-locking verification path that checks via read-only
- *   `pg_attribute` catalog inspection that all required core tables/columns exist and no legacy rewrite/backfill is
- *   pending, NEVER replaying `ALTER TABLE` against live tables; fails closed with `Conflict` if maintenance DDL is needed.
+ * - Zero-downtime (`mode: 'online'`): verifies via read-only `pg_attribute` catalog inspection that all required core
+ *   tables/columns exist and no legacy rewrite/backfill is pending, applies only lock-bounded additive expand migrations
+ *   without touching active core tables, and fails closed with `Conflict` if maintenance DDL is needed.
  */
 export async function upgradePublicationStorage(
   db: Database,
   options: StorageUpgradeOptions = {},
-): Promise<StorageUpgradeClassification> {
+): Promise<StorageUpgradeResult> {
   const requestedMode: StorageUpgradeMode = options.mode ?? 'maintenance';
   const classification = await classifyPublicationStorageUpgrade(db);
 
@@ -169,14 +306,24 @@ export async function upgradePublicationStorage(
         `Online storage upgrade refused: schema requires maintenance mode (${classification.reasons.join(', ')})`,
       );
     }
-    // Dedicated online path: schema is already verified up-to-date via read-only catalog inspection.
-    // Skip db.initialize() so zero ALTER TABLE / ACCESS EXCLUSIVE locks are acquired on live tables.
-    return classification;
+    const migration = await applySchemaMigrations(db, CURRENT_ONLINE_SCHEMA_STEPS, { ...options, mode: 'online' });
+    return {
+      ...classification,
+      applied: migration.applied,
+      skipped: migration.skipped,
+      lockRetries: migration.lockRetries,
+    };
   }
 
   if (classification.freshDatabase) {
     await db.initialize();
-    return classification;
+    for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
+    return {
+      ...classification,
+      applied: CURRENT_ONLINE_SCHEMA_STEPS.map(s => s.id),
+      skipped: [],
+      lockRetries: 0,
+    };
   }
 
   if (classification.legacyProjectionRewrite) await db.transaction(async client => {
@@ -200,8 +347,17 @@ export async function upgradePublicationStorage(
       DROP INDEX IF EXISTS ${db.schema}.links_single_to;`, [], client);
   });
   await db.initialize();
+  await initializeSchemaMigrations(db);
+  for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;
-  if (!releases.length) return classification;
+  if (!releases.length) {
+    return {
+      ...classification,
+      applied: [],
+      skipped: CURRENT_ONLINE_SCHEMA_STEPS.map(s => s.id),
+      lockRetries: 0,
+    };
+  }
   const current = (await db.query(`SELECT release FROM ${db.schema}.ontology`)).rows[0]!.release;
   await db.transaction(async client => {
     const objects = (await db.query(`SELECT owner,type,id,revision,properties FROM ${db.schema}.objects WHERE projection=$1`, [current], client)).rows;
@@ -225,5 +381,10 @@ export async function upgradePublicationStorage(
       await db.query(`UPDATE ${db.schema}.tasks SET result_permissions=$2 WHERE release=$1 AND result_permissions IS NULL`, [release.digest, JSON.stringify(requirements)], client);
     }
   });
-  return classification;
+  return {
+    ...classification,
+    applied: [],
+    skipped: CURRENT_ONLINE_SCHEMA_STEPS.map(s => s.id),
+    lockRetries: 0,
+  };
 }
