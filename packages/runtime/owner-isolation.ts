@@ -1,4 +1,12 @@
+import { Conflict } from '../core/identity.js';
 import type { Database } from './database.js';
+
+export interface OwnerIsolationOptions {
+  /** `online` skips already-configured tables so no `ACCESS EXCLUSIVE` lock is acquired on active tables. */
+  mode?: 'maintenance' | 'online';
+  lockTimeoutMs?: number;
+  maxLockAttempts?: number;
+}
 
 // Dispatch and administration use separate tables and permissions. The business
 // graph, proposed edits and their committed journals use a scoped tenant predicate:
@@ -21,10 +29,15 @@ const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stre
 const tables = [...protectedTables, ...capturedTables];
 const policy = 'eigos_owner_isolation';
 
-export async function installOwnerIsolation(db: Database) {
+export async function installOwnerIsolation(db: Database, options: OwnerIsolationOptions = {}) {
   const s = db.schema;
-  await db.transaction(async client => {
-    await db.query(`
+  const mode = options.mode ?? 'maintenance';
+  const lockTimeoutMs = options.lockTimeoutMs ?? 2000;
+  const maxLockAttempts = options.maxLockAttempts ?? 5;
+  const schemaName = s.replace(/^"|"$/g, '').replaceAll('""', '"');
+  const updatedTables: string[] = [];
+
+  const installFunctionsSql = `
       CREATE OR REPLACE FUNCTION ${s}.rls_can_read_scope(target_owner text) RETURNS boolean
       LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
       DECLARE
@@ -147,32 +160,109 @@ export async function installOwnerIsolation(db: Database) {
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_write_scope(text) TO PUBLIC;
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_read_scenario(uuid, text) TO PUBLIC;
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_write_scenario_approval(uuid, text, text) TO PUBLIC;
-    `, [], client);
+    `;
 
+  const policyForTable = (table: string) => {
     const currentOwner = "nullif(current_setting('eigos.owner',true),'')";
+    let readExpr: string;
+    let writeExpr: string;
+    let deleteExpr: string;
+    if (table === 'materialized_objects' || table === 'materialized_links') {
+      readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
+      writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_scope(snapshot.owner))`;
+      deleteExpr = writeExpr;
+    } else if (strictPrivateTables.has(table)) {
+      readExpr = `owner=${currentOwner}`;
+      writeExpr = readExpr;
+      deleteExpr = readExpr;
+    } else if (table === 'scenario_approvals') {
+      readExpr = `${s}.rls_can_read_scope(owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
+      writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id,owner,reviewer)`;
+      deleteExpr = `${s}.rls_can_write_scope(owner)`;
+    } else {
+      readExpr = `${s}.rls_can_read_scope(owner)`;
+      writeExpr = `${s}.rls_can_write_scope(owner)`;
+      deleteExpr = writeExpr;
+    }
+    return { readExpr, writeExpr, deleteExpr };
+  };
+
+  if (mode === 'online') {
+    await db.query(installFunctionsSql);
+    const existingState = new Map<string, { rls: boolean; policies: Set<string> }>();
+    const relRows = (await db.query<{ relname: string; relrowsecurity: boolean }>(
+      `SELECT c.relname, c.relrowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = ANY($2::text[])`,
+      [schemaName, tables],
+    )).rows;
+    for (const r of relRows) existingState.set(r.relname, { rls: r.relrowsecurity, policies: new Set() });
+    const polRows = (await db.query<{ tablename: string; policyname: string; permissive: string }>(
+      `SELECT tablename, policyname, permissive
+         FROM pg_policies
+        WHERE schemaname = $1 AND tablename = ANY($2::text[])`,
+      [schemaName, tables],
+    )).rows;
+    for (const p of polRows) {
+      existingState.get(p.tablename)?.policies.add(`${p.policyname}:${p.permissive}`);
+    }
+
+    for (const table of tables) {
+      const { readExpr, writeExpr, deleteExpr } = policyForTable(table);
+      const expected = new Set<string>([`${policy}:RESTRICTIVE`, `${policy}_access:PERMISSIVE`]);
+      if (writeExpr !== readExpr) expected.add(`${policy}_write:RESTRICTIVE`);
+      if (deleteExpr !== readExpr) expected.add(`${policy}_delete:RESTRICTIVE`);
+      const st = existingState.get(table);
+      if (st?.rls && [...expected].every(name => st.policies.has(name))) {
+        continue;
+      }
+      const relation = `${s}.${table}`;
+      let applied = false;
+      for (let attempt = 1; attempt <= maxLockAttempts; attempt++) {
+        try {
+          await db.transaction(async client => {
+            await db.query(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`, [], client);
+            await db.query(`DROP POLICY IF EXISTS ${policy} ON ${relation}`, [], client);
+            await db.query(`DROP POLICY IF EXISTS ${policy}_write ON ${relation}`, [], client);
+            await db.query(`DROP POLICY IF EXISTS ${policy}_delete ON ${relation}`, [], client);
+            await db.query(`CREATE POLICY ${policy} ON ${relation} AS RESTRICTIVE
+              USING (${readExpr}) WITH CHECK (${writeExpr})`, [], client);
+            if (writeExpr !== readExpr) {
+              await db.query(`CREATE POLICY ${policy}_write ON ${relation} AS RESTRICTIVE FOR UPDATE
+                USING (${writeExpr}) WITH CHECK (${writeExpr})`, [], client);
+            }
+            if (deleteExpr !== readExpr) {
+              await db.query(`CREATE POLICY ${policy}_delete ON ${relation} AS RESTRICTIVE FOR DELETE
+                USING (${deleteExpr})`, [], client);
+            }
+            await db.query(`DROP POLICY IF EXISTS ${policy}_access ON ${relation}`, [], client);
+            await db.query(`CREATE POLICY ${policy}_access ON ${relation} USING (true) WITH CHECK (true)`, [], client);
+            await db.query(`ALTER TABLE ${relation} ENABLE ROW LEVEL SECURITY`, [], client);
+          });
+          applied = true;
+          updatedTables.push(table);
+          break;
+        } catch (error) {
+          if ((error as { code?: string })?.code === '55P03' && attempt < maxLockAttempts) {
+            await new Promise(resolve => setTimeout(resolve, 150 * attempt));
+            continue;
+          }
+          if ((error as { code?: string })?.code === '55P03') {
+            throw new Conflict(`Online RLS install could not acquire lock on ${table} within ${lockTimeoutMs}ms`);
+          }
+          throw error;
+        }
+      }
+      if (!applied) throw new Conflict(`Failed to install online RLS on ${table}`);
+    }
+    return { tables, updatedTables };
+  }
+
+  await db.transaction(async client => {
+    await db.query(installFunctionsSql, [], client);
     for (const table of tables) {
       const relation = `${s}.${table}`;
-      let readExpr: string;
-      let writeExpr: string;
-      let deleteExpr: string;
-      if (table === 'materialized_objects' || table === 'materialized_links') {
-        readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
-        writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_scope(snapshot.owner))`;
-        deleteExpr = writeExpr;
-      } else if (strictPrivateTables.has(table)) {
-        readExpr = `owner=${currentOwner}`;
-        writeExpr = readExpr;
-        deleteExpr = readExpr;
-      } else if (table === 'scenario_approvals') {
-        readExpr = `${s}.rls_can_read_scope(owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
-        writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id,owner,reviewer)`;
-        deleteExpr = `${s}.rls_can_write_scope(owner)`;
-      } else {
-        readExpr = `${s}.rls_can_read_scope(owner)`;
-        writeExpr = `${s}.rls_can_write_scope(owner)`;
-        deleteExpr = writeExpr;
-      }
-
+      const { readExpr, writeExpr, deleteExpr } = policyForTable(table);
       await db.query(`DROP POLICY IF EXISTS ${policy} ON ${relation}`, [], client);
       await db.query(`DROP POLICY IF EXISTS ${policy}_write ON ${relation}`, [], client);
       await db.query(`DROP POLICY IF EXISTS ${policy}_delete ON ${relation}`, [], client);
@@ -191,9 +281,10 @@ export async function installOwnerIsolation(db: Database) {
       await db.query(`DROP POLICY IF EXISTS ${policy}_access ON ${relation}`, [], client);
       await db.query(`CREATE POLICY ${policy}_access ON ${relation} USING (true) WITH CHECK (true)`, [], client);
       await db.query(`ALTER TABLE ${relation} ENABLE ROW LEVEL SECURITY`, [], client);
+      updatedTables.push(table);
     }
   });
-  return { tables };
+  return { tables, updatedTables };
 }
 
 export async function assertOwnerIsolation(db: Database) {

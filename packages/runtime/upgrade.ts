@@ -2,11 +2,164 @@ import { Conflict } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
+import {
+  applySchemaMigrations,
+  createIndexConcurrently,
+  ensureCheckConstraintOnline,
+  ensureColumnOnline,
+  initializeSchemaMigrations,
+  recordSchemaMigration,
+  runLockSafeDdl,
+  type MigrationMode,
+  type OnlineMigrationOptions,
+  type OnlineMigrationResult,
+  type SchemaMigrationStep,
+} from './online-migration.js';
 
-/** Offline, in-place upgrade of the existing schema. No database or task store is created. */
-export async function upgradePublicationStorage(db: Database) {
+export interface UpgradeStorageOptions extends OnlineMigrationOptions {
+  /** `maintenance` (default) allows offline/legacy upgrades; `online` enforces non-blocking expand-only DDL. */
+  mode?: MigrationMode;
+}
+
+const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
+  {
+    id: '0.11.0-pipeline-sync-schedules',
+    phase: 'expand',
+    description: 'Create pipeline_sync_schedules table and concurrent due index',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.pipeline_sync_schedules (
+           id uuid PRIMARY KEY,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           pipeline_id uuid NOT NULL REFERENCES ${s}.pipeline_definitions(id) ON DELETE CASCADE,
+           interval_seconds integer NOT NULL CHECK (interval_seconds >= 10),
+           mode text NOT NULL CHECK (mode IN ('full', 'incremental')) DEFAULT 'incremental',
+           enabled boolean NOT NULL DEFAULT true,
+           next_run_at timestamptz NOT NULL,
+           last_run_at timestamptz,
+           last_build_id uuid REFERENCES ${s}.pipeline_builds(id),
+           last_error text,
+           consecutive_failures integer NOT NULL DEFAULT 0,
+           checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb,
+           claim_token uuid,
+           lease_until timestamptz,
+           created_by text NOT NULL,
+           created_at timestamptz NOT NULL DEFAULT now(),
+           updated_at timestamptz NOT NULL DEFAULT now(),
+           UNIQUE (owner, ontology, pipeline_id)
+         )`,
+        opts,
+      );
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'checkpoints', definition: `jsonb NOT NULL DEFAULT '{}'::jsonb` }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'claim_token', definition: 'uuid' }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'lease_until', definition: 'timestamptz' }, opts);
+      await createIndexConcurrently(
+        db,
+        { name: 'pipeline_sync_schedules_due', table: 'pipeline_sync_schedules', definition: '(enabled, next_run_at ASC)' },
+        opts,
+      );
+    },
+  },
+  {
+    id: '0.11.0-data-connections-http-json-check',
+    phase: 'expand',
+    description: 'Ensure data_connections_kind_check allows http_json via NOT VALID + VALIDATE',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${db.schema}.data_connections`])).rows[0]?.reg;
+      if (!reg) return;
+      await ensureCheckConstraintOnline(
+        db,
+        {
+          table: 'data_connections',
+          constraint: 'data_connections_kind_check',
+          checkExpression: `kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json')`,
+          matchSubstring: 'http_json',
+        },
+        opts,
+      );
+    },
+  },
+  {
+    id: '0.13.0-applied-component-packages',
+    phase: 'expand',
+    description: 'Create applied_component_packages and applied_component_history tables for independent WASM/Overlay hot-apply',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.applied_component_packages (
+           ontology text NOT NULL,
+           kind text NOT NULL CHECK (kind IN ('function', 'overlay')),
+           product text NOT NULL,
+           version text NOT NULL,
+           package_digest text NOT NULL,
+           archive_digest text,
+           active_release text NOT NULL REFERENCES ${s}.releases(digest),
+           previous_release text REFERENCES ${s}.releases(digest),
+           manifest jsonb NOT NULL,
+           applied_by text NOT NULL,
+           applied_at timestamptz NOT NULL DEFAULT now(),
+           PRIMARY KEY (ontology, kind, product)
+         )`,
+        opts,
+      );
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.applied_component_history (
+           sequence bigserial PRIMARY KEY,
+           ontology text NOT NULL,
+           kind text NOT NULL CHECK (kind IN ('function', 'overlay')),
+           product text NOT NULL,
+           action text NOT NULL CHECK (action IN ('apply', 'rollback')),
+           version text NOT NULL,
+           package_digest text NOT NULL,
+           archive_digest text,
+           active_release text NOT NULL REFERENCES ${s}.releases(digest),
+           previous_release text REFERENCES ${s}.releases(digest),
+           applied_by text NOT NULL,
+           applied_at timestamptz NOT NULL DEFAULT now()
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'applied_component_history_lookup',
+          table: 'applied_component_history',
+          definition: '(ontology, kind, product, sequence DESC)',
+        },
+        opts,
+      );
+    },
+  },
+];
+
+/**
+ * In-place upgrade of the existing schema.
+ * - `mode: 'maintenance'` (default): supports full legacy storage migration and `db.initialize()`.
+ * - `mode: 'online'`: fail-closed zero-downtime Expand-only path using bounded `lock_timeout`,
+ *   `CREATE INDEX CONCURRENTLY`, and `NOT VALID` + `VALIDATE CONSTRAINT` with zero blocking of live writers.
+ */
+export async function upgradePublicationStorage(
+  db: Database,
+  options: UpgradeStorageOptions = {},
+): Promise<OnlineMigrationResult> {
+  const mode = options.mode ?? 'maintenance';
   const columns = await db.query(`SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped`, [`${db.schema}.objects`]);
-  if (!columns.rowCount) { await db.initialize(); return; }
+  if (!columns.rowCount) {
+    if (mode === 'online') {
+      throw new Conflict('Initial schema creation requires install or maintenance mode');
+    }
+    await db.initialize();
+    for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
+    return { mode, applied: CURRENT_ONLINE_SCHEMA_STEPS.map(s => s.id), skipped: [], lockRetries: 0 };
+  }
   const rls = (await db.query<{ restricted: boolean }>(
     `SELECT coalesce(row_security_active(to_regclass($1)), false)
        AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid=to_regclass($1) AND NOT p.polpermissive) AS restricted`,
@@ -16,6 +169,26 @@ export async function upgradePublicationStorage(db: Database) {
     throw new Conflict('Storage upgrade requires the schema owner or catalog admin role without restrictive owner RLS');
   }
   const legacy = !columns.rows.some(row => row.attname === 'projection');
+  if (legacy && mode === 'online') {
+    throw new Conflict('Legacy pre-projection storage upgrade requires maintenance mode');
+  }
+  if (mode === 'online') {
+    const unmigratedReleases = await db.query(`SELECT 1 FROM ${db.schema}.releases WHERE projection IS NULL LIMIT 1`);
+    if (unmigratedReleases.rowCount) {
+      throw new Conflict('Backfilling legacy releases with NULL projection requires maintenance mode');
+    }
+    // Verify core Foundry 0.10+ tables already exist (fresh pre-0.10 upgrades require maintenance mode).
+    const coreDeliveryTables = (await db.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM information_schema.tables
+        WHERE table_schema = $1
+          AND table_name IN ('data_connections','pipeline_definitions','pipeline_builds','candidate_bundles','solution_installations','function_artifacts')`,
+      [db.schema.replace(/^"|"$/g, '').replaceAll('""', '"')],
+    )).rows[0]?.cnt ?? 0;
+    if (coreDeliveryTables < 6) {
+      throw new Conflict('Online upgrade requires an initialized Foundry >= 0.10.0 schema; run maintenance upgrade first');
+    }
+    return applySchemaMigrations(db, CURRENT_ONLINE_SCHEMA_STEPS, { ...options, mode: 'online' });
+  }
   if (legacy) await db.transaction(async client => {
     await db.query(`LOCK TABLE ${db.schema}.objects,${db.schema}.links,${db.schema}.tasks IN ACCESS EXCLUSIVE MODE`, [], client);
     if ((await db.query(`SELECT 1 FROM ${db.schema}.tasks WHERE state IN('submitted','working','input-required') LIMIT 1`, [], client)).rowCount) throw new Error('Drain unfinished tasks before upgrading storage');
@@ -37,8 +210,10 @@ export async function upgradePublicationStorage(db: Database) {
       DROP INDEX IF EXISTS ${db.schema}.links_single_to;`, [], client);
   });
   await db.initialize();
+  await initializeSchemaMigrations(db);
+  for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;
-  if (!releases.length) return;
+  if (!releases.length) return { mode, applied: [], skipped: CURRENT_ONLINE_SCHEMA_STEPS.map(s => s.id), lockRetries: 0 };
   const current = (await db.query(`SELECT release FROM ${db.schema}.ontology`)).rows[0]!.release;
   await db.transaction(async client => {
     const objects = (await db.query(`SELECT owner,type,id,revision,properties FROM ${db.schema}.objects WHERE projection=$1`, [current], client)).rows;
@@ -62,4 +237,5 @@ export async function upgradePublicationStorage(db: Database) {
       await db.query(`UPDATE ${db.schema}.tasks SET result_permissions=$2 WHERE release=$1 AND result_permissions IS NULL`, [release.digest, JSON.stringify(requirements)], client);
     }
   });
+  return { mode, applied: [], skipped: CURRENT_ONLINE_SCHEMA_STEPS.map(s => s.id), lockRetries: 0 };
 }

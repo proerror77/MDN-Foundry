@@ -124,6 +124,8 @@ import {
   listSolutionInstallations,
   resolveSolutionForCustomer,
 } from './solution-packages.js';
+import { listAppliedComponentPackages } from './component-packages.js';
+import { listAppliedSchemaMigrations } from './online-migration.js';
 import {
   ResourceCatalog,
   listResourcesSchema,
@@ -1670,6 +1672,29 @@ export function ontologyServices(
     async (a, input) => {
       a.require(ontologyId, 'view_definition', ontologyId);
       return { items: await listSolutionInstallations(db, a, input) };
+    },
+  );
+  register(
+    'list_applied_components',
+    'List independently hot-applied WASM Function and Customer Overlay component packages on the active Ontology.',
+    z.strictObject({
+      kind: z.enum(['function', 'overlay']).optional(),
+      product: z.string().min(1).max(64).optional(),
+    }),
+    false,
+    async (a, input) => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      return { items: await listAppliedComponentPackages(db, ontologyId, input) };
+    },
+  );
+  register(
+    'list_schema_migrations',
+    'List applied expand/contract online schema migrations recorded in the Foundry schema ledger.',
+    emptyObjectSchema,
+    false,
+    async a => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      return { items: await listAppliedSchemaMigrations(db) };
     },
   );
   return services;

@@ -1257,14 +1257,19 @@ export class Metadata {
     bindings: Bindings,
     access: Access,
     transaction?: Sql,
-    options?: { expectedBundleDigest?: string },
+    options?: { expectedBundleDigest?: string; online?: boolean; lockTimeoutMs?: number },
   ) {
     const model = await this.get(release);
     await access.refresh();
     access.require(model.document.id, 'manage_definition', model.document.id);
     this.checkBindings(model, bindings);
     const targetDb = transaction ? this.db : this.adminDb;
+    const online = Boolean(options?.online);
+    const lockTimeoutMs = options?.lockTimeoutMs ?? 5000;
     const activate = async (client: Sql) => {
+      if (online) {
+        await targetDb.query(`SET LOCAL lock_timeout = '${Math.max(100, Math.trunc(lockTimeoutMs))}ms'`, [], client);
+      }
       await targetDb.query(
         'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
         [targetDb.lockKey('publication', model.document.id)],
@@ -1290,6 +1295,10 @@ export class Metadata {
       const live = current ? await this.get(current, client) : undefined;
       const inPlace = Boolean(live && model.projection === live.projection);
 
+      if (online && live && !inPlace) {
+        throw new Conflict('Online activation requires an in-place compatible projection; use maintenance mode');
+      }
+
       if (!inPlace && live && rls.restricted) {
         throw new Conflict(
           `Activating a staged projection cannot run under restrictive owner RLS (current owner: ${rls.currentOwner ?? 'NULL'}) without a catalog/admin role`,
@@ -1300,29 +1309,38 @@ export class Metadata {
         await ensurePgOwnerContext(targetDb, client, access.actorOwner);
       }
 
-      const activeTasks = await targetDb.query(
-        inPlace
-          ? `SELECT 1 FROM ${targetDb.schema}.tasks t WHERE t.ontology=$1 AND t.state IN ('submitted','working') LIMIT 1`
-          : `SELECT 1 FROM ${targetDb.schema}.tasks t JOIN ${targetDb.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state IN ('submitted','working','input-required') LIMIT 1`,
-        [model.document.id],
-        client,
-      );
-      if (activeTasks.rowCount) {
-        throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+      if (!online) {
+        const activeTasks = await targetDb.query(
+          inPlace
+            ? `SELECT 1 FROM ${targetDb.schema}.tasks t WHERE t.ontology=$1 AND t.state IN ('submitted','working') LIMIT 1`
+            : `SELECT 1 FROM ${targetDb.schema}.tasks t JOIN ${targetDb.schema}.releases r ON r.digest=t.release WHERE r.body->>'id'=$1 AND t.state IN ('submitted','working','input-required') LIMIT 1`,
+          [model.document.id],
+          client,
+        );
+        if (activeTasks.rowCount) {
+          throw new Conflict('Complete or cancel unfinished tasks before changing their publication');
+        }
       }
 
+      const indexingStates = online ? ['failed'] : ['pending', 'failed'];
       const indexing = await targetDb.query(
-        `SELECT 1 FROM ${targetDb.schema}.index_transactions WHERE ontology=$1 AND state IN ('pending','failed') LIMIT 1`,
-        [model.document.id],
+        `SELECT 1 FROM ${targetDb.schema}.index_transactions WHERE ontology=$1 AND state = ANY($2::text[]) LIMIT 1`,
+        [model.document.id, indexingStates],
         client,
       );
       if (indexing.rowCount) {
-        throw new Conflict('Resolve pending or failed source transactions before activation');
+        throw new Conflict(
+          online
+            ? 'Resolve failed source transactions before online activation'
+            : 'Resolve pending or failed source transactions before activation',
+        );
       }
 
-      const blockingWorkflowStates = inPlace
-        ? ['pending', 'working', 'failed', 'waiting-proposal']
-        : ['pending', 'working', 'failed', 'waiting-proposal', 'waiting-approval'];
+      const blockingWorkflowStates = online
+        ? ['failed']
+        : inPlace
+          ? ['pending', 'working', 'failed', 'waiting-proposal']
+          : ['pending', 'working', 'failed', 'waiting-proposal', 'waiting-approval'];
       const activeWorkflows = await targetDb.query(
         `SELECT 1 FROM ${targetDb.schema}.workflow_runs WHERE ontology=$1 AND state = ANY($2::text[]) LIMIT 1`,
         [model.document.id, blockingWorkflowStates],
@@ -2089,10 +2107,13 @@ export class Metadata {
     bindings: Bindings,
     access: Access,
     transform?: ProjectionTransform,
-    options?: PrepareOptions,
+    options?: PrepareOptions & { online?: boolean; lockTimeoutMs?: number },
   ) {
     const prepared = await this.prepare(input, bindings, access, transform, undefined, options);
-    return this.activate(prepared.release, bindings, access);
+    return this.activate(prepared.release, bindings, access, undefined, {
+      online: options?.online,
+      lockTimeoutMs: options?.lockTimeoutMs,
+    });
   }
 
   async prepareRollback(
@@ -2101,6 +2122,7 @@ export class Metadata {
     access: Access,
     transform?: ProjectionTransform,
     permissionTarget?: string,
+    options?: { online?: boolean },
   ): Promise<PublishedOntology> {
     const row = (
       await this.db.query<{ digest: string; state: string | null }>(
@@ -2114,14 +2136,18 @@ export class Metadata {
     const target = await this.get(targetRelease);
     const current = await this.active(target.document.id);
     if (current.release === targetRelease) throw new Conflict('Target release is already active');
-    return this.prepare(target.document, bindings, access, transform, permissionTarget, { stageCandidate: true });
+    const stageCandidate = options?.online ? false : true;
+    if (options?.online && !canReuseProjectionInPlace(current, new Ontology(target.document), transform, false)) {
+      throw new Conflict('Online rollback requires an in-place compatible projection; use maintenance mode');
+    }
+    return this.prepare(target.document, bindings, access, transform, permissionTarget, { stageCandidate });
   }
 
   async rollback(
     targetRelease: string,
     bindings: Bindings,
     access: Access,
-    options?: { transform?: ProjectionTransform; permissionTarget?: string },
+    options?: { transform?: ProjectionTransform; permissionTarget?: string; online?: boolean; lockTimeoutMs?: number },
   ): Promise<PublishedOntology> {
     const prepared = await this.prepareRollback(
       targetRelease,
@@ -2129,8 +2155,12 @@ export class Metadata {
       access,
       options?.transform,
       options?.permissionTarget,
+      { online: options?.online },
     );
-    return this.activate(prepared.release, bindings, access);
+    return this.activate(prepared.release, bindings, access, undefined, {
+      online: options?.online,
+      lockTimeoutMs: options?.lockTimeoutMs,
+    });
   }
 
   compatibilityDigest(model: PublishedOntology, bindings?: Bindings): string {

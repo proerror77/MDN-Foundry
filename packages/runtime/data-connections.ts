@@ -1320,9 +1320,20 @@ export async function initializeDataConnections(db: Database): Promise<void> {
       updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (owner, ontology, name)
     );
-    ALTER TABLE ${s}.data_connections DROP CONSTRAINT IF EXISTS data_connections_kind_check;
-    ALTER TABLE ${s}.data_connections ADD CONSTRAINT data_connections_kind_check
-      CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json'));
+    DO $dc_kind$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint c
+        WHERE c.conrelid = to_regclass('${s}.data_connections')
+          AND c.conname = 'data_connections_kind_check'
+          AND pg_get_constraintdef(c.oid) LIKE '%http_json%'
+      ) THEN
+        ALTER TABLE ${s}.data_connections DROP CONSTRAINT IF EXISTS data_connections_kind_check;
+        ALTER TABLE ${s}.data_connections ADD CONSTRAINT data_connections_kind_check
+          CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json')) NOT VALID;
+        ALTER TABLE ${s}.data_connections VALIDATE CONSTRAINT data_connections_kind_check;
+      END IF;
+    END $dc_kind$;
     CREATE TABLE IF NOT EXISTS ${s}.input_snapshots (
       id uuid PRIMARY KEY,
       connection_id uuid NOT NULL REFERENCES ${s}.data_connections(id) ON DELETE CASCADE,
