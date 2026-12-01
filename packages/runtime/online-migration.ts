@@ -236,11 +236,14 @@ export async function ensureCheckConstraintOnline(
   const constraint = assertPgIdent(spec.constraint, 'constraint name');
   const schemaName = rawSchemaName(db);
   const existing = (await db.query<{ def: string; validated: boolean }>(
-    `SELECT pg_get_constraintdef(c.oid) AS def, c.convalidated AS validated
-       FROM pg_constraint c
-       JOIN pg_class rel ON rel.oid = c.conrelid
-       JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-      WHERE ns.nspname = $1 AND rel.relname = $2 AND c.conname = $3`,
+    `WITH target AS MATERIALIZED (
+       SELECT c.oid, c.convalidated AS validated
+         FROM pg_constraint c
+         JOIN pg_class rel ON rel.oid = c.conrelid
+         JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+        WHERE ns.nspname = $1 AND rel.relname = $2 AND c.conname = $3
+     )
+     SELECT pg_get_constraintdef(oid) AS def, validated FROM target`,
     [schemaName, table, constraint],
   )).rows[0];
 

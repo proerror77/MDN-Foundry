@@ -1321,13 +1321,14 @@ export async function initializeDataConnections(db: Database): Promise<void> {
       UNIQUE (owner, ontology, name)
     );
     DO $dc_kind$
+    DECLARE
+      v_oid oid;
     BEGIN
-      IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint c
-        WHERE c.conrelid = to_regclass('${s}.data_connections')
-          AND c.conname = 'data_connections_kind_check'
-          AND pg_get_constraintdef(c.oid) LIKE '%http_json%'
-      ) THEN
+      SELECT c.oid INTO v_oid
+      FROM pg_constraint c
+      WHERE c.conrelid = to_regclass('${s}.data_connections')
+        AND c.conname = 'data_connections_kind_check';
+      IF v_oid IS NULL OR pg_get_constraintdef(v_oid) NOT LIKE '%http_json%' THEN
         ALTER TABLE ${s}.data_connections DROP CONSTRAINT IF EXISTS data_connections_kind_check;
         ALTER TABLE ${s}.data_connections ADD CONSTRAINT data_connections_kind_check
           CHECK (kind IN ('file_csv', 'file_parquet', 'postgres_readonly', 'http_json')) NOT VALID;
