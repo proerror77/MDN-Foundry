@@ -1,5 +1,9 @@
 import { Conflict, digest } from '../core/identity.js';
-import { requireBundleEvaluation } from './candidate-bundles.js';
+import {
+  requireBundleEvaluation,
+  type CandidateBundleRecord,
+  type RequireBundleEvaluationOptions,
+} from './candidate-bundles.js';
 import type { Database, Sql } from './database.js';
 import type { Bindings, PublishedOntology } from './metadata.js';
 
@@ -17,13 +21,20 @@ export async function initializeReleaseEvaluation(db: Database) {
   )`);
 }
 
-export async function requireReleaseEvaluation(db: Database, client: Sql, model: PublishedOntology,
-  bindings: Bindings, base: string | null, projectionFingerprint: string, expectedBundleDigest?: string) {
-  await requireBundleEvaluation(db, client, model, projectionFingerprint, expectedBundleDigest);
+export async function requireReleaseEvaluation(
+  db: Database,
+  client: Sql,
+  model: PublishedOntology,
+  bindings: Bindings,
+  base: string | null,
+  projectionFingerprint: string,
+  expectedBundleDigestOrOptions?: string | RequireBundleEvaluationOptions,
+): Promise<CandidateBundleRecord | undefined> {
+  const verifiedBundle = await requireBundleEvaluation(db, client, model, projectionFingerprint, expectedBundleDigestOrOptions);
   const { rows: [policy] } = await db.query<{ required_policy: string }>(
     `SELECT required_policy FROM ${db.schema}.release_evaluation_policy WHERE ontology=$1`,
     [model.document.id], client);
-  if (!policy) return;
+  if (!policy) return verifiedBundle;
   if (model.runtimeId !== db.runtimeId || !bindings.evaluateRelease)
     throw new Conflict('Release evaluation is required on the candidate runtime');
   const report = bindings.evaluateRelease(model);
@@ -38,4 +49,5 @@ export async function requireReleaseEvaluation(db: Database, client: Sql, model:
     VALUES($1,$2,$3,$4,$5,$6,$7)`,
     [model.release, base, model.runtimeId, digest(model.bindings), projectionFingerprint,
       report.policy, JSON.stringify(report.checks)], client);
+  return verifiedBundle;
 }

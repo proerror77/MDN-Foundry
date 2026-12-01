@@ -182,6 +182,101 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       );
     },
   },
+  {
+    id: '0.14.0-compute-and-provider-resilience',
+    phase: 'expand',
+    description: 'Expand compute_invocations intent/idempotency/unknown state, compute_callback_receipts, and PostgreSQL ProviderResilience tables',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const computeReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.compute_invocations`])).rows[0]?.reg;
+      if (computeReg) {
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'idempotency_key', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'output_schema', definition: 'jsonb' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'endpoint_config_digest', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'request_payload', definition: 'jsonb' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'reconciled_at', definition: 'timestamptz' }, opts);
+        await ensureCheckConstraintOnline(
+          db,
+          {
+            table: 'compute_invocations',
+            constraint: 'compute_invocations_status_check',
+            checkExpression: `status IN ('pending', 'queued', 'running', 'succeeded', 'failed', 'unknown')`,
+            matchSubstring: 'unknown',
+          },
+          opts,
+        );
+        await createIndexConcurrently(
+          db,
+          {
+            name: 'compute_invocations_idempotency_key_idx',
+            table: 'compute_invocations',
+            definition: '(owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL',
+            unique: true,
+          },
+          opts,
+        );
+      }
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.compute_callback_receipts (
+           id uuid PRIMARY KEY,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           invocation_id uuid NOT NULL REFERENCES ${s}.compute_invocations(id) ON DELETE CASCADE,
+           callback_key text NOT NULL,
+           payload_digest text NOT NULL,
+           status text NOT NULL CHECK (status IN ('succeeded', 'failed')),
+           received_at timestamptz NOT NULL DEFAULT now(),
+           UNIQUE (owner, ontology, invocation_id, callback_key)
+         )`,
+        opts,
+      );
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.provider_concurrency_leases (
+           provider text NOT NULL,
+           lease_id uuid NOT NULL,
+           owner text,
+           mode text NOT NULL CHECK (mode IN ('normal', 'probe', 'reconcile')),
+           generation integer NOT NULL DEFAULT 0,
+           owner_generation integer NOT NULL DEFAULT 0,
+           instance_id text NOT NULL,
+           acquired_at_ms bigint NOT NULL,
+           expires_at_ms bigint NOT NULL,
+           PRIMARY KEY (provider, lease_id)
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'provider_concurrency_leases_expiry_idx',
+          table: 'provider_concurrency_leases',
+          definition: '(provider, expires_at_ms)',
+        },
+        opts,
+      );
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.provider_circuit_states (
+           provider text NOT NULL,
+           scope text NOT NULL CHECK (scope IN ('provider', 'owner')),
+           owner_key text NOT NULL,
+           state text NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
+           generation integer NOT NULL DEFAULT 0,
+           consecutive_failures integer NOT NULL DEFAULT 0,
+           samples jsonb NOT NULL DEFAULT '[]'::jsonb,
+           opened_until_ms bigint NOT NULL DEFAULT 0,
+           half_open_successes integer NOT NULL DEFAULT 0,
+           half_open_allowed_concurrency integer NOT NULL DEFAULT 1,
+           updated_at_ms bigint NOT NULL,
+           PRIMARY KEY (provider, scope, owner_key)
+         )`,
+        opts,
+      );
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {

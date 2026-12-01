@@ -480,10 +480,16 @@ export class OntologyClient {
     return this.service<T>('get_compute_invocation', { invocationId }, options);
   }
   completeComputeInvocation<T = Record<string, unknown>>(
-    input: { invocationId: string; status: 'succeeded' | 'failed'; result?: unknown; error?: string },
+    input: { invocationId: string; status: 'succeeded' | 'failed'; result?: unknown; error?: string; callbackId?: string; externalJobId?: string },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('complete_compute_invocation', input, options);
+  }
+  reconcileComputeInvocation<T = Record<string, unknown>>(
+    input: { invocationId: string; status: 'queued' | 'running' | 'succeeded' | 'failed'; result?: unknown; error?: string; callbackId?: string; externalJobId?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('reconcile_compute_invocation', input, options);
   }
   analyzeChangeImpact<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
     return this.service<T>('analyze_change_impact', input, options);

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure } from '../core/identity.js';
 import { bindProviderMetrics, metrics, startSpan, type MetricsRegistry, type ProviderMetrics } from '../core/metrics.js';
@@ -54,6 +55,32 @@ export async function initializeProviderBudgets(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.action_write_budgets (
     owner text NOT NULL, action_key text NOT NULL, tokens double precision NOT NULL, refilled_at timestamptz NOT NULL,
     PRIMARY KEY (owner, action_key))`);
+  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.provider_concurrency_leases (
+    provider text NOT NULL,
+    lease_id uuid NOT NULL,
+    owner text,
+    mode text NOT NULL CHECK (mode IN ('normal', 'probe', 'reconcile')),
+    generation integer NOT NULL DEFAULT 0,
+    owner_generation integer NOT NULL DEFAULT 0,
+    instance_id text NOT NULL,
+    acquired_at_ms bigint NOT NULL,
+    expires_at_ms bigint NOT NULL,
+    PRIMARY KEY (provider, lease_id))`);
+  await db.query(`CREATE INDEX IF NOT EXISTS provider_concurrency_leases_expiry_idx
+    ON ${db.schema}.provider_concurrency_leases (provider, expires_at_ms)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.provider_circuit_states (
+    provider text NOT NULL,
+    scope text NOT NULL CHECK (scope IN ('provider', 'owner')),
+    owner_key text NOT NULL,
+    state text NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
+    generation integer NOT NULL DEFAULT 0,
+    consecutive_failures integer NOT NULL DEFAULT 0,
+    samples jsonb NOT NULL DEFAULT '[]'::jsonb,
+    opened_until_ms bigint NOT NULL DEFAULT 0,
+    half_open_successes integer NOT NULL DEFAULT 0,
+    half_open_allowed_concurrency integer NOT NULL DEFAULT 1,
+    updated_at_ms bigint NOT NULL,
+    PRIMARY KEY (provider, scope, owner_key))`);
 }
 
 export class ProviderBudgets {
@@ -335,12 +362,19 @@ export interface ProviderResiliencePermit {
   recordFailure(failure: { kind: ProviderFailureKind; retryAfter?: string | number | null; retryAfterMs?: number; status?: number }): void;
   recordError(error: unknown, callerSignal?: AbortSignal): void;
   release(): void;
+  releaseAsync?(): Promise<void>;
 }
 
 export interface ProviderResilienceInit {
   now?: () => number;
   registry?: MetricsRegistry;
   emitEvents?: boolean;
+  /** Optional PostgreSQL coordinator for cross-instance concurrency leases & circuit-breaker state. */
+  db?: Database;
+  /** TTL in milliseconds for active concurrency lease rows in PostgreSQL (default: 60000). */
+  leaseTtlMs?: number;
+  /** Identifier for this runtime instance recorded on concurrency leases. */
+  instanceId?: string;
 }
 
 interface ProviderBucket {
@@ -398,12 +432,22 @@ export class ProviderResilience {
   private readonly now: () => number;
   private readonly providerMetrics: ProviderMetrics;
   private readonly emitEvents: boolean;
+  private readonly db?: Database;
+  private readonly leaseTtlMs: number;
+  private readonly instanceId: string;
 
   constructor(config?: ProviderResilienceInput, init: ProviderResilienceInit = {}) {
     this.config = config ? providerResilienceSchema.parse(config) : configuredProviderResilience();
     this.now = init.now ?? (() => Date.now());
     this.providerMetrics = bindProviderMetrics(init.registry ?? metrics);
     this.emitEvents = init.emitEvents ?? true;
+    this.db = init.db;
+    this.leaseTtlMs = Math.max(100, Math.trunc(init.leaseTtlMs ?? 60_000));
+    this.instanceId = init.instanceId ?? randomUUID();
+  }
+
+  get isDistributed(): boolean {
+    return Boolean(this.db);
   }
 
   hasPolicy(provider: string): boolean {
@@ -823,6 +867,560 @@ export class ProviderResilience {
     return permit;
   }
 
+  private async loadCircuitRow(
+    db: Database,
+    client: Sql,
+    provider: string,
+    scope: 'provider' | 'owner',
+    ownerKey: string,
+    cfg: CircuitBreakerConfig,
+  ): Promise<BreakerRecord> {
+    const res = await db.query<{
+      state: CircuitState;
+      generation: number;
+      consecutive_failures: number;
+      samples: unknown;
+      opened_until_ms: string | number;
+      half_open_successes: number;
+      half_open_allowed_concurrency: number;
+    }>(
+      `SELECT state, generation, consecutive_failures, samples, opened_until_ms,
+              half_open_successes, half_open_allowed_concurrency
+         FROM ${db.schema}.provider_circuit_states
+        WHERE provider = $1 AND scope = $2 AND owner_key = $3`,
+      [provider, scope, ownerKey],
+      client,
+    );
+    const row = res.rows[0];
+    if (!row) return createBreakerRecord(cfg);
+    const rawSamples = Array.isArray(row.samples) ? row.samples : [];
+    const samples: Array<{ at: number; failed: boolean }> = [];
+    for (const entry of rawSamples) {
+      if (entry && typeof entry === 'object') {
+        const rec = entry as { at?: unknown; failed?: unknown };
+        if (typeof rec.at === 'number' && Number.isFinite(rec.at) && typeof rec.failed === 'boolean') {
+          samples.push({ at: rec.at, failed: rec.failed });
+        }
+      }
+    }
+    return {
+      state: row.state,
+      generation: Number(row.generation) || 0,
+      consecutiveFailures: Number(row.consecutive_failures) || 0,
+      samples,
+      openedUntil: Number(row.opened_until_ms) || 0,
+      halfOpenInFlight: 0,
+      halfOpenSuccesses: Number(row.half_open_successes) || 0,
+      halfOpenAllowedConcurrency: Math.max(1, Number(row.half_open_allowed_concurrency) || cfg.halfOpenMaxConcurrent),
+    };
+  }
+
+  private async saveCircuitRow(
+    db: Database,
+    client: Sql,
+    provider: string,
+    scope: 'provider' | 'owner',
+    ownerKey: string,
+    breaker: BreakerRecord,
+    atMs: number,
+  ): Promise<void> {
+    await db.query(
+      `INSERT INTO ${db.schema}.provider_circuit_states (
+         provider, scope, owner_key, state, generation, consecutive_failures,
+         samples, opened_until_ms, half_open_successes, half_open_allowed_concurrency, updated_at_ms
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+       ON CONFLICT (provider, scope, owner_key) DO UPDATE SET
+         state = EXCLUDED.state,
+         generation = EXCLUDED.generation,
+         consecutive_failures = EXCLUDED.consecutive_failures,
+         samples = EXCLUDED.samples,
+         opened_until_ms = EXCLUDED.opened_until_ms,
+         half_open_successes = EXCLUDED.half_open_successes,
+         half_open_allowed_concurrency = EXCLUDED.half_open_allowed_concurrency,
+         updated_at_ms = EXCLUDED.updated_at_ms`,
+      [
+        provider,
+        scope,
+        ownerKey,
+        breaker.state,
+        breaker.generation,
+        breaker.consecutiveFailures,
+        JSON.stringify(breaker.samples),
+        breaker.openedUntil,
+        breaker.halfOpenSuccesses,
+        breaker.halfOpenAllowedConcurrency,
+        atMs,
+      ],
+      client,
+    );
+  }
+
+  private applyBreakerSuccessOutcome(
+    provider: string,
+    bucket: ProviderBucket,
+    rule: ProviderResilienceRule,
+    scope: 'provider' | 'owner',
+    breaker: BreakerRecord,
+    cfg: CircuitBreakerConfig,
+    permitGeneration: number,
+    wasProbe: boolean,
+    wasReconcile: boolean,
+    at: number,
+  ): boolean {
+    if (wasReconcile) return false;
+    if (permitGeneration !== breaker.generation) return false;
+    if (breaker.state === 'half_open' && wasProbe) {
+      breaker.halfOpenSuccesses += 1;
+      if (breaker.halfOpenSuccesses >= cfg.halfOpenSuccessThreshold) {
+        breaker.consecutiveFailures = 0;
+        breaker.samples.length = 0;
+        breaker.openedUntil = 0;
+        breaker.halfOpenSuccesses = 0;
+        breaker.halfOpenAllowedConcurrency = cfg.halfOpenMaxConcurrent;
+        this.transitionBreaker(provider, bucket, scope, breaker, 'closed', at, { reason: 'probe_recovered' });
+      } else if (cfg.halfOpenRampStep > 0) {
+        const ceiling = rule.maxConcurrent ?? Number.MAX_SAFE_INTEGER;
+        breaker.halfOpenAllowedConcurrency = Math.min(ceiling, breaker.halfOpenAllowedConcurrency + cfg.halfOpenRampStep);
+      }
+      return true;
+    }
+    if (breaker.state === 'closed') {
+      breaker.consecutiveFailures = 0;
+      const maxSamples = Math.max(cfg.minSamples * 20, 500);
+      breaker.samples.push({ at, failed: false });
+      pruneSamples(breaker, cfg.windowMs, at, maxSamples);
+      return true;
+    }
+    return false;
+  }
+
+  private applyBreakerFailureOutcome(
+    provider: string,
+    bucket: ProviderBucket,
+    scope: 'provider' | 'owner',
+    breaker: BreakerRecord,
+    cfg: CircuitBreakerConfig,
+    permitGeneration: number,
+    wasProbe: boolean,
+    wasReconcile: boolean,
+    failure: { kind: ProviderFailureKind; retryAfterMs?: number },
+    at: number,
+  ): boolean {
+    const clampedRetryAfter = failure.retryAfterMs !== undefined
+      ? Math.min(cfg.maxRetryAfterMs, Math.max(0, failure.retryAfterMs))
+      : undefined;
+    const effectiveCooldown = Math.max(cfg.cooldownMs, clampedRetryAfter ?? 0);
+
+    if (permitGeneration !== breaker.generation) {
+      if (!wasProbe && !wasReconcile && breaker.state === 'open' && permitGeneration + 1 === breaker.generation && clampedRetryAfter !== undefined) {
+        breaker.openedUntil = Math.max(breaker.openedUntil, at + clampedRetryAfter);
+        return true;
+      }
+      return false;
+    }
+
+    if (breaker.state === 'open') {
+      if (clampedRetryAfter !== undefined) {
+        breaker.openedUntil = Math.max(breaker.openedUntil, at + clampedRetryAfter);
+        return true;
+      }
+      return false;
+    }
+
+    if (breaker.state === 'half_open' && wasProbe) {
+      breaker.halfOpenSuccesses = 0;
+      breaker.halfOpenAllowedConcurrency = cfg.halfOpenMaxConcurrent;
+      breaker.openedUntil = at + effectiveCooldown;
+      this.transitionBreaker(provider, bucket, scope, breaker, 'open', at, {
+        reason: failure.kind,
+        cooldownMs: effectiveCooldown,
+        retryAfterMs: clampedRetryAfter,
+      });
+      return true;
+    }
+
+    if (breaker.state === 'closed') {
+      breaker.consecutiveFailures += 1;
+      const maxSamples = Math.max(cfg.minSamples * 20, 500);
+      breaker.samples.push({ at, failed: true });
+      pruneSamples(breaker, cfg.windowMs, at, maxSamples);
+
+      const consecutiveHit = cfg.failureThreshold !== undefined && breaker.consecutiveFailures >= cfg.failureThreshold;
+      let rateHit = false;
+      if (cfg.failureRateThreshold !== undefined && breaker.samples.length >= cfg.minSamples) {
+        let failures = 0;
+        for (const sample of breaker.samples) if (sample.failed) failures++;
+        rateHit = (failures / breaker.samples.length) >= cfg.failureRateThreshold;
+      }
+
+      if (consecutiveHit || rateHit) {
+        breaker.openedUntil = at + effectiveCooldown;
+        breaker.halfOpenSuccesses = 0;
+        breaker.halfOpenAllowedConcurrency = cfg.halfOpenMaxConcurrent;
+        this.transitionBreaker(provider, bucket, scope, breaker, 'open', at, {
+          reason: failure.kind,
+          cooldownMs: effectiveCooldown,
+          retryAfterMs: clampedRetryAfter,
+        });
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Acquires bulkhead concurrency and circuit-breaker admission across all runtime instances
+   * sharing PostgreSQL when `db` is configured (or falls back to synchronous `acquire` otherwise).
+   */
+  async acquireAsync(provider: string, options: ProviderResilienceOptions = {}): Promise<ProviderResiliencePermit> {
+    if (!this.db) return this.acquire(provider, options);
+    const db = this.db;
+    const rule = Object.hasOwn(this.config, provider) ? this.config[provider] : undefined;
+    if (!rule) return noopPermit(provider);
+
+    const owner = options.owner;
+    if (!owner && (rule.ownerCircuitBreaker !== undefined || rule.maxConcurrentPerOwner !== undefined)) {
+      throw new PermissionDenied(`Provider ${provider} requires an authenticated owner for owner-scoped resilience policies`);
+    }
+    const now = this.now();
+    const startedPerf = performance.now();
+    const bucket = this.bucket(provider);
+    const wantsReconcile = options.allowReadReconcile === true;
+    const lockTarget = `${db.schema}:${provider}`;
+
+    type TxDecision =
+      | {
+          admitted: false;
+          scope: 'provider' | 'owner';
+          reason: 'circuit_open' | 'concurrency' | 'half_open_limit';
+          untilMs: number;
+        }
+      | {
+          admitted: true;
+          leaseId: string;
+          mode: ProviderExecutionMode;
+          providerProbe: boolean;
+          ownerProbe: boolean;
+          ownerWasReconcile: boolean;
+          providerWasReconcile: boolean;
+          providerGeneration: number;
+          ownerGeneration: number;
+        };
+
+    const decision = await db.transaction<TxDecision>(async client => {
+      await db.query(`SELECT pg_advisory_xact_lock(hashtext('mdn_resilience:' || $1))`, [lockTarget], client);
+      await db.query(
+        `DELETE FROM ${db.schema}.provider_concurrency_leases WHERE provider = $1 AND expires_at_ms <= $2`,
+        [provider, now],
+        client,
+      );
+
+      const activeRes = await db.query<{
+        lease_id: string;
+        owner: string | null;
+        mode: ProviderExecutionMode;
+        generation: number;
+        owner_generation: number;
+      }>(
+        `SELECT lease_id, owner, mode, generation, owner_generation
+           FROM ${db.schema}.provider_concurrency_leases
+          WHERE provider = $1 AND expires_at_ms > $2`,
+        [provider, now],
+        client,
+      );
+      const activeLeases = activeRes.rows;
+
+      let inflight = 0;
+      let reconcileInflight = 0;
+      const ownerCounts = new Map<string, number>();
+      for (const l of activeLeases) {
+        inflight++;
+        if (l.mode === 'reconcile') reconcileInflight++;
+        if (l.owner) ownerCounts.set(l.owner, (ownerCounts.get(l.owner) ?? 0) + 1);
+      }
+      bucket.inflight = inflight;
+      bucket.reconcileInflight = reconcileInflight;
+      bucket.ownerInflight.clear();
+      for (const [k, v] of ownerCounts) bucket.ownerInflight.set(k, v);
+
+      let ownerBreaker: BreakerRecord | undefined;
+      let ownerGate: { admitted: true; mode: ProviderExecutionMode } | undefined;
+      if (rule.ownerCircuitBreaker && owner) {
+        ownerBreaker = await this.loadCircuitRow(db, client, provider, 'owner', owner, rule.ownerCircuitBreaker);
+        if (ownerBreaker.state === 'half_open') {
+          let probeCount = 0;
+          for (const l of activeLeases) {
+            if (l.owner === owner && l.mode === 'probe' && Number(l.owner_generation) === ownerBreaker.generation) {
+              probeCount++;
+            }
+          }
+          ownerBreaker.halfOpenInFlight = probeCount;
+        }
+        bucket.ownerCircuits.set(owner, ownerBreaker);
+        const prevState = ownerBreaker.state;
+        const result = this.evaluateBreakerGate(provider, bucket, 'owner', ownerBreaker, rule.ownerCircuitBreaker, rule, wantsReconcile, now);
+        if (ownerBreaker.state !== prevState) {
+          await this.saveCircuitRow(db, client, provider, 'owner', owner, ownerBreaker, now);
+        }
+        if (!result.admitted) {
+          return { admitted: false, scope: 'owner', reason: result.reason, untilMs: result.untilMs };
+        }
+        ownerGate = result;
+      }
+
+      let providerBreaker: BreakerRecord | undefined;
+      let providerGate: { admitted: true; mode: ProviderExecutionMode } | undefined;
+      if (rule.circuitBreaker) {
+        providerBreaker = await this.loadCircuitRow(db, client, provider, 'provider', '', rule.circuitBreaker);
+        if (providerBreaker.state === 'half_open') {
+          let probeCount = 0;
+          for (const l of activeLeases) {
+            if (l.mode === 'probe' && Number(l.generation) === providerBreaker.generation) {
+              probeCount++;
+            }
+          }
+          providerBreaker.halfOpenInFlight = probeCount;
+        }
+        bucket.providerCircuit = providerBreaker;
+        const prevState = providerBreaker.state;
+        const result = this.evaluateBreakerGate(provider, bucket, 'provider', providerBreaker, rule.circuitBreaker, rule, wantsReconcile, now);
+        if (providerBreaker.state !== prevState) {
+          await this.saveCircuitRow(db, client, provider, 'provider', '', providerBreaker, now);
+        }
+        if (!result.admitted) {
+          return { admitted: false, scope: 'provider', reason: result.reason, untilMs: result.untilMs };
+        }
+        providerGate = result;
+      }
+
+      const mode: ProviderExecutionMode =
+        ownerGate?.mode === 'reconcile' || providerGate?.mode === 'reconcile' ? 'reconcile'
+        : ownerGate?.mode === 'probe' || providerGate?.mode === 'probe' ? 'probe'
+        : 'normal';
+
+      if (mode === 'reconcile' && rule.reconcileMaxConcurrent !== undefined && reconcileInflight >= rule.reconcileMaxConcurrent) {
+        return { admitted: false, scope: 'provider', reason: 'concurrency', untilMs: now + rule.concurrencyBackoffMs };
+      }
+      if (rule.maxConcurrent !== undefined && inflight >= rule.maxConcurrent) {
+        return { admitted: false, scope: 'provider', reason: 'concurrency', untilMs: now + rule.concurrencyBackoffMs };
+      }
+      if (rule.maxConcurrentPerOwner !== undefined && owner) {
+        const currentOwner = ownerCounts.get(owner) ?? 0;
+        if (currentOwner >= rule.maxConcurrentPerOwner) {
+          return { admitted: false, scope: 'owner', reason: 'concurrency', untilMs: now + rule.concurrencyBackoffMs };
+        }
+      }
+
+      const leaseId = randomUUID();
+      const providerProbe = providerGate?.mode === 'probe' && providerBreaker !== undefined;
+      const ownerProbe = ownerGate?.mode === 'probe' && ownerBreaker !== undefined;
+      const providerGeneration = providerBreaker?.generation ?? 0;
+      const ownerGeneration = ownerBreaker?.generation ?? 0;
+
+      await db.query(
+        `INSERT INTO ${db.schema}.provider_concurrency_leases (
+           provider, lease_id, owner, mode, generation, owner_generation, instance_id, acquired_at_ms, expires_at_ms
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [provider, leaseId, owner ?? null, mode, providerGeneration, ownerGeneration, this.instanceId, now, now + this.leaseTtlMs],
+        client,
+      );
+
+      bucket.inflight = inflight + 1;
+      if (mode === 'reconcile') bucket.reconcileInflight = reconcileInflight + 1;
+      if (owner) bucket.ownerInflight.set(owner, (ownerCounts.get(owner) ?? 0) + 1);
+      if (providerProbe && providerBreaker) providerBreaker.halfOpenInFlight += 1;
+      if (ownerProbe && ownerBreaker) ownerBreaker.halfOpenInFlight += 1;
+      this.providerMetrics.providerInflight.set(bucket.inflight, { provider });
+      if (providerBreaker) {
+        this.providerMetrics.providerCircuitState.set(CIRCUIT_STATE_NUM[providerBreaker.state], { provider, scope: 'provider' });
+      }
+
+      return {
+        admitted: true,
+        leaseId,
+        mode,
+        providerProbe,
+        ownerProbe,
+        ownerWasReconcile: ownerGate?.mode === 'reconcile',
+        providerWasReconcile: providerGate?.mode === 'reconcile',
+        providerGeneration,
+        ownerGeneration,
+      };
+    });
+
+    if (!decision.admitted) {
+      this.recordRejection(provider, decision.scope, decision.reason, bucket, now);
+      throw new ProviderBudgetExceeded(provider, new Date(decision.untilMs).toISOString(), decision.reason);
+    }
+
+    type RecordedOutcome =
+      | { type: 'success'; at: number }
+      | { type: 'neutral'; at: number }
+      | { type: 'failure'; at: number; kind: ProviderFailureKind; retryAfterMs?: number };
+
+    let recordedOutcome: RecordedOutcome | undefined;
+    let releasePromise: Promise<void> | undefined;
+    let releasing = false;
+    let renewInFlight: Promise<void> | undefined;
+
+    const renewIntervalMs = Math.max(50, Math.floor(this.leaseTtlMs / 3));
+    const renewTimer = setInterval(() => {
+      if (releasing || renewInFlight) return;
+      const renewAt = this.now();
+      renewInFlight = db
+        .query(
+          `UPDATE ${db.schema}.provider_concurrency_leases
+              SET expires_at_ms = $3
+            WHERE provider = $1 AND lease_id = $2`,
+          [provider, decision.leaseId, renewAt + this.leaseTtlMs],
+        )
+        .then(() => {})
+        .catch(() => {})
+        .finally(() => {
+          renewInFlight = undefined;
+        });
+    }, renewIntervalMs);
+    renewTimer.unref?.();
+
+    const recordOutcomeMetrics = (outcome: string) => {
+      const elapsedMs = Math.max(0, performance.now() - startedPerf);
+      this.providerMetrics.providerCallsTotal.inc({ provider, mode: decision.mode, outcome });
+      this.providerMetrics.providerCallDurationMs.observe(elapsedMs, { provider, mode: decision.mode, outcome });
+    };
+
+    const settleAndRelease = (): Promise<void> => {
+      if (releasePromise) return releasePromise;
+      releasing = true;
+      clearInterval(renewTimer);
+      releasePromise = (async () => {
+        if (renewInFlight) {
+          await renewInFlight;
+        }
+        const releaseAt = recordedOutcome?.at ?? this.now();
+        await db.transaction(async client => {
+          await db.query(`SELECT pg_advisory_xact_lock(hashtext('mdn_resilience:' || $1))`, [lockTarget], client);
+
+          if (recordedOutcome?.type === 'success') {
+            if (rule.ownerCircuitBreaker && owner) {
+              const ob = await this.loadCircuitRow(db, client, provider, 'owner', owner, rule.ownerCircuitBreaker);
+              bucket.ownerCircuits.set(owner, ob);
+              if (this.applyBreakerSuccessOutcome(provider, bucket, rule, 'owner', ob, rule.ownerCircuitBreaker, decision.ownerGeneration, decision.ownerProbe, decision.ownerWasReconcile, releaseAt)) {
+                await this.saveCircuitRow(db, client, provider, 'owner', owner, ob, releaseAt);
+              }
+            }
+            if (rule.circuitBreaker) {
+              const pb = await this.loadCircuitRow(db, client, provider, 'provider', '', rule.circuitBreaker);
+              bucket.providerCircuit = pb;
+              if (this.applyBreakerSuccessOutcome(provider, bucket, rule, 'provider', pb, rule.circuitBreaker, decision.providerGeneration, decision.providerProbe, decision.providerWasReconcile, releaseAt)) {
+                await this.saveCircuitRow(db, client, provider, 'provider', '', pb, releaseAt);
+              }
+            }
+          } else if (recordedOutcome?.type === 'failure' && recordedOutcome.kind !== 'client_error' && recordedOutcome.kind !== 'aborted') {
+            if (rule.ownerCircuitBreaker && owner) {
+              const ob = await this.loadCircuitRow(db, client, provider, 'owner', owner, rule.ownerCircuitBreaker);
+              bucket.ownerCircuits.set(owner, ob);
+              if (this.applyBreakerFailureOutcome(provider, bucket, 'owner', ob, rule.ownerCircuitBreaker, decision.ownerGeneration, decision.ownerProbe, decision.ownerWasReconcile, { kind: recordedOutcome.kind, retryAfterMs: recordedOutcome.retryAfterMs }, releaseAt)) {
+                await this.saveCircuitRow(db, client, provider, 'owner', owner, ob, releaseAt);
+              }
+            }
+            if (rule.circuitBreaker) {
+              const pb = await this.loadCircuitRow(db, client, provider, 'provider', '', rule.circuitBreaker);
+              bucket.providerCircuit = pb;
+              if (this.applyBreakerFailureOutcome(provider, bucket, 'provider', pb, rule.circuitBreaker, decision.providerGeneration, decision.providerProbe, decision.providerWasReconcile, { kind: recordedOutcome.kind, retryAfterMs: recordedOutcome.retryAfterMs }, releaseAt)) {
+                await this.saveCircuitRow(db, client, provider, 'provider', '', pb, releaseAt);
+              }
+            }
+          }
+
+          await db.query(
+            `DELETE FROM ${db.schema}.provider_concurrency_leases WHERE provider = $1 AND lease_id = $2`,
+            [provider, decision.leaseId],
+            client,
+          );
+
+          const remainingRes = await db.query<{ owner: string | null; mode: ProviderExecutionMode }>(
+            `SELECT owner, mode FROM ${db.schema}.provider_concurrency_leases WHERE provider = $1 AND expires_at_ms > $2`,
+            [provider, releaseAt],
+            client,
+          );
+          let remInflight = 0;
+          let remReconcile = 0;
+          const remOwners = new Map<string, number>();
+          for (const l of remainingRes.rows) {
+            remInflight++;
+            if (l.mode === 'reconcile') remReconcile++;
+            if (l.owner) remOwners.set(l.owner, (remOwners.get(l.owner) ?? 0) + 1);
+          }
+          bucket.inflight = remInflight;
+          bucket.reconcileInflight = remReconcile;
+          bucket.ownerInflight.clear();
+          for (const [k, v] of remOwners) bucket.ownerInflight.set(k, v);
+          this.providerMetrics.providerInflight.set(bucket.inflight, { provider });
+        });
+      })();
+      return releasePromise;
+    };
+
+    const permit: ProviderResiliencePermit = {
+      provider,
+      mode: decision.mode,
+      recordSuccess: () => {
+        if (recordedOutcome) return;
+        recordedOutcome = { type: 'success', at: this.now() };
+        recordOutcomeMetrics('success');
+      },
+      recordNeutral: () => {
+        if (recordedOutcome) return;
+        recordedOutcome = { type: 'neutral', at: this.now() };
+        recordOutcomeMetrics('client_error');
+      },
+      recordHttpStatus: (status, retryAfter) => {
+        if (recordedOutcome) return;
+        if (status === 429) {
+          permit.recordFailure({ kind: 'rate_limited', status, retryAfter });
+        } else if (status === 408) {
+          permit.recordFailure({ kind: 'timeout', status, retryAfter });
+        } else if (status >= 500) {
+          permit.recordFailure({ kind: 'server_error', status, retryAfter });
+        } else if (status >= 200 && status < 300) {
+          permit.recordSuccess();
+        } else {
+          permit.recordNeutral();
+        }
+      },
+      recordFailure: failure => {
+        if (recordedOutcome) return;
+        const at = this.now();
+        const retryAfterMs = failure.retryAfterMs !== undefined
+          ? failure.retryAfterMs
+          : parseRetryAfterMs(failure.retryAfter, at, 3_600_000);
+        recordedOutcome = { type: 'failure', at, kind: failure.kind, retryAfterMs };
+        recordOutcomeMetrics(failure.kind);
+      },
+      recordError: (error, callerSignal) => {
+        if (recordedOutcome) return;
+        const at = this.now();
+        const classified = classifyProviderFailure(error, callerSignal, at);
+        if (!classified.tripWorthy) {
+          recordedOutcome = { type: 'neutral', at };
+          recordOutcomeMetrics(classified.kind);
+          return;
+        }
+        permit.recordFailure({
+          kind: classified.kind,
+          status: classified.status,
+          retryAfterMs: classified.retryAfterMs,
+        });
+      },
+      release: () => {
+        void settleAndRelease().catch(() => {});
+      },
+      releaseAsync: () => settleAndRelease(),
+    };
+
+    return permit;
+  }
+
   /** Runs a provider operation under bulkhead concurrency and circuit-breaker protection. */
   async execute<T>(
     provider: string,
@@ -833,7 +1431,7 @@ export class ProviderResilience {
     if (!this.hasPolicy(provider)) {
       return run(noopPermit(provider));
     }
-    const permit = this.acquire(provider, options);
+    const permit = this.db ? await this.acquireAsync(provider, options) : this.acquire(provider, options);
     const span = startSpan('provider.egress', {
       kind: 'client',
       attributes: {
@@ -853,8 +1451,103 @@ export class ProviderResilience {
       span.setStatus('error', error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
-      permit.release();
+      if (permit.releaseAsync) {
+        await permit.releaseAsync();
+      } else {
+        permit.release();
+      }
       span.end();
+    }
+  }
+
+  /** Reads an authoritative snapshot directly from PostgreSQL when `db` is configured (or local memory otherwise). */
+  async snapshotAsync(provider: string, owner?: string): Promise<ProviderResilienceSnapshot> {
+    if (!this.db) return this.snapshot(provider, owner);
+    const rule = Object.hasOwn(this.config, provider) ? this.config[provider] : undefined;
+    if (!rule) {
+      return { configured: false, inflight: 0, ownerInflight: 0, openOwnerCircuits: 0, providerCircuit: null, ownerCircuit: null };
+    }
+    const db = this.db;
+    const now = this.now();
+    return db.transaction(async client => {
+      const activeRes = await db.query<{
+        owner: string | null;
+        mode: ProviderExecutionMode;
+        generation: number;
+        owner_generation: number;
+      }>(
+        `SELECT owner, mode, generation, owner_generation
+           FROM ${db.schema}.provider_concurrency_leases
+          WHERE provider = $1 AND expires_at_ms > $2`,
+        [provider, now],
+        client,
+      );
+      const activeLeases = activeRes.rows;
+      const inflight = activeLeases.length;
+      const ownerInflight = owner ? activeLeases.filter(l => l.owner === owner).length : 0;
+      const openOwnersRes = await db.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt
+           FROM ${db.schema}.provider_circuit_states
+          WHERE provider = $1 AND scope = 'owner' AND state = 'open' AND opened_until_ms > $2`,
+        [provider, now],
+        client,
+      );
+      const openOwnerCircuits = Number(openOwnersRes.rows[0]?.cnt ?? 0);
+
+      const toSnap = (rec: BreakerRecord | undefined, cfg: CircuitBreakerConfig | undefined): CircuitSnapshot | null => {
+        if (!rec || !cfg) return null;
+        pruneSamples(rec, cfg.windowMs, now, Math.max(cfg.minSamples * 20, 500));
+        let windowFailures = 0;
+        for (const s of rec.samples) if (s.failed) windowFailures++;
+        const effectiveState: CircuitState = rec.state === 'open' && now >= rec.openedUntil ? 'half_open' : rec.state;
+        return {
+          state: effectiveState,
+          consecutiveFailures: rec.consecutiveFailures,
+          openedUntil: rec.openedUntil,
+          halfOpenInFlight: rec.halfOpenInFlight,
+          halfOpenSuccesses: rec.halfOpenSuccesses,
+          halfOpenAllowedConcurrency: rec.halfOpenAllowedConcurrency,
+          windowSamples: rec.samples.length,
+          windowFailures,
+        };
+      };
+
+      let providerRec: BreakerRecord | undefined;
+      if (rule.circuitBreaker) {
+        providerRec = await this.loadCircuitRow(db, client, provider, 'provider', '', rule.circuitBreaker);
+        providerRec.halfOpenInFlight = activeLeases.filter(
+          l => l.mode === 'probe' && Number(l.generation) === providerRec!.generation,
+        ).length;
+      }
+      let ownerRec: BreakerRecord | undefined;
+      if (owner && rule.ownerCircuitBreaker) {
+        ownerRec = await this.loadCircuitRow(db, client, provider, 'owner', owner, rule.ownerCircuitBreaker);
+        ownerRec.halfOpenInFlight = activeLeases.filter(
+          l => l.owner === owner && l.mode === 'probe' && Number(l.owner_generation) === ownerRec!.generation,
+        ).length;
+      }
+
+      return {
+        configured: true,
+        inflight,
+        ownerInflight,
+        openOwnerCircuits,
+        providerCircuit: toSnap(providerRec, rule.circuitBreaker),
+        ownerCircuit: toSnap(ownerRec, rule.ownerCircuitBreaker),
+      };
+    });
+  }
+
+  /** Clears both in-memory and PostgreSQL-backed leases/circuit state when `db` is configured. */
+  async resetAsync(provider?: string): Promise<void> {
+    this.reset(provider);
+    if (!this.db) return;
+    if (provider !== undefined) {
+      await this.db.query(`DELETE FROM ${this.db.schema}.provider_concurrency_leases WHERE provider = $1`, [provider]);
+      await this.db.query(`DELETE FROM ${this.db.schema}.provider_circuit_states WHERE provider = $1`, [provider]);
+    } else {
+      await this.db.query(`DELETE FROM ${this.db.schema}.provider_concurrency_leases`);
+      await this.db.query(`DELETE FROM ${this.db.schema}.provider_circuit_states`);
     }
   }
 
