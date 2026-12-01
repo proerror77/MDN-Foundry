@@ -117,6 +117,7 @@ import {
   invokeComputeEndpointSchema,
   getComputeInvocationSchema,
   completeComputeInvocationSchema,
+  reconcileComputeInvocationSchema,
 } from './compute-registry.js';
 import {
   SolutionInstaller,
@@ -1551,10 +1552,17 @@ export function ontologyServices(
   );
   register(
     'complete_compute_invocation',
-    'Record the terminal result or error for a queued/running async_callback Compute/Model invocation.',
+    'Record the terminal result or error for a pending/queued/running/unknown Compute/Model invocation with idempotent callback deduplication.',
     completeComputeInvocationSchema,
     true,
     async (a, input) => computeRegistry.completeInvocation(a, await active(), input),
+  );
+  register(
+    'reconcile_compute_invocation',
+    'Reconcile an unresolved or unknown Compute/Model invocation to queued, running, succeeded, or failed.',
+    reconcileComputeInvocationSchema,
+    true,
+    async (a, input) => computeRegistry.reconcileInvocation(a, await active(), input),
   );
   register(
     'analyze_change_impact',

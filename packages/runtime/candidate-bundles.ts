@@ -512,28 +512,51 @@ async function automationRuleTouches(
   return false;
 }
 
+export interface RequiredComponentBinding {
+  kind: 'overlay' | 'function';
+  product: string;
+  packageDigest: string;
+  overlayDigest?: string;
+  wasmSha256?: string;
+  functionNames?: readonly string[];
+}
+
+export interface RequireBundleEvaluationOptions {
+  expectedBundleDigest?: string;
+  requiredComponent?: RequiredComponentBinding;
+}
+
 /**
- * Synchronous O(1) activation gate invoked inside `requireReleaseEvaluation()` during `Metadata.activate()`.
- * Verifies that when `bundle_evaluation_policy` is configured for an Ontology, the latest non-superseded Candidate
- * Bundle bound to `(ontology, model.release, projectionFingerprint)` has intact manifest/component/pipeline digests
- * and a latest passing, non-expired attestation matching each required policy's trusted evaluatorKind. Fails closed
- * on the latest bundle so an unevaluated newer bundle cannot silently fall back to an older approved bundle.
+ * Synchronous O(1) activation gate invoked inside `requireReleaseEvaluation()` during `Metadata.activate()`
+ * and inside `ComponentPackageApplier.activatePreparedComponent()` (including when `prepared.unchanged === true`).
+ * Verifies that when `bundle_evaluation_policy` is configured for an Ontology (or `expectedBundleDigest` is pinned),
+ * the matched non-superseded Candidate Bundle bound to `(ontology, model.release, projectionFingerprint)` has intact
+ * manifest/component/pipeline/overlay digests and a latest passing, non-expired attestation matching each required
+ * policy's trusted evaluatorKind. Fails closed on the latest bundle so an unevaluated newer bundle cannot silently
+ * fall back to an older approved bundle.
  */
 export async function requireBundleEvaluation(
   db: Database,
   client: Sql,
   model: PublishedOntology,
   projectionFingerprint: string,
-  expectedBundleDigest?: string,
-): Promise<void> {
+  expectedBundleDigestOrOptions?: string | RequireBundleEvaluationOptions,
+): Promise<CandidateBundleRecord | undefined> {
+  const expectedBundleDigest = typeof expectedBundleDigestOrOptions === 'string'
+    ? expectedBundleDigestOrOptions
+    : expectedBundleDigestOrOptions?.expectedBundleDigest;
+  const requiredComponent = typeof expectedBundleDigestOrOptions === 'object' && expectedBundleDigestOrOptions !== null
+    ? expectedBundleDigestOrOptions.requiredComponent
+    : undefined;
+
   const { rows: [policyRow] } = await db.query<{ required_policies: unknown }>(
     `SELECT required_policies FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
     [model.document.id],
     client,
   );
   const requiredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
-  if (requiredPolicies.length === 0) {
-    return;
+  if (requiredPolicies.length === 0 && !expectedBundleDigest) {
+    return undefined;
   }
 
   const { rows: [bRow] } = expectedBundleDigest
@@ -573,6 +596,31 @@ export async function requireBundleEvaluation(
       if (bundle.manifest.componentDigests[fn.apiName] !== fn.implementation.sha256) {
         throw new Conflict(
           `Bundle evaluation gate blocked activation: bundle ${bundle.bundleDigest.slice(0, 12)} component digest mismatch for ${fn.apiName}`,
+        );
+      }
+    }
+  }
+
+  if (requiredComponent?.kind === 'overlay') {
+    const matchesSolutionConfig =
+      Boolean(requiredComponent.overlayDigest)
+      && bundle.manifest.solutionConfigDigest === requiredComponent.overlayDigest;
+    const matchesExternalOverlay = Object.values(bundle.manifest.externalArtifacts ?? {}).some(
+      artifact =>
+        artifact.kind === 'solution_overlay'
+        && (artifact.digest === requiredComponent.packageDigest
+          || (Boolean(requiredComponent.overlayDigest) && artifact.digest === requiredComponent.overlayDigest)),
+    );
+    if (!matchesSolutionConfig && !matchesExternalOverlay) {
+      throw new Conflict(
+        `Bundle evaluation gate blocked activation: candidate bundle ${bundle.bundleDigest.slice(0, 12)} does not cover overlay "${requiredComponent.product}" (${requiredComponent.packageDigest.slice(0, 12)})`,
+      );
+    }
+  } else if (requiredComponent?.kind === 'function' && requiredComponent.wasmSha256) {
+    for (const fnName of requiredComponent.functionNames ?? []) {
+      if (bundle.manifest.componentDigests[fnName] !== requiredComponent.wasmSha256) {
+        throw new Conflict(
+          `Bundle evaluation gate blocked activation: bundle ${bundle.bundleDigest.slice(0, 12)} component digest mismatch for ${fnName}`,
         );
       }
     }
@@ -634,6 +682,7 @@ export async function requireBundleEvaluation(
     [model.release, bundle.bundleDigest, projectionFingerprint, JSON.stringify(requiredPolicies.map(r => r.policy))],
     client,
   );
+  return bundle;
 }
 
 export class CandidateBundles {

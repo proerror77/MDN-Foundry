@@ -1,5 +1,6 @@
 import { checkPendingReservationContracts } from './resource-reservations.js';
 import { requireReleaseEvaluation, type ReleaseCheck } from './release-evaluation.js';
+import type { RequiredComponentBinding } from './candidate-bundles.js';
 import { versionProblem } from '../ontology/function-versions.js';
 import { actionParametersCompatible } from '../ontology/action-compatibility.js';
 import { schemaSubset } from '../ontology/schema-compatibility.js';
@@ -73,6 +74,8 @@ export interface PrepareOptions {
   affectedTypes?: readonly string[];
   /** Optional PostgreSQL role with catalog/BYPASSRLS privileges to assume via `SET LOCAL ROLE` inside tx. */
   catalogRole?: string;
+  /** Optional open transaction client to execute prepare atomically inside an outer transaction. */
+  client?: Sql;
 }
 
 export interface PruneProjectionsResult {
@@ -683,18 +686,22 @@ export class Metadata {
     transform?: ProjectionTransform,
     permissionTarget?: string,
     options?: PrepareOptions,
+    transaction?: Sql,
   ): Promise<PublishedOntology> {
     const model = new Ontology(input);
-    await access.refresh();
+    const txClient = transaction ?? options?.client;
+    await access.refresh(txClient);
     access.require(model.document.id, 'edit_definition', permissionTarget ?? model.document.id);
     const manifest = bindings.describe(model);
     await bindings.checkRelease?.(model);
     const transformId = transform ? randomUUID() : null;
-    const targetDb = this.adminDb;
+    const targetDb = txClient ? this.db : this.adminDb;
 
     let release = '';
-    await targetDb.transaction(async client => {
-      await targetDb.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+    const runPrepare = async (client: Sql) => {
+      if (!txClient) {
+        await targetDb.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+      }
       const rls = await inspectCatalogRls(targetDb, client, options?.catalogRole);
       const current = (
         await targetDb.query<{ digest: string; projection: string | null }>(
@@ -1047,13 +1054,15 @@ export class Metadata {
         [release, projFp],
         client,
       );
-    });
+    };
+    if (txClient) await runPrepare(txClient);
+    else await targetDb.transaction(runPrepare);
 
     if (transformId && transform) {
       this.transforms.set(transformId, transform);
       globalTransforms.set(transformId, transform);
     }
-    return this.get(release);
+    return this.get(release, txClient);
   }
 
   private async migrateCompatibleTasksAndWorkflows(
@@ -1259,10 +1268,15 @@ export class Metadata {
     bindings: Bindings,
     access: Access,
     transaction?: Sql,
-    options?: { expectedBundleDigest?: string; online?: boolean; lockTimeoutMs?: number },
+    options?: {
+      expectedBundleDigest?: string;
+      requiredComponent?: RequiredComponentBinding;
+      online?: boolean;
+      lockTimeoutMs?: number;
+    },
   ) {
-    const model = await this.get(release);
-    await access.refresh();
+    const model = await this.get(release, transaction);
+    await access.refresh(transaction);
     access.require(model.document.id, 'manage_definition', model.document.id);
     this.checkBindings(model, bindings);
     const targetDb = transaction ? this.db : this.adminDb;
@@ -1383,7 +1397,9 @@ export class Metadata {
         bindings,
         current ?? null,
         prepared.projection_fingerprint ?? digest({ projection: model.projection, definition: model.digest }),
-        options?.expectedBundleDigest,
+        options?.requiredComponent
+          ? { expectedBundleDigest: options.expectedBundleDigest, requiredComponent: options.requiredComponent }
+          : options?.expectedBundleDigest,
       );
 
       if (inPlace && live) {
@@ -2129,32 +2145,34 @@ export class Metadata {
     access: Access,
     transform?: ProjectionTransform,
     permissionTarget?: string,
-    options?: { online?: boolean },
+    options?: { online?: boolean; client?: Sql },
   ): Promise<PublishedOntology> {
+    const txClient = options?.client;
     const row = (
       await this.db.query<{ digest: string; state: string | null }>(
         `SELECT digest,state FROM ${this.db.schema}.releases WHERE digest=$1`,
         [targetRelease],
+        txClient,
       )
     ).rows[0];
     if (!row) throw new NotFound('Ontology release is unavailable');
     if (row.state === 'active') throw new Conflict('Target release is already active');
     if (row.state !== 'retired') throw new Conflict('Rollback requires a previously active retired release');
-    const target = await this.get(targetRelease);
-    const current = await this.active(target.document.id);
+    const target = await this.get(targetRelease, txClient);
+    const current = await this.active(target.document.id, txClient);
     if (current.release === targetRelease) throw new Conflict('Target release is already active');
     const stageCandidate = options?.online ? false : true;
     if (options?.online && !canReuseProjectionInPlace(current, new Ontology(target.document), transform, false)) {
       throw new Conflict('Online rollback requires an in-place compatible projection; use maintenance mode');
     }
-    return this.prepare(target.document, bindings, access, transform, permissionTarget, { stageCandidate });
+    return this.prepare(target.document, bindings, access, transform, permissionTarget, { stageCandidate, client: txClient }, txClient);
   }
 
   async rollback(
     targetRelease: string,
     bindings: Bindings,
     access: Access,
-    options?: { transform?: ProjectionTransform; permissionTarget?: string; online?: boolean; lockTimeoutMs?: number },
+    options?: { transform?: ProjectionTransform; permissionTarget?: string; online?: boolean; lockTimeoutMs?: number; client?: Sql },
   ): Promise<PublishedOntology> {
     const prepared = await this.prepareRollback(
       targetRelease,
@@ -2162,9 +2180,9 @@ export class Metadata {
       access,
       options?.transform,
       options?.permissionTarget,
-      { online: options?.online },
+      { online: options?.online, client: options?.client },
     );
-    return this.activate(prepared.release, bindings, access, undefined, {
+    return this.activate(prepared.release, bindings, access, options?.client, {
       online: options?.online,
       lockTimeoutMs: options?.lockTimeoutMs,
     });
@@ -2243,8 +2261,10 @@ export class Metadata {
     if (!row.projection) throw new Error('Published projection is unavailable');
     const model = new PublishedOntology(row.body, release, row.projection, row.runtime_id, row.bindings);
     if (model.digest !== row.definition_digest) throw new Error('Ontology release content differs');
-    if (this.models.size >= 16) this.models.delete(this.models.keys().next().value!);
-    this.models.set(release, model);
+    if (!client || client === this.db.pool || client === this.db.queryPool) {
+      if (this.models.size >= 16) this.models.delete(this.models.keys().next().value!);
+      this.models.set(release, model);
+    }
     return model;
   }
 }

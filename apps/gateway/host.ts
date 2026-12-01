@@ -34,6 +34,7 @@ import { Accounts, accountTaskScopes, agentTokenPattern, type Denial } from '../
 import { A2A, AgentUser, agentCard, agentCardJsonWithContracts } from './a2a.js';
 import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
+import { attachMcpTasksAndSkills } from './mcp-extensions.js';
 import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
@@ -615,6 +616,20 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       return query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
     };
     const serve = async () => {
+      attachMcpTasksAndSkills({
+        server,
+        db,
+        metadata,
+        tasks,
+        ontologyId: member ? 'Eigos' : ontologyId,
+        principal: p,
+        member,
+        readScope,
+        operatorCatalogAllowed: requestedOntology =>
+          Boolean((requestedOntology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),
+        authorizeMember: member && members ? authorizeMemberSubmission(req) : undefined,
+        publicTask,
+      });
       const streams = req.body?.method === 'tools/call' && req.body?.params?.name === 'stream_ontology_function';
       const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !streams });
       await server.connect(transport);

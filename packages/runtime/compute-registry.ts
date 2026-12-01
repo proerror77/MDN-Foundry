@@ -3,6 +3,7 @@ import type { LookupAddress } from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
+import type { TLSSocket } from 'node:tls';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { foundryComputeEndpointRid } from '../core/rid.js';
@@ -29,7 +30,8 @@ import type { PublishedOntology } from './metadata.js';
  * Registers external ML models (e.g., FWA scoring), route/schedule optimizers, LLM inference endpoints,
  * GPU compute jobs, and external vector services as first-class Foundry resources (`compute-endpoint` RIDs)
  * with strict RLS isolation, data classification enforcement, Vault secretRef auth, DNS-pinned SSRF
- * protection (zero redirects), invocation audit receipts, and ResourceCatalog / Impact Analysis linkage.
+ * protection (zero redirects), intent-first outbox persistence, idempotency, `'unknown'` timeout
+ * reconciliation, callback deduplication, JSON Schema contract validation, and ResourceCatalog / Impact linkage.
  */
 
 export const computeEndpointKindSchema = z.enum([
@@ -46,6 +48,16 @@ export type ComputeExecutionMode = z.infer<typeof computeExecutionModeSchema>;
 
 export const computeEndpointStatusSchema = z.enum(['active', 'deprecated', 'disabled']);
 export type ComputeEndpointStatus = z.infer<typeof computeEndpointStatusSchema>;
+
+export const computeInvocationStatusSchema = z.enum([
+  'pending',
+  'queued',
+  'running',
+  'succeeded',
+  'failed',
+  'unknown',
+]);
+export type ComputeInvocationStatus = z.infer<typeof computeInvocationStatusSchema>;
 
 const endpointNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/);
 const versionSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/);
@@ -98,9 +110,23 @@ export const completeComputeInvocationSchema = z.strictObject({
   status: z.enum(['succeeded', 'failed']),
   result: z.unknown().optional(),
   error: z.string().min(1).max(2000).optional(),
+  callbackId: z.string().min(1).max(128).optional(),
+  externalJobId: z.string().min(1).max(256).optional(),
 }).refine(
   v => (v.status === 'failed' ? Boolean(v.error) : v.error === undefined),
   { message: 'Failed completions require an error message; succeeded completions must not include error' },
+);
+
+export const reconcileComputeInvocationSchema = z.strictObject({
+  invocationId: z.uuid(),
+  status: z.enum(['queued', 'running', 'succeeded', 'failed']),
+  result: z.unknown().optional(),
+  error: z.string().min(1).max(2000).optional(),
+  callbackId: z.string().min(1).max(128).optional(),
+  externalJobId: z.string().min(1).max(256).optional(),
+}).refine(
+  v => (v.status === 'failed' ? Boolean(v.error) : (v.status === 'succeeded' ? v.error === undefined : true)),
+  { message: 'Failed reconciliations require an error message; succeeded reconciliations must not include error' },
 );
 
 export interface ComputeEndpointRecord {
@@ -137,10 +163,12 @@ export interface ComputeInvocationRecord {
   endpointRid: string;
   functionName: string | null;
   externalJobId: string | null;
-  status: 'succeeded' | 'failed' | 'queued' | 'running';
+  status: ComputeInvocationStatus;
   classification: Classification;
   inputDigest: string;
   outputDigest: string | null;
+  endpointConfigDigest: string | null;
+  idempotencyKey: string | null;
   durationMs: number;
   result: unknown;
   error: string | null;
@@ -153,6 +181,282 @@ export interface ComputeRegistryOptions {
   secrets?: DataConnectionSecretResolver;
   allowLocalHttp?: boolean;
   dnsLookup?: DataConnectionDnsLookup;
+}
+
+const VALID_JSON_SCHEMA_TYPES = new Set([
+  'object',
+  'array',
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'null',
+]);
+
+function assertValidSchemaDefinition(schema: unknown, path = '$', depth = 0): void {
+  if (depth > 32) {
+    throw new InvalidInput(`Compute schema exceeds maximum nesting depth at ${path}`);
+  }
+  if (typeof schema === 'boolean') return;
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    throw new InvalidInput(`Compute schema at ${path} must be a JSON Schema object or boolean`);
+  }
+  const obj = schema as Record<string, unknown>;
+  if (obj.type !== undefined) {
+    const types = Array.isArray(obj.type) ? obj.type : [obj.type];
+    if (types.length === 0 || types.some(t => typeof t !== 'string' || !VALID_JSON_SCHEMA_TYPES.has(t))) {
+      throw new InvalidInput(`Invalid JSON Schema "type" at ${path}`);
+    }
+  }
+  if (obj.pattern !== undefined) {
+    if (typeof obj.pattern !== 'string') {
+      throw new InvalidInput(`JSON Schema "pattern" at ${path} must be a string`);
+    }
+    try {
+      new RegExp(obj.pattern, 'u');
+    } catch {
+      try {
+        new RegExp(obj.pattern);
+      } catch {
+        throw new InvalidInput(`Invalid JSON Schema regex pattern at ${path}`);
+      }
+    }
+  }
+  if (obj.required !== undefined) {
+    if (!Array.isArray(obj.required) || obj.required.some(k => typeof k !== 'string')) {
+      throw new InvalidInput(`JSON Schema "required" at ${path} must be an array of strings`);
+    }
+  }
+  if (obj.properties !== undefined) {
+    if (!obj.properties || typeof obj.properties !== 'object' || Array.isArray(obj.properties)) {
+      throw new InvalidInput(`JSON Schema "properties" at ${path} must be an object`);
+    }
+    for (const [key, propSchema] of Object.entries(obj.properties as Record<string, unknown>)) {
+      assertValidSchemaDefinition(propSchema, `${path}.properties.${key}`, depth + 1);
+    }
+  }
+  if (obj.additionalProperties !== undefined && typeof obj.additionalProperties !== 'boolean') {
+    assertValidSchemaDefinition(obj.additionalProperties, `${path}.additionalProperties`, depth + 1);
+  }
+  if (obj.items !== undefined) {
+    if (Array.isArray(obj.items)) {
+      obj.items.forEach((item, idx) => assertValidSchemaDefinition(item, `${path}.items[${idx}]`, depth + 1));
+    } else {
+      assertValidSchemaDefinition(obj.items, `${path}.items`, depth + 1);
+    }
+  }
+  for (const combinator of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branchList = obj[combinator];
+    if (branchList !== undefined) {
+      if (!Array.isArray(branchList) || branchList.length === 0) {
+        throw new InvalidInput(`JSON Schema "${combinator}" at ${path} must be a non-empty array`);
+      }
+      branchList.forEach((branch, idx) => assertValidSchemaDefinition(branch, `${path}.${combinator}[${idx}]`, depth + 1));
+    }
+  }
+}
+
+function matchesJsonType(expectedType: string, value: unknown): boolean {
+  switch (expectedType) {
+    case 'null':
+      return value === null;
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'string':
+      return typeof value === 'string';
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'integer':
+      return typeof value === 'number' && Number.isInteger(value);
+    case 'array':
+      return Array.isArray(value);
+    case 'object':
+      return typeof value === 'object' && value !== null && !Array.isArray(value);
+    default:
+      return false;
+  }
+}
+
+export function validateComputeJsonSchema(
+  schema: unknown,
+  value: unknown,
+  label: 'input' | 'output' = 'input',
+  path = '$',
+  depth = 0,
+): void {
+  if (depth > 64) {
+    throw new InvalidInput(`Compute ${label} exceeded maximum validation depth at ${path}`);
+  }
+  if (schema === true) return;
+  if (schema === false) {
+    throw new InvalidInput(`Compute ${label} rejected by schema=false at ${path}`);
+  }
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return;
+  }
+  const s = schema as Record<string, unknown>;
+
+  if (s.type !== undefined) {
+    const allowedTypes = Array.isArray(s.type) ? s.type.map(String) : [String(s.type)];
+    if (!allowedTypes.some(t => matchesJsonType(t, value))) {
+      const actual = value === null ? 'null' : (Array.isArray(value) ? 'array' : typeof value);
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: expected ${allowedTypes.join('|')}, got ${actual}`,
+      );
+    }
+  }
+
+  if (Object.hasOwn(s, 'const')) {
+    if (digest(value) !== digest(s.const)) {
+      throw new InvalidInput(`Compute ${label} validation failed at ${path}: value does not match const`);
+    }
+  }
+
+  if (Array.isArray(s.enum)) {
+    const valDigest = digest(value);
+    if (!s.enum.some(candidate => digest(candidate) === valDigest)) {
+      throw new InvalidInput(`Compute ${label} validation failed at ${path}: value is not in enum`);
+    }
+  }
+
+  if (typeof value === 'string') {
+    const charLen = Array.from(value).length;
+    if (typeof s.minLength === 'number' && charLen < s.minLength) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: string length ${charLen} is less than minLength ${s.minLength}`,
+      );
+    }
+    if (typeof s.maxLength === 'number' && charLen > s.maxLength) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: string length ${charLen} exceeds maxLength ${s.maxLength}`,
+      );
+    }
+    if (typeof s.pattern === 'string') {
+      let regex: RegExp;
+      try {
+        regex = new RegExp(s.pattern, 'u');
+      } catch {
+        regex = new RegExp(s.pattern);
+      }
+      if (!regex.test(value)) {
+        throw new InvalidInput(
+          `Compute ${label} validation failed at ${path}: string does not match pattern "${s.pattern}"`,
+        );
+      }
+    }
+  }
+
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (typeof s.minimum === 'number' && value < s.minimum) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: ${value} is less than minimum ${s.minimum}`,
+      );
+    }
+    if (typeof s.maximum === 'number' && value > s.maximum) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: ${value} exceeds maximum ${s.maximum}`,
+      );
+    }
+    if (typeof s.exclusiveMinimum === 'number' && value <= s.exclusiveMinimum) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: ${value} must be > ${s.exclusiveMinimum}`,
+      );
+    }
+    if (typeof s.exclusiveMaximum === 'number' && value >= s.exclusiveMaximum) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: ${value} must be < ${s.exclusiveMaximum}`,
+      );
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (typeof s.minItems === 'number' && value.length < s.minItems) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: array length ${value.length} is less than minItems ${s.minItems}`,
+      );
+    }
+    if (typeof s.maxItems === 'number' && value.length > s.maxItems) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: array length ${value.length} exceeds maxItems ${s.maxItems}`,
+      );
+    }
+    if (Array.isArray(s.items)) {
+      for (let i = 0; i < Math.min(value.length, s.items.length); i++) {
+        validateComputeJsonSchema(s.items[i], value[i], label, `${path}[${i}]`, depth + 1);
+      }
+    } else if (s.items !== undefined) {
+      for (let i = 0; i < value.length; i++) {
+        validateComputeJsonSchema(s.items, value[i], label, `${path}[${i}]`, depth + 1);
+      }
+    }
+  }
+
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (Array.isArray(s.required)) {
+      for (const reqKey of s.required) {
+        if (typeof reqKey === 'string' && (!Object.hasOwn(rec, reqKey) || rec[reqKey] === undefined)) {
+          throw new InvalidInput(
+            `Compute ${label} validation failed at ${path}: missing required property "${reqKey}"`,
+          );
+        }
+      }
+    }
+    const props = (s.properties && typeof s.properties === 'object' && !Array.isArray(s.properties))
+      ? (s.properties as Record<string, unknown>)
+      : undefined;
+    for (const [key, propVal] of Object.entries(rec)) {
+      if (propVal === undefined) continue;
+      if (props && Object.hasOwn(props, key)) {
+        validateComputeJsonSchema(props[key], propVal, label, `${path}.${key}`, depth + 1);
+      } else if (s.additionalProperties === false) {
+        throw new InvalidInput(
+          `Compute ${label} validation failed at ${path}: unexpected additional property "${key}"`,
+        );
+      } else if (s.additionalProperties && typeof s.additionalProperties === 'object') {
+        validateComputeJsonSchema(s.additionalProperties, propVal, label, `${path}.${key}`, depth + 1);
+      }
+    }
+  }
+
+  if (Array.isArray(s.allOf)) {
+    for (const sub of s.allOf) {
+      validateComputeJsonSchema(sub, value, label, path, depth + 1);
+    }
+  }
+
+  if (Array.isArray(s.anyOf)) {
+    let matched = false;
+    for (const sub of s.anyOf) {
+      try {
+        validateComputeJsonSchema(sub, value, label, path, depth + 1);
+        matched = true;
+        break;
+      } catch {
+        // Try next branch
+      }
+    }
+    if (!matched) {
+      throw new InvalidInput(`Compute ${label} validation failed at ${path}: value did not match anyOf schemas`);
+    }
+  }
+
+  if (Array.isArray(s.oneOf)) {
+    let matches = 0;
+    for (const sub of s.oneOf) {
+      try {
+        validateComputeJsonSchema(sub, value, label, path, depth + 1);
+        matches += 1;
+      } catch {
+        // Not matching this branch
+      }
+    }
+    if (matches !== 1) {
+      throw new InvalidInput(
+        `Compute ${label} validation failed at ${path}: expected value to match exactly 1 oneOf schema, matched ${matches}`,
+      );
+    }
+  }
 }
 
 export async function initializeComputeRegistry(db: Database): Promise<void> {
@@ -194,10 +498,13 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       endpoint_rid text NOT NULL,
       function_name text,
       external_job_id text,
-      status text NOT NULL CHECK (status IN ('succeeded', 'failed', 'queued', 'running')),
+      status text NOT NULL CHECK (status IN ('pending', 'queued', 'running', 'succeeded', 'failed', 'unknown')),
       classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
       input_digest text NOT NULL,
       output_digest text,
+      endpoint_config_digest text,
+      idempotency_key text,
+      request_payload jsonb,
       duration_ms integer NOT NULL DEFAULT 0,
       result jsonb,
       error text,
@@ -207,8 +514,57 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
     );
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS endpoint_config_digest text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS idempotency_key text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS request_payload jsonb;
+
+    DO $ci_status$
+    DECLARE
+      rec record;
+      has_valid boolean := false;
+    BEGIN
+      FOR rec IN
+        SELECT c.conname, pg_get_constraintdef(c.oid) AS def
+        FROM pg_constraint c
+        WHERE c.conrelid = to_regclass('${s}.compute_invocations')
+          AND c.contype = 'c'
+          AND pg_get_constraintdef(c.oid) LIKE '%status%'
+      LOOP
+        IF rec.def LIKE '%pending%' AND rec.def LIKE '%unknown%' THEN
+          has_valid := true;
+        ELSE
+          EXECUTE format('ALTER TABLE ${s}.compute_invocations DROP CONSTRAINT IF EXISTS %I', rec.conname);
+        END IF;
+      END LOOP;
+      IF NOT has_valid THEN
+        ALTER TABLE ${s}.compute_invocations
+          ADD CONSTRAINT compute_invocations_status_check
+          CHECK (status IN ('pending', 'queued', 'running', 'succeeded', 'failed', 'unknown')) NOT VALID;
+        ALTER TABLE ${s}.compute_invocations
+          VALIDATE CONSTRAINT compute_invocations_status_check;
+      END IF;
+    END $ci_status$;
+
     CREATE INDEX IF NOT EXISTS compute_invocations_lookup
       ON ${s}.compute_invocations (owner, ontology, endpoint_id, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS compute_invocations_idempotency_key_idx
+      ON ${s}.compute_invocations (owner, ontology, endpoint_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS ${s}.compute_callback_receipts (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      invocation_id uuid NOT NULL REFERENCES ${s}.compute_invocations(id) ON DELETE CASCADE,
+      callback_key text NOT NULL,
+      payload_digest text NOT NULL,
+      status text NOT NULL CHECK (status IN ('succeeded', 'failed')),
+      received_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (owner, ontology, invocation_id, callback_key)
+    );
   `);
 }
 
@@ -250,10 +606,12 @@ function mapInvocationRow(row: Record<string, unknown>): ComputeInvocationRecord
     endpointRid: String(row.endpoint_rid),
     functionName: row.function_name ? String(row.function_name) : null,
     externalJobId: row.external_job_id ? String(row.external_job_id) : null,
-    status: row.status as ComputeInvocationRecord['status'],
+    status: row.status as ComputeInvocationStatus,
     classification: (row.classification as Classification) ?? internalClassification,
     inputDigest: String(row.input_digest),
     outputDigest: row.output_digest ? String(row.output_digest) : null,
+    endpointConfigDigest: row.endpoint_config_digest ? String(row.endpoint_config_digest) : null,
+    idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : null,
     durationMs: Number(row.duration_ms),
     result: row.result ?? null,
     error: row.error ? String(row.error) : null,
@@ -261,6 +619,18 @@ function mapInvocationRow(row: Record<string, unknown>): ComputeInvocationRecord
     createdAt: new Date(String(row.created_at)).toISOString(),
     completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
   };
+}
+
+class ComputeTransportError extends Error {
+  constructor(
+    message: string,
+    readonly requestSent: boolean,
+    readonly definitiveFailure: boolean,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = 'ComputeTransportError';
+  }
 }
 
 async function pinnedHttpPostJson(
@@ -273,7 +643,7 @@ async function pinnedHttpPostJson(
     allowLocalHttp: boolean;
     dnsLookup: DataConnectionDnsLookup;
   },
-): Promise<{ statusCode: number; body: Buffer }> {
+): Promise<{ statusCode: number; body: Buffer; requestSent: boolean }> {
   const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
   const transport = url.protocol === 'https:' ? https : http;
   const customLookup: LookupFunction = (hostname, lookupOpts, cb) => {
@@ -298,7 +668,8 @@ async function pinnedHttpPostJson(
 
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
-    const finish = (err?: unknown, result?: { statusCode: number; body: Buffer }) => {
+    let requestSent = false;
+    const finish = (err?: unknown, result?: { statusCode: number; body: Buffer; requestSent: boolean }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -329,11 +700,12 @@ async function pinnedHttpPostJson(
           : {}),
       },
       res => {
+        requestSent = true;
         const statusCode = res.statusCode ?? 0;
         if (statusCode >= 300 && statusCode < 400) {
           res.destroy();
           req.destroy();
-          finish(new Conflict(`Compute endpoint returned redirect (${statusCode}); redirects are forbidden`));
+          finish(new ComputeTransportError(`Compute endpoint returned redirect (${statusCode}); redirects are forbidden`, true, true));
           return;
         }
         const chunks: Buffer[] = [];
@@ -344,31 +716,71 @@ async function pinnedHttpPostJson(
           if (total > options.maxBytes) {
             res.destroy();
             req.destroy();
-            finish(new Conflict(`Compute endpoint response exceeded maxResponseBytes (${options.maxBytes})`));
+            finish(
+              new ComputeTransportError(
+                `Compute endpoint response exceeded maxResponseBytes (${options.maxBytes})`,
+                true,
+                true,
+              ),
+            );
             return;
           }
           chunks.push(chunk);
         });
         res.on('aborted', () => {
-          finish(new Conflict('Compute endpoint response stream aborted before completion'));
+          finish(new ComputeTransportError('Compute endpoint response stream aborted before completion', true, false));
         });
         res.on('end', () => {
           if (!res.complete) {
-            finish(new Conflict('Compute endpoint closed connection before completing response'));
+            finish(new ComputeTransportError('Compute endpoint closed connection before completing response', true, false));
             return;
           }
-          finish(undefined, { statusCode, body: Buffer.concat(chunks) });
+          finish(undefined, { statusCode, body: Buffer.concat(chunks), requestSent: true });
         });
-        res.on('error', err => finish(err));
+        res.on('error', err => {
+          finish(new ComputeTransportError(err.message, true, false, { cause: err }));
+        });
       },
     );
 
+    req.on('socket', socket => {
+      if (url.protocol === 'https:') {
+        const tlsSocket = socket as TLSSocket;
+        if (tlsSocket.authorized || (!tlsSocket.connecting && tlsSocket.encrypted)) {
+          requestSent = true;
+        } else {
+          socket.once('secureConnect', () => {
+            requestSent = true;
+          });
+        }
+      } else if (!socket.connecting) {
+        requestSent = true;
+      } else {
+        socket.once('connect', () => {
+          requestSent = true;
+        });
+      }
+      if ((socket.bytesWritten ?? 0) > 0) {
+        requestSent = true;
+      }
+    });
+
     const timer = setTimeout(() => {
-      req.destroy(new Conflict(`Compute endpoint timed out after ${options.timeoutMs}ms`));
+      const msg = `Compute endpoint timed out after ${options.timeoutMs}ms`;
+      const err = new ComputeTransportError(msg, requestSent, !requestSent);
+      finish(err);
+      req.destroy(err);
     }, options.timeoutMs);
     timer.unref();
 
-    req.on('error', err => finish(err));
+    req.on('error', err => {
+      if (err instanceof ComputeTransportError) {
+        finish(err);
+        return;
+      }
+      const sent = requestSent || ((req.socket?.bytesWritten ?? 0) > 0);
+      finish(new ComputeTransportError(err.message, sent, !sent, { cause: err }));
+    });
     req.write(bodyBytes);
     req.end();
   });
@@ -399,6 +811,9 @@ export class ComputeRegistry {
     if (FORBIDDEN_HEADERS.has(input.authHeader.toLowerCase())) {
       throw new InvalidInput(`Header "${input.authHeader}" cannot be configured as authHeader`);
     }
+
+    assertValidSchemaDefinition(input.inputSchema, '$.inputSchema');
+    assertValidSchemaDefinition(input.outputSchema, '$.outputSchema');
 
     const parsedUrl = validateHttpJsonUrlBase(input.endpointUrl, this.allowLocalHttp);
     if (!this.allowLocalHttp) {
@@ -610,6 +1025,10 @@ export class ComputeRegistry {
       access.require(model.document.id, 'edit_definition', model.document.id);
     }
 
+    // Validate input payload against ep.inputSchema BEFORE persisting intent or calling HTTP!
+    validateComputeJsonSchema(ep.inputSchema, input.input, 'input');
+
+    const parsedUrl = validateHttpJsonUrlBase(ep.endpointUrl, this.allowLocalHttp);
     const invocationId = randomUUID();
     const headers: Record<string, string> = {
       'x-mdn-ontology': model.document.id,
@@ -630,27 +1049,107 @@ export class ComputeRegistry {
       headers[ep.authHeader] = `${ep.authPrefix}${secretVal}`;
     }
 
-    const requestBody = Buffer.from(
-      JSON.stringify({
-        invocationId,
-        ontology: model.document.id,
-        ontologyRelease: model.release,
-        endpointRid: ep.rid,
-        functionName: input.functionName ?? null,
-        executionMode: ep.executionMode,
-        input: input.input,
-      }),
-      'utf8',
-    );
+    const requestPayload = {
+      invocationId,
+      ontology: model.document.id,
+      ontologyRelease: model.release,
+      endpointRid: ep.rid,
+      functionName: input.functionName ?? null,
+      executionMode: ep.executionMode,
+      input: input.input,
+    };
+    const requestBody = Buffer.from(JSON.stringify(requestPayload), 'utf8');
     const inputDigest = digest(input.input);
-    const parsedUrl = validateHttpJsonUrlBase(ep.endpointUrl, this.allowLocalHttp);
-    const startedAt = Date.now();
 
-    let status: ComputeInvocationRecord['status'] = 'failed';
+    // 1. Persist intent BEFORE any outbound HTTP call! If this DB write fails, ZERO HTTP calls occur.
+    const persistIntent = async (tx: Sql): Promise<{ replay?: ComputeInvocationRecord }> => {
+      if (input.idempotencyKey) {
+        const inserted = await this.db.query<Record<string, unknown>>(
+          `INSERT INTO ${this.db.schema}.compute_invocations
+            (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
+             classification, input_digest, endpoint_config_digest, idempotency_key,
+             request_payload, duration_ms, actor)
+           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,0,$12)
+           ON CONFLICT (owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+           DO NOTHING
+           RETURNING *`,
+          [
+            invocationId,
+            scopeOwner,
+            model.document.id,
+            ep.id,
+            ep.rid,
+            input.functionName ?? null,
+            JSON.stringify(ep.classification),
+            inputDigest,
+            ep.configDigest,
+            input.idempotencyKey,
+            JSON.stringify(requestPayload),
+            access.actorOwner,
+          ],
+          tx,
+        );
+        if (!inserted.rows[0]) {
+          const existingRow = (
+            await this.db.query<Record<string, unknown>>(
+              `SELECT * FROM ${this.db.schema}.compute_invocations
+               WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND idempotency_key=$4`,
+              [scopeOwner, model.document.id, ep.id, input.idempotencyKey],
+              tx,
+            )
+          ).rows[0];
+          if (!existingRow) {
+            throw new Conflict('Concurrent idempotency claim could not be resolved');
+          }
+          const existing = mapInvocationRow(existingRow);
+          access.requireDataClassification(existing.classification);
+          if (existing.inputDigest !== inputDigest || existing.functionName !== (input.functionName ?? null)) {
+            throw new Conflict('Idempotency key already used with different input');
+          }
+          return { replay: existing };
+        }
+        return {};
+      }
+
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.compute_invocations
+          (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
+           classification, input_digest, endpoint_config_digest, idempotency_key,
+           request_payload, duration_ms, actor)
+         VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,NULL,$10,0,$11)`,
+        [
+          invocationId,
+          scopeOwner,
+          model.document.id,
+          ep.id,
+          ep.rid,
+          input.functionName ?? null,
+          JSON.stringify(ep.classification),
+          inputDigest,
+          ep.configDigest,
+          JSON.stringify(requestPayload),
+          access.actorOwner,
+        ],
+        tx,
+      );
+      return {};
+    };
+
+    const intentOutcome = await this.db.withOwner(access.actorOwner, () =>
+      client ? persistIntent(client) : this.db.transaction(persistIntent),
+    );
+    if (intentOutcome.replay) {
+      return intentOutcome.replay;
+    }
+
+    // 2. Dispatch HTTP call and track whether bytes reached the socket.
+    const startedAt = Date.now();
+    let status: ComputeInvocationStatus = 'failed';
     let externalJobId: string | null = null;
     let parsedResult: unknown = null;
     let outputDigest: string | null = null;
     let errorMessage: string | null = null;
+    let outputSchemaError: InvalidInput | undefined;
 
     try {
       const resp = await pinnedHttpPostJson(parsedUrl, headers, requestBody, {
@@ -660,57 +1159,138 @@ export class ComputeRegistry {
         dnsLookup: this.dnsLookup,
       });
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        status = 'failed';
         errorMessage = `Compute endpoint responded with HTTP ${resp.statusCode}`;
       } else {
         const text = resp.body.toString('utf8');
-        parsedResult = text.length > 0 ? JSON.parse(text) : {};
-        outputDigest = digest(parsedResult);
-        if (ep.executionMode === 'async_callback') {
-          const obj = parsedResult && typeof parsedResult === 'object' ? (parsedResult as Record<string, unknown>) : {};
-          externalJobId = typeof obj.jobId === 'string'
-            ? obj.jobId
-            : (typeof obj.externalJobId === 'string' ? obj.externalJobId : null);
-          status = obj.status === 'succeeded' ? 'succeeded' : (obj.status === 'running' ? 'running' : 'queued');
-        } else {
-          status = 'succeeded';
+        let jsonValue: unknown;
+        try {
+          jsonValue = text.length > 0 ? JSON.parse(text) : {};
+        } catch (parseErr) {
+          if (ep.executionMode === 'async_callback') {
+            status = 'unknown';
+            errorMessage = `Compute endpoint returned invalid JSON on 2xx response: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
+          } else {
+            status = 'failed';
+            errorMessage = `Compute endpoint returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
+          }
+          jsonValue = undefined;
+        }
+        if (jsonValue !== undefined) {
+          if (ep.executionMode === 'async_callback') {
+            const obj = jsonValue && typeof jsonValue === 'object' ? (jsonValue as Record<string, unknown>) : {};
+            externalJobId = typeof obj.jobId === 'string'
+              ? obj.jobId
+              : (typeof obj.externalJobId === 'string' ? obj.externalJobId : null);
+            status = obj.status === 'succeeded' ? 'succeeded' : (obj.status === 'running' ? 'running' : 'queued');
+            if (status === 'succeeded') {
+              try {
+                validateComputeJsonSchema(ep.outputSchema, jsonValue, 'output');
+                parsedResult = jsonValue;
+                outputDigest = digest(parsedResult);
+              } catch (schemaErr) {
+                status = 'failed';
+                outputSchemaError = schemaErr instanceof InvalidInput
+                  ? schemaErr
+                  : new InvalidInput(schemaErr instanceof Error ? schemaErr.message : String(schemaErr));
+                errorMessage = outputSchemaError.message;
+              }
+            } else {
+              parsedResult = jsonValue;
+              outputDigest = digest(parsedResult);
+            }
+          } else {
+            try {
+              validateComputeJsonSchema(ep.outputSchema, jsonValue, 'output');
+              status = 'succeeded';
+              parsedResult = jsonValue;
+              outputDigest = digest(parsedResult);
+            } catch (schemaErr) {
+              status = 'failed';
+              outputSchemaError = schemaErr instanceof InvalidInput
+                ? schemaErr
+                : new InvalidInput(schemaErr instanceof Error ? schemaErr.message : String(schemaErr));
+              errorMessage = outputSchemaError.message;
+            }
+          }
         }
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
+      if (err instanceof ComputeTransportError && err.requestSent && !err.definitiveFailure) {
+        // Post-send timeout or socket drop: remote job may be running; require explicit reconciliation!
+        status = 'unknown';
+      } else {
+        status = 'failed';
+      }
     }
 
     const durationMs = Math.max(0, Date.now() - startedAt);
     const completedAt = status === 'succeeded' || status === 'failed' ? new Date().toISOString() : null;
 
-    const { rows: [invRow] } = await this.db.withOwner(access.actorOwner, () =>
-      this.db.query(
-        `INSERT INTO ${this.db.schema}.compute_invocations
-          (id, owner, ontology, endpoint_id, endpoint_rid, function_name, external_job_id,
-           status, classification, input_digest, output_digest, duration_ms, result, error, actor, completed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+    // 3. Settle invocation row (preserving any early async_callback terminal completion!).
+    const settleInvocation = async (tx: Sql): Promise<ComputeInvocationRecord> => {
+      const locked = (
+        await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.compute_invocations
+           WHERE id=$1 AND owner=$2 AND ontology=$3
+           FOR UPDATE`,
+          [invocationId, scopeOwner, model.document.id],
+          tx,
+        )
+      ).rows[0];
+      if (!locked) {
+        throw new NotFound('Compute invocation record disappeared before settlement');
+      }
+      const currentStatus = String(locked.status) as ComputeInvocationStatus;
+      if (currentStatus === 'succeeded' || currentStatus === 'failed') {
+        const { rows: [backfilled] } = await this.db.query<Record<string, unknown>>(
+          `UPDATE ${this.db.schema}.compute_invocations
+           SET external_job_id = COALESCE(external_job_id, $4),
+               duration_ms = GREATEST(duration_ms, $5)
+           WHERE id=$1 AND owner=$2 AND ontology=$3
+           RETURNING *`,
+          [invocationId, scopeOwner, model.document.id, externalJobId, durationMs],
+          tx,
+        );
+        return mapInvocationRow(backfilled!);
+      }
+
+      const { rows: [updated] } = await this.db.query<Record<string, unknown>>(
+        `UPDATE ${this.db.schema}.compute_invocations
+         SET external_job_id=$4,
+             status=$5,
+             output_digest=$6,
+             duration_ms=$7,
+             result=$8,
+             error=$9,
+             completed_at=$10
+         WHERE id=$1 AND owner=$2 AND ontology=$3
          RETURNING *`,
         [
           invocationId,
           scopeOwner,
           model.document.id,
-          ep.id,
-          ep.rid,
-          input.functionName ?? null,
           externalJobId,
           status,
-          JSON.stringify(ep.classification),
-          inputDigest,
           outputDigest,
           durationMs,
           parsedResult !== null ? JSON.stringify(parsedResult) : null,
           errorMessage,
-          access.actorOwner,
           completedAt,
         ],
-        client,
-      ),
+        tx,
+      );
+      return mapInvocationRow(updated!);
+    };
+
+    const settledRecord = await this.db.withOwner(access.actorOwner, () =>
+      client ? settleInvocation(client) : this.db.transaction(settleInvocation),
     );
-    return mapInvocationRow(invRow!);
+    if (outputSchemaError) {
+      throw outputSchemaError;
+    }
+    return settledRecord;
   }
 
   async getInvocation(
@@ -742,11 +1322,37 @@ export class ComputeRegistry {
     client?: Sql,
   ): Promise<ComputeInvocationRecord> {
     const input = completeComputeInvocationSchema.parse(raw);
+    return this.transitionInvocation(access, model, input, client);
+  }
+
+  async reconcileInvocation(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ComputeInvocationRecord> {
+    const input = reconcileComputeInvocationSchema.parse(raw);
+    return this.transitionInvocation(access, model, input, client);
+  }
+
+  private async transitionInvocation(
+    access: Access,
+    model: PublishedOntology,
+    input: {
+      invocationId: string;
+      status: 'queued' | 'running' | 'succeeded' | 'failed';
+      result?: unknown;
+      error?: string;
+      callbackId?: string;
+      externalJobId?: string;
+    },
+    client?: Sql,
+  ): Promise<ComputeInvocationRecord> {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
-    const runComplete = async (tx: Sql) => {
+    const runTransition = async (tx: Sql): Promise<ComputeInvocationRecord> => {
       const existingRow = (await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${this.db.schema}.compute_invocations
          WHERE id=$1 AND owner=$2 AND ontology=$3
@@ -757,19 +1363,122 @@ export class ComputeRegistry {
       if (!existingRow) throw new NotFound('Compute invocation not found');
       const existing = mapInvocationRow(existingRow);
       access.requireDataClassification(existing.classification);
-      if (existing.status !== 'queued' && existing.status !== 'running') {
-        throw new Conflict(`Compute invocation "${existing.id}" is already terminal (${existing.status})`);
-      }
 
+      const isTerminalTarget = input.status === 'succeeded' || input.status === 'failed';
       const resultVal = input.status === 'succeeded' ? (input.result ?? {}) : null;
       const outputDigest = resultVal !== null ? digest(resultVal) : null;
       const errorMessage = input.status === 'failed' ? (input.error ?? 'Async compute job failed') : null;
+      const payloadDigest = digest({
+        status: input.status,
+        outputDigest,
+        error: errorMessage,
+      });
+
+      if (input.callbackId && isTerminalTarget) {
+        const receiptRow = (await this.db.query<{ payload_digest: string; status: string }>(
+          `SELECT payload_digest, status FROM ${this.db.schema}.compute_callback_receipts
+           WHERE owner=$1 AND ontology=$2 AND invocation_id=$3 AND callback_key=$4`,
+          [scopeOwner, model.document.id, input.invocationId, input.callbackId],
+          tx,
+        )).rows[0];
+        if (receiptRow) {
+          if (receiptRow.payload_digest !== payloadDigest) {
+            throw new Conflict(`Callback "${input.callbackId}" was already recorded with a different payload`);
+          }
+          if (existing.status === 'succeeded' || existing.status === 'failed') {
+            return existing;
+          }
+        }
+      }
+
+      if (existing.status === 'succeeded' || existing.status === 'failed') {
+        const isIdenticalTerminal =
+          isTerminalTarget
+          && existing.status === input.status
+          && (input.status === 'succeeded'
+            ? existing.outputDigest === outputDigest
+            : existing.error === errorMessage);
+        if (!isIdenticalTerminal) {
+          throw new Conflict(`Compute invocation "${existing.id}" is already terminal (${existing.status})`);
+        }
+        if (input.callbackId) {
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.compute_callback_receipts
+              (id, owner, ontology, invocation_id, callback_key, payload_digest, status)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (owner, ontology, invocation_id, callback_key) DO NOTHING`,
+            [
+              randomUUID(),
+              scopeOwner,
+              model.document.id,
+              input.invocationId,
+              input.callbackId,
+              payloadDigest,
+              input.status,
+            ],
+            tx,
+          );
+        }
+        return existing;
+      }
+
+      if (!isTerminalTarget) {
+        const { rows: [reconciled] } = await this.db.query<Record<string, unknown>>(
+          `UPDATE ${this.db.schema}.compute_invocations
+           SET status=$4,
+               external_job_id=COALESCE($5, external_job_id),
+               error=NULL
+           WHERE id=$1 AND owner=$2 AND ontology=$3
+           RETURNING *`,
+          [input.invocationId, scopeOwner, model.document.id, input.status, input.externalJobId ?? null],
+          tx,
+        );
+        return mapInvocationRow(reconciled!);
+      }
+
+      if (input.status === 'succeeded') {
+        const epRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT output_schema FROM ${this.db.schema}.compute_endpoints
+           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+          [existing.endpointId, scopeOwner, model.document.id],
+          tx,
+        )).rows[0];
+        if (epRow?.output_schema) {
+          validateComputeJsonSchema(epRow.output_schema, resultVal, 'output');
+        }
+      }
+
+      if (input.callbackId) {
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.compute_callback_receipts
+            (id, owner, ontology, invocation_id, callback_key, payload_digest, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (owner, ontology, invocation_id, callback_key) DO NOTHING`,
+          [
+            randomUUID(),
+            scopeOwner,
+            model.document.id,
+            input.invocationId,
+            input.callbackId,
+            payloadDigest,
+            input.status,
+          ],
+          tx,
+        );
+      }
+
       const completedAt = new Date().toISOString();
       const totalDurationMs = Math.max(existing.durationMs, Date.now() - Date.parse(existing.createdAt));
 
       const { rows: [updated] } = await this.db.query(
         `UPDATE ${this.db.schema}.compute_invocations
-         SET status=$4, result=$5, output_digest=$6, error=$7, duration_ms=$8, completed_at=$9
+         SET status=$4,
+             result=$5,
+             output_digest=$6,
+             error=$7,
+             duration_ms=$8,
+             completed_at=$9,
+             external_job_id=COALESCE($10, external_job_id)
          WHERE id=$1 AND owner=$2 AND ontology=$3
          RETURNING *`,
         [
@@ -782,11 +1491,12 @@ export class ComputeRegistry {
           errorMessage,
           totalDurationMs,
           completedAt,
+          input.externalJobId ?? null,
         ],
         tx,
       );
       return mapInvocationRow(updated!);
     };
-    return this.db.withOwner(access.actorOwner, () => (client ? runComplete(client) : this.db.transaction(runComplete)));
+    return this.db.withOwner(access.actorOwner, () => (client ? runTransition(client) : this.db.transaction(runTransition)));
   }
 }

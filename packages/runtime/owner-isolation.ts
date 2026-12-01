@@ -22,7 +22,7 @@ const protectedTables = [
   'data_connections', 'input_snapshots',
   'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
   'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations',
-  'compute_endpoints', 'compute_invocations',
+  'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stream_batches']);

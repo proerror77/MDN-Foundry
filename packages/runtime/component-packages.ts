@@ -8,7 +8,12 @@ import {
   type OntologyDocument,
 } from '../ontology/schema.js';
 import type { Access } from './access.js';
-import { CandidateBundles } from './candidate-bundles.js';
+import {
+  CandidateBundles,
+  requireBundleEvaluation,
+  type RequiredComponentBinding,
+  type RequiredPolicySpec,
+} from './candidate-bundles.js';
 import { ComponentFunctions, componentWorld } from './component-functions.js';
 import { DataConnections, type DataConnectionOptions } from './data-connections.js';
 import type { Database, Sql } from './database.js';
@@ -297,24 +302,84 @@ export async function listAppliedComponentPackages(
   return (await db.query(sql, params, client)).rows.map(mapAppliedComponentRow);
 }
 
-type FunctionRollbackState = {
+export type FunctionRollbackState = {
   kind: 'function';
   previousFunctions: Record<string, OntologyDocument['functionTypes'][number] | null>;
+  appliedFunctions?: Record<string, string>;
 };
 
-type OverlayRollbackState = {
+export type OverlayRollbackState = {
   kind: 'overlay';
   previousDatasourceProperties: Record<string, Record<string, string>>;
+  appliedDatasourceProperties?: Record<string, Record<string, string>>;
+  previousDataConnections?: Record<string, Record<string, unknown> | null>;
+  appliedDataConnectionDigests?: Record<string, string>;
+  dataConnectionOwner?: string;
+  previousRequiredPolicies?: RequiredPolicySpec[] | null;
+  previousPolicyMap?: Record<string, RequiredPolicySpec | null>;
+  appliedRequiredPolicies?: Record<string, RequiredPolicySpec>;
+  addedPolicies?: string[];
 };
 
-type ComponentRollbackState = FunctionRollbackState | OverlayRollbackState;
+export type ComponentRollbackState = FunctionRollbackState | OverlayRollbackState;
+
+function snapshotConnectionRow(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    name: String(row.name),
+    datasource: row.datasource !== null && row.datasource !== undefined ? String(row.datasource) : null,
+    kind: String(row.kind),
+    config: structuredClone((row.config ?? {}) as Record<string, unknown>),
+    secret_ref: row.secret_ref !== null && row.secret_ref !== undefined ? String(row.secret_ref) : null,
+    classification: structuredClone((row.classification ?? {}) as Record<string, unknown>),
+    sync_mode: String(row.sync_mode),
+    watermark_column: row.watermark_column !== null && row.watermark_column !== undefined ? String(row.watermark_column) : null,
+    created_by: String(row.created_by),
+    created_at: new Date(String(row.created_at)).toISOString(),
+    updated_at: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+function dataConnectionRowDigest(row: Record<string, unknown>): string {
+  return digest({
+    datasource: row.datasource !== null && row.datasource !== undefined ? String(row.datasource) : null,
+    kind: String(row.kind),
+    config: (row.config ?? {}) as Record<string, unknown>,
+    secretRef: row.secret_ref !== null && row.secret_ref !== undefined ? String(row.secret_ref) : null,
+    classification: (row.classification ?? {}) as Record<string, unknown>,
+    syncMode: String(row.sync_mode),
+    watermarkColumn: row.watermark_column !== null && row.watermark_column !== undefined ? String(row.watermark_column) : null,
+  });
+}
+
+async function resolveReleaseProjectionFingerprint(
+  db: Database,
+  model: PublishedOntology,
+  client: Sql,
+): Promise<string> {
+  const row = (
+    await db.query<{ projection_fingerprint: string | null }>(
+      `SELECT projection_fingerprint FROM ${db.schema}.releases WHERE digest = $1`,
+      [model.release],
+      client,
+    )
+  ).rows[0];
+  return row?.projection_fingerprint ?? digest({ projection: model.projection, definition: model.digest });
+}
 
 function patchOntologyWithFunctions(
   baseDoc: OntologyDocument,
   manifest: FunctionPackageManifest,
-): { next: OntologyDocument; previousFunctions: Record<string, OntologyDocument['functionTypes'][number] | null> } {
+): {
+  next: OntologyDocument;
+  previousFunctions: Record<string, OntologyDocument['functionTypes'][number] | null>;
+  appliedFunctions: Record<string, string>;
+} {
   const next = structuredClone(baseDoc);
   const previousFunctions: Record<string, OntologyDocument['functionTypes'][number] | null> = {};
+  const appliedFunctions: Record<string, string> = {};
   for (const patch of manifest.functions) {
     const idx = next.functionTypes.findIndex(fn => fn.apiName === patch.apiName);
     const implementation = {
@@ -327,7 +392,7 @@ function patchOntologyWithFunctions(
     if (idx >= 0) {
       const existing = next.functionTypes[idx]!;
       previousFunctions[patch.apiName] = structuredClone(existing);
-      next.functionTypes[idx] = {
+      const updated = {
         ...existing,
         ...(patch.description !== undefined ? { description: patch.description } : {}),
         ...(patch.parameters !== undefined ? { parameters: patch.parameters } : {}),
@@ -337,6 +402,8 @@ function patchOntologyWithFunctions(
         version: patch.version,
         implementation,
       };
+      next.functionTypes[idx] = updated;
+      appliedFunctions[patch.apiName] = digest(updated);
     } else {
       if (!patch.description || !patch.parameters || !patch.returns) {
         throw new InvalidInput(
@@ -344,7 +411,7 @@ function patchOntologyWithFunctions(
         );
       }
       previousFunctions[patch.apiName] = null;
-      next.functionTypes.push({
+      const created = {
         apiName: patch.apiName,
         description: patch.description,
         version: patch.version,
@@ -353,16 +420,22 @@ function patchOntologyWithFunctions(
         ...(patch.source !== undefined ? { source: patch.source } : {}),
         ...(patch.edits !== undefined ? { edits: patch.edits } : {}),
         implementation,
-      });
+      };
+      next.functionTypes.push(created);
+      appliedFunctions[patch.apiName] = digest(created);
     }
   }
-  return { next, previousFunctions };
+  return { next, previousFunctions, appliedFunctions };
 }
 
 function patchOntologyWithOverlay(
   baseDoc: OntologyDocument,
   overlay: SolutionOverlay,
-): { next: OntologyDocument; previousDatasourceProperties: Record<string, Record<string, string>> } {
+): {
+  next: OntologyDocument;
+  previousDatasourceProperties: Record<string, Record<string, string>>;
+  appliedDatasourceProperties: Record<string, Record<string, string>>;
+} {
   if (Object.keys(overlay.pipelineInputOverrides).length > 0) {
     throw new InvalidInput(
       'Hot-apply overlay packages do not support pipelineInputOverrides; use SolutionInstaller.prepareUpgrade/activateUpgrade for pipeline topology changes',
@@ -370,31 +443,44 @@ function patchOntologyWithOverlay(
   }
   const next = structuredClone(baseDoc);
   const previousDatasourceProperties: Record<string, Record<string, string>> = {};
+  const appliedDatasourceProperties: Record<string, Record<string, string>> = {};
   for (const [datasourceName, fieldOverrides] of Object.entries(overlay.datasourcePropertyOverrides)) {
     const ds = next.dataSources?.find(item => item.apiName === datasourceName);
     if (!ds) {
       throw new InvalidInput(`Overlay references unknown datasource "${datasourceName}" in Ontology "${baseDoc.id}"`);
     }
     previousDatasourceProperties[datasourceName] = {};
+    appliedDatasourceProperties[datasourceName] = {};
     for (const [propName, pathExpr] of Object.entries(fieldOverrides)) {
       if (!(propName in ds.properties)) {
         throw new InvalidInput(`Overlay references unknown property "${propName}" on datasource "${datasourceName}"`);
       }
       previousDatasourceProperties[datasourceName]![propName] = ds.properties[propName]!;
       ds.properties[propName] = pathExpr;
+      appliedDatasourceProperties[datasourceName]![propName] = pathExpr;
     }
   }
-  return { next, previousDatasourceProperties };
+  return { next, previousDatasourceProperties, appliedDatasourceProperties };
 }
 
 function revertComponentOnDocument(
   currentDoc: OntologyDocument,
   state: ComponentRollbackState,
+  product: string,
 ): OntologyDocument {
   const next = structuredClone(currentDoc);
   if (state.kind === 'function') {
     for (const [apiName, prevFn] of Object.entries(state.previousFunctions)) {
       const idx = next.functionTypes.findIndex(fn => fn.apiName === apiName);
+      const expectedDigest = state.appliedFunctions?.[apiName];
+      if (expectedDigest !== undefined) {
+        if (idx < 0) {
+          throw new Conflict(`Cannot roll back function "${product}": function "${apiName}" was subsequently deleted`);
+        }
+        if (digest(next.functionTypes[idx]!) !== expectedDigest) {
+          throw new Conflict(`Cannot roll back function "${product}": function "${apiName}" was subsequently modified`);
+        }
+      }
       if (prevFn === null) {
         if (idx >= 0) next.functionTypes.splice(idx, 1);
       } else if (idx >= 0) {
@@ -408,11 +494,17 @@ function revertComponentOnDocument(
   for (const [datasourceName, prevProps] of Object.entries(state.previousDatasourceProperties)) {
     const ds = next.dataSources?.find(item => item.apiName === datasourceName);
     if (!ds) {
-      throw new Conflict(`Cannot roll back overlay: datasource "${datasourceName}" is no longer present`);
+      throw new Conflict(`Cannot roll back overlay "${product}": datasource "${datasourceName}" is no longer present`);
     }
     for (const [propName, prevPath] of Object.entries(prevProps)) {
       if (!(propName in ds.properties)) {
-        throw new Conflict(`Cannot roll back overlay: property "${propName}" on "${datasourceName}" is no longer present`);
+        throw new Conflict(`Cannot roll back overlay "${product}": property "${propName}" on "${datasourceName}" is no longer present`);
+      }
+      const expectedApplied = state.appliedDatasourceProperties?.[datasourceName]?.[propName];
+      if (expectedApplied !== undefined && ds.properties[propName] !== expectedApplied) {
+        throw new Conflict(
+          `Cannot roll back overlay "${product}": property "${datasourceName}.${propName}" was subsequently modified`,
+        );
       }
       ds.properties[propName] = prevPath;
     }
@@ -433,6 +525,7 @@ export interface ComponentApplyReceipt {
   projection: string;
   inPlace: true;
   idempotent?: boolean;
+  bundleDigest?: string;
   wasmSha256?: string;
   overlayDigest?: string;
 }
@@ -469,23 +562,88 @@ function mergeRollbackState(
 ): ComponentRollbackState {
   if (!existing || existing.kind !== fresh.kind) return fresh;
   if (existing.kind === 'function' && fresh.kind === 'function') {
+    const mergedApplied = {
+      ...(existing.appliedFunctions ?? {}),
+      ...(fresh.appliedFunctions ?? {}),
+    };
     return {
       kind: 'function',
       previousFunctions: {
         ...fresh.previousFunctions,
         ...existing.previousFunctions,
       },
+      ...(Object.keys(mergedApplied).length > 0 ? { appliedFunctions: mergedApplied } : {}),
     };
   }
   if (existing.kind === 'overlay' && fresh.kind === 'overlay') {
-    const merged: Record<string, Record<string, string>> = {};
+    const mergedPrevProps: Record<string, Record<string, string>> = {};
     for (const [ds, props] of Object.entries(fresh.previousDatasourceProperties)) {
-      merged[ds] = { ...props };
+      mergedPrevProps[ds] = { ...props };
     }
     for (const [ds, props] of Object.entries(existing.previousDatasourceProperties)) {
-      merged[ds] = { ...(merged[ds] ?? {}), ...props };
+      mergedPrevProps[ds] = { ...(mergedPrevProps[ds] ?? {}), ...props };
     }
-    return { kind: 'overlay', previousDatasourceProperties: merged };
+
+    const mergedAppliedProps: Record<string, Record<string, string>> = {};
+    for (const [ds, props] of Object.entries(existing.appliedDatasourceProperties ?? {})) {
+      mergedAppliedProps[ds] = { ...props };
+    }
+    for (const [ds, props] of Object.entries(fresh.appliedDatasourceProperties ?? {})) {
+      mergedAppliedProps[ds] = { ...(mergedAppliedProps[ds] ?? {}), ...props };
+    }
+
+    const mergedPrevConns: Record<string, Record<string, unknown> | null> = {
+      ...(fresh.previousDataConnections ?? {}),
+      ...(existing.previousDataConnections ?? {}),
+    };
+    const mergedAppliedConnDigests: Record<string, string> = {
+      ...(existing.appliedDataConnectionDigests ?? {}),
+      ...(fresh.appliedDataConnectionDigests ?? {}),
+    };
+
+    const hasPolicyState =
+      existing.previousRequiredPolicies !== undefined || fresh.previousRequiredPolicies !== undefined;
+    const mergedPrevPolicies =
+      existing.previousRequiredPolicies !== undefined
+        ? existing.previousRequiredPolicies
+        : fresh.previousRequiredPolicies;
+    const mergedPrevPolicyMap: Record<string, RequiredPolicySpec | null> = {
+      ...(fresh.previousPolicyMap ?? {}),
+      ...(existing.previousPolicyMap ?? {}),
+    };
+    const mergedAppliedPolicies: Record<string, RequiredPolicySpec> = {
+      ...(existing.appliedRequiredPolicies ?? {}),
+      ...(fresh.appliedRequiredPolicies ?? {}),
+    };
+    const mergedAddedPolicies = [
+      ...new Set([
+        ...(existing.addedPolicies ?? []),
+        ...(fresh.addedPolicies ?? []).filter(
+          p => !(p in (existing.previousPolicyMap ?? {})) || existing.previousPolicyMap?.[p] === null,
+        ),
+      ]),
+    ];
+
+    return {
+      kind: 'overlay',
+      previousDatasourceProperties: mergedPrevProps,
+      ...(Object.keys(mergedAppliedProps).length > 0 ? { appliedDatasourceProperties: mergedAppliedProps } : {}),
+      ...(Object.keys(mergedPrevConns).length > 0
+        ? {
+            previousDataConnections: mergedPrevConns,
+            appliedDataConnectionDigests: mergedAppliedConnDigests,
+            dataConnectionOwner: existing.dataConnectionOwner ?? fresh.dataConnectionOwner,
+          }
+        : {}),
+      ...(hasPolicyState
+        ? {
+            previousRequiredPolicies: mergedPrevPolicies,
+            previousPolicyMap: mergedPrevPolicyMap,
+            appliedRequiredPolicies: mergedAppliedPolicies,
+            addedPolicies: mergedAddedPolicies,
+          }
+        : {}),
+    };
   }
   return fresh;
 }
@@ -530,7 +688,7 @@ export class ComponentPackageApplier {
     access.require(manifest.ontology, 'manage_definition', manifest.ontology);
 
     // Validate ontology compatibility BEFORE mutating function_artifacts.
-    const { next: nextDoc, previousFunctions } = patchOntologyWithFunctions(active.document, manifest);
+    const { next: nextDoc, previousFunctions, appliedFunctions } = patchOntologyWithFunctions(active.document, manifest);
     const nextModel = new Ontology(nextDoc);
     if (!canReuseProjectionInPlace(active, nextModel)) {
       throw new Conflict(
@@ -571,7 +729,7 @@ export class ComponentPackageApplier {
       projection: prepared.projection,
       unchanged,
       manifest,
-      rollbackState: { kind: 'function', previousFunctions },
+      rollbackState: { kind: 'function', previousFunctions, appliedFunctions },
       wasmSha256: actualSha,
     };
   }
@@ -594,7 +752,11 @@ export class ComponentPackageApplier {
     if (manifest.overlay.dataConnections.length > 0 && !this.options.dataConnections) {
       throw new Conflict('Overlay declares dataConnections but pipeline DataConnectionOptions are not configured');
     }
-    const { next: nextDoc, previousDatasourceProperties } = patchOntologyWithOverlay(active.document, manifest.overlay);
+    const {
+      next: nextDoc,
+      previousDatasourceProperties,
+      appliedDatasourceProperties,
+    } = patchOntologyWithOverlay(active.document, manifest.overlay);
     const nextModel = new Ontology(nextDoc);
     if (!canReuseProjectionInPlace(active, nextModel)) {
       throw new Conflict(
@@ -620,7 +782,13 @@ export class ComponentPackageApplier {
       projection: prepared.projection,
       unchanged,
       manifest,
-      rollbackState: { kind: 'overlay', previousDatasourceProperties },
+      rollbackState: {
+        kind: 'overlay',
+        previousDatasourceProperties,
+        ...(Object.keys(appliedDatasourceProperties).length > 0
+          ? { appliedDatasourceProperties }
+          : {}),
+      },
       overlayDigest: digest(manifest.overlay),
     };
   }
@@ -633,75 +801,186 @@ export class ComponentPackageApplier {
     options?: { expectedBundleDigest?: string },
   ): Promise<ComponentApplyReceipt> {
     access.require(prepared.ontology, 'manage_definition', prepared.ontology);
-    const existing = (await listAppliedComponentPackages(this.db, prepared.ontology, {
-      kind: prepared.kind,
-      product: prepared.product,
-    }))[0];
-
-    // Idempotent reapply of the exact already-active package digest: preserve original rollback baseline!
-    if (existing && existing.packageDigest === prepared.packageDigest && prepared.unchanged) {
-      const active = await metadata.active(prepared.ontology);
-      return {
-        product: prepared.product,
-        kind: prepared.kind,
-        version: prepared.version,
-        packageDigest: prepared.packageDigest,
-        archiveDigest: prepared.archiveDigest ?? existing.archiveDigest,
-        ontology: prepared.ontology,
-        release: active.release,
-        previousRelease: existing.previousRelease ?? active.release,
-        definitionDigest: active.digest,
-        projection: active.projection,
-        inPlace: true,
-        idempotent: true,
-        ...(prepared.wasmSha256 ? { wasmSha256: prepared.wasmSha256 } : {}),
-        ...(prepared.overlayDigest ? { overlayDigest: prepared.overlayDigest } : {}),
-      };
-    }
-
     await initializeComponentPackages(this.db);
 
-    const existingRollback = existing ? extractStoredRollbackState(existing.manifest) : undefined;
-    const mergedRollback = mergeRollbackState(existingRollback, prepared.rollbackState);
-    const baselinePreviousRelease = existing?.previousRelease ?? prepared.previousRelease;
+    const requiredComponent: RequiredComponentBinding = prepared.kind === 'overlay'
+      ? {
+          kind: 'overlay',
+          product: prepared.product,
+          packageDigest: prepared.packageDigest,
+          overlayDigest: prepared.overlayDigest ?? digest((prepared.manifest as OverlayPackageManifest).overlay),
+        }
+      : {
+          kind: 'function',
+          product: prepared.product,
+          packageDigest: prepared.packageDigest,
+          wasmSha256: prepared.wasmSha256,
+          functionNames: (prepared.manifest as FunctionPackageManifest).functions.map(fn => fn.apiName),
+        };
 
-    // Activate ontology release AND commit any overlay dataConnections + component ledger atomically!
-    const published = await this.db.transaction(async client => {
-      const targetModel: PublishedOntology = prepared.unchanged
-        ? await metadata.active(prepared.ontology, client)
-        : await metadata.activate(prepared.preparedRelease, bindings, access, client, {
-            online: true,
-            expectedBundleDigest: options?.expectedBundleDigest,
-          });
+    // Activate ontology release, enforce CandidateBundle gate (even when prepared.unchanged === true),
+    // and commit overlay dataConnections + extraRequiredPolicies + component ledger atomically!
+    const txOutcome = await this.db.transaction(async client => {
+      const existingRow = (
+        await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.applied_component_packages
+           WHERE ontology = $1 AND kind = $2 AND product = $3
+           FOR UPDATE`,
+          [prepared.ontology, prepared.kind, prepared.product],
+          client,
+        )
+      ).rows[0];
+      const existing = existingRow ? mapAppliedComponentRow(existingRow) : undefined;
+
+      // Idempotent reapply of the exact already-active package digest: still enforce bundle gate if requested/configured,
+      // while preserving the original rollback baseline!
+      if (existing && existing.packageDigest === prepared.packageDigest && prepared.unchanged) {
+        const active = await metadata.active(prepared.ontology, client);
+        const projFp = await resolveReleaseProjectionFingerprint(this.db, active, client);
+        const verified = await requireBundleEvaluation(this.db, client, active, projFp, {
+          expectedBundleDigest: options?.expectedBundleDigest,
+          requiredComponent,
+        });
+        return {
+          idempotent: true as const,
+          published: active,
+          previousRelease: existing.previousRelease ?? active.release,
+          archiveDigest: prepared.archiveDigest ?? existing.archiveDigest,
+          bundleDigest: verified?.bundleDigest ?? (typeof existing.manifest._bundleDigest === 'string' ? existing.manifest._bundleDigest : undefined),
+        };
+      }
+
+      let targetModel: PublishedOntology;
+      let verifiedBundleDigest: string | undefined;
+      if (prepared.unchanged) {
+        targetModel = await metadata.active(prepared.ontology, client);
+        const projFp = await resolveReleaseProjectionFingerprint(this.db, targetModel, client);
+        const verified = await requireBundleEvaluation(this.db, client, targetModel, projFp, {
+          expectedBundleDigest: options?.expectedBundleDigest,
+          requiredComponent,
+        });
+        verifiedBundleDigest = verified?.bundleDigest;
+      } else {
+        targetModel = await metadata.activate(prepared.preparedRelease, bindings, access, client, {
+          online: true,
+          expectedBundleDigest: options?.expectedBundleDigest,
+          requiredComponent,
+        });
+        const receiptRow = (
+          await this.db.query<{ bundle_digest: string }>(
+            `SELECT bundle_digest FROM ${this.db.schema}.bundle_activation_receipts WHERE release = $1`,
+            [targetModel.release],
+            client,
+          )
+        ).rows[0];
+        verifiedBundleDigest = receiptRow?.bundle_digest;
+      }
+
+      let freshRollback: ComponentRollbackState = structuredClone(prepared.rollbackState);
 
       if (prepared.kind === 'overlay') {
         const overlayManifest = prepared.manifest as OverlayPackageManifest;
+        const overlayRollback = freshRollback as OverlayRollbackState;
         if (overlayManifest.overlay.dataConnections.length > 0) {
           if (!this.options.dataConnections) {
             throw new Conflict('Overlay declares dataConnections but pipeline DataConnectionOptions are not configured');
           }
+          const scopeOwner = access.principal.owner;
           const connections = new DataConnections(this.db, this.options.dataConnections);
+          const previousDataConnections: Record<string, Record<string, unknown> | null> = {};
+          const appliedDataConnectionDigests: Record<string, string> = {};
           for (const conn of overlayManifest.overlay.dataConnections) {
-            await connections.register(access, targetModel, conn, client);
+            const priorConnRow = (
+              await this.db.withOwner(access.actorOwner, () =>
+                this.db.query<Record<string, unknown>>(
+                  `SELECT * FROM ${this.db.schema}.data_connections
+                   WHERE owner = $1 AND ontology = $2 AND name = $3
+                   FOR UPDATE`,
+                  [scopeOwner, targetModel.document.id, conn.name],
+                  client,
+                ),
+              )
+            ).rows[0];
+            previousDataConnections[conn.name] = priorConnRow ? snapshotConnectionRow(priorConnRow) : null;
+            const registered = await connections.register(access, targetModel, conn, client);
+            const afterConnRow = (
+              await this.db.withOwner(access.actorOwner, () =>
+                this.db.query<Record<string, unknown>>(
+                  `SELECT * FROM ${this.db.schema}.data_connections WHERE id = $1`,
+                  [registered.id],
+                  client,
+                ),
+              )
+            ).rows[0]!;
+            appliedDataConnectionDigests[conn.name] = dataConnectionRowDigest(afterConnRow);
           }
+          overlayRollback.previousDataConnections = previousDataConnections;
+          overlayRollback.appliedDataConnectionDigests = appliedDataConnectionDigests;
+          overlayRollback.dataConnectionOwner = scopeOwner;
         }
         if (overlayManifest.overlay.extraRequiredPolicies.length > 0) {
           const bundles = new CandidateBundles(this.db);
+          const existingPolicyRow = (
+            await this.db.query<{ required_policies: unknown }>(
+              `SELECT required_policies FROM ${this.db.schema}.bundle_evaluation_policy
+               WHERE ontology = $1
+               FOR UPDATE`,
+              [targetModel.document.id],
+              client,
+            )
+          ).rows[0];
           const currentPolicies = await bundles.getPolicy(access, targetModel, client);
+          const currentByName = new Map(currentPolicies.map(p => [p.policy, p]));
+          const previousPolicyMap: Record<string, RequiredPolicySpec | null> = {};
+          const appliedRequiredPolicies: Record<string, RequiredPolicySpec> = {};
+          const addedPolicies: string[] = [];
+
           const merged = new Map<string, string | { policy: string; evaluatorKind: 'pipeline_diff' | 'agent_eval' | 'static_check' | 'human_signoff' }>();
           for (const p of currentPolicies) {
             merged.set(p.policy, p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy);
           }
           for (const extra of overlayManifest.overlay.extraRequiredPolicies) {
+            const prior = currentByName.get(extra.policy) ?? null;
+            previousPolicyMap[extra.policy] = prior ? { ...prior } : null;
+            if (!prior) addedPolicies.push(extra.policy);
+            const appliedSpec: RequiredPolicySpec = extra.evaluatorKind
+              ? { policy: extra.policy, evaluatorKind: extra.evaluatorKind }
+              : { policy: extra.policy };
+            appliedRequiredPolicies[extra.policy] = appliedSpec;
             merged.set(extra.policy, extra.evaluatorKind ? { policy: extra.policy, evaluatorKind: extra.evaluatorKind } : extra.policy);
           }
           await bundles.setPolicy(access, targetModel, { requiredPolicies: [...merged.values()] }, client);
+          overlayRollback.previousRequiredPolicies = existingPolicyRow ? currentPolicies : null;
+          overlayRollback.previousPolicyMap = previousPolicyMap;
+          overlayRollback.appliedRequiredPolicies = appliedRequiredPolicies;
+          overlayRollback.addedPolicies = addedPolicies;
         }
       }
 
-      const storedManifest = {
+      const existingRollback = existing ? extractStoredRollbackState(existing.manifest) : undefined;
+      const mergedRollback = mergeRollbackState(existingRollback, freshRollback);
+      const baselinePreviousRelease = existing?.previousRelease ?? prepared.previousRelease;
+
+      const priorHistory = Array.isArray(existing?.manifest._previousVersions)
+        ? (existing!.manifest._previousVersions as Record<string, unknown>[])
+        : [];
+      const nextHistory = existing
+        ? [
+            ...priorHistory.slice(-15),
+            {
+              version: existing.version,
+              packageDigest: existing.packageDigest,
+              archiveDigest: existing.archiveDigest,
+              activeRelease: existing.activeRelease,
+            },
+          ]
+        : [];
+
+      const storedManifest: Record<string, unknown> = {
         ...(prepared.manifest as unknown as Record<string, unknown>),
         _rollbackState: mergedRollback,
+        ...(verifiedBundleDigest ? { _bundleDigest: verifiedBundleDigest } : {}),
+        ...(nextHistory.length > 0 ? { _previousVersions: nextHistory } : {}),
       };
       await this.recordApplication(
         {
@@ -718,7 +997,13 @@ export class ComponentPackageApplier {
         },
         client,
       );
-      return targetModel;
+      return {
+        idempotent: false as const,
+        published: targetModel,
+        previousRelease: baselinePreviousRelease,
+        archiveDigest: prepared.archiveDigest,
+        bundleDigest: verifiedBundleDigest,
+      };
     });
 
     return {
@@ -726,13 +1011,15 @@ export class ComponentPackageApplier {
       kind: prepared.kind,
       version: prepared.version,
       packageDigest: prepared.packageDigest,
-      archiveDigest: prepared.archiveDigest,
+      archiveDigest: txOutcome.archiveDigest,
       ontology: prepared.ontology,
-      release: published.release,
-      previousRelease: baselinePreviousRelease,
-      definitionDigest: published.digest,
-      projection: published.projection,
+      release: txOutcome.published.release,
+      previousRelease: txOutcome.previousRelease,
+      definitionDigest: txOutcome.published.digest,
+      projection: txOutcome.published.projection,
       inPlace: true,
+      ...(txOutcome.idempotent ? { idempotent: true } : {}),
+      ...(txOutcome.bundleDigest ? { bundleDigest: txOutcome.bundleDigest } : {}),
       ...(prepared.wasmSha256 ? { wasmSha256: prepared.wasmSha256 } : {}),
       ...(prepared.overlayDigest ? { overlayDigest: prepared.overlayDigest } : {}),
     };
@@ -778,47 +1065,191 @@ export class ComponentPackageApplier {
     input: { ontology: string; kind: 'function' | 'overlay'; product: string; expectedBundleDigest?: string },
   ): Promise<ComponentApplyReceipt> {
     access.require(input.ontology, 'manage_definition', input.ontology);
-    const existing = (await listAppliedComponentPackages(this.db, input.ontology, {
-      kind: input.kind,
-      product: input.product,
-    }))[0];
-    if (!existing) {
+    const reg = (
+      await this.db.query<{ reg: string | null }>(
+        `SELECT to_regclass($1) AS reg`,
+        [`${this.db.schema}.applied_component_packages`],
+      )
+    ).rows[0]?.reg;
+    if (!reg) {
       throw new NotFound(`No applied ${input.kind} component "${input.product}" found for Ontology "${input.ontology}"`);
     }
-    const current = await metadata.active(input.ontology);
-    const rollbackState = extractStoredRollbackState(existing.manifest);
 
-    let rolledBack: PublishedOntology;
-    if (rollbackState) {
-      // Apply ONLY this component's inverse patch onto the current active document so intervening
-      // components remain completely intact!
-      const revertedDoc = revertComponentOnDocument(current.document, rollbackState);
-      const revertedModel = new Ontology(revertedDoc);
-      if (!canReuseProjectionInPlace(current, revertedModel)) {
-        throw new Conflict(`Online rollback of ${input.kind} "${input.product}" is not in-place compatible`);
+    return this.db.transaction(async client => {
+      const existingRow = (
+        await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.applied_component_packages
+           WHERE ontology = $1 AND kind = $2 AND product = $3
+           FOR UPDATE`,
+          [input.ontology, input.kind, input.product],
+          client,
+        )
+      ).rows[0];
+      if (!existingRow) {
+        throw new NotFound(`No applied ${input.kind} component "${input.product}" found for Ontology "${input.ontology}"`);
       }
-      if (revertedModel.digest === current.digest) {
-        rolledBack = current;
+      const existing = mapAppliedComponentRow(existingRow);
+      const current = await metadata.active(input.ontology, client);
+      const rollbackState = extractStoredRollbackState(existing.manifest);
+
+      let rolledBack: PublishedOntology;
+      if (rollbackState) {
+        if (rollbackState.kind === 'overlay') {
+          if (rollbackState.previousDataConnections) {
+            const connOwner = rollbackState.dataConnectionOwner ?? access.principal.owner;
+            await this.db.withOwner(access.actorOwner, async () => {
+              for (const [connName, prevConn] of Object.entries(rollbackState.previousDataConnections!)) {
+                const currentConnRow = (
+                  await this.db.query<Record<string, unknown>>(
+                    `SELECT * FROM ${this.db.schema}.data_connections
+                     WHERE owner = $1 AND ontology = $2 AND name = $3
+                     FOR UPDATE`,
+                    [connOwner, input.ontology, connName],
+                    client,
+                  )
+                ).rows[0];
+                const expectedConnDigest = rollbackState.appliedDataConnectionDigests?.[connName];
+                if (expectedConnDigest !== undefined) {
+                  if (!currentConnRow) {
+                    throw new Conflict(
+                      `DataConnection "${connName}" was deleted after overlay "${input.product}" was applied`,
+                    );
+                  }
+                  if (dataConnectionRowDigest(currentConnRow) !== expectedConnDigest) {
+                    throw new Conflict(
+                      `DataConnection "${connName}" was modified after overlay "${input.product}" was applied`,
+                    );
+                  }
+                }
+                if (prevConn === null) {
+                  await this.db.query(
+                    `DELETE FROM ${this.db.schema}.data_connections
+                     WHERE owner = $1 AND ontology = $2 AND name = $3`,
+                    [connOwner, input.ontology, connName],
+                    client,
+                  );
+                } else {
+                  await this.db.query(
+                    `INSERT INTO ${this.db.schema}.data_connections
+                      (id, owner, ontology, name, datasource, kind, config, secret_ref, classification, sync_mode, watermark_column, created_by, created_at, updated_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                     ON CONFLICT (owner, ontology, name) DO UPDATE SET
+                       datasource = excluded.datasource,
+                       kind = excluded.kind,
+                       config = excluded.config,
+                       secret_ref = excluded.secret_ref,
+                       classification = excluded.classification,
+                       sync_mode = excluded.sync_mode,
+                       watermark_column = excluded.watermark_column,
+                       created_by = excluded.created_by,
+                       created_at = excluded.created_at,
+                       updated_at = excluded.updated_at`,
+                    [
+                      String(prevConn.id),
+                      String(prevConn.owner),
+                      String(prevConn.ontology),
+                      String(prevConn.name),
+                      prevConn.datasource ?? null,
+                      String(prevConn.kind),
+                      JSON.stringify(prevConn.config ?? {}),
+                      prevConn.secret_ref ?? null,
+                      JSON.stringify(prevConn.classification ?? {}),
+                      String(prevConn.sync_mode),
+                      prevConn.watermark_column ?? null,
+                      String(prevConn.created_by),
+                      String(prevConn.created_at),
+                      String(prevConn.updated_at),
+                    ],
+                    client,
+                  );
+                }
+              }
+            });
+          }
+
+          if (rollbackState.previousRequiredPolicies !== undefined) {
+            await this.db.query(
+              `SELECT required_policies FROM ${this.db.schema}.bundle_evaluation_policy
+               WHERE ontology = $1
+               FOR UPDATE`,
+              [input.ontology],
+              client,
+            );
+            const bundles = new CandidateBundles(this.db);
+            const currentPolicies = await bundles.getPolicy(access, current, client);
+            const currentByName = new Map<string, RequiredPolicySpec>(currentPolicies.map(p => [p.policy, p]));
+
+            for (const [polName, appliedSpec] of Object.entries(rollbackState.appliedRequiredPolicies ?? {})) {
+              const currentSpec = currentByName.get(polName);
+              if (!currentSpec || digest(currentSpec) !== digest(appliedSpec)) {
+                throw new Conflict(
+                  `Cannot roll back overlay "${input.product}": required policy "${polName}" was subsequently modified`,
+                );
+              }
+            }
+
+            if (rollbackState.previousPolicyMap) {
+              for (const [polName, prevSpec] of Object.entries(rollbackState.previousPolicyMap)) {
+                if (prevSpec === null) currentByName.delete(polName);
+                else currentByName.set(polName, prevSpec);
+              }
+              const restored = [...currentByName.values()].map(p =>
+                p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy,
+              );
+              if (rollbackState.previousRequiredPolicies === null && restored.length === 0) {
+                await this.db.query(
+                  `DELETE FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology = $1`,
+                  [input.ontology],
+                  client,
+                );
+              } else {
+                await bundles.setPolicy(access, current, { requiredPolicies: restored }, client);
+              }
+            } else if (rollbackState.previousRequiredPolicies === null) {
+              await this.db.query(
+                `DELETE FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology = $1`,
+                [input.ontology],
+                client,
+              );
+            } else {
+              const restored = rollbackState.previousRequiredPolicies.map(p =>
+                p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy,
+              );
+              await bundles.setPolicy(access, current, { requiredPolicies: restored }, client);
+            }
+          }
+        }
+
+        // Apply ONLY this component's inverse patch onto the current active document so intervening
+        // components remain completely intact, while failing closed on overlapping modifications!
+        const revertedDoc = revertComponentOnDocument(current.document, rollbackState, input.product);
+        const revertedModel = new Ontology(revertedDoc);
+        if (!canReuseProjectionInPlace(current, revertedModel)) {
+          throw new Conflict(`Online rollback of ${input.kind} "${input.product}" is not in-place compatible`);
+        }
+        if (revertedModel.digest === current.digest) {
+          const projFp = await resolveReleaseProjectionFingerprint(this.db, current, client);
+          await requireBundleEvaluation(this.db, client, current, projFp, input.expectedBundleDigest);
+          rolledBack = current;
+        } else {
+          const prepared = await metadata.prepare(revertedDoc, bindings, access, undefined, undefined, { client }, client);
+          rolledBack = await metadata.activate(prepared.release, bindings, access, client, {
+            online: true,
+            expectedBundleDigest: input.expectedBundleDigest,
+          });
+        }
+      } else if (existing.previousRelease && current.release === existing.activeRelease) {
+        // Legacy fallback only when no intervening releases have occurred.
+        rolledBack =
+          current.release === existing.previousRelease
+            ? current
+            : await metadata.rollback(existing.previousRelease, bindings, access, { online: true, client });
       } else {
-        const prepared = await metadata.prepare(revertedDoc, bindings, access);
-        rolledBack = await metadata.activate(prepared.release, bindings, access, undefined, {
-          online: true,
-          expectedBundleDigest: input.expectedBundleDigest,
-        });
+        throw new Conflict(
+          `Cannot safely roll back ${input.kind} "${input.product}": missing component rollback snapshot and intervening releases exist`,
+        );
       }
-    } else if (existing.previousRelease && current.release === existing.activeRelease) {
-      // Legacy fallback only when no intervening releases have occurred.
-      rolledBack =
-        current.release === existing.previousRelease
-          ? current
-          : await metadata.rollback(existing.previousRelease, bindings, access, { online: true });
-    } else {
-      throw new Conflict(
-        `Cannot safely roll back ${input.kind} "${input.product}": missing component rollback snapshot and intervening releases exist`,
-      );
-    }
 
-    await this.db.transaction(async client => {
       await this.db.query(
         `DELETE FROM ${this.db.schema}.applied_component_packages WHERE ontology=$1 AND kind=$2 AND product=$3`,
         [input.ontology, input.kind, input.product],
@@ -841,21 +1272,21 @@ export class ComponentPackageApplier {
         ],
         client,
       );
-    });
 
-    return {
-      product: input.product,
-      kind: input.kind,
-      version: existing.version,
-      packageDigest: existing.packageDigest,
-      archiveDigest: existing.archiveDigest,
-      ontology: input.ontology,
-      release: rolledBack.release,
-      previousRelease: current.release,
-      definitionDigest: rolledBack.digest,
-      projection: rolledBack.projection,
-      inPlace: true,
-    };
+      return {
+        product: input.product,
+        kind: input.kind,
+        version: existing.version,
+        packageDigest: existing.packageDigest,
+        archiveDigest: existing.archiveDigest,
+        ontology: input.ontology,
+        release: rolledBack.release,
+        previousRelease: current.release,
+        definitionDigest: rolledBack.digest,
+        projection: rolledBack.projection,
+        inPlace: true,
+      };
+    });
   }
 
   private async recordApplication(

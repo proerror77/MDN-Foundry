@@ -170,7 +170,9 @@ export class ExternalOperations {
     const { provider, resilience, signal, inheritedPermit } = this.resolveResilience(options);
     // Admit bulkhead concurrency & circuit breaker BEFORE persisting `dispatched` state so a rejected call never orphans an operation.
     const permit = provider && !inheritedPermit && resilience.hasPolicy(provider)
-      ? resilience.acquire(provider, { owner, operation: options?.operation ?? 'external_operation.run' })
+      ? (resilience.isDistributed
+          ? await resilience.acquireAsync(provider, { owner, operation: options?.operation ?? 'external_operation.run' })
+          : resilience.acquire(provider, { owner, operation: options?.operation ?? 'external_operation.run' }))
       : undefined;
     try {
       if (provider && !inheritedPermit && this.budgets) {
@@ -219,7 +221,11 @@ export class ExternalOperations {
         );
       }
     } finally {
-      permit?.release();
+      if (permit?.releaseAsync) {
+        await permit.releaseAsync();
+      } else {
+        permit?.release();
+      }
     }
   }
   /** Claim an external operation in the same transaction that makes it dispatchable. */
