@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::parquet::arrow::ArrowWriter;
@@ -24,7 +24,8 @@ use crate::store::{
   Snapshot, TypeStore,
 };
 use crate::types::{
-  checkpoint_edge_schema, checkpoint_object_schema, edge_schema, internal, invalid, object_schema, partitions, quote,
+  checkpoint_edge_schema, checkpoint_object_schema, edge_schema, internal, invalid, legacy_checkpoint_object_schema,
+  object_schema, partitions, quote,
   Failure, LoadRequest, ProcessLogDef, TypeDef,
 };
 
@@ -265,12 +266,44 @@ async fn read_and_partition_parquet(
   ctx: &SessionContext,
   file: &Path,
   ckpt_schema: &SchemaRef,
+  legacy_ckpt_schema: Option<&SchemaRef>,
   inner_schema: &SchemaRef,
   bytes: &mut usize,
   budget: Option<usize>,
 ) -> Result<Option<HashMap<String, (Vec<RecordBatch>, usize, usize)>>, Failure> {
+  let same = |found: &Schema, expected: &SchemaRef| {
+    found.fields().len() == expected.fields().len()
+      && found
+        .fields()
+        .iter()
+        .zip(expected.fields().iter())
+        .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
+  };
+
+  // Inspect physical Parquet footer schema via default read first (comparing field names only, since DataFusion 56
+  // maps string columns to Utf8View without `.schema(...)`), then stream using the exact matching Arrow schema.
+  let footer_df = match ctx.read_parquet(file.to_string_lossy().as_ref(), ParquetReadOptions::default()).await {
+    Ok(df) => df,
+    Err(_) => return Ok(None),
+  };
+  let found_names: Vec<String> = footer_df.schema().fields().iter().map(|f| f.name().clone()).collect();
+  let full_names: Vec<String> = ckpt_schema.fields().iter().map(|f| f.name().clone()).collect();
+  let is_legacy = if found_names == full_names {
+    false
+  } else if let Some(leg) = legacy_ckpt_schema {
+    let leg_names: Vec<String> = leg.fields().iter().map(|f| f.name().clone()).collect();
+    if found_names == leg_names {
+      true
+    } else {
+      return Ok(None);
+    }
+  } else {
+    return Ok(None);
+  };
+
+  let read_schema = if is_legacy { legacy_ckpt_schema.unwrap() } else { ckpt_schema };
   let df = match ctx
-    .read_parquet(file.to_string_lossy().as_ref(), ParquetReadOptions::default().schema(ckpt_schema.as_ref()))
+    .read_parquet(file.to_string_lossy().as_ref(), ParquetReadOptions::default().schema(read_schema.as_ref()))
     .await
   {
     Ok(df) => df,
@@ -280,14 +313,6 @@ async fn read_and_partition_parquet(
     Ok(s) => s,
     Err(_) => return Ok(None),
   };
-  let same = |found: &Schema| {
-    found.fields().len() == ckpt_schema.fields().len()
-      && found
-        .fields()
-        .iter()
-        .zip(ckpt_schema.fields().iter())
-        .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
-  };
 
   let mut by_owner: HashMap<String, (Vec<RecordBatch>, usize, usize)> = HashMap::new();
   loop {
@@ -296,10 +321,20 @@ async fn read_and_partition_parquet(
       Ok(None) => break,
       Err(_) => return Ok(None),
     };
-    if !same(&batch.schema()) {
+    if !same(&batch.schema(), read_schema) {
       return Ok(None);
     }
-    let batch = RecordBatch::try_new(ckpt_schema.clone(), batch.columns().to_vec()).map_err(internal)?;
+    let cols = if is_legacy {
+      let n = batch.num_rows();
+      let mut extended = Vec::with_capacity(batch.num_columns() + 2);
+      extended.extend(batch.columns().iter().cloned());
+      extended.push(Arc::new(Int64Array::new_null(n)));
+      extended.push(Arc::new(StringArray::new_null(n)));
+      extended
+    } else {
+      batch.columns().to_vec()
+    };
+    let batch = RecordBatch::try_new(ckpt_schema.clone(), cols).map_err(internal)?;
     let n = batch.num_rows();
     if n == 0 { continue; }
     let owner_col = batch.column(0).as_ref();
@@ -350,10 +385,18 @@ pub async fn restore_from_dir_with_budget(
 
   for (i, def) in request.types.iter().enumerate() {
     let ckpt_schema = checkpoint_object_schema(def);
+    let legacy_schema = legacy_checkpoint_object_schema(def);
     let table_schema = object_schema(def);
-    let Some(partitioned) =
-      read_and_partition_parquet(&ctx, &dir.join(format!("t{i}.parquet")), &ckpt_schema, &table_schema, &mut bytes, budget)
-        .await?
+    let Some(partitioned) = read_and_partition_parquet(
+      &ctx,
+      &dir.join(format!("t{i}.parquet")),
+      &ckpt_schema,
+      Some(&legacy_schema),
+      &table_schema,
+      &mut bytes,
+      budget,
+    )
+    .await?
     else {
       return Ok(None);
     };
@@ -389,7 +432,7 @@ pub async fn restore_from_dir_with_budget(
   let e_schema = edge_schema();
   for (i, link) in request.links.iter().enumerate() {
     let Some(partitioned) =
-      read_and_partition_parquet(&ctx, &dir.join(format!("l{i}.parquet")), &ckpt_edge_schema, &e_schema, &mut bytes, budget)
+      read_and_partition_parquet(&ctx, &dir.join(format!("l{i}.parquet")), &ckpt_edge_schema, None, &e_schema, &mut bytes, budget)
         .await?
     else {
       return Ok(None);
@@ -508,8 +551,10 @@ pub async fn restore(pool: &Arc<PgPool>, request: &LoadRequest) -> Result<Option
 /// Writes a checkpoint of a version unless the last one already holds it.
 pub async fn checkpoint(state: &AppState, snapshot: &Arc<Snapshot>) -> Result<Value, Failure> {
   let mut last = state.checkpointed.lock().await;
-  if let Some((version, written)) = last.as_ref() {
-    if Arc::ptr_eq(version, snapshot) { return Ok(written.clone()); }
+  if let Some((version, written)) = last.as_ref()
+    && Arc::ptr_eq(version, snapshot)
+  {
+    return Ok(written.clone());
   }
   let written = write_checkpoint(&state.pool, snapshot).await?;
   *last = Some((snapshot.clone(), written.clone()));

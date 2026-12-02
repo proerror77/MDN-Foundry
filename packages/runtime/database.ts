@@ -70,6 +70,7 @@ const MAX_WATERMARK_ENTRIES = 4096;
 const REPLICA_IDENTITY_TTL_MS = 60_000;
 const GLOBAL_WATERMARK_KEY = '\0global';
 const WRITE_STATEMENT = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|COPY)\b/i;
+const COMMIT_MUTATION_TABLE = /\b(?:edit_history|link_history|change_commits|objects|links|source_values|object_edits)\b/i;
 const SECURITY_MUTATION_TABLE = /\b(?:resource_grants|property_security|object_policies|security_memberships|ontology_resource_projects|accounts|organizations|organization_members|security_epoch)\b/i;
 const REPEATABLE_READ_STATEMENT = /\bSET\s+TRANSACTION\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\b/i;
 const TRANSACTION_END_OR_DYNAMIC = /\b(?:COMMIT|BEGIN|ABORT|START\s+TRANSACTION|PREPARE\s+TRANSACTION|CALL)\b|\bROLLBACK\b(?!\s+(?:WORK\s+|TRANSACTION\s+)?TO\b)|\bDO\s+(?:LANGUAGE\s+\S+\s+)?(?:\$|')|\bISOLATION\s+LEVEL\s+READ\s+(?:COMMITTED|UNCOMMITTED)\b/i;
@@ -124,15 +125,34 @@ export class Database {
   private readonly objectScopes = new WeakMap<Sql, ObjectScope>();
   private readonly objectAccess = new AsyncLocalStorage<true>();
   private readonly objectLockReportMs = Number(process.env.EIGOS_OBJECT_LOCK_REPORT_MS ?? 0);
+  private readonly connectionString: string;
+  private readonly rawSchema: string;
   private storageIdentityId?: string;
   private storageIdentityPending?: Promise<string>;
+  private primaryFreshnessNext?: Promise<{ id: string; position: string }>;
+  private primaryFreshnessInFlight?: Promise<{ id: string; position: string }>;
+  private primaryLsnNext?: Promise<string | undefined>;
+  private primaryLsnInFlight?: Promise<string | undefined>;
   private readonly verifiedReplicaClients = new WeakMap<PoolClient, { id: string; verifiedAt: number }>();
   private readonly writeWatermarks = new Map<string, { position: string | null; expiresAt: number }>();
+  private readonly transactionCommitMutated = new WeakSet<Sql>();
+  private commitWatermarkWriteSeq = 0;
+  private syncedCommitWriteSeq = -1;
+  private readonly commitWatermarks = new Map<string, number>();
+  private readonly seededCommitScopes = new Set<string>();
+  private commitListener?: pg.Client;
+  private commitListenerReady = false;
+  private commitListenerConnecting?: Promise<boolean>;
+  private commitListenerSyncNext?: Promise<boolean>;
+  private commitListenerSyncInFlight?: Promise<boolean>;
+  private closed = false;
   constructor(connectionString: string, schema = 'eigos', readonly runtimeId = implementationDigest(),
     queryConnectionString?: string, readonly ownerIsolation = process.env.EIGOS_ENFORCE_OWNER_RLS === 'true',
     readonly sandboxEnabled = developmentSandboxEnabled(),
     readonly readReplicaConsistency: ReadReplicaConsistency = defaultReadReplicaConsistency()) {
     if (!/^eigos(?:_[a-z0-9]+)*$/.test(schema)) throw new Error('Invalid schema');
+    this.connectionString = connectionString;
+    this.rawSchema = schema;
     this.schema = `"${schema}"`;
     // Each process sizes its own pool (runtime budget 06.3): EIGOS_DB_POOL_MAX, 8 by default.
     // Session lock_timeout matches the 2s write-transaction budget so transaction() needs no extra SET LOCAL RTT.
@@ -155,9 +175,12 @@ export class Database {
     }
     if (this.objectScopes.has(client) && !this.objectAccess.getStore() && ontologyData.test(text))
       this.requireExclusive(client, 'unlocked Ontology data statement');
-    const isWrite = Boolean(this.queryPool) && WRITE_STATEMENT.test(text);
-    if (isWrite && client !== this.pool && client !== this.queryPool) {
-      this.transactionMutated.add(client);
+    const rawWrite = WRITE_STATEMENT.test(text);
+    const isWrite = Boolean(this.queryPool) && rawWrite;
+    const isCommitMutation = rawWrite && COMMIT_MUTATION_TABLE.test(text);
+    if (client !== this.pool && client !== this.queryPool) {
+      if (isWrite) this.transactionMutated.add(client);
+      if (isCommitMutation) this.transactionCommitMutated.add(client);
     }
     const txSecurity = client !== this.pool && client !== this.queryPool ? this.transactionSecurity.get(client) : undefined;
     const endsOrDynamicTx = Boolean(txSecurity && TRANSACTION_END_OR_DYNAMIC.test(text));
@@ -178,6 +201,9 @@ export class Database {
       }
       if (isWrite && client === this.pool) {
         this.recordWriteWatermark(null, this.ownerIsolation ? this.ownerContext.getStore() : undefined);
+      }
+      if (isCommitMutation && client === this.pool) {
+        this.commitWatermarkWriteSeq++;
       }
       return result;
     }
@@ -411,18 +437,204 @@ export class Database {
     }
     return this.storageIdentityPending;
   }
-  private async getPrimaryFreshness(): Promise<{ id: string; position: string }> {
-    if (this.storageIdentityId) {
-      const row = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0];
-      if (!row?.position) throw new Error('Storage identity is unavailable');
-      return { id: this.storageIdentityId, position: row.position };
+  private getPrimaryFreshness(): Promise<{ id: string; position: string }> {
+    if (!this.primaryFreshnessNext) {
+      this.primaryFreshnessNext = (async () => {
+        await Promise.resolve();
+        this.primaryFreshnessNext = undefined;
+        if (this.primaryFreshnessInFlight) {
+          await this.primaryFreshnessInFlight.catch(() => {});
+        }
+        const active = (async () => {
+          if (this.storageIdentityId) {
+            const row = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0];
+            if (!row?.position) throw new Error('Storage identity is unavailable');
+            return { id: this.storageIdentityId, position: row.position };
+          }
+          const row = (await this.queryPrimaryMetadata<{ id: string; position: string }>(
+            `SELECT id::text AS id, pg_current_wal_lsn()::text AS position FROM ${this.schema}.storage_identity WHERE singleton=true`,
+          )).rows[0];
+          if (!row?.id || !row?.position) throw new Error('Storage identity is unavailable');
+          this.storageIdentityId = row.id;
+          return row;
+        })().finally(() => {
+          if (this.primaryFreshnessInFlight === active) {
+            this.primaryFreshnessInFlight = undefined;
+          }
+        });
+        this.primaryFreshnessInFlight = active;
+        return active;
+      })();
     }
-    const row = (await this.queryPrimaryMetadata<{ id: string; position: string }>(
-      `SELECT id::text AS id, pg_current_wal_lsn()::text AS position FROM ${this.schema}.storage_identity WHERE singleton=true`,
-    )).rows[0];
-    if (!row?.id || !row?.position) throw new Error('Storage identity is unavailable');
-    this.storageIdentityId = row.id;
-    return row;
+    return this.primaryFreshnessNext;
+  }
+  private probePrimaryLsn(): Promise<string | undefined> {
+    if (this.primaryFreshnessNext) {
+      return this.primaryFreshnessNext.then(r => r.position);
+    }
+    if (!this.primaryLsnNext) {
+      this.primaryLsnNext = (async () => {
+        await Promise.resolve();
+        this.primaryLsnNext = undefined;
+        if (this.primaryFreshnessInFlight) {
+          await this.primaryFreshnessInFlight.catch(() => {});
+        }
+        if (this.primaryLsnInFlight) {
+          await this.primaryLsnInFlight.catch(() => {});
+        }
+        const active = this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')
+          .then(res => res.rows[0]?.position)
+          .finally(() => {
+            if (this.primaryLsnInFlight === active) {
+              this.primaryLsnInFlight = undefined;
+            }
+          });
+        this.primaryLsnInFlight = active;
+        return active;
+      })();
+    }
+    return this.primaryLsnNext;
+  }
+  private ensureCommitListener(): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    if (this.commitListenerReady && this.commitListener) return Promise.resolve(true);
+    if (this.commitListenerConnecting) return this.commitListenerConnecting;
+    this.commitListenerConnecting = (async () => {
+      const client = new pg.Client({ connectionString: this.connectionString, connectionTimeoutMillis: 2000 });
+      const dropListener = () => {
+        if (this.commitListener === client) {
+          this.commitListener = undefined;
+          this.commitListenerReady = false;
+          this.seededCommitScopes.clear();
+        }
+      };
+      client.on('error', dropListener);
+      client.on('end', dropListener);
+      client.on('notification', msg => {
+        if (msg.channel !== 'eigos_change_commits' || !msg.payload) return;
+        try {
+          const parsed = JSON.parse(msg.payload) as { schema?: string; owner?: string; commit?: number | string };
+          if (parsed.schema === this.rawSchema && typeof parsed.owner === 'string') {
+            const seq = Number(parsed.commit);
+            if (Number.isFinite(seq)) {
+              const prev = this.commitWatermarks.get(parsed.owner) ?? 0;
+              if (seq > prev) this.commitWatermarks.set(parsed.owner, seq);
+            }
+          }
+        } catch {
+          // Ignore malformed external NOTIFY payloads.
+        }
+      });
+      try {
+        await client.connect();
+        (client as unknown as { connection?: { stream?: { unref?: () => void } } }).connection?.stream?.unref?.();
+        if (this.closed) {
+          await client.end().catch(() => {});
+          return false;
+        }
+        await client.query('LISTEN eigos_change_commits');
+        const rel = `${this.schema}.change_commits`;
+        const trig = (await client.query<{ active: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM pg_catalog.pg_trigger
+             WHERE tgrelid = pg_catalog.to_regclass($1)
+               AND tgname = 'eigos_notify_change_commit'
+               AND NOT tgisinternal
+           ) AS active`,
+          [rel],
+        )).rows[0];
+        if (!trig?.active || this.closed) {
+          await client.end().catch(() => {});
+          return false;
+        }
+        this.commitListener = client;
+        this.commitListenerReady = true;
+        return true;
+      } catch {
+        await client.end().catch(() => {});
+        return false;
+      } finally {
+        this.commitListenerConnecting = undefined;
+      }
+    })();
+    return this.commitListenerConnecting;
+  }
+  /**
+   * Returns each requested scope's latest `change_commits.commit_seq` with 0 PostgreSQL round-trips whenever the
+   * `eigos_change_commits` listener is live, seeded for `scopes`, and synchronized with local writes.
+   */
+  private syncCommitListener(): Promise<boolean> {
+    if (!this.commitListenerReady || !this.commitListener || this.closed) return Promise.resolve(false);
+    if (!this.commitListenerSyncNext) {
+      this.commitListenerSyncNext = (async () => {
+        await Promise.resolve();
+        this.commitListenerSyncNext = undefined;
+        if (this.commitListenerSyncInFlight) {
+          await this.commitListenerSyncInFlight.catch(() => {});
+        }
+        const client = this.commitListener;
+        if (!this.commitListenerReady || !client || this.closed) return false;
+        const active = client
+          .query('SELECT 1')
+          .then(() => true)
+          .catch(() => {
+            if (this.commitListener === client) {
+              this.commitListener = undefined;
+              this.commitListenerReady = false;
+              this.seededCommitScopes.clear();
+            }
+            return false;
+          })
+          .finally(() => {
+            if (this.commitListenerSyncInFlight === active) {
+              this.commitListenerSyncInFlight = undefined;
+            }
+          });
+        this.commitListenerSyncInFlight = active;
+        return active;
+      })();
+    }
+    return this.commitListenerSyncNext;
+  }
+  async getCommitWatermarks(scopes: readonly string[]): Promise<Record<string, number>> {
+    if (!scopes.length) return {};
+    const live = await this.ensureCommitListener();
+    if (live && this.syncedCommitWriteSeq === this.commitWatermarkWriteSeq && scopes.every(s => this.seededCommitScopes.has(s))) {
+      if (await this.syncCommitListener()) {
+        const cached: Record<string, number> = {};
+        for (const s of scopes) cached[s] = this.commitWatermarks.get(s) ?? 0;
+        return cached;
+      }
+    }
+    const writeSeqBefore = this.commitWatermarkWriteSeq;
+    const fresh: Record<string, number> = {};
+    if (scopes.length === 1) {
+      const { rows: [row] } = await this.query<{ commit: string }>(
+        `SELECT coalesce(max(commit_seq),0)::text AS commit FROM ${this.schema}.change_commits WHERE owner=$1`,
+        [scopes[0]],
+      );
+      fresh[scopes[0]!] = Number(row?.commit ?? 0);
+    } else {
+      const { rows } = await this.query<{ owner: string; commit: string }>(
+        `SELECT owner, max(commit_seq)::text AS commit FROM ${this.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner`,
+        [scopes],
+      );
+      for (const r of rows) fresh[r.owner] = Number(r.commit);
+    }
+    if (live) {
+      for (const s of scopes) {
+        const val = Math.max(this.commitWatermarks.get(s) ?? 0, fresh[s] ?? 0);
+        this.commitWatermarks.set(s, val);
+        fresh[s] = val;
+      }
+      if (this.commitWatermarkWriteSeq === writeSeqBefore) {
+        for (const s of scopes) this.seededCommitScopes.add(s);
+        this.syncedCommitWriteSeq = writeSeqBefore;
+      }
+    }
+    const out: Record<string, number> = {};
+    for (const s of scopes) out[s] = fresh[s] ?? 0;
+    return out;
   }
   /** Snapshot-invariant state for an open managed transaction, or undefined for pools/unmanaged clients. */
   transactionSecuritySnapshot(client?: Sql): { id: number; repeatableRead: boolean; securityVersion: number } | undefined {
@@ -456,6 +668,9 @@ export class Database {
       } else {
         await this.query('COMMIT', [], client);
       }
+      if (this.transactionCommitMutated.has(client)) {
+        this.commitWatermarkWriteSeq++;
+      }
       return result;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
@@ -468,6 +683,7 @@ export class Database {
       }
       this.transactionSecurity.delete(client);
       this.transactionMutated.delete(client);
+      this.transactionCommitMutated.delete(client);
       this.transactionTouchedOwners.delete(client);
       this.transactionOwners.delete(client);
       client.release();
@@ -551,7 +767,7 @@ export class Database {
       const ownerEntry = owner ? this.readActiveWatermark(owner, now) : undefined;
       const globalEntry = this.readActiveWatermark(GLOBAL_WATERMARK_KEY, now);
       if ((ownerEntry && ownerEntry.position === null) || (globalEntry && globalEntry.position === null)) {
-        const current = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0]?.position;
+        const current = await this.probePrimaryLsn();
         if (current) {
           if (ownerEntry && ownerEntry.position === null && owner) this.resolvePendingWatermark(owner, ownerEntry, current);
           if (globalEntry && globalEntry.position === null) this.resolvePendingWatermark(GLOBAL_WATERMARK_KEY, globalEntry, current);
@@ -578,11 +794,53 @@ export class Database {
     return (await this.readTransaction<T>(this.pool, text, values)).result!;
   }
   async close() {
+    this.closed = true;
+    this.commitListenerReady = false;
+    this.seededCommitScopes.clear();
+    this.commitWatermarks.clear();
+    this.primaryFreshnessNext = undefined;
+    this.primaryFreshnessInFlight = undefined;
+    this.primaryLsnNext = undefined;
+    this.primaryLsnInFlight = undefined;
+    this.commitListenerSyncNext = undefined;
+    this.commitListenerSyncInFlight = undefined;
+    const listener = this.commitListener;
+    this.commitListener = undefined;
+    if (listener) await listener.end().catch(() => {});
     this.writeWatermarks.clear();
     this.storageIdentityId = undefined;
     await flushFunctionInvocations(this);
     await this.queryPool?.end();
     await this.pool.end();
+  }
+  private async installChangeCommitNotifyTrigger() {
+    const s = this.schema;
+    const rel = pg.escapeLiteral(`${s}.change_commits`);
+    const createTrigger = pg.escapeLiteral(
+      `CREATE TRIGGER eigos_notify_change_commit AFTER INSERT ON ${s}.change_commits FOR EACH ROW EXECUTE FUNCTION ${s}.notify_change_commit()`,
+    );
+    await this.query(`
+      CREATE OR REPLACE FUNCTION ${s}.notify_change_commit() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $cc_fn$
+      BEGIN
+        PERFORM pg_catalog.pg_notify(
+          'eigos_change_commits',
+          pg_catalog.json_build_object('schema', TG_TABLE_SCHEMA, 'owner', NEW.owner, 'commit', NEW.commit_seq)::text
+        );
+        RETURN NEW;
+      END $cc_fn$;
+      DO $cc_trg$
+      DECLARE
+        rel_oid regclass := pg_catalog.to_regclass(${rel});
+      BEGIN
+        IF rel_oid IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_trigger
+          WHERE tgrelid = rel_oid AND tgname = 'eigos_notify_change_commit' AND NOT tgisinternal
+        ) THEN
+          EXECUTE ${createTrigger};
+        END IF;
+      END $cc_trg$;
+    `);
   }
   async initialize() {
     const s = this.schema;
@@ -745,6 +1003,7 @@ export class Database {
     await initializeGovernance(this);
     await initializeEffects(this);
     await initializeEditHistory(this);
+    await this.installChangeCommitNotifyTrigger();
     await initializeChangeSubscriptions(this);
     await initializeLogArchives(this);
     await initializeProviderBudgets(this);

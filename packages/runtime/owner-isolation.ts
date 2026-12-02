@@ -38,29 +38,34 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
   const updatedTables: string[] = [];
 
   const installFunctionsSql = `
+      CREATE OR REPLACE FUNCTION ${s}.rls_readable_scopes() RETURNS text[]
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls_scopes$
+        SELECT CASE
+          WHEN a.actor IS NULL THEN '{}'::text[]
+          ELSE pg_catalog.array_append(
+            pg_catalog.array_append(
+              COALESCE(
+                ARRAY(
+                  SELECT 'org:' || o.id
+                  FROM ${s}.organizations o
+                  JOIN ${s}.organization_members m ON m.organization_id = o.id
+                  WHERE m.member_owner = a.actor
+                    AND o.status = 'active'
+                ),
+                '{}'::text[]
+              ),
+              a.actor
+            ),
+            'shared:public'
+          )
+        END
+        FROM (SELECT nullif(pg_catalog.current_setting('eigos.owner', true), '') AS actor) a;
+      $rls_scopes$;
+
       CREATE OR REPLACE FUNCTION ${s}.rls_can_read_scope(target_owner text) RETURNS boolean
-      LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
-      DECLARE
-        actor text := nullif(pg_catalog.current_setting('eigos.owner', true), '');
-      BEGIN
-        IF actor IS NULL THEN
-          RETURN false;
-        END IF;
-        IF target_owner = actor OR target_owner = 'shared:public' THEN
-          RETURN true;
-        END IF;
-        IF target_owner NOT LIKE 'org:%' THEN
-          RETURN false;
-        END IF;
-        RETURN EXISTS (
-          SELECT 1
-          FROM ${s}.organizations o
-          JOIN ${s}.organization_members m ON m.organization_id = o.id
-          WHERE o.id = pg_catalog.substr(target_owner, 5)
-            AND o.status = 'active'
-            AND m.member_owner = actor
-        );
-      END $rls$;
+      LANGUAGE sql STABLE AS $rls$
+        SELECT target_owner IS NOT NULL AND target_owner = ANY(${s}.rls_readable_scopes());
+      $rls$;
 
       CREATE OR REPLACE FUNCTION ${s}.rls_can_write_scope(target_owner text) RETURNS boolean
       LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $rls$
@@ -156,6 +161,7 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
         );
       END $rls$;
 
+      GRANT EXECUTE ON FUNCTION ${s}.rls_readable_scopes() TO PUBLIC;
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_read_scope(text) TO PUBLIC;
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_write_scope(text) TO PUBLIC;
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_read_scenario(uuid, text) TO PUBLIC;

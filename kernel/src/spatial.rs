@@ -292,6 +292,7 @@ fn point_in_single_polygon(lng: f64, lat: f64, rings: &[Vec<[f64; 2]>]) -> bool 
   true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn check_bbox(crs: &str, lat: f64, lng: f64, q_crs: &str, min_lat: f64, min_lng: f64, max_lat: f64, max_lng: f64) -> Result<bool, String> {
   if crs != q_crs { return Err(format!("CROSS_CRS: stored {crs} vs query {q_crs}")); }
   if lat < min_lat || lat > max_lat { return Ok(false); }

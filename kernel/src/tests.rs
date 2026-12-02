@@ -21,8 +21,8 @@ use crate::checkpoint::{
 use crate::overlay::Overlay;
 use crate::query::query;
 use crate::store::{
-  check_budget, compact_link_owner, compact_type_owner, LinkLoadAccumulator, LinkStore, ObjectLoadAccumulator,
-  OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
+  check_budget, compact_link_owner, compact_type_owner, ChangedRow, LinkLoadAccumulator, LinkStore,
+  ObjectLoadAccumulator, OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
 };
 use crate::types::{
   edge_schema, object_schema, scenario_link_schema, strings_schema, ColumnDef, Kind, LoadRequest, MemberSpec, Metric,
@@ -214,7 +214,7 @@ fn direct_arrow_to_json_handles_all_types_and_nulls() {
   )
   .unwrap();
 
-  let rows = batches_to_json_rows(&[batch.clone()]).unwrap();
+  let rows = batches_to_json_rows(std::slice::from_ref(&batch)).unwrap();
   assert_eq!(rows.len(), 2);
   assert_eq!(rows[0]["s"], json!("hello"));
   assert_eq!(rows[0]["sv"], json!("view"));
@@ -270,6 +270,7 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     min_commits: HashMap::new(),
     wait_ms: None,
     scenario: None,
+    hydrate: false,
   };
   let res = query(&snap, req, None).await.unwrap();
   assert_eq!(res["total"], json!(2));
@@ -296,6 +297,7 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     min_commits: HashMap::new(),
     wait_ms: None,
     scenario: None,
+    hydrate: false,
   };
   let res_empty = query(&snap, req_empty, None).await.unwrap();
   assert_eq!(res_empty["total"], json!(0));
@@ -310,9 +312,9 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     let schema = store.schema.clone();
     let alice = store.owners.get_mut("alice").unwrap();
     let changed = Arc::make_mut(&mut alice.changed);
-    changed.insert("a1".into(), Some(json!({"name": "A1-edited", "score": 15})));
+    changed.insert("a1".into(), Some(ChangedRow::new(2, json!({"name": "A1-edited", "score": 15}), None)));
     changed.insert("a2".into(), None);
-    changed.insert("a3".into(), Some(json!({"name": "A3", "score": 30})));
+    changed.insert("a3".into(), Some(ChangedRow::new(1, json!({"name": "A3", "score": 30}), None)));
     alice.refresh(&def, &schema, &ranks).unwrap();
   }
   assert_eq!(Arc::as_ptr(&snap.types["Item"].owners["bob"].base), bob_base_ptr);
@@ -355,7 +357,7 @@ async fn checkpoint_format_2_roundtrip_and_format_1_fallback() {
     let alice = store.owners.get_mut("alice").unwrap();
     let changed = Arc::make_mut(&mut alice.changed);
     changed.insert("a2".into(), None);
-    changed.insert("a3".into(), Some(json!({"name": "A3", "score": 30})));
+    changed.insert("a3".into(), Some(ChangedRow::new(1, json!({"name": "A3", "score": 30}), None)));
     alice.refresh(&def, &schema, &ranks).unwrap();
   }
 
@@ -455,6 +457,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -491,6 +494,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -528,6 +532,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -616,6 +621,7 @@ async fn scenario_overlay_and_budget_guard() {
         revision: 7,
         single: HashMap::from([("Rel".into(), (true, false))]),
       }),
+      hydrate: false,
     },
     Some(overlay),
   )
@@ -654,6 +660,7 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -689,6 +696,7 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -836,6 +844,7 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -867,6 +876,7 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -902,6 +912,7 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
       min_commits: HashMap::new(),
       wait_ms: None,
       scenario: None,
+      hydrate: false,
     },
     None,
   )
@@ -957,4 +968,197 @@ async fn bearer_auth_and_tls_dsn_options() {
   assert!(ok.starts_with("HTTP/1.1 200 "), "expected 200 on valid token, got: {ok}");
 
   srv.abort();
+}
+
+#[tokio::test]
+async fn hydrated_query_returns_full_properties_derived_and_falls_back_on_legacy_parquet() {
+  use crate::types::{legacy_checkpoint_object_schema, Derived, DerivedSpec};
+  use datafusion::parquet::arrow::ArrowWriter;
+
+  let mut snap = build_snapshot(
+    HashMap::from([(
+      "alice",
+      vec![
+        ("i-1", json!({"id": "i-1", "name": "2026-01-10T00:00:00Z", "score": 10, "tags": ["a"]})),
+        ("i-2", json!({"id": "i-2", "name": "2026-05-15T12:30:00Z", "score": 25, "tags": ["b"]})),
+        ("i-3", json!({"id": "i-3", "name": "2026-12-01T23:59:59Z", "score": 40})),
+      ],
+    )]),
+    HashMap::new(),
+  );
+  // Apply an edit bumping i-2 revision to 3
+  {
+    let ranks = snap.request.ranks.clone();
+    let store = Arc::make_mut(snap.types.get_mut("Item").unwrap());
+    let def = store.def.clone();
+    let schema = store.schema.clone();
+    let alice = store.owners.get_mut("alice").unwrap();
+    let changed = Arc::make_mut(&mut alice.changed);
+    changed.insert(
+      "i-2".into(),
+      Some(ChangedRow::new(
+        3,
+        json!({"id": "i-2", "name": "2026-05-15T12:30:00Z", "score": 250, "tags": ["b", "updated"]}),
+        None,
+      )),
+    );
+    alice.refresh(&def, &schema, &ranks).unwrap();
+  }
+
+  // 1. String ISO-8601 range pushdown + hydrated Output::Query with derived column
+  let res = query(
+    &snap,
+    QueryRequest {
+      owner: "alice".into(),
+      scopes: vec!["alice".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Scan {
+        r#type: "Item".into(),
+        filter: Some(Predicate::All {
+          predicates: vec![
+            Predicate::Gte { column: "name".into(), value: json!("2026-02-01T00:00:00Z") },
+            Predicate::Lt { column: "name".into(), value: json!("2026-12-01T23:59:59Z") },
+          ],
+        }),
+        candidates: false,
+      },
+      output: Output::Query {
+        offset: 0,
+        limit: 10,
+        parts: vec![Part {
+          r#type: "Item".into(),
+          fields: vec![PartField { name: "name".into(), column: Some("name".into()), hidden: false, policy: None }],
+        }],
+        kinds: HashMap::from([("name".into(), Kind::String)]),
+        order: vec![OrderKey { name: "name".into(), desc: false }],
+      },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::from([(
+        "Item".into(),
+        vec![DerivedSpec {
+          column: "doubleScore".into(),
+          kind: Kind::Integer,
+          expr: Derived::Arith {
+            kind: "multiply".into(),
+            left: Box::new(Derived::Field { column: "score".into(), hidden: false, policy: None }),
+            right: Box::new(Derived::Literal { value: 2.0 }),
+          },
+          hidden: false,
+          policy: None,
+          minimum: None,
+          maximum: None,
+          exclusive_minimum: None,
+          exclusive_maximum: None,
+        }],
+      )]),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: true,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+
+  assert_eq!(res["total"], json!(1));
+  assert_eq!(res["refs"], json!([{ "type": "Item", "id": "i-2" }]));
+  assert_eq!(res["hydrated"].as_array().unwrap().len(), 1);
+  assert_eq!(res["hydrated"][0]["revision"], json!(3));
+  assert_eq!(res["hydrated"][0]["properties"]["score"], json!(250));
+  assert_eq!(res["hydrated"][0]["derived"]["doubleScore"], json!(500));
+
+  // 2. Write checkpoint and verify restored snapshot STILL returns hydrated objects
+  let dir = std::env::temp_dir().join(format!("eigos-kernel-hydrated-ckpt-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  write_checkpoint_files(&snap, &dir, vec![Position { owner: "alice".into(), commit: 4, xact: "44".into() }], Instant::now())
+    .await
+    .unwrap();
+  let (ckpt_dir, manifest) = read_matching_manifest(&snap.request, &dir).unwrap();
+  let restored = restore_from_dir(&snap.request, &ckpt_dir, manifest).await.unwrap().unwrap();
+  let res_restored = query(
+    &restored,
+    QueryRequest {
+      owner: "alice".into(),
+      scopes: vec!["alice".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Scan {
+        r#type: "Item".into(),
+        filter: Some(Predicate::Eq { column: "score".into(), value: json!(250) }),
+        candidates: false,
+      },
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: true,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res_restored["hydrated"][0]["revision"], json!(3));
+  assert_eq!(res_restored["hydrated"][0]["properties"]["tags"], json!(["b", "updated"]));
+
+  // 3. Overwrite t0.parquet with a LEGACY FORMAT=3 schema (without $revision / __raw_json)
+  //    and verify restore_from_dir succeeds AND query cleanly omits `hydrated` for safe PG fallback!
+  let def = sample_def();
+  let leg_schema = legacy_checkpoint_object_schema(&def);
+  let full_batches = restored.object_rows_for("Item", "alice").unwrap().collect().await.unwrap();
+  {
+    let f = std::fs::File::create(ckpt_dir.join("t0.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(f, leg_schema.clone(), None).unwrap();
+    for b in full_batches {
+      if b.num_rows() == 0 { continue; }
+      let mut cols: Vec<ArrayRef> = Vec::with_capacity(leg_schema.fields().len());
+      cols.push(Arc::new(StringArray::from(vec!["alice"; b.num_rows()])));
+      // Take all columns except the trailing $revision and __raw_json
+      cols.extend(b.columns()[..b.num_columns() - 2].iter().cloned());
+      let leg_batch = RecordBatch::try_new(leg_schema.clone(), cols).unwrap();
+      writer.write(&leg_batch).unwrap();
+    }
+    writer.close().unwrap();
+  }
+  let (_, leg_manifest) = read_matching_manifest(&snap.request, &dir).unwrap();
+  let leg_restored = restore_from_dir(&snap.request, &ckpt_dir, leg_manifest)
+    .await
+    .unwrap()
+    .expect("legacy checkpoint without __raw_json must still restore cleanly");
+  let res_leg = query(
+    &leg_restored,
+    QueryRequest {
+      owner: "alice".into(),
+      scopes: vec!["alice".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: true,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res_leg["total"], json!(3));
+  assert!(res_leg.get("hydrated").is_none(), "legacy checkpoint rows must omit hydrated so client falls back cleanly");
+
+  let _ = std::fs::remove_dir_all(&dir);
 }

@@ -134,10 +134,26 @@ export class Actions {
     return this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
       [this.db.lockKey('action', owner, model.scenario ?? 'main', requestId)], client);
   }
+  private async refreshAndRequireActive(access: Access, model: PublishedOntology, client?: Sql) {
+    const row = (await this.db.query<{ security_epoch: string | null; active_release: string | null }>(
+      `SELECT
+         (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
+         (SELECT release FROM ${this.db.schema}.ontology WHERE id=$1) AS active_release`,
+      [model.document.id],
+      client,
+    )).rows[0];
+    await access.refreshAtEpoch(row?.security_epoch ?? undefined, client);
+    if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+    if (row?.active_release !== model.release) throw new Conflict('Historical and prepared Actions are read-only');
+  }
   async validateSubmission(access: Access, model: PublishedOntology, call: ActionCall, client: Sql, signal: AbortSignal) {
-    await access.refresh(client);
-    await this.requireActive(model, client);
-    await checkScenario(this.db, model, access.principal.owner, client);
+    if (!model.scenario) {
+      await this.refreshAndRequireActive(access, model, client);
+    } else {
+      await access.refresh(client);
+      await this.requireActive(model, client);
+      await checkScenario(this.db, model, access.principal.owner, client);
+    }
     const { action, input } = this.resolve(access, model, call);
     access.action(model, action);
     if (!model.actions.has(action)) throw new NotFound('Action is unavailable');
@@ -160,8 +176,7 @@ export class Actions {
     const { actions } = actionBatchSchema.parse(raw);
     if (model.scenario) throw new Conflict('Action batches require the live Ontology');
     const items = await this.db.transaction(async client => {
-      await access.refresh(client);
-      await this.requireActive(model, client);
+      await this.refreshAndRequireActive(access, model, client);
       const submissions = actions.map(({ requestId, ...call }) => {
         const { action, input } = this.resolve(access, model, call);
         access.action(model, action);
@@ -171,10 +186,17 @@ export class Actions {
           throw new Conflict('Action batches require declarative rules without declared effects or Scenario lifecycle changes');
         return { requestId, action, input };
       });
-      // Lock every request before taking the owner write lock, including when single Actions run in parallel.
-      for (const requestId of submissions.map(item => item.requestId).sort()) {
-        signal.throwIfAborted();
-        await this.lockRequest(client, model, access.principal.owner, requestId);
+      // Lock every request in sorted order in one round trip before taking the owner write lock.
+      signal.throwIfAborted();
+      const sortedRequestKeys = [...new Set(submissions.map(item => item.requestId))]
+        .sort()
+        .map(requestId => this.db.lockKey('action', access.principal.owner, model.scenario ?? 'main', requestId));
+      if (sortedRequestKeys.length) {
+        await this.db.query(
+          'SELECT pg_advisory_xact_lock(hashtextextended(key,0)) FROM unnest($1::text[]) AS keys(key)',
+          [sortedRequestKeys],
+          client,
+        );
       }
       const committed = [];
       for (const { action, input, requestId } of submissions)
@@ -213,14 +235,27 @@ export class Actions {
         const owner = access.principal.owner;
         const keys = ids.map(id => this.db.lockKey('action',owner,'main',id));
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended(key,0)) FROM unnest($1::text[]) AS keys(key)', [keys], client);
+        if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
         await new Objects(this.db, model, access, client).lockWrites();
         await this.db.lockObjects(client, [key], 'exclusive');
-        await this.requireActive(model,client);
         const principals = items.map(item => item.access);
-        await Access.refreshGroup(principals,client);
-        const saved = await this.db.query<{request_id:string;digest:string;result:ObjectRef}>(`SELECT request_id,digest,result
-          FROM ${this.db.schema}.actions WHERE owner=$1 AND request_id=ANY($2::text[])`,[owner,ids],client);
-        const prior: PriorEdits = new Map(saved.rows.map(row => [row.request_id,row]));
+        const uniquePrincipals = [...new Set(principals)];
+        const meta = (await this.db.query<{
+          security_epoch: string | null;
+          saved: { request_id: string; digest: string; result: ObjectRef }[];
+        }>(
+          `SELECT
+             (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
+             coalesce(
+               (SELECT jsonb_agg(jsonb_build_object('request_id', request_id, 'digest', digest, 'result', result))
+                  FROM ${this.db.schema}.actions WHERE owner=$1 AND request_id=ANY($2::text[])),
+               '[]'::jsonb
+             ) AS saved`,
+          [owner, ids],
+          client,
+        )).rows[0];
+        for (const p of uniquePrincipals) await p.refreshAtEpoch(meta?.security_epoch ?? undefined, client);
+        const prior: PriorEdits = new Map((meta?.saved ?? []).map(row => [row.request_id, row]));
         const apply = async () => {
           const results = [];
           for (const item of items) results.push(await item.run(client,prior));
@@ -245,17 +280,32 @@ export class Actions {
     const suppliedClient = scenarioEvaluation?.client ?? batchClient;
     const transaction = <T>(run: (client: Sql) => Promise<T>) =>
       suppliedClient ? run(suppliedClient) : this.db.transaction(run);
-    if (!hotPrior && !hints?.accessFresh) await access.refresh(suppliedClient);
-    access.action(model, actionName);
-    if (model.evaluation) {
+    const isApplyScenario = Boolean(model.actions.get(actionName)?.rules?.some(rule => rule.op === 'applyScenario'));
+    if (!hotPrior && !model.evaluation && !hints?.accessFresh && !hints?.modelFresh && !isApplyScenario) {
+      const row = (await this.db.query<{ security_epoch: string | null; active_release: string | null }>(
+        `SELECT
+           (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
+           (SELECT release FROM ${this.db.schema}.ontology WHERE id=$1) AS active_release`,
+        [model.document.id],
+        suppliedClient,
+      )).rows[0];
+      await access.refreshAtEpoch(row?.security_epoch ?? undefined, suppliedClient);
+      access.action(model, actionName);
       if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
-      if (!model.scenario || scenarioEvaluation?.client !== model.evaluation.client)
-        throw new Conflict('Prepared Actions require a temporary Scenario evaluation');
-    } else if (!hotPrior) {
-      if (hints?.modelFresh) {
+      if (row?.active_release !== model.release) throw new Conflict('Historical and prepared Actions are read-only');
+    } else {
+      if (!hotPrior && !hints?.accessFresh) await access.refresh(suppliedClient);
+      access.action(model, actionName);
+      if (model.evaluation) {
         if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
-      } else {
-        await this.requireActive(model, suppliedClient);
+        if (!model.scenario || scenarioEvaluation?.client !== model.evaluation.client)
+          throw new Conflict('Prepared Actions require a temporary Scenario evaluation');
+      } else if (!hotPrior) {
+        if (hints?.modelFresh) {
+          if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+        } else {
+          await this.requireActive(model, suppliedClient);
+        }
       }
     }
     const action = model.action(actionName), input = validator(action.parameters).parse(raw) as Record<string, unknown>;
@@ -428,11 +478,28 @@ export class Actions {
     // admission before invoking it, and recheck under the eventual write lock.
     const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
     if (checkedSubmission) {
-      if (hints?.modelFresh && !model.evaluation) await this.requireActive(model, suppliedClient);
-      const prior = await priorResult();
-      if (prior.rows[0]) {
-        if (prior.rows[0].digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
-        return commit();
+      if (hints?.modelFresh && !model.evaluation) {
+        if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+        const checkRow = (await this.db.query<{ digest: string | null; active_release: string | null }>(
+          `SELECT a.digest,
+             (SELECT release FROM ${this.db.schema}.ontology WHERE id=$3) AS active_release
+           FROM (VALUES (1)) AS _
+           LEFT JOIN ${this.db.schema}.${journal} a
+             ON a.owner=$1 AND a.request_id=$2${model.scenario ? ' AND a.scenario_id=$4' : ''}`,
+          [principal.owner, requestId, model.document.id, ...(model.scenario ? [model.scenario] : [])],
+          suppliedClient ?? scenarioEvaluation?.client ?? this.db.pool,
+        )).rows[0];
+        if (checkRow?.active_release !== model.release) throw new Conflict('Historical and prepared Actions are read-only');
+        if (checkRow?.digest != null) {
+          if (checkRow.digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
+          return commit();
+        }
+      } else {
+        const prior = await priorResult();
+        if (prior.rows[0]) {
+          if (prior.rows[0].digest !== fingerprint) throw new Conflict('Request ID already used with different action input');
+          return commit();
+        }
       }
       await transaction(async client => {
         if (!scenarioEvaluation) await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
@@ -617,22 +684,53 @@ export class Actions {
       access.action(model,original.action);
       if (model.action(original.action).rules?.some(rule => rule.op === 'reviewScenario'))
         throw new Conflict('Change a Scenario review by submitting a new revision');
-      const previous=(await this.db.query(`SELECT original_request_id,result FROM ${this.db.schema}.action_undo_requests WHERE owner=$1 AND request_id=$2`,[access.principal.owner,requestId],client)).rows[0];
-      if(previous){
-        if(previous.original_request_id!==originalRequestId)throw new Conflict('Undo request ID has different input');
-        return previous.result;
+      const undoCheck = (await this.db.query<{
+        original_request_id: string | null;
+        result: { originalRequestId: string; requestId: string; result: ObjectRef; externalEffectsReversed: boolean; pendingEffectsCanceled: number };
+        used_by_action: boolean;
+      }>(
+        `SELECT u.original_request_id, u.result,
+           EXISTS (SELECT 1 FROM ${this.db.schema}.actions a WHERE a.owner=$1 AND a.request_id=$2) AS used_by_action
+         FROM (VALUES (1)) AS _
+         LEFT JOIN ${this.db.schema}.action_undo_requests u ON u.owner=$1 AND u.request_id=$2`,
+        [access.principal.owner, requestId],
+        client,
+      )).rows[0];
+      if(undoCheck?.original_request_id != null){
+        if(undoCheck.original_request_id!==originalRequestId)throw new Conflict('Undo request ID has different input');
+        return undoCheck.result;
       }
       if(original.undone_by)throw new Conflict('The original Action was already undone');
-      if((await this.db.query(`SELECT 1 FROM ${this.db.schema}.actions WHERE owner=$1 AND request_id=$2`,[access.principal.owner,requestId],client)).rowCount)throw new Conflict('Request ID already used by another Action');
+      if(undoCheck?.used_by_action)throw new Conflict('Request ID already used by another Action');
       const effects=(await this.db.query(`SELECT id,state FROM ${this.db.schema}.action_effects WHERE owner=$1 AND request_id=$2 ORDER BY id FOR UPDATE`,[access.principal.owner,originalRequestId],client)).rows;
       if(effects.some(effect=>effect.state==='working'))throw new Conflict('An original Action effect is in flight');
       await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='canceled',token=NULL,lease_until=NULL,error=NULL WHERE owner=$1 AND request_id=$2 AND state='pending'`,[access.principal.owner,originalRequestId],client);
       await new ResourceReservations(this.db).undo(graph,originalRequestId);
       await compensate(graph,original.objects as ObjectChange[],original.links as LinkChange[]);
       const result={originalRequestId,requestId,result:original.result,externalEffectsReversed:false,pendingEffectsCanceled:effects.filter(effect=>effect.state==='pending').length};
-      await this.db.query(`INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[access.principal.owner,requestId,digest({undo:originalRequestId,release:model.release}),original.action,model.release,original.result,executor.kind,executor.id],client);
-      await this.db.query(`INSERT INTO ${this.db.schema}.action_undo_requests(owner,request_id,original_request_id,result) VALUES($1,$2,$3,$4)`,[access.principal.owner,requestId,originalRequestId,result],client);
-      await this.db.query(`UPDATE ${this.db.schema}.action_changes SET undone_by=$3 WHERE owner=$1 AND request_id=$2`,[access.principal.owner,originalRequestId,requestId],client);
+      await this.db.query(
+        `WITH ins_action AS (
+           INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+         ), ins_undo AS (
+           INSERT INTO ${this.db.schema}.action_undo_requests(owner,request_id,original_request_id,result)
+           VALUES($1,$2,$9,$10)
+         )
+         UPDATE ${this.db.schema}.action_changes SET undone_by=$2 WHERE owner=$1 AND request_id=$9`,
+        [
+          access.principal.owner,
+          requestId,
+          digest({ undo: originalRequestId, release: model.release }),
+          original.action,
+          model.release,
+          original.result,
+          executor.kind,
+          executor.id,
+          originalRequestId,
+          result,
+        ],
+        client,
+      );
       await access.refresh(client);
       return result;
     });

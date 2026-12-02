@@ -1,16 +1,18 @@
 //! Commit-log ingestion (the Funnel): per-owner delta application, targeted compaction, and background polling.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_postgres::IsolationLevel;
 
-use crate::pg::{PgOpError, PgPool};
+use crate::pg::{connect_listener, PgOpError, PgPool};
 use crate::server::{AppState, Shared};
-use crate::store::{compact_link_owner, compact_type_owner, max_bytes, OwnerLinkStore, OwnerTypeStore, Snapshot};
+use crate::store::{compact_link_owner, compact_type_owner, max_bytes, ChangedRow, OwnerLinkStore, OwnerTypeStore, Snapshot};
 use crate::types::{internal, quote, stale, Failure};
 
 pub struct ProcessLogEdit {
@@ -31,9 +33,11 @@ pub struct ProcessLogEdit {
 
 /// One owner's commits after `applied`: the latest commit, and in commit order each object's stored value after an edit
 /// (none when deleted), each link change, and any ProcessLog source edits.
+pub type CommitEdit = (String, String, Option<(i64, String)>);
+
 pub struct Commits {
   pub latest: i64,
-  pub edits: Vec<(String, String, Option<String>)>,
+  pub edits: Vec<CommitEdit>,
   pub links: Vec<(String, String, String, String)>,
   pub pl_edits: Vec<ProcessLogEdit>,
 }
@@ -108,8 +112,11 @@ pub async fn read_commits(
         let edits = tx
           .query(
             format!(
-              "SELECT h.type, h.id, h.after_values::text FROM {schema}.change_commits c
+              "SELECT h.type, h.id, coalesce(o.revision, 1)::bigint, h.after_values::text
+               FROM {schema}.change_commits c
                JOIN {schema}.edit_history h ON h.xact=c.xact AND h.owner=c.owner
+               LEFT JOIN {schema}.objects o
+                 ON o.projection=h.projection AND o.owner=h.owner AND o.type=h.type AND o.id=h.id
                WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND h.projection::text=$4
                  AND h.operation <> 'bitemporal_backfill'
                ORDER BY c.commit_seq, h.sequence"
@@ -119,7 +126,11 @@ pub async fn read_commits(
           )
           .await?
           .into_iter()
-          .map(|row| (row.get(0), row.get(1), row.get(2)))
+          .map(|row| {
+            let rev: i64 = row.get(2);
+            let after: Option<String> = row.get(3);
+            (row.get(0), row.get(1), after.map(|s| (rev, s)))
+          })
           .collect();
         let links = tx
           .query(
@@ -198,7 +209,10 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
   for (kind, id, after) in commits.edits {
     let Some(store_arc) = next.types.get_mut(&kind) else { continue };
     let row = match after {
-      Some(text) => Some(serde_json::from_str::<Value>(&text).map_err(internal)?),
+      Some((rev, text)) => {
+        let val = serde_json::from_str::<Value>(&text).map_err(internal)?;
+        Some(ChangedRow::new(rev, val, Some(text)))
+      }
       None => None,
     };
     let store = Arc::make_mut(store_arc);
@@ -246,7 +260,7 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
         let store = Arc::make_mut(store_arc);
         let empty = store.empty.clone();
         let owner_store = store.owners.entry(owner.to_string()).or_insert_with(|| OwnerTypeStore::empty(empty));
-        Arc::make_mut(&mut owner_store.changed).insert(row_id.clone(), Some(props));
+        Arc::make_mut(&mut owner_store.changed).insert(row_id.clone(), Some(ChangedRow::new(1, props, None)));
         touched_types.insert(pl.name.clone());
       }
       if let Some(edge_arc) = next.edges.get_mut(&pl.link) {
@@ -332,27 +346,119 @@ pub async fn latest_commits(pool: &Arc<PgPool>, snapshot: &Snapshot, floor: i64)
     .await
 }
 
-/// Keeps every owner's rows current between queries.
+#[derive(Deserialize)]
+struct ChangeCommitNotification {
+  schema: String,
+  owner: String,
+  commit: i64,
+}
+
+/// Keeps every owner's rows current between queries: wakes immediately on `LISTEN eigos_change_commits` notifications
+/// and runs a periodic sweep every `every` as an unconditional safety net.
 pub async fn follow(state: Shared, every: Duration) {
   let mut floor: Option<i64> = None;
   let mut seen_loads = 0usize;
+  let mut listener: Option<(String, tokio_postgres::Client, UnboundedReceiver<String>)> = None;
+
   loop {
-    tokio::time::sleep(every).await;
-    let Some(snapshot) = state.snapshot.read().await.clone() else { continue };
+    let Some(snapshot) = state.snapshot.read().await.clone() else {
+      tokio::select! {
+        _ = state.load_notify.notified() => {}
+        _ = tokio::time::sleep(every) => {}
+      }
+      continue;
+    };
+
     let loads = state.metrics.loads.load(Ordering::Relaxed);
+    let mut need_sweep = false;
     if loads != seen_loads {
       seen_loads = loads;
       floor = None;
+      need_sweep = true;
     }
-    let from = floor.unwrap_or_else(|| (snapshot.applied.values().copied().max().unwrap_or(0) - 1000).max(0));
-    let Ok(found) = latest_commits(&state.pool, &snapshot, from).await else { continue };
-    let mut highest = from;
-    for (owner, latest) in found {
-      highest = highest.max(latest);
-      if latest > snapshot.position(&owner) {
-        let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
+
+    let db_url = snapshot.request.database.clone();
+    let listener_valid = listener
+      .as_ref()
+      .is_some_and(|(url, client, _)| url == &db_url && !client.is_closed());
+    if !listener_valid {
+      listener = None;
+      if let Ok((client, rx)) = connect_listener(&db_url).await
+        && client.batch_execute("LISTEN eigos_change_commits").await.is_ok()
+      {
+        listener = Some((db_url, client, rx));
+        need_sweep = true;
       }
     }
-    floor = Some((highest - 1000).max(0));
+
+    let mut notified_owners: HashMap<String, i64> = HashMap::new();
+    if !need_sweep {
+      match listener.as_mut() {
+        Some((_, _, rx)) => {
+          tokio::select! {
+            _ = state.load_notify.notified() => {
+              continue;
+            }
+            msg = rx.recv() => {
+              match msg {
+                Some(first) => {
+                  let mut payloads = vec![first];
+                  while let Ok(more) = rx.try_recv() {
+                    payloads.push(more);
+                  }
+                  let Some(cur) = state.snapshot.read().await.clone() else { continue };
+                  for p in payloads {
+                    if let Ok(parsed) = serde_json::from_str::<ChangeCommitNotification>(&p)
+                      && parsed.schema == cur.request.schema
+                    {
+                      let e = notified_owners.entry(parsed.owner).or_insert(0);
+                      *e = (*e).max(parsed.commit);
+                    }
+                  }
+                }
+                None => {
+                  listener = None;
+                  need_sweep = true;
+                }
+              }
+            }
+            _ = tokio::time::sleep(every) => {
+              need_sweep = true;
+            }
+          }
+        }
+        None => {
+          tokio::select! {
+            _ = state.load_notify.notified() => { continue; }
+            _ = tokio::time::sleep(every) => { need_sweep = true; }
+          }
+        }
+      }
+    }
+
+    let Some(snapshot) = state.snapshot.read().await.clone() else { continue };
+    if !notified_owners.is_empty() {
+      for (owner, latest) in notified_owners {
+        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner) {
+          let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
+        }
+      }
+      if !need_sweep {
+        continue;
+      }
+    }
+
+    if need_sweep {
+      let from = floor.unwrap_or_else(|| (snapshot.applied.values().copied().max().unwrap_or(0) - 1000).max(0));
+      let Ok(found) = latest_commits(&state.pool, &snapshot, from).await else { continue };
+      let mut highest = from;
+      for (owner, latest) in found {
+        highest = highest.max(latest);
+        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner) {
+          let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
+        }
+      }
+      floor = Some((highest - 1000).max(0));
+    }
   }
 }

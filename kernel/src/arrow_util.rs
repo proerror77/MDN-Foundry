@@ -71,6 +71,8 @@ pub struct ObjectBuilder {
   values: Vec<ValueBuilder>,
   label: Option<(Int64Builder, ListBuilder<StringBuilder>)>,
   present_classified: Option<ListBuilder<StringBuilder>>,
+  revision: Int64Builder,
+  raw_json: StringBuilder,
   pub len: usize,
   pub estimated_bytes: usize,
 }
@@ -91,13 +93,29 @@ impl ObjectBuilder {
       values,
       label: def.classification.is_some().then(|| (Int64Builder::new(), ListBuilder::new(StringBuilder::new()))),
       present_classified: (!def.classified_fields.is_empty()).then(|| ListBuilder::new(StringBuilder::new())),
+      revision: Int64Builder::new(),
+      raw_json: StringBuilder::new(),
       len: 0,
       estimated_bytes: 0,
     }
   }
 
-  /// Appends one row and returns the incremental estimated Arrow payload bytes added by this row.
+  /// Appends one row (defaulting revision=1 and serializing `properties` for `__raw_json`).
+  #[allow(dead_code)]
   pub fn push(&mut self, def: &TypeDef, id: &str, properties: &Value, ranks: &HashMap<String, i64>) -> usize {
+    self.push_with_raw(def, id, 1, properties, None, ranks)
+  }
+
+  /// Appends one row with explicit `revision` and optional pre-serialized `raw_json`, returning incremental Arrow bytes.
+  pub fn push_with_raw(
+    &mut self,
+    def: &TypeDef,
+    id: &str,
+    revision: i64,
+    properties: &Value,
+    raw_json: Option<&str>,
+    ranks: &HashMap<String, i64>,
+  ) -> usize {
     let key = ref_key(&def.name, id);
     let mut row_bytes = 8usize.saturating_add(id.len()).saturating_add(key.len());
     self.id.append_value(id);
@@ -172,6 +190,17 @@ impl ObjectBuilder {
       }
       pc.append(true);
     }
+    self.revision.append_value(revision);
+    let owned_raw;
+    let raw_str = match raw_json {
+      Some(s) => s,
+      None => {
+        owned_raw = serde_json::to_string(properties).unwrap_or_else(|_| "{}".to_string());
+        owned_raw.as_str()
+      }
+    };
+    self.raw_json.append_value(raw_str);
+    row_bytes = row_bytes.saturating_add(12).saturating_add(raw_str.len());
     self.len += 1;
     self.estimated_bytes = self.estimated_bytes.saturating_add(row_bytes);
     row_bytes
@@ -196,6 +225,8 @@ impl ObjectBuilder {
     if let Some(pc) = self.present_classified.as_mut() {
       arrays.push(Arc::new(pc.finish()));
     }
+    arrays.push(Arc::new(self.revision.finish()));
+    arrays.push(Arc::new(self.raw_json.finish()));
     RecordBatch::try_new(schema, arrays).map_err(internal)
   }
 }
@@ -277,8 +308,10 @@ pub fn collect_string_list_cell(array: &dyn Array, row: usize, out: &mut BTreeSe
     other => return Err(internal(format!("Expected string list array, got {other:?}"))),
   };
   for i in 0..values.len() {
-    if let Some(s) = str_at(values.as_ref(), i)? {
-      if !out.contains(s) { out.insert(s.to_owned()); }
+    if let Some(s) = str_at(values.as_ref(), i)?
+      && !out.contains(s)
+    {
+      out.insert(s.to_owned());
     }
   }
   Ok(())
