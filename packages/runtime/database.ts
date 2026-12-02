@@ -129,8 +129,10 @@ export class Database {
   private readonly rawSchema: string;
   private storageIdentityId?: string;
   private storageIdentityPending?: Promise<string>;
-  private primaryFreshnessPending?: Promise<{ id: string; position: string }>;
-  private primaryLsnPending?: Promise<string | undefined>;
+  private primaryFreshnessNext?: Promise<{ id: string; position: string }>;
+  private primaryFreshnessInFlight?: Promise<{ id: string; position: string }>;
+  private primaryLsnNext?: Promise<string | undefined>;
+  private primaryLsnInFlight?: Promise<string | undefined>;
   private readonly verifiedReplicaClients = new WeakMap<PoolClient, { id: string; verifiedAt: number }>();
   private readonly writeWatermarks = new Map<string, { position: string | null; expiresAt: number }>();
   private readonly transactionCommitMutated = new WeakSet<Sql>();
@@ -141,6 +143,8 @@ export class Database {
   private commitListener?: pg.Client;
   private commitListenerReady = false;
   private commitListenerConnecting?: Promise<boolean>;
+  private commitListenerSyncNext?: Promise<boolean>;
+  private commitListenerSyncInFlight?: Promise<boolean>;
   private closed = false;
   constructor(connectionString: string, schema = 'eigos', readonly runtimeId = implementationDigest(),
     queryConnectionString?: string, readonly ownerIsolation = process.env.EIGOS_ENFORCE_OWNER_RLS === 'true',
@@ -434,37 +438,62 @@ export class Database {
     return this.storageIdentityPending;
   }
   private getPrimaryFreshness(): Promise<{ id: string; position: string }> {
-    if (!this.primaryFreshnessPending) {
-      this.primaryFreshnessPending = (async () => {
-        if (this.storageIdentityId) {
-          const row = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0];
-          if (!row?.position) throw new Error('Storage identity is unavailable');
-          return { id: this.storageIdentityId, position: row.position };
+    if (!this.primaryFreshnessNext) {
+      this.primaryFreshnessNext = (async () => {
+        await Promise.resolve();
+        this.primaryFreshnessNext = undefined;
+        if (this.primaryFreshnessInFlight) {
+          await this.primaryFreshnessInFlight.catch(() => {});
         }
-        const row = (await this.queryPrimaryMetadata<{ id: string; position: string }>(
-          `SELECT id::text AS id, pg_current_wal_lsn()::text AS position FROM ${this.schema}.storage_identity WHERE singleton=true`,
-        )).rows[0];
-        if (!row?.id || !row?.position) throw new Error('Storage identity is unavailable');
-        this.storageIdentityId = row.id;
-        return row;
-      })().finally(() => {
-        this.primaryFreshnessPending = undefined;
-      });
+        const active = (async () => {
+          if (this.storageIdentityId) {
+            const row = (await this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')).rows[0];
+            if (!row?.position) throw new Error('Storage identity is unavailable');
+            return { id: this.storageIdentityId, position: row.position };
+          }
+          const row = (await this.queryPrimaryMetadata<{ id: string; position: string }>(
+            `SELECT id::text AS id, pg_current_wal_lsn()::text AS position FROM ${this.schema}.storage_identity WHERE singleton=true`,
+          )).rows[0];
+          if (!row?.id || !row?.position) throw new Error('Storage identity is unavailable');
+          this.storageIdentityId = row.id;
+          return row;
+        })().finally(() => {
+          if (this.primaryFreshnessInFlight === active) {
+            this.primaryFreshnessInFlight = undefined;
+          }
+        });
+        this.primaryFreshnessInFlight = active;
+        return active;
+      })();
     }
-    return this.primaryFreshnessPending;
+    return this.primaryFreshnessNext;
   }
   private probePrimaryLsn(): Promise<string | undefined> {
-    if (this.primaryFreshnessPending) {
-      return this.primaryFreshnessPending.then(r => r.position);
+    if (this.primaryFreshnessNext) {
+      return this.primaryFreshnessNext.then(r => r.position);
     }
-    if (!this.primaryLsnPending) {
-      this.primaryLsnPending = this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')
-        .then(res => res.rows[0]?.position)
-        .finally(() => {
-          this.primaryLsnPending = undefined;
-        });
+    if (!this.primaryLsnNext) {
+      this.primaryLsnNext = (async () => {
+        await Promise.resolve();
+        this.primaryLsnNext = undefined;
+        if (this.primaryFreshnessInFlight) {
+          await this.primaryFreshnessInFlight.catch(() => {});
+        }
+        if (this.primaryLsnInFlight) {
+          await this.primaryLsnInFlight.catch(() => {});
+        }
+        const active = this.queryPrimaryMetadata<{ position: string }>('SELECT pg_current_wal_lsn()::text AS position')
+          .then(res => res.rows[0]?.position)
+          .finally(() => {
+            if (this.primaryLsnInFlight === active) {
+              this.primaryLsnInFlight = undefined;
+            }
+          });
+        this.primaryLsnInFlight = active;
+        return active;
+      })();
     }
-    return this.primaryLsnPending;
+    return this.primaryLsnNext;
   }
   private ensureCommitListener(): Promise<boolean> {
     if (this.closed) return Promise.resolve(false);
@@ -534,13 +563,48 @@ export class Database {
    * Returns each requested scope's latest `change_commits.commit_seq` with 0 PostgreSQL round-trips whenever the
    * `eigos_change_commits` listener is live, seeded for `scopes`, and synchronized with local writes.
    */
+  private syncCommitListener(): Promise<boolean> {
+    if (!this.commitListenerReady || !this.commitListener || this.closed) return Promise.resolve(false);
+    if (!this.commitListenerSyncNext) {
+      this.commitListenerSyncNext = (async () => {
+        await Promise.resolve();
+        this.commitListenerSyncNext = undefined;
+        if (this.commitListenerSyncInFlight) {
+          await this.commitListenerSyncInFlight.catch(() => {});
+        }
+        const client = this.commitListener;
+        if (!this.commitListenerReady || !client || this.closed) return false;
+        const active = client
+          .query('SELECT 1')
+          .then(() => true)
+          .catch(() => {
+            if (this.commitListener === client) {
+              this.commitListener = undefined;
+              this.commitListenerReady = false;
+              this.seededCommitScopes.clear();
+            }
+            return false;
+          })
+          .finally(() => {
+            if (this.commitListenerSyncInFlight === active) {
+              this.commitListenerSyncInFlight = undefined;
+            }
+          });
+        this.commitListenerSyncInFlight = active;
+        return active;
+      })();
+    }
+    return this.commitListenerSyncNext;
+  }
   async getCommitWatermarks(scopes: readonly string[]): Promise<Record<string, number>> {
     if (!scopes.length) return {};
     const live = await this.ensureCommitListener();
     if (live && this.syncedCommitWriteSeq === this.commitWatermarkWriteSeq && scopes.every(s => this.seededCommitScopes.has(s))) {
-      const cached: Record<string, number> = {};
-      for (const s of scopes) cached[s] = this.commitWatermarks.get(s) ?? 0;
-      return cached;
+      if (await this.syncCommitListener()) {
+        const cached: Record<string, number> = {};
+        for (const s of scopes) cached[s] = this.commitWatermarks.get(s) ?? 0;
+        return cached;
+      }
     }
     const writeSeqBefore = this.commitWatermarkWriteSeq;
     const fresh: Record<string, number> = {};
@@ -734,8 +798,12 @@ export class Database {
     this.commitListenerReady = false;
     this.seededCommitScopes.clear();
     this.commitWatermarks.clear();
-    this.primaryFreshnessPending = undefined;
-    this.primaryLsnPending = undefined;
+    this.primaryFreshnessNext = undefined;
+    this.primaryFreshnessInFlight = undefined;
+    this.primaryLsnNext = undefined;
+    this.primaryLsnInFlight = undefined;
+    this.commitListenerSyncNext = undefined;
+    this.commitListenerSyncInFlight = undefined;
     const listener = this.commitListener;
     this.commitListener = undefined;
     if (listener) await listener.end().catch(() => {});

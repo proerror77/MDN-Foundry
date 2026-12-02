@@ -156,6 +156,32 @@ const suiteDocument: OntologyDocument = new Ontology({
         weight: { description: 'Weight', schema: { type: 'integer' }, required: false },
       },
     },
+    {
+      apiName: 'HierarchyItem',
+      displayName: 'Hierarchy Item',
+      description: 'Self-referential item with chained derived cell policy',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        name: { description: 'Name', schema: { type: 'string' }, required: true },
+        department: { description: 'Department', schema: { type: 'string' }, required: true },
+        secretBudget: { description: 'Cell-policy guarded integer', schema: { type: 'integer' }, required: false },
+        localBudget: {
+          description: 'Chained local derived over cell-policy field',
+          schema: { type: 'integer' },
+          required: false,
+          derived: { op: 'add', left: { op: 'property', property: 'secretBudget' }, right: { op: 'literal', value: 0 } },
+        },
+        parentBudget: {
+          description: 'Self-linked derived over chained derived field',
+          schema: { type: 'integer' },
+          required: false,
+          derived: { op: 'linked', path: [{ link: 'parent' }], property: 'localBudget', aggregate: 'select' },
+        },
+      },
+    },
     scenarioObjectType,
   ],
   linkTypes: [
@@ -164,6 +190,12 @@ const suiteDocument: OntologyDocument = new Ontology({
       description: 'Sensors attached to a telemetry node',
       from: { type: 'TelemetryNode', name: 'sensors', cardinality: 'many' },
       to: { type: 'Sensor', name: 'nodes', cardinality: 'many' },
+    },
+    {
+      apiName: 'HierarchyParent',
+      description: 'Self-referential parent link',
+      from: { type: 'HierarchyItem', name: 'parent', cardinality: 'one' },
+      to: { type: 'HierarchyItem', name: 'children', cardinality: 'many' },
     },
   ],
   actionTypes: [
@@ -327,10 +359,15 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
         },
       },
     ]);
+    await seedGraph.createBatch([
+      { ref: { type: 'HierarchyItem', id: 'h-parent' }, properties: { id: 'h-parent', name: 'Finance Root', department: 'finance', secretBudget: 900 } },
+      { ref: { type: 'HierarchyItem', id: 'h-child' }, properties: { id: 'h-child', name: 'Ops Child', department: 'ops', secretBudget: 300 } },
+    ]);
     await seedGraph.linkBatch([
       { type: 'NodeSensors', from: { type: 'TelemetryNode', id: 'n-1' }, to: { type: 'Sensor', id: 's-1' } },
       { type: 'NodeSensors', from: { type: 'TelemetryNode', id: 'n-1' }, to: { type: 'Sensor', id: 's-2' } },
       { type: 'NodeSensors', from: { type: 'TelemetryNode', id: 'n-2' }, to: { type: 'Sensor', id: 's-2' } },
+      { type: 'HierarchyParent', from: { type: 'HierarchyItem', id: 'h-child' }, to: { type: 'HierarchyItem', id: 'h-parent' } },
     ]);
 
     // Install property security, group/marking memberships, and row/cell object policy, then revoke secretNote.
@@ -351,6 +388,17 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
           markingsProperty: 'markings',
           properties: {
             guardedNote: { all: [{ op: 'equals', property: 'department', value: 'ops' }] },
+          },
+        }),
+      ],
+    );
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'HierarchyItem', $2)`,
+      [
+        f.model.document.id,
+        objectPolicySchema.parse({
+          properties: {
+            secretBudget: { all: [{ op: 'equals', property: 'department', value: 'ops' }] },
           },
         }),
       ],
@@ -475,28 +523,61 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
     assert.equal(n1.properties.totalWeight, 40);
     assert.equal(n1.properties.doubleScore, 40);
 
-    // 3. Same-process read-after-write & cross-process pg_notify wake-up (with 60,000ms poll interval!):
-    //    Commit an edit from a SEPARATE Database connection pool (`writerDb`) and verify `funnel.rs` + `f.db` listener
-    //    wake up via `eigos_change_commits` notification in well under 1 second!
+    // Self-referential link (`HierarchyItem -> parent HierarchyItem`) + chained derived (`parentBudget -> localBudget -> secretBudget`)
+    // must detect the linked cell policy (`crossedLink = true`) and match strict shadow/reference parity!
+    const hierSet: SetExpression = { op: 'query', query: { type: 'HierarchyItem' } };
+    const hierShadow = await shadowSets.evaluate(await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]), f.model, {
+      set: hierSet,
+      limit: 10,
+    });
+    const hierAccess = await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]);
+    const hierKern = await evaluateWithKernel(kernel, f.model, hierAccess, new Objects(f.db, f.model, hierAccess), {
+      set: hierSet,
+      limit: 10,
+    });
+    assert(hierKern);
+    assert.deepEqual(ontologyValues(hierKern.items), ontologyValues(hierShadow.items));
+    const childRow = hierKern.items.find(i => i.ref.id === 'h-child')!;
+    assert.equal(childRow.properties.localBudget, 300);
+    assert.equal(childRow.properties.parentBudget, null, 'Self-linked finance parent secretBudget must be masked across chained derived');
+
+    // 3. Cross-process pg_notify watermark freshness barrier + autonomous Funnel wake-up (with 60,000ms poll interval!):
+    //    (a) Commit an edit from `writerDb` and IMMEDIATELY call `evaluateWithKernel` on `f.db` BEFORE any polling loop —
+    //        `syncCommitListener()` deterministically drains the notification so `versionOf` sees the new commit at once!
     writerDb = new Database(f.url, f.schema, f.db.runtimeId);
     const writerAccess = await Access.load(writerDb, fullPrincipal, undefined, [f.model.document.id]);
     const writerGraph = new Objects(writerDb, f.model, writerAccess);
-    const notifyStarted = performance.now();
     await writerGraph.edit({ type: 'TelemetryNode', id: 'n-2' }, 1, { score: 85, title: 'Node Beta v2' });
 
-    // Wait briefly for kernel Funnel's async pg_notify task to apply the commit (must be << 60,000ms poll interval!)
-    let funnelPos = 0;
+    const immAccess = await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]);
+    const immediatePage = await evaluateWithKernel(
+      kernel,
+      f.model,
+      immAccess,
+      new Objects(f.db, f.model, immAccess),
+      { set: { op: 'query', query: { type: 'TelemetryNode', where: { id: 'n-2' } } }, limit: 5 },
+    );
+    assert(immediatePage);
+    assert.equal(immediatePage.items[0]!.revision, 2, 'Immediate post-commit evaluateWithKernel must never see stale watermark');
+    assert.equal(immediatePage.items[0]!.properties.score, 85);
+    assert.equal(immediatePage.items[0]!.properties.doubleScore, 170);
+
+    //    (b) Commit a second edit from `writerDb` and verify `funnel.rs` autonomously advances via `LISTEN eigos_change_commits`
+    //        without any `/query` call despite the 60,000ms poll interval!
+    const baselinePos = (await kernel.positions())[owner] ?? 0;
+    const notifyStarted = performance.now();
+    await writerGraph.edit({ type: 'TelemetryNode', id: 'n-2' }, 2, { score: 95, title: 'Node Beta v3' });
+    let funnelPos = baselinePos;
     while (performance.now() - notifyStarted < 3000) {
       const pos = await kernel.positions();
       funnelPos = pos[owner] ?? 0;
-      if (funnelPos >= 3) break;
+      if (funnelPos > baselinePos) break;
       await delay(15);
     }
     const notifyElapsedMs = performance.now() - notifyStarted;
-    assert(funnelPos >= 3, `Expected funnel to advance via pg_notify without polling, got position ${funnelPos}`);
+    assert(funnelPos > baselinePos, `Expected funnel to advance via pg_notify without polling, got ${funnelPos} <= ${baselinePos}`);
     assert(notifyElapsedMs < 2500, `Expected sub-second pg_notify funnel wake-up despite 60s poll_ms, took ${notifyElapsedMs}ms`);
 
-    // Verify `f.db` (separate process pool!) also received the pg_notify watermark update and serves revision=2, score=85!
     await shadowSets.evaluate(await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]), f.model, {
       set: setExpr,
       limit: 10,
@@ -509,9 +590,9 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
       { set: { op: 'query', query: { type: 'TelemetryNode', where: { id: 'n-2' } } }, limit: 5 },
     );
     assert(postNotifyPage);
-    assert.equal(postNotifyPage.items[0]!.revision, 2);
-    assert.equal(postNotifyPage.items[0]!.properties.score, 85);
-    assert.equal(postNotifyPage.items[0]!.properties.doubleScore, 170);
+    assert.equal(postNotifyPage.items[0]!.revision, 3);
+    assert.equal(postNotifyPage.items[0]!.properties.score, 95);
+    assert.equal(postNotifyPage.items[0]!.properties.doubleScore, 190);
 
     // 4. Scenario staged edit also hydrates revision & properties accurately through Kernel Snapshot + Overlay!
     const scenarios = new Scenarios(f.db);
@@ -519,7 +600,7 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
     const scn = await scenarios.create(scnAccess, f.model, { requestId: 'scn-hyd-1', name: 'Hydrated Scenario', kind: 'persisted' });
     const scnModel = f.model.scoped(scn.id, undefined);
     const scnGraph = new Objects(f.db, scnModel, scnAccess);
-    await scnGraph.edit({ type: 'TelemetryNode', id: 'n-2' }, 2, { score: 200, title: 'Scenario Staged Beta' });
+    await scnGraph.edit({ type: 'TelemetryNode', id: 'n-2' }, 3, { score: 200, title: 'Scenario Staged Beta' });
 
     const scnReadAccess = await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]);
     const scnRes = await evaluateWithKernel(kernel, scnModel, scnReadAccess, new Objects(f.db, scnModel, scnReadAccess), {
@@ -527,7 +608,7 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
       limit: 5,
     });
     assert(scnRes);
-    assert.equal(scnRes.items[0]!.revision, 3);
+    assert.equal(scnRes.items[0]!.revision, 4);
     assert.equal(scnRes.items[0]!.properties.title, 'Scenario Staged Beta');
     assert.equal(scnRes.items[0]!.properties.doubleScore, 400);
   } finally {
@@ -913,6 +994,44 @@ test('Database.readQuery singleflights concurrent strong-consistency WAL LSN pro
     await replicaDb.readQuery(`SELECT id FROM ${replicaDb.schema}.objects WHERE projection = $1`, [f.model.projection]);
     await replicaDb.readQuery(`SELECT id FROM ${replicaDb.schema}.objects WHERE projection = $1`, [f.model.projection]);
     assert.equal(primaryLsnProbes, 3);
+
+    // Post-invocation LSN barrier: a reader B arriving AFTER reader A's primary LSN probe is already in flight on the wire
+    // must NOT reuse A's pre-invocation LSN — it must start a subsequent wave after A finishes!
+    let inFlightBarrierHit = false;
+    let releaseProbeA!: () => void;
+    const probeAGate = new Promise<void>(resolve => { releaseProbeA = resolve; });
+    let notifyProbeADispatched!: () => void;
+    const probeADispatched = new Promise<void>(resolve => { notifyProbeADispatched = resolve; });
+    let barrierProbes = 0;
+    (replicaDb.pool as unknown as { query: (...args: unknown[]) => Promise<unknown> }).query = async (...args: unknown[]) => {
+      const sql = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string })?.text ?? '';
+      if (sql.includes('pg_current_wal_lsn')) {
+        barrierProbes++;
+        if (barrierProbes === 1) {
+          notifyProbeADispatched();
+          await probeAGate;
+        } else {
+          inFlightBarrierHit = true;
+        }
+      }
+      return (origPoolQuery as (...a: unknown[]) => Promise<unknown>)(...args);
+    };
+    const readAPromise = replicaDb.readQuery<{ id: string }>(
+      `SELECT id FROM ${replicaDb.schema}.objects WHERE projection = $1 AND type = 'Sensor'`,
+      [f.model.projection],
+    );
+    await probeADispatched;
+    // Write a new Sensor row AFTER A's LSN probe was dispatched, then start reader B while A's probe is still blocked!
+    await graph.create({ type: 'Sensor', id: 'seed-s2' }, { id: 'seed-s2', name: 'Seed 2', weight: 20 });
+    const readBPromise = replicaDb.readQuery<{ id: string }>(
+      `SELECT id FROM ${replicaDb.schema}.objects WHERE projection = $1 AND id = 'seed-s2'`,
+      [f.model.projection],
+    );
+    releaseProbeA();
+    const [, readBRes] = await Promise.all([readAPromise, readBPromise]);
+    assert.equal(barrierProbes, 2, 'Reader B arriving while A is in flight must trigger a post-invocation second LSN wave');
+    assert.equal(inFlightBarrierHit, true);
+    assert.deepEqual(readBRes.rows.map(r => r.id), ['seed-s2']);
 
     // 2. Actions SQL coalescing: applyBatch (4 items -> 1 unnest request lock query), hotEdits editObject, validate, and undo!
     const actions = f.runtime.actions;

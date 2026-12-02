@@ -416,14 +416,35 @@ function recordDerivedExprFields(
   }
 }
 
-function hasLinkedCellPolicy(type: string, rootType: string, expr: KernelDerived): boolean {
-  if (expr.op === 'linked') {
-    const target = expr.steps.at(-1)?.target;
-    return Boolean(target && expr.value && hasLinkedCellPolicy(target, rootType, expr.value));
+function hasLinkedCellPolicy(
+  plan: KernelPlan,
+  type: string,
+  expr: KernelDerived,
+  crossedLink = false,
+  seen = new Set<string>(),
+): boolean {
+  switch (expr.op) {
+    case 'literal':
+      return false;
+    case 'field':
+      return crossedLink && Boolean(expr.policy);
+    case 'derived': {
+      const key = `${type}.${expr.column}:${crossedLink ? 1 : 0}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      const spec = plan.derived[type]?.find(item => item.column === expr.column);
+      return Boolean(spec && ((crossedLink && Boolean(spec.policy)) || hasLinkedCellPolicy(plan, type, spec.expr, crossedLink, seen)));
+    }
+    case 'arith':
+      return (
+        hasLinkedCellPolicy(plan, type, expr.left, crossedLink, seen) ||
+        hasLinkedCellPolicy(plan, type, expr.right, crossedLink, seen)
+      );
+    case 'linked': {
+      const target = expr.steps.at(-1)?.target;
+      return Boolean(target && expr.value && hasLinkedCellPolicy(plan, target, expr.value, true, seen));
+    }
   }
-  if (expr.op === 'field') return Boolean(expr.policy) && type !== rootType;
-  if (expr.op === 'arith') return hasLinkedCellPolicy(type, rootType, expr.left) || hasLinkedCellPolicy(type, rootType, expr.right);
-  return false;
 }
 
 /**
@@ -444,7 +465,7 @@ function hydrateFromKernel(
       return undefined;
     }
     for (const spec of plan.derived[r.type] ?? []) {
-      if (hasLinkedCellPolicy(r.type, r.type, spec.expr)) return undefined;
+      if (hasLinkedCellPolicy(plan, r.type, spec.expr)) return undefined;
     }
   }
   const out: ObjectData[] = [];

@@ -280,7 +280,8 @@ export class Actions {
     const suppliedClient = scenarioEvaluation?.client ?? batchClient;
     const transaction = <T>(run: (client: Sql) => Promise<T>) =>
       suppliedClient ? run(suppliedClient) : this.db.transaction(run);
-    if (!hotPrior && !model.evaluation && !hints?.accessFresh && !hints?.modelFresh) {
+    const isApplyScenario = Boolean(model.actions.get(actionName)?.rules?.some(rule => rule.op === 'applyScenario'));
+    if (!hotPrior && !model.evaluation && !hints?.accessFresh && !hints?.modelFresh && !isApplyScenario) {
       const row = (await this.db.query<{ security_epoch: string | null; active_release: string | null }>(
         `SELECT
            (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
