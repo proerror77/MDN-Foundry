@@ -50,6 +50,7 @@ pub struct Ctx {
   pub columns: tokio::sync::Mutex<HashMap<(String, String), DataFrame>>,
   pub reads: std::sync::Mutex<Vec<Read>>,
   /// The Scenario the query reads, with the single-valued ends of each link.
+  #[allow(clippy::type_complexity)]
   pub scenario: Option<(Arc<Overlay>, HashMap<String, (bool, bool)>)>,
 }
 
@@ -524,17 +525,17 @@ async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> R
           let arr = batch.column(idx).as_ref();
           for row in 0..n { collect_string_list_cell(arr, row, &mut compartments)?; }
         }
-        if let Some(idx) = id_col {
-          if !over_limit {
-            if total > TRACKED {
-              over_limit = true;
-              tracked_ids.clear();
-              tracked_ids.shrink_to_fit();
-            } else {
-              let arr = batch.column(idx).as_ref();
-              tracked_ids.reserve(n);
-              for row in 0..n { tracked_ids.push(req_str_at(arr, row)?.to_owned()); }
-            }
+        if let Some(idx) = id_col
+          && !over_limit
+        {
+          if total > TRACKED {
+            over_limit = true;
+            tracked_ids.clear();
+            tracked_ids.shrink_to_fit();
+          } else {
+            let arr = batch.column(idx).as_ref();
+            tracked_ids.reserve(n);
+            for row in 0..n { tracked_ids.push(req_str_at(arr, row)?.to_owned()); }
           }
         }
         if let Some(idx) = markings_col {
@@ -590,7 +591,7 @@ async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> R
       }
       for cf in spec.classified_fields.iter().filter(|cf| cf.policy.is_some()) {
         let p = cf.policy.as_ref().unwrap();
-        let has_field = coalesce(vec![array_has_any(column("$present_classified"), string_list(&[cf.name.clone()])), lit(false)]);
+        let has_field = coalesce(vec![array_has_any(column("$present_classified"), string_list(std::slice::from_ref(&cf.name))), lit(false)]);
         let matched = rows_frame
           .clone()
           .filter(predicate(p, stored_kinds)?.and(has_field))
@@ -783,6 +784,85 @@ async fn part_frame_for_ids(
 
 fn format_membership(count: u64, sum: u64) -> String { format!("{count:x}-{sum:016x}") }
 
+/// Materializes full object `{ type, id, revision, properties, derived? }` payloads for a single page of `(type, id)` pairs
+/// directly from the same immutable `Snapshot` (and Scenario `Overlay`), returning `Ok(None)` cleanly if any row came from
+/// a legacy checkpoint without `$revision` / `__raw_json` so the TypeScript client falls back to `hydrate()`.
+async fn hydrate_page_rows(
+  snapshot: &Snapshot,
+  owner: &Ctx,
+  page_refs: &[(&str, &str)],
+) -> Result<Option<Vec<Value>>, Failure> {
+  if page_refs.is_empty() {
+    return Ok(Some(Vec::new()));
+  }
+  let mut ids_by_type: HashMap<&str, HashSet<&str>> = HashMap::new();
+  for &(t, id) in page_refs {
+    ids_by_type.entry(t).or_default().insert(id);
+  }
+  let mut by_ref: HashMap<(String, String), Value> = HashMap::with_capacity(page_refs.len());
+  for (kind, id_set) in ids_by_type {
+    let mut builder = StringBuilder::with_capacity(id_set.len(), id_set.iter().map(|s| s.len()).sum());
+    for &id in &id_set {
+      builder.append_value(id);
+    }
+    let (wanted_table, _) = strings_table(strings_schema(&["$hid"]), vec![builder])?;
+    let wanted = snapshot.ctx.read_table(wanted_table).map_err(internal)?;
+    let rows = objects(snapshot, owner, kind, None)
+      .await?
+      .join(wanted, JoinType::LeftSemi, &["$id"], &["$hid"], None)
+      .map_err(internal)?;
+    let row_schema = rows.schema().as_arrow().clone();
+    if row_schema.index_of("$revision").is_err() || row_schema.index_of("__raw_json").is_err() {
+      return Ok(None);
+    }
+    let derived_cols: Vec<String> = owner
+      .derived
+      .get(kind)
+      .map(|specs| specs.iter().map(|s| s.column.clone()).collect())
+      .unwrap_or_default();
+    let mut proj = Vec::with_capacity(3 + derived_cols.len());
+    proj.push(column("$id"));
+    proj.push(column("$revision"));
+    proj.push(column("__raw_json"));
+    for d in &derived_cols {
+      proj.push(column(d));
+    }
+    let batches = rows.select(proj).map_err(internal)?.collect().await.map_err(internal)?;
+    for batch in &batches {
+      let n = batch.num_rows();
+      if n == 0 { continue; }
+      let id_col = batch.column(0).as_ref();
+      let rev_col = batch.column(1).as_ref();
+      let raw_col = batch.column(2).as_ref();
+      for row in 0..n {
+        let id = req_str_at(id_col, row)?;
+        let Some(rev) = i64_at(rev_col, row)? else { return Ok(None) };
+        let Some(raw_str) = str_at(raw_col, row)? else { return Ok(None) };
+        let props: Value = serde_json::from_str(raw_str).map_err(internal)?;
+        let mut entry = Map::with_capacity(5);
+        entry.insert("type".into(), Value::String(kind.to_owned()));
+        entry.insert("id".into(), Value::String(id.to_owned()));
+        entry.insert("revision".into(), json!(rev));
+        entry.insert("properties".into(), props);
+        if !derived_cols.is_empty() {
+          let mut d_map = Map::with_capacity(derived_cols.len());
+          for (d_idx, d_name) in derived_cols.iter().enumerate() {
+            d_map.insert(d_name.clone(), array_value_to_json(batch.column(3 + d_idx).as_ref(), row)?);
+          }
+          entry.insert("derived".into(), Value::Object(d_map));
+        }
+        by_ref.insert((kind.to_owned(), id.to_owned()), Value::Object(entry));
+      }
+    }
+  }
+  let mut out = Vec::with_capacity(page_refs.len());
+  for &(t, id) in page_refs {
+    let Some(val) = by_ref.get(&(t.to_owned(), id.to_owned())) else { return Ok(None) };
+    out.push(val.clone());
+  }
+  Ok(Some(out))
+}
+
 /// Compares two rows `(batch_a, row_a)` and `(batch_b, row_b)` across `order_cols`, then JSON-encoded `$type` and `$id`.
 fn compare_query_rows(
   batches: &[RecordBatch],
@@ -841,6 +921,7 @@ fn compare_query_rows(
 
 pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<Overlay>>) -> Result<Value, Failure> {
   let started = Instant::now();
+  let want_hydrate = request.hydrate;
   let scopes = if request.scopes.is_empty() {
     vec![request.owner.clone()]
   } else {
@@ -889,25 +970,31 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
         }
       }
 
-      let refs: Vec<Value> = if offset < entries.len() && limit > 0 {
+      let page_pairs: Vec<(&str, &str)> = if offset < entries.len() && limit > 0 {
         let end = offset.saturating_add(limit).min(entries.len());
         if end < entries.len() {
           entries.select_nth_unstable_by(end - 1, |a, b| a.0.cmp(b.0));
         }
         entries[..end].sort_unstable_by(|a, b| a.0.cmp(b.0));
-        entries[offset..end].iter().map(|(_, t, id)| json!({ "type": t, "id": id })).collect()
+        entries[offset..end].iter().map(|&(_, t, id)| (t, id)).collect()
       } else {
         Vec::new()
       };
+      let refs: Vec<Value> = page_pairs.iter().map(|&(t, id)| json!({ "type": t, "id": id })).collect();
+      let hydrated = if want_hydrate { hydrate_page_rows(snapshot, &owner, &page_pairs).await? } else { None };
       let types: Vec<Value> = distinct_types.into_iter().map(Value::String).collect();
-      Ok(json!({
+      let mut out = json!({
         "total": total,
         "refs": refs,
         "types": types,
         "membership": format_membership(total, sum),
         "reads": reads,
         "elapsedMs": started.elapsed().as_secs_f64() * 1000.0
-      }))
+      });
+      if let Some(items) = hydrated {
+        out["hydrated"] = Value::Array(items);
+      }
+      Ok(out)
     }
 
     Output::Query { offset, limit, parts, kinds, order } => {
@@ -954,8 +1041,9 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
         }
       }
 
-      let (refs, membership) = if parts.is_empty() || total == 0 {
-        (Vec::new(), format_membership(total, set_sum))
+      let (refs, hydrated, membership) = if parts.is_empty() || total == 0 {
+        let empty_hyd = if want_hydrate { Some(Vec::new()) } else { None };
+        (Vec::new(), empty_hyd, format_membership(total, set_sum))
       } else {
         let mut frames = Vec::new();
         for (part, projection) in validated_parts {
@@ -965,7 +1053,10 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
         }
         let mut iter = frames.into_iter();
         match iter.next() {
-          None => (Vec::new(), format_membership(total, set_sum)),
+          None => {
+            let empty_hyd = if want_hydrate { Some(Vec::new()) } else { None };
+            (Vec::new(), empty_hyd, format_membership(total, set_sum))
+          }
           Some(first) => {
             let members = iter.try_fold(first, |acc, next| acc.union(next)).map_err(internal)?;
             let member_batches = members.collect().await.map_err(internal)?;
@@ -1008,7 +1099,7 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
               }
             }
 
-            let refs = if offset < positions.len() && limit > 0 {
+            let page_pairs: Vec<(&str, &str)> = if offset < positions.len() && limit > 0 {
               let jtypes: HashMap<String, String> =
                 parts.iter().map(|p| (p.r#type.clone(), serde_json::to_string(&p.r#type).unwrap())).collect();
               let mut cmp_err: Option<Failure> = None;
@@ -1029,30 +1120,36 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
               positions[..end].sort_unstable_by(&mut cmp);
               if let Some(err) = cmp_err { return Err(err); }
 
-              let mut out_refs = Vec::with_capacity(end - offset);
+              let mut pairs = Vec::with_capacity(end - offset);
               for &(b_idx, row) in &positions[offset..end] {
                 let batch = &member_batches[b_idx];
                 let t = req_str_at(batch.column(1).as_ref(), row)?;
                 let id = req_str_at(batch.column(2).as_ref(), row)?;
-                out_refs.push(json!({ "type": t, "id": id }));
+                pairs.push((t, id));
               }
-              out_refs
+              pairs
             } else {
               Vec::new()
             };
+            let refs: Vec<Value> = page_pairs.iter().map(|&(t, id)| json!({ "type": t, "id": id })).collect();
+            let hydrated = if want_hydrate { hydrate_page_rows(snapshot, &owner, &page_pairs).await? } else { None };
 
-            (refs, format_membership(m_count, m_sum))
+            (refs, hydrated, format_membership(m_count, m_sum))
           }
         }
       };
 
-      Ok(json!({
+      let mut out = json!({
         "total": total,
         "refs": refs,
         "membership": membership,
         "reads": reads,
         "elapsedMs": started.elapsed().as_secs_f64() * 1000.0
-      }))
+      });
+      if let Some(items) = hydrated {
+        out["hydrated"] = Value::Array(items);
+      }
+      Ok(out)
     }
 
     Output::Aggregate { parts, kinds, group_by, metrics } => {
@@ -1181,12 +1278,12 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
           let mut values = Map::with_capacity(metric_indices.len());
           for &(name, idx) in &metric_indices {
             let col = batch.column(idx).as_ref();
-            if !col.is_null(row) && matches!(col.data_type(), DataType::Float64 | DataType::Float32) {
-              if let Some(v) = f64_at(col, row)? {
-                if !v.is_finite() {
-                  return Err(fallback("numeric aggregation overflow"));
-                }
-              }
+            if !col.is_null(row)
+              && matches!(col.data_type(), DataType::Float64 | DataType::Float32)
+              && let Some(v) = f64_at(col, row)?
+              && !v.is_finite()
+            {
+              return Err(fallback("numeric aggregation overflow"));
             }
             values.insert(name.to_owned(), array_value_to_json(col, row)?);
           }
@@ -1205,6 +1302,6 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
 
 /// Helper kept for compatibility with any caller needing optional string extraction.
 #[allow(dead_code)]
-pub fn optional_str<'a>(array: &'a dyn datafusion::arrow::array::Array, row: usize) -> Result<Option<&'a str>, Failure> {
+pub fn optional_str(array: &dyn datafusion::arrow::array::Array, row: usize) -> Result<Option<&str>, Failure> {
   str_at(array, row)
 }

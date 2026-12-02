@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::checkpoint::{checkpoint, data_dir, restore};
 use crate::funnel::{catch_up, latest_commits};
@@ -63,11 +63,14 @@ pub struct AppState {
   pub checkpointed: Mutex<Option<(Arc<Snapshot>, Value)>>,
   pub metrics: Metrics,
   /// Cached Scenario overlays by `(projection, scope_key, scenario_id)` with last-use timestamp.
+  #[allow(clippy::type_complexity)]
   pub overlays: Mutex<HashMap<(String, String, String), (Arc<Overlay>, Instant)>>,
   /// Required loopback bearer token from `EIGOS_KERNEL_AUTH_TOKEN`, if configured.
   pub auth_token: Option<String>,
   /// Optional pinned database URL from `EIGOS_KERNEL_DATABASE_URL`.
   pub pinned_database: Option<String>,
+  /// Wakes background `follow` immediately when a projection finishes loading so `LISTEN` attaches with zero delay.
+  pub load_notify: Notify,
 }
 
 pub type Shared = Arc<AppState>;
@@ -90,10 +93,12 @@ impl AppState {
       overlays: Default::default(),
       auth_token,
       pinned_database,
+      load_notify: Notify::new(),
     })
   }
 }
 
+#[allow(clippy::result_large_err)]
 async fn require_bearer_auth(State(state): State<Shared>, req: Request, next: Next) -> Result<Response, Response> {
   if let Some(expected) = state.auth_token.as_deref() {
     let provided = req
@@ -128,6 +133,7 @@ pub async fn health(State(state): State<Shared>) -> Json<Value> {
       json!({
         "status": "ok",
         "protocol": PROTOCOL,
+        "hydrate": true,
         "loaded": true,
         "loads": state.metrics.loads.load(Ordering::Relaxed),
         "projection": s.request.projection,
@@ -149,6 +155,7 @@ pub async fn health(State(state): State<Shared>) -> Json<Value> {
     None => json!({
       "status": "ok",
       "protocol": PROTOCOL,
+      "hydrate": true,
       "loaded": false,
       "loads": state.metrics.loads.load(Ordering::Relaxed),
       "owners": 0,
@@ -173,10 +180,10 @@ pub async fn positions(State(state): State<Shared>) -> Json<Value> {
 
 /// Loads a projection: from its last checkpoint when that matches the database, otherwise from storage.
 pub async fn load_route(State(state): State<Shared>, Json(request): Json<LoadRequest>) -> Result<Json<Value>, Failure> {
-  if let Some(pinned) = state.pinned_database.as_deref() {
-    if request.database != pinned {
-      return Err(failure(StatusCode::FORBIDDEN, "Database URL does not match EIGOS_KERNEL_DATABASE_URL"));
-    }
+  if let Some(pinned) = state.pinned_database.as_deref()
+    && request.database != pinned
+  {
+    return Err(failure(StatusCode::FORBIDDEN, "Database URL does not match EIGOS_KERNEL_DATABASE_URL"));
   }
   let started = Instant::now();
   let (snapshot, restored) = {
@@ -201,6 +208,7 @@ pub async fn load_route(State(state): State<Shared>, Json(request): Json<LoadReq
     let snapshot = Arc::new(snapshot);
     *state.snapshot.write().await = Some(snapshot.clone());
     state.metrics.loads.fetch_add(1, Ordering::Relaxed);
+    state.load_notify.notify_waiters();
     (snapshot, restored)
   };
 
@@ -264,16 +272,16 @@ async fn execute_query(state: &Shared, request: QueryRequest) -> Result<Value, F
   let mut pending: Vec<(String, i64)> = Vec::new();
   if !request.min_commits.is_empty() {
     for scope in &effective_scopes {
-      if let Some(&needed) = request.min_commits.get(scope) {
-        if snapshot.position(scope) < needed {
-          pending.push((scope.clone(), needed));
-        }
+      if let Some(&needed) = request.min_commits.get(scope)
+        && snapshot.position(scope) < needed
+      {
+        pending.push((scope.clone(), needed));
       }
     }
-  } else if let Some(needed) = request.min_commit {
-    if snapshot.position(&request.owner) < needed {
-      pending.push((request.owner.clone(), needed));
-    }
+  } else if let Some(needed) = request.min_commit
+    && snapshot.position(&request.owner) < needed
+  {
+    pending.push((request.owner.clone(), needed));
   }
 
   if !pending.is_empty() {
@@ -349,10 +357,10 @@ pub async fn shutdown(state: Shared) {
     }
   };
   tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate => {} }
-  if data_dir().is_some() {
-    if let Some(snapshot) = state.snapshot.read().await.clone() {
-      let _ = checkpoint(&state, &snapshot).await;
-    }
+  if data_dir().is_some()
+    && let Some(snapshot) = state.snapshot.read().await.clone()
+  {
+    let _ = checkpoint(&state, &snapshot).await;
   }
 }
 

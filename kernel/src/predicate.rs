@@ -36,7 +36,7 @@ pub fn contains_spatial(p: &Predicate) -> bool {
 
 /// Splits top-level conjunctions into `(non_spatial, spatial)` predicates so non-spatial filters
 /// short-circuit before spatial UDFs (matching TypeScript `every()` CRS short-circuit semantics).
-pub fn split_spatial_conjuncts<'a>(p: &'a Predicate) -> (Vec<&'a Predicate>, Vec<&'a Predicate>) {
+pub fn split_spatial_conjuncts(p: &Predicate) -> (Vec<&Predicate>, Vec<&Predicate>) {
   fn collect<'a>(pred: &'a Predicate, non_spatial: &mut Vec<&'a Predicate>, spatial: &mut Vec<&'a Predicate>) {
     match pred {
       Predicate::All { predicates } => {
@@ -90,20 +90,32 @@ pub fn predicate(p: &Predicate, kinds: &HashMap<String, Kind>) -> Result<Expr, F
       coalesce(vec![column(name).not_eq(literal(kind_of(name)?, value)?), lit(true)])
     }
     Predicate::Gt { column: name, value } => {
-      kind_of(name)?;
-      coalesce(vec![column(name).gt(lit(*value)), lit(false)])
+      let kind = kind_of(name)?;
+      if !matches!(kind, Kind::String | Kind::Integer | Kind::Number) {
+        return Err(invalid(format!("{name} cannot be ordered")));
+      }
+      coalesce(vec![column(name).gt(literal(kind, value)?), lit(false)])
     }
     Predicate::Gte { column: name, value } => {
-      kind_of(name)?;
-      coalesce(vec![column(name).gt_eq(lit(*value)), lit(false)])
+      let kind = kind_of(name)?;
+      if !matches!(kind, Kind::String | Kind::Integer | Kind::Number) {
+        return Err(invalid(format!("{name} cannot be ordered")));
+      }
+      coalesce(vec![column(name).gt_eq(literal(kind, value)?), lit(false)])
     }
     Predicate::Lt { column: name, value } => {
-      kind_of(name)?;
-      coalesce(vec![column(name).lt(lit(*value)), lit(false)])
+      let kind = kind_of(name)?;
+      if !matches!(kind, Kind::String | Kind::Integer | Kind::Number) {
+        return Err(invalid(format!("{name} cannot be ordered")));
+      }
+      coalesce(vec![column(name).lt(literal(kind, value)?), lit(false)])
     }
     Predicate::Lte { column: name, value } => {
-      kind_of(name)?;
-      coalesce(vec![column(name).lt_eq(lit(*value)), lit(false)])
+      let kind = kind_of(name)?;
+      if !matches!(kind, Kind::String | Kind::Integer | Kind::Number) {
+        return Err(invalid(format!("{name} cannot be ordered")));
+      }
+      coalesce(vec![column(name).lt_eq(literal(kind, value)?), lit(false)])
     }
     Predicate::In { column: name, values } => {
       let kind = kind_of(name)?;

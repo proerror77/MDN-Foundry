@@ -3,6 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
 import { combineClassification, marksClassification, sensitivityRank, type Classification } from '../../ontology/classification.js';
+import { documentChunkType } from '../../ontology/documents.js';
+import { validator } from '../../ontology/model.js';
 import { processLogTarget } from '../../ontology/process-definition.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
@@ -14,7 +16,11 @@ import type { Objects } from '../objects.js';
 import type { z } from 'zod';
 import { nestedValue } from '../query-filter.js';
 import type { querySchema } from '../objects.js';
-import { compileAggregate, compileFollow, compileQueryOrder, compileSet, loadedColumns, showsType, storedPushdown, type KernelPlan } from './plan.js';
+import { scenarioMetadataType } from '../scenario-metadata.js';
+import {
+  compileAggregate, compileFollow, compileQueryOrder, compileSet, loadedColumns, showsType, storedPushdown,
+  type KernelDerived, type KernelPlan,
+} from './plan.js';
 
 type ParentRead = { type: string; count: number; rank?: number | null; compartments?: string[]; ids?: string[]; overLimit?: true; markings?: string[] };
 /** What the kernel read of one type: the rows the reference reads to evaluate the same set. */
@@ -29,10 +35,11 @@ type Reads = { type: string; count: number; rank?: number | null; compartments?:
   parentRead?: ParentRead }[];
 /** `commit` is the owner's last commit the answer reflects; `commits` maps each queried scope to its applied commit. */
 /** `membership` digests the members, so a cursor can tell whether they changed between pages. */
-type PageResponse = { total: number; refs: ObjectRef[]; types: string[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
+type HydratedKernelRow = { type: string; id: string; revision: number; properties: Record<string, unknown>; derived?: Record<string, unknown> };
+type PageResponse = { total: number; refs: ObjectRef[]; hydrated?: HydratedKernelRow[]; types: string[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 type AggregateResponse = { count: number; items: { group: Record<string, unknown>; metrics: Record<string, number | null> }[]; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 /** `membership` digests the members and the values they are ordered by. */
-type QueryResponse = { total: number; refs: ObjectRef[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
+type QueryResponse = { total: number; refs: ObjectRef[]; hydrated?: HydratedKernelRow[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 /**
  * The version a query needs: the projection it was compiled for, and each readable scope's latest commit when it started,
  * which the kernel applies before it answers, waiting at most `waitMs`.
@@ -162,6 +169,7 @@ export class KernelClient {
     return new KernelClient(url.replace(/\/$/, ''), undefined, authToken);
   }
   private protocol?: Promise<number>;
+  private hydrateCapable?: Promise<boolean>;
   private authHeaders(): Record<string, string> {
     return this.authToken ? { authorization: `Bearer ${this.authToken}` } : {};
   }
@@ -173,6 +181,11 @@ export class KernelClient {
   async supports(level: number) {
     this.protocol ??= this.health().then(health => health.protocol ?? 1, () => 0);
     return await this.protocol >= level;
+  }
+  /** Whether `/query` supports inline hydrated object payloads from the immutable Arrow `Snapshot`. */
+  async supportsHydrate() {
+    this.hydrateCapable ??= this.health().then(health => Boolean(health.hydrate), () => false);
+    return await this.hydrateCapable;
   }
   /** The kernel process ID, when this client started it. */
   get pid() { return this.child?.pid; }
@@ -245,7 +258,7 @@ export class KernelClient {
     if (!loaded) throw new Error('Kernel load failed');
     return loaded;
   }
-  private planBody(owner: string, plan: KernelPlan, output: unknown, version?: KernelVersion) {
+  private planBody(owner: string, plan: KernelPlan, output: unknown, version?: KernelVersion, hydrate?: boolean) {
     const parentFilters = Object.keys(plan.parentFilters).length ? { parentFilters: plan.parentFilters } : {};
     const typeScopes = plan.typeScopes && Object.keys(plan.typeScopes).length ? { typeScopes: plan.typeScopes } : {};
     return {
@@ -258,16 +271,17 @@ export class KernelClient {
       ...typeScopes,
       output,
       ...version,
+      ...(hydrate ? { hydrate: true } : {}),
     };
   }
-  page(owner: string, plan: KernelPlan, offset: number, limit: number, version?: KernelVersion) {
-    return this.post<PageResponse>('/query', this.planBody(owner, plan, { kind: 'page', offset, limit }, version));
+  page(owner: string, plan: KernelPlan, offset: number, limit: number, version?: KernelVersion, hydrate = false) {
+    return this.post<PageResponse>('/query', this.planBody(owner, plan, { kind: 'page', offset, limit }, version, hydrate));
   }
   aggregate(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileAggregate>>, version?: KernelVersion) {
     return this.post<AggregateResponse>('/query', this.planBody(owner, plan, output, version));
   }
-  query(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileQueryOrder>>, version?: KernelVersion) {
-    return this.post<QueryResponse>('/query', this.planBody(owner, plan, output, version));
+  query(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileQueryOrder>>, version?: KernelVersion, hydrate = false) {
+    return this.post<QueryResponse>('/query', this.planBody(owner, plan, output, version, hydrate));
   }
   async queryTimeSeries(request: Record<string, unknown>) {
     if (!await this.supports(4)) return undefined;
@@ -280,7 +294,7 @@ export class KernelClient {
     const response = await fetch(this.url + '/health', { headers: this.authHeaders() });
     if (!response.ok) throw new KernelFailed(`Kernel /health failed with ${response.status}`, response.status === 503);
     return await response.json() as {
-      status?: string; loaded: boolean; protocol?: number; loads?: number; projection?: string;
+      status?: string; loaded: boolean; protocol?: number; hydrate?: boolean; loads?: number; projection?: string;
       objects?: number; edges?: number; changed?: number;
       owners?: number; bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
       queries?: number; fallbacks?: number; stale?: number; overlays?: number; poolIdle?: number;
@@ -351,16 +365,108 @@ export async function evaluateWithKernel(kernel: KernelClient, model: PublishedO
   });
   if (!plan) return undefined;
   const actor = access.actorOwner;
-  const response = await kernel.page(actor, plan, input.offset ?? 0, input.limit, version);
+  const inlineHydrate = await kernel.supportsHydrate();
+  const response = await kernel.page(actor, plan, input.offset ?? 0, input.limit, version, inlineHydrate);
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   // The reference shows every member in the view, and fails for a member of a type the view cannot show.
   if (input.view && response.types.some(type => !showsType(model, input.view!, type))) return undefined;
   if (protocol >= 3 && response.total > 0) observeInterfaceView(access, model, input.view);
-  const objects = await hydrate(graph, response.refs);
-  // A member deleted or hidden since the kernel answered, or a Scenario edited since, leaves the page to the reference.
-  if (!objects || !await unchangedSince(graph, model, actor, version)) return undefined;
+  let objects = response.hydrated ? hydrateFromKernel(model, access, graph, plan, response.hydrated) : undefined;
+  if (!objects) {
+    objects = await hydrate(graph, response.refs);
+    // A member deleted or hidden since the kernel answered, or a Scenario edited since, leaves the page to the reference.
+    if (!objects || !await unchangedSince(graph, model, actor, version)) return undefined;
+  }
   const items = objects.map(object => projectView(access, model, object, input.view));
   return { items, total: response.total, membership: response.membership, commit: response.commit, elapsedMs: response.elapsedMs };
+}
+
+function recordDerivedExprFields(
+  access: Access,
+  model: PublishedOntology,
+  plan: KernelPlan,
+  type: string,
+  expr: KernelDerived,
+  seen = new Set<string>(),
+) {
+  switch (expr.op) {
+    case 'literal':
+      return;
+    case 'field':
+      access.property(model, type, expr.column);
+      return;
+    case 'derived': {
+      const key = `${type}.${expr.column}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const spec = plan.derived[type]?.find(item => item.column === expr.column);
+      if (spec && !spec.hidden) recordDerivedExprFields(access, model, plan, type, spec.expr, seen);
+      return;
+    }
+    case 'arith':
+      recordDerivedExprFields(access, model, plan, type, expr.left, seen);
+      recordDerivedExprFields(access, model, plan, type, expr.right, seen);
+      return;
+    case 'linked': {
+      if (!expr.value || expr.steps.some(step => step.visible === false)) return;
+      const target = expr.steps.at(-1)?.target;
+      if (target) recordDerivedExprFields(access, model, plan, target, expr.value, seen);
+      return;
+    }
+  }
+}
+
+function hasLinkedCellPolicy(type: string, rootType: string, expr: KernelDerived): boolean {
+  if (expr.op === 'linked') {
+    const target = expr.steps.at(-1)?.target;
+    return Boolean(target && expr.value && hasLinkedCellPolicy(target, rootType, expr.value));
+  }
+  if (expr.op === 'field') return Boolean(expr.policy) && type !== rootType;
+  if (expr.op === 'arith') return hasLinkedCellPolicy(type, rootType, expr.left) || hasLinkedCellPolicy(type, rootType, expr.right);
+  return false;
+}
+
+/**
+ * Hydrates objects directly from the Kernel's immutable Arrow `Snapshot` response, applying identical schema parsing,
+ * row/marking/clearance checks, property/cell masking, and derived property validation without any PostgreSQL round-trip.
+ */
+function hydrateFromKernel(
+  model: PublishedOntology,
+  access: Access,
+  graph: Objects,
+  plan: KernelPlan,
+  rows: readonly HydratedKernelRow[],
+): ObjectData[] | undefined {
+  if (!rows.length) return [];
+  if (graph.db.objectScoped(graph.client)) return undefined;
+  for (const r of rows) {
+    if (r.type === documentChunkType || r.type === scenarioMetadataType || Boolean(processLogTarget(model, r.type))) {
+      return undefined;
+    }
+    for (const spec of plan.derived[r.type] ?? []) {
+      if (hasLinkedCellPolicy(r.type, r.type, spec.expr)) return undefined;
+    }
+  }
+  const out: ObjectData[] = [];
+  for (const raw of rows) {
+    const ref: ObjectRef = { type: raw.type, id: raw.id };
+    const parsed = model.parseObject(ref, raw.properties);
+    const masked = graph.maskSnapshot(ref, parsed);
+    if (!masked) return undefined;
+    const definitions = model.object(ref.type).properties;
+    for (const [name, definition] of Object.entries(definitions)) {
+      if (!definition.derived) continue;
+      const allowed = access.cell(model, ref.type, name, parsed);
+      if (allowed) {
+        const spec = plan.derived[ref.type]?.find(item => item.column === name);
+        if (spec && !spec.hidden) recordDerivedExprFields(access, model, plan, ref.type, spec.expr);
+      }
+      const rawVal = allowed && raw.derived && Object.hasOwn(raw.derived, name) ? raw.derived[name] ?? null : null;
+      masked[name] = rawVal === null ? null : validator(definition.schema).parse(rawVal);
+    }
+    out.push({ ref, revision: Number(raw.revision), properties: masked });
+  }
+  return out;
 }
 
 /** Reads a page's objects as `read` does, together and in page order: undefined when one of them is gone or no longer visible. */
@@ -391,6 +497,13 @@ async function versionOf(kernel: KernelClient, model: PublishedOntology, access:
   const actor = access.actorOwner;
   const scopes = [...graph.effectiveReadScopes];
   if (!model.scenario) {
+    if (graph.client === graph.db.pool) {
+      const minCommits = await graph.db.getCommitWatermarks(scopes);
+      if (scopes.length === 1 && scopes[0] === actor) {
+        return { projection: model.projection, minCommit: minCommits[actor] ?? 0, scopes };
+      }
+      return { projection: model.projection, minCommit: minCommits[actor] ?? 0, minCommits, scopes };
+    }
     if (scopes.length === 1 && scopes[0] === actor) {
       const minCommit = Number(await latestCommit(graph.db, actor, graph.client));
       return { projection: model.projection, minCommit, scopes };
@@ -568,7 +681,8 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
   const output = plan && compileQueryOrder(model, access, plan, query, input.offset, limit, graph.recordsStoredOrderFields(query));
   if (!plan || !output) return undefined;
   const actor = access.actorOwner;
-  const response = await kernel.query(actor, plan, output, version);
+  const inlineHydrate = await kernel.supportsHydrate();
+  const response = await kernel.query(actor, plan, output, version, inlineHydrate);
   if (completePage && response && response.total !== response.refs.length) return undefined;
   if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
   const contract = model.interfaces.get(query.type);
@@ -582,8 +696,11 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
       }
     }
   }
-  const objects = await hydrate(graph, response.refs);
-  if (!objects || ((response.refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
+  let objects = response.hydrated ? hydrateFromKernel(model, access, graph, plan, response.hydrated) : undefined;
+  if (!objects) {
+    objects = await hydrate(graph, response.refs);
+    if (!objects || ((response.refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
+  }
   const definitions = contract?.properties ?? model.object(query.type).properties;
   const items = objects.map(object => {
     // As the reference projects each match: every field of the query's type, null where the type maps none.
@@ -617,10 +734,17 @@ export async function followWithKernel(kernel: KernelClient, model: PublishedOnt
   const bounded = many && plan.set.op === 'traverse'
     ? { ...plan, set: { ...plan.set, op: 'boundedTraverse' as const, limit: input.maximum } } : plan;
   const actor = access.actorOwner;
-  const response = await kernel.page(actor, bounded, 0, input.maximum + 1, version);
+  const inlineHydrate = await kernel.supportsHydrate();
+  const response = await kernel.page(actor, bounded, 0, input.maximum + 1, version, inlineHydrate);
   if (!response || !observeReads(access, model, plan, response.reads) || response.total > input.maximum) return undefined;
   const refs = [...response.refs].sort((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)));
-  const objects = await hydrate(graph, refs);
-  if (!objects || ((refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
+  const sortedHydrated = response.hydrated
+    ? [...response.hydrated].sort((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)))
+    : undefined;
+  let objects = sortedHydrated ? hydrateFromKernel(model, access, graph, plan, sortedHydrated) : undefined;
+  if (!objects) {
+    objects = await hydrate(graph, refs);
+    if (!objects || ((refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
+  }
   return objects;
 }

@@ -103,10 +103,10 @@ pub enum Predicate {
   Const { value: bool },
   Eq { column: String, value: Value },
   Ne { column: String, value: Value },
-  Gt { column: String, value: f64 },
-  Gte { column: String, value: f64 },
-  Lt { column: String, value: f64 },
-  Lte { column: String, value: f64 },
+  Gt { column: String, value: Value },
+  Gte { column: String, value: Value },
+  Lt { column: String, value: Value },
+  Lte { column: String, value: Value },
   In { column: String, values: Vec<Value> },
   Contains { column: String, value: String },
   /// Every element of a string list is one of `values`; a missing list is empty.
@@ -226,6 +226,7 @@ pub struct ScenarioRequest {
 
 /// A derived value over one type's rows.
 #[derive(Deserialize, Debug)]
+#[allow(clippy::enum_variant_names)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Derived {
   Literal { value: f64 },
@@ -283,6 +284,8 @@ pub struct QueryRequest {
   pub wait_ms: Option<u64>,
   #[serde(default)]
   pub scenario: Option<ScenarioRequest>,
+  #[serde(default)]
+  pub hydrate: bool,
 }
 
 pub fn column(name: &str) -> Expr { Expr::Column(Column::new_unqualified(name)) }
@@ -304,8 +307,8 @@ pub fn ref_key(kind: &str, id: &str) -> String {
 
 pub fn quote(identifier: &str) -> String { format!("\"{}\"", identifier.replace('"', "\"\"")) }
 
-/// Per-owner object table schema (no `$owner` column since storage is partitioned by owner).
-pub fn object_schema(def: &TypeDef) -> SchemaRef {
+/// Legacy per-owner object table schema (without `$revision` and `__raw_json`), kept for backward-compatible Parquet restore.
+pub fn legacy_object_schema(def: &TypeDef) -> SchemaRef {
   let mut fields = vec![
     Field::new("$id", DataType::Utf8, false),
     Field::new("$key", DataType::Utf8, false),
@@ -321,9 +324,30 @@ pub fn object_schema(def: &TypeDef) -> SchemaRef {
   Arc::new(Schema::new(fields))
 }
 
+/// Per-owner object table schema (no `$owner` column since storage is partitioned by owner).
+/// Appends nullable `$revision` (`Int64`) and `__raw_json` (`Utf8`) so `/query` can return hydrated objects from `Snapshot`
+/// while remaining layout-compatible with legacy checkpoints that lack these trailing columns.
+pub fn object_schema(def: &TypeDef) -> SchemaRef {
+  let base = legacy_object_schema(def);
+  let mut fields = Vec::with_capacity(base.fields().len() + 2);
+  for f in base.fields() { fields.push((**f).clone()); }
+  fields.push(Field::new("$revision", DataType::Int64, true));
+  fields.push(Field::new("__raw_json", DataType::Utf8, true));
+  Arc::new(Schema::new(fields))
+}
+
 /// Checkpoint object Parquet schema: `$owner` prepended to `object_schema`.
 pub fn checkpoint_object_schema(def: &TypeDef) -> SchemaRef {
   let inner = object_schema(def);
+  let mut fields = Vec::with_capacity(inner.fields().len() + 1);
+  fields.push(Field::new("$owner", DataType::Utf8, false));
+  for f in inner.fields() { fields.push((**f).clone()); }
+  Arc::new(Schema::new(fields))
+}
+
+/// Legacy checkpoint object Parquet schema (`$owner` prepended to `legacy_object_schema`).
+pub fn legacy_checkpoint_object_schema(def: &TypeDef) -> SchemaRef {
+  let inner = legacy_object_schema(def);
   let mut fields = Vec::with_capacity(inner.fields().len() + 1);
   fields.push(Field::new("$owner", DataType::Utf8, false));
   for f in inner.fields() { fields.push((**f).clone()); }

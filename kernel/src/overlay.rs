@@ -114,27 +114,30 @@ pub async fn load_overlay(
         let rows = tx
           .query(
             &format!(
-              "SELECT type, id, properties::text FROM {schema}.scenario_objects WHERE scenario_id=($1::text)::uuid AND owner=$2 ORDER BY type"
+              "SELECT type, id, revision, properties::text FROM {schema}.scenario_objects WHERE scenario_id=($1::text)::uuid AND owner=$2 ORDER BY type"
             ),
             &[&id, &owner_ref],
           )
           .await?;
-        let mut by_type: BTreeMap<String, Vec<(String, Option<Value>)>> = BTreeMap::new();
+        type OverlayObjectEdit = (String, i64, Option<(Value, String)>);
+        let mut by_type: BTreeMap<String, Vec<OverlayObjectEdit>> = BTreeMap::new();
         for row in &rows {
-          let properties = row
-            .get::<_, Option<&str>>(2)
-            .map(serde_json::from_str::<Value>)
-            .transpose()
-            .map_err(internal)?;
-          by_type.entry(row.get(0)).or_default().push((row.get(1), properties));
+          let rev: i64 = row.get(2);
+          let properties = match row.get::<_, Option<&str>>(3) {
+            Some(raw) => Some((serde_json::from_str::<Value>(raw).map_err(internal)?, raw.to_string())),
+            None => None,
+          };
+          by_type.entry(row.get(0)).or_default().push((row.get(1), rev, properties));
         }
         for (kind, staged) in by_type {
           let Some(def) = req.types.iter().find(|t| t.name == kind) else { continue };
           let mut ids = StringBuilder::new();
           let mut builder = ObjectBuilder::new(def);
-          for (object, properties) in &staged {
+          for (object, rev, properties) in &staged {
             ids.append_value(object);
-            if let Some(properties) = properties { builder.push(def, object, properties, &req.ranks); }
+            if let Some((properties, raw)) = properties {
+              builder.push_with_raw(def, object, *rev, properties, Some(raw.as_str()), &req.ranks);
+            }
           }
           let changed = RecordBatch::try_new(strings_schema(&["$sid"]), vec![Arc::new(ids.finish())]).map_err(internal)?;
           let schema = object_schema(def);

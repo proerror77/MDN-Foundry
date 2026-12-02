@@ -21,6 +21,7 @@ pub struct WindowSpec {
 }
 fn default_tumbling() -> String { "tumbling".to_string() }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum SpatialFilter {
@@ -109,7 +110,8 @@ pub fn parse_iso_ms(raw: &str) -> Option<i64> {
 
   let (time_part, offset_secs) = if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
     (t, 0i64)
-  } else if let Some(idx) = rest.rfind(['+', '-']) {
+  } else {
+    let idx = rest.rfind(['+', '-'])?;
     let (t, off) = rest.split_at(idx);
     let sign = if off.starts_with('-') { -1i64 } else { 1i64 };
     let (oh, om) = off[1..].split_once(':')?;
@@ -117,8 +119,6 @@ pub fn parse_iso_ms(raw: &str) -> Option<i64> {
     let m: i64 = om.parse().ok()?;
     if h > 23 || m > 59 { return None; }
     (t, sign * (h * 3600 + m * 60))
-  } else {
-    return None;
   };
 
   let (clock, frac) = time_part.split_once('.').unwrap_or((time_part, ""));
@@ -202,88 +202,122 @@ pub async fn execute_timeseries(
           .await?;
         let actor_ref = r.actor_owner.as_deref().unwrap_or(r.owner.as_str());
         tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&actor_ref]).await?;
-        let from_opt = r.from.as_deref();
-        let to_opt = r.to.as_deref();
         let projections: Vec<String> = match &r.projections {
           Some(list) if !list.is_empty() => list.clone(),
           _ => vec![r.projection.clone()],
         };
-        let fetched = if projections.len() == 1 {
-          let sql = format!(
-            "SELECT floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
-                    to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
-                    value_num, value_str, lat, lng, altitude, speed, crs,
-                    to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
-               FROM {schema}.time_series_points
-              WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4
-                AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
-                AND ($6::text IS NULL OR ts < $6::text::timestamptz)
-              ORDER BY ts ASC
-              LIMIT $7"
-          );
-          tx.query(&sql, &[&r.owner, &projections[0], &r.sync, &r.series_id, &from_opt, &to_opt, &limit]).await?
+        let windowed = r.window.is_some();
+        let cols = if windowed && r.spatial_filter.is_none() {
+          "floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms, value_num"
+        } else if windowed {
+          "floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms, value_num, lat, lng, crs"
         } else {
-          let sql = format!(
-            "SELECT DISTINCT ON (ts)
-                    floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms,
-                    to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS ts_iso,
-                    value_num, value_str, lat, lng, altitude, speed, crs,
-                    to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS obs_iso
-               FROM {schema}.time_series_points
-              WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4
-                AND ($5::text IS NULL OR ts >= $5::text::timestamptz)
-                AND ($6::text IS NULL OR ts < $6::text::timestamptz)
-              ORDER BY ts ASC, array_position($2::text[], projection) ASC
-              LIMIT $7"
-          );
-          tx.query(&sql, &[&r.owner, &projections, &r.sync, &r.series_id, &from_opt, &to_opt, &limit]).await?
+          "floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms, value_num, value_str, lat, lng, altitude, speed, crs, floor(EXTRACT(EPOCH FROM observed_at) * 1000)::bigint AS obs_ms"
         };
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::with_capacity(7);
+        params.push(&r.owner);
+        if projections.len() == 1 {
+          params.push(&projections[0]);
+        } else {
+          params.push(&projections);
+        }
+        params.push(&r.sync);
+        params.push(&r.series_id);
+        let mut range_sql = String::new();
+        if let Some(ref f) = r.from {
+          params.push(f);
+          range_sql.push_str(&format!(" AND ts >= ${}::text::timestamptz", params.len()));
+        }
+        if let Some(ref t) = r.to {
+          params.push(t);
+          range_sql.push_str(&format!(" AND ts < ${}::text::timestamptz", params.len()));
+        }
+        params.push(&limit);
+        let limit_idx = params.len();
+        let sql = if projections.len() == 1 {
+          format!(
+            "SELECT {cols}
+               FROM {schema}.time_series_points
+              WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4{range_sql}
+              ORDER BY ts ASC
+              LIMIT ${limit_idx}"
+          )
+        } else {
+          format!(
+            "SELECT DISTINCT ON (ts) {cols}
+               FROM {schema}.time_series_points
+              WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4{range_sql}
+              ORDER BY ts ASC, array_position($2::text[], projection) ASC
+              LIMIT ${limit_idx}"
+          )
+        };
+        let fetched = tx.query(&sql, &params).await?;
         tx.commit().await?;
         Ok::<_, PgOpError>(fetched)
       })
     })
     .await?;
 
-  let mut points: Vec<(i64, OutPoint)> = Vec::with_capacity(rows.len());
-  for row in rows {
-    let ts_ms: i64 = row.get(0);
-    let ts: String = row.get(1);
-    let value: Option<f64> = row.get(2);
-    let value_str: Option<String> = row.get(3);
-    let lat: Option<f64> = row.get(4);
-    let lng: Option<f64> = row.get(5);
-    let altitude: Option<f64> = row.get(6);
-    let speed: Option<f64> = row.get(7);
-    let crs: Option<String> = row.get(8);
-    let observed_at: String = row.get(9);
-    if let Some(sf) = &req.spatial_filter {
-      let (Some(p_lat), Some(p_lng), Some(p_crs)) = (lat, lng, crs.as_deref()) else { continue };
-      let matched = match sf {
-        SpatialFilter::WithinBBox { crs: q_crs, min_lat, min_lng, max_lat, max_lng } => {
-          check_bbox(p_crs, p_lat, p_lng, q_crs, *min_lat, *min_lng, *max_lat, *max_lng)
-        }
-        SpatialFilter::WithinDistanceMeters { crs: q_crs, lat: q_lat, lng: q_lng, meters } => {
-          check_distance(p_crs, p_lat, p_lng, q_crs, *q_lat, *q_lng, *meters)
-        }
-        SpatialFilter::WithinPolygon { crs: q_crs, polygon } => {
-          check_polygon(p_crs, p_lat, p_lng, q_crs, polygon)
-        }
+  let check_spatial = |lat: Option<f64>, lng: Option<f64>, crs: Option<&str>| -> Result<bool, Failure> {
+    let Some(sf) = &req.spatial_filter else { return Ok(true) };
+    let (Some(p_lat), Some(p_lng), Some(p_crs)) = (lat, lng, crs) else { return Ok(false) };
+    match sf {
+      SpatialFilter::WithinBBox { crs: q_crs, min_lat, min_lng, max_lat, max_lng } => {
+        check_bbox(p_crs, p_lat, p_lng, q_crs, *min_lat, *min_lng, *max_lat, *max_lng)
       }
-      .map_err(|msg| failure(axum::http::StatusCode::CONFLICT, msg))?;
-      if !matched { continue; }
+      SpatialFilter::WithinDistanceMeters { crs: q_crs, lat: q_lat, lng: q_lng, meters } => {
+        check_distance(p_crs, p_lat, p_lng, q_crs, *q_lat, *q_lng, *meters)
+      }
+      SpatialFilter::WithinPolygon { crs: q_crs, polygon } => {
+        check_polygon(p_crs, p_lat, p_lng, q_crs, polygon)
+      }
     }
-    points.push((ts_ms, OutPoint { ts, value, value_str, lat, lng, altitude, speed, crs, observed_at }));
-  }
+    .map_err(|msg| failure(axum::http::StatusCode::CONFLICT, msg))
+  };
 
   let Some(win) = req.window else {
-    let out: Vec<OutPoint> = points.into_iter().map(|(_, p)| p).collect();
+    let mut out: Vec<OutPoint> = Vec::with_capacity(rows.len());
+    for row in rows {
+      let ts_ms: i64 = row.get(0);
+      let value: Option<f64> = row.get(1);
+      let value_str: Option<String> = row.get(2);
+      let lat: Option<f64> = row.get(3);
+      let lng: Option<f64> = row.get(4);
+      let altitude: Option<f64> = row.get(5);
+      let speed: Option<f64> = row.get(6);
+      let crs: Option<String> = row.get(7);
+      let obs_ms: i64 = row.get(8);
+      if !check_spatial(lat, lng, crs.as_deref())? { continue; }
+      out.push(OutPoint {
+        ts: format_epoch_ms(ts_ms),
+        value,
+        value_str,
+        lat,
+        lng,
+        altitude,
+        speed,
+        crs,
+        observed_at: format_epoch_ms(obs_ms),
+      });
+    }
     return Ok(json!({ "points": out }));
   };
 
-  let numeric: Vec<(i64, f64)> = points
-    .iter()
-    .filter_map(|(t, p)| p.value.filter(|v| v.is_finite()).map(|v| (*t, v)))
-    .collect();
+  let has_spatial = req.spatial_filter.is_some();
+  let mut numeric: Vec<(i64, f64)> = Vec::with_capacity(rows.len());
+  for row in rows {
+    let ts_ms: i64 = row.get(0);
+    let value: Option<f64> = row.get(1);
+    if has_spatial {
+      let lat: Option<f64> = row.get(2);
+      let lng: Option<f64> = row.get(3);
+      let crs: Option<String> = row.get(4);
+      if !check_spatial(lat, lng, crs.as_deref())? { continue; }
+    }
+    if let Some(v) = value.filter(|v| v.is_finite()) {
+      numeric.push((ts_ms, v));
+    }
+  }
   if numeric.is_empty() {
     return Ok(json!({ "buckets": [] }));
   }

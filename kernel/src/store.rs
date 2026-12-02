@@ -61,17 +61,32 @@ pub fn build_spatial_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Res
   Ok(by_col.into_iter().map(|(c, pts)| (c.to_owned(), Arc::new(SpatialTree::build(pts)))).collect())
 }
 
-fn build_spatial_from_changed(def: &TypeDef, changed: &BTreeMap<String, Option<Value>>) -> HashMap<String, Arc<SpatialTree>> {
+/// One live delta entry in `OwnerTypeStore.changed`: revision, parsed JSON value, and serialized JSON text.
+#[derive(Clone, Debug)]
+pub struct ChangedRow {
+  pub revision: i64,
+  pub properties: Value,
+  pub raw_json: String,
+}
+
+impl ChangedRow {
+  pub fn new(revision: i64, properties: Value, raw_json: Option<String>) -> Self {
+    let raw_json = raw_json.unwrap_or_else(|| serde_json::to_string(&properties).unwrap_or_else(|_| "{}".to_string()));
+    Self { revision, properties, raw_json }
+  }
+}
+
+fn build_spatial_from_changed(def: &TypeDef, changed: &BTreeMap<String, Option<ChangedRow>>) -> HashMap<String, Arc<SpatialTree>> {
   let geo_cols: Vec<&str> = def.columns.iter().filter(|c| c.kind == Kind::Geopoint).map(|c| c.name.as_str()).collect();
   if geo_cols.is_empty() { return HashMap::new(); }
   let mut by_col: HashMap<&str, Vec<SpatialPoint>> = geo_cols.iter().map(|&c| (c, Vec::new())).collect();
   for (id, row) in changed {
-    let Some(props) = row else { continue };
+    let Some(entry) = row else { continue };
     for &col_name in &geo_cols {
-      if let Some(raw) = props.get(col_name).and_then(encode_geopoint) {
-        if let Some((crs, lat, lng)) = decode_geopoint(&raw) {
-          by_col.get_mut(col_name).unwrap().push(SpatialPoint { id: id.clone(), lat, lng, crs: crs.to_owned() });
-        }
+      if let Some(raw) = entry.properties.get(col_name).and_then(encode_geopoint)
+        && let Some((crs, lat, lng)) = decode_geopoint(&raw)
+      {
+        by_col.get_mut(col_name).unwrap().push(SpatialPoint { id: id.clone(), lat, lng, crs: crs.to_owned() });
       }
     }
   }
@@ -85,7 +100,7 @@ pub struct OwnerTypeStore {
   pub base_rows: usize,
   pub base_bytes: usize,
   /// Changed rows since last compaction, keyed by object `$id`; `None` represents a deletion.
-  pub changed: Arc<BTreeMap<String, Option<Value>>>,
+  pub changed: Arc<BTreeMap<String, Option<ChangedRow>>>,
   /// The changed keys (`$cid`) and the changed rows that currently exist; `None` while `changed` is empty.
   pub overlay: Option<(Arc<MemTable>, Arc<MemTable>)>,
   pub overlay_bytes: usize,
@@ -121,18 +136,21 @@ impl OwnerTypeStore {
     }
     let mut ids = StringBuilder::new();
     let mut builder = ObjectBuilder::new(def);
+    let mut delta_heap = 0usize;
     for (id, row) in self.changed.iter() {
       ids.append_value(id);
-      if let Some(properties) = row { builder.push(def, id, properties, ranks); }
+      delta_heap = delta_heap.saturating_add(CHANGED_ENTRY_OVERHEAD).saturating_add(id.len());
+      if let Some(entry) = row {
+        delta_heap = delta_heap.saturating_add(entry.raw_json.len());
+        builder.push_with_raw(def, id, entry.revision, &entry.properties, Some(entry.raw_json.as_str()), ranks);
+      }
     }
     let live = builder.finish(schema.clone())?;
     let live_bytes = live.get_array_memory_size();
     let (keys_table, keys_bytes) = strings_table(strings_schema(&["$cid"]), vec![ids])?;
     let live_table = Arc::new(MemTable::try_new(schema.clone(), vec![vec![live]]).map_err(internal)?);
     self.overlay = Some((keys_table, live_table));
-    self.overlay_bytes = keys_bytes
-      .saturating_add(live_bytes)
-      .saturating_add(self.changed.len().saturating_mul(CHANGED_ENTRY_OVERHEAD));
+    self.overlay_bytes = keys_bytes.saturating_add(live_bytes).saturating_add(delta_heap);
     if self.base_rows == 0 {
       self.spatial = build_spatial_from_changed(def, &self.changed);
     }
@@ -432,10 +450,10 @@ pub async fn compact_link_owner(snapshot: &mut Snapshot, link: &str, owner: &str
 
 /// Checks memory budget during loading/restoring and aborts early before OOM.
 pub fn check_budget(bytes: usize, limit: Option<usize>) -> Result<(), Failure> {
-  if let Some(max) = limit {
-    if bytes > max {
-      return Err(over_budget(&format!("projection size {bytes} bytes exceeds EIGOS_KERNEL_MAX_BYTES ({max})")));
-    }
+  if let Some(max) = limit
+    && bytes > max
+  {
+    return Err(over_budget(&format!("projection size {bytes} bytes exceeds EIGOS_KERNEL_MAX_BYTES ({max})")));
   }
   Ok(())
 }
@@ -458,11 +476,27 @@ impl<'a> ObjectLoadAccumulator<'a> {
   #[cfg(test)]
   pub fn pending_bytes(&self) -> usize { self.pending_bytes }
 
+  #[allow(dead_code)]
   pub fn push(
     &mut self,
     owner: &str,
     id: &str,
     properties: &Value,
+    ranks: &HashMap<String, i64>,
+    committed_bytes: &mut usize,
+    budget: Option<usize>,
+  ) -> Result<(), Failure> {
+    self.push_with_raw(owner, id, 1, properties, None, ranks, committed_bytes, budget)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn push_with_raw(
+    &mut self,
+    owner: &str,
+    id: &str,
+    revision: i64,
+    properties: &Value,
+    raw_json: Option<&str>,
     ranks: &HashMap<String, i64>,
     committed_bytes: &mut usize,
     budget: Option<usize>,
@@ -478,7 +512,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
       entry.4 = entry.4.saturating_add(BUILDER_BASE_OVERHEAD);
       self.pending_bytes = self.pending_bytes.saturating_add(BUILDER_BASE_OVERHEAD);
     }
-    let delta = entry.0.push(self.def, id, properties, ranks);
+    let delta = entry.0.push_with_raw(self.def, id, revision, properties, raw_json, ranks);
     entry.4 = entry.4.saturating_add(delta);
     self.pending_bytes = self.pending_bytes.saturating_add(delta);
     self.rows += 1;
@@ -538,6 +572,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
 /// for ALL unfinished builder allocations against `EIGOS_KERNEL_MAX_BYTES` on every edge.
 pub struct LinkLoadAccumulator {
   schema: SchemaRef,
+  #[allow(clippy::type_complexity)]
   by_link: HashMap<String, HashMap<String, (StringBuilder, StringBuilder, Vec<RecordBatch>, usize, usize, usize, usize)>>,
   pending_bytes: usize,
   pub edges: usize,
@@ -785,20 +820,23 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
               let row_owner: &str = row.get(0);
               let row_id: &str = row.get(1);
               let process_id: &str = row.get(2);
-              let properties: Value = serde_json::from_str(row.get::<_, &str>(3)).map_err(internal)?;
-              acc.push(row_owner, row_id, &properties, &req.ranks, &mut bytes, budget)?;
+              let raw_str: &str = row.get(3);
+              let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
+              acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
               link_acc.push(&pl.link, row_owner, row_id, process_id, &mut bytes, budget)?;
             }
           } else {
-            let sql = format!("SELECT owner, id, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
+            let sql = format!("SELECT owner, id, revision, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name];
             let rows = tx.query_raw(sql.as_str(), params).await?;
             pin_mut!(rows);
             while let Some(row) = rows.try_next().await? {
               let owner: &str = row.get(0);
               let id: &str = row.get(1);
-              let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
-              acc.push(owner, id, &properties, &req.ranks, &mut bytes, budget)?;
+              let revision: i64 = row.get(2);
+              let raw_str: &str = row.get(3);
+              let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
+              acc.push_with_raw(owner, id, revision, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
             }
           }
           objects += acc.rows;
@@ -1008,13 +1046,14 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
               let row_owner: &str = row.get(0);
               let row_id: &str = row.get(1);
               let process_id: &str = row.get(2);
-              let properties: Value = serde_json::from_str(row.get::<_, &str>(3)).map_err(internal)?;
-              acc.push(row_owner, row_id, &properties, &req.ranks, &mut bytes, budget)?;
+              let raw_str: &str = row.get(3);
+              let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
+              acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
               link_acc.push(&pl.link, row_owner, row_id, process_id, &mut bytes, budget)?;
             }
           } else {
             let sql = format!(
-              "SELECT owner, id, properties::text FROM {schema}.objects
+              "SELECT owner, id, revision, properties::text FROM {schema}.objects
                WHERE projection::text = $1 AND type = $2 AND owner = ANY($3::text[])"
             );
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name, &authorized];
@@ -1023,8 +1062,10 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
             while let Some(row) = rows.try_next().await? {
               let owner: &str = row.get(0);
               let id: &str = row.get(1);
-              let properties: Value = serde_json::from_str(row.get::<_, &str>(2)).map_err(internal)?;
-              acc.push(owner, id, &properties, &req.ranks, &mut bytes, budget)?;
+              let revision: i64 = row.get(2);
+              let raw_str: &str = row.get(3);
+              let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
+              acc.push_with_raw(owner, id, revision, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
             }
           }
           added_objects += acc.rows;

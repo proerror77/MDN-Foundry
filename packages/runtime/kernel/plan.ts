@@ -42,7 +42,7 @@ export type KernelPredicate =
   | { op: 'not'; predicate: KernelPredicate }
   | { op: 'const'; value: boolean }
   | { op: 'eq' | 'ne'; column: string; value: Scalar }
-  | { op: 'gt' | 'gte' | 'lt' | 'lte'; column: string; value: number }
+  | { op: 'gt' | 'gte' | 'lt' | 'lte'; column: string; value: number | string }
   | { op: 'in'; column: string; values: Scalar[] }
   | { op: 'contains'; column: string; value: string }
   /** Every element of a string list is one of `values`; a missing list is empty. */
@@ -574,9 +574,15 @@ function compilePredicate(scope: Scope, type: string, predicate: Predicate, view
       atom = matchesKind(kind, predicate.value) ? { op: predicate.op, column, value: predicate.value } : constant(predicate.op === 'ne');
       break;
     case 'gt': case 'gte': case 'lt': case 'lte':
-      // Ordering compares numbers only; a string bound compares strings by UTF-16 code units, which stays in the reference.
-      if (typeof predicate.value !== 'number') return undefined;
-      atom = kind === 'integer' || kind === 'number' ? { op: predicate.op, column, value: predicate.value } : constant(false);
+      // Numeric bounds compare integer/number columns; string bounds in U+0001..U+D7FF have identical UTF-8 byte order
+      // and UTF-16 code-unit order against all Unicode strings (unlocking ISO-8601 timestamps and BMP ranges in DataFusion).
+      if (typeof predicate.value === 'number') {
+        atom = kind === 'integer' || kind === 'number' ? { op: predicate.op, column, value: predicate.value } : constant(false);
+      } else if (typeof predicate.value === 'string' && /^[\u0001-\uD7FF]*$/u.test(predicate.value)) {
+        atom = kind === 'string' ? { op: predicate.op, column, value: predicate.value } : constant(false);
+      } else {
+        return undefined;
+      }
       break;
     case 'in':
       atom = { op: 'in', column, values: predicate.values.filter(value => matchesKind(kind, value)) };

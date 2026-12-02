@@ -8,8 +8,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{AsyncMessage, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::types::{internal, Failure};
@@ -45,12 +46,13 @@ fn decode_percent(input: &str) -> String {
   let mut out = Vec::with_capacity(bytes.len());
   let mut i = 0;
   while i < bytes.len() {
-    if bytes[i] == b'%' && i + 2 < bytes.len() {
-      if let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
-        out.push(((hi << 4) | lo) as u8);
-        i += 3;
-        continue;
-      }
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+    {
+      out.push(((hi << 4) | lo) as u8);
+      i += 3;
+      continue;
     }
     out.push(bytes[i]);
     i += 1;
@@ -300,6 +302,58 @@ pub async fn connect_raw(database: &str) -> Result<Client, String> {
   }
 }
 
+async fn connect_notls_listen(dsn: &str) -> Result<(Client, UnboundedReceiver<String>), tokio_postgres::Error> {
+  let (client, mut connection) = tokio_postgres::connect(dsn, NoTls).await?;
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  tokio::spawn(async move {
+    while let Some(Ok(msg)) = futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+      if let AsyncMessage::Notification(n) = msg
+        && tx.send(n.payload().to_string()).is_err()
+      {
+        break;
+      }
+    }
+  });
+  Ok((client, rx))
+}
+
+async fn connect_tls_listen(dsn: &str, connector: MakeRustlsConnect) -> Result<(Client, UnboundedReceiver<String>), tokio_postgres::Error> {
+  let (client, mut connection) = tokio_postgres::connect(dsn, connector).await?;
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  tokio::spawn(async move {
+    while let Some(Ok(msg)) = futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+      if let AsyncMessage::Notification(n) = msg
+        && tx.send(n.payload().to_string()).is_err()
+      {
+        break;
+      }
+    }
+  });
+  Ok((client, rx))
+}
+
+/// Connects a dedicated unpooled PostgreSQL listener client that forwards `NOTIFY` payloads onto an unbounded channel.
+pub async fn connect_listener(database: &str) -> Result<(Client, UnboundedReceiver<String>), String> {
+  let opts = parse_pg_tls_options(database);
+  match opts.mode {
+    PgSslMode::Disable => connect_notls_listen(&opts.cleaned_dsn).await.map_err(|e| e.to_string()),
+    PgSslMode::Prefer => {
+      let connector = build_rustls_connector(opts.mode, opts.root_cert_path.as_deref())?;
+      match connect_tls_listen(&opts.cleaned_dsn, connector).await {
+        Ok(pair) => Ok(pair),
+        Err(_) => {
+          let fallback_dsn = opts.cleaned_dsn.replace("sslmode=prefer", "sslmode=disable");
+          connect_notls_listen(&fallback_dsn).await.map_err(|e| e.to_string())
+        }
+      }
+    }
+    PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
+      let connector = build_rustls_connector(opts.mode, opts.root_cert_path.as_deref())?;
+      connect_tls_listen(&opts.cleaned_dsn, connector).await.map_err(|e| e.to_string())
+    }
+  }
+}
+
 struct PoolInner {
   database: String,
   idle: Vec<Client>,
@@ -331,6 +385,7 @@ impl PooledClient {
   }
 
   /// Whether this connection was reused from the idle pool (eligible for one transparent reconnect retry).
+  #[allow(clippy::wrong_self_convention)]
   pub fn from_idle(&self) -> bool { self.from_idle }
 
   /// Marks this connection healthy and outside any open transaction so `Drop` returns it to the pool.
@@ -348,10 +403,11 @@ impl Drop for PooledClient {
     if !self.clean { return; }
     let Some(client) = self.client.take() else { return };
     if client.is_closed() { return; }
-    if let Ok(mut inner) = self.pool.inner.lock() {
-      if inner.database == self.database && inner.idle.len() < self.pool.max_conns {
-        inner.idle.push(client);
-      }
+    if let Ok(mut inner) = self.pool.inner.lock()
+      && inner.database == self.database
+      && inner.idle.len() < self.pool.max_conns
+    {
+      inner.idle.push(client);
     }
   }
 }
