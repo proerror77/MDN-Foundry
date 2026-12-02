@@ -15,6 +15,65 @@ type HostToWorkerMessage =
 const port = parentPort!;
 const QuickJS = await getQuickJS();
 
+const MAX_MEMORY_BYTES = 16 * 1024 * 1024;
+const RESET_MEMORY_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const MAX_STACK_BYTES = 512 * 1024;
+const MAX_RUNS_PER_RUNTIME = 256;
+
+let warmRuntime: QuickJSRuntime | undefined;
+let runsOnWarmRuntime = 0;
+
+function acquireRuntime(): QuickJSRuntime {
+  if (warmRuntime && warmRuntime.alive) {
+    return warmRuntime;
+  }
+  const rt = QuickJS.newRuntime();
+  rt.setMemoryLimit(MAX_MEMORY_BYTES);
+  rt.setMaxStackSize(MAX_STACK_BYTES);
+  warmRuntime = rt;
+  runsOnWarmRuntime = 0;
+  return rt;
+}
+
+function releaseOrResetRuntime(rt: QuickJSRuntime, healthy: boolean) {
+  if (!rt.alive) {
+    if (warmRuntime === rt) warmRuntime = undefined;
+    runsOnWarmRuntime = 0;
+    return;
+  }
+  rt.removeInterruptHandler();
+  let mustReset = !healthy || rt.hasPendingJob() || ++runsOnWarmRuntime >= MAX_RUNS_PER_RUNTIME;
+  if (!mustReset && (runsOnWarmRuntime & 15) === 0) {
+    let probeCtx: QuickJSContext | undefined;
+    try {
+      probeCtx = rt.newContext();
+      const usage = rt.computeMemoryUsage().consume(h => probeCtx!.dump(h)) as {
+        memory_used_size?: number;
+        atom_count?: number;
+      };
+      if ((usage.memory_used_size ?? 0) > RESET_MEMORY_THRESHOLD_BYTES || (usage.atom_count ?? 0) > 16_384) {
+        mustReset = true;
+      }
+    } catch {
+      mustReset = true;
+    } finally {
+      probeCtx?.dispose();
+    }
+  }
+  if (mustReset) {
+    if (warmRuntime === rt) warmRuntime = undefined;
+    runsOnWarmRuntime = 0;
+    try {
+      let guard = 0;
+      while (rt.hasPendingJob() && guard++ < 1024) {
+        const jobs = rt.executePendingJobs(1);
+        if (jobs.error) jobs.error.dispose();
+      }
+    } catch { /* ignore orphaned job errors during runtime teardown */ }
+    rt.dispose();
+  }
+}
+
 interface ActiveRun {
   runId: number;
   runtime: QuickJSRuntime;
@@ -26,7 +85,7 @@ interface ActiveRun {
   jsonParse: QuickJSHandle;
   result?: QuickJSHandle;
   closed: boolean;
-  cleanup(): void;
+  cleanup(healthy?: boolean): void;
   step(): void;
   fail(error: unknown): void;
 }
@@ -52,12 +111,10 @@ function dumpRejectedError(vm: QuickJSContext, handle: QuickJSHandle): Error {
 }
 
 function startRun(runId: number, code: string, writable: boolean, deadlineMs: number) {
-  active?.cleanup();
-  const runtime = QuickJS.newRuntime();
+  active?.cleanup(false);
+  const runtime = acquireRuntime();
   const deadline = Date.now() + Math.max(50, deadlineMs - 500);
   runtime.setInterruptHandler(() => Date.now() >= deadline);
-  runtime.setMemoryLimit(16 * 1024 * 1024);
-  runtime.setMaxStackSize(512 * 1024);
   const vm = runtime.newContext();
   const pending = new Map<number, QuickJSDeferredPromise>();
   const handles: QuickJSHandle[] = [];
@@ -85,7 +142,7 @@ function startRun(runId: number, code: string, writable: boolean, deadlineMs: nu
     jsonStringify,
     jsonParse,
     closed: false,
-    cleanup() {
+    cleanup(healthy = false) {
       if (this.closed) return;
       this.closed = true;
       if (active === this) active = undefined;
@@ -98,11 +155,11 @@ function startRun(runId: number, code: string, writable: boolean, deadlineMs: nu
       }
       this.handles.length = 0;
       this.vm.dispose();
-      this.runtime.dispose();
+      releaseOrResetRuntime(this.runtime, healthy);
     },
     fail(error: unknown) {
       const wasClosed = this.closed;
-      this.cleanup();
+      this.cleanup(false);
       if (!wasClosed) {
         port.postMessage({
           kind: 'invalid',
@@ -144,7 +201,7 @@ function startRun(runId: number, code: string, writable: boolean, deadlineMs: nu
           } finally {
             if (!state.notAPromise && state.value.alive) state.value.dispose();
           }
-          this.cleanup();
+          this.cleanup(true);
           port.postMessage({ kind: 'result', runId, value: serializedValue });
           return;
         }
@@ -214,7 +271,7 @@ port.on('message', (message: HostToWorkerMessage) => {
   }
   if (message.kind === 'cancel') {
     if (active?.runId === message.runId) {
-      active.cleanup();
+      active.cleanup(false);
     }
     port.postMessage({ kind: 'cancelled', runId: message.runId });
     return;

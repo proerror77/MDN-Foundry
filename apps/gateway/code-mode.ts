@@ -128,7 +128,7 @@ export class CodeMode {
     let open = true;
     let workerSettledCleanly = false;
     let queries = 0, actionRequested = false, completed = 0, bytes = 0;
-    let reads = Promise.resolve();
+    const inFlight = new Set<Promise<void>>();
 
     const recycleOrTerminate = async () => {
       if (workerSettledCleanly) {
@@ -219,8 +219,8 @@ export class CodeMode {
             return end(new InvalidInput('Code Mode allows up to 12 queries per execution'));
           }
           const index = queries;
-          // Sequential requests share one authorization context, even when using Promise.all.
-          reads = reads.then(async () => {
+          // Dispatch read-only queries concurrently so guest `Promise.all([query(a), query(b)])` runs in parallel.
+          const task = (async () => {
             if (!open) return;
             let result: unknown;
             if (writing) {
@@ -238,7 +238,9 @@ export class CodeMode {
             }
             completed++;
             worker.postMessage({ kind: 'response', runId, id: message.id, value });
-          }).catch(error => end(error));
+          })().catch(error => end(error));
+          inFlight.add(task);
+          void task.finally(() => inFlight.delete(task));
         };
         worker.on('error', unavailable);
         worker.once('exit', unavailable);
@@ -253,7 +255,7 @@ export class CodeMode {
       });
     } finally {
       // Keep capacity occupied until any already-started database read and worker cleanup settle.
-      void Promise.allSettled([recycleOrTerminate(), reads]).then(() => {
+      void Promise.allSettled([recycleOrTerminate(), ...inFlight]).then(() => {
         this.running--;
         if (owner !== undefined) {
           const next = (this.ownerRunning.get(owner) ?? 1) - 1;

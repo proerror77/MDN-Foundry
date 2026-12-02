@@ -136,7 +136,102 @@ export function nestedValue(properties: Record<string, unknown>, path: string): 
 }
 const regexKey = (pattern: string, value: string) => canonical([pattern, value]);
 
-/** User regexes execute in a worker with a deadline so pathological patterns cannot block the server. */
+const MAX_WARM_REGEX_WORKERS = 4;
+const REGEX_DEADLINE_MS = 1000;
+const REGEX_WORKER_SCRIPT = `
+const { parentPort } = require('node:worker_threads');
+const compiled = new Map();
+parentPort.on('message', ({ id, items }) => {
+  try {
+    const matches = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const { pattern, text } = items[i];
+      let re = compiled.get(pattern);
+      if (!re) {
+        re = new RegExp(pattern, 'u');
+        if (compiled.size >= 256) {
+          const oldest = compiled.keys().next().value;
+          if (oldest !== undefined) compiled.delete(oldest);
+        }
+        compiled.set(pattern, re);
+      }
+      matches[i] = re.test(text);
+    }
+    parentPort.postMessage({ id, matches });
+  } catch {
+    parentPort.postMessage({ id, error: 'Invalid regular expression' });
+  }
+});
+parentPort.postMessage({ ready: true });
+`;
+
+const idleRegexWorkers: Worker[] = [];
+let nextRegexRequestId = 0;
+let regexWorkersSpawned = 0;
+
+/** Diagnostic counters for the warm regex worker pool. */
+export function regexWorkerPoolStats() {
+  return { spawned: regexWorkersSpawned, idle: idleRegexWorkers.length };
+}
+
+async function acquireRegexWorker(): Promise<Worker> {
+  while (idleRegexWorkers.length > 0) {
+    const worker = idleRegexWorkers.pop()!;
+    worker.removeAllListeners('error');
+    worker.removeAllListeners('exit');
+    worker.ref();
+    return worker;
+  }
+  regexWorkersSpawned++;
+  const worker = new Worker(REGEX_WORKER_SCRIPT, { eval: true, execArgv: [] });
+  await new Promise<void>((resolve, reject) => {
+    const onMsg = (msg: { ready?: boolean }) => {
+      if (!msg?.ready) return;
+      cleanup();
+      resolve();
+    };
+    const onErr = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onExit = (code: number) => {
+      cleanup();
+      reject(new Error(`Regex worker exited during startup with code ${code}`));
+    };
+    const cleanup = () => {
+      worker.off('message', onMsg);
+      worker.off('error', onErr);
+      worker.off('exit', onExit);
+    };
+    worker.on('message', onMsg);
+    worker.on('error', onErr);
+    worker.on('exit', onExit);
+  });
+  return worker;
+}
+
+function releaseRegexWorker(worker: Worker): void {
+  if (idleRegexWorkers.length >= MAX_WARM_REGEX_WORKERS) {
+    void worker.terminate();
+    return;
+  }
+  const evict = () => {
+    const idx = idleRegexWorkers.indexOf(worker);
+    if (idx >= 0) idleRegexWorkers.splice(idx, 1);
+  };
+  worker.once('error', evict);
+  worker.once('exit', evict);
+  worker.unref();
+  idleRegexWorkers.push(worker);
+}
+
+/** Terminates any idle warm regex workers (used by tests or shutdown hooks). */
+export async function closeRegexWorkerPool(): Promise<void> {
+  const workers = idleRegexWorkers.splice(0);
+  await Promise.allSettled(workers.map(w => w.terminate()));
+}
+
+/** User regexes execute in a warm worker pool with a strict 1,000ms deadline so pathological patterns cannot block the server. */
 export async function regexMatches(
   predicate: Predicate | undefined,
   objects: ObjectData[],
@@ -170,30 +265,58 @@ export async function regexMatches(
       cases.set(regexKey(expression.value, value), { pattern: expression.value, text: value });
       if (cases.size > 50000) throw new Conflict('Regex evaluation exceeds 50000 distinct comparisons');
     }
-  const worker = new Worker(
-    `const {parentPort}=require('node:worker_threads');parentPort.on('message',items=>{try{const compiled=new Map();parentPort.postMessage({matches:items.map(({pattern,text})=>{let re=compiled.get(pattern);if(!re){re=new RegExp(pattern,'u');compiled.set(pattern,re);}return re.test(text);})});}catch(error){parentPort.postMessage({error:'Invalid regular expression'});}});`,
-    { eval: true },
-  );
+  if (cases.size === 0) return new Map();
+
+  const reqId = ++nextRegexRequestId;
+  const worker = await acquireRegexWorker();
+  let healthy = false;
   try {
     const matches = await new Promise<boolean[]>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Conflict('Regex evaluation exceeded its one-second deadline')),
-        1000,
-      );
-      worker.once('error', (error) => {
+      let settled = false;
+      const cleanupListeners = () => {
         clearTimeout(timer);
+        worker.off('message', onMessage);
+        worker.off('error', onError);
+        worker.off('exit', onExit);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(new Conflict('Regex evaluation exceeded its one-second deadline'));
+      }, REGEX_DEADLINE_MS);
+      const onError = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
         reject(error);
-      });
-      worker.once('message', (message: { matches?: boolean[]; error?: string }) => {
-        clearTimeout(timer);
+      };
+      const onExit = (code: number) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(new Error(`Regex worker exited unexpectedly with code ${code}`));
+      };
+      const onMessage = (message: { id?: number; matches?: boolean[]; error?: string }) => {
+        if (settled || message.id !== reqId) return;
+        settled = true;
+        healthy = true;
+        cleanupListeners();
         if (message.error) reject(new Conflict(message.error));
         else resolve(message.matches!);
-      });
-      worker.postMessage([...cases.values()]);
+      };
+      worker.on('error', onError);
+      worker.on('exit', onExit);
+      worker.on('message', onMessage);
+      worker.postMessage({ id: reqId, items: [...cases.values()] });
     });
     return new Map([...cases.keys()].map((key, index) => [key, matches[index]!]));
   } finally {
-    await worker.terminate();
+    if (healthy) {
+      releaseRegexWorker(worker);
+    } else {
+      await worker.terminate();
+    }
   }
 }
 export function matchesPredicate(

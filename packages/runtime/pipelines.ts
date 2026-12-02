@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import { Conflict, FunctionFailed, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import { timeOperation } from '../core/operation-timing.js';
 import {
   allowsClassification,
   classificationSchema,
@@ -8,10 +9,13 @@ import {
   internalClassification,
   type Classification,
 } from '../ontology/classification.js';
+import { validator } from '../ontology/model.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access, resource } from './access.js';
+import type { ComponentFunctions } from './component-functions.js';
 import type { Database, Sql } from './database.js';
 import { InputSnapshots, type DataConnectionOptions, type InputSnapshotRecord } from './data-connections.js';
+import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import type { Functions } from './functions.js';
 import { Indexing, resolveSourcePath } from './indexing.js';
 import type { PublishedOntology } from './metadata.js';
@@ -674,19 +678,24 @@ function buildLineageGraph(
   return edges;
 }
 
+const WASM_ROW_TRANSFORM_BATCH_SIZE = 128;
+
 export interface PipelinesOptions extends DataConnectionOptions {
   functions?: Functions;
+  componentFunctions?: ComponentFunctions;
 }
 
 export class Pipelines {
   private readonly snapshots: InputSnapshots;
   private readonly indexing: Indexing;
   private readonly functions?: Functions;
+  private readonly componentFunctions?: ComponentFunctions;
 
   constructor(private readonly db: Database, options: PipelinesOptions) {
     this.snapshots = new InputSnapshots(db, options);
     this.indexing = new Indexing(db);
     this.functions = options.functions;
+    this.componentFunctions = options.componentFunctions;
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<PipelineDefinitionRecord> {
@@ -1048,37 +1057,200 @@ export class Pipelines {
         if (!this.functions) {
           throw new Conflict('Pipeline uses wasm_row_transform but no Functions runtime was provided');
         }
-        const fnGraph = new Objects(this.db, model, access, options.client);
-        const fnSignal = new AbortController().signal;
-        const next: WorkingRow[] = [];
-        for (const row of active) {
-          const payload = step.inputFields
-            ? Object.fromEntries(step.inputFields.map(f => [f, row.data[f]]))
-            : row.data;
-          try {
-            const out = await this.functions.invoke(model, step.functionName, payload, {
-              principal: access.principal,
-              objects: fnGraph,
-              signal: fnSignal,
-            });
-            if (!out || typeof out !== 'object' || Array.isArray(out)) {
-              throw new Error('Transform function must return an object');
+        if (active.length > 0) {
+          const fnGraph = new Objects(this.db, model, access, options.client);
+          const fnSignal = new AbortController().signal;
+          const next: WorkingRow[] = [];
+          const definition = model.functions.get(step.functionName);
+          const componentFunctions = this.componentFunctions
+            ?? (Reflect.get(this.functions, 'components') as ComponentFunctions | undefined);
+          const invocations = Reflect.get(this.functions, 'invocations') as FunctionInvocations | undefined;
+          const canBatchComponent = Boolean(
+            definition?.implementation
+              && !definition.edits
+              && !definition.source
+              && !definition.implementation.models
+              && !definition.implementation.stream
+              && componentFunctions,
+          );
+
+          if (canBatchComponent && definition?.implementation && componentFunctions) {
+            let batchPrecheckError: string | undefined;
+            try {
+              access.function(model, step.functionName);
+              const expectedBinding = this.functions.bindings(model)[step.functionName];
+              if (model.bindings.functions[step.functionName] !== expectedBinding) {
+                batchPrecheckError = 'Historical Function implementation is unavailable in this runtime';
+              }
+            } catch (error) {
+              batchPrecheckError = error instanceof Error ? error.message : 'Transform function failed';
             }
-            for (const outField of step.outputFields) {
-              if (Object.hasOwn(out, outField)) {
-                row.data[outField] = (out as Record<string, unknown>)[outField];
+
+            if (batchPrecheckError !== undefined) {
+              for (const row of active) {
+                quarantineRow(row, 'wasm_transform_error', batchPrecheckError);
+              }
+            } else {
+              const paramSchema = validator(definition.parameters);
+              const returnSchema = validator(definition.returns);
+              const impl = definition.implementation;
+              for (let offset = 0; offset < active.length; offset += WASM_ROW_TRANSFORM_BATCH_SIZE) {
+                const chunk = active.slice(offset, offset + WASM_ROW_TRANSFORM_BATCH_SIZE);
+                await access.refresh(options.client);
+                access.function(model, step.functionName);
+
+                const validRows: WorkingRow[] = [];
+                const validPayloads: Record<string, unknown>[] = [];
+                for (const row of chunk) {
+                  const rawPayload = step.inputFields
+                    ? Object.fromEntries(step.inputFields.map(f => [f, row.data[f]]))
+                    : row.data;
+                  const parsedParams = paramSchema.safeParse(rawPayload);
+                  if (!parsedParams.success) {
+                    quarantineRow(row, 'wasm_transform_error', parsedParams.error.message);
+                  } else {
+                    validRows.push(row);
+                    validPayloads.push(parsedParams.data as Record<string, unknown>);
+                  }
+                }
+
+                if (validRows.length > 0) {
+                  type EvaluatedBatchRow =
+                    | { row: WorkingRow; ok: true; out: Record<string, unknown> }
+                    | { row: WorkingRow; ok: false; message: string };
+                  let evaluated: EvaluatedBatchRow[] | undefined;
+                  try {
+                    const runBatch = async (metrics?: FunctionInvocationMetrics) => {
+                      const outcomes = await timeOperation(
+                        'function',
+                        () => componentFunctions.invokeBatch(
+                          step.functionName,
+                          impl,
+                          validPayloads,
+                          fnSignal,
+                          {
+                            principal: access.principal,
+                            objects: fnGraph,
+                            signal: fnSignal,
+                            declaredDependencies: definition.dependencies,
+                          },
+                          {
+                            metrics,
+                            dependencies: definition.dependencies,
+                            batchSize: WASM_ROW_TRANSFORM_BATCH_SIZE,
+                          },
+                        ),
+                        step.functionName,
+                      );
+                      const batchEvaluated: EvaluatedBatchRow[] = [];
+                      let firstError: Error | undefined;
+                      for (let i = 0; i < validRows.length; i++) {
+                        const row = validRows[i]!;
+                        const outcome = outcomes[i]!;
+                        if (!outcome.ok) {
+                          firstError ??= outcome.error;
+                          batchEvaluated.push({ row, ok: false, message: outcome.error.message });
+                          continue;
+                        }
+                        const parsedOut = returnSchema.safeParse(outcome.value);
+                        if (!parsedOut.success) {
+                          const contractErr = new FunctionFailed(
+                            `${step.functionName} returned a result that does not match its published contract`,
+                            'contract',
+                            { cause: parsedOut.error },
+                          );
+                          firstError ??= contractErr;
+                          batchEvaluated.push({ row, ok: false, message: contractErr.message });
+                          continue;
+                        }
+                        const out = parsedOut.data;
+                        if (!out || typeof out !== 'object' || Array.isArray(out)) {
+                          const shapeErr = new FunctionFailed('Transform function must return an object', 'contract');
+                          firstError ??= shapeErr;
+                          batchEvaluated.push({ row, ok: false, message: shapeErr.message });
+                          continue;
+                        }
+                        batchEvaluated.push({ row, ok: true, out: out as Record<string, unknown> });
+                      }
+                      evaluated = batchEvaluated;
+                      if (firstError) throw firstError;
+                      return batchEvaluated;
+                    };
+
+                    try {
+                      if (invocations) {
+                        await invocations.measure(model, definition.apiName, definition.version, access.principal, fnSignal, runBatch);
+                      } else {
+                        await runBatch();
+                      }
+                    } catch (error) {
+                      if (!evaluated) throw error;
+                    }
+                    await access.refresh(options.client);
+
+                    for (const item of evaluated!) {
+                      if (!item.ok) {
+                        quarantineRow(item.row, 'wasm_transform_error', item.message);
+                        continue;
+                      }
+                      for (const outField of step.outputFields) {
+                        if (Object.hasOwn(item.out, outField)) {
+                          item.row.data[outField] = item.out[outField];
+                        }
+                      }
+                      next.push(item.row);
+                    }
+                  } catch (error) {
+                    const msg = error instanceof Error ? error.message : 'Transform function failed';
+                    for (const row of validRows) {
+                      quarantineRow(row, 'wasm_transform_error', msg);
+                    }
+                  }
+                }
               }
             }
-            next.push(row);
-          } catch (error) {
-            quarantineRow(
-              row,
-              'wasm_transform_error',
-              error instanceof Error ? error.message : 'Transform function failed',
-            );
+          } else {
+            for (let offset = 0; offset < active.length; offset += WASM_ROW_TRANSFORM_BATCH_SIZE) {
+              const chunk = active.slice(offset, offset + WASM_ROW_TRANSFORM_BATCH_SIZE);
+              await access.refresh(options.client);
+              for (const row of chunk) {
+                const payload = step.inputFields
+                  ? Object.fromEntries(step.inputFields.map(f => [f, row.data[f]]))
+                  : row.data;
+                try {
+                  const out = await this.functions.invoke(
+                    model,
+                    step.functionName,
+                    payload,
+                    {
+                      principal: access.principal,
+                      objects: fnGraph,
+                      signal: fnSignal,
+                    },
+                    { accessFresh: true, deferPostRefresh: true },
+                  );
+                  if (!out || typeof out !== 'object' || Array.isArray(out)) {
+                    throw new Error('Transform function must return an object');
+                  }
+                  for (const outField of step.outputFields) {
+                    if (Object.hasOwn(out, outField)) {
+                      row.data[outField] = (out as Record<string, unknown>)[outField];
+                    }
+                  }
+                  next.push(row);
+                } catch (error) {
+                  quarantineRow(
+                    row,
+                    'wasm_transform_error',
+                    error instanceof Error ? error.message : 'Transform function failed',
+                  );
+                }
+              }
+              await access.refresh(options.client);
+            }
           }
+          active = next;
         }
-        active = next;
       }
     }
 
