@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import { Conflict, FunctionFailed, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
 import { timeOperation } from '../core/operation-timing.js';
 import {
   allowsClassification,
@@ -1115,9 +1115,13 @@ export class Pipelines {
                 }
 
                 if (validRows.length > 0) {
+                  type EvaluatedBatchRow =
+                    | { row: WorkingRow; ok: true; out: Record<string, unknown> }
+                    | { row: WorkingRow; ok: false; message: string };
+                  let evaluated: EvaluatedBatchRow[] | undefined;
                   try {
-                    const runBatch = (metrics?: FunctionInvocationMetrics) =>
-                      timeOperation(
+                    const runBatch = async (metrics?: FunctionInvocationMetrics) => {
+                      const outcomes = await timeOperation(
                         'function',
                         () => componentFunctions.invokeBatch(
                           step.functionName,
@@ -1138,38 +1142,63 @@ export class Pipelines {
                         ),
                         step.functionName,
                       );
-                    const outcomes = invocations
-                      ? await invocations.measure(model, definition.apiName, definition.version, access.principal, fnSignal, runBatch)
-                      : await runBatch();
+                      const batchEvaluated: EvaluatedBatchRow[] = [];
+                      let firstError: Error | undefined;
+                      for (let i = 0; i < validRows.length; i++) {
+                        const row = validRows[i]!;
+                        const outcome = outcomes[i]!;
+                        if (!outcome.ok) {
+                          firstError ??= outcome.error;
+                          batchEvaluated.push({ row, ok: false, message: outcome.error.message });
+                          continue;
+                        }
+                        const parsedOut = returnSchema.safeParse(outcome.value);
+                        if (!parsedOut.success) {
+                          const contractErr = new FunctionFailed(
+                            `${step.functionName} returned a result that does not match its published contract`,
+                            'contract',
+                            { cause: parsedOut.error },
+                          );
+                          firstError ??= contractErr;
+                          batchEvaluated.push({ row, ok: false, message: contractErr.message });
+                          continue;
+                        }
+                        const out = parsedOut.data;
+                        if (!out || typeof out !== 'object' || Array.isArray(out)) {
+                          const shapeErr = new FunctionFailed('Transform function must return an object', 'contract');
+                          firstError ??= shapeErr;
+                          batchEvaluated.push({ row, ok: false, message: shapeErr.message });
+                          continue;
+                        }
+                        batchEvaluated.push({ row, ok: true, out: out as Record<string, unknown> });
+                      }
+                      evaluated = batchEvaluated;
+                      if (firstError) throw firstError;
+                      return batchEvaluated;
+                    };
+
+                    try {
+                      if (invocations) {
+                        await invocations.measure(model, definition.apiName, definition.version, access.principal, fnSignal, runBatch);
+                      } else {
+                        await runBatch();
+                      }
+                    } catch (error) {
+                      if (!evaluated) throw error;
+                    }
                     await access.refresh(options.client);
 
-                    for (let i = 0; i < validRows.length; i++) {
-                      const row = validRows[i]!;
-                      const outcome = outcomes[i]!;
-                      if (!outcome.ok) {
-                        quarantineRow(row, 'wasm_transform_error', outcome.error.message);
-                        continue;
-                      }
-                      const parsedOut = returnSchema.safeParse(outcome.value);
-                      if (!parsedOut.success) {
-                        quarantineRow(
-                          row,
-                          'wasm_transform_error',
-                          `${step.functionName} returned a result that does not match its published contract`,
-                        );
-                        continue;
-                      }
-                      const out = parsedOut.data;
-                      if (!out || typeof out !== 'object' || Array.isArray(out)) {
-                        quarantineRow(row, 'wasm_transform_error', 'Transform function must return an object');
+                    for (const item of evaluated!) {
+                      if (!item.ok) {
+                        quarantineRow(item.row, 'wasm_transform_error', item.message);
                         continue;
                       }
                       for (const outField of step.outputFields) {
-                        if (Object.hasOwn(out, outField)) {
-                          row.data[outField] = (out as Record<string, unknown>)[outField];
+                        if (Object.hasOwn(item.out, outField)) {
+                          item.row.data[outField] = item.out[outField];
                         }
                       }
-                      next.push(row);
+                      next.push(item.row);
                     }
                   } catch (error) {
                     const msg = error instanceof Error ? error.message : 'Transform function failed';

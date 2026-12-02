@@ -24,7 +24,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ComponentFunctions, initializeFunctionArtifacts } from '../packages/runtime/component-functions.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
-import { flushFunctionInvocations, initializeFunctionInvocations } from '../packages/runtime/function-invocations.js';
+import { flushFunctionInvocations, FunctionInvocations, initializeFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -498,6 +498,11 @@ test('Suite 71.5: Pipelines wasm_row_transform executes 200 rows via batched /in
         return;
       }
       if (req.method === 'POST' && req.url === '/invoke-batch') {
+        if (Buffer.byteLength(raw) > (17 << 20)) {
+          res.writeHead(413, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload Too Large' }));
+          return;
+        }
         invokeBatchHttpCalls++;
         const body = JSON.parse(raw) as { sha256: string; inputs: string[] };
         if (!uploaded.has(body.sha256)) {
@@ -506,6 +511,12 @@ test('Suite 71.5: Pipelines wasm_row_transform executes 200 rows via batched /in
           return;
         }
         const outcomes = body.inputs.map(item => {
+          if (/"spin"\s*:\s*[0-9]+/.test(item)) {
+            return { error: { kind: 'fuel', message: 'wasm trap: all fuel consumed' }, fuelUsed: 500_000, ms: 0.2 };
+          }
+          if (item.includes('"panic"')) {
+            return { error: { kind: 'trap', message: 'wasm trap: unreachable' }, fuelUsed: 100, ms: 0.1 };
+          }
           if (item.includes('"fail"')) {
             return { error: { kind: 'failure', code: 'asked', message: 'asked to fail' }, fuelUsed: 100, ms: 0.1 };
           }
@@ -764,6 +775,206 @@ test('Suite 71.5: Pipelines wasm_row_transform executes 200 rows via batched /in
       cursor = page.cursor;
     } while (cursor);
     assert.equal(allItems.length, 201);
+
+    // Regression 1 (Codex): quote/backslash-heavy inputs whose raw size is <12 MiB (~11 MiB) but JSON-escaped wire size
+    // exceeds 17 MiB (~21 MiB) must be split into multiple /invoke-batch requests instead of hitting 413 Payload Too Large!
+    const heavyEscapedItem = JSON.stringify({ text: '\\"'.repeat(180_000) }); // ~360 KiB raw, ~1,080 KiB when JSON-escaped!
+    const heavyInputs = Array.from({ length: 24 }, () => heavyEscapedItem); // ~8.6 MiB raw, ~25.9 MiB JSON-escaped (>17 MiB limit!)
+    invokeBatchHttpCalls = 0;
+    const heavyOutcomes = await hostClient.invokeBatch(uploaded.sha256, heavyInputs, {
+      fuel: 500_000_000,
+      memoryMb: 64,
+      deadlineMs: 15_000,
+      inputBytes: 1 << 20,
+      outputBytes: 1 << 20,
+    });
+    assert.equal(heavyOutcomes.length, 24);
+    assert.ok(invokeBatchHttpCalls >= 3, `Expected JSON-escaped wire-size chunking into >=3 HTTP batches, got ${invokeBatchHttpCalls}`);
+    for (const out of heavyOutcomes) {
+      assert.equal(out.error, undefined);
+    }
+
+    // Regression 2 (Codex): When a row in a wasm_row_transform batch exhausts fuel or violates its return contract,
+    // sibling valid rows still emit while FunctionInvocations.list records status: 'failed' with the exact errorCode!
+    const strictDoc: OntologyDocument = {
+      ...doc,
+      version: '2',
+      functionTypes: [
+        doc.functionTypes[0]!,
+        {
+          apiName: 'StrictTransformWasm',
+          version: '1.0.0',
+          description: 'Strict contract WASM row transform',
+          parameters: { type: 'object', additionalProperties: true },
+          returns: {
+            type: 'object',
+            required: ['echo'],
+            properties: {
+              echo: {
+                type: 'object',
+                required: ['id', 'code'],
+                properties: {
+                  id: { type: 'string' },
+                  code: { type: 'string', minLength: 4 },
+                },
+                additionalProperties: true,
+              },
+            },
+            additionalProperties: true,
+          },
+          implementation: {
+            kind: 'component',
+            sha256: uploaded.sha256,
+            limits: { fuel: 50_000_000, memoryMb: 32, deadlineMs: 5_000 },
+          },
+        },
+      ],
+    };
+    const modelV2 = await metadata.publish(strictDoc, runtime, publisher);
+    await setGrants(db, 'operator', [
+      ...businessGrants(modelV2),
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: resource(doc.id, 'datasource', 'ItemInventory'), permission: 'ingest_source' },
+      { resource: resource(doc.id, 'function', 'StrictTransformWasm'), permission: 'execute_function' },
+    ]);
+    const operatorV2 = await Access.load(db, { owner: 'operator', scopes: ['ontology:read', 'ontology:write'] });
+
+    writeFileSync(
+      join(allowedDir, 'mixed_contract.csv'),
+      ['id,label,code', 'MIX-1,Valid One,ABCD', 'MIX-2,Bad Short Code,X', 'MIX-3,Valid Three,WXYZ'].join('\n') + '\n',
+    );
+    await connections.register(operatorV2, modelV2, {
+      name: 'mixed-contract-src',
+      kind: 'file_csv',
+      datasource: 'ItemInventory',
+      config: { path: 'mixed_contract.csv' },
+    });
+    const mixedSnap = await snapshots.capture(operatorV2, modelV2, {
+      connectionName: 'mixed-contract-src',
+      observedAt: '2026-12-02T03:05:00Z',
+    });
+    const mixedPipe = await pipelines.register(operatorV2, modelV2, {
+      name: 'wasm-mixed-failure-telemetry',
+      version: '1.0.0',
+      targetDatasource: 'ItemInventory',
+      definition: {
+        primaryInput: 'raw',
+        inputs: [{ alias: 'raw', connectionName: 'mixed-contract-src' }],
+        steps: [
+          {
+            id: 'strict-wasm',
+            kind: 'wasm_row_transform',
+            functionName: 'StrictTransformWasm',
+            inputFields: ['id', 'code'],
+            outputFields: ['echo'],
+          },
+        ],
+        expectations: [],
+      },
+    });
+    const mixedBuild = await pipelines.run(operatorV2, modelV2, {
+      pipelineId: mixedPipe.id,
+      inputSnapshots: { raw: mixedSnap.id },
+      observedAt: '2026-12-02T03:06:00Z',
+    });
+    assert.equal(mixedBuild.state, 'succeeded');
+    assert.equal(mixedBuild.inputRows, 3);
+    assert.equal(mixedBuild.emittedRows, 2, 'Sibling valid rows in the same batch must still emit');
+    assert.equal(mixedBuild.quarantinedRows, 1, 'Contract-violating row must be quarantined');
+
+    await flushFunctionInvocations(db);
+    const invList = await new FunctionInvocations(db).list(operatorV2, modelV2, {
+      ontology: doc.id,
+      function: 'StrictTransformWasm',
+      limit: 10,
+    });
+    assert.equal(invList.items.length, 1);
+    assert.equal(invList.items[0]!.status, 'failed');
+    assert.equal(invList.items[0]!.errorCode, 'contract');
+    while (await indexing.runOne()) { /* drain pending index tx before v3 publish */ }
+
+    // Also verify WASM runtime limit/trap outcome (`!outcome.ok` -> `errorCode: 'fuel'`) in a mixed batch:
+    const fuelDoc: OntologyDocument = {
+      ...strictDoc,
+      version: '3',
+      functionTypes: [
+        ...strictDoc.functionTypes,
+        {
+          apiName: 'FuelBoundedTransformWasm',
+          version: '1.0.0',
+          description: 'Fuel-bounded WASM row transform',
+          parameters: { type: 'object', additionalProperties: true },
+          returns: { type: 'object', additionalProperties: true },
+          implementation: {
+            kind: 'component',
+            sha256: uploaded.sha256,
+            limits: { fuel: 500_000, memoryMb: 32, deadlineMs: 5_000 },
+          },
+        },
+      ],
+    };
+    const modelV3 = await metadata.publish(fuelDoc, runtime, publisher);
+    await setGrants(db, 'operator', [
+      ...businessGrants(modelV3),
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: resource(doc.id, 'datasource', 'ItemInventory'), permission: 'ingest_source' },
+      { resource: resource(doc.id, 'function', 'FuelBoundedTransformWasm'), permission: 'execute_function' },
+    ]);
+    const operatorV3 = await Access.load(db, { owner: 'operator', scopes: ['ontology:read', 'ontology:write'] });
+
+    writeFileSync(
+      join(allowedDir, 'mixed_fuel.csv'),
+      ['id,label,spin', 'FUEL-1,Fast One,', 'FUEL-2,Runaway Row,50000000', 'FUEL-3,Fast Three,'].join('\n') + '\n',
+    );
+    await connections.register(operatorV3, modelV3, {
+      name: 'mixed-fuel-src',
+      kind: 'file_csv',
+      datasource: 'ItemInventory',
+      config: { path: 'mixed_fuel.csv' },
+    });
+    const fuelSnap = await snapshots.capture(operatorV3, modelV3, {
+      connectionName: 'mixed-fuel-src',
+      observedAt: '2026-12-02T03:07:00Z',
+    });
+    const fuelPipe = await pipelines.register(operatorV3, modelV3, {
+      name: 'wasm-mixed-fuel-telemetry',
+      version: '1.0.0',
+      targetDatasource: 'ItemInventory',
+      definition: {
+        primaryInput: 'raw',
+        inputs: [{ alias: 'raw', connectionName: 'mixed-fuel-src' }],
+        steps: [
+          { id: 'parse-spin', kind: 'normalize', rules: [{ field: 'spin', parseNumber: true }] },
+          {
+            id: 'fuel-wasm',
+            kind: 'wasm_row_transform',
+            functionName: 'FuelBoundedTransformWasm',
+            inputFields: ['id', 'spin'],
+            outputFields: ['echo'],
+          },
+        ],
+        expectations: [],
+      },
+    });
+    const fuelBuild = await pipelines.run(operatorV3, modelV3, {
+      pipelineId: fuelPipe.id,
+      inputSnapshots: { raw: fuelSnap.id },
+      observedAt: '2026-12-02T03:08:00Z',
+    });
+    assert.equal(fuelBuild.state, 'succeeded');
+    assert.equal(fuelBuild.inputRows, 3);
+    assert.equal(fuelBuild.emittedRows, 2, 'Valid sibling rows emit even when another row in batch exhausts fuel');
+    assert.equal(fuelBuild.quarantinedRows, 1, 'Out-of-fuel row is quarantined');
+
+    await flushFunctionInvocations(db);
+    const fuelInvList = await new FunctionInvocations(db).list(operatorV3, modelV3, {
+      ontology: doc.id,
+      function: 'FuelBoundedTransformWasm',
+      limit: 10,
+    });
+    assert.equal(fuelInvList.items.length, 1);
+    assert.equal(fuelInvList.items[0]!.status, 'failed');
+    assert.equal(fuelInvList.items[0]!.errorCode, 'fuel');
   } finally {
     if (prevHostUrl === undefined) delete process.env.EIGOS_FUNCTION_HOST_URL;
     else process.env.EIGOS_FUNCTION_HOST_URL = prevHostUrl;

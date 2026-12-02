@@ -126,16 +126,22 @@ export class FunctionHostClient {
       return outcomes;
     }
     const maxChunkCount = 512;
-    const maxChunkBytes = 12 << 20;
+    const maxWireBytes = 12 << 20;
+    const maxRawBytes = 15 << 20;
     const outcomes: FunctionOutcome[] = [];
     let start = 0;
     while (start < inputs.length) {
       let end = start;
-      let chunkBytes = 0;
+      // Account for JSON string re-escaping (`\"`, `\\`) + envelope slack so HTTP body stays well under 17 MiB DefaultBodyLimit.
+      let wireBytes = 512;
+      let rawBytes = 0;
       while (end < inputs.length && end - start < maxChunkCount) {
-        const nextBytes = Buffer.byteLength(inputs[end]!);
-        if (end > start && chunkBytes + nextBytes > maxChunkBytes) break;
-        chunkBytes += nextBytes;
+        const item = inputs[end]!;
+        const nextWire = Buffer.byteLength(JSON.stringify(item)) + 1;
+        const nextRaw = Buffer.byteLength(item);
+        if (end > start && (wireBytes + nextWire > maxWireBytes || rawBytes + nextRaw > maxRawBytes)) break;
+        wireBytes += nextWire;
+        rawBytes += nextRaw;
         end++;
       }
       const slice = inputs.slice(start, end);
