@@ -189,10 +189,10 @@ impl CallbackPool {
                 q.retain(|c| !c.sender.is_closed() && now.saturating_duration_since(c.idle_since) < self.max_idle_age);
                 !q.is_empty()
             });
-            if map.len() >= MAX_POOLED_PORTS {
-                if let Some(&evict_port) = map.keys().next() {
-                    map.remove(&evict_port);
-                }
+            if map.len() >= MAX_POOLED_PORTS
+                && let Some(&evict_port) = map.keys().next()
+            {
+                map.remove(&evict_port);
             }
         }
         let queue = map.entry(port).or_default();

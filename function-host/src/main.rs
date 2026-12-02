@@ -24,8 +24,8 @@ mod callback_pool;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -35,12 +35,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use cache::{KeyLocks, LruCache};
 use callback_pool::{CallbackError, CallbackPool};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap, UpdateDeadline};
+use wasmtime::{
+    Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, Trap, UpdateDeadline,
+};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -74,6 +77,8 @@ const MAX_DEADLINE_MS: u64 = 30_000;
 const MAX_INPUT: usize = 1 << 20;
 const MAX_OUTPUT: usize = 1 << 20;
 const MAX_COMPONENT: usize = 16 << 20;
+const MAX_BATCH_INPUTS: usize = 512;
+const MAX_BATCH_BYTES: usize = 16 << 20;
 /// Table elements a call may create, over all of its tables.
 const MAX_TABLE_ELEMENTS: usize = 1 << 20;
 /// Standard error a call may write; the stream is closed beyond it.
@@ -115,6 +120,75 @@ impl Metrics {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocatorKind {
+    Pooling,
+    OnDemand,
+}
+
+impl AllocatorKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pooling => "pooling",
+            Self::OnDemand => "ondemand",
+        }
+    }
+}
+
+#[derive(Default)]
+struct EpochState {
+    active: u64,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct EpochTicker {
+    state: Mutex<EpochState>,
+    wake: Condvar,
+    ticks: AtomicU64,
+}
+
+impl EpochTicker {
+    fn enter(&self, active_calls: &AtomicU64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active += 1;
+        active_calls.store(state.active, Ordering::Relaxed);
+        if state.active == 1 {
+            self.wake.notify_one();
+        }
+    }
+
+    fn exit(&self, active_calls: &AtomicU64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+        active_calls.store(state.active, Ordering::Relaxed);
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        self.wake.notify_all();
+    }
+}
+
+struct ActiveCallGuard<'a> {
+    ticker: &'a EpochTicker,
+    active_calls: &'a AtomicU64,
+}
+
+impl<'a> ActiveCallGuard<'a> {
+    fn new(ticker: &'a EpochTicker, active_calls: &'a AtomicU64) -> Self {
+        ticker.enter(active_calls);
+        Self { ticker, active_calls }
+    }
+}
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        self.ticker.exit(self.active_calls);
+    }
+}
+
 struct CounterGuard<'a>(&'a AtomicU64);
 impl<'a> CounterGuard<'a> {
     fn new(counter: &'a AtomicU64) -> Self {
@@ -143,16 +217,59 @@ struct Call {
 }
 
 /// The runtime's endpoint for one call: on the loopback interface, with a token that names the call.
+#[derive(Clone)]
 struct Callback {
     port: u16,
     path: String,
     token: String,
 }
 
+#[derive(Serialize)]
+struct CallbackRequest<'a, A: Serialize + ?Sized> {
+    token: &'a str,
+    operation: &'a str,
+    arguments: &'a A,
+}
+
+#[derive(Deserialize)]
+struct CallbackEnvelope<'a> {
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    error: Option<&'a RawValue>,
+}
+
+/// Parses a runtime callback HTTP JSON response without materializing a `serde_json::Value` tree for `result`.
+fn parse_callback_envelope(response: &str) -> Result<Option<String>, Failure> {
+    let failure = |code: &str, message: String| Failure { code: code.into(), message };
+    let envelope: CallbackEnvelope<'_> = match serde_json::from_str(response) {
+        Ok(env) => env,
+        Err(_) => return Err(failure("unavailable", "The runtime answered malformed JSON".into())),
+    };
+    if let Some(err_raw) = envelope.error {
+        let error = serde_json::from_str::<Value>(err_raw.get()).unwrap_or(Value::Null);
+        return Err(failure(
+            error["code"].as_str().unwrap_or("failed"),
+            error["message"].as_str().unwrap_or_default().to_string(),
+        ));
+    }
+    Ok(match envelope.result {
+        None => None,
+        Some(raw) => {
+            let text = raw.get();
+            if text.trim() == "null" { None } else { Some(text.to_owned()) }
+        }
+    })
+}
+
 impl Call {
     /// Asks the runtime to run an Ontology operation for this call. Releases the CPU compute slot while
     /// awaiting the callback and re-acquires it before returning to WASM, strictly respecting `deadline`.
-    async fn ontology(&mut self, operation: &str, arguments: Value) -> wasmtime::Result<Result<Option<String>, Failure>> {
+    async fn ontology<A: Serialize + Sync + ?Sized>(
+        &mut self,
+        operation: &str,
+        arguments: &A,
+    ) -> wasmtime::Result<Result<Option<String>, Failure>> {
         if Instant::now() >= self.deadline {
             return Err(Trap::Interrupt.into());
         }
@@ -162,7 +279,12 @@ impl Call {
         };
         let port = callback.port;
         let path = callback.path.clone();
-        let body = json!({ "token": callback.token, "operation": operation, "arguments": arguments }).to_string();
+        let body = serde_json::to_string(&CallbackRequest {
+            token: &callback.token,
+            operation,
+            arguments,
+        })
+        .expect("serialize callback request");
 
         // Release CPU compute slot during external I/O so other WASM calls can execute concurrently.
         self.compute_permit.take();
@@ -209,23 +331,14 @@ impl Call {
             }
         };
 
-        let value: Value = match serde_json::from_str(&response) {
-            Ok(value) => value,
-            Err(_) => return Ok(Err(failure("unavailable", "The runtime answered malformed JSON".into()))),
-        };
-        if let Some(error) = value.get("error") {
-            return Ok(Err(failure(
-                error["code"].as_str().unwrap_or("failed"),
-                error["message"].as_str().unwrap_or_default().to_string(),
-            )));
-        }
-        Ok(Ok(match value.get("result") {
-            None | Some(Value::Null) => None,
-            Some(result) => Some(result.to_string()),
-        }))
+        Ok(parse_callback_envelope(&response))
     }
 
-    async fn required(&mut self, operation: &str, arguments: Value) -> wasmtime::Result<Result<String, Failure>> {
+    async fn required<A: Serialize + Sync + ?Sized>(
+        &mut self,
+        operation: &str,
+        arguments: &A,
+    ) -> wasmtime::Result<Result<String, Failure>> {
         match self.ontology(operation, arguments).await? {
             Ok(Some(value)) => Ok(Ok(value)),
             Ok(None) => Ok(Err(Failure {
@@ -237,65 +350,130 @@ impl Call {
     }
 }
 
-/// The JSON an argument holds, or the Function's failure.
-fn argument(name: &str, text: &str) -> Result<Value, Failure> {
-    serde_json::from_str(text).map_err(|e| Failure { code: "invalid".into(), message: format!("{name} is not JSON: {e}") })
+/// Validates a UTF-8 JSON argument in-place without building a `serde_json::Value` tree.
+fn raw_argument<'a>(name: &str, text: &'a str) -> Result<&'a RawValue, Failure> {
+    serde_json::from_str::<&'a RawValue>(text)
+        .map_err(|e| Failure { code: "invalid".into(), message: format!("{name} is not JSON: {e}") })
+}
+
+#[derive(Serialize)]
+struct GetArgs<'a> {
+    #[serde(rename = "type")]
+    object_type: &'a str,
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct FollowArgs<'a> {
+    object: &'a RawValue,
+    link: &'a str,
+}
+
+#[derive(Serialize)]
+struct QueryArgs<'a> {
+    query: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct CreateArgs<'a> {
+    #[serde(rename = "type")]
+    object_type: &'a str,
+    id: &'a str,
+    properties: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct UpdateArgs<'a> {
+    object: &'a RawValue,
+    properties: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct ObjectArgs<'a> {
+    object: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct LinkArgs<'a> {
+    #[serde(rename = "type")]
+    link_type: &'a str,
+    from: &'a RawValue,
+    to: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct EmitArgs<'a> {
+    chunk: &'a str,
+}
+
+#[derive(Serialize)]
+struct GenerateArgs<'a> {
+    alias: &'a str,
+    messages: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct EmptyArgs {}
+
+#[derive(Serialize)]
+struct OutgoingArgs<'a> {
+    request: &'a RawValue,
 }
 
 impl world::eigos::function::types::Host for Call {}
 
 impl world::eigos::function::ontology::Host for Call {
     async fn get(&mut self, object_type: String, id: String) -> wasmtime::Result<Result<Option<String>, Failure>> {
-        self.ontology("get", json!({ "type": object_type, "id": id })).await
+        self.ontology("get", &GetArgs { object_type: &object_type, id: &id }).await
     }
     async fn follow(&mut self, object: String, link: String) -> wasmtime::Result<Result<String, Failure>> {
-        let object = match argument("object", &object) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        self.required("follow", json!({ "object": object, "link": link })).await
+        let object = match raw_argument("object", &object) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        self.required("follow", &FollowArgs { object, link: &link }).await
     }
     async fn query(&mut self, query: String) -> wasmtime::Result<Result<String, Failure>> {
-        let query = match argument("query", &query) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        self.required("query", json!({ "query": query })).await
+        let query = match raw_argument("query", &query) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        self.required("query", &QueryArgs { query }).await
     }
     async fn evaluate(&mut self, request: String) -> wasmtime::Result<Result<String, Failure>> {
-        let request = match argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        let request = match raw_argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
         self.required("evaluate", request).await
     }
     async fn aggregate(&mut self, request: String) -> wasmtime::Result<Result<String, Failure>> {
-        let request = match argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        let request = match raw_argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
         self.required("aggregate", request).await
     }
     async fn read_time_series(&mut self, request: String) -> wasmtime::Result<Result<String, Failure>> {
-        let request = match argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        let request = match raw_argument("request", &request) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
         self.required("readTimeSeries", request).await
     }
     async fn create(&mut self, object_type: String, id: String, properties: String) -> wasmtime::Result<Result<(), Failure>> {
-        let properties = match argument("properties", &properties) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        Ok(self.ontology("create", json!({ "type": object_type, "id": id, "properties": properties })).await?.map(|_| ()))
+        let properties = match raw_argument("properties", &properties) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        Ok(self.ontology("create", &CreateArgs { object_type: &object_type, id: &id, properties }).await?.map(|_| ()))
     }
     async fn update(&mut self, object: String, properties: String) -> wasmtime::Result<Result<(), Failure>> {
-        let object = match argument("object", &object) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        let properties = match argument("properties", &properties) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        Ok(self.ontology("update", json!({ "object": object, "properties": properties })).await?.map(|_| ()))
+        let object = match raw_argument("object", &object) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        let properties = match raw_argument("properties", &properties) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        Ok(self.ontology("update", &UpdateArgs { object, properties }).await?.map(|_| ()))
     }
     async fn delete(&mut self, object: String) -> wasmtime::Result<Result<(), Failure>> {
-        let object = match argument("object", &object) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        Ok(self.ontology("delete", json!({ "object": object })).await?.map(|_| ()))
+        let object = match raw_argument("object", &object) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        Ok(self.ontology("delete", &ObjectArgs { object }).await?.map(|_| ()))
     }
     async fn link(&mut self, link_type: String, from: String, to: String) -> wasmtime::Result<Result<(), Failure>> {
-        let from = match argument("from", &from) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        let to = match argument("to", &to) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        Ok(self.ontology("link", json!({ "type": link_type, "from": from, "to": to })).await?.map(|_| ()))
+        let from = match raw_argument("from", &from) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        let to = match raw_argument("to", &to) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        Ok(self.ontology("link", &LinkArgs { link_type: &link_type, from, to }).await?.map(|_| ()))
     }
     async fn unlink(&mut self, link_type: String, from: String, to: String) -> wasmtime::Result<Result<(), Failure>> {
-        let from = match argument("from", &from) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        let to = match argument("to", &to) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
-        Ok(self.ontology("unlink", json!({ "type": link_type, "from": from, "to": to })).await?.map(|_| ()))
+        let from = match raw_argument("from", &from) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        let to = match raw_argument("to", &to) { Ok(v) => v, Err(f) => return Ok(Err(f)) };
+        Ok(self.ontology("unlink", &LinkArgs { link_type: &link_type, from, to }).await?.map(|_| ()))
     }
 }
 
 impl world::eigos::function::streaming::Host for Call {
     async fn emit(&mut self, chunk: String) -> wasmtime::Result<Result<(), Failure>> {
-        Ok(self.ontology("emit", json!({ "chunk": chunk })).await?.map(|_| ()))
+        Ok(self.ontology("emit", &EmitArgs { chunk: &chunk }).await?.map(|_| ()))
     }
 }
 
@@ -306,14 +484,18 @@ fn model_failure(failure: Failure) -> ModelFailure {
 
 impl world::eigos::models::language_model::Host for Call {
     async fn generate(&mut self, alias: String, messages: String) -> wasmtime::Result<Result<(), ModelFailure>> {
-        let messages = match argument("messages", &messages) {
+        let messages = match raw_argument("messages", &messages) {
             Ok(v) => v,
             Err(f) => return Ok(Err(model_failure(f))),
         };
-        Ok(self.ontology("generate", json!({ "alias": alias, "messages": messages })).await?.map(|_| ()).map_err(model_failure))
+        Ok(self
+            .ontology("generate", &GenerateArgs { alias: &alias, messages })
+            .await?
+            .map(|_| ())
+            .map_err(model_failure))
     }
     async fn next(&mut self) -> wasmtime::Result<Result<Option<String>, ModelFailure>> {
-        match self.ontology("modelNext", json!({})).await? {
+        match self.ontology("modelNext", &EmptyArgs {}).await? {
             Err(f) => Ok(Err(model_failure(f))),
             Ok(opt) => Ok(opt
                 .map(|json| {
@@ -329,7 +511,7 @@ impl world::eigos::models::language_model::Host for Call {
 
 impl world::eigos::http::outgoing::Host for Call {
     async fn send(&mut self, request: String) -> wasmtime::Result<Result<String, world::eigos::http::outgoing::Failure>> {
-        let request = match argument("request", &request) {
+        let request = match raw_argument("request", &request) {
             Ok(v) => v,
             Err(failure) => {
                 return Ok(Err(world::eigos::http::outgoing::Failure {
@@ -338,7 +520,7 @@ impl world::eigos::http::outgoing::Host for Call {
                 }));
             }
         };
-        Ok(self.required("outgoing", json!({ "request": request })).await?.map_err(|failure| {
+        Ok(self.required("outgoing", &OutgoingArgs { request }).await?.map_err(|failure| {
             world::eigos::http::outgoing::Failure {
                 code: failure.code,
                 message: failure.message,
@@ -394,6 +576,7 @@ impl ResourceLimiter for Limiter {
 
 struct Host {
     engine: Engine,
+    allocator: AllocatorKind,
     linker: Linker<Call>,
     cache: Mutex<LruCache<Arc<HandlerPre<Call>>>>,
     singleflight: Arc<KeyLocks>,
@@ -409,7 +592,14 @@ struct Host {
     /// Total concurrent in-flight calls (CPU + I/O wait), bounding store & fiber memory.
     call_slots: Arc<Semaphore>,
     slot_count: usize,
+    ticker: Arc<EpochTicker>,
     metrics: Arc<Metrics>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.ticker.shutdown();
+    }
 }
 type Shared = Arc<Host>;
 
@@ -648,7 +838,7 @@ async fn upload(State(host): State<Shared>, headers: HeaderMap, body: Bytes) -> 
 fn max_input() -> usize { MAX_INPUT }
 fn max_output() -> usize { MAX_OUTPUT }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Limits {
     fuel: u64,
@@ -677,6 +867,34 @@ struct Invoke {
     callback: Option<CallbackSpec>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvokeBatch {
+    sha256: String,
+    inputs: Vec<String>,
+    limits: Limits,
+    #[serde(default)]
+    callback: Option<CallbackSpec>,
+}
+
+fn validate_limits(limits: &Limits) -> Result<(), Refusal> {
+    if !(1..=MAX_FUEL).contains(&limits.fuel)
+        || !(1..=MAX_MEMORY_MB).contains(&limits.memory_mb)
+        || !(1..=MAX_DEADLINE_MS).contains(&limits.deadline_ms)
+        || limits.input_bytes > MAX_INPUT
+        || limits.output_bytes > MAX_OUTPUT
+    {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Limits are positive and at most fuel {MAX_FUEL}, memoryMb {MAX_MEMORY_MB}, \
+                 deadlineMs {MAX_DEADLINE_MS}, inputBytes {MAX_INPUT} and outputBytes {MAX_OUTPUT}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The callback of a call, which must be on the loopback interface: the host reaches nothing else.
 fn callback(spec: &CallbackSpec) -> Result<Callback, String> {
     let rest = spec
@@ -702,17 +920,23 @@ fn deadline_outcome(elapsed: Duration) -> Value {
     })
 }
 
+#[derive(Clone, Copy)]
+struct CallWindow {
+    started: Instant,
+    deadline: Instant,
+}
+
 /// Runs one call asynchronously in a fresh store and describes how it ended.
 async fn run(
     host: &Host,
     pre: &HandlerPre<Call>,
-    call: &Invoke,
+    input: &str,
+    limits: &Limits,
     callback: Option<Callback>,
     compute_permit: OwnedSemaphorePermit,
-    started: Instant,
-    deadline: Instant,
+    window: CallWindow,
 ) -> Value {
-    let limits = &call.limits;
+    let CallWindow { started, deadline } = window;
     let stderr = MemoryOutputPipe::new(STDERR_BYTES);
     let wasi = WasiCtxBuilder::new()
         .stderr(stderr.clone())
@@ -755,7 +979,7 @@ async fn run(
 
     let execution = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
         let handler = pre.instantiate_async(&mut store).await?;
-        handler.call_invoke(&mut store, &call.input).await
+        handler.call_invoke(&mut store, input).await
     })
     .await;
     let elapsed = started.elapsed();
@@ -791,22 +1015,74 @@ async fn run(
     outcome
 }
 
+async fn execute_loaded(
+    host: &Host,
+    pre: &HandlerPre<Call>,
+    input: &str,
+    limits: &Limits,
+    reach: Option<Callback>,
+    started: Instant,
+    deadline: Instant,
+) -> Result<Value, Refusal> {
+    let _call_permit = match host.call_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => {
+            if Instant::now() >= deadline {
+                return Ok(deadline_outcome(started.elapsed()));
+            }
+            let wait_started = Instant::now();
+            let waited = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                host.call_slots.clone().acquire_owned(),
+            )
+            .await;
+            host.metrics.add_slot_wait(wait_started.elapsed());
+            match waited {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(e)) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e)),
+                Err(_) => return Ok(deadline_outcome(started.elapsed())),
+            }
+        }
+        Err(TryAcquireError::Closed) => {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "call slots closed"));
+        }
+    };
+    let _active = ActiveCallGuard::new(&host.ticker, &host.metrics.active_calls);
+
+    let compute_permit = match host.compute_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => {
+            if Instant::now() >= deadline {
+                return Ok(deadline_outcome(started.elapsed()));
+            }
+            let wait_started = Instant::now();
+            let waited = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                host.compute_slots.clone().acquire_owned(),
+            )
+            .await;
+            host.metrics.add_slot_wait(wait_started.elapsed());
+            match waited {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(e)) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e)),
+                Err(_) => return Ok(deadline_outcome(started.elapsed())),
+            }
+        }
+        Err(TryAcquireError::Closed) => {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "compute slots closed"));
+        }
+    };
+
+    if Instant::now() >= deadline {
+        return Ok(deadline_outcome(started.elapsed()));
+    }
+
+    Ok(run(host, pre, input, limits, reach, compute_permit, CallWindow { started, deadline }).await)
+}
+
 async fn invoke(State(host): State<Shared>, Json(call): Json<Invoke>) -> Result<Json<Value>, Refusal> {
     let limits = &call.limits;
-    if !(1..=MAX_FUEL).contains(&limits.fuel)
-        || !(1..=MAX_MEMORY_MB).contains(&limits.memory_mb)
-        || !(1..=MAX_DEADLINE_MS).contains(&limits.deadline_ms)
-        || limits.input_bytes > MAX_INPUT
-        || limits.output_bytes > MAX_OUTPUT
-    {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Limits are positive and at most fuel {MAX_FUEL}, memoryMb {MAX_MEMORY_MB}, \
-                 deadlineMs {MAX_DEADLINE_MS}, inputBytes {MAX_INPUT} and outputBytes {MAX_OUTPUT}"
-            ),
-        ));
-    }
+    validate_limits(limits)?;
     if !is_digest(&call.sha256) {
         return Err(refuse(StatusCode::BAD_REQUEST, "sha256 is 64 lowercase hexadecimal characters"));
     }
@@ -828,60 +1104,117 @@ async fn invoke(State(host): State<Shared>, Json(call): Json<Invoke>) -> Result<
         Err(_) => return Ok(Json(deadline_outcome(started.elapsed()))),
     };
 
-    let _call_permit = match host.call_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(TryAcquireError::NoPermits) => {
-            if Instant::now() >= deadline {
-                return Ok(Json(deadline_outcome(started.elapsed())));
-            }
-            let wait_started = Instant::now();
-            let waited = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                host.call_slots.clone().acquire_owned(),
-            )
-            .await;
-            host.metrics.add_slot_wait(wait_started.elapsed());
-            match waited {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(e)) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e)),
-                Err(_) => return Ok(Json(deadline_outcome(started.elapsed()))),
-            }
-        }
-        Err(TryAcquireError::Closed) => {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "call slots closed"));
-        }
-    };
-    let _active = CounterGuard::new(&host.metrics.active_calls);
+    Ok(Json(execute_loaded(&host, &pre, &call.input, limits, reach, started, deadline).await?))
+}
 
-    let compute_permit = match host.compute_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(TryAcquireError::NoPermits) => {
-            if Instant::now() >= deadline {
-                return Ok(Json(deadline_outcome(started.elapsed())));
-            }
-            let wait_started = Instant::now();
-            let waited = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                host.compute_slots.clone().acquire_owned(),
-            )
-            .await;
-            host.metrics.add_slot_wait(wait_started.elapsed());
-            match waited {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(e)) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e)),
-                Err(_) => return Ok(Json(deadline_outcome(started.elapsed()))),
-            }
-        }
-        Err(TryAcquireError::Closed) => {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "compute slots closed"));
-        }
+async fn invoke_batch(State(host): State<Shared>, Json(batch): Json<InvokeBatch>) -> Result<Json<Value>, Refusal> {
+    let limits = &batch.limits;
+    validate_limits(limits)?;
+    if !is_digest(&batch.sha256) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "sha256 is 64 lowercase hexadecimal characters"));
+    }
+    if batch.inputs.len() > MAX_BATCH_INPUTS {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!("A batch may contain at most {MAX_BATCH_INPUTS} inputs"),
+        ));
+    }
+    let reach = match &batch.callback {
+        Some(spec) => Some(callback(spec).map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?),
+        None => None,
     };
-
-    if Instant::now() >= deadline {
-        return Ok(Json(deadline_outcome(started.elapsed())));
+    let mut total_bytes: usize = 0;
+    for input in &batch.inputs {
+        if input.len() > limits.input_bytes {
+            return Err(refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("An input exceeds {} bytes", limits.input_bytes),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(input.len());
+        if total_bytes > MAX_BATCH_BYTES {
+            return Err(refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("The batch exceeds {MAX_BATCH_BYTES} bytes"),
+            ));
+        }
     }
 
-    Ok(Json(run(&host, &pre, &call, reach, compute_permit, started, deadline).await))
+    let load_started = Instant::now();
+    let load_deadline = load_started + Duration::from_millis(limits.deadline_ms);
+    let pre = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(load_deadline),
+        find_or_load(&host, &batch.sha256),
+    )
+    .await
+    {
+        Ok(res) => res?.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "Unknown component; upload it first"))?,
+        Err(_) => {
+            let elapsed = load_started.elapsed();
+            let outcomes: Vec<Value> = (0..batch.inputs.len()).map(|_| deadline_outcome(elapsed)).collect();
+            return Ok(Json(json!({ "outcomes": outcomes })));
+        }
+    };
+
+    if batch.inputs.is_empty() {
+        return Ok(Json(json!({ "outcomes": [] })));
+    }
+
+    let count = batch.inputs.len();
+    let inputs = Arc::new(batch.inputs);
+    let results: Arc<Mutex<Vec<Option<Value>>>> = Arc::new(Mutex::new(vec![None; count]));
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let concurrency = count.min(if reach.is_some() {
+        host.slot_count.saturating_mul(2).max(1)
+    } else {
+        host.slot_count.max(1)
+    });
+
+    let mut workers = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let host = host.clone();
+        let pre = pre.clone();
+        let inputs = inputs.clone();
+        let results = results.clone();
+        let cursor = cursor.clone();
+        let limits = limits.clone();
+        let reach = reach.clone();
+        workers.push(tokio::spawn(async move {
+            loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                if idx >= inputs.len() {
+                    return Ok::<(), Refusal>(());
+                }
+                let item_started = Instant::now();
+                let item_deadline = item_started + Duration::from_millis(limits.deadline_ms);
+                let outcome = execute_loaded(
+                    &host,
+                    &pre,
+                    &inputs[idx],
+                    &limits,
+                    reach.clone(),
+                    item_started,
+                    item_deadline,
+                )
+                .await?;
+                results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(outcome);
+            }
+        }));
+    }
+
+    for worker in workers {
+        worker
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    }
+
+    let outcomes: Vec<Value> = results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+        .map(|slot| slot.take().unwrap_or_else(|| deadline_outcome(Duration::ZERO)))
+        .collect();
+    Ok(Json(json!({ "outcomes": outcomes })))
 }
 
 async fn health(State(host): State<Shared>) -> Json<Value> {
@@ -894,6 +1227,8 @@ async fn health(State(host): State<Shared>) -> Json<Value> {
         "status": "ok",
         "protocol": PROTOCOL,
         "world": WORLD,
+        "allocator": host.allocator.as_str(),
+        "batch": true,
         "components": components,
         "capacity": capacity,
         "slots": host.slot_count,
@@ -919,24 +1254,102 @@ async fn shutdown() {
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
 }
 
-fn build_host_with_limits(
+fn base_wasm_config() -> Config {
+    let mut config = Config::new();
+    // Wasmtime 50 enables async execution by default; async host/guest entrypoints are wired via
+    // `add_to_linker_async`, async `bindgen!`, `instantiate_async`, and `epoch_deadline_callback`.
+    config.wasm_component_model(true).consume_fuel(true).epoch_interruption(true);
+    config
+}
+
+fn configure_pooling(max_calls: usize, compact: bool) -> PoolingAllocationConfig {
+    let conc = (max_calls as u32).clamp(4, 4096);
+    let mut pool = PoolingAllocationConfig::new();
+    pool.total_component_instances(conc)
+        .total_core_instances(conc.saturating_mul(if compact { 8 } else { 16 }))
+        .total_memories(conc.saturating_mul(if compact { 2 } else { 4 }))
+        .total_tables(conc.saturating_mul(if compact { 4 } else { 8 }))
+        .total_stacks(conc.saturating_mul(2))
+        .max_memories_per_module(4)
+        .max_tables_per_module(8)
+        .table_elements(65_536)
+        .max_memory_size(((MAX_MEMORY_MB as usize) + 16) << 20)
+        .linear_memory_keep_resident(2 << 20)
+        .table_keep_resident(64 << 10)
+        .max_unused_warm_slots(conc.min(128));
+    pool
+}
+
+fn build_engine(max_calls: usize, allocator_override: Option<&str>) -> (Engine, AllocatorKind) {
+    let force_ondemand = allocator_override.is_some_and(|raw| {
+        let v = raw.trim();
+        v.eq_ignore_ascii_case("ondemand")
+            || v.eq_ignore_ascii_case("on-demand")
+            || v == "0"
+            || v.eq_ignore_ascii_case("false")
+    });
+    if !force_ondemand {
+        let mut standard = base_wasm_config();
+        standard.allocation_strategy(InstanceAllocationStrategy::Pooling(configure_pooling(max_calls, false)));
+        if let Ok(engine) = Engine::new(&standard) {
+            return (engine, AllocatorKind::Pooling);
+        }
+
+        let mut compact = base_wasm_config();
+        compact.memory_reservation((MAX_MEMORY_MB + 16) << 20);
+        compact.allocation_strategy(InstanceAllocationStrategy::Pooling(configure_pooling(max_calls, true)));
+        match Engine::new(&compact) {
+            Ok(engine) => return (engine, AllocatorKind::Pooling),
+            Err(err) => {
+                eprintln!("function-host: pooling allocator unavailable ({err:#}), falling back to on-demand");
+            }
+        }
+    }
+
+    let mut ondemand = base_wasm_config();
+    ondemand.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+    (Engine::new(&ondemand).expect("engine"), AllocatorKind::OnDemand)
+}
+
+fn build_host_with_options(
     data: Option<PathBuf>,
     slot_count: usize,
     max_calls: usize,
     capacity: usize,
     compile_slots: usize,
     max_disk_bytes: u64,
+    allocator_override: Option<&str>,
 ) -> Shared {
-    let mut config = Config::new();
-    // Wasmtime 50 enables async execution by default; async host/guest entrypoints are wired via
-    // `add_to_linker_async`, async `bindgen!`, `instantiate_async`, and `epoch_deadline_callback`.
-    config.wasm_component_model(true).consume_fuel(true).epoch_interruption(true);
-    let engine = Engine::new(&config).expect("engine");
-    let ticker = engine.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(EPOCH_MS));
-        ticker.increment_epoch();
-    });
+    let (engine, allocator) = build_engine(max_calls, allocator_override);
+    let ticker = Arc::new(EpochTicker::default());
+    let ticker_for_thread = ticker.clone();
+    let engine_for_ticker = engine.clone();
+    std::thread::Builder::new()
+        .name("eigos-epoch-ticker".into())
+        .spawn(move || loop {
+            {
+                let mut guard = ticker_for_thread.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !guard.shutdown && guard.active == 0 {
+                    guard = ticker_for_thread.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if guard.shutdown {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(EPOCH_MS));
+            let active = {
+                let guard = ticker_for_thread.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    break;
+                }
+                guard.active
+            };
+            if active > 0 {
+                engine_for_ticker.increment_epoch();
+                ticker_for_thread.ticks.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .expect("epoch ticker thread");
     let mut linker = Linker::<Call>::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).expect("WASI");
     world::Handler::add_to_linker::<Call, wasmtime::component::HasSelf<Call>>(&mut linker, |call| call)
@@ -946,6 +1359,7 @@ fn build_host_with_limits(
     }
     Arc::new(Host {
         engine,
+        allocator,
         linker,
         cache: Mutex::new(LruCache::new(capacity)),
         singleflight: Arc::new(KeyLocks::new()),
@@ -957,8 +1371,29 @@ fn build_host_with_limits(
         compute_slots: Arc::new(Semaphore::new(slot_count)),
         call_slots: Arc::new(Semaphore::new(max_calls)),
         slot_count,
+        ticker,
         metrics: Arc::new(Metrics::default()),
     })
+}
+
+fn build_host_with_limits(
+    data: Option<PathBuf>,
+    slot_count: usize,
+    max_calls: usize,
+    capacity: usize,
+    compile_slots: usize,
+    max_disk_bytes: u64,
+) -> Shared {
+    let override_env = env("EIGOS_FUNCTION_HOST_ALLOCATOR").or_else(|| env("EIGOS_FUNCTION_HOST_POOLING"));
+    build_host_with_options(
+        data,
+        slot_count,
+        max_calls,
+        capacity,
+        compile_slots,
+        max_disk_bytes,
+        override_env.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -978,7 +1413,8 @@ fn router(host: Shared) -> Router {
         .route("/health", get(health))
         .route("/components", post(upload))
         .route("/invoke", post(invoke))
-        .layer(DefaultBodyLimit::max(MAX_COMPONENT + (1 << 20)))
+        .route("/invoke-batch", post(invoke_batch))
+        .layer(DefaultBodyLimit::max(MAX_COMPONENT.max(MAX_BATCH_BYTES) + (1 << 20)))
         .with_state(host)
 }
 
@@ -987,6 +1423,11 @@ async fn main() {
     let data = env("EIGOS_FUNCTION_HOST_DATA").map(PathBuf::from);
     if let Some(dir) = &data {
         std::fs::create_dir_all(dir).expect("data directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         // Writes that an earlier run did not finish.
         for entry in std::fs::read_dir(dir).expect("data directory").flatten() {
             if entry.file_name().to_string_lossy().ends_with(".partial") {
@@ -1186,6 +1627,128 @@ mod tests {
             assert_eq!(compute_wait_outcome["error"]["kind"], "deadline");
             assert!(t1.elapsed() < Duration::from_millis(500));
             drop(held_compute);
+        }
+    }
+
+    #[tokio::test]
+    async fn pooling_allocator_and_idle_parked_epoch_ticker() {
+        let host = build_host_with_options(None, 2, 16, DEFAULT_COMPONENTS, 1, DEFAULT_MAX_DISK_BYTES, None);
+        assert_eq!(host.allocator, AllocatorKind::Pooling);
+        let Json(body) = health(State(host.clone())).await;
+        assert_eq!(body["allocator"], "pooling");
+        assert_eq!(body["batch"], true);
+
+        // When active_calls == 0, epoch ticker must remain parked on Condvar with zero ticks.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let ticks_before = host.ticker.ticks.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let ticks_idle = host.ticker.ticks.load(Ordering::Relaxed);
+        assert_eq!(ticks_before, ticks_idle, "epoch ticker should not tick while idle");
+
+        // Entering an active call wakes the ticker; exiting parks it again.
+        {
+            let _guard = ActiveCallGuard::new(&host.ticker, &host.metrics.active_calls);
+            assert_eq!(host.metrics.active_calls.load(Ordering::Relaxed), 1);
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            assert!(host.ticker.ticks.load(Ordering::Relaxed) > ticks_idle, "epoch ticker should advance while active");
+        }
+        assert_eq!(host.metrics.active_calls.load(Ordering::Relaxed), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let parked_ticks = host.ticker.ticks.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(host.ticker.ticks.load(Ordering::Relaxed), parked_ticks, "epoch ticker should re-park when idle");
+
+        // Env override fallback to OnDemand works cleanly.
+        let ondemand_host = build_host_with_options(None, 2, 8, DEFAULT_COMPONENTS, 1, DEFAULT_MAX_DISK_BYTES, Some("ondemand"));
+        assert_eq!(ondemand_host.allocator, AllocatorKind::OnDemand);
+    }
+
+    #[test]
+    fn raw_callback_json_passthrough_preserves_values_and_errors() {
+        let raw_obj = raw_argument("query", r#"{"type":"Order","limit":10}"#).expect("valid JSON");
+        let serialized = serde_json::to_string(&CallbackRequest {
+            token: "tok",
+            operation: "query",
+            arguments: &QueryArgs { query: raw_obj },
+        })
+        .unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"token":"tok","operation":"query","arguments":{"query":{"type":"Order","limit":10}}}"#
+        );
+        assert!(raw_argument("query", "{unclosed").is_err());
+
+        assert_eq!(
+            parse_callback_envelope(r#"{"result":{"items":[{"id":"1"}],"total":1}}"#).unwrap(),
+            Some(r#"{"items":[{"id":"1"}],"total":1}"#.to_string())
+        );
+        assert_eq!(parse_callback_envelope(r#"{"result":null}"#).unwrap(), None);
+        assert_eq!(parse_callback_envelope(r#"{}"#).unwrap(), None);
+        let err = parse_callback_envelope(r#"{"error":{"code":"permission-denied","message":"denied"}}"#).unwrap_err();
+        assert_eq!(err.code, "permission-denied");
+        assert_eq!(err.message, "denied");
+        assert!(parse_callback_envelope("not-json").is_err());
+    }
+
+    #[tokio::test]
+    async fn invoke_batch_validates_and_isolates_item_outcomes() {
+        let host = build_host_with_options(None, 2, 16, DEFAULT_COMPONENTS, 1, DEFAULT_MAX_DISK_BYTES, None);
+        // Unknown component returns 404 so caller can upload and retry.
+        let missing = invoke_batch(
+            State(host.clone()),
+            Json(InvokeBatch {
+                sha256: "e".repeat(64),
+                inputs: vec!["{}".into()],
+                limits: Limits {
+                    fuel: 1_000_000,
+                    memory_mb: 16,
+                    deadline_ms: 1_000,
+                    input_bytes: MAX_INPUT,
+                    output_bytes: MAX_OUTPUT,
+                },
+                callback: None,
+            }),
+        )
+        .await;
+        assert_eq!(missing.unwrap_err().0, StatusCode::NOT_FOUND);
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fixtures/echo_rust.wasm");
+        if let Ok(bytes) = std::fs::read(&fixture) {
+            let sha = sha256_hex(&bytes);
+            let mut headers = HeaderMap::new();
+            headers.insert("x-eigos-sha256", sha.parse().unwrap());
+            let _ = upload(State(host.clone()), headers, Bytes::from(bytes)).await.unwrap();
+
+            let Json(batch_res) = invoke_batch(
+                State(host.clone()),
+                Json(InvokeBatch {
+                    sha256: sha,
+                    inputs: vec![
+                        r#"{"row":1}"#.into(),
+                        r#"{"panic":true}"#.into(),
+                        r#"{"fail":true}"#.into(),
+                        r#"{"row":4}"#.into(),
+                    ],
+                    limits: Limits {
+                        fuel: 50_000_000,
+                        memory_mb: 32,
+                        deadline_ms: 2_000,
+                        input_bytes: MAX_INPUT,
+                        output_bytes: MAX_OUTPUT,
+                    },
+                    callback: None,
+                }),
+            )
+            .await
+            .expect("batch execution");
+
+            let outcomes = batch_res["outcomes"].as_array().unwrap();
+            assert_eq!(outcomes.len(), 4);
+            assert_eq!(outcomes[0]["output"], r#"{"echo":{"row":1}}"#);
+            assert_eq!(outcomes[1]["error"]["kind"], "trap");
+            assert_eq!(outcomes[2]["error"]["kind"], "failure");
+            assert_eq!(outcomes[3]["output"], r#"{"echo":{"row":4}}"#);
+            assert_eq!(host.metrics.active_calls.load(Ordering::Relaxed), 0);
         }
     }
 }

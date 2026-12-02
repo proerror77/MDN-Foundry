@@ -5,7 +5,7 @@ import type { Ontology } from '../ontology/model.js';
 import type { componentImplementationSchema, FunctionDependencies } from '../ontology/schema.js';
 import type { z } from 'zod';
 import type { Database } from './database.js';
-import { functionCallbacks } from './function-callbacks.js';
+import { defaultOntologyLimits, functionCallbacks } from './function-callbacks.js';
 import type { ConfiguredComponentSources } from './component-source-egress.js';
 import { defaultFunctionHost, FunctionHostError, lostFunctionHost, type FunctionHostClient, type FunctionOutcome } from './function-host.js';
 import type { FunctionContext } from './functions.js';
@@ -13,6 +13,9 @@ import type { FunctionInvocationMetrics } from './function-invocations.js';
 import type { Objects } from './objects.js';
 
 export type ComponentImplementation = z.infer<typeof componentImplementationSchema>;
+export type ComponentBatchOutcome =
+  | { ok: true; value: unknown; fuelUsed: number; ms: number }
+  | { ok: false; error: Error; fuelUsed: number; ms: number };
 export const componentWorld = 'eigos:function/handler@0.2.0';
 const maxComponentBytes = 16 << 20, maxInputBytes = 1 << 20;
 
@@ -144,16 +147,156 @@ export class ComponentFunctions {
       options.metrics.fuelUsed = outcome.fuelUsed;
       options.metrics.hostMs = Math.round(outcome.ms);
     }
+    const decoded = this.decodeOutcome(name, outcome);
+    if (!decoded.ok) throw decoded.error;
+    return decoded.value;
+  }
+
+  /**
+   * Calls a component Function across a batch of parameter objects using `POST /invoke-batch`, sharing a single
+   * callback/auth session per batch chunk while isolating individual row failures/traps.
+   */
+  async invokeBatch(
+    name: string,
+    implementation: ComponentImplementation,
+    parametersList: readonly Record<string, unknown>[],
+    signal: AbortSignal,
+    context?: FunctionContext,
+    options: {
+      writer?: Objects;
+      source?: { name: string; binding: string };
+      metrics?: FunctionInvocationMetrics;
+      dependencies?: FunctionDependencies;
+      batchSize?: number;
+    } = {},
+  ): Promise<ComponentBatchOutcome[]> {
+    if (parametersList.length === 0) return [];
+    const limits = implementation.limits;
+    const inputBytes = limits.inputBytes ?? maxInputBytes;
+    const results: (ComponentBatchOutcome | undefined)[] = new Array(parametersList.length);
+    const validIndices: number[] = [];
+    const validInputs: string[] = [];
+
+    for (let i = 0; i < parametersList.length; i++) {
+      const serialized = JSON.stringify(parametersList[i]);
+      if (Buffer.byteLength(serialized) > inputBytes) {
+        results[i] = {
+          ok: false,
+          error: new InvalidInput(`The input of ${name} exceeds ${inputBytes} bytes`),
+          fuelUsed: 0,
+          ms: 0,
+        };
+      } else {
+        validIndices.push(i);
+        validInputs.push(serialized);
+      }
+    }
+    if (validInputs.length === 0) {
+      return results as ComponentBatchOutcome[];
+    }
+
+    const host = await this.connect();
+    const source = options.source, sources = this.sources;
+    const outgoing = source && sources && context ? (raw: unknown) => sources.egress.send(source.name, source.binding, raw, {
+      mode: 'read',
+      owner: context.principal.owner,
+      signal,
+      authorize: async sourceName => {
+        const access = context.objects.access;
+        await access.refresh();
+        access.source(context.objects.model, sourceName);
+        signal.throwIfAborted();
+      },
+      secret: async secretName => {
+        if (!sources.secrets) throw new PermissionDenied('Source credential is unavailable');
+        return sources.secrets.get(secretName);
+      },
+    }) : undefined;
+    if (source && (!outgoing || !await host.supports(3)))
+      throw new ServiceUnavailable('Component HTTP Sources require a configured protocol 3 function host');
+    const streams = implementation.stream || implementation.models;
+    if (streams && !await host.supports(4)) throw new ServiceUnavailable('Component needs a protocol 4 function host');
+
+    const chunkSize = Math.max(1, Math.min(256, options.batchSize ?? 128));
+    const supportsCallbacks = context ? await host.supports(2) : false;
+    let totalFuelUsed = 0;
+    let totalHostMs = 0;
+
+    for (let offset = 0; offset < validInputs.length; offset += chunkSize) {
+      signal.throwIfAborted();
+      const chunkInputs = validInputs.slice(offset, offset + chunkSize);
+      const chunkIndices = validIndices.slice(offset, offset + chunkSize);
+      const modelSession = context && streams
+        ? new ComponentModelSession(implementation, context, this.models, signal, options.metrics)
+        : undefined;
+      const session = context && supportsCallbacks
+        ? await functionCallbacks.open(this.db, context, options.writer, {
+            limits: {
+              ...defaultOntologyLimits,
+              calls: defaultOntologyLimits.calls * chunkInputs.length,
+              objects: defaultOntologyLimits.objects * chunkInputs.length,
+            },
+            outgoing,
+            models: modelSession,
+            timings: options.metrics?.callbacks,
+            dependencies: options.dependencies,
+          })
+        : undefined;
+      let outcomes: FunctionOutcome[];
+      const chunkStart = performance.now();
+      try {
+        try {
+          outcomes = await host.invokeBatch(implementation.sha256, chunkInputs, limits, signal, session?.callback);
+        } catch (error) {
+          if (!(error instanceof FunctionHostError && error.status === 404)) throw error;
+          await this.provide(host, implementation.sha256, name);
+          outcomes = await host.invokeBatch(implementation.sha256, chunkInputs, limits, signal, session?.callback);
+        }
+      } catch (error) {
+        if (signal.aborted) throw signal.reason;
+        throw this.refusal(host, error);
+      } finally {
+        session?.close();
+        await modelSession?.close();
+      }
+      totalHostMs += performance.now() - chunkStart;
+      for (let j = 0; j < outcomes.length; j++) {
+        const decoded = this.decodeOutcome(name, outcomes[j]!);
+        totalFuelUsed += decoded.fuelUsed;
+        results[chunkIndices[j]!] = decoded;
+      }
+    }
+
+    if (options.metrics) {
+      options.metrics.fuelUsed = (options.metrics.fuelUsed ?? 0) + totalFuelUsed;
+      options.metrics.hostMs = (options.metrics.hostMs ?? 0) + Math.round(totalHostMs);
+    }
+    return results as ComponentBatchOutcome[];
+  }
+
+  private decodeOutcome(name: string, outcome: FunctionOutcome): ComponentBatchOutcome {
     const detail = { fuelUsed: outcome.fuelUsed, ms: outcome.ms, ...(outcome.stderr ? { stderr: outcome.stderr } : {}) };
     if (outcome.error) {
       const { error } = outcome;
-      if (error.kind === 'failure') throw Object.assign(new FunctionFailed(error.message, error.code), { detail });
-      if (error.kind === 'trap') throw Object.assign(new FunctionFailed(`${name} failed: ${error.message}`, 'trap'), { detail });
+      if (error.kind === 'failure') {
+        return { ok: false, error: Object.assign(new FunctionFailed(error.message, error.code), { detail }), fuelUsed: outcome.fuelUsed, ms: outcome.ms };
+      }
+      if (error.kind === 'trap') {
+        return { ok: false, error: Object.assign(new FunctionFailed(`${name} failed: ${error.message}`, 'trap'), { detail }), fuelUsed: outcome.fuelUsed, ms: outcome.ms };
+      }
       const limit = { fuel: 'fuel', memory: 'memory', deadline: 'deadline', output: 'output size' }[error.kind];
-      throw Object.assign(new ResourceExhausted(`${name} exceeded its ${limit} limit`, error.kind), { detail });
+      return { ok: false, error: Object.assign(new ResourceExhausted(`${name} exceeded its ${limit} limit`, error.kind), { detail }), fuelUsed: outcome.fuelUsed, ms: outcome.ms };
     }
-    try { return JSON.parse(outcome.output) as unknown; }
-    catch (cause) { throw Object.assign(new FunctionFailed(`${name} returned an output that is not JSON`, 'contract', { cause }), { detail }); }
+    try {
+      return { ok: true, value: JSON.parse(outcome.output) as unknown, fuelUsed: outcome.fuelUsed, ms: outcome.ms };
+    } catch (cause) {
+      return {
+        ok: false,
+        error: Object.assign(new FunctionFailed(`${name} returned an output that is not JSON`, 'contract', { cause }), { detail }),
+        fuelUsed: outcome.fuelUsed,
+        ms: outcome.ms,
+      };
+    }
   }
 
   private async connect() {

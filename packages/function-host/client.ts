@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 /**
@@ -18,6 +21,8 @@ export type FunctionOutcome = ({ output: string; error?: undefined } | { output?
   & { fuelUsed: number; ms: number; stderr?: string };
 export type FunctionHostHealth = {
   status: 'ok'; protocol: number; world: string; components: number; capacity: number; slots: number; persistent: boolean;
+  allocator?: 'pooling' | 'ondemand';
+  batch?: boolean;
   maxima: { fuel: number; memoryMb: number; deadlineMs: number; inputBytes: number; outputBytes: number; componentBytes: number };
   activeCalls?: number;
   inFlightCallbacks?: number;
@@ -106,11 +111,58 @@ export class FunctionHostClient {
     }) as FunctionOutcome;
   }
 
+  /**
+   * Calls the component with SHA-256 `sha256` across a batch of JSON `inputs` in one HTTP roundtrip when the host
+   * supports `/invoke-batch`, falling back to individual `/invoke` calls on older hosts.
+   */
+  async invokeBatch(sha256: string, inputs: readonly string[], limits: FunctionLimits, signal?: AbortSignal,
+    callback?: { url: string; token: string }): Promise<FunctionOutcome[]> {
+    if (inputs.length === 0) return [];
+    if (!await this.supportsBatch()) {
+      const outcomes: FunctionOutcome[] = [];
+      for (const input of inputs) {
+        outcomes.push(await this.invoke(sha256, input, limits, signal, callback));
+      }
+      return outcomes;
+    }
+    const maxChunkCount = 512;
+    const maxChunkBytes = 12 << 20;
+    const outcomes: FunctionOutcome[] = [];
+    let start = 0;
+    while (start < inputs.length) {
+      let end = start;
+      let chunkBytes = 0;
+      while (end < inputs.length && end - start < maxChunkCount) {
+        const nextBytes = Buffer.byteLength(inputs[end]!);
+        if (end > start && chunkBytes + nextBytes > maxChunkBytes) break;
+        chunkBytes += nextBytes;
+        end++;
+      }
+      const slice = inputs.slice(start, end);
+      const response = await this.request('/invoke-batch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sha256, inputs: slice, limits, ...(callback ? { callback } : {}) }),
+        signal,
+      }) as { outcomes: FunctionOutcome[] };
+      outcomes.push(...response.outcomes);
+      start = end;
+    }
+    return outcomes;
+  }
+
   private protocol?: Promise<number>;
+  private batchSupported?: Promise<boolean>;
   /** Whether the host answers protocol `level`: 2 adds the Ontology callback. A restarted host is reached by a new client. */
   async supports(level: number) {
     this.protocol ??= this.health().then(health => health.protocol, () => 0);
     return await this.protocol >= level;
+  }
+
+  /** Whether the host supports `POST /invoke-batch`. */
+  async supportsBatch() {
+    this.batchSupported ??= this.health().then(health => Boolean(health.batch), () => false);
+    return await this.batchSupported;
   }
 
   /** Stops a host this client started, escalating to SIGKILL if it does not exit within `graceMs`. */
@@ -156,11 +208,31 @@ let shared: Promise<FunctionHostClient> | undefined;
  *   EIGOS_FUNCTION_HOST_DATA when set.
  * A local host that cannot be reached is started again on the next use.
  */
+/**
+ * Returns the persistent `.cwasm` AOT cache directory used by `defaultFunctionHost()` when
+ * `EIGOS_FUNCTION_HOST_DATA` is unset, ensuring private `0o700` user ownership.
+ */
+export function defaultFunctionHostDataDir(): string {
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'default';
+  const dir = join(tmpdir(), `mdn-foundry-fn-cache-${uid}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(`Function host cache path is not a regular directory: ${dir}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`Function host cache directory is not owned by current user: ${dir}`);
+  }
+  try { chmodSync(dir, 0o700); } catch { /* Windows or restricted FS */ }
+  return dir;
+}
+
 export function defaultFunctionHost(): Promise<FunctionHostClient> | undefined {
   const url = process.env.EIGOS_FUNCTION_HOST_URL, binary = process.env.EIGOS_FUNCTION_HOST_BIN;
   if (url) return shared ??= Promise.resolve(FunctionHostClient.connect(url));
   if (!binary) return undefined;
-  const started = shared ??= FunctionHostClient.start(binary).catch(error => {
+  const dataDir = process.env.EIGOS_FUNCTION_HOST_DATA || defaultFunctionHostDataDir();
+  const started = shared ??= FunctionHostClient.start(binary, { EIGOS_FUNCTION_HOST_DATA: dataDir }).catch(error => {
     if (shared === started) shared = undefined;
     throw error;
   });
