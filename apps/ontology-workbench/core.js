@@ -2577,12 +2577,19 @@ async function renderGovernanceBundlesPage() {
     element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
   });
 }
+async function renderSqlStudioPage() {
+  const { renderSqlStudio } = await import('./sql-studio.js');
+  await renderSqlStudio($('#main'), {
+    element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, stringify, download,
+  });
+}
 let solution;
 const pages = {
   published: renderPublishedWorkflows,
   objects: renderObjects,
   model: renderModel,
   functionInvocations: renderFunctionInvocations,
+  sqlStudio: renderSqlStudioPage,
   scenarios: renderScenarios,
   graph: renderGraph,
   rules: renderRules,
