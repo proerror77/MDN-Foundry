@@ -348,6 +348,32 @@ function insertAtCursor(textarea, text) {
   textarea.focus();
 }
 
+export async function loadScenarios(request, ontology, maxPages = 10) {
+  const items = [];
+  const seen = new Set();
+  let cursor;
+  for (let page = 0; page < maxPages; page += 1) {
+    const query =
+      'ontology=' +
+      encodeURIComponent(ontology) +
+      (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    let list;
+    try {
+      list = await request('/ontology/scenarios?' + query);
+    } catch {
+      break;
+    }
+    for (const item of list?.items ?? []) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+    }
+    if (!list?.cursor || list.cursor === cursor) break;
+    cursor = list.cursor;
+  }
+  return items;
+}
+
 export async function renderSqlStudio(container, ctx) {
   const { element, field, button, heading, surface, empty, notice, modal, select, request, state, download } = ctx;
   const fetchImpl = ctx.fetchImpl ?? globalThis.fetch;
@@ -357,13 +383,7 @@ export async function renderSqlStudio(container, ctx) {
   const interfaceTypes = model.interfaceTypes ?? model.interfaces ?? [];
   const linkTypes = model.linkTypes ?? [];
 
-  let scenarios = [];
-  try {
-    const list = await request('/ontology/scenarios?ontology=' + encodeURIComponent(state.ontology));
-    scenarios = list?.items ?? [];
-  } catch {
-    scenarios = [];
-  }
+  const scenarios = await loadScenarios(request, state.ontology);
 
   let lastResult = null;
   let isRunning = false;
@@ -401,6 +421,9 @@ export async function renderSqlStudio(container, ctx) {
     ['', '正式数据（Live）'],
     ...scenarios.map((s) => [s.id, `${s.name}（修订 ${s.revision ?? 0}）`]),
   ];
+  if (state.scenario && !scenarios.some((s) => s.id === state.scenario)) {
+    scenarioOptions.push([state.scenario, `当前方案（${state.scenario}）`]);
+  }
   const scenarioSelect = select(scenarioOptions, state.scenario ?? '');
   scenarioSelect.id = 'sql-studio-scenario';
 

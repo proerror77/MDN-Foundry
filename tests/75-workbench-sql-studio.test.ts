@@ -175,7 +175,7 @@ function createWorkbenchCtx(baseUrl: string, overrides: Record<string, unknown> 
       state: {
         token: 'test-bearer-token',
         ontology: 'CommerceOps',
-        scenario: null,
+        scenario: null as string | null,
         model: {
           objectTypes: [
             {
@@ -478,4 +478,58 @@ test('SQL Studio end-to-end UI flow executes SQL, renders telemetry/explain/XSS-
   assert.equal(errorBanner.hidden, false);
   assert.ok(errorBanner.className.includes('unavailable'));
   assert.ok(errorBanner.collectText().includes('503'));
+});
+
+test('SQL Studio paginates /ontology/scenarios across cursors and always preserves active state.scenario', async (t) => {
+  const mod = await import(sqlStudioDiskPath);
+  const app = express();
+  app.use(express.json());
+
+  const cursorsSeen: Array<string | undefined> = [];
+  app.get('/ontology/scenarios', (req, res) => {
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
+    cursorsSeen.push(cursor);
+    if (!cursor) {
+      res.json({
+        items: [{ id: 'scn-page-1', name: 'Page 1 Scenario', revision: 1 }],
+        cursor: 'page-2-token',
+      });
+      return;
+    }
+    res.json({
+      items: [{ id: 'scn-page-2', name: 'Page 2 Scenario', revision: 4 }],
+    });
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // Case 1: Active state.scenario lives on page 2
+  const container1 = new MiniElement('main');
+  const { ctx: ctx1 } = createWorkbenchCtx(baseUrl);
+  ctx1.state.scenario = 'scn-page-2';
+  await mod.renderSqlStudio(container1, ctx1);
+
+  assert.deepEqual(cursorsSeen, [undefined, 'page-2-token']);
+  const select1 = container1.findById('sql-studio-scenario')!;
+  const optionValues1 = select1.findAll((el) => el.tagName === 'OPTION').map((o) => o.getAttribute('value'));
+  assert.deepEqual(optionValues1, ['', 'scn-page-1', 'scn-page-2']);
+  assert.equal(select1.value, 'scn-page-2');
+
+  // Case 2: Active state.scenario is not returned by /ontology/scenarios (e.g. beyond page cap or fetch error)
+  const container2 = new MiniElement('main');
+  const { ctx: ctx2 } = createWorkbenchCtx(baseUrl, {
+    request: async () => {
+      throw new Error('scenarios temporarily unavailable');
+    },
+  });
+  ctx2.state.scenario = 'scn-overflow-999';
+  await mod.renderSqlStudio(container2, ctx2);
+
+  const select2 = container2.findById('sql-studio-scenario')!;
+  const optionValues2 = select2.findAll((el) => el.tagName === 'OPTION').map((o) => o.getAttribute('value'));
+  assert.deepEqual(optionValues2, ['', 'scn-overflow-999']);
+  assert.equal(select2.value, 'scn-overflow-999');
 });
