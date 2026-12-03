@@ -1761,12 +1761,12 @@ export class Pipelines {
         }
 
         const buildRow = (await this.db.query(
-          `INSERT INTO ${this.db.schema}.pipeline_builds
+          `WITH inserted AS (INSERT INTO ${this.db.schema}.pipeline_builds
             (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
              input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
              index_tx_ids, output_classification, started_by, finished_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
-           RETURNING *`,
+           RETURNING *) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM inserted b`,
           [
             buildId,
             scopeOwner,
@@ -1881,9 +1881,7 @@ export class Pipelines {
         }
 
         // All original index transactions are still pending inside the enqueue transaction.
-        const captureTimes = [...params.snapshotsByAlias.values()].map(s => s.observedAt).sort();
-        return mapBuildRow({ ...buildRow, known: indexTxIds.length, applied: 0, canceled: 0,
-          captured_at: captureTimes[0] ?? null });
+        return mapBuildRow({ ...buildRow, known: indexTxIds.length, applied: 0, canceled: 0 });
       }),
     );
   }
