@@ -202,7 +202,7 @@ export async function renderGovernanceBundles(container, ctx) {
       surface(
         installations.length
           ? table(
-              ['客户 ID', 'Solution', '版本', '本体', '状态', '安装时间'],
+              ['客户 ID', 'Solution', '版本', '本体', '状态', '安装时间', '业务应用'],
               installations.map((inst) => [
                 inst.customerId,
                 inst.solutionId,
@@ -210,6 +210,8 @@ export async function renderGovernanceBundles(container, ctx) {
                 inst.ontology,
                 inst.state,
                 inst.installedAt,
+                inst.state === 'installed' && inst.ontology === state.ontology && inst.details?.views?.length
+                  ? button('打开应用', () => ctx.openInstallation(inst.id)) : '—',
               ]),
             )
           : empty('当前作用域下暂无 Solution 安装回执。'),

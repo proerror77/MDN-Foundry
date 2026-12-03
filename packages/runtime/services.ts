@@ -1,3 +1,4 @@
+import { installedSolutionViews } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
@@ -479,6 +480,8 @@ export function ontologyServices(
         canAuthorWorkflows:writable && a.allows({ontology,resource:ontology,permission:'edit_definition'}),
         canPublishWorkflows:writable && role==='admin'};
     });
+  register('installed_solution_views', 'List callable business views from active Solution installations in this scope.',
+    emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
   register('published_workflows','List compatible published Workflows the caller can use.',
     emptyObjectSchema,false,async a=>automation.listPublishedWorkflows(a,await active()));
   register('publish_workflow','Publish an exact Workflow draft revision for authorized users.',

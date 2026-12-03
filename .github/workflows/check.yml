@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: 22.22.3
       - run: npm ci --no-audit --no-fund
-      - run: npm run check && npm run build && npm test && npm run pack:release
+      - run: npm run check && npm run build && WORKBENCH_CHROME="$(command -v google-chrome)" npm test && npm run pack:release
       - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
       - name: Verify the packed Workbench with independent identities in Chrome
         run: WORKBENCH_CHROME="$(command -v google-chrome)" node tests/workbench-install.mjs

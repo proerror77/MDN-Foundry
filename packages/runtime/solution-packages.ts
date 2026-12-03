@@ -79,6 +79,7 @@ export const solutionViewSpecSchema = z.strictObject({
   objectType: ontologyName,
   action: ontologyName.optional(),
   columns: z.array(ontologyName).max(32).optional(),
+  where: z.record(ontologyName, z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
 });
 
 export const solutionPackageInputSchema = z.strictObject({
@@ -310,7 +311,7 @@ export function packageSolution(raw: unknown): SolutionPackage {
     if (view.action && !model.actions.has(view.action)) {
       throw new InvalidInput(`View "${view.id}" references unknown Action "${view.action}"`);
     }
-    for (const col of view.columns ?? []) {
+    for (const col of [...(view.columns ?? []), ...Object.keys(view.where ?? {})]) {
       if (!ot.properties[col]) {
         throw new InvalidInput(`View "${view.id}" references unknown property "${view.objectType}.${col}"`);
       }

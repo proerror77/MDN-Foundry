@@ -79,3 +79,9 @@
 3. 被保留期内 `execution_trace` 引用的构建；
 4. 非作废或已被 `bundle_activation_receipts` 引用的候选包在每个 `(bundle_digest, policy)` 下的最新评估记录；
 5. 永不删除 `bundle_activation_receipts`、`pipeline_definitions`、`data_connections` 与 `solution_installations`。
+
+## 已安装方案的业务视图
+
+在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案。服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。
+
+`SolutionPackage.views` 支持列表、详情、动作表单、审批队列和对象数量指标。可选的 `where` 按属性值筛选，例如待跟进队列可声明 `{"status":"open"}`。同类型列表可打开详情和已声明的 Action；提交成功后显示请求回执并刷新对象。模型定义、客户连接参数和安装凭据不属于业务视图响应。每次读写均通过当前作用域内的 Gateway 对象与 Action 接口重新鉴权。
