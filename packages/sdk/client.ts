@@ -415,7 +415,7 @@ export class OntologyClient {
   }
   getObjectSyncStatus(input: { installationId: string; objectType: string }, options?: ServiceCallOptions) {
     return this.service<{
-      state: 'unknown' | 'waiting' | 'applied' | 'failed' | 'canceled' | 'partial' | 'no_change' | 'unavailable' | 'aborted' | 'build_failed';
+      state: 'unknown' | 'waiting' | 'applied' | 'failed' | 'canceled' | 'partial' | 'no_change' | 'unavailable' | 'aborted' | 'build_failed' | 'superseded';
       capturedAt: string | null; visibleAsOf: string | null;
     }>('get_object_sync_status', input, options);
   }

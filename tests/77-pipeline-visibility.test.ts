@@ -117,3 +117,51 @@ test('missing receipts and pre-index failures do not certify a batch', () => {
   assert.equal(buildVisibility({...row,state:'aborted'}).state,'aborted');
   assert.equal(buildVisibility({...row,state:'failed'}).state,'build_failed');
 });
+
+test('a superseded write on a second pipeline never certifies visibility; later replacements preserve prior positive receipts', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const dir = mkdtempSync(join(tmpdir(),'mdn-superseded-'));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const path=join(dir,'input.csv'), options={allowedInputRoots:[dir],snapshotStorageRoot:join(dir,'snapshots')};
+  const source='TestInventory', owner=f.access.principal.owner;
+  await setGrants(f.db,owner,[...businessGrants(f.model),{resource:f.model.document.id, permission:'edit_definition'},
+    {resource:resource(f.model.document.id,'datasource',source),permission:'ingest_source'}]);
+  await f.access.refresh();
+  writeFileSync(path,'id,name\n');
+  await new DataConnections(f.db,options).register(f.access,f.model,{name:'feeds',kind:'file_csv',datasource:source,config:{path}});
+  const pipes=new Pipelines(f.db,options), snaps=new InputSnapshots(f.db,options), index=new Indexing(f.db);
+  const register = (name:string,replace:boolean) => pipes.register(f.access,f.model,{
+    name,version:'1.0.0',targetDatasource:source,definition:{primaryInput:'raw',inputs:[{alias:'raw',connectionName:'feeds'}],
+      ...(replace?{fullSyncBehavior:'replace_datasource'}:{})},
+  });
+  const primary=await register('canonical',true), incremental=await register('events',false);
+  const run = async (name:string,pipelineId:string,observedAt:string) => {
+    writeFileSync(path,`id,name\n${name},${name}\n`);
+    const snap=await snaps.capture(f.access,f.model,{connectionName:'feeds',observedAt});
+    assert.equal(snap.observedAt,observedAt);
+    const batch=await pipes.run(f.access,f.model,{pipelineId,observedAt,inputSnapshots:{raw:snap.id}});
+    assert.equal(await index.runOne(),true);
+    return batch;
+  };
+  const firstAt='2026-01-01T00:00:00.125Z', secondAt='2026-01-01T00:00:00.250Z';
+  const existing=await run('old',incremental.id,firstAt);
+  const replacement=await run('authoritative',primary.id,secondAt);
+  const skipped=await run('never-indexed',incremental.id,'2026-01-01T00:00:00.200Z');
+  const objects = new Objects(f.db,f.model,f.access);
+  assert.deepEqual((await objects.query({type:'TestRecord',limit:10})).items.map(o=>o.ref.id),['authoritative']);
+  assert.equal((await index.inspect(f.access,f.model,skipped.indexTxIds[0]!)).state,'applied');
+  assert.equal((await pipes.getBuild(f.access,f.model,skipped.id)).visibility.state,'superseded');
+  assert.equal((await pipes.getBuild(f.access,f.model,existing.id)).visibility.state,'applied');
+  let status=(await pipelineVisibility(f.db,f.access,f.model,[incremental.id])).get(incremental.id);
+  assert.deepEqual(status,{state:'superseded',capturedAt:'2026-01-01T00:00:00.200Z',visibleAsOf:firstAt});
+  // Legacy terminal receipts with possible fence ambiguity have unknown disposition, not a false success.
+  await f.db.query(`UPDATE ${f.db.schema}.index_transactions SET applied_to_projection=NULL WHERE id=ANY($1::uuid[])`,
+    [[...skipped.indexTxIds,...existing.indexTxIds]]);
+  status=(await pipelineVisibility(f.db,f.access,f.model,[incremental.id])).get(incremental.id);
+  assert.deepEqual(status,{state:'unavailable',capturedAt:'2026-01-01T00:00:00.200Z',visibleAsOf:null});
+  // Two authoritative snapshots in one second retain distinct, correctly ordered observations.
+  const newest = await run('new',primary.id,'2026-01-01T00:00:00.300Z');
+  assert.equal((await pipes.getBuild(f.access,f.model,newest.id)).visibility.state,'applied');
+  assert.equal((await pipes.getBuild(f.access,f.model,replacement.id)).visibility.state,'applied');
+});

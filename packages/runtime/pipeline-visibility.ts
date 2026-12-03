@@ -4,7 +4,7 @@ import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 
 export interface BuildVisibility {
-  state: 'waiting' | 'applied' | 'failed' | 'canceled' | 'partial' | 'no_change' | 'unavailable' | 'aborted' | 'build_failed';
+  state: 'waiting' | 'applied' | 'failed' | 'canceled' | 'partial' | 'no_change' | 'unavailable' | 'aborted' | 'build_failed' | 'superseded';
   capturedAt: string | null;
   appliedAt: string | null;
   failedTransactionIds: string[];
@@ -25,19 +25,32 @@ export const captureTimeSql = (s: string) => `(SELECT CASE WHEN count(snap.id) =
   THEN min(snap.observed_at) END FROM unnest(b.input_snapshot_ids) original(id)
   LEFT JOIN ${s}.input_snapshots snap ON snap.id=original.id AND snap.owner=b.owner AND snap.ontology=b.ontology)`;
 
+// An offset can be acknowledged without applying its data. For an older receipt, the observation
+// can certify a write only if it was newer than every known source replacement (or none existed).
+// If replacements make the old disposition ambiguous, retain NULL instead of asserting success.
+const projectionProofSql = (s: string) => `coalesce(t.applied_to_projection, CASE
+  WHEN t.input ? 'observedAt' AND NOT EXISTS (SELECT 1 FROM ${s}.index_streams w
+    WHERE w.owner=t.owner AND w.ontology=t.ontology AND w.source=t.source
+      AND date_trunc('milliseconds', w.replacement_at) >= date_trunc('milliseconds', (t.input->>'observedAt')::timestamptz)) THEN true END)`;
+
 // No-op and quarantine replays cannot certify a new data snapshot. All original index receipts must
 // still exist, match the build scope and have actually applied; canceled offsets also get applied_at.
 export const fullyIndexedSql = (s: string) => `b.state='succeeded' AND cardinality(b.index_tx_ids)>0
   AND NOT EXISTS (SELECT 1 FROM unnest(b.index_tx_ids) original(id)
     LEFT JOIN ${s}.index_transactions t ON t.id=original.id AND t.owner=b.owner AND t.ontology=b.ontology AND t.release=b.release
-    WHERE t.state IS DISTINCT FROM 'applied')`;
+    WHERE t.state IS DISTINCT FROM 'applied' OR ${projectionProofSql(s)} IS DISTINCT FROM true)`;
 
 export const indexCountsSql = (s: string) => `CROSS JOIN LATERAL (
-  SELECT count(*)::int AS known, count(*) FILTER (WHERE t.state='applied')::int AS applied,
-    count(*) FILTER (WHERE t.state='canceled')::int AS canceled,
-    array_agg(t.id ORDER BY t.offset_value) FILTER (WHERE t.state='failed') AS failed_ids,
-    max(t.applied_at) FILTER (WHERE t.state='applied') AS applied_at
-  FROM ${s}.index_transactions t WHERE t.id=ANY(b.index_tx_ids) AND t.owner=b.owner AND t.ontology=b.ontology AND t.release=b.release
+  SELECT count(*)::int AS known, count(*) FILTER (WHERE state='applied' AND proof)::int AS applied,
+    count(*) FILTER (WHERE state='applied' AND NOT proof)::int AS superseded,
+    count(*) FILTER (WHERE state='applied' AND proof IS NULL)::int AS unconfirmed,
+    count(*) FILTER (WHERE state='canceled')::int AS canceled,
+    array_agg(id ORDER BY offset_value) FILTER (WHERE state='failed') AS failed_ids,
+    max(applied_at) FILTER (WHERE state='applied') AS applied_at
+  FROM (SELECT t.id,t.offset_value,t.state,t.applied_at,
+          CASE WHEN t.state='applied' THEN ${projectionProofSql(s)} END AS proof
+        FROM ${s}.index_transactions t WHERE t.id=ANY(b.index_tx_ids) AND t.owner=b.owner
+          AND t.ontology=b.ontology AND t.release=b.release) original
 ) ix`;
 
 export function buildVisibility(row: Record<string, unknown>, canRetry = false): BuildVisibility {
@@ -53,6 +66,8 @@ export function buildVisibility(row: Record<string, unknown>, canRetry = false):
   else if (Number(row.applied) > 0) state = 'partial';
   else if (failed.length) state = 'failed';
   else if (Number(row.canceled) > 0) state = 'canceled';
+  else if (Number(row.unconfirmed) > 0) state = 'unavailable';
+  else if (Number(row.superseded) === txIds.length) state = 'superseded';
   else state = 'waiting';
   return { state, capturedAt: iso(row.captured_at), appliedAt: state === 'applied' ? iso(row.applied_at) : null,
     failedTransactionIds: failed, retryableTransactionIds: canRetry ? failed : [] };
@@ -104,7 +119,7 @@ export async function pipelineVisibility(db: Database, access: Access, model: Pu
 export function combineVisibility(items: SyncVisibility[]): SyncVisibility {
   if (!items.length || items.some(item => item.state === 'unknown')) return unknownVisibility;
   const states = new Set(items.map(item => item.state));
-  const incomplete = (['failed', 'canceled', 'build_failed', 'aborted', 'unavailable', 'waiting'] as const)
+  const incomplete = (['failed', 'canceled', 'build_failed', 'aborted', 'unavailable', 'waiting', 'superseded'] as const)
     .find(state => states.has(state));
   const state = states.has('partial') || (states.has('applied') && incomplete) ? 'partial'
     : incomplete ?? (states.has('applied') ? 'applied' : 'no_change');

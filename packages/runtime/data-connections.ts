@@ -1249,7 +1249,7 @@ function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, du
     rowCount: Number(row.row_count),
     watermarkFrom: row.watermark_from !== null && row.watermark_from !== undefined ? String(row.watermark_from) : null,
     watermarkTo: row.watermark_to !== null && row.watermark_to !== undefined ? String(row.watermark_to) : null,
-    observedAt: new Date(String(row.observed_at)).toISOString(),
+    observedAt: (row.observed_at instanceof Date ? row.observed_at : new Date(String(row.observed_at))).toISOString(),
     storageUri: String(row.storage_uri),
     classification: classificationSchema.parse(row.classification),
     createdBy: String(row.created_by),
