@@ -67,19 +67,21 @@ export class ComponentFunctions {
 
   /** Checks a release's component Functions: the host runs within their limits and has, or now gets, their components. */
   async check(model: Ontology) {
-    const functions = model.resolvedDocument.functionTypes.filter(fn => fn.implementation);
+    const functions = model.resolvedDocument.functionTypes.filter(
+      (fn): fn is typeof fn & { implementation: ComponentImplementation } => fn.implementation?.kind === 'component',
+    );
     if (!functions.length) return;
     const host = await this.connect();
     let maxima;
     try { maxima = (await host.health()).maxima; } catch (error) { throw this.refusal(host, error); }
     if (functions.some(fn => fn.source) && !await host.supports(3))
       throw new ServiceUnavailable('Component HTTP Sources require a protocol 3 function host');
-    if (functions.some(fn => fn.implementation?.models || fn.implementation?.stream) && !await host.supports(4))
+    if (functions.some(fn => fn.implementation.models || fn.implementation.stream) && !await host.supports(4))
       throw new ServiceUnavailable('Model and streaming Functions require a protocol 4 host');
     for (const fn of functions) {
-      this.modelBinding(fn.implementation?.models);
+      this.modelBinding(fn.implementation.models);
       if (fn.source) this.sourceBinding(fn.source);
-      const { sha256, limits } = fn.implementation!;
+      const { sha256, limits } = fn.implementation;
       const over = (['fuel', 'memoryMb', 'deadlineMs', 'inputBytes', 'outputBytes'] as const)
         .filter(limit => (limits[limit] ?? 0) > maxima[limit]);
       if (over.length) throw new Conflict(`The function host allows less ${over.join(', ')} than ${fn.apiName} asks for`);

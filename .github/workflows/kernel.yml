@@ -1,10 +1,10 @@
 name: Query kernel
 on:
   pull_request:
-    paths: ['kernel/**', 'packages/runtime/kernel/**', 'packages/runtime/object-sets.ts', 'packages/runtime/objects.ts', 'tests/e2e/kernel-frontiers.test.ts', '.github/workflows/kernel.yml']
+    paths: ['kernel/**', 'packages/runtime/kernel/**', 'packages/runtime/object-sets.ts', 'packages/runtime/objects.ts', 'packages/runtime/ontology-sql.ts', 'tests/e2e/kernel-frontiers.test.ts', 'tests/73-ontology-sql-kernel-and-security.test.ts', 'tests/74-ontology-sql-functions.test.ts', '.github/workflows/kernel.yml']
   push:
     branches: [main]
-    paths: ['kernel/**', 'packages/runtime/kernel/**', 'packages/runtime/object-sets.ts', 'packages/runtime/objects.ts', 'tests/e2e/kernel-frontiers.test.ts', '.github/workflows/kernel.yml']
+    paths: ['kernel/**', 'packages/runtime/kernel/**', 'packages/runtime/object-sets.ts', 'packages/runtime/objects.ts', 'packages/runtime/ontology-sql.ts', 'tests/e2e/kernel-frontiers.test.ts', 'tests/73-ontology-sql-kernel-and-security.test.ts', 'tests/74-ontology-sql-functions.test.ts', '.github/workflows/kernel.yml']
 permissions:
   contents: read
 jobs:
@@ -29,4 +29,4 @@ jobs:
       - run: cargo build --locked --manifest-path kernel/Cargo.toml --bin eigos-kernel
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
-      - run: EIGOS_KERNEL_BIN="$GITHUB_WORKSPACE/kernel/target/debug/eigos-kernel" node --import tsx --test tests/e2e/kernel-frontiers.test.ts
+      - run: EIGOS_KERNEL_BIN="$GITHUB_WORKSPACE/kernel/target/debug/eigos-kernel" node --import tsx --test tests/e2e/kernel-frontiers.test.ts tests/73-ontology-sql-kernel-and-security.test.ts tests/74-ontology-sql-functions.test.ts

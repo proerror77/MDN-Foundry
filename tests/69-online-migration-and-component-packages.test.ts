@@ -383,7 +383,7 @@ test('component-packages: hot-apply independent WASM Function (mdn-function-v1) 
 
   const afterFn = await metadata.active('OnlineOps');
   const scoreFn = afterFn.document.functionTypes.find(fn => fn.apiName === 'ScoreOrder');
-  assert.equal(scoreFn?.implementation?.sha256, wasmSha256);
+  assert.equal(scoreFn?.implementation?.kind === 'component' ? scoreFn.implementation.sha256 : undefined, wasmSha256);
   assert.equal(scoreFn?.version, '1.0.0');
 
   // 2. Build & hot-apply mdn-overlay-v1 customer overlay online

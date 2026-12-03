@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
+import { Conflict, digest, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable } from '../../core/identity.js';
 import { combineClassification, marksClassification, sensitivityRank, type Classification } from '../../ontology/classification.js';
 import { documentChunkType } from '../../ontology/documents.js';
 import { validator } from '../../ontology/model.js';
@@ -40,6 +40,18 @@ type PageResponse = { total: number; refs: ObjectRef[]; hydrated?: HydratedKerne
 type AggregateResponse = { count: number; items: { group: Record<string, unknown>; metrics: Record<string, number | null> }[]; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 /** `membership` digests the members and the values they are ordered by. */
 type QueryResponse = { total: number; refs: ObjectRef[]; hydrated?: HydratedKernelRow[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
+export type KernelSqlColumn = { name: string; dataType: string };
+export type KernelSqlResponse = {
+  columns: KernelSqlColumn[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  truncated: boolean;
+  executionMs: number;
+  explainPlan?: string;
+  reads?: Reads;
+  commit: number;
+  commits?: Record<string, number>;
+};
 /**
  * The version a query needs: the projection it was compiled for, and each readable scope's latest commit when it started,
  * which the kernel applies before it answers, waiting at most `waitMs`.
@@ -63,7 +75,7 @@ export type KernelVersion = {
  * - the markings of rows read are read markings;
  * - reading a row with its derived values checks the visibility of each derived property.
  */
-function observeReads(access: Access, model: PublishedOntology, plan: KernelPlan, reads: Reads) {
+export function observeReads(access: Access, model: PublishedOntology, plan: Pick<KernelPlan, 'members' | 'derived' | 'parentFields' | 'enriched'>, reads: Reads) {
   if (reads.some(read => read.count && plan.members.get(read.type)?.track && (read.overLimit || !read.ids))) return false;
   if (reads.some(read => read.parentRead?.count && (read.parentRead.overLimit || !read.parentRead.ids))) return false;
   const labels = Object.entries(sensitivityRank) as [Classification['sensitivity'], number][];
@@ -170,6 +182,7 @@ export class KernelClient {
   }
   private protocol?: Promise<number>;
   private hydrateCapable?: Promise<boolean>;
+  private sqlCapable?: Promise<boolean>;
   private authHeaders(): Record<string, string> {
     return this.authToken ? { authorization: `Bearer ${this.authToken}` } : {};
   }
@@ -186,6 +199,11 @@ export class KernelClient {
   async supportsHydrate() {
     this.hydrateCapable ??= this.health().then(health => Boolean(health.hydrate), () => false);
     return await this.hydrateCapable;
+  }
+  /** Whether `/sql/query` is supported by this DataFusion Query Kernel. */
+  async supportsSql() {
+    this.sqlCapable ??= this.health().then(health => Boolean(health.sql), () => false);
+    return await this.sqlCapable;
   }
   /** The kernel process ID, when this client started it. */
   get pid() { return this.child?.pid; }
@@ -290,11 +308,37 @@ export class KernelClient {
       buckets?: { bucketStart: string; bucketEnd: string; value: number | null; count: number; interpolated?: boolean }[];
     }>('/timeseries/query', request);
   }
+  async sqlQuery(request: Record<string, unknown>): Promise<KernelSqlResponse> {
+    let status: number;
+    let text: string;
+    try {
+      const response = await fetch(this.url + '/sql/query', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...this.authHeaders() },
+        body: JSON.stringify(request),
+      });
+      status = response.status;
+      text = await response.text();
+    } catch (error) {
+      throw new KernelFailed(`Kernel /sql/query unreachable: ${error instanceof Error ? error.message : String(error)}`, true);
+    }
+    let value: (KernelSqlResponse & { error?: string }) | undefined;
+    try { value = JSON.parse(text) as KernelSqlResponse & { error?: string }; } catch { value = undefined; }
+    const message = value?.error ?? text.slice(0, 300);
+    if (status === 400) throw new InvalidInput(message);
+    if (status === 409) throw new Conflict(message);
+    if (status === 504) throw new ServiceUnavailable(message);
+    if (status === 507) throw new Conflict(message);
+    if (status < 200 || status > 299 || value === undefined) {
+      throw new KernelFailed(`Kernel /sql/query failed with ${status}: ${message}`, status === 503);
+    }
+    return value;
+  }
   async health() {
     const response = await fetch(this.url + '/health', { headers: this.authHeaders() });
     if (!response.ok) throw new KernelFailed(`Kernel /health failed with ${response.status}`, response.status === 503);
     return await response.json() as {
-      status?: string; loaded: boolean; protocol?: number; hydrate?: boolean; loads?: number; projection?: string;
+      status?: string; loaded: boolean; protocol?: number; hydrate?: boolean; sql?: boolean; loads?: number; projection?: string;
       objects?: number; edges?: number; changed?: number;
       owners?: number; bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
       queries?: number; fallbacks?: number; stale?: number; overlays?: number; poolIdle?: number;
@@ -513,7 +557,7 @@ function singleLinksOf(model: PublishedOntology) {
  * its owner, revision and validity in one SQL round-trip. Undefined for a Scenario that is unavailable, closed, expired
  * or of another publication.
  */
-async function versionOf(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects): Promise<KernelVersion | undefined> {
+export async function versionOf(kernel: KernelClient, model: PublishedOntology, access: Access, graph: Objects): Promise<KernelVersion | undefined> {
   if (model.scenario && !await kernel.supports(2)) return undefined;
   const actor = access.actorOwner;
   const scopes = [...graph.effectiveReadScopes];

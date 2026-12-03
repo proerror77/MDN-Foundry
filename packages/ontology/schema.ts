@@ -64,6 +64,18 @@ export const componentImplementationSchema = z.strictObject({
     outputBytes: z.number().int().min(1).max(1 << 20).optional(),
   }),
 });
+/**
+ * A declarative read-only Function implemented by an Ontology SQL query executed on the DataFusion Query Kernel.
+ */
+export const ontologySqlImplementationSchema = z.strictObject({
+  kind: z.literal('ontology_sql'),
+  sql: z.string().min(1).max(65_536),
+  maxRows: z.number().int().min(1).max(10_000).optional(),
+});
+export const functionImplementationSchema = z.discriminatedUnion('kind', [
+  componentImplementationSchema,
+  ontologySqlImplementationSchema,
+]);
 export const semanticVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 /** A version range a consumer accepts: `1.2.3` exactly, `~1.2.3` its later patches, `^1.2.3` later versions until the next major. */
 export const versionRange = /^[~^]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -201,10 +213,11 @@ export const ontologySchema = z.strictObject({
     apiName: name, description: z.string().min(1), parameters: jsonSchema, returns: jsonSchema,
     ...metadata,source: name.optional(), edits: z.boolean().optional(), version: z.string().min(1).max(100).optional(),
     kind: z.literal('model').optional(),
-    dependencies:functionDependenciesSchema.optional(), implementation: componentImplementationSchema.optional(),
+    dependencies:functionDependenciesSchema.optional(), implementation: functionImplementationSchema.optional(),
   }).refine(fn => !fn.implementation || semanticVersion.test(fn.version ?? ''), 'A component Function needs a semantic version such as 1.0.0')
-    .refine(fn => !fn.edits || !(fn.implementation?.models || fn.implementation?.stream), 'Model or streaming Functions must be read-only')
-    .refine(fn => !fn.implementation || !fn.source || !fn.edits, 'A component edit Function uses Source writes through a committed Action effect')),
+    .refine(fn => fn.implementation?.kind !== 'ontology_sql' || (!fn.edits && !fn.source), 'An ontology_sql Function must be read-only without external Source access')
+    .refine(fn => !fn.edits || fn.implementation?.kind !== 'component' || !(fn.implementation.models || fn.implementation.stream), 'Model or streaming Functions must be read-only')
+    .refine(fn => fn.implementation?.kind !== 'component' || !fn.source || !fn.edits, 'A component edit Function uses Source writes through a committed Action effect')),
   actionTypes: z.array(z.strictObject({
     apiName: name, description: z.string().min(1),...metadata, parameters: jsonSchema, objectParameters: z.record(name, name),
     submissionCriteria: z.array(z.strictObject({

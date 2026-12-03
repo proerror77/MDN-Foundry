@@ -13,6 +13,7 @@ mod pg;
 mod predicate;
 mod query;
 mod server;
+mod sql;
 mod spatial;
 mod store;
 mod timeseries;

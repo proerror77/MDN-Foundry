@@ -439,7 +439,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
 
 /// Computes per-type read statistics in a SINGLE scan of `rows_frame` per type, avoiding repeated DataFusion executions
 /// and JSON round-tripping while preserving exact `rank`, `compartments`, `ids`, `overLimit`, `markings`, and `enriched` semantics.
-async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> Result<Vec<Value>, Failure> {
+pub(crate) async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[MemberSpec]) -> Result<Vec<Value>, Failure> {
   let mut by_type: HashMap<String, (Vec<DataFrame>, Vec<DataFrame>)> = HashMap::new();
   for read in owner.reads.lock().unwrap().iter() {
     let entry = by_type.entry(read.kind.clone()).or_default();

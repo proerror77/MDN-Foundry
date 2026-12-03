@@ -71,6 +71,32 @@ export interface QueryResult<T = ObjectData> {
   items: T[];
   cursor?: string;
 }
+export interface OntologySqlOptions {
+  parameters?: Record<string, string | number | boolean | null>;
+  scenarioId?: string;
+  maxRows?: number;
+  timeoutMs?: number;
+  explain?: boolean;
+  ontology?: string;
+  signal?: AbortSignal;
+}
+export interface OntologySqlReadEvidence {
+  ontology: string;
+  release: string;
+  objectTypes: string[];
+  interfaces: string[];
+  linkTypes: string[];
+  scenarioId: string | null;
+}
+export interface OntologySqlResult {
+  columns: { name: string; dataType: string }[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  truncated: boolean;
+  executionMs: number;
+  explainPlan?: string;
+  readEvidence: OntologySqlReadEvidence;
+}
 export interface ScenarioInfo {
   id: string;
   name: string;
@@ -173,6 +199,15 @@ export class OntologyClient {
     return this.request(
       'ontology/query',
       { query, ontology: this.ontology, ...(org !== undefined ? { organization: org } : {}), ...scope },
+      signal,
+    );
+  }
+  sql(query: string, options: OntologySqlOptions = {}): Promise<OntologySqlResult> {
+    const { signal, ontology, ...rest } = options;
+    const targetOntology = ontology ?? this.ontology ?? 'Eigos';
+    return this.request<OntologySqlResult>(
+      `api/v2/ontologies/${encodeURIComponent(targetOntology)}/sql/query`,
+      { query, ...rest },
       signal,
     );
   }
@@ -575,6 +610,9 @@ export class ScenarioClient {
   ) {}
   query<T = ObjectData>(query: Query, signal?: AbortSignal) {
     return this.client.query<T>(query, { scenarioId: this.id, signal });
+  }
+  sql(query: string, options: Omit<OntologySqlOptions, 'scenarioId'> = {}): Promise<OntologySqlResult> {
+    return this.client.sql(query, { ...options, scenarioId: this.id });
   }
   evaluate<T>(name: string, input: Record<string, unknown>, signal?: AbortSignal) {
     return this.client.evaluate<T>(name, input, { scenarioId: this.id, signal });

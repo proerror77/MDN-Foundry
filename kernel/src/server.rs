@@ -20,9 +20,10 @@ use crate::funnel::{catch_up, latest_commits};
 use crate::overlay::{load_overlay, Overlay};
 use crate::pg::PgPool;
 use crate::query::query;
+use crate::sql::{execute_sql_query, SqlQueryRequest};
 use crate::store::{ensure_scopes_loaded, load, max_bytes, Snapshot};
 use crate::timeseries::{execute_timeseries, TimeSeriesQueryRequest};
-use crate::types::{failure, internal, stale, Failure, LoadRequest, QueryRequest, PROTOCOL};
+use crate::types::{failure, internal, stale, Failure, LoadRequest, QueryRequest, ScenarioRequest, PROTOCOL};
 
 /// Constant-time byte slice equality check for bearer token authentication.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -134,6 +135,7 @@ pub async fn health(State(state): State<Shared>) -> Json<Value> {
         "status": "ok",
         "protocol": PROTOCOL,
         "hydrate": true,
+        "sql": true,
         "loaded": true,
         "loads": state.metrics.loads.load(Ordering::Relaxed),
         "projection": s.request.projection,
@@ -156,6 +158,7 @@ pub async fn health(State(state): State<Shared>) -> Json<Value> {
       "status": "ok",
       "protocol": PROTOCOL,
       "hydrate": true,
+        "sql": true,
       "loaded": false,
       "loads": state.metrics.loads.load(Ordering::Relaxed),
       "owners": 0,
@@ -364,6 +367,116 @@ pub async fn shutdown(state: Shared) {
   }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn prepare_snapshot(
+  state: &Shared,
+  owner: &str,
+  scopes: &[String],
+  projection: Option<&str>,
+  min_commit: Option<i64>,
+  min_commits: &HashMap<String, i64>,
+  wait_ms: Option<u64>,
+  scenario: Option<&ScenarioRequest>,
+) -> Result<(Arc<Snapshot>, i64, HashMap<String, i64>, Option<Arc<Overlay>>), Failure> {
+  let unloaded = || failure(StatusCode::SERVICE_UNAVAILABLE, "No projection is loaded");
+  let mut snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+  if projection.is_some_and(|p| p != snapshot.request.projection.as_str()) {
+    return Err(stale("the kernel holds another projection"));
+  }
+  let effective_scopes: Vec<String> = if scopes.is_empty() {
+    vec![owner.to_string()]
+  } else {
+    scopes.to_vec()
+  };
+
+  if snapshot.rls_restricted && effective_scopes.iter().any(|s| !snapshot.loaded_scopes.contains(s)) {
+    ensure_scopes_loaded(state, owner, &effective_scopes).await?;
+    snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+    if projection.is_some_and(|p| p != snapshot.request.projection.as_str()) {
+      return Err(stale("the kernel holds another projection"));
+    }
+  }
+
+  let mut pending: Vec<(String, i64)> = Vec::new();
+  if !min_commits.is_empty() {
+    for scope in &effective_scopes {
+      if let Some(&needed) = min_commits.get(scope)
+        && snapshot.position(scope) < needed
+      {
+        pending.push((scope.clone(), needed));
+      }
+    }
+  } else if let Some(needed) = min_commit
+    && snapshot.position(owner) < needed
+  {
+    pending.push((owner.to_string(), needed));
+  }
+
+  if !pending.is_empty() {
+    let pending_check = pending.clone();
+    let task = tokio::spawn({
+      let state = state.clone();
+      let actor = owner.to_string();
+      async move {
+        for (scope, needed) in pending {
+          catch_up(&state, &actor, &scope, Some(needed)).await?;
+        }
+        Ok::<(), Failure>(())
+      }
+    });
+    match tokio::time::timeout(Duration::from_millis(wait_ms.unwrap_or(2000)), task).await {
+      Ok(Ok(result)) => result?,
+      Ok(Err(error)) => return Err(internal(error)),
+      Err(_) => return Err(stale("the kernel is still applying the owner's commits")),
+    }
+    snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+    for (scope, needed) in &pending_check {
+      if snapshot.position(scope) < *needed {
+        return Err(stale("the kernel has not seen the commit"));
+      }
+    }
+  }
+
+  let commit = snapshot.position(owner);
+  let commits: HashMap<String, i64> = effective_scopes.iter().map(|s| (s.clone(), snapshot.position(s))).collect();
+  let overlay = match scenario {
+    Some(sc) => Some(load_overlay(state, &snapshot, owner, &effective_scopes, sc).await?),
+    None => None,
+  };
+  Ok((snapshot, commit, commits, overlay))
+}
+
+pub async fn sql_query_route(
+  State(state): State<Shared>,
+  payload: Result<Json<SqlQueryRequest>, JsonRejection>,
+) -> Result<Json<Value>, Failure> {
+  state.metrics.queries.fetch_add(1, Ordering::Relaxed);
+  let Json(request) = match payload {
+    Ok(json) => json,
+    Err(rejection) => return Err(failure(rejection.status(), rejection.body_text())),
+  };
+  let (snapshot, commit, commits, overlay) = prepare_snapshot(
+    &state,
+    &request.owner,
+    &request.scopes,
+    request.projection.as_deref(),
+    request.min_commit,
+    &request.min_commits,
+    request.wait_ms,
+    request.scenario.as_ref(),
+  )
+  .await
+  .inspect_err(|err| {
+    if err.0 == StatusCode::CONFLICT {
+      state.metrics.stale.fetch_add(1, Ordering::Relaxed);
+    }
+  })?;
+  let mut value = execute_sql_query(&snapshot, request, overlay).await?;
+  value["commit"] = json!(commit);
+  value["commits"] = json!(commits);
+  Ok(Json(value))
+}
+
 pub async fn timeseries_route(
   State(state): State<Shared>,
   Json(request): Json<TimeSeriesQueryRequest>,
@@ -391,6 +504,7 @@ pub fn router(state: Shared) -> Router {
     .route("/positions", get(positions))
     .route("/load", post(load_route))
     .route("/query", post(query_route))
+    .route("/sql/query", post(sql_query_route))
     .route("/timeseries/query", post(timeseries_route))
     .route("/checkpoint", post(checkpoint_route))
     .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer_auth))
