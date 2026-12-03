@@ -574,6 +574,12 @@ export class OntologyClient {
   getSolutionInstallation<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
     return this.service<T>('get_solution_installation', { installationId }, options);
   }
+  listSolutionInstallJobs<T = Record<string, unknown>>(
+    input: { targetOntology?: string; customerId?: string; solutionId?: string } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_solution_install_jobs', input, options);
+  }
   listSolutionInstallations<T = Record<string, unknown>>(
     input: { customerId?: string; solutionId?: string } = {},
     options?: ServiceCallOptions,

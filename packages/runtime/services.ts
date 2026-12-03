@@ -123,6 +123,7 @@ import {
 import {
   SolutionInstaller,
   getSolutionInstallation,
+  listSolutionInstallJobs,
   listSolutionInstallations,
   resolveSolutionForCustomer,
 } from './solution-packages.js';
@@ -1674,6 +1675,13 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return getSolutionInstallation(db, a, input.installationId);
     },
+  );
+  register(
+    'list_solution_install_jobs',
+    'Inspect pending, failed and completed Solution installs in the active owner and target Ontology.',
+    listSolutionInstallationsServiceSchema.extend({ targetOntology: z.string().min(1).max(120).optional() }),
+    false,
+    async (a, input) => ({ items: await listSolutionInstallJobs(db, a, input.targetOntology ?? ontologyId, input) }),
   );
   register(
     'list_solution_installations',

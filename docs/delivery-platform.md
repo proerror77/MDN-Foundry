@@ -60,6 +60,16 @@
 - `resolveSolutionForCustomer` 验证包摘要并将客户 `mdn-solution-overlay-v1` 确定性解析为客户专属定义与 `solutionConfigDigest`。
 - `SolutionInstaller`（`solution_installations`，受严格 RLS 保护）支持多客户独立 schema 或独立 Organization 作用域的安装、升级准备（`prepare_solution_upgrade`）与 D2 门禁激活（`activate_solution_upgrade`）。
 
+首装先按客户作用域、目标 Ontology 和配置摘要登记任务。可用 `list_solution_install_jobs`（SDK 的 `listSolutionInstallJobs`）查询 `pending`、`failed` 或 `installed` 状态及最终回执。活动版本、连接、管道、发布包与安装回执在一个事务中提交。遇到缺文件、操作中断或应答丢失时，修正输入后重新提交原包和原 overlay。已提交的请求返回同一份回执。
+
+升级准备保留当前安装的配置和必需策略，候选包评估会同时检查新增策略。使用 `activate_solution_upgrade` 激活候选版本。连接切换、必需策略、活动版本、旧新安装回执同时提交，重复激活返回原结果。若安装使用独立的管理数据库连接，两条连接须指向同一存储，管理连接须能以租户数据库角色执行受 RLS 保护的操作。
+
+旧版本首装如果已经发布 Ontology 却未写入回执，部署管理员先核对 owner、现网 release、原包和原 overlay，再在客户安装环境执行下列命令。命令核对定义、实现绑定、已有连接及跨作用域安装记录，然后为原活动 release 补齐配置和回执。
+
+```sh
+node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install <verified-owner> <absolute-solution-package-path> <absolute-overlay-path> <live-release-digest>
+```
+
 ---
 
 ## 5. Gateway HTTP / MCP 服务与 `@mdn-foundry/sdk`
@@ -70,7 +80,7 @@
 | D1 数据与管道 | `register_data_connection`, `list_data_connections`, `probe_data_connection`, `capture_input_snapshot`, `list_input_snapshots`, `preview_input_snapshot`, `register_pipeline`, `get_pipeline`, `list_pipelines`, `preview_pipeline`, `run_pipeline`, `get_pipeline_build`, `list_pipeline_builds`, `list_quarantined_rows`, `replay_quarantined_rows`, `trace_object_lineage`, `trace_property_lineage`, `configure_pipeline_sync_schedule`, `list_pipeline_sync_schedules`, `set_pipeline_sync_schedule_enabled` | 同名驼峰方法（如 `registerDataConnection`, `runPipeline`, `replayQuarantinedRows`, `configurePipelineSyncSchedule`） |
 | D2 变更与门禁 | `get_bundle_policy`, `set_bundle_policy`, `create_candidate_bundle`, `get_candidate_bundle`, `list_candidate_bundles`, `supersede_candidate_bundle`, `record_bundle_evaluation`, `evaluate_bundle_gate`, `diff_candidate_bundles`, `analyze_change_impact`, `compare_sample_builds`, `list_resources`, `resource_lineage` | 同名驼峰方法（如 `analyzeChangeImpact`, `compareSampleBuilds`, `createCandidateBundle`, `diffCandidateBundles`, `recordBundleEvaluation`, `listResources`, `resourceLineage`） |
 | 外部计算与模型 | `register_compute_endpoint`, `list_compute_endpoints`, `set_compute_endpoint_status`, `invoke_compute_endpoint`, `get_compute_invocation` | `registerComputeEndpoint`, `listComputeEndpoints`, `setComputeEndpointStatus`, `invokeComputeEndpoint`, `getComputeInvocation` |
-| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations` | `resolveSolutionForCustomer`, `installSolutionPackage`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations` |
+| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `list_solution_install_jobs`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations` | `resolveSolutionForCustomer`, `installSolutionPackage`, `listSolutionInstallJobs`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations` |
 | 跨系统追踪 | `record_trace_correlation`, `execution_trace`（支持 `externalRunId` / `pipelineBuildId`） | `recordTraceCorrelation`, `executionTrace` |
 
 ---

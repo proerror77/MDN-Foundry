@@ -58,6 +58,19 @@ export interface RequiredPolicySpec {
   evaluatorKind?: EvaluatorKind;
 }
 
+/** A pending Solution upgrade may add requirements or specify a previously untyped evaluator. */
+export function mergeBundlePolicies(current: readonly RequiredPolicySpec[], requested: readonly RequiredPolicySpec[]) {
+  const merged = new Map(current.map(spec => [spec.policy, spec]));
+  for (const spec of requested) {
+    const prior = merged.get(spec.policy);
+    if (prior?.evaluatorKind && spec.evaluatorKind && prior.evaluatorKind !== spec.evaluatorKind) {
+      throw new Conflict(`Solution requires a conflicting evaluator kind for policy "${spec.policy}"`);
+    }
+    if (!prior?.evaluatorKind) merged.set(spec.policy, spec);
+  }
+  return [...merged.values()];
+}
+
 export const policyRequirementInputSchema = z.union([
   policyNameSchema.transform((policy): RequiredPolicySpec => ({ policy })),
   z.strictObject({
@@ -730,6 +743,16 @@ export class CandidateBundles {
     return normalizeRequiredPolicies(row?.required_policies);
   }
 
+  private async candidatePolicies(access: Access, model: PublishedOntology, bundleDigest: string, client?: Sql) {
+    const current = await this.getPolicy(access, model, client);
+    const { rows: [pending] } = await this.db.withOwner(access.actorOwner, () => this.db.query(
+      `SELECT details->'requiredPolicies' AS policies FROM ${this.db.schema}.solution_installations
+       WHERE owner=$1 AND ontology=$2 AND bundle_digest=$3 AND state='upgrade_prepared' ORDER BY sequence DESC LIMIT 1`,
+      [access.principal.owner, model.document.id, bundleDigest], client,
+    ));
+    return mergeBundlePolicies(current, normalizeRequiredPolicies(pending?.policies));
+  }
+
   async create(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<CandidateBundleRecord> {
     const input = createCandidateBundleSchema.parse(raw);
     const scopeOwner = access.principal.owner;
@@ -944,7 +967,7 @@ export class CandidateBundles {
       }
 
       // Enforce required policy's configured evaluatorKind (and manage_definition for human_signoff)
-      const requiredPolicies = await this.getPolicy(access, model, tx);
+      const requiredPolicies = await this.candidatePolicies(access, model, bundle.bundleDigest, tx);
       const policySpec = requiredPolicies.find(p => p.policy === input.policy);
       if (policySpec?.evaluatorKind) {
         if (policySpec.evaluatorKind === 'human_signoff') {
@@ -1063,7 +1086,7 @@ export class CandidateBundles {
     const bundle = await this.get(access, model, bundleDigest, client);
     const required = overrideRequiredPolicies
       ? normalizeRequiredPolicies(overrideRequiredPolicies)
-      : await this.getPolicy(access, model, client);
+      : await this.candidatePolicies(access, model, bundleDigest, client);
     const result = await this.db.withOwner(access.actorOwner, () =>
       this.evaluateGateInternal(bundle.bundleDigest, bundle.owner, required, client),
     );

@@ -1,4 +1,5 @@
 import { Conflict } from '../core/identity.js';
+import { solutionInstallJobsDdl } from './solution-packages.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
@@ -290,6 +291,16 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await createIndexConcurrently(db, {
         name: 'pipeline_replacement_page', table: 'pipeline_row_outcomes', definition: '(build_id,id) WHERE index_payload IS NOT NULL',
       }, opts);
+    },
+  },
+  {
+    id: 'solution-install-jobs',
+    phase: 'expand',
+    description: 'Track retryable customer Solution installs and their committed receipts',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'releases', column: 'solution_installation_id', definition: 'uuid' }, opts);
+      await runLockSafeDdl(db, solutionInstallJobsDdl(db.schema), opts);
     },
   },
 ];

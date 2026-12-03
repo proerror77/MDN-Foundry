@@ -236,6 +236,7 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     'ontology_prepare_solution_upgrade',
     'ontology_activate_solution_upgrade',
     'ontology_get_solution_installation',
+    'ontology_list_solution_install_jobs',
     'ontology_list_solution_installations',
   ]) {
     assert.ok(mcpTools.has(name), `MCP must expose ${name}`);
@@ -359,6 +360,12 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
   });
   assert.equal(installed.installation.state, 'installed');
 
+  const installJobs = await sdk.listSolutionInstallJobs<{ installationId: string; state: string }>({
+    targetOntology: 'CustomerAlphaOps', customerId: 'customer-alpha',
+  });
+  assert.equal(installJobs.items.length, 1);
+  assert.equal(installJobs.items[0]!.installationId, installed.installation.id);
+  assert.equal(installJobs.items[0]!.state, 'installed');
   const listedInstalls = await sdk.listSolutionInstallations({ customerId: 'customer-alpha' });
   assert.equal(listedInstalls.items.length, 1);
   const fetchedInstall = await sdk.getSolutionInstallation<{ id: string; state: string }>(installed.installation.id);
