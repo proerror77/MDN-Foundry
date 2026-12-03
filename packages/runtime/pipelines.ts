@@ -1066,7 +1066,7 @@ export class Pipelines {
             ?? (Reflect.get(this.functions, 'components') as ComponentFunctions | undefined);
           const invocations = Reflect.get(this.functions, 'invocations') as FunctionInvocations | undefined;
           const canBatchComponent = Boolean(
-            definition?.implementation
+            definition?.implementation?.kind === 'component'
               && !definition.edits
               && !definition.source
               && !definition.implementation.models
@@ -1074,7 +1074,7 @@ export class Pipelines {
               && componentFunctions,
           );
 
-          if (canBatchComponent && definition?.implementation && componentFunctions) {
+          if (canBatchComponent && definition?.implementation?.kind === 'component' && componentFunctions) {
             let batchPrecheckError: string | undefined;
             try {
               access.function(model, step.functionName);

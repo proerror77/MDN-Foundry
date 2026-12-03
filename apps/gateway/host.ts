@@ -26,6 +26,7 @@ import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex
 import { Database, type Sql } from '../../packages/runtime/database.js';
 import { Metadata, type PublishedOntology } from '../../packages/runtime/metadata.js';
 import { Objects, querySchema } from '../../packages/runtime/objects.js';
+import { executeOntologySql, ontologySqlRequestSchema } from '../../packages/runtime/ontology-sql.js';
 import { Scenarios, createScenarioSchema } from '../../packages/runtime/scenarios.js';
 import { PARequests, paDispatchClaimSchema, paResponseSchema, paInboxSchema } from '../../packages/runtime/pa.js';
 import { Tasks, submitSchema, routeInputSchema, publicTask as projectTask, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, type Task } from '../../packages/runtime/tasks.js';
@@ -79,6 +80,20 @@ const memberDescribeOntologyToolConfig = {
 const memberQueryOntologyToolConfig = {
   description: 'Read authorized Eigos objects and links for this account.',
   inputSchema: memberQueryInput,
+  annotations: { readOnlyHint: true, openWorldHint: false },
+};
+const mcpSqlQueryInput = ontologySqlRequestSchema.safeExtend({
+  ontology: ontologyName.optional(),
+  organization: organizationIdSchema.optional(),
+});
+const queryOntologySqlToolConfig = {
+  description: 'Run a read-only Ontology SQL query (DataFusion) over authorized ObjectTypes ("Type"), Interfaces ("Interface" with "$objectType"), and LinkTypes ("links"."LinkType" with "from_id", "to_id"). Supports JOIN, GROUP BY, window functions, DECLARE @param, $param bindings, Scenario overlays, and explain.',
+  inputSchema: mcpSqlQueryInput,
+  annotations: { readOnlyHint: true, openWorldHint: false },
+};
+const memberQueryOntologySqlToolConfig = {
+  description: 'Run a read-only Ontology SQL query over authorized Eigos objects, interfaces, and links for this account.',
+  inputSchema: ontologySqlRequestSchema,
   annotations: { readOnlyHint: true, openWorldHint: false },
 };
 const memberApplyActionToolConfig = {
@@ -420,6 +435,31 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
     return result;
   };
+  const sqlQuery = async (p: Principal, raw: unknown, pathOntology?: string, req?: Request) => {
+    requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read');
+    const input = mcpSqlQueryInput.parse(raw);
+    if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
+    const requestedOntology = pathOntology ?? input.ontology ?? ontologyId;
+    let access = await Access.load(db, p, undefined, [requestedOntology]);
+    if (input.organization !== undefined) access = access.forOrganization(input.organization);
+    const model = input.scenarioId
+      ? await modelFor(p, undefined, input.scenarioId, access, requestedOntology)
+      : await metadata.active(requestedOntology);
+    const result = await executeOntologySql({
+      db,
+      model,
+      access,
+      graph: new Objects(db, model, access),
+      query: input.query,
+      parameters: input.parameters,
+      maxRows: input.maxRows,
+      timeoutMs: input.timeoutMs,
+      explain: input.explain,
+    });
+    await confirmReadAccess(access);
+    if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
+    return result;
+  };
   const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}) => {
     const input = functionInput.parse(raw);
     const liveTravelReminder = business?.taskRead(input.function) &&
@@ -438,7 +478,8 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       model = await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
     }
     access.function(model,input.function);
-    if (stream && !model.functions.get(input.function)?.implementation?.stream) throw new InvalidInput('This Function has no published stream');
+    const fnImpl = model.functions.get(input.function)?.implementation;
+    if (stream && (fnImpl?.kind !== 'component' || !fnImpl.stream)) throw new InvalidInput('This Function has no published stream');
     const result = await capabilities.functions.invoke(model, input.function, input.input, { principal: p, objects: new Objects(db, model, access),
       signal: stream?.signal ?? AbortSignal.timeout(30000), onChunk:stream?.send }, { accessFresh: direct, deferPostRefresh: true });
     await confirmReadAccess(access);
@@ -543,6 +584,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   business?.mountTasks(app, tasks, metadata, principal, publicTask);
   app.get('/ontology',async(req,res)=>{const p=principal(req);requireScope(p,'ontology:read');const ontology=typeof req.query.ontology==='string'?req.query.ontology:ontologyId;res.json((await Access.load(db,p)).describe(await metadata.active(ontology)));});
   app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body, req)));
+  app.post('/api/v2/ontologies/:ontology/sql/query', async (req, res) => {
+    const ontology = ontologyName.parse(String(req.params.ontology));
+    res.json(await sqlQuery(principal(req), req.body, ontology, req));
+  });
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
       return res.json(await evaluate(principal(req),req.body));
@@ -613,7 +658,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       const access = await Access.load(db, p), model = await metadata.active(ontology);
       if (!member && !readScope) access.require('Eigos', 'view_definition', 'Eigos');
       const document = access.describe(model, member);
-      return query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
+      const base = query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
+      const sqlHints = {
+        dialect: 'Ontology SQL (DataFusion)',
+        ...(document.objectTypes.length ? { objectTypes: document.objectTypes.slice(0, 16).map(t => `"${t.apiName}"`) } : {}),
+        ...(document.interfaceTypes.length ? { interfaces: document.interfaceTypes.slice(0, 16).map(i => `"${i.apiName}" ("$objectType")`) } : {}),
+        ...(document.linkTypes.length ? { linkTypes: document.linkTypes.slice(0, 16).map(l => `"links"."${l.apiName}" ("from_id", "to_id")`) } : {}),
+      };
+      return { ...base, sql: sqlHints };
     };
     const serve = async () => {
       attachMcpTasksAndSkills({
@@ -707,6 +759,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       };
       server.registerTool('describe_ontology', memberDescribeOntologyToolConfig, input => response(() => describe(input)));
       server.registerTool('query_ontology', memberQueryOntologyToolConfig, input => response(() => query(p, input, req)));
+      server.registerTool('query_ontology_sql', memberQueryOntologySqlToolConfig, input => response(() => sqlQuery(p, input, 'Eigos', req)));
       server.registerTool('apply_ontology_action', memberApplyActionToolConfig, ({ requestId, ontology, ...action }) => response(() => queueAction(requestId, ontology, action)));
       server.registerTool('complete_with_action', memberCompleteWithActionToolConfig, ({ requestId, ontology, action, read }) => response(() => queueAction(requestId, ontology, action, read)));
       server.registerTool('respond_to_task', memberRespondToTaskToolConfig, ({ taskId, ...answer }) => response(async () => publicTask(await pa.respond(p, taskId, answer, undefined, authorizeMemberSubmission(req)))));
@@ -737,6 +790,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     server.registerTool('inspect_scenario', inspectScenarioToolConfig, input=>response(()=>scenarioRead(p,input.scenarioId,input.ontology)));
     server.registerTool('discard_scenario', discardScenarioToolConfig, input=>response(()=>scenarioDiscard(p,input.scenarioId,input.revision,input.ontology)));
     server.registerTool('query_ontology', queryOntologyToolConfig, input => response(() => query(p, input, req)));
+    server.registerTool('query_ontology_sql', queryOntologySqlToolConfig, input => response(() => sqlQuery(p, input, undefined, req)));
     server.registerTool('stream_ontology_function', streamFunctionToolConfig,
       (input,ctx) => response(async () => {
         const token=ctx.mcpReq._meta?.progressToken;

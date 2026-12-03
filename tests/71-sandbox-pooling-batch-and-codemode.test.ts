@@ -668,7 +668,7 @@ test('Suite 71.5: Pipelines wasm_row_transform executes 200 rows via batched /in
     if (!skipNativeHost) {
       const batchWithOntology = await customComponents.invokeBatch(
         'TransformItemWasm',
-        doc.functionTypes[1]!.implementation!,
+        doc.functionTypes[1]!.implementation!.kind === 'component' ? doc.functionTypes[1]!.implementation! : (() => { throw new Error('expected component'); })(),
         [
           {
             script: [{ op: 'get', args: ['EnrichedItem', 'SEED-1'], expect: { pointer: '/properties/label', equals: 'Canonical Seed' } }],
