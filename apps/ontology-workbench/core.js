@@ -2567,8 +2567,11 @@ async function renderOrganizationsPage() {
   });
 }
 async function renderPipelinesPage() {
+  const container = element('div');
+  $('#main').replaceChildren(container);
   const { renderPipelines } = await import('./pipelines.js');
-  await renderPipelines($('#main'), {
+  if (!container.isConnected) return;
+  await renderPipelines(container, {
     element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
   });
 }

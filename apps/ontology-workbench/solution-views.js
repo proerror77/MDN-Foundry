@@ -1,3 +1,5 @@
+import { syncStateLabel, syncTime } from './sync-status.js';
+
 // Installed applications always operate on the selected live owner/organization.
 export async function renderSolutionViews(container, ctx) {
   const { element, field, button, heading, surface, table, empty, service, request, jsonSchemaForm,
@@ -49,16 +51,14 @@ export async function renderSolutionViews(container, ctx) {
       const section = element('section', { class: 'section' });
       content.replaceChildren(section);
       const query = { type: view.objectType, where: view.where ?? {} };
-      if (view.kind === 'metric') {
-        const metric = await service('aggregate_set', { set: { op: 'query', query }, metrics: { total: { op: 'count' } } });
-        section.replaceChildren(surface(element('h2', {}, view.title), element('p', {}, String(metric.count))));
-        return;
-      }
+      const freshness = element('span', { role: 'status', 'aria-live': 'polite' });
+      const freshnessBar = element('div', { class: 'toolbar' }, freshness,
+        button('刷新数据', () => updateFreshness(true)));
       const results = element('div');
       const detail = element('div');
       let selection = 0;
       const actions = element('div');
-      section.append(element('h2', {}, view.title), results, detail, actions);
+      section.append(element('h2', {}, view.title), freshnessBar, results, detail, actions);
       async function inspect(ref) {
         const generation = ++selection;
         const object = await service('read_object', { object: ref });
@@ -79,11 +79,18 @@ export async function renderSolutionViews(container, ctx) {
         }
       }
       let pageToken;
-      async function refresh(cursor) {
-        selection++;
+      let dataGeneration = 0;
+      async function refresh(cursor, keepForm = false) {
+        if (!keepForm) selection++;
         if (!section.isConnected) return;
+        const generation = ++dataGeneration;
+        if (view.kind === 'metric') {
+          const metric = await service('aggregate_set', { set: { op: 'query', query }, metrics: { total: { op: 'count' } } });
+          if (section.isConnected && generation === dataGeneration) results.replaceChildren(surface(element('p', {}, String(metric.count))));
+          return;
+        }
         const page = await liveQuery({ ...query, limit: 50, ...(cursor ? { cursor } : {}) });
-        if (!section.isConnected) return;
+        if (!section.isConnected || generation !== dataGeneration) return;
         pageToken = page.cursor;
         results.replaceChildren(page.items.length
           ? surface(table(['对象', ...view.columns], page.items.map(object => [
@@ -91,15 +98,58 @@ export async function renderSolutionViews(container, ctx) {
             ...view.columns.map(column => stringify(object.properties[column])),
           ])))
           : empty('没有符合条件的对象。'));
-        detail.replaceChildren();
-        actions.replaceChildren();
+        if (!keepForm) {
+          detail.replaceChildren();
+          actions.replaceChildren();
+        }
         if (cursor) results.append(button('首页', () => refresh()));
         if (pageToken) results.append(button('下一页', () => refresh(pageToken)));
-        if (view.kind === 'action_form' && view.action && !view.action.objectInputs.length) {
+        if (view.kind === 'action_form' && view.action && !view.action.objectInputs.length && !actions.childElementCount) {
           actionForm(view, undefined, actions, refresh);
         }
       }
-      await refresh();
+      let previousStatus;
+      let pending = false;
+      let timer;
+      async function updateFreshness(force = false) {
+        if (pending || !section.isConnected) return;
+        pending = true;
+        clearTimeout(timer);
+        let status;
+        try {
+          try {
+            status = await service('get_object_sync_status', { installationId: installation.id, objectType: view.objectType });
+          } catch {
+            status = { state: 'unavailable', capturedAt: null, visibleAsOf: null };
+          }
+          if (!section.isConnected) return;
+          const fingerprint = JSON.stringify([status.state, status.capturedAt, status.visibleAsOf]);
+          if (force || fingerprint !== previousStatus) {
+            await refresh(undefined, previousStatus !== undefined);
+            if (!section.isConnected) return;
+            freshness.replaceChildren(
+              element('span', {}, syncStateLabel(status.state)),
+              ...(status.capturedAt ? [' · 最近采集批次 ', syncTime(element, status.capturedAt)] : []),
+              ...(status.visibleAsOf ? [' · 已确认可查批次 ', syncTime(element, status.visibleAsOf)] : []),
+            );
+            previousStatus = fingerprint;
+          }
+        } catch (error) {
+          freshness.textContent = '数据刷新失败，请重试。';
+          previousStatus = undefined;
+          if (force) throw error;
+        } finally {
+          pending = false;
+          const delay = status?.state === 'waiting' || status?.state === 'partial' ? 3000 : 30000;
+          if (section.isConnected) timer = setTimeout(poll, delay);
+        }
+      }
+      function poll() {
+        if (!section.isConnected) return;
+        if (document.hidden) timer = setTimeout(poll, 30000);
+        else void updateFreshness();
+      }
+      await updateFreshness(true);
     }
     for (const view of installation.views) {
       const tab = button(view.title, () => show(view));

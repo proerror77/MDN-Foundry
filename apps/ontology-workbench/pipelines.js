@@ -1,3 +1,5 @@
+import { syncStateLabel, syncTime } from './sync-status.js';
+
 export async function renderPipelines(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, service, state } = ctx;
 
@@ -20,6 +22,26 @@ export async function renderPipelines(container, ctx) {
 
   const scheduleByPipeline = new Map(schedRes.items.map((s) => [s.pipelineId, s]));
   const scopeBanner = state.organization ? `当前作用域：org:${state.organization}` : '当前作用域：个人私有空间';
+
+  const buildLabels = { running: '构建中', succeeded: '构建成功', aborted: '构建已中止', failed: '构建失败' };
+
+  const retryFailedIndex = async (id) => {
+    await service('retry_index', { id });
+    notice('已重新排队，等待索引。');
+    await renderPipelines(container, ctx);
+  };
+
+  const buildActions = build => {
+    const buttons = [];
+    const failed = build.visibility?.failedTransactionIds ?? [];
+    for (const id of failed) {
+      buttons.push(button(failed.length === 1 ? '重试索引' : '重试索引 ' + id.slice(0, 8), () => retryFailedIndex(id)));
+    }
+    if (build.quarantinedRows > 0) buttons.push(button(
+      `处理隔离行 (${build.quarantinedRows})`, () => openQuarantineModal(build), 'primary',
+    ));
+    return buttons.length ? element('div', { class: 'actions-row' }, buttons) : '—';
+  };
 
   const openQuarantineModal = async (build) => {
     const res = await service('list_quarantined_rows', { buildId: build.id });
@@ -135,7 +157,7 @@ export async function renderPipelines(container, ctx) {
               mode: modeSelect.value,
             });
             document.querySelector('#editor')?.close();
-            notice(`管道完成：写出 ${build.emittedRows} 行，隔离 ${build.quarantinedRows} 行。`);
+            notice(`${buildLabels[build.state] ?? build.state}，写出 ${build.emittedRows} 行，隔离 ${build.quarantinedRows} 行。`);
             await renderPipelines(container, ctx);
           },
           'primary',
@@ -237,7 +259,7 @@ export async function renderPipelines(container, ctx) {
       surface(
         pipeRes.items.length
           ? table(
-              ['管道', '版本', '目标数据源', '自动同步', '操作'],
+              ['管道', '版本', '目标数据源', '自动同步', '采集水位', '已确认可查批次', '操作'],
               pipeRes.items.map((p) => {
                 const s = scheduleByPipeline.get(p.id);
                 return [
@@ -245,6 +267,8 @@ export async function renderPipelines(container, ctx) {
                   p.version,
                   p.targetDatasource,
                   s ? `${s.enabled ? '启用' : '暂停'} · 每 ${s.intervalSeconds}s (${s.mode})` : '手动',
+                  Object.entries(s?.checkpoints ?? {}).map(([key, value]) => key + ' · ' + value).join(' / ') || '—',
+                  syncTime(element, s?.visibility?.visibleAsOf),
                   element(
                     'div',
                     { class: 'actions-row' },
@@ -270,14 +294,16 @@ export async function renderPipelines(container, ctx) {
       surface(
         buildRes.items.length
           ? table(
-              ['构建 ID', '模式', '状态', '输入/写出/合并/隔离', '时间', '操作'],
+              ['构建 ID', '模式', '构建状态', '对象索引', '来源观测时间', '索引完成时间', '输入/写出/合并/隔离', '操作'],
               buildRes.items.map((b) => [
                 b.id.slice(0, 8),
                 b.mode,
-                b.state,
+                buildLabels[b.state] ?? b.state,
+                syncStateLabel(b.visibility?.state),
+                syncTime(element, b.visibility?.capturedAt),
+                syncTime(element, b.visibility?.appliedAt),
                 `${b.inputRows} / ${b.emittedRows} / ${b.mergedRows} / ${b.quarantinedRows}`,
-                b.startedAt,
-                b.quarantinedRows > 0 ? button(`处理隔离行 (${b.quarantinedRows})`, () => openQuarantineModal(b), 'primary') : '无隔离行',
+                buildActions(b),
               ]),
             )
           : empty('暂无管道构建记录。'),
