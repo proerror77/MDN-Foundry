@@ -10,6 +10,7 @@ import {
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Pipelines, type PipelineBuildRecord, type PipelinesOptions } from './pipelines.js';
+import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
 export const configurePipelineSyncScheduleSchema = z.strictObject({
   pipelineId: z.uuid(),
@@ -182,7 +183,7 @@ export class PipelineSyncScheduler {
     return mapScheduleRow(res.rows[0]!);
   }
 
-  async list(access: Access, model: PublishedOntology, client?: Sql): Promise<PipelineSyncScheduleRecord[]> {
+  async list(access: Access, model: PublishedOntology, client?: Sql): Promise<(PipelineSyncScheduleRecord & { visibility: SyncVisibility })[]> {
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
     const res = await this.db.query(
@@ -192,7 +193,9 @@ export class PipelineSyncScheduler {
       [scopeOwner, model.document.id],
       client,
     );
-    return res.rows.map(mapScheduleRow);
+    const schedules = res.rows.map(mapScheduleRow);
+    const summaries = await pipelineVisibility(this.db, access, model, schedules.map(schedule => schedule.pipelineId), client);
+    return schedules.map(schedule => ({...schedule, visibility: summaries.get(schedule.pipelineId) ?? unknownVisibility}));
   }
 
   async setEnabled(

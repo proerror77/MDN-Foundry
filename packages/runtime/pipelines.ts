@@ -20,6 +20,7 @@ import type { Functions } from './functions.js';
 import { Indexing, resolveSourcePath } from './indexing.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
+import { buildVisibility, captureTimeSql, indexCountsSql, type BuildVisibility } from './pipeline-visibility.js';
 
 /**
  * Palantir Pipeline Builder + Data Expectations + Lineage aligned runtime (D1 PR-2 & PR-3).
@@ -264,6 +265,7 @@ export interface PipelineBuildRecord {
   emittedRows: number;
   expectationReport: ExpectationResult[];
   indexTxIds: string[];
+  visibility: BuildVisibility;
   outputClassification: Classification;
   startedBy: string;
   startedAt: string;
@@ -482,7 +484,15 @@ function mapPipelineRow(row: Record<string, unknown>): PipelineDefinitionRecord 
   };
 }
 
-function mapBuildRow(row: Record<string, unknown>): PipelineBuildRecord {
+function canRetryBuild(access: Access, model: PublishedOntology, row: Record<string, unknown>): boolean {
+  return row.release === model.release && access.principal.scopes.includes('ontology:write') &&
+    access.canWriteScope(access.principal.owner) && access.allows({
+      ontology: model.document.id, permission: 'ingest_source',
+      resource: resource(model.document.id, 'datasource', String(row.target_datasource)),
+    });
+}
+
+function mapBuildRow(row: Record<string, unknown>, canRetry = false): PipelineBuildRecord {
   return {
     id: String(row.id),
     owner: String(row.owner),
@@ -500,6 +510,7 @@ function mapBuildRow(row: Record<string, unknown>): PipelineBuildRecord {
     emittedRows: Number(row.emitted_rows),
     expectationReport: (row.expectation_report as ExpectationResult[]) ?? [],
     indexTxIds: ((row.index_tx_ids as string[]) ?? []).map(String),
+    visibility: buildVisibility(row, canRetry),
     outputClassification: classificationSchema.parse(row.output_classification),
     startedBy: String(row.started_by),
     startedAt: new Date(String(row.started_at)).toISOString(),
@@ -1869,7 +1880,10 @@ export class Pipelines {
           );
         }
 
-        return mapBuildRow(buildRow);
+        // All original index transactions are still pending inside the enqueue transaction.
+        const captureTimes = [...params.snapshotsByAlias.values()].map(s => s.observedAt).sort();
+        return mapBuildRow({ ...buildRow, known: indexTxIds.length, applied: 0, canceled: 0,
+          captured_at: captureTimes[0] ?? null });
       }),
     );
   }
@@ -1923,9 +1937,10 @@ export class Pipelines {
     access.requireReadScope(scopeOwner);
     const row = await this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query(
-        `SELECT b.*, p.target_datasource
+        `SELECT b.*, p.target_datasource, ${captureTimeSql(this.db.schema)} AS captured_at, ix.*
          FROM ${this.db.schema}.pipeline_builds b
          JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+         ${indexCountsSql(this.db.schema)}
          WHERE b.id=$1 AND b.owner=$2 AND b.ontology=$3`,
         [id, scopeOwner, model.document.id],
         client,
@@ -1934,7 +1949,7 @@ export class Pipelines {
     });
     if (!row) throw new NotFound('Pipeline build not found');
     authorizeDatasource(access, model, String(row.target_datasource), false);
-    const record = mapBuildRow(row);
+    const record = mapBuildRow(row, canRetryBuild(access, model, row));
     access.requireDataClassification(record.outputClassification);
     return record;
   }
@@ -1949,9 +1964,10 @@ export class Pipelines {
     access.requireReadScope(scopeOwner);
     const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
     const params: unknown[] = [scopeOwner, model.document.id];
-    let sql = `SELECT b.*, p.target_datasource
+    let sql = `SELECT b.*, p.target_datasource, ${captureTimeSql(this.db.schema)} AS captured_at, ix.*
       FROM ${this.db.schema}.pipeline_builds b
       JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
+      ${indexCountsSql(this.db.schema)}
       WHERE b.owner=$1 AND b.ontology=$2`;
     if (filter.pipelineId) {
       params.push(z.uuid().parse(filter.pipelineId));
@@ -1964,7 +1980,7 @@ export class Pipelines {
     for (const row of rows) {
       try {
         authorizeDatasource(access, model, String(row.target_datasource), false);
-        const record = mapBuildRow(row);
+        const record = mapBuildRow(row, canRetryBuild(access, model, row));
         access.requireDataClassification(record.outputClassification);
         visible.push(record);
       } catch {

@@ -413,6 +413,12 @@ export class OntologyClient {
   ) {
     return this.service<T>('run_pipeline', input, options);
   }
+  getObjectSyncStatus(input: { installationId: string; objectType: string }, options?: ServiceCallOptions) {
+    return this.service<{
+      state: 'unknown' | 'waiting' | 'applied' | 'failed' | 'canceled' | 'partial' | 'no_change' | 'unavailable' | 'aborted' | 'build_failed';
+      capturedAt: string | null; visibleAsOf: string | null;
+    }>('get_object_sync_status', input, options);
+  }
   getPipelineBuild<T = Record<string, unknown>>(buildId: string, options?: ServiceCallOptions) {
     return this.service<T>('get_pipeline_build', { buildId }, options);
   }

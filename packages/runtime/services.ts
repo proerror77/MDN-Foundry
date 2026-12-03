@@ -1,4 +1,4 @@
-import { installedSolutionViews } from './solution-views.js';
+import { installedSolutionViews, objectSyncStatus } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
@@ -483,6 +483,9 @@ export function ontologyServices(
     });
   register('installed_solution_views', 'List callable business views from active Solution installations in this scope.',
     emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
+  register('get_object_sync_status', 'Read captured and business-visible observation times for pipelines supplying an installed object view.',
+    z.strictObject({ installationId: z.uuid(), objectType: z.string().min(1).max(120) }), false,
+    async (a, input) => objectSyncStatus(db, a, await active(), input));
   register('published_workflows','List compatible published Workflows the caller can use.',
     emptyObjectSchema,false,async a=>automation.listPublishedWorkflows(a,await active()));
   register('publish_workflow','Publish an exact Workflow draft revision for authorized users.',
