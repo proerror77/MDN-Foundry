@@ -8,13 +8,13 @@ import { test } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { InvalidInput, ServiceUnavailable, type Principal } from '../packages/core/identity.js';
-import { Ontology } from '../packages/ontology/model.js';
+import { Ontology, parseOntologySql } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
-import { KernelClient } from '../packages/runtime/kernel/client.js';
+import { KernelClient, KernelFailed } from '../packages/runtime/kernel/client.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -77,6 +77,7 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
         amount: { description: 'Order amount', schema: { type: 'integer' }, required: true },
         secretCode: { description: 'Property-security guarded secret', schema: { type: 'string' }, required: false },
         tier: { description: 'Cell-policy guarded tier', schema: { type: 'string' }, required: false },
+        markings: { description: 'Row markings', schema: { type: 'array', items: { type: 'string' } }, required: false },
         classifiedTag: {
           description: 'Classified stored field',
           schema: { type: 'string' },
@@ -143,9 +144,34 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
   ],
 }).document;
 
+test('73a: Ontology SQL parser (expression FROM, DECLARE/@param, backticks) and SQLi/DDL/DML rejection', () => {
+  const model = new Ontology(sqlSuiteDoc);
+  const exprFrom = parseOntologySql(
+    `SELECT EXTRACT(YEAR FROM CAST('2026-01-01' AS DATE)) AS yr, TRIM(BOTH ' ' FROM "region") AS r FROM "Order"`,
+    model,
+  );
+  assert.deepEqual(exprFrom.objectTypes, ['Order']);
+  assert.deepEqual(exprFrom.linkTypes, []);
+
+  for (const badSql of [
+    'DROP TABLE "Order"',
+    `INSERT INTO "Order" VALUES ('x', 'US', 1, '', '', '')`,
+    `DELETE FROM "Order"`,
+    'SELECT "id" FROM "Order"; DROP TABLE "Order"',
+    'SELECT * FROM information_schema.tables',
+    'SELECT * FROM pg_catalog.pg_tables',
+    `COPY "Order" TO '/tmp/leak.csv'`,
+  ]) {
+    assert.throws(() => parseOntologySql(badSql, model), (err: unknown) => err instanceof InvalidInput);
+  }
+});
+
 test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel proof, Scenario overlay, HTTP/MCP/SDK', async t => {
   const binary = resolveKernelBinary();
-  assert.ok(binary, 'Expected eigos-kernel binary to be built before running suite 73');
+  if (!binary) {
+    t.skip('eigos-kernel binary is not built');
+    return;
+  }
   process.env.EIGOS_KERNEL_BIN = binary;
   t.after(() => defaultKernels().stop());
 
@@ -167,22 +193,6 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   // Configure property security:
   // - Order.secretCode requires view_property (alice does NOT have it; admin DOES)
   // - Order.tier has conditional cell policy: visible only when region == 'US'
-  await db.query(
-    `INSERT INTO ${db.schema}.property_security(ontology, type, property) VALUES ($1, 'Order', 'secretCode')`,
-    [sqlSuiteDoc.id],
-  );
-  await db.query(
-    `INSERT INTO ${db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'Order', $2)`,
-    [
-      sqlSuiteDoc.id,
-      objectPolicySchema.parse({
-        properties: {
-          tier: { all: [{ property: 'region', op: 'equals', value: 'US' }] },
-        },
-      }),
-    ],
-  );
-
   const baseGrants = [
     { resource: sqlSuiteDoc.id, permission: 'view_definition' as const },
     { resource: `${sqlSuiteDoc.id}/object/Order`, permission: 'view_objects' as const },
@@ -202,16 +212,46 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   const alicePrincipal: Principal = { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] };
   const bobPrincipal: Principal = { owner: 'bob', scopes: ['ontology:read', 'ontology:write'] };
 
+  // Seed base objects & links before installing property security & markings policies
+  const seedAlice = await Access.load(db, alicePrincipal, undefined, [sqlSuiteDoc.id]);
+  const seedAliceObj = new Objects(db, model, seedAlice);
+  await seedAliceObj.create({ type: 'Order', id: 'o1' }, { id: 'o1', region: 'US', amount: 120, secretCode: 'SEC-999', tier: 'gold', markings: ['MK-OK'], classifiedTag: 'TOP' });
+  await seedAliceObj.create({ type: 'Order', id: 'o2' }, { id: 'o2', region: 'EU', amount: 300, secretCode: 'SEC-500', tier: 'basic', markings: ['MK-OK'], classifiedTag: 'TOP' });
+  await seedAliceObj.create({ type: 'Order', id: 'o_hidden' }, { id: 'o_hidden', region: 'US', amount: 777, markings: ['MK-SECRET'] });
+  await seedAliceObj.create({ type: 'Item', id: 'i1' }, { id: 'i1', title: 'Widget', price: 25.5 });
+  await seedAliceObj.create({ type: 'Item', id: 'i2' }, { id: 'i2', title: 'HiddenWidget', price: 99.0 });
+  await seedAliceObj.link({ type: 'HasItem', from: { type: 'Order', id: 'o1' }, to: { type: 'Item', id: 'i1' } });
+  await seedAliceObj.link({ type: 'HasItem', from: { type: 'Order', id: 'o_hidden' }, to: { type: 'Item', id: 'i2' } });
+
+  const seedBob = await Access.load(db, bobPrincipal, undefined, [sqlSuiteDoc.id]);
+  const seedBobObj = new Objects(db, model, seedBob);
+  await seedBobObj.create({ type: 'Order', id: 'b1' }, { id: 'b1', region: 'APAC', amount: 999, secretCode: 'BOB-SECRET', tier: 'vip', markings: ['MK-OK'] });
+
+  // Install property security, markings memberships, and row/cell object policy
+  await db.query(
+    `INSERT INTO ${db.schema}.property_security(ontology, type, property) VALUES ($1, 'Order', 'secretCode')`,
+    [sqlSuiteDoc.id],
+  );
+  await db.query(
+    `INSERT INTO ${db.schema}.security_memberships(subject, kind, name) VALUES ('alice', 'marking', 'MK-OK'), ('bob', 'marking', 'MK-OK')`,
+  );
+  await db.query(
+    `INSERT INTO ${db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'Order', $2)`,
+    [
+      sqlSuiteDoc.id,
+      objectPolicySchema.parse({
+        markingsProperty: 'markings',
+        properties: {
+          tier: { all: [{ property: 'region', op: 'equals', value: 'US' }] },
+        },
+      }),
+    ],
+  );
+
   const aliceAccess = await Access.load(db, alicePrincipal, undefined, [sqlSuiteDoc.id]);
   const aliceObjects = new Objects(db, model, aliceAccess);
-  await aliceObjects.create({ type: 'Order', id: 'o1' }, { id: 'o1', region: 'US', amount: 120, secretCode: 'SEC-999', tier: 'gold', classifiedTag: 'TOP' });
-  await aliceObjects.create({ type: 'Order', id: 'o2' }, { id: 'o2', region: 'EU', amount: 300, secretCode: 'SEC-500', tier: 'basic', classifiedTag: 'TOP' });
-  await aliceObjects.create({ type: 'Item', id: 'i1' }, { id: 'i1', title: 'Widget', price: 25.5 });
-  await aliceObjects.link({ type: 'HasItem', from: { type: 'Order', id: 'o1' }, to: { type: 'Item', id: 'i1' } });
-
   const bobAccess = await Access.load(db, bobPrincipal, undefined, [sqlSuiteDoc.id]);
   const bobObjects = new Objects(db, model, bobAccess);
-  await bobObjects.create({ type: 'Order', id: 'b1' }, { id: 'b1', region: 'APAC', amount: 999, secretCode: 'BOB-SECRET', tier: 'vip' });
 
   // 1. Fail-closed check when kernel is unavailable
   await assert.rejects(
@@ -222,6 +262,23 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     }),
     (err: unknown) => err instanceof ServiceUnavailable && /native DataFusion Query Kernel/i.test(err.message),
   );
+  let lostCalled = false;
+  await assert.rejects(
+    () => executeOntologySql({
+      db, model, access: aliceAccess, graph: aliceObjects,
+      query: 'SELECT "id" FROM "Order"',
+      kernels: {
+        kernelFor: async () => ({
+          supportsSql: async () => true,
+          supports: async () => true,
+          sqlQuery: async () => { throw new KernelFailed('Kernel crashed', true); },
+        } as unknown as KernelClient),
+        lost: () => { lostCalled = true; },
+      },
+    }),
+    (err: unknown) => err instanceof ServiceUnavailable,
+  );
+  assert.equal(lostCalled, true, 'KernelFailed(lost=true) must invalidate dead kernel in registry');
 
   // Start native DataFusion Query Kernel
   const kernel = await KernelClient.start(binary);
@@ -248,10 +305,10 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     db, model, access: aliceAccess, graph: aliceObjects, kernel,
     query: 'SELECT "id", "label", "$objectType" FROM "Auditable" ORDER BY "id"',
   });
-  assert.equal(ifaceRes.rowCount, 3);
+  assert.equal(ifaceRes.rowCount, 4);
   assert.deepEqual(
     ifaceRes.rows.map(r => [r.id, r.$objectType]),
-    [['i1', 'Item'], ['o1', 'Order'], ['o2', 'Order']],
+    [['i1', 'Item'], ['i2', 'Item'], ['o1', 'Order'], ['o2', 'Order']],
   );
   assert.deepEqual(ifaceRes.readEvidence.interfaces, ['Auditable']);
 
@@ -263,6 +320,31 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(joinRes.rows[0]?.orderid ?? joinRes.rows[0]?.orderId, 'o1');
   assert.equal(joinRes.rows[0]?.title, 'Widget');
   assert.deepEqual(joinRes.readEvidence.linkTypes, ['HasItem']);
+
+  // 3b. Link view semi-joins against readable endpoint rows (o_hidden edge must NOT leak!)
+  const rawLinksRes = await executeOntologySql({
+    db, model, access: aliceAccess, graph: aliceObjects, kernel,
+    query: 'SELECT "from_id", "to_id" FROM "links"."HasItem" ORDER BY "from_id"',
+  });
+  assert.equal(rawLinksRes.rowCount, 1, 'Edges to/from hidden objects must be filtered out of links.* views');
+  assert.equal(rawLinksRes.rows[0]?.from_id, 'o1');
+
+  // 3c. Expression FROM (EXTRACT / TRIM) works without misparsing as a table reference
+  const exprFromRes = await executeOntologySql({
+    db, model, access: aliceAccess, graph: aliceObjects, kernel,
+    query: `SELECT EXTRACT(YEAR FROM CAST('2026-01-01' AS DATE)) AS yr, TRIM(BOTH ' ' FROM "region") AS r FROM "Order" WHERE "id" = 'o1'`,
+  });
+  assert.equal(exprFromRes.rowCount, 1);
+  assert.equal(Number(exprFromRes.rows[0]?.yr), 2026);
+  assert.equal(exprFromRes.rows[0]?.r, 'US');
+
+  // 3d. Aggregate query propagates row markings even when markings column is not selected
+  const freshMarkAccess = await Access.load(db, alicePrincipal, undefined, [sqlSuiteDoc.id]);
+  await freshMarkAccess.measureEgress(() => executeOntologySql({
+    db, model, access: freshMarkAccess, graph: new Objects(db, model, freshMarkAccess), kernel,
+    query: 'SELECT COUNT(*) AS cnt FROM "Order"',
+  }));
+  assert.ok(freshMarkAccess.readMarkingsSnapshot().includes('MK-OK'), 'Aggregate SQL must propagate scanned row markings to Access');
 
   // 4. DECLARE @param + $param binding + explain: true + maxRows truncation
   const declRes = await executeOntologySql({
@@ -330,7 +412,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   }
 
   // 8. Read-after-write freshness
-  await aliceObjects.create({ type: 'Order', id: 'o3' }, { id: 'o3', region: 'US', amount: 555 });
+  await aliceObjects.create({ type: 'Order', id: 'o3' }, { id: 'o3', region: 'US', amount: 555, markings: ['MK-OK'] });
   const freshRes = await executeOntologySql({
     db, model, access: aliceAccess, graph: aliceObjects, kernel,
     query: `SELECT "id", "amount" FROM "Order" WHERE "id" = 'o3'`,

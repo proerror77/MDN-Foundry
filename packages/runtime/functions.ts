@@ -132,8 +132,10 @@ export class Functions {
   }
   supportsScenarioEvaluation(model: PublishedOntology, name: string) {
     const definition = model.functions.get(name);
+    // ontology_sql Functions execute on the out-of-process DataFusion kernel, which cannot see uncommitted SAVEPOINT edits.
+    if (definition?.implementation?.kind === 'ontology_sql') return false;
     // A component Function reads its input and, through its call's own Objects, the evaluated Scenario.
-    if (definition?.implementation) return !definition.source;
+    if (definition?.implementation?.kind === 'component') return !definition.source;
     return Boolean(definition && !definition.source && this.registered.get(key(definition))?.handler.scenarioEvaluation);
   }
   requireScenarioEvaluation(model: PublishedOntology, name: string) {
@@ -223,6 +225,7 @@ export class Functions {
     if (model.bindings.functions[name] !== sqlFunctionBinding(definition)) {
       throw new Conflict('Historical Function implementation is unavailable in this runtime');
     }
+    if (context.scenarioEvaluation) this.requireScenarioEvaluation(model, name);
     if (!(context.objects instanceof Objects)) {
       throw new ServiceUnavailable(`Ontology SQL Function requires an Objects runtime: ${name}`);
     }

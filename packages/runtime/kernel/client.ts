@@ -48,6 +48,7 @@ export type KernelSqlResponse = {
   truncated: boolean;
   executionMs: number;
   explainPlan?: string;
+  reads?: Reads;
   commit: number;
   commits?: Record<string, number>;
 };
@@ -74,7 +75,7 @@ export type KernelVersion = {
  * - the markings of rows read are read markings;
  * - reading a row with its derived values checks the visibility of each derived property.
  */
-function observeReads(access: Access, model: PublishedOntology, plan: KernelPlan, reads: Reads) {
+export function observeReads(access: Access, model: PublishedOntology, plan: Pick<KernelPlan, 'members' | 'derived' | 'parentFields' | 'enriched'>, reads: Reads) {
   if (reads.some(read => read.count && plan.members.get(read.type)?.track && (read.overLimit || !read.ids))) return false;
   if (reads.some(read => read.parentRead?.count && (read.parentRead.overLimit || !read.parentRead.ids))) return false;
   const labels = Object.entries(sensitivityRank) as [Classification['sensitivity'], number][];

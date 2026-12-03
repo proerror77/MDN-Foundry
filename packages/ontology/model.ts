@@ -698,16 +698,30 @@ export function parseOntologySql(
   };
 
   // 4. Scan FROM / JOIN table references and build normalized token stream
+  const EXPR_FROM_FUNCTIONS = new Set(['EXTRACT', 'TRIM', 'SUBSTRING', 'OVERLAY', 'POSITION']);
   const out: string[] = [];
+  const parenStack: string[] = [];
   const expectTableAfter = (idx: number): boolean => {
     const prev = tokens[idx];
     if (!prev || prev.kind !== 'word') return false;
-    return prev.upper === 'FROM' || prev.upper === 'JOIN';
+    if (prev.upper === 'JOIN') return true;
+    if (prev.upper === 'FROM') {
+      const enclosing = parenStack[parenStack.length - 1];
+      if (enclosing && EXPR_FROM_FUNCTIONS.has(enclosing)) return false;
+      return true;
+    }
+    return false;
   };
 
   let i = 0;
   while (i < tokens.length) {
     const tok = tokens[i]!;
+    if (tok.raw === '(') {
+      const prevTok = i > 0 ? tokens[i - 1] : undefined;
+      parenStack.push(prevTok?.kind === 'word' ? prevTok.upper : '');
+    } else if (tok.raw === ')' && parenStack.length > 0) {
+      parenStack.pop();
+    }
     out.push(tok.raw);
     if (expectTableAfter(i)) {
       // Parse one or more comma-separated table references (only comma-join after FROM)

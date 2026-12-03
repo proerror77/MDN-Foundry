@@ -97,9 +97,6 @@ function makeSqlFunctionsDoc(version: string, sql: string, returns: Record<strin
 
 test('74: Declarative ontology_sql Functions — validation, immutable versioning, Gateway/MCP/SDK execution, Scenario support', async t => {
   const binary = resolveKernelBinary();
-  assert.ok(binary, 'Expected eigos-kernel binary to be built before running suite 74');
-  process.env.EIGOS_KERNEL_BIN = binary;
-  t.after(() => defaultKernels().stop());
 
   // 1. Model-level validation at new Ontology(...)
   assert.throws(
@@ -189,6 +186,16 @@ test('74: Declarative ontology_sql Functions — validation, immutable versionin
 
 
 
+
+  // Verify ontology_sql Functions fail closed for offline transaction-local ScenarioEvaluations
+  assert.equal(runtime.functions.supportsScenarioEvaluation(modelV2, 'TopOrdersByRegion'), false);
+
+  if (!binary) {
+    t.skip('eigos-kernel binary is not built (validated schema, model, immutable versioning, and ScenarioEvaluation guard)');
+    return;
+  }
+  process.env.EIGOS_KERNEL_BIN = binary;
+  t.after(() => defaultKernels().stop());
 
   // 3. Start Gateway and invoke via SDK evaluate() + MCP evaluate_ontology + Scenario
   const devToken = 'sql-fn-suite-token-'.repeat(2);

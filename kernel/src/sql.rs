@@ -22,7 +22,7 @@ use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::{cast, lit, when, Expr};
+use datafusion::logical_expr::{cast, lit, when, Expr, JoinType};
 use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
 use serde::Deserialize;
 use serde_json::{json, Map, Number, Value};
@@ -30,11 +30,11 @@ use serde_json::{json, Map, Number, Value};
 use crate::arrow_util::{array_value_to_json, empty_table};
 use crate::overlay::Overlay;
 use crate::predicate::predicate;
-use crate::query::{edges, kinds_of, objects, Ctx};
+use crate::query::{base, edges, kinds_of, objects, read_stats, Ctx};
 use crate::store::Snapshot;
 use crate::types::{
   column, data_type, edge_schema, failure, internal, invalid, partitions, ColumnDef, DerivedSpec,
-  Failure, Kind, ParentFilter, Predicate, ScenarioRequest,
+  Failure, Kind, MemberSpec, ParentFilter, Predicate, ScenarioRequest,
 };
 
 /// Default per-query SQL memory budget (128 MiB), overridable via `EIGOS_KERNEL_SQL_MAX_BYTES`.
@@ -101,6 +101,14 @@ pub struct SqlLinkTypeSpec {
   pub name: String,
   #[serde(default)]
   pub denied: bool,
+  #[serde(default)]
+  pub from_type: String,
+  #[serde(default)]
+  pub to_type: String,
+  #[serde(default)]
+  pub from_denied: bool,
+  #[serde(default)]
+  pub to_denied: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -120,6 +128,8 @@ pub struct SqlQueryRequest {
   pub interfaces: Vec<SqlInterfaceSpec>,
   #[serde(default)]
   pub link_types: Vec<SqlLinkTypeSpec>,
+  #[serde(default)]
+  pub members: Vec<MemberSpec>,
   #[serde(default)]
   pub rows: HashMap<String, Predicate>,
   #[serde(default)]
@@ -247,6 +257,7 @@ async fn build_object_view(
     return Ok(empty_table(empty_schema_for_columns(&spec.columns))?);
   }
   let frame = objects(snapshot, owner, &spec.name, None).await?;
+  owner.read(&spec.name, frame.clone(), false)?;
   let kinds = kinds_of(snapshot, owner, &spec.name)?;
   let mut exprs = Vec::with_capacity(spec.columns.len());
   for col in &spec.columns {
@@ -272,6 +283,7 @@ async fn build_interface_view(
       continue;
     }
     let frame = objects(snapshot, owner, &imp.object_type, None).await?;
+    owner.read(&imp.object_type, frame.clone(), false)?;
     let kinds = kinds_of(snapshot, owner, &imp.object_type)?;
     let mut exprs = Vec::with_capacity(spec.columns.len() + 1);
     let col_map: HashMap<&str, &SqlColumnSpec> =
@@ -295,15 +307,35 @@ async fn build_interface_view(
   Ok(unioned.into_view())
 }
 
-fn build_link_view(
+async fn build_link_view(
   snapshot: &Snapshot,
   owner: &Ctx,
   spec: &SqlLinkTypeSpec,
 ) -> Result<Arc<dyn datafusion::catalog::TableProvider>, Failure> {
-  if spec.denied {
+  if spec.denied || spec.from_denied || spec.to_denied {
     return Ok(empty_table(edge_schema())?);
   }
-  let frame = edges(snapshot, owner, &spec.name)?;
+  let mut frame = edges(snapshot, owner, &spec.name)?;
+  if !spec.from_type.is_empty() {
+    let from_base = base(snapshot, owner, &spec.from_type).await?;
+    owner.read(&spec.from_type, from_base.clone(), false)?;
+    let from_ids = from_base
+      .select(vec![column("$id").alias("$lfrom")])
+      .map_err(internal)?;
+    frame = frame
+      .join(from_ids, JoinType::LeftSemi, &["from_id"], &["$lfrom"], None)
+      .map_err(internal)?;
+  }
+  if !spec.to_type.is_empty() {
+    let to_base = base(snapshot, owner, &spec.to_type).await?;
+    owner.read(&spec.to_type, to_base.clone(), false)?;
+    let to_ids = to_base
+      .select(vec![column("$id").alias("$lto")])
+      .map_err(internal)?;
+    frame = frame
+      .join(to_ids, JoinType::LeftSemi, &["to_id"], &["$lto"], None)
+      .map_err(internal)?;
+  }
   Ok(frame.into_view())
 }
 
@@ -426,36 +458,6 @@ pub async fn execute_sql_query(
     .schema("public")
     .ok_or_else(|| internal("Public schema missing"))?;
 
-  // Register authorized ObjectTypes with pre-query property/cell masks baked in.
-  for spec in &request.object_types {
-    let provider = build_object_view(snapshot, &owner_ctx, spec).await?;
-    public_schema
-      .register_table(spec.name.clone(), provider)
-      .map_err(internal)?;
-  }
-
-  // Register authorized Interfaces with per-type property masks + "$objectType" UNION ALL.
-  for spec in &request.interfaces {
-    let provider = build_interface_view(snapshot, &owner_ctx, spec).await?;
-    public_schema
-      .register_table(spec.name.clone(), provider)
-      .map_err(internal)?;
-  }
-
-  // Register authorized LinkTypes in the `"links"` schema.
-  if !request.link_types.is_empty() {
-    let links_schema = Arc::new(MemorySchemaProvider::new());
-    for spec in &request.link_types {
-      let provider = build_link_view(snapshot, &owner_ctx, spec)?;
-      links_schema
-        .register_table(spec.name.clone(), provider)
-        .map_err(internal)?;
-    }
-    catalog
-      .register_schema("links", links_schema)
-      .map_err(internal)?;
-  }
-
   let sql_options = SQLOptions::new()
     .with_allow_ddl(false)
     .with_allow_dml(false)
@@ -470,11 +472,44 @@ pub async fn execute_sql_query(
     .unwrap_or(DEFAULT_TIMEOUT_MS)
     .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
 
+  let object_types = request.object_types;
+  let interfaces = request.interfaces;
+  let link_types = request.link_types;
+  let members = request.members;
   let sql_text = request.sql;
   let params = request.parameters;
   let want_explain = request.explain;
 
   let fut = async move {
+    // Register authorized ObjectTypes with pre-query property/cell masks baked in.
+    for spec in &object_types {
+      let provider = build_object_view(snapshot, &owner_ctx, spec).await?;
+      public_schema
+        .register_table(spec.name.clone(), provider)
+        .map_err(internal)?;
+    }
+
+    // Register authorized Interfaces with per-type property masks + "$objectType" UNION ALL.
+    for spec in &interfaces {
+      let provider = build_interface_view(snapshot, &owner_ctx, spec).await?;
+      public_schema
+        .register_table(spec.name.clone(), provider)
+        .map_err(internal)?;
+    }
+
+    // Register authorized LinkTypes in the `"links"` schema, semi-joined against readable endpoint rows.
+    if !link_types.is_empty() {
+      let links_schema = Arc::new(MemorySchemaProvider::new());
+      for spec in &link_types {
+        let provider = build_link_view(snapshot, &owner_ctx, spec).await?;
+        links_schema
+          .register_table(spec.name.clone(), provider)
+          .map_err(internal)?;
+      }
+      catalog
+        .register_schema("links", links_schema)
+        .map_err(internal)?;
+    }
     let mut df = sql_ctx
       .sql_with_options(&sql_text, sql_options)
       .await
@@ -543,6 +578,11 @@ pub async fn execute_sql_query(
       }
     }
 
+    let reads = if members.is_empty() {
+      Vec::new()
+    } else {
+      read_stats(snapshot, &owner_ctx, &members).await?
+    };
     let row_count = rows.len();
     let execution_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut out = json!({
@@ -551,6 +591,7 @@ pub async fn execute_sql_query(
       "rowCount": row_count,
       "truncated": truncated,
       "executionMs": execution_ms,
+      "reads": reads,
     });
     if let Some(plan) = explain_plan {
       out["explainPlan"] = Value::String(plan);
@@ -732,6 +773,7 @@ mod tests {
       }],
       interfaces: vec![],
       link_types: vec![],
+      members: vec![],
       rows: HashMap::new(),
       derived: HashMap::new(),
       parent_filters: HashMap::new(),
@@ -802,7 +844,8 @@ mod tests {
           },
         ],
       }],
-      link_types: vec![SqlLinkTypeSpec { name: "HasItem".to_string(), denied: false }],
+      link_types: vec![SqlLinkTypeSpec { name: "HasItem".to_string(), denied: false, from_type: "Order".to_string(), to_type: "Item".to_string(), from_denied: false, to_denied: false }],
+      members: vec![],
       rows: HashMap::new(),
       derived: HashMap::new(),
       parent_filters: HashMap::new(),
@@ -832,6 +875,7 @@ mod tests {
       object_types: vec![],
       interfaces: vec![],
       link_types: vec![],
+      members: vec![],
       rows: HashMap::new(),
       derived: HashMap::new(),
       parent_filters: HashMap::new(),
@@ -855,6 +899,7 @@ mod tests {
       object_types: vec![],
       interfaces: vec![],
       link_types: vec![],
+      members: vec![],
       rows: HashMap::new(),
       derived: HashMap::new(),
       parent_filters: HashMap::new(),

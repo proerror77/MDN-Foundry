@@ -6,12 +6,14 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { valueKinds } from '../ontology/property-path.js';
 import type { Access, RowRule } from './access.js';
 import type { Database } from './database.js';
-import { versionOf, type KernelClient } from './kernel/client.js';
+import { KernelFailed, observeReads, versionOf, type KernelClient } from './kernel/client.js';
 import {
   columnKind,
   type KernelDerived,
   type KernelDerivedSpec,
+  type KernelClassifiedField,
   type KernelKind,
+  type KernelMember,
   type KernelParentFilter,
   type KernelPredicate,
 } from './kernel/plan.js';
@@ -83,6 +85,10 @@ interface SqlInterfaceSpec {
 interface SqlLinkTypeSpec {
   name: string;
   denied?: boolean;
+  fromType: string;
+  toType: string;
+  fromDenied?: boolean;
+  toDenied?: boolean;
 }
 
 type PolicyExpr = NonNullable<ObjectPolicy['read']>;
@@ -123,8 +129,11 @@ function schemaKernelKind(schema: Record<string, unknown>): KernelKind | undefin
 
 class SqlSecurityCompiler {
   readonly rows: Record<string, KernelPredicate> = {};
+  readonly members = new Map<string, KernelMember>();
   readonly derived: Record<string, KernelDerivedSpec[]> = {};
   readonly parentFilters: Record<string, KernelParentFilter> = {};
+  readonly parentFields = new Map<string, { parentType: string; field: string }>();
+  readonly enriched = new Map<string, string[]>();
   readonly typeScopes: Record<string, string[]> = {};
   private readonly rules = new Map<string, RowRule>();
 
@@ -145,6 +154,36 @@ class SqlSecurityCompiler {
     } else if (objectScope === 'shared') {
       this.typeScopes[type] = [SHARED_PUBLIC_SCOPE];
     }
+  }
+
+  private classifiedFieldsFor(type: string, rule: Extract<RowRule, { kind: 'rows' }>): KernelClassifiedField[] {
+    const fields: KernelClassifiedField[] = [];
+    for (const [name, property] of Object.entries(this.model.object(type).properties)) {
+      if (property.derived || !property.classification) continue;
+      const cell = this.access.cellVisibility(this.model, type, name);
+      if (!cell.visible) continue;
+      if (cell.policy) {
+        const policy = this.compilePolicyExpr(type, cell.policy, rule);
+        if (!policy) throw new Conflict(`Cell policy on classified field ${type}.${name} is not supported in Ontology SQL`);
+        fields.push({ name, policy });
+      } else {
+        fields.push({ name });
+      }
+    }
+    return fields;
+  }
+
+  describe(type: string, rule: RowRule) {
+    if (this.members.has(type)) return;
+    const scenario = Boolean(this.model.scenario);
+    const classifiedFields = rule.kind === 'rows' ? this.classifiedFieldsFor(type, rule) : undefined;
+    const track = !processLogTarget(this.model, type) && (rule.kind === 'rows' && rule.tracked || scenario && rule.kind !== 'deny');
+    this.members.set(type, {
+      type,
+      track,
+      markings: rule.kind === 'rows' ? rule.markingsProperty : undefined,
+      ...(classifiedFields?.length ? { classifiedFields } : {}),
+    });
   }
 
   compilePolicyExpr(type: string, expression: PolicyExpr, rule: Extract<RowRule, { kind: 'rows' }>): KernelPredicate | undefined {
@@ -235,13 +274,15 @@ class SqlSecurityCompiler {
         : undefined;
       if (extracted.policy && !parentPred) throw new Conflict(`Cell policy for ${documentType}.extractedText is not supported in Ontology SQL`);
       this.parentFilters[type] = { keyColumn: 'documentId', parentType: documentType, ...(parentPred ? { parentPredicate: parentPred } : {}) };
+      this.parentFields.set(type, { parentType: documentType, field: 'extractedText' });
       this.rules.set(type, own);
+      this.describe(type, own);
       return own;
     }
 
     if (log) {
       const own = this.access.ownRowRule(this.model, type);
-      if (own.kind === 'deny') { this.rules.set(type, own); return own; }
+      if (own.kind === 'deny') { this.rules.set(type, own); this.describe(type, own); return own; }
       if (own.kind !== 'rows') throw new Conflict(`Row policy for ${type} is not supported in Ontology SQL`);
       const pred = this.rowPredicate(type, own);
       if (pred === undefined) throw new Conflict(`Row policy for ${type} is not supported in Ontology SQL`);
@@ -249,19 +290,36 @@ class SqlSecurityCompiler {
       if (!this.access.canRead(this.model, log.objectType)) {
         const deny: RowRule = { kind: 'deny' };
         this.rules.set(type, deny);
+        this.describe(type, deny);
         return deny;
       }
       this.access.read(this.model, log.objectType);
       const parentRule = this.compileRule(log.objectType);
-      if (parentRule.kind === 'deny') { this.rules.set(type, parentRule); return parentRule; }
+      if (parentRule.kind === 'deny') { this.rules.set(type, parentRule); this.describe(type, parentRule); return parentRule; }
+      // Historical before/after snapshots need dynamic evaluation when parent has policy, markings, or dynamic row classification.
+      if (
+        parentRule.kind !== 'rows'
+        || parentRule.tracked
+        || parentRule.policy
+        || parentRule.markingsProperty
+        || this.model.object(log.objectType).classificationProperty
+      ) {
+        throw new Conflict(`ProcessLog ${type} requires dynamic parent visibility checks unsupported in Ontology SQL`);
+      }
       const parentCell = this.access.cellVisibility(this.model, log.objectType, log.property);
       if (!parentCell.visible) {
         const deny: RowRule = { kind: 'deny' };
         this.rules.set(type, deny);
+        this.describe(type, deny);
         return deny;
       }
+      if (parentCell.policy) {
+        throw new Conflict(`ProcessLog ${type} parent property ${log.objectType}.${log.property} has a conditional cell policy unsupported in Ontology SQL`);
+      }
       this.parentFilters[type] = { keyColumn: 'processId', parentType: log.objectType };
+      this.parentFields.set(type, { parentType: log.objectType, field: log.property });
       this.rules.set(type, own);
+      this.describe(type, own);
       return own;
     }
 
@@ -275,6 +333,7 @@ class SqlSecurityCompiler {
       if (pred === undefined) throw new Conflict(`Row security predicate for ${type} is not supported in Ontology SQL`);
       if (pred) this.rows[type] = pred;
     }
+    this.describe(type, rule);
     return rule;
   }
 
@@ -409,8 +468,8 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
 
   // 4. Obtain native DataFusion Query Kernel (fail-closed; no JS fallback)
   let kernel = options.kernel;
-  if (!kernel) {
-    const registry = options.kernels ?? defaultKernelUse().registry;
+  const registry = !kernel ? (options.kernels ?? defaultKernelUse().registry) : undefined;
+  if (!kernel && registry) {
     kernel = await registry.kernelFor(db, model, true);
   }
   if (!kernel || !(await kernel.supportsSql())) {
@@ -508,7 +567,16 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     access.read(model, link.to.type);
     const visible = access.canSeeModelData(link.classification);
     if (visible) access.observeClassification(link.classification);
-    linkSpecs.push({ name: linkName, ...(!visible ? { denied: true } : {}) });
+    const fromRule = compiler.compileRule(link.from.type);
+    const toRule = compiler.compileRule(link.to.type);
+    linkSpecs.push({
+      name: linkName,
+      fromType: link.from.type,
+      toType: link.to.type,
+      ...(!visible ? { denied: true } : {}),
+      ...(fromRule.kind === 'deny' ? { fromDenied: true } : {}),
+      ...(toRule.kind === 'deny' ? { toDenied: true } : {}),
+    });
   }
 
   // 6. Sync commit watermarks (via versionOf -> db.getCommitWatermarks -> syncCommitListener) & Scenario overlay metadata
@@ -525,6 +593,7 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     objectTypes: objectSpecs,
     interfaces: interfaceSpecs,
     linkTypes: linkSpecs,
+    members: [...compiler.members.values()],
     rows: compiler.rows,
     derived: compiler.derived,
     ...(Object.keys(compiler.parentFilters).length ? { parentFilters: compiler.parentFilters } : {}),
@@ -535,7 +604,29 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     ...(options.explain ? { explain: true } : {}),
   };
 
-  const response = await kernel.sqlQuery(payload);
+  let response;
+  try {
+    response = await kernel.sqlQuery(payload);
+  } catch (error) {
+    if (error instanceof KernelFailed) {
+      if (error.lost) registry?.lost?.(db, model);
+      throw new ServiceUnavailable(error.message);
+    }
+    throw error;
+  }
+
+  // 8. Propagate dynamic row classifications, read markings, and row dependencies before returning results
+  if (response.reads?.length) {
+    const ok = observeReads(access, model, {
+      members: compiler.members,
+      derived: compiler.derived,
+      parentFields: compiler.parentFields,
+      enriched: compiler.enriched,
+    }, response.reads);
+    if (!ok) {
+      throw new Conflict('Ontology SQL query exceeded tracked row-policy evaluation limit');
+    }
+  }
 
   return {
     columns: response.columns,
