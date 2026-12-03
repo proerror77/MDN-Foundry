@@ -419,7 +419,7 @@ export async function evaluateWithKernel(kernel: KernelClient, model: PublishedO
   if (!objects) {
     objects = await hydrate(graph, response.refs);
     // A member deleted or hidden since the kernel answered, or a Scenario edited since, leaves the page to the reference.
-    if (!objects || !await unchangedSince(graph, model, actor, version)) return undefined;
+    if (!objects || ((response.refs.length > 0 || version.scenario) && !await unchangedSince(graph, model, actor, version, response.commit, response.commits))) return undefined;
   }
   const items = objects.map(object => projectView(access, model, object, input.view));
   return { items, total: response.total, membership: response.membership, commit: response.commit, elapsedMs: response.elapsedMs };
@@ -460,10 +460,11 @@ function recordDerivedExprFields(
   }
 }
 
-function hasLinkedCellPolicy(
+function needsLinkedReadback(
   plan: KernelPlan,
   type: string,
   expr: KernelDerived,
+  hasResultValue: boolean,
   crossedLink = false,
   seen = new Set<string>(),
 ): boolean {
@@ -477,16 +478,19 @@ function hasLinkedCellPolicy(
       if (seen.has(key)) return false;
       seen.add(key);
       const spec = plan.derived[type]?.find(item => item.column === expr.column);
-      return Boolean(spec && ((crossedLink && Boolean(spec.policy)) || hasLinkedCellPolicy(plan, type, spec.expr, crossedLink, seen)));
+      return Boolean(spec && ((crossedLink && Boolean(spec.policy)) || needsLinkedReadback(plan, type, spec.expr, hasResultValue, crossedLink, seen)));
     }
     case 'arith':
       return (
-        hasLinkedCellPolicy(plan, type, expr.left, crossedLink, seen) ||
-        hasLinkedCellPolicy(plan, type, expr.right, crossedLink, seen)
+        needsLinkedReadback(plan, type, expr.left, hasResultValue, crossedLink, seen) ||
+        needsLinkedReadback(plan, type, expr.right, hasResultValue, crossedLink, seen)
       );
     case 'linked': {
       const target = expr.steps.at(-1)?.target;
-      return Boolean(target && expr.value && hasLinkedCellPolicy(plan, target, expr.value, true, seen));
+      if (!target || !expr.value) return false;
+      // NULL can mean an empty frontier or a target with a null/masked value. Only the
+      // reference readback can distinguish these and record the fields actually read.
+      return !hasResultValue || needsLinkedReadback(plan, target, expr.value, hasResultValue, true, seen);
     }
   }
 }
@@ -509,7 +513,7 @@ function hydrateFromKernel(
       return undefined;
     }
     for (const spec of plan.derived[r.type] ?? []) {
-      if (hasLinkedCellPolicy(plan, r.type, spec.expr)) return undefined;
+      if (!spec.hidden && needsLinkedReadback(plan, r.type, spec.expr, r.derived?.[spec.column] != null)) return undefined;
     }
   }
   const out: ObjectData[] = [];
