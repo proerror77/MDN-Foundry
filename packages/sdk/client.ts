@@ -533,17 +533,17 @@ export class OntologyClient {
     return this.service<T>('compare_sample_builds', input, options);
   }
   listResources<T = Record<string, unknown>>(
-    input: { kinds?: string[]; query?: string; limit?: number; ontologyRelease?: string } = {},
+    input: { kinds?: string[]; query?: string; limit?: number; cursor?: string; ontologyRelease?: string } = {},
     options?: ServiceCallOptions,
   ) {
-    return this.service<{ ontology: string; ontologyRelease: string; owner: string; items: T[] }>(
+    return this.service<{ ontology: string; ontologyRelease: string; owner: string; items: T[]; cursor?: string }>(
       'list_resources',
       input,
       options,
     );
   }
   resourceLineage<T = Record<string, unknown>>(
-    input: { rid: string; direction?: 'upstream' | 'downstream' | 'both'; maxDepth?: number; ontologyRelease?: string },
+    input: { rid: string; direction?: 'upstream' | 'downstream' | 'both'; maxDepth?: number; maxNodes?: number; ontologyRelease?: string },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('resource_lineage', input, options);
@@ -573,6 +573,12 @@ export class OntologyClient {
   }
   getSolutionInstallation<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
     return this.service<T>('get_solution_installation', { installationId }, options);
+  }
+  listSolutionInstallJobs<T = Record<string, unknown>>(
+    input: { targetOntology?: string; customerId?: string; solutionId?: string } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_solution_install_jobs', input, options);
   }
   listSolutionInstallations<T = Record<string, unknown>>(
     input: { customerId?: string; solutionId?: string } = {},

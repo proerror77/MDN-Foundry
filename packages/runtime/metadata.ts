@@ -507,6 +507,49 @@ export class Metadata {
     return this.catalogDb ?? this.db;
   }
 
+  /** Keep the catalog switch and the installation receipt on one connection. Tenant work
+   * runs with the tenant connection's SQL role, including when publication uses a separate admin pool. */
+  async publicationTransaction<T>(
+    tenantDb: Database, actor: string,
+    run: (tx: Sql, asCatalog: <R>(operation: () => Promise<R>) => Promise<R>) => Promise<T>,
+    prepareSnapshot = false,
+  ): Promise<T> {
+    const catalog = this.adminDb;
+    const identity = (db: Database, client?: Sql) => db.query<{ role: string; storage: string }>(
+      `SELECT current_user AS role, id::text AS storage FROM ${db.schema}.storage_identity WHERE singleton`, [], client,
+    ).then(result => result.rows[0]!);
+    const tenant = tenantDb === catalog ? undefined : await identity(tenantDb);
+    const execute = () => catalog.withOwner(actor, () => catalog.transaction(async tx => {
+      // Candidate projection copies and fingerprints need one stable input snapshot.
+      if (prepareSnapshot) await catalog.query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE', [], tx);
+      const initial = await identity(catalog, tx);
+      if (tenant && (tenantDb.schema !== catalog.schema || tenant.storage !== initial.storage)) {
+        throw new Conflict('Solution resources and publication must use the same installation database');
+      }
+      const role = tenant?.role ?? initial.role;
+      const setRole = (value: string) => catalog.query("SELECT set_config('role',$1,true)", [value], tx);
+      if (role !== initial.role) await setRole(role);
+      return tenantDb.withTransactionOwner(tx, actor, async () => {
+        // The same lock also guards direct Metadata.activate on the target Ontology.
+        await tenantDb.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+          [tenantDb.lockKey('publication', this.ontologyId)], tx);
+        return run(tx, async operation => {
+          if (role !== initial.role) await setRole(initial.role);
+          const result = await operation();
+          // Metadata may have assumed EIGOS_CATALOG_ROLE even on a shared pool.
+          if (role !== initial.role || process.env.EIGOS_CATALOG_ROLE) await setRole(role);
+          return result;
+        });
+      });
+    }));
+    for (let attempt = 0; ; attempt++) {
+      try { return await execute(); }
+      catch (error) {
+        if (!prepareSnapshot || (error as { code?: string }).code !== '40001' || attempt >= 2) throw error;
+      }
+    }
+  }
+
   private async fingerprintWithCounts(
     projection: string,
     client: Sql = this.adminDb.pool,
@@ -1269,6 +1312,7 @@ export class Metadata {
     access: Access,
     transaction?: Sql,
     options?: {
+      solutionInstallationId?: string;
       expectedBundleDigest?: string;
       requiredComponent?: RequiredComponentBinding;
       online?: boolean;
@@ -1302,6 +1346,10 @@ export class Metadata {
       const prepared = (
         await targetDb.query(`SELECT * FROM ${targetDb.schema}.releases WHERE digest=$1`, [release], client)
       ).rows[0]!;
+      if (prepared.solution_installation_id && current !== release
+        && (!transaction || prepared.solution_installation_id !== options?.solutionInstallationId || !options?.expectedBundleDigest)) {
+        throw new Conflict('Activate this Solution release through its prepared installation');
+      }
       if (current === release) return;
       await checkPendingReservationContracts(targetDb, model, client);
       if (prepared.state !== 'prepared' || (prepared.prepared_from ?? null) !== (current ?? null)) {

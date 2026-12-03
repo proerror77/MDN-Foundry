@@ -270,7 +270,7 @@ async function connected() {
     : await request('/ontology?ontology=' + encodeURIComponent(state.ontology));
   if (membership.role === 'member') state.page = 'published';
   document.querySelectorAll('[data-page]').forEach(item => {
-    item.hidden = item.dataset.page !== 'published' &&
+    item.hidden = !['published', 'solutionViews'].includes(item.dataset.page) &&
       (membership.role === 'member' || item.dataset.page === 'rules' && !membership.canAuthorWorkflows);
     item.classList.toggle('active', item.dataset.page === state.page);
   });
@@ -2550,6 +2550,7 @@ async function setOrganization(orgId) {
     state.session = null;
     state.scenario = null;
     state.selected = null;
+    state.solutionInstallation = null;
     state.rows = [];
     state.cursor = undefined;
   }
@@ -2575,6 +2576,7 @@ async function renderGovernanceBundlesPage() {
   const { renderGovernanceBundles } = await import('./governance-bundles.js');
   await renderGovernanceBundles($('#main'), {
     element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
+    openInstallation: id => { state.solutionInstallation = id; navigate('solutionViews'); },
   });
 }
 async function renderSqlStudioPage() {
@@ -2586,6 +2588,15 @@ async function renderSqlStudioPage() {
 let solution;
 const pages = {
   published: renderPublishedWorkflows,
+  solutionViews: async () => {
+    const container = element('div');
+    $('#main').replaceChildren(container);
+    const { renderSolutionViews } = await import('./solution-views.js');
+    await renderSolutionViews(container, {
+      element, field, button, heading, surface, table, empty, service, request, jsonSchemaForm, stringify,
+      ontology: state.ontology, organization: state.organization, installationId: state.solutionInstallation,
+    });
+  },
   objects: renderObjects,
   model: renderModel,
   functionInvocations: renderFunctionInvocations,
@@ -2601,7 +2612,7 @@ const pages = {
 async function render() {
   cleanup();
   cleanup = () => {};
-  if (!state.token || (!state.model && state.page !== 'published')) return;
+  if (!state.token || (!state.model && !['published', 'solutionViews'].includes(state.page))) return;
   $('#main').replaceChildren(element('div', { class: 'spinner' }, '正在读取…'));
   try {
     await pages[state.page]();
@@ -2614,7 +2625,7 @@ async function render() {
   }
 }
 function navigate(page) {
-  if (state.membership?.role==='member' && page!=='published') return;
+  if (state.membership?.role==='member' && !['published', 'solutionViews'].includes(page)) return;
   state.page = page;
   document
     .querySelectorAll('[data-page]')

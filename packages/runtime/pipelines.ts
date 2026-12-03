@@ -183,6 +183,7 @@ export const pipelineEntityResolutionSchema = z.strictObject({
 });
 
 export const pipelineDefinitionBodySchema = z.strictObject({
+  fullSyncBehavior: z.enum(['upsert', 'replace_datasource']).optional(),
   primaryInput: aliasSchema,
   inputs: z.array(z.strictObject({
     alias: aliasSchema,
@@ -210,6 +211,7 @@ export const runPipelineSchema = z.strictObject({
 });
 
 export const previewPipelineSchema = z.strictObject({
+  mode: z.enum(['full', 'incremental']).default('full'),
   pipelineId: z.uuid(),
   inputSnapshots: z.record(aliasSchema, z.uuid()),
   sampleLimit: z.number().int().min(1).max(200).default(20),
@@ -238,7 +240,7 @@ export interface PipelineDefinitionRecord {
 
 export interface ExpectationResult {
   name: string;
-  kind: DataExpectation['kind'];
+  kind: DataExpectation['kind'] | 'complete_snapshot';
   passed: boolean;
   failedCount: number;
   onFailure: 'quarantine_row' | 'abort_build';
@@ -388,6 +390,8 @@ export async function initializePipelines(db: Database): Promise<void> {
       detail text,
       created_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE ${s}.pipeline_row_outcomes ADD COLUMN IF NOT EXISTS index_payload jsonb;
+    CREATE INDEX IF NOT EXISTS pipeline_replacement_page ON ${s}.pipeline_row_outcomes (build_id,id) WHERE index_payload IS NOT NULL;
     CREATE INDEX IF NOT EXISTS pipeline_row_outcomes_object
       ON ${s}.pipeline_row_outcomes (owner, ontology, object_type, object_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS pipeline_row_outcomes_build
@@ -683,6 +687,18 @@ const WASM_ROW_TRANSFORM_BATCH_SIZE = 128;
 export interface PipelinesOptions extends DataConnectionOptions {
   functions?: Functions;
   componentFunctions?: ComponentFunctions;
+}
+
+function replacementExpectation(
+  definition: PipelineDefinitionBody, mode: string, snapshots: Map<string, InputSnapshotRecord>, outcomes: PendingOutcome[],
+): ExpectationResult | undefined {
+  if (definition.fullSyncBehavior !== 'replace_datasource' || mode !== 'full') return;
+  const partial = [...snapshots.values()].filter(snapshot => !snapshot.completeInput).length;
+  const quarantined = outcomes.filter(row => row.outcome === 'quarantined').length;
+  if (partial || quarantined) return {
+    name: 'complete_snapshot', kind: 'complete_snapshot', passed: false, failedCount: partial + quarantined,
+    onFailure: 'abort_build', detail: `Replacement requires complete inputs and valid rows (${partial} partial inputs, ${quarantined} quarantined rows)`,
+  };
 }
 
 export class Pipelines {
@@ -1525,6 +1541,7 @@ export class Pipelines {
           `Snapshot ${snapId} belongs to connection "${snapshot.connectionName}", expected "${inputDecl.connectionName}"`,
         );
       }
+      if (rows.length !== snapshot.rowCount) throw new Conflict('Input snapshot row count differs from its capture receipt');
       snapshotsByAlias.set(inputDecl.alias, snapshot);
       classifications.push(snapshot.classification);
       if (inputDecl.alias === pipeline.definition.primaryInput) {
@@ -1550,6 +1567,7 @@ export class Pipelines {
     pipelineId: string,
     inputSnapshots: Record<string, string>,
     client?: Sql,
+    mode: 'full' | 'incremental' = 'full',
   ): Promise<{
     pipeline: PipelineDefinitionRecord;
     inputRows: number;
@@ -1564,7 +1582,7 @@ export class Pipelines {
     quarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
   }> {
     const pipeline = await this.get(access, model, pipelineId, client);
-    const { primaryRows, rightRowsByAlias, outputClassification } = await this.loadSnapshotsForPipeline(
+    const { snapshotsByAlias, primaryRows, rightRowsByAlias, outputClassification } = await this.loadSnapshotsForPipeline(
       access,
       model,
       pipeline,
@@ -1579,6 +1597,8 @@ export class Pipelines {
       rightRowsByAlias,
       { outputClassification, client },
     );
+    const replacementFailure = replacementExpectation(pipeline.definition, mode, snapshotsByAlias, outcomes);
+    if (replacementFailure) expectationReport.push(replacementFailure);
     const emitted = outcomes.filter(o => o.outcome === 'emitted');
     const merged = outcomes.filter(o => o.outcome === 'merged');
     const dropped = outcomes.filter(o => o.outcome === 'dropped');
@@ -1590,7 +1610,7 @@ export class Pipelines {
       mergedRows: merged.length,
       droppedRows: dropped.length,
       quarantinedRows: quarantined.length,
-      aborted,
+      aborted: aborted || Boolean(replacementFailure),
       outputClassification,
       expectationReport,
       emitted: emitted.map(o => ({
@@ -1622,7 +1642,7 @@ export class Pipelines {
     sampleQuarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
   }> {
     const input = previewPipelineSchema.parse(raw);
-    const result = await this.evaluateDryRun(access, model, input.pipelineId, input.inputSnapshots, client);
+    const result = await this.evaluateDryRun(access, model, input.pipelineId, input.inputSnapshots, client, input.mode);
     return {
       pipeline: result.pipeline,
       inputRows: result.inputRows,
@@ -1678,6 +1698,7 @@ export class Pipelines {
     const quarantined = effectiveOutcomes.filter(o => o.outcome === 'quarantined');
     const inputRows = effectiveOutcomes.length;
 
+    const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && params.mode === 'full' && !params.aborted;
     const state: PipelineBuildRecord['state'] = params.aborted ? 'aborted' : 'succeeded';
     const lineageEdges = buildLineageGraph(model, pipeline, params.snapshotsByAlias);
 
@@ -1700,7 +1721,13 @@ export class Pipelines {
 
         const indexTxIds: string[] = [];
         const txByOutcomeIndex = new Map<PendingOutcome, string>();
-        if (!params.aborted && emitted.length > 0) {
+        if (replace) {
+          const submitted = await this.indexing.submitNext(access, model, {
+            source: pipeline.targetDatasource, stream: params.stream, mode: 'batch', observedAt: params.observedAt, rows: [],
+          }, { client, replacement: { buildId, fingerprint: digest(emitted.map(row => row.emittedData)) } });
+          indexTxIds.push(submitted.id);
+          for (const row of emitted) txByOutcomeIndex.set(row, submitted.id);
+        } else if (!params.aborted && emitted.length > 0) {
           // Submit passing rows atomically in batches of <= 1000 via standard Indexing.submitNext
           for (let i = 0; i < emitted.length; i += 1000) {
             const slice = emitted.slice(i, i + 1000);
@@ -1779,8 +1806,8 @@ export class Pipelines {
 
           await this.db.query(
             `INSERT INTO ${this.db.schema}.pipeline_row_outcomes
-              (id, build_id, owner, ontology, input_snapshot_id, row_locator, outcome, object_type, object_id, index_tx_id, quarantined_row_id, entity_binding_revision, detail)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+              (id, build_id, owner, ontology, input_snapshot_id, row_locator, outcome, object_type, object_id, index_tx_id, quarantined_row_id, entity_binding_revision, detail, index_payload)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
             [
               randomUUID(),
               buildId,
@@ -1795,6 +1822,7 @@ export class Pipelines {
               quarantinedRowId,
               item.entityBindingRevision ?? null,
               item.detail ?? item.reasonDetail ?? null,
+              replace && item.emittedData ? JSON.stringify(item.emittedData) : null,
             ],
             client,
           );
@@ -1869,7 +1897,11 @@ export class Pipelines {
       { outputClassification },
     );
 
-    const observedAt = input.observedAt ?? new Date().toISOString();
+    const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';
+    const replacementFailure = replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, outcomes);
+    if (replacementFailure) expectationReport.push(replacementFailure);
+    const observedAt = replace ? snapshotsByAlias.get(pipeline.definition.primaryInput)!.observedAt
+      : input.observedAt ?? new Date().toISOString();
     const stream = input.stream ?? `pipeline:${pipeline.name}`;
     return this.persistBuildAndEmit(access, model, pipeline, {
       mode: input.mode,
@@ -1879,7 +1911,7 @@ export class Pipelines {
       outputClassification,
       outcomes,
       expectationReport,
-      aborted,
+      aborted: aborted || Boolean(replacementFailure),
       observedAt,
       stream,
     });

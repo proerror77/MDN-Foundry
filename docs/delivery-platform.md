@@ -21,7 +21,7 @@
 
 ### 2.1 只读数据连接（`packages/runtime/data-connections.ts`）
 支持四类只读外部连接，均受数据源 `ingest_source` 权限、密级标记（`classification`）及 `eigos_owner_isolation` RLS 保护：
-- `file_csv` / `file_parquet`：受限于运维配置的 `allowedInputRoots` 根目录（防路径穿越与符号链接逃逸）。
+- `file_csv` / `file_parquet`：受限于运维配置的 `allowedInputRoots` 根目录（防路径穿越与符号链接逃逸）。 Parquet 文件可直接预览、构建及按水位增量同步。Engine 随包提供行解码，支持未压缩、Snappy、Gzip、Brotli、Zstd 和 LZ4。单文件上限为 64 MiB、10 万物理行、128 MiB 未压缩行组；采集默认最多 5 万输出行。血缘使用从 1 起算的物理行号（如 `parquet:row=2`）。DECIMAL 与超出 JavaScript 安全整数范围的 INT64 使用十进制字符串，二进制值使用 Base64。
 - `postgres_readonly`：强制单条只读 `SELECT` / `WITH` 语句（拒绝写关键字与多语句），凭据仅通过 `secretRef` 解析。
 - `http_json`：默认强制 HTTPS、禁止内嵌凭据、禁止重定向（`redirect: 'error'`）、DNS 解析校验阻断环回与私网/元数据 IP（SSRF 防护）、支持 `itemsPath` 嵌套数组路径、NDJSON、字节上限与超时控制，并支持 `watermarkParam` / `watermarkToParam` 增量水位查询。
 
@@ -29,6 +29,12 @@
 - `InputSnapshots.capture` 将抓取结果内容寻址落盘（SHA-256 摘要，不可变），记录 schema 探测与水位区间（`watermark_from` / `watermark_to`）。
 - `Pipelines` 支持版本化不可变管道定义（`pipeline_definitions`）、变换步骤、实体解析（`EntityResolution`）与数据质量期望（`Data Expectations`）。
 - 每条输入行在 `pipeline_row_outcomes` 中可守恒追踪（`emitted` / `merged` / `dropped` / `quarantined`）；失败行进入 `quarantined_rows`，支持按行 JSON 修补后选择性重放（`replay_quarantined_rows`），同时在 `lineage_edges` 写入完整属性与对象血缘。
+
+**全量覆盖。** 管道定义可选 `"fullSyncBehavior": "replace_datasource"`。该管道的完整快照代表当前 owner 下整个目标 datasource 的对象集合。共用一个 datasource 的多个独立供数方应各自使用独立 datasource；同一对象由多个 datasource 提供时，仅撤回本次来源的贡献。省略此配置或使用 `"upsert"` 会保留旧记录，适用于历史管道和追加源。
+
+覆盖使用主输入的采集时间排序。相同采集时间与相同输出可以重试，较早的索引输入不能覆盖后来生效的权威快照。所有输入均须是无水位范围、按 `snapshot` 模式采集的完整快照。旧版快照缺少完整性记录时需要重新采集。存在部分输入、隔离行或失败质量检查时，本次全量构建中止。新建空快照可以撤回该来源的全部贡献。增量和隔离行重放只更新给出的行。覆盖构建提交一笔索引事务，等索引回执为 `applied` 后，可在对象查询中看到结果。
+
+HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数，例如 `itemsPath: "items", completeExport: { completePath: "export.complete", totalRowsPath: "export.totalRows" }`。只有 HTTP 200、无分段或下一页响应头、导出标记严格为 `true` 且总行数等于实际记录数时，采集回执才可用于权威覆盖。字段含义由上游数据接口约定，末页标记和单页大小不能作为全集证明。普通 HTTP 列表仍可作为追加更新输入。
 
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
 - `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态。
@@ -56,6 +62,16 @@
 - `resolveSolutionForCustomer` 验证包摘要并将客户 `mdn-solution-overlay-v1` 确定性解析为客户专属定义与 `solutionConfigDigest`。
 - `SolutionInstaller`（`solution_installations`，受严格 RLS 保护）支持多客户独立 schema 或独立 Organization 作用域的安装、升级准备（`prepare_solution_upgrade`）与 D2 门禁激活（`activate_solution_upgrade`）。
 
+首装先按客户作用域、目标 Ontology 和配置摘要登记任务。可用 `list_solution_install_jobs`（SDK 的 `listSolutionInstallJobs`）查询 `pending`、`failed` 或 `installed` 状态及最终回执。活动版本、连接、管道、发布包与安装回执在一个事务中提交。遇到缺文件、操作中断或应答丢失时，修正输入后重新提交原包和原 overlay。已提交的请求返回同一份回执。
+
+升级准备保留当前安装的配置和必需策略，候选包评估会同时检查新增策略。使用 `activate_solution_upgrade` 激活候选版本。连接切换、必需策略、活动版本、旧新安装回执同时提交，重复激活返回原结果。若安装使用独立的管理数据库连接，两条连接须指向同一存储，管理连接须能以租户数据库角色执行受 RLS 保护的操作。
+
+旧版本首装如果已经发布 Ontology 却未写入回执，部署管理员先核对 owner、现网 release、原包和原 overlay，再在客户安装环境执行下列命令。命令核对定义、实现绑定、已有连接及跨作用域安装记录，然后为原活动 release 补齐配置和回执。
+
+```sh
+node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install <verified-owner> <absolute-solution-package-path> <absolute-overlay-path> <live-release-digest>
+```
+
 ---
 
 ## 5. Gateway HTTP / MCP 服务与 `@mdn-foundry/sdk`
@@ -66,7 +82,7 @@
 | D1 数据与管道 | `register_data_connection`, `list_data_connections`, `probe_data_connection`, `capture_input_snapshot`, `list_input_snapshots`, `preview_input_snapshot`, `register_pipeline`, `get_pipeline`, `list_pipelines`, `preview_pipeline`, `run_pipeline`, `get_pipeline_build`, `list_pipeline_builds`, `list_quarantined_rows`, `replay_quarantined_rows`, `trace_object_lineage`, `trace_property_lineage`, `configure_pipeline_sync_schedule`, `list_pipeline_sync_schedules`, `set_pipeline_sync_schedule_enabled` | 同名驼峰方法（如 `registerDataConnection`, `runPipeline`, `replayQuarantinedRows`, `configurePipelineSyncSchedule`） |
 | D2 变更与门禁 | `get_bundle_policy`, `set_bundle_policy`, `create_candidate_bundle`, `get_candidate_bundle`, `list_candidate_bundles`, `supersede_candidate_bundle`, `record_bundle_evaluation`, `evaluate_bundle_gate`, `diff_candidate_bundles`, `analyze_change_impact`, `compare_sample_builds`, `list_resources`, `resource_lineage` | 同名驼峰方法（如 `analyzeChangeImpact`, `compareSampleBuilds`, `createCandidateBundle`, `diffCandidateBundles`, `recordBundleEvaluation`, `listResources`, `resourceLineage`） |
 | 外部计算与模型 | `register_compute_endpoint`, `list_compute_endpoints`, `set_compute_endpoint_status`, `invoke_compute_endpoint`, `get_compute_invocation` | `registerComputeEndpoint`, `listComputeEndpoints`, `setComputeEndpointStatus`, `invokeComputeEndpoint`, `getComputeInvocation` |
-| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations` | `resolveSolutionForCustomer`, `installSolutionPackage`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations` |
+| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `list_solution_install_jobs`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations` | `resolveSolutionForCustomer`, `installSolutionPackage`, `listSolutionInstallJobs`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations` |
 | 跨系统追踪 | `record_trace_correlation`, `execution_trace`（支持 `externalRunId` / `pipelineBuildId`） | `recordTraceCorrelation`, `executionTrace` |
 
 ---
@@ -79,3 +95,9 @@
 3. 被保留期内 `execution_trace` 引用的构建；
 4. 非作废或已被 `bundle_activation_receipts` 引用的候选包在每个 `(bundle_digest, policy)` 下的最新评估记录；
 5. 永不删除 `bundle_activation_receipts`、`pipeline_definitions`、`data_connections` 与 `solution_installations`。
+
+## 已安装方案的业务视图
+
+在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案。服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。
+
+`SolutionPackage.views` 支持列表、详情、动作表单、审批队列和对象数量指标。可选的 `where` 按属性值筛选，例如待跟进队列可声明 `{"status":"open"}`。同类型列表可打开详情和已声明的 Action；提交成功后显示请求回执并刷新对象。模型定义、客户连接参数和安装凭据不属于业务视图响应。每次读写均通过当前作用域内的 Gateway 对象与 Action 接口重新鉴权。

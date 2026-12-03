@@ -1,3 +1,4 @@
+import { installedSolutionViews } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
@@ -122,6 +123,7 @@ import {
 import {
   SolutionInstaller,
   getSolutionInstallation,
+  listSolutionInstallJobs,
   listSolutionInstallations,
   resolveSolutionForCustomer,
 } from './solution-packages.js';
@@ -479,6 +481,8 @@ export function ontologyServices(
         canAuthorWorkflows:writable && a.allows({ontology,resource:ontology,permission:'edit_definition'}),
         canPublishWorkflows:writable && role==='admin'};
     });
+  register('installed_solution_views', 'List callable business views from active Solution installations in this scope.',
+    emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
   register('published_workflows','List compatible published Workflows the caller can use.',
     emptyObjectSchema,false,async a=>automation.listPublishedWorkflows(a,await active()));
   register('publish_workflow','Publish an exact Workflow draft revision for authorized users.',
@@ -1671,6 +1675,13 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return getSolutionInstallation(db, a, input.installationId);
     },
+  );
+  register(
+    'list_solution_install_jobs',
+    'Inspect pending, failed and completed Solution installs in the active owner and target Ontology.',
+    listSolutionInstallationsServiceSchema.extend({ targetOntology: z.string().min(1).max(120).optional() }),
+    false,
+    async (a, input) => ({ items: await listSolutionInstallJobs(db, a, input.targetOntology ?? ontologyId, input) }),
   );
   register(
     'list_solution_installations',

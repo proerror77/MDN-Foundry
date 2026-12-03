@@ -9,8 +9,9 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { CandidateBundles } from '../packages/runtime/candidate-bundles.js';
-import { InputSnapshots } from '../packages/runtime/data-connections.js';
+import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -19,6 +20,7 @@ import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime
 import { Pipelines } from '../packages/runtime/pipelines.js';
 import {
   SolutionInstaller,
+  listSolutionInstallJobs,
   loadCustomerSolution,
   packageSolution,
   resolveSolutionForCustomer,
@@ -483,6 +485,9 @@ test('D4a file-based loadCustomerSolution and Organizations PostgreSQL Owner RLS
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${env.schema} TO "${rlsRole}";
     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${env.schema} TO "${rlsRole}";
   `);
+  // Upgrade an existing RLS-enabled installation whose operator granted table privileges at provisioning time.
+  await env.db.query(`DROP TABLE ${env.schema}.solution_install_jobs`);
+  await upgradePublicationStorage(env.db, { mode: 'online' });
   const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
   rlsUrl.username = rlsRole;
   rlsUrl.password = 'rls-secret';
@@ -512,6 +517,9 @@ test('D4a file-based loadCustomerSolution and Organizations PostgreSQL Owner RLS
     );
     return res.rows[0]!.cnt;
   });
+  const outsiderJobs = await isolatedDb.withOwner('outsider', () => isolatedDb!.query(`SELECT * FROM ${env.schema}.solution_install_jobs`));
+  assert.equal(outsiderJobs.rowCount, 0);
+  assert.equal((await listSolutionInstallJobs(isolatedDb, aliceOrg, 'CrmRevenue'))[0]?.state, 'installed');
   assert.equal(outsiderCount, 0);
 });
 
@@ -729,4 +737,108 @@ test('D4a regressions: shared-schema org isolation, staged connection updates, e
   const { DataConnections } = await import('../packages/runtime/data-connections.js');
   const liveConnAfter = await new DataConnections(env.db, opts).get(opA, activated.model, 'cust-csv');
   assert.equal((liveConnAfter.config as { path: string }).path, 'v2.csv', 'Staged connection must apply after upgrade activation');
+});
+
+test('Solution install retries restore one receipt; upgrade publication, connections and policies commit together', async t => {
+  const env = await createIsolatedCustomerEnv('installretry');
+  t.after(env.close);
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-install-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const options = { allowedInputRoots: [dir], snapshotStorageRoot: join(dir, 'snap') };
+  const installer = new SolutionInstaller(env.db, { dataConnections: options });
+  await setGrants(env.db, 'operator', [
+    ...businessGrants(new Ontology(crmOntologyDoc('1.0.0'))),
+    { resource: 'CrmRevenue', permission: 'manage_definition' },
+    { resource: 'CrmRevenue', permission: 'edit_definition' },
+    { resource: resource('CrmRevenue', 'datasource', 'CrmFeed'), permission: 'ingest_source' },
+  ]);
+  const op = await Access.load(env.db, { owner: 'operator', scopes: ['ontology:read', 'ontology:write'] });
+  const overlay = (file: string) => ({
+    format: 'mdn-solution-overlay-v1', customerId: 'retry',
+    parameters: { currency: 'USD', crmConnectionRef: 'customers' },
+    dataConnections: [{ name: 'customers', kind: 'file_csv', datasource: 'CrmFeed', config: { path: file } }],
+    pipelineInputOverrides: { accounts: { connectionNames: { raw: 'customers' } } },
+  });
+  const v1 = buildCrmSolutionPackage('1.0.0');
+  const install = () => installer.install(op, env.metadata, env.capabilities, env.publisher, v1, overlay('v1.csv'));
+  await assert.rejects(install, /file is unavailable/i);
+  await assert.rejects(() => env.metadata.active(), /unavailable/);
+  const jobs = () => listSolutionInstallJobs(env.db, op, 'CrmRevenue');
+  assert.equal((await jobs())[0]?.state, 'failed');
+  assert.equal((await installer.listInstallations(op)).length, 0);
+  writeFileSync(join(dir, 'v1.csv'), 'id,name,arrUsd\na,Acme,12\n');
+  const [first, retry] = await Promise.all([install(), install()]);
+  assert.equal(first.installation.id, retry.installation.id);
+  assert.equal((await jobs())[0]?.installationId, first.installation.id);
+  assert.equal((await installer.listInstallations(op)).length, 1);
+  await assert.rejects(() => installer.install(op, env.metadata, env.capabilities, env.publisher, v1, {
+    ...overlay('v1.csv'), customerId: 'other',
+  }), /already published/);
+
+  const v2 = buildCrmSolutionPackage('1.1.0', true);
+  const config = { ...overlay('v2.csv'), extraRequiredPolicies: [{ policy: 'new_policy', evaluatorKind: 'static_check' }] };
+  writeFileSync(join(dir, 'v2.csv'), 'id,name,arrUsd\na,Acme,13\n');
+  const prepare = () => installer.prepareUpgrade(op, env.metadata, env.capabilities, env.publisher, v2, config);
+  const [pending, secondPreparation] = await Promise.all([prepare(), prepare()]);
+  assert.equal(secondPreparation.installation.id, pending.installation.id);
+  const bundles = new CandidateBundles(env.db, options);
+  const gate = await bundles.evaluateGate(op, pending.preparedModel, pending.bundle.bundleDigest);
+  assert.ok(gate.policies.some(item => item.policy === 'new_policy' && item.status === 'missing'));
+  assert.ok(!(await bundles.getPolicy(op, first.model)).some(p => p.policy === 'new_policy'));
+  await assert.rejects(() => env.metadata.activate(pending.preparedModel.release, env.capabilities, env.publisher), /prepared installation/);
+  for (const p of pending.resolved.requiredPolicies) {
+    await bundles.recordEvaluation(op, pending.preparedModel, {
+      bundleDigest: pending.bundle.bundleDigest, policy: p.policy, evaluatorKind: p.evaluatorKind, passed: true,
+      checks: [{ name: 'test-check', passed: true }],
+    });
+  }
+  // Fail the last receipt write after the catalog pointer and connection update have both run.
+  await env.db.query(`CREATE FUNCTION ${env.schema}.fail_solution_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'injected receipt failure'; END $$;
+    CREATE TRIGGER fail_solution_receipt BEFORE UPDATE ON ${env.schema}.solution_installations
+    FOR EACH ROW WHEN (NEW.state='installed') EXECUTE FUNCTION ${env.schema}.fail_solution_receipt()`);
+  const activate = () => installer.activateUpgrade(op, env.metadata, env.capabilities, env.publisher, pending.installation.id);
+  await assert.rejects(activate, /injected receipt failure/);
+  assert.equal((await env.metadata.active()).release, first.model.release);
+  assert.equal((await installer.getInstallation(op, first.installation.id)).state, 'installed');
+  assert.equal((await installer.getInstallation(op, pending.installation.id)).state, 'upgrade_prepared');
+  const connection = await new DataConnections(env.db, options).get(op, first.model, 'customers');
+  assert.equal((connection.config as {path:string}).path, 'v1.csv');
+  assert.ok(!(await bundles.getPolicy(op, first.model)).some(p => p.policy === 'new_policy'));
+  await env.db.query(`DROP TRIGGER fail_solution_receipt ON ${env.schema}.solution_installations`);
+  const [activated, repeated] = await Promise.all([activate(), activate()]);
+  assert.equal(activated.installation.id, repeated.installation.id);
+  assert.equal((await env.metadata.active()).release, pending.preparedModel.release);
+  assert.ok((await bundles.getPolicy(op, activated.model)).some(p => p.policy === 'new_policy'));
+  assert.equal((await installer.listInstallations(op)).filter(x => x.state === 'installed').length, 1);
+});
+
+test('legacy receiptless publication needs an operator-pinned reconciliation and preserves its release', async t => {
+  const env = await createIsolatedCustomerEnv('legacysolution');
+  t.after(env.close);
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-legacy-install-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pkg = buildCrmSolutionPackage('1.0.0');
+  const overlay = {
+    format: 'mdn-solution-overlay-v1', customerId: 'old-customer', parameters: { currency: 'USD', crmConnectionRef: 'crm' },
+    dataConnections: [{ name: 'crm', kind: 'file_csv', datasource: 'CrmFeed', config: { path: 'customers.csv' } }],
+    pipelineInputOverrides: { accounts: { connectionNames: { raw: 'crm' } } },
+  };
+  const installer = new SolutionInstaller(env.db, { dataConnections: { allowedInputRoots: [dir], snapshotStorageRoot: dir } });
+  const resolved = resolveSolutionForCustomer(pkg, overlay);
+  const model = await env.metadata.publish(resolved.resolvedDocument, env.capabilities, env.publisher);
+  writeFileSync(join(dir, 'customers.csv'), 'id,name,arrUsd\na,Acme,12\n');
+  await setGrants(env.db, 'operator', [
+    ...businessGrants(new Ontology(crmOntologyDoc('1.0.0'))),
+    { resource: 'CrmRevenue', permission: 'manage_definition' },
+    { resource: 'CrmRevenue', permission: 'edit_definition' },
+    { resource: resource('CrmRevenue', 'datasource', 'CrmFeed'), permission: 'ingest_source' },
+  ]);
+  const op = await Access.load(env.db, { owner: 'operator', scopes: ['ontology:read', 'ontology:write'] });
+  await assert.rejects(() => installer.install(op, env.metadata, env.capabilities, env.publisher, pkg, overlay), /already published/);
+  const recover = (release: string) => installer.reconcileLegacyInstall(op, env.metadata, env.capabilities, env.publisher, pkg, overlay, release);
+  await assert.rejects(() => recover('0'.repeat(64)), /release changed/);
+  const recovered = await recover(model.release);
+  assert.equal(recovered.model.release, model.release);
+  assert.equal((await recover(model.release)).installation.id, recovered.installation.id);
 });

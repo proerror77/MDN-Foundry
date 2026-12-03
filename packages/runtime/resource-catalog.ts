@@ -6,7 +6,8 @@ import {
   foundryActionRid,
   foundryAgentProfileRid,
   foundryAutomationRuleRid,
-  foundryCandidateBundleRid,
+  DEFAULT_RID_INSTANCE,
+  MDN_RID_PREFIX,
   foundryComputeEndpointRid,
   foundryDataConnectionRid,
   foundryDataSourceRid,
@@ -19,7 +20,6 @@ import {
   foundryPipelineRid,
   foundryProcessRid,
   foundryPropertyRid,
-  foundrySolutionInstallationRid,
   requireMdnRid,
 } from '../core/rid.js';
 import type { Classification } from '../ontology/classification.js';
@@ -44,12 +44,14 @@ export const listResourcesSchema = z.strictObject({
   kinds: z.array(catalogResourceKindSchema).max(32).optional(),
   query: z.string().min(1).max(120).optional(),
   limit: z.number().int().min(1).max(500).default(200),
+  cursor: z.string().min(1).max(320).optional(),
 });
 
 export const resourceLineageSchema = z.strictObject({
   rid: z.string().min(1).max(320),
   direction: z.enum(['upstream', 'downstream', 'both']).default('both'),
   maxDepth: z.number().int().min(1).max(16).default(6),
+  maxNodes: z.number().int().min(1).max(4000).default(1000),
 });
 
 export interface CatalogResourceEntry {
@@ -74,6 +76,7 @@ export interface ResourceLineageGraph {
   root: CatalogResourceEntry;
   direction: 'upstream' | 'downstream' | 'both';
   maxDepth: number;
+  truncated: boolean;
   nodes: CatalogResourceEntry[];
   edges: ResourceLineageEdge[];
 }
@@ -115,6 +118,22 @@ function collectRuleDependencies(
   visit(body);
   return dedupeSorted(deps);
 }
+
+// Shared by fresh installs and the concurrent-index migration for existing installations.
+export const catalogHistoryIndexes = [
+  { table: 'candidate_bundles', name: 'candidate_bundles_catalog_page', definition: '(owner, ontology, bundle_digest COLLATE "C")' },
+  { table: 'candidate_bundles', name: 'candidate_bundles_base_lookup', definition: '(owner, ontology, base_bundle_digest)' },
+  { table: 'candidate_bundles', name: 'candidate_bundles_pipeline_dependencies', definition: "USING gin (jsonb_path_query_array(manifest, '$.pipelines.*.pipelineId'))" },
+  { table: 'candidate_bundles', name: 'candidate_bundles_artifact_dependencies', definition: "USING gin (jsonb_path_query_array(manifest, '$.externalArtifacts.*.rid'))" },
+  { table: 'solution_installations', name: 'solution_installations_catalog_page', definition: '(owner, ontology, id)' },
+  { table: 'solution_installations', name: 'solution_installations_bundle_lookup', definition: '(owner, ontology, bundle_digest)' },
+] as const;
+const uuidLocator = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+type HistorySelection =
+  | { page: z.output<typeof listResourcesSchema> }
+  | { rids: string[] }
+  | { dependOn: string[] };
 
 export class ResourceCatalog {
   constructor(private readonly db: Database) {}
@@ -238,6 +257,11 @@ export class ResourceCatalog {
       )).rows;
 
       for (const row of pipeRows) {
+        try {
+          authorizeDatasourceAccess(access, model, row.target_datasource, false);
+        } catch {
+          continue;
+        }
         const rid = foundryPipelineRid(row.id);
         const deps: string[] = [ontRid];
         const def = row.definition ?? {};
@@ -641,97 +665,93 @@ export class ResourceCatalog {
         });
       }
 
-      const bundleRows = (await this.db.query<{
-        bundle_digest: string;
-        name: string;
-        ontology_release: string;
-        state: string;
-        manifest: Record<string, unknown>;
-      }>(
-        `SELECT bundle_digest, name, ontology_release, state, manifest
-         FROM ${this.db.schema}.candidate_bundles
-         WHERE owner=$1 AND ontology=$2
-         ORDER BY sequence DESC
-         LIMIT 50`,
-        [scopeOwner, ontologyId],
-        client,
-      )).rows;
-      for (const row of bundleRows) {
-        const rid = foundryCandidateBundleRid(row.bundle_digest);
-        const deps: string[] = [ontRid];
-        const manifest = row.manifest ?? {};
-        const pipelines = manifest.pipelines && typeof manifest.pipelines === 'object'
-          ? (manifest.pipelines as Record<string, unknown>)
-          : {};
-        for (const ref of Object.values(pipelines)) {
-          if (ref && typeof ref === 'object' && typeof (ref as Record<string, unknown>).pipelineId === 'string') {
-            deps.push(foundryPipelineRid((ref as Record<string, unknown>).pipelineId as string));
-          }
-        }
-        const externalArtifacts = manifest.externalArtifacts && typeof manifest.externalArtifacts === 'object'
-          ? (manifest.externalArtifacts as Record<string, unknown>)
-          : {};
-        for (const ext of Object.values(externalArtifacts)) {
-          if (ext && typeof ext === 'object' && typeof (ext as Record<string, unknown>).rid === 'string') {
-            deps.push((ext as Record<string, unknown>).rid as string);
-          }
-        }
-        put({
-          rid,
-          kind: 'candidate-bundle',
-          name: row.name,
-          ontology: ontologyId,
-          owner: scopeOwner,
-          version: row.ontology_release,
-          status: row.state,
-          dependencies: deps,
-          metadata: {
-            bundleDigest: row.bundle_digest,
-            ontologyRelease: row.ontology_release,
-          },
-        });
-      }
-
-      const installRows = (await this.db.query<{
-        id: string;
-        customer_id: string;
-        solution_id: string;
-        solution_version: string;
-        state: string;
-        bundle_digest: string | null;
-      }>(
-        `SELECT id, customer_id, solution_id, solution_version, state, bundle_digest
-         FROM ${this.db.schema}.solution_installations
-         WHERE owner=$1 AND ontology=$2
-         ORDER BY sequence DESC
-         LIMIT 50`,
-        [scopeOwner, ontologyId],
-        client,
-      )).rows;
-      for (const row of installRows) {
-        const rid = foundrySolutionInstallationRid(row.id);
-        const deps: string[] = [ontRid];
-        if (row.bundle_digest) deps.push(foundryCandidateBundleRid(row.bundle_digest));
-        put({
-          rid,
-          kind: 'solution-installation',
-          name: `${row.solution_id}@${row.solution_version} (${row.customer_id})`,
-          ontology: ontologyId,
-          owner: scopeOwner,
-          version: row.solution_version,
-          status: row.state,
-          dependencies: deps,
-          metadata: {
-            installationId: row.id,
-            customerId: row.customer_id,
-            solutionId: row.solution_id,
-            bundleDigest: row.bundle_digest,
-          },
-        });
-      }
     });
-
     return entries;
+  }
+
+  /** Fetch only the requested page, exact historical IDs, or immediate dependents.
+   * The visible history of a customer may span many more releases than a discovery page. */
+  private async history(
+    access: Access, model: PublishedOntology, selection: HistorySelection, limit: number, visible: ReadonlyMap<string, CatalogResourceEntry>, client?: Sql,
+  ): Promise<CatalogResourceEntry[]> {
+    const ontology = model.document.id;
+    const owner = access.principal.owner;
+    const prefix = `${MDN_RID_PREFIX}.foundry.${DEFAULT_RID_INSTANCE}.`;
+    const params: unknown[] = [owner, ontology, prefix, foundryOntologyRid(ontology), limit];
+    const bind = (value: unknown) => '$' + params.push(value);
+    const locators = (rids: string[], kind: FoundryRidType) => {
+      const head = prefix + kind + '.';
+      return rids.filter(rid => rid.startsWith(head)).map(rid => rid.slice(head.length));
+    };
+    let bundles = 'TRUE', installs = 'TRUE';
+    const installName = "solution_id || '@' || solution_version || ' (' || customer_id || ')'";
+    if ('page' in selection) {
+      const { cursor, query, kinds } = selection.page;
+      const pageCondition = (kind: FoundryRidType, name: string, id: string) => {
+        if (kinds?.length && !kinds.includes(kind)) return 'FALSE';
+        const head = prefix + kind + '.';
+        const clauses = [];
+        if (cursor?.startsWith(head)) {
+          const key = cursor.slice(head.length);
+          clauses.push(id === 'id' && uuidLocator.test(key)
+            ? 'id > ' + bind(key) + '::uuid'
+            : id + '::text COLLATE "C" > ' + bind(key));
+        } else if (cursor && cursor >= head) return 'FALSE';
+        if (query) {
+          const pattern = bind(query);
+          clauses.push(`(strpos(lower(${name}), ${pattern}) > 0 OR strpos(lower(${bind(head)} || ${id}::text), ${pattern}) > 0)`);
+        }
+        return clauses.join(' AND ') || 'TRUE';
+      };
+      bundles = pageCondition('candidate-bundle', 'name', 'bundle_digest');
+      installs = pageCondition('solution-installation', installName, 'id');
+    } else if ('rids' in selection) {
+      const digests = locators(selection.rids, 'candidate-bundle');
+      const ids = locators(selection.rids, 'solution-installation').filter(id => uuidLocator.test(id));
+      if (!digests.length && !ids.length) return [];
+      bundles = digests.length ? `bundle_digest = ANY(${bind(digests)}::text[])` : 'FALSE';
+      installs = ids.length ? `id = ANY(${bind(ids)}::uuid[])` : 'FALSE';
+    } else if (!selection.dependOn.includes(foundryOntologyRid(ontology))) {
+      const parents = locators(selection.dependOn, 'candidate-bundle');
+      const pipelines = locators(selection.dependOn, 'pipeline');
+      const conditions = [];
+      if (parents.length) {
+        const digests = bind(parents);
+        conditions.push(`base_bundle_digest = ANY(${digests}::text[])`);
+        installs = `bundle_digest = ANY(${digests}::text[])`;
+      } else installs = 'FALSE';
+      if (pipelines.length) {
+        conditions.push(`jsonb_path_query_array(manifest, '$.pipelines.*.pipelineId') ?| ${bind(pipelines)}::text[]`);
+      }
+      conditions.push(`jsonb_path_query_array(manifest, '$.externalArtifacts.*.rid') ?| ${bind(selection.dependOn)}::text[]`);
+      bundles = '(' + conditions.join(' OR ') + ')';
+    }
+    const s = this.db.schema;
+    const result = await this.db.withOwner(access.actorOwner, () => this.db.query<CatalogResourceEntry>(`
+      WITH history AS (
+        (SELECT $3 || 'candidate-bundle.' || bundle_digest AS rid, 'candidate-bundle' AS kind,
+          name, ontology_release AS version, state AS status,
+          array_remove(ARRAY[$4::text, $3 || 'candidate-bundle.' || base_bundle_digest], NULL)
+            || ARRAY(SELECT $3 || 'pipeline.' || (value->>'pipelineId') FROM jsonb_each(manifest->'pipelines'))
+            || ARRAY(SELECT value->>'rid' FROM jsonb_each(manifest->'externalArtifacts')) AS dependencies,
+          jsonb_build_object('bundleDigest', bundle_digest, 'ontologyRelease', ontology_release) AS metadata
+        FROM ${s}.candidate_bundles WHERE owner=$1 AND ontology=$2 AND ${bundles}
+        ORDER BY bundle_digest COLLATE "C" LIMIT $5)
+        UNION ALL
+        (SELECT $3 || 'solution-installation.' || id::text, 'solution-installation',
+          ${installName}, solution_version, state,
+          array_remove(ARRAY[$4::text, $3 || 'candidate-bundle.' || bundle_digest], NULL),
+          jsonb_build_object('installationId', id, 'customerId', customer_id,
+            'solutionId', solution_id, 'bundleDigest', bundle_digest)
+        FROM ${s}.solution_installations WHERE owner=$1 AND ontology=$2 AND ${installs}
+        ORDER BY id LIMIT $5)
+      )
+      SELECT * FROM history ORDER BY rid COLLATE "C" LIMIT $5
+    `, params, client));
+    // Historical manifests can reference a pipeline or endpoint whose current grants have changed.
+    const dataKinds = ['pipeline', 'data-connection', 'compute-endpoint'] as const;
+    return result.rows.map(row => ({ ...row, ontology, owner, dependencies: dedupeSorted(row.dependencies.filter(rid =>
+      visible.has(rid) || !dataKinds.some(kind => rid.startsWith(prefix + kind + '.')))) }));
   }
 
   async listResources(
@@ -739,26 +759,29 @@ export class ResourceCatalog {
     model: PublishedOntology,
     raw: unknown = {},
     client?: Sql,
-  ): Promise<{ ontology: string; ontologyRelease: string; owner: string; items: CatalogResourceEntry[] }> {
+  ): Promise<{ ontology: string; ontologyRelease: string; owner: string; items: CatalogResourceEntry[]; cursor?: string }> {
     const input = listResourcesSchema.parse(raw);
     const catalog = await this.buildCatalog(access, model, client);
     const kindFilter = input.kinds?.length ? new Set<FoundryRidType>(input.kinds) : null;
     const queryLower = input.query?.trim().toLowerCase() ?? null;
 
-    const items = [...catalog.values()]
+    const history = await this.history(access, model, { page: { ...input, query: queryLower || undefined } }, input.limit + 1, catalog, client);
+    const sorted = [...catalog.values(), ...history]
+      .filter(entry => !input.cursor || entry.rid > input.cursor)
       .filter(entry => !kindFilter || kindFilter.has(entry.kind))
       .filter(entry => !queryLower
         || entry.name.toLowerCase().includes(queryLower)
         || entry.rid.toLowerCase().includes(queryLower)
         || entry.kind.includes(queryLower))
-      .sort((a, b) => a.rid.localeCompare(b.rid))
-      .slice(0, input.limit);
+      .sort((a, b) => a.rid < b.rid ? -1 : a.rid > b.rid ? 1 : 0);
+    const items = sorted.slice(0, input.limit);
 
     return {
       ontology: model.document.id,
       ontologyRelease: model.release,
       owner: access.principal.owner,
       items,
+      ...(sorted.length > items.length ? { cursor: items[items.length - 1]!.rid } : {}),
     };
   }
 
@@ -771,16 +794,16 @@ export class ResourceCatalog {
     const input = resourceLineageSchema.parse(raw);
     const parsed = requireMdnRid(input.rid);
     const catalog = await this.buildCatalog(access, model, client);
+    const load = (entries: CatalogResourceEntry[]) => {
+      for (const entry of entries) catalog.set(entry.rid, entry);
+    };
+    if (!catalog.has(parsed.rid)) load(await this.history(access, model, { rids: [parsed.rid] }, 1, catalog, client));
     const root = catalog.get(parsed.rid);
-    if (!root) {
-      throw new NotFound(`Resource not found in active catalog: ${parsed.rid}`);
-    }
+    if (!root) throw new NotFound(`Resource not found in active catalog: ${parsed.rid}`);
 
-    // Build adjacency: upstream = dependencies (A depends_on B), downstream = dependents (B -> A)
     const dependents = new Map<string, Set<string>>();
     for (const entry of catalog.values()) {
       for (const dep of entry.dependencies) {
-        if (!catalog.has(dep)) continue;
         const set = dependents.get(dep) ?? new Set<string>();
         set.add(entry.rid);
         dependents.set(dep, set);
@@ -788,50 +811,56 @@ export class ResourceCatalog {
     }
 
     const visited = new Set<string>([root.rid]);
-    const edgeKeys = new Set<string>();
     const edges: ResourceLineageEdge[] = [];
-
-    const addEdge = (from: string, to: string) => {
-      const key = `${from}->${to}`;
-      if (!edgeKeys.has(key)) {
-        edgeKeys.add(key);
-        edges.push({ from, to, relation: 'depends_on' });
-      }
-    };
-
-    const walk = (mode: 'upstream' | 'downstream') => {
-      const queue: { rid: string; depth: number }[] = [{ rid: root.rid, depth: 0 }];
-      const seen = new Set<string>([root.rid]);
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        if (current.depth >= input.maxDepth) continue;
-        if (mode === 'upstream') {
-          const entry = catalog.get(current.rid);
-          for (const dep of entry?.dependencies ?? []) {
-            if (!catalog.has(dep)) continue;
-            addEdge(current.rid, dep);
-            visited.add(dep);
-            if (!seen.has(dep)) {
-              seen.add(dep);
-              queue.push({ rid: dep, depth: current.depth + 1 });
-            }
+    const edgeKeys = new Set<string>();
+    let truncated = false;
+    const walk = async (upstream: boolean) => {
+      let frontier = [root.rid];
+      const seen = new Set(frontier);
+      for (let depth = 0; depth < input.maxDepth && frontier.length; depth++) {
+        const frontierSet = new Set(frontier);
+        const next = new Set<string>();
+        const connect = (from: string, to: string) => {
+          const neighbor = upstream ? to : from;
+          if (!catalog.has(neighbor)) return;
+          if (!visited.has(neighbor) && visited.size >= input.maxNodes) {
+            truncated = true;
+            return;
+          }
+          visited.add(neighbor);
+          if (!seen.has(neighbor)) next.add(neighbor);
+          const key = from + '->' + to;
+          if (!edgeKeys.has(key)) {
+            edges.push({ from, to, relation: 'depends_on' });
+            edgeKeys.add(key);
+          }
+        };
+        if (upstream) {
+          const refs = frontier.flatMap(rid => catalog.get(rid)!.dependencies);
+          const missing = [...new Set(refs.filter(rid => !catalog.has(rid)))];
+          if (missing.length) load(await this.history(access, model, { rids: missing }, input.maxNodes - visited.size + 1, catalog, client));
+          for (const rid of frontier) {
+            for (const dep of catalog.get(rid)!.dependencies) connect(rid, dep);
           }
         } else {
-          for (const dependent of dependents.get(current.rid) ?? []) {
-            if (!catalog.has(dependent)) continue;
-            addEdge(dependent, current.rid);
-            visited.add(dependent);
-            if (!seen.has(dependent)) {
-              seen.add(dependent);
-              queue.push({ rid: dependent, depth: current.depth + 1 });
+          for (const rid of frontier) {
+            for (const dependent of dependents.get(rid) ?? []) connect(dependent, rid);
+          }
+          const rows = await this.history(access, model, { dependOn: frontier }, input.maxNodes + 1, catalog, client);
+          load(rows);
+          for (const row of rows) {
+            for (const dep of row.dependencies) {
+              if (frontierSet.has(dep)) connect(row.rid, dep);
             }
           }
         }
+        frontier = [...next];
+        for (const rid of frontier) seen.add(rid);
       }
     };
 
-    if (input.direction === 'upstream' || input.direction === 'both') walk('upstream');
-    if (input.direction === 'downstream' || input.direction === 'both') walk('downstream');
+    if (input.direction !== 'downstream') await walk(true);
+    if (input.direction !== 'upstream') await walk(false);
 
     const nodes = [...visited]
       .map(rid => catalog.get(rid)!)
@@ -842,6 +871,7 @@ export class ResourceCatalog {
       root,
       direction: input.direction,
       maxDepth: input.maxDepth,
+      truncated,
       nodes,
       edges,
     };

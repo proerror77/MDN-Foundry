@@ -14,6 +14,8 @@ import {
   agentsAgentRid,
   agentsEvalDatasetRid,
   foundryActionRid,
+  foundryCandidateBundleRid,
+  foundrySolutionInstallationRid,
   foundryAgentProfileRid,
   foundryDataConnectionRid,
   foundryDataSourceRid,
@@ -291,7 +293,7 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
     datasource: 'ShipmentFeed',
     config: { path: csvPath, delimiter: ',', hasHeader: true, encoding: 'utf8' },
   });
-  const pipeline = await alice.registerPipeline<{ id: string; name: string; version: string }>({
+  const pipeline = await alice.registerPipeline<{ id: string; name: string; version: string; definitionDigest: string }>({
     name: 'ingest-shipments',
     version: '1.0.0',
     targetDatasource: 'ShipmentFeed',
@@ -409,4 +411,81 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
   });
   assert.equal(propLineage.root.rid, propRid);
   assert.ok(propLineage.nodes.some(n => n.rid === objRid));
+  // An installation and its bound bundle must remain reachable after both drop out of the newest 50.
+  const first = await alice.createCandidateBundle<{ bundleDigest: string }>({
+    name: 'original-customer-bundle', ontologyRelease: model.release,
+    pipelines: { shipments: { pipelineId: pipeline.id, version: '1.0.0', definitionDigest: pipeline.definitionDigest } },
+  });
+  const originalInstall = randomUUID();
+  await f.db.query(`INSERT INTO ${f.db.schema}.solution_installations
+    (id,owner,customer_id,ontology,solution_id,solution_version,package_digest,overlay_digest,
+     solution_config_digest,ontology_release,bundle_digest,state,installed_by)
+    SELECT CASE WHEN i=0 THEN $1::uuid ELSE gen_random_uuid() END,$2,'test-' || i, $3,'crm','1.0.0','p','o',
+      'c',$4,$5,'installed',$2 FROM generate_series(0,51) i`,
+    [originalInstall, alicePrincipal.owner, doc.id, model.release, first.bundleDigest]);
+  for (let i = 0; i < 51; i++) {
+    await alice.createCandidateBundle({name: 'candidate-' + i, ontologyRelease: model.release,
+      solutionConfigDigest: i.toString(16).padStart(64, '0')});
+  }
+  const installationRid = foundrySolutionInstallationRid(originalInstall);
+  const bundleRid = foundryCandidateBundleRid(first.bundleDigest);
+  const history = await alice.resourceLineage<{ nodes: {rid: string}[]; truncated: boolean }>({
+    rid: installationRid, direction: 'upstream',
+  });
+  assert.equal(history.truncated, false);
+  assert.ok([bundleRid, pipeRid, connRid].every(rid => history.nodes.some(node => node.rid === rid)));
+  const consumers = await alice.resourceLineage<{nodes: {rid: string}[]; truncated: boolean}>({
+    rid: bundleRid, direction: 'downstream', maxNodes: 3,
+  });
+  assert.equal(consumers.nodes.length, 3);
+  assert.equal(consumers.truncated, true);
+  const matches = await alice.listResources<{rid: string}>({query: ' Original-Customer-Bundle '});
+  assert.deepEqual(matches.items.map(item => item.rid), [bundleRid]);
+  const page1 = await alice.listResources<{rid: string}>({kinds: ['candidate-bundle'], limit: 26});
+  assert.ok(page1.cursor);
+  const page2 = await alice.listResources<{rid: string}>({kinds: ['candidate-bundle'], limit: 26, cursor: page1.cursor});
+  assert.equal(page2.cursor, undefined);
+  assert.equal(new Set([...page1.items, ...page2.items].map(item => item.rid)).size, 52);
+  const child = await alice.createCandidateBundle<{ bundleDigest: string }>({
+    name: 'derived-customer-bundle', baseBundleDigest: first.bundleDigest, ontologyRelease: model.release,
+    solutionConfigDigest: 'b'.repeat(64),
+  });
+  const dependents = await alice.resourceLineage<{ nodes: { rid: string }[] }>({ rid: bundleRid, direction: 'downstream' });
+  assert.ok(dependents.nodes.some(node => node.rid === foundryCandidateBundleRid(child.bundleDigest)));
+  assert.ok(dependents.nodes.some(node => node.rid === installationRid));
+  const pipelineDependents = await alice.resourceLineage<{ nodes: { rid: string }[] }>({ rid: pipeRid, direction: 'downstream' });
+  assert.ok(pipelineDependents.nodes.some(node => node.rid === bundleRid));
+  await assert.rejects(bob.resourceLineage({rid: installationRid}), /not found/i);
+
+  // Both users can inspect organization bundles. Only the source reader sees the pipeline and its connection.
+  await alice.createOrganization({ id: 'catalog-sharing', displayName: 'Catalog Sharing',
+    members: [{ memberOwner: bobPrincipal.owner, role: 'viewer' }] });
+  const aliceOrg = alice.withOrganization('catalog-sharing'), bobOrg = bob.withOrganization('catalog-sharing');
+  await setGrants(f.db, bobPrincipal.owner, [
+    ...businessGrants(model).filter(grant => grant.permission !== 'read_source'), { resource: doc.id, permission: 'view_definition' },
+  ]);
+  const orgConnection = await aliceOrg.registerDataConnection<{ id: string }>({
+    name: 'org-feed', kind: 'file_csv', datasource: 'ShipmentFeed', config: { path: csvPath },
+  });
+  const orgPipe = await aliceOrg.registerPipeline<{id: string; version: string; definitionDigest: string}>({
+    name: 'org-pipe', version: '1.0.0', targetDatasource: 'ShipmentFeed',
+    definition: { primaryInput: 'raw', inputs: [{ alias: 'raw', connectionName: 'org-feed' }], steps: [] },
+  });
+  const orgBundle = await aliceOrg.createCandidateBundle<{ bundleDigest: string }>({
+    name: 'shared-bundle', ontologyRelease: model.release,
+    pipelines: { shipments: { pipelineId: orgPipe.id, version: orgPipe.version, definitionDigest: orgPipe.definitionDigest } },
+  });
+  const orgRid = foundryCandidateBundleRid(orgBundle.bundleDigest);
+  const orgPipeRid = foundryPipelineRid(orgPipe.id), orgConnRid = foundryDataConnectionRid(orgConnection.id);
+  const visible = await aliceOrg.resourceLineage<{nodes: {rid:string}[]}>({ rid: orgRid, direction: 'upstream' });
+  assert.ok([orgPipeRid,orgConnRid].every(rid => visible.nodes.some(node => node.rid === rid)));
+  const restricted = await bobOrg.listResources<{rid: string; dependencies: string[]}>();
+  assert.ok(restricted.items.some(node => node.rid === orgRid));
+  assert.ok(restricted.items.every(node => ![orgPipeRid, orgConnRid].includes(node.rid)
+    && node.dependencies.every(rid => rid !== orgPipeRid && rid !== orgConnRid)));
+  const trace = await bobOrg.resourceLineage<{root: {dependencies:string[]};nodes: {rid:string}[]}>({ rid: orgRid });
+  assert.ok(!trace.root.dependencies.includes(orgPipeRid));
+  assert.ok(trace.nodes.every(node => node.rid !== orgPipeRid && node.rid !== orgConnRid));
+  await assert.rejects(bobOrg.resourceLineage({rid: orgPipeRid}), /not found/i);
+
 });

@@ -364,7 +364,7 @@ export class DeliveryArtifactRetention {
       //    not referenced by open/recent quarantined rows, recent execution_trace, or any kept descendant build.
       const { rows: buildRows } = await this.db.query<{ id: string }>(
         `WITH RECURSIVE ranked AS (
-           SELECT id, parent_build_id, owner,
+           SELECT id, parent_build_id, owner, index_tx_ids,
              ROW_NUMBER() OVER (PARTITION BY owner, ontology, pipeline_id ORDER BY started_at DESC, id DESC) AS rn,
              coalesce(finished_at, started_at) AS completed_at
            FROM ${s}.pipeline_builds
@@ -375,6 +375,10 @@ export class DeliveryArtifactRetention {
            FROM ranked r
            WHERE r.rn <= $2
              OR r.completed_at >= $3
+             OR EXISTS (
+               SELECT 1 FROM ${s}.index_transactions i
+               WHERE i.id = ANY(r.index_tx_ids) AND i.input ? 'replacement' AND i.state IN ('pending','failed')
+             )
              OR EXISTS (
                SELECT 1 FROM ${s}.quarantined_rows q
                WHERE (q.build_id = r.id OR q.replayed_build_id = r.id)

@@ -3,13 +3,15 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openInstallation } from '../packages/runtime/open-installation.js';
 import type { Installation } from '../packages/runtime/installation.js';
+import { configuredDataConnectionOptions } from '../packages/runtime/data-connections.js';
+import { loadCustomerSolution, SolutionInstaller } from '../packages/runtime/solution-packages.js';
 import { Database } from '../packages/runtime/database.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { Metadata, type ProjectionTransform } from '../packages/runtime/metadata.js';
 
-export async function manageInstallation(installation: Installation, [command, argument]: string[]) {
+export async function manageInstallation(installation: Installation, [command, argument, ...remaining]: string[]) {
   if (command === 'check' || command === 'export') {
     const { model } = installation;
     if (command === 'export') {
@@ -18,7 +20,7 @@ export async function manageInstallation(installation: Installation, [command, a
         version: model.document.version, digest: model.digest, document: model.document }) + '\n');
     } else console.log(JSON.stringify({ id: model.document.id, version: model.document.version, digest: model.digest,
       objects: model.objects.size, interfaces: model.interfaces.size, links: model.links.size, actions: model.actions.size, functions: model.functions.size }));
-  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate', 'prune-projections'].includes(command ?? '')) {
+  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate', 'prune-projections', 'reconcile-solution-install'].includes(command ?? '')) {
     const opened = openInstallation(installation);
     const { db } = opened;
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL;
@@ -44,6 +46,23 @@ export async function manageInstallation(installation: Installation, [command, a
       } else if (command === 'grant-business') {
         if (!argument) throw new Error('Provide the verified owner');
         await setGrants(adminOrPrimary, argument, businessGrants(model, db.sandboxEnabled));
+      } else if (command === 'reconcile-solution-install') {
+        const [packagePath, overlayPath, expectedRelease] = remaining;
+        if (!argument || !packagePath || !overlayPath || !expectedRelease) {
+          throw new Error('Provide the verified owner, absolute Solution package and overlay paths, and expected live release digest');
+        }
+        const options = configuredDataConnectionOptions();
+        if (!options) throw new Error('Configure the Solution data connection input and snapshot directories');
+        const { pkg, overlay, resolved } = await loadCustomerSolution(packagePath, overlayPath);
+        await db.withOwner(argument, async () => {
+          const principal = await Access.load(db, { owner: argument, scopes: ['ontology:read','ontology:write'] });
+          const actor = resolved.organizationId ? principal.forOrganization(resolved.organizationId) : principal;
+          const publisherAccess = await Access.load(adminOrPrimary, publisher);
+          const result = await new SolutionInstaller(db, { dataConnections: options }).reconcileLegacyInstall(
+            actor, metadata, installation.assemble(db), publisherAccess, pkg, overlay, expectedRelease,
+          );
+          console.log(JSON.stringify({ installationId: result.installation.id, release: result.model.release }));
+        });
       } else if (command === 'prune-projections') {
         const access = await Access.load(db, publisher);
         console.log(JSON.stringify(await metadata.pruneRetiredProjections(access, model.document.id)));

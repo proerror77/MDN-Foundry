@@ -1,3 +1,4 @@
+import { catalogHistoryIndexes } from './resource-catalog.js';
 import { initializeResourceReservations } from './resource-reservations.js';
 import {initializeObservationInterests} from './observation-interests.js';
 import { developmentSandboxEnabled } from '../core/sandbox-mode.js';
@@ -1020,6 +1021,8 @@ export class Database {
     await initializeCandidateBundles(this);
     await initializeComputeRegistry(this);
     await initializeSolutionPackages(this);
+    await this.query(catalogHistoryIndexes.map(index =>
+      `CREATE INDEX IF NOT EXISTS ${index.name} ON ${s}.${index.table} ${index.definition}`).join(';'));
     await initializeComponentPackages(this);
     await initializeSchemaMigrations(this);
     await initializeInboundListeners(this);

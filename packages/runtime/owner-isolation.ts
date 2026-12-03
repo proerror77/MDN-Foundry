@@ -21,7 +21,7 @@ const protectedTables = [
   'inbound_deliveries', 'inbound_stream_batches', 'time_series_points',
   'data_connections', 'input_snapshots',
   'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
-  'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations',
+  'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations', 'solution_install_jobs',
   'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;

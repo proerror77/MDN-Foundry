@@ -8,6 +8,8 @@ import { ontologyName, type OntologyDocument } from '../ontology/schema.js';
 import { Access } from './access.js';
 import {
   CandidateBundles,
+  mergeBundlePolicies,
+  requireBundleEvaluation,
   policyRequirementInputSchema,
   type CandidateBundleRecord,
   type RequiredPolicySpec,
@@ -79,6 +81,7 @@ export const solutionViewSpecSchema = z.strictObject({
   objectType: ontologyName,
   action: ontologyName.optional(),
   columns: z.array(ontologyName).max(32).optional(),
+  where: z.record(ontologyName, z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
 });
 
 export const solutionPackageInputSchema = z.strictObject({
@@ -172,6 +175,9 @@ export interface SolutionInstallationRecord {
   details: {
     parameters: Record<string, string | number | boolean>;
     connectionNames: string[];
+    baseInstallationId?: string;
+    requiredPolicies?: RequiredPolicySpec[];
+    stagedConnectionBaselines?: Record<string, string>;
     stagedConnections?: z.output<typeof registerDataConnectionSchema>[];
     pipelines: Record<string, { pipelineId: string; version: string; definitionDigest: string }>;
     views: z.output<typeof solutionViewSpecSchema>[];
@@ -310,7 +316,7 @@ export function packageSolution(raw: unknown): SolutionPackage {
     if (view.action && !model.actions.has(view.action)) {
       throw new InvalidInput(`View "${view.id}" references unknown Action "${view.action}"`);
     }
-    for (const col of view.columns ?? []) {
+    for (const col of [...(view.columns ?? []), ...Object.keys(view.where ?? {})]) {
       if (!ot.properties[col]) {
         throw new InvalidInput(`View "${view.id}" references unknown property "${view.objectType}.${col}"`);
       }
@@ -565,6 +571,42 @@ export async function loadCustomerSolution(packagePath: string, overlayPath: str
   return { pkg, overlay, resolved };
 }
 
+export const solutionInstallJobsDdl = (s: string) => `
+  DO $jobs$
+  DECLARE permission record;
+  BEGIN
+    IF to_regclass('${s}.solution_install_jobs') IS NOT NULL THEN RETURN; END IF;
+    CREATE TABLE ${s}.solution_install_jobs (
+      owner text NOT NULL, ontology text NOT NULL, config_digest text NOT NULL,
+      customer_id text NOT NULL, solution_id text NOT NULL, package_digest text NOT NULL, overlay_digest text NOT NULL,
+      attempt uuid NOT NULL, state text NOT NULL CHECK (state IN ('pending','failed','installed')),
+      installation_id uuid REFERENCES ${s}.solution_installations(id), updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (owner,ontology,config_digest)
+    );
+    -- Existing installations may already have tenant RLS and a separate runtime database role.
+    IF (SELECT relrowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
+      CREATE POLICY eigos_owner_isolation ON ${s}.solution_install_jobs AS RESTRICTIVE
+        USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
+      CREATE POLICY eigos_owner_isolation_write ON ${s}.solution_install_jobs AS RESTRICTIVE FOR UPDATE
+        USING (${s}.rls_can_write_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
+      CREATE POLICY eigos_owner_isolation_delete ON ${s}.solution_install_jobs AS RESTRICTIVE FOR DELETE
+        USING (${s}.rls_can_write_scope(owner));
+      CREATE POLICY eigos_owner_isolation_access ON ${s}.solution_install_jobs USING (true) WITH CHECK (true);
+      ALTER TABLE ${s}.solution_install_jobs ENABLE ROW LEVEL SECURITY;
+      IF (SELECT relforcerowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
+        ALTER TABLE ${s}.solution_install_jobs FORCE ROW LEVEL SECURITY;
+      END IF;
+    END IF;
+    FOR permission IN
+      SELECT a.privilege_type, a.grantee FROM pg_class c, aclexplode(c.relacl) a
+      WHERE c.oid='${s}.solution_installations'::regclass AND a.grantee<>c.relowner
+        AND a.privilege_type IN ('SELECT','INSERT','UPDATE')
+    LOOP
+      EXECUTE format('GRANT %s ON TABLE ${s}.solution_install_jobs TO %s', permission.privilege_type,
+        CASE WHEN permission.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(permission.grantee)) END);
+    END LOOP;
+  END $jobs$`;
+
 export async function initializeSolutionPackages(db: Database): Promise<void> {
   const s = db.schema;
   await db.query(`
@@ -586,6 +628,8 @@ export async function initializeSolutionPackages(db: Database): Promise<void> {
       installed_by text NOT NULL,
       installed_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS solution_installation_id uuid;
+    ${solutionInstallJobsDdl(s)};
     CREATE INDEX IF NOT EXISTS solution_installations_lookup
       ON ${s}.solution_installations (owner, customer_id, solution_id, sequence DESC);
   `);
@@ -624,355 +668,302 @@ export class SolutionInstaller {
 
   constructor(private readonly db: Database, options: SolutionInstallerOptions) {
     const pipelineOpts: PipelinesOptions = options.pipelines ?? options.dataConnections;
-    this.connections = new DataConnections(db, {
-      allowedInputRoots: options.dataConnections.allowedInputRoots,
-      secrets: options.dataConnections.secrets,
-    });
+    this.connections = new DataConnections(db, options.dataConnections);
     this.pipelines = new Pipelines(db, pipelineOpts);
     this.bundles = new CandidateBundles(db, pipelineOpts);
   }
 
-  /**
-   * Installs a parameterized `SolutionPackage` into a fresh customer environment (isolated PostgreSQL
-   * schema or isolated Organization scope), publishing the customer's resolved Ontology, registering D1
-   * connections & pipelines, configuring D2 bundle activation policies, creating the baseline Candidate Bundle,
-   * and recording an immutable `solution_installations` receipt.
-   */
-  async install(
-    access: Access,
-    metadata: Metadata,
-    bindings: Bindings,
-    publisher: Access,
-    rawPkg: unknown,
-    rawOverlay: unknown,
-  ): Promise<{
-    installation: SolutionInstallationRecord;
-    model: PublishedOntology;
-    connections: DataConnectionRecord[];
-    pipelines: Record<string, PipelineDefinitionRecord>;
-    bundle: CandidateBundleRecord;
-    resolved: ResolvedCustomerSolution;
-  }> {
-    const resolved = resolveSolutionForCustomer(rawPkg, rawOverlay);
+  private resolve(access: Access, metadata: Metadata, pkg: unknown, overlay: unknown) {
+    const resolved = resolveSolutionForCustomer(pkg, overlay);
+    access.requireWriteScope(access.principal.owner);
     if (resolved.resolvedDocument.id !== metadata.ontologyId) {
       throw new Conflict(`Solution Ontology "${resolved.resolvedDocument.id}" does not match Metadata target "${metadata.ontologyId}"`);
     }
-    const scopeOwner = access.principal.owner;
-    access.requireWriteScope(scopeOwner);
-    if (resolved.organizationId && scopeOwner !== `org:${resolved.organizationId}`) {
-      throw new Conflict(`Overlay targets organization "${resolved.organizationId}" but Access scope is "${scopeOwner}"`);
+    if (resolved.organizationId && access.principal.owner !== `org:${resolved.organizationId}`) {
+      throw new Conflict(`Overlay targets organization "${resolved.organizationId}" but Access scope is "${access.principal.owner}"`);
     }
+    return resolved;
+  }
 
-    // Fail closed if this Ontology ID is already published in this schema: a single schema-global
-    // Ontology cannot be independently owned by multiple customer organizations. Use an isolated
-    // database schema per customer or supply a unique `overlay.ontologyId`.
-    const alreadyActive = await this.db.query<{ release: string }>(
-      `SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`,
-      [resolved.resolvedDocument.id],
+  private async current(access: Access, resolved: ResolvedCustomerSolution, tx: Sql) {
+    const { rows } = await this.db.query(
+      `SELECT * FROM ${this.db.schema}.solution_installations
+       WHERE owner=$1 AND ontology=$2 AND customer_id=$3 AND solution_id=$4 AND state='installed'
+       ORDER BY sequence DESC LIMIT 1 FOR UPDATE`,
+      [access.principal.owner, resolved.resolvedDocument.id, resolved.customerId, resolved.solutionId], tx,
     );
-    if (alreadyActive.rows.length > 0) {
-      throw new Conflict(
-        `Ontology "${resolved.resolvedDocument.id}" is already published in this schema; use an isolated database schema per customer or supply a unique overlay.ontologyId`,
-      );
+    return rows[0] && mapInstallationRow(rows[0]);
+  }
+
+  private async readReceipt(access: Access, metadata: Metadata, bindings: Bindings, resolved: ResolvedCustomerSolution,
+    installation: SolutionInstallationRecord, tx: Sql) {
+    const model = await metadata.get(installation.ontologyRelease, tx);
+    metadata.checkBindings(model, bindings);
+    if (!installation.bundleDigest) throw new Conflict('Installation has no baseline candidate bundle');
+    const bundle = await this.bundles.get(access, model, installation.bundleDigest, tx);
+    const connections: DataConnectionRecord[] = [];
+    for (const name of installation.details.connectionNames) connections.push(await this.connections.get(access, model, name, tx));
+    const pipelines: Record<string, PipelineDefinitionRecord> = {};
+    for (const [alias, ref] of Object.entries(installation.details.pipelines)) {
+      pipelines[alias] = await this.pipelines.get(access, model, ref.pipelineId, tx);
     }
+    return { installation, model, connections, pipelines, bundle, resolved };
+  }
 
-    // Initial install publishes the customer's resolved Ontology release
-    const model = await metadata.publish(resolved.resolvedDocument, bindings, publisher);
-
-    // Refresh grants/visibility on the newly published Ontology before registering D1/D2 resources
-    await access.refresh();
-    await publisher.refresh();
-
-    const registeredConnections: DataConnectionRecord[] = [];
-    for (const connSpec of resolved.dataConnections) {
-      registeredConnections.push(await this.connections.register(access, model, connSpec));
+  private async stage(access: Access, model: PublishedOntology, resolved: ResolvedCustomerSolution,
+    tx: Sql, previous?: SolutionInstallationRecord) {
+    const connections: DataConnectionRecord[] = [];
+    const stagedConnections: z.output<typeof registerDataConnectionSchema>[] = [];
+    const stagedConnectionBaselines: Record<string, string> = {};
+    for (const spec of resolved.dataConnections) {
+      const present = previous && (await this.db.query(
+        `SELECT 1 FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3`,
+        [access.principal.owner, model.document.id, spec.name], tx,
+      )).rowCount;
+      if (present) {
+        const current = await this.connections.get(access, model, spec.name, tx);
+        const baseline = existingConnectionConfigDigest(current);
+        if (baseline !== connectionConfigDigest(spec)) {
+          stagedConnections.push(spec);
+          stagedConnectionBaselines[spec.name] = baseline;
+        }
+        connections.push(current);
+      } else {
+        connections.push(await this.connections.register(access, model, spec, tx));
+      }
     }
-
-    const registeredPipelines: Record<string, PipelineDefinitionRecord> = {};
-    const bundlePipelineRefs: Record<string, { pipelineId: string; version: string; definitionDigest: string }> = {};
-    for (const pipeSpec of resolved.pipelines) {
-      const rec = await this.pipelines.register(access, model, {
-        name: pipeSpec.name,
-        version: pipeSpec.version,
-        targetDatasource: pipeSpec.targetDatasource,
-        definition: pipeSpec.definition,
-      });
-      registeredPipelines[pipeSpec.alias] = rec;
-      bundlePipelineRefs[pipeSpec.alias] = {
-        pipelineId: rec.id,
-        version: rec.version,
-        definitionDigest: rec.definitionDigest,
-      };
+    const pipelines: Record<string, PipelineDefinitionRecord> = {};
+    const refs: SolutionInstallationRecord['details']['pipelines'] = {};
+    for (const { alias, ...spec } of resolved.pipelines) {
+      const rec = await this.pipelines.register(access, model, spec, tx);
+      pipelines[alias] = rec;
+      refs[alias] = { pipelineId: rec.id, version: rec.version, definitionDigest: rec.definitionDigest };
     }
-
-    // Configure D2 required activation policies (for subsequent upgrades!)
-    if (resolved.requiredPolicies.length > 0) {
-      await this.bundles.setPolicy(publisher, model, {
-        requiredPolicies: serializePolicyInputs(resolved.requiredPolicies),
-      });
-    }
-
     const bundle = await this.bundles.create(access, model, {
       name: `${resolved.solutionId}@${resolved.solutionVersion}-${resolved.customerId}`,
-      ontologyRelease: model.release,
-      pipelines: bundlePipelineRefs,
-      solutionConfigDigest: resolved.solutionConfigDigest,
-    });
-
-    const id = randomUUID();
+      ...(previous?.bundleDigest ? { baseBundleDigest: previous.bundleDigest } : {}),
+      ontologyRelease: model.release, pipelines: refs, solutionConfigDigest: resolved.solutionConfigDigest,
+    }, tx);
     const details: SolutionInstallationRecord['details'] = {
-      parameters: resolved.resolvedParameters,
-      connectionNames: registeredConnections.map(c => c.name),
-      pipelines: bundlePipelineRefs,
-      views: resolved.views,
+      parameters: resolved.resolvedParameters, connectionNames: connections.map(c => c.name),
+      ...(stagedConnections.length ? { stagedConnections, stagedConnectionBaselines } : {}),
+      ...(previous ? { baseInstallationId: previous.id, requiredPolicies: resolved.requiredPolicies } : {}),
+      pipelines: refs, views: resolved.views,
     };
-
-    const row = await this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `INSERT INTO ${this.db.schema}.solution_installations
-          (id, owner, customer_id, ontology, solution_id, solution_version, package_digest, overlay_digest,
-           solution_config_digest, ontology_release, bundle_digest, state, details, installed_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'installed',$12,$13)
-         RETURNING *`,
-        [
-          id,
-          scopeOwner,
-          resolved.customerId,
-          model.document.id,
-          resolved.solutionId,
-          resolved.solutionVersion,
-          resolved.packageDigest,
-          resolved.overlayDigest,
-          resolved.solutionConfigDigest,
-          model.release,
-          bundle.bundleDigest,
-          JSON.stringify(details),
-          access.actorOwner,
-        ],
-      );
-      return res.rows[0]!;
-    });
-
-    return {
-      installation: mapInstallationRow(row),
-      model,
-      connections: registeredConnections,
-      pipelines: registeredPipelines,
-      bundle,
-      resolved,
-    };
+    const { rows } = await this.db.query(
+      `INSERT INTO ${this.db.schema}.solution_installations
+        (id, owner, customer_id, ontology, solution_id, solution_version, package_digest, overlay_digest,
+         solution_config_digest, ontology_release, bundle_digest, state, details, installed_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+      [randomUUID(), access.principal.owner, resolved.customerId, model.document.id, resolved.solutionId, resolved.solutionVersion,
+        resolved.packageDigest, resolved.overlayDigest, resolved.solutionConfigDigest, model.release, bundle.bundleDigest,
+        previous ? 'upgrade_prepared' : 'installed', JSON.stringify(details), access.actorOwner], tx,
+    );
+    return { installation: mapInstallationRow(rows[0]!), model, connections, pipelines, bundle, resolved };
   }
 
-  /**
-   * Prepares an upgrade of a customer installation to a newer `SolutionPackage` version WITHOUT
-   * activating it yet: prepares the candidate Ontology release, registers updated D1 pipelines,
-   * monotonically updates D2 policies, creates a D2 Candidate Bundle chained to the prior installed
-   * bundle (`baseBundleDigest`), and records an `'upgrade_prepared'` installation receipt.
-   * Callers run D2 evaluations against the returned `bundle.bundleDigest`, then call `activateUpgrade()`.
-   */
-  async prepareUpgrade(
-    access: Access,
-    metadata: Metadata,
-    bindings: Bindings,
-    publisher: Access,
-    rawPkg: unknown,
-    rawOverlay: unknown,
-  ): Promise<{
-    installation: SolutionInstallationRecord;
-    preparedModel: PublishedOntology;
-    connections: DataConnectionRecord[];
-    pipelines: Record<string, PipelineDefinitionRecord>;
-    bundle: CandidateBundleRecord;
-    resolved: ResolvedCustomerSolution;
-  }> {
-    const resolved = resolveSolutionForCustomer(rawPkg, rawOverlay);
-    if (resolved.resolvedDocument.id !== metadata.ontologyId) {
-      throw new Conflict(`Solution Ontology "${resolved.resolvedDocument.id}" does not match Metadata target "${metadata.ontologyId}"`);
-    }
-    const scopeOwner = access.principal.owner;
-    access.requireWriteScope(scopeOwner);
-    if (resolved.organizationId && scopeOwner !== `org:${resolved.organizationId}`) {
-      throw new Conflict(`Overlay targets organization "${resolved.organizationId}" but Access scope is "${scopeOwner}"`);
-    }
-
-    // Locate latest active installation for this customer + solution
-    const previous = await this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.solution_installations
-         WHERE owner=$1 AND customer_id=$2 AND solution_id=$3 AND state='installed'
-         ORDER BY sequence DESC LIMIT 1`,
-        [scopeOwner, resolved.customerId, resolved.solutionId],
-      );
-      return res.rows[0] ? mapInstallationRow(res.rows[0]) : undefined;
-    });
-    if (!previous) {
-      throw new NotFound(`No active installation found for customer "${resolved.customerId}" and solution "${resolved.solutionId}"`);
-    }
-
-    const preparedModel = await metadata.prepare(resolved.resolvedDocument, bindings, publisher);
-
-    // Stage mutated connection configs rather than overwriting live connections before activation.
-    // Brand-new connection names are registered immediately; unchanged existing connections are reused.
-    const existingConnections = new Map(
-      (await this.connections.list(access, preparedModel)).map(c => [c.name, c]),
+  private async applyPolicy(publisher: Access, model: PublishedOntology, requested: RequiredPolicySpec[], tx: Sql) {
+    if (!requested.length) return;
+    publisher.require(model.document.id, 'manage_definition', model.document.id);
+    // The upsert locks both a new policy and one concurrently edited through setPolicy.
+    await this.db.query(
+      `INSERT INTO ${this.db.schema}.bundle_evaluation_policy AS existing (ontology, required_policies, updated_by)
+       VALUES ($1,'[]',$2) ON CONFLICT (ontology) DO UPDATE SET ontology=existing.ontology`,
+      [model.document.id, publisher.actorOwner], tx,
     );
-    const registeredConnections: DataConnectionRecord[] = [];
-    const stagedConnections: z.output<typeof registerDataConnectionSchema>[] = [];
-    for (const connSpec of resolved.dataConnections) {
-      const existing = existingConnections.get(connSpec.name);
-      if (!existing) {
-        registeredConnections.push(await this.connections.register(access, preparedModel, connSpec));
-      } else if (existingConnectionConfigDigest(existing) === connectionConfigDigest(connSpec)) {
-        registeredConnections.push(existing);
-      } else {
-        stagedConnections.push(connSpec);
-        registeredConnections.push(existing);
-      }
-    }
-
-    const registeredPipelines: Record<string, PipelineDefinitionRecord> = {};
-    const bundlePipelineRefs: Record<string, { pipelineId: string; version: string; definitionDigest: string }> = {};
-    for (const pipeSpec of resolved.pipelines) {
-      const rec = await this.pipelines.register(access, preparedModel, {
-        name: pipeSpec.name,
-        version: pipeSpec.version,
-        targetDatasource: pipeSpec.targetDatasource,
-        definition: pipeSpec.definition,
-      });
-      registeredPipelines[pipeSpec.alias] = rec;
-      bundlePipelineRefs[pipeSpec.alias] = {
-        pipelineId: rec.id,
-        version: rec.version,
-        definitionDigest: rec.definitionDigest,
-      };
-    }
-
-    if (resolved.requiredPolicies.length > 0) {
-      await this.bundles.setPolicy(publisher, preparedModel, {
-        requiredPolicies: serializePolicyInputs(resolved.requiredPolicies),
-      });
-    }
-
-    const bundle = await this.bundles.create(access, preparedModel, {
-      name: `${resolved.solutionId}@${resolved.solutionVersion}-${resolved.customerId}`,
-      ...(previous.bundleDigest ? { baseBundleDigest: previous.bundleDigest } : {}),
-      ontologyRelease: preparedModel.release,
-      pipelines: bundlePipelineRefs,
-      solutionConfigDigest: resolved.solutionConfigDigest,
-    });
-
-    const id = randomUUID();
-    const details: SolutionInstallationRecord['details'] = {
-      parameters: resolved.resolvedParameters,
-      connectionNames: resolved.dataConnections.map(c => c.name),
-      ...(stagedConnections.length > 0 ? { stagedConnections } : {}),
-      pipelines: bundlePipelineRefs,
-      views: resolved.views,
-    };
-
-    const row = await this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `INSERT INTO ${this.db.schema}.solution_installations
-          (id, owner, customer_id, ontology, solution_id, solution_version, package_digest, overlay_digest,
-           solution_config_digest, ontology_release, bundle_digest, state, details, installed_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'upgrade_prepared',$12,$13)
-         RETURNING *`,
-        [
-          id,
-          scopeOwner,
-          resolved.customerId,
-          preparedModel.document.id,
-          resolved.solutionId,
-          resolved.solutionVersion,
-          resolved.packageDigest,
-          resolved.overlayDigest,
-          resolved.solutionConfigDigest,
-          preparedModel.release,
-          bundle.bundleDigest,
-          JSON.stringify(details),
-          access.actorOwner,
-        ],
-      );
-      return res.rows[0]!;
-    });
-
-    return {
-      installation: mapInstallationRow(row),
-      preparedModel,
-      connections: registeredConnections,
-      pipelines: registeredPipelines,
-      bundle,
-      resolved,
-    };
+    const current = await this.bundles.getPolicy(publisher, model, tx);
+    await this.bundles.setPolicy(publisher, model, { requiredPolicies: serializePolicyInputs(mergeBundlePolicies(current, requested)) }, tx);
   }
 
-  /**
-   * Activates a prepared solution upgrade through Foundry's synchronous `Metadata.activate()` gate
-   * (enforcing D2 `requireBundleEvaluation`), then transitions the prior installation to `'superseded'`
-   * and the new installation to `'installed'`.
-   */
-  async activateUpgrade(
-    access: Access,
-    metadata: Metadata,
-    bindings: Bindings,
-    publisher: Access,
-    installationId: string,
-  ): Promise<{ installation: SolutionInstallationRecord; model: PublishedOntology }> {
-    const scopeOwner = access.principal.owner;
-    access.requireWriteScope(scopeOwner);
+  install(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown) {
+    return this.runInstall(access, metadata, bindings, publisher, pkg, overlay);
+  }
 
-    const pending = await this.getInstallation(access, installationId);
-    if (pending.state !== 'upgrade_prepared') {
-      throw new Conflict(`Installation ${installationId} is in state "${pending.state}", expected "upgrade_prepared"`);
-    }
-    if (pending.ontology !== metadata.ontologyId) {
-      throw new Conflict(`Installation Ontology "${pending.ontology}" does not match Metadata target "${metadata.ontologyId}"`);
-    }
-    if (pending.bundleDigest) {
-      const preparedModel = await metadata.get(pending.ontologyRelease);
-      const bundle = await this.bundles.get(access, preparedModel, pending.bundleDigest);
-      if (bundle.state === 'superseded') {
-        throw new Conflict(`Prepared upgrade bundle ${pending.bundleDigest.slice(0, 12)} has been superseded`);
+  /** Trusted deployment operator recovery for a legacy publication that never received a Solution receipt. */
+  reconcileLegacyInstall(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access,
+    pkg: unknown, overlay: unknown, expectedRelease: string) {
+    if (!digestHexSchema.safeParse(expectedRelease).success) throw new InvalidInput('Provide the exact legacy release digest');
+    return this.runInstall(access, metadata, bindings, publisher, pkg, overlay, expectedRelease);
+  }
+
+  private async assertLegacyOwner(access: Access, ontology: string, tx: Sql) {
+    // Scope-local absence is insufficient: a receiptless publication may belong to another customer.
+    const tables = ['solution_installations', 'data_connections', 'pipeline_definitions', 'candidate_bundles'];
+    for (const table of tables) {
+      const relation = `${this.db.schema}.${table}`;
+      const { rows: [guard] } = await this.db.query(
+        `SELECT row_security_active($1::regclass) AS restricted, EXISTS (
+           SELECT 1 FROM ${relation} WHERE ontology=$2 AND ($3 OR owner<>$4)
+         ) AS occupied`, [relation, ontology, table === 'solution_installations', access.principal.owner], tx,
+      );
+      if (guard?.restricted || guard?.occupied) {
+        throw new Conflict('Legacy recovery requires an unrestricted catalog and an unclaimed publication');
       }
     }
+  }
 
-    // Synchronous D2 activation gate runs atomically inside Metadata.activate(), bound to this exact bundleDigest!
-    const model = await metadata.activate(
-      pending.ontologyRelease,
-      bindings,
-      publisher,
-      undefined,
-      pending.bundleDigest ? { expectedBundleDigest: pending.bundleDigest } : undefined,
-    );
-
-    // Apply any staged connection updates ONLY after activation succeeded
-    for (const stagedConn of pending.details.stagedConnections ?? []) {
-      await this.connections.register(access, model, stagedConn);
-    }
-
-    const updated = await this.db.withOwner(access.actorOwner, () =>
-      this.db.transaction(async tx => {
+  private async runInstall(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access,
+    pkg: unknown, overlay: unknown, expectedLegacyRelease?: string) {
+    const resolved = this.resolve(access, metadata, pkg, overlay);
+    await access.refresh();
+    await publisher.refresh();
+    access.require(metadata.ontologyId, 'edit_definition', metadata.ontologyId);
+    publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+    const key = [access.principal.owner, metadata.ontologyId, resolved.solutionConfigDigest];
+    const attempt = randomUUID();
+    return this.db.withOwner(access.actorOwner, async () => {
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.solution_install_jobs(owner,ontology,config_digest,customer_id,solution_id,package_digest,overlay_digest,attempt,state)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending')
+         ON CONFLICT (owner,ontology,config_digest) DO UPDATE SET state='pending',attempt=excluded.attempt,updated_at=now()
+         WHERE solution_install_jobs.state<>'installed'`,
+        [...key, resolved.customerId, resolved.solutionId, resolved.packageDigest, resolved.overlayDigest, attempt],
+      );
+      try {
+        return await metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+          await access.refresh(tx);
+          const previous = await this.current(access, resolved, tx);
+          const active = (await this.db.query<{ release: string }>(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`, [metadata.ontologyId], tx)).rows[0];
+          const orphan = active && !previous && expectedLegacyRelease === active.release;
+          if (expectedLegacyRelease && active?.release !== expectedLegacyRelease) throw new Conflict('Legacy release changed');
+          if (!orphan && active && (previous?.solutionConfigDigest !== resolved.solutionConfigDigest || previous.ontologyRelease !== active.release)) {
+            throw new Conflict(`Ontology "${metadata.ontologyId}" is already published in this schema; verify its installation receipt or use an isolated schema or distinct overlay.ontologyId`);
+          }
+          if (orphan) await asCatalog(() => this.assertLegacyOwner(access, metadata.ontologyId, tx));
+          let result;
+          if (previous && active) {
+            result = await this.readReceipt(access, metadata, bindings, resolved, previous, tx);
+          } else {
+            const model = orphan
+              ? await metadata.get(active.release, tx)
+              : await asCatalog(() => metadata.prepare(resolved.resolvedDocument, bindings, publisher, undefined, undefined, undefined, tx));
+            if (orphan) {
+              if (model.digest !== resolved.resolvedOntologyDigest) throw new Conflict('Legacy definition does not match the resolved Solution');
+              metadata.checkBindings(model, bindings);
+              for (const spec of resolved.dataConnections) {
+                const exists = await this.db.query(
+                  `SELECT 1 FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3 FOR UPDATE`,
+                  [access.principal.owner, model.document.id, spec.name], tx,
+                );
+                if (!exists.rowCount) continue;
+                const prior = await this.connections.get(access, model, spec.name, tx);
+                if (existingConnectionConfigDigest(prior) !== connectionConfigDigest(spec)) {
+                  throw new Conflict(`Legacy connection "${spec.name}" differs from the requested overlay`);
+                }
+              }
+            }
+            result = await this.stage(access, model, resolved, tx);
+            await asCatalog(async () => {
+              await metadata.activate(model.release, bindings, publisher, tx);
+              await this.applyPolicy(publisher, model, resolved.requiredPolicies, tx);
+            });
+          }
+          await this.db.query(
+            `UPDATE ${this.db.schema}.solution_install_jobs SET state='installed',installation_id=$4,updated_at=now()
+             WHERE owner=$1 AND ontology=$2 AND config_digest=$3`, [...key, result.installation.id], tx,
+          );
+          return result;
+        });
+      } catch (error) {
         await this.db.query(
-          `UPDATE ${this.db.schema}.solution_installations
-           SET state='superseded'
-           WHERE owner=$1 AND customer_id=$2 AND solution_id=$3 AND state='installed' AND id <> $4`,
-          [scopeOwner, pending.customerId, pending.solutionId, pending.id],
-          tx,
+          `UPDATE ${this.db.schema}.solution_install_jobs SET state='failed',updated_at=now()
+           WHERE owner=$1 AND ontology=$2 AND config_digest=$3 AND attempt=$4 AND state='pending'`, [...key, attempt],
         );
-        const res = await this.db.query<Record<string, unknown>>(
-          `UPDATE ${this.db.schema}.solution_installations
-           SET state='installed'
-           WHERE id=$1 AND owner=$2 AND state='upgrade_prepared'
-           RETURNING *`,
-          [pending.id, scopeOwner],
-          tx,
-        );
-        if (!res.rows[0]) throw new Conflict('Prepared upgrade state changed concurrently');
-        return mapInstallationRow(res.rows[0]);
-      }),
-    );
+        throw error;
+      }
+    });
+  }
 
-    return { installation: updated, model };
+  async prepareUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown) {
+    const resolved = this.resolve(access, metadata, pkg, overlay);
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      await access.refresh(tx);
+      access.require(metadata.ontologyId, 'edit_definition', metadata.ontologyId);
+      const previous = await this.current(access, resolved, tx);
+      if (!previous) throw new NotFound(`No active installation found for customer "${resolved.customerId}" and solution "${resolved.solutionId}"`);
+      const active = await metadata.active(metadata.ontologyId, tx);
+      if (active.release !== previous.ontologyRelease) throw new Conflict('Live Ontology no longer matches the installed Solution release');
+      const { rows } = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.solution_installations
+         WHERE owner=$1 AND ontology=$2 AND solution_config_digest=$3 AND state='upgrade_prepared' AND details->>'baseInstallationId'=$4
+         ORDER BY sequence DESC LIMIT 1`, [access.principal.owner, metadata.ontologyId, resolved.solutionConfigDigest, previous.id], tx,
+      );
+      let result;
+      if (rows[0]) {
+        result = await this.readReceipt(access, metadata, bindings, resolved, mapInstallationRow(rows[0]), tx);
+        if (result.bundle.state === 'superseded') throw new Conflict('Prepared Solution bundle has been superseded');
+      } else {
+        const model = await asCatalog(() => metadata.prepare(resolved.resolvedDocument, bindings, publisher, undefined, undefined, undefined, tx));
+        const staged = await this.stage(access, model, resolved, tx, previous);
+        result = staged;
+        await asCatalog(() => this.db.query(
+          `UPDATE ${this.db.schema}.releases SET solution_installation_id=$2 WHERE digest=$1`,
+          [model.release, staged.installation.id], tx,
+        ));
+      }
+      const { model: preparedModel, ...rest } = result;
+      return { ...rest, preparedModel };
+    }, true));
+  }
+
+  async activateUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, installationId: string) {
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      await access.refresh(tx);
+      access.requireWriteScope(access.principal.owner);
+      const pending = await this.getInstallation(access, installationId, tx);
+      if (pending.ontology !== metadata.ontologyId) throw new Conflict('Installation Ontology does not match the publication target');
+      const live = await metadata.active(metadata.ontologyId, tx);
+      await publisher.refresh(tx);
+      publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+      if (pending.state === 'installed' && live.release === pending.ontologyRelease) {
+        metadata.checkBindings(live, bindings);
+        return { installation: pending, model: live };
+      }
+      if (pending.state !== 'upgrade_prepared' || !pending.bundleDigest) throw new Conflict('Installation is not a prepared Solution upgrade');
+      const model = await metadata.get(pending.ontologyRelease, tx);
+      const bundle = await this.bundles.get(access, model, pending.bundleDigest, tx);
+      if (bundle.state === 'superseded') throw new Conflict('Prepared Solution bundle has been superseded');
+      const { rows: [base] } = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.solution_installations WHERE owner=$1 AND ontology=$2 AND customer_id=$3 AND solution_id=$4 AND state='installed'
+         ORDER BY sequence DESC LIMIT 1 FOR UPDATE`, [pending.owner, pending.ontology, pending.customerId, pending.solutionId], tx,
+      );
+      if (!base || (pending.details.baseInstallationId && base.id !== pending.details.baseInstallationId)
+        || bundle.baseBundleDigest !== base.bundle_digest
+        || (base.ontology_release !== live.release && live.release !== pending.ontologyRelease)) {
+        throw new Conflict('Prepared upgrade no longer matches the current installation');
+      }
+      for (const spec of pending.details.stagedConnections ?? []) {
+        const baseline = pending.details.stagedConnectionBaselines?.[spec.name];
+        if (baseline) {
+          await this.db.query(
+            `SELECT 1 FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3 FOR UPDATE`,
+            [pending.owner, pending.ontology, spec.name], tx,
+          );
+          const current = await this.connections.get(access, model, spec.name, tx);
+          if (existingConnectionConfigDigest(current) !== baseline) throw new Conflict(`Connection "${spec.name}" changed after preparation`);
+        }
+        await this.connections.register(access, model, spec, tx);
+      }
+      await asCatalog(async () => {
+        await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
+        if (live.release === pending.ontologyRelease) {
+          // Pre-atomicity versions could publish the release and crash before updating the installation.
+          // Recheck its exact bundle even though Metadata.activate will return early.
+          await requireBundleEvaluation(this.db, tx, model, bundle.manifest.projectionFingerprint, bundle.bundleDigest);
+        }
+        await metadata.activate(model.release, bindings, publisher, tx, {
+          solutionInstallationId: pending.id,
+          expectedBundleDigest: bundle.bundleDigest,
+        });
+      });
+      await this.db.query(`UPDATE ${this.db.schema}.solution_installations SET state='superseded' WHERE id=$1 AND owner=$2`, [base.id, pending.owner], tx);
+      const { rows: [row] } = await this.db.query(
+        `UPDATE ${this.db.schema}.solution_installations SET state='installed' WHERE id=$1 AND owner=$2 AND state='upgrade_prepared' RETURNING *`,
+        [pending.id, pending.owner], tx,
+      );
+      if (!row) throw new Conflict('Prepared installation changed concurrently');
+      return { installation: mapInstallationRow(row), model };
+    }));
   }
 
   async getInstallation(access: Access, installationId: string, client?: Sql): Promise<SolutionInstallationRecord> {
@@ -986,6 +977,19 @@ export class SolutionInstaller {
   ): Promise<SolutionInstallationRecord[]> {
     return listSolutionInstallations(this.db, access, filter, client);
   }
+}
+
+export async function listSolutionInstallJobs(db: Database, access: Access, ontology: string,
+  filter: { customerId?: string; solutionId?: string } = {}) {
+  access.requireReadScope(access.principal.owner);
+  access.require(ontology, 'view_definition', ontology);
+  return db.withOwner(access.actorOwner, async () => (await db.query(
+    `SELECT ontology,customer_id AS "customerId",solution_id AS "solutionId",package_digest AS "packageDigest",
+       overlay_digest AS "overlayDigest",config_digest AS "solutionConfigDigest",state,installation_id AS "installationId",updated_at AS "updatedAt"
+     FROM ${db.schema}.solution_install_jobs WHERE owner=$1 AND ontology=$2 AND ($3::text IS NULL OR customer_id=$3)
+       AND ($4::text IS NULL OR solution_id=$4) ORDER BY updated_at DESC,config_digest`,
+    [access.principal.owner, ontology, filter.customerId ?? null, filter.solutionId ?? null],
+  )).rows);
 }
 
 export async function getSolutionInstallation(
