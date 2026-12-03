@@ -20,7 +20,7 @@ import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { SolutionInstaller, packageSolution } from '../packages/runtime/solution-packages.js';
-import { installedSolutionViews } from '../packages/runtime/solution-views.js';
+import { installedSolutionViews, objectSyncStatus } from '../packages/runtime/solution-views.js';
 import { fixture } from './platform-fixture.js';
 
 function crmSolution() {
@@ -65,7 +65,8 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
     { resource: resource(doc.id, 'datasource', 'LeadFeed'), permission: 'ingest_source' as const },
     ...(['edit_definition','manage_definition'] as const).map(permission => ({resource: doc.id, permission}))];
   await setGrants(f.db, operator.owner, operatorGrants);
-  for (const person of [seller,viewer]) await setGrants(f.db, person.owner, businessGrants(model).filter(grant => grant.permission !== 'read_source'));
+  await setGrants(f.db, seller.owner, businessGrants(model));
+  await setGrants(f.db, viewer.owner, businessGrants(model).filter(grant => grant.permission !== 'read_source'));
   const admin = await Access.load(f.db, operator);
   const orgs = new Organizations(f.db);
   await orgs.create(admin, {id:customer, displayName:customer, members: [
@@ -99,6 +100,9 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
   assert.ok(limited.items[0]!.views.some(view => view.kind === 'metric'));
   assert.ok(limited.items[0]!.views.every(view => !view.action && view.kind !== 'action_form'));
   assert.equal('details' in limited.items[0]!, false);
+  const waiting = await objectSyncStatus(f.db, reader.forOrganization(customer), installed.model,
+    {installationId:installed.installation.id, objectType:'Lead'});
+  assert.deepEqual(waiting, {state:'waiting', capturedAt:observedAt, visibleAsOf:null});
   await t.test('member opens installed queue, submits action, sees receipt and refreshed count', {
     skip: !process.env.WORKBENCH_CHROME && 'Set WORKBENCH_CHROME to run the real browser',
   }, async t => {
