@@ -19,6 +19,11 @@ export const indexingInputSchema = indexingStreamInputSchema.extend({
   offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   mode: z.enum(['batch','stream']),
 });
+// Only Pipelines may enqueue a reference to the transformed rows staged in its build transaction.
+const replacementSchema = z.strictObject({ buildId: z.uuid(), fingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
+const storedInputSchema = indexingInputSchema.extend({ replacement: replacementSchema.optional() });
+type StoredInput = z.output<typeof storedInputSchema>;
+
 export type IndexingInput = z.input<typeof indexingInputSchema>;
 export type IndexingStreamInput = z.input<typeof indexingStreamInputSchema>;
 
@@ -27,6 +32,8 @@ export async function initializeIndexing(db: Database) {
     owner text NOT NULL, ontology text NOT NULL, source text NOT NULL, stream text NOT NULL,
     applied_offset bigint NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY(owner,ontology,source,stream));
+    ALTER TABLE ${db.schema}.index_streams ADD COLUMN IF NOT EXISTS replacement_at timestamptz;
+    ALTER TABLE ${db.schema}.index_streams ADD COLUMN IF NOT EXISTS replacement_digest text;
     CREATE TABLE IF NOT EXISTS ${db.schema}.index_transactions (
       id uuid PRIMARY KEY, owner text NOT NULL, ontology text NOT NULL, release text NOT NULL REFERENCES ${db.schema}.releases(digest),
       source text NOT NULL, stream text NOT NULL, offset_value bigint NOT NULL, mode text NOT NULL,
@@ -108,7 +115,7 @@ export class Indexing {
     access: Access,
     model: PublishedOntology,
     raw: unknown,
-    options: { client?: Sql; provenance?: string } = {},
+    options: { client?: Sql; provenance?: string; replacement?: z.output<typeof replacementSchema> } = {},
   ) {
     const base = indexingStreamInputSchema.parse(raw);
     if (JSON.stringify(base).length > 2_000_000) throw new Conflict('Source transaction exceeds the payload limit');
@@ -136,7 +143,8 @@ export class Indexing {
       const highest = Math.max(Number(streamRow.applied_offset), Number(maxRow?.max_offset ?? 0));
       const offset = highest + 1;
       if (!Number.isSafeInteger(offset)) throw new Conflict('Stream offset exceeds safe integer range');
-      const input: z.output<typeof indexingInputSchema> = { ...base, offset };
+      const input: StoredInput = options.replacement
+        ? { ...base, offset, replacement: replacementSchema.parse(options.replacement) } : { ...base, offset };
       mapRows(model, input);
       const id = randomUUID();
       const fingerprint = digest({ input, release: model.release });
@@ -167,7 +175,7 @@ export class Indexing {
       await access.refresh(client);
       const row=(await this.db.query(`SELECT * FROM ${this.db.schema}.index_transactions WHERE id=$1 AND owner=$2 FOR UPDATE`,[id,access.principal.owner],client)).rows[0];
       if (!row || row.state !== 'failed') throw new Conflict('Only failed index transactions can retry');
-      const input=indexingInputSchema.parse(row.input);
+      const input=storedInputSchema.parse(row.input);
       authorize(access,model,input.source); mapRows(model,input);
       if ((await this.metadata.active(model.document.id,client,true)).release !== model.release) throw new Conflict('Indexing publication changed');
       // Original input/digest remain immutable; a retry is only allowed for its pinned publication.
@@ -191,6 +199,59 @@ export class Indexing {
       await this.db.query("SELECT pg_notify('eigos_indexing','ready')",[],client);
     });
     return this.inspect(access,model,id);
+  }
+  private async applyReplacement(
+    graph: Objects, input: StoredInput, replacement: z.output<typeof replacementSchema>, indexTx: string,
+  ): Promise<void> {
+    const { db, model, owner, client } = graph;
+    const scope = [owner, model.document.id, input.source];
+    const build = (await db.query<{ emitted_rows: string }>(
+      `SELECT b.emitted_rows FROM ${db.schema}.pipeline_builds b
+       JOIN ${db.schema}.pipeline_definitions p ON p.id=b.pipeline_id
+       WHERE b.owner=$1 AND b.ontology=$2 AND p.target_datasource=$3 AND b.id=$4 AND b.release=$5
+         AND b.state='succeeded' AND b.mode='full' AND b.quarantined_rows=0 AND $6::uuid=ANY(b.index_tx_ids)`,
+      [...scope, replacement.buildId, model.release, indexTx], client,
+    )).rows[0];
+    if (!build) throw new Conflict('Authoritative pipeline output is unavailable');
+
+    const objectType = model.sources.get(input.source)!.objectType;
+    const batchSize = 1000;
+    let emitted = 0;
+    let cursor: string | null = null;
+    for (;;) {
+      const { rows }: { rows: { id: string; index_payload: Record<string, unknown> }[] } = await db.query(
+        `SELECT id,index_payload FROM ${db.schema}.pipeline_row_outcomes
+         WHERE build_id=$1 AND owner=$2 AND index_payload IS NOT NULL AND ($3::uuid IS NULL OR id>$3)
+         ORDER BY id LIMIT $4`, [replacement.buildId, owner, cursor, batchSize], client,
+      );
+      if (!rows.length) break;
+      const payloads = rows.map(row => row.index_payload);
+      await graph.ingestBatch(mapRows(model, { ...input, rows: payloads }), input.source, input.observedAt);
+      emitted += rows.length;
+      cursor = rows[rows.length - 1]!.id;
+    }
+    if (emitted !== Number(build.emitted_rows)) throw new Conflict('Staged row count differs from the build receipt');
+
+    let lastId: string | null = null;
+    for (;;) {
+      const { rows }: { rows: { id: string }[] } = await db.query(
+        `SELECT s.id FROM ${db.schema}.source_values s
+         WHERE s.projection=$1 AND s.owner=$2 AND s.type=$3 AND s.source=$4 AND s.properties IS NOT NULL
+           AND ($5::text IS NULL OR s.id>$5) AND s.observed_at <= $6
+           AND NOT EXISTS (SELECT 1 FROM ${db.schema}.pipeline_row_outcomes r
+             WHERE r.build_id=$7 AND r.owner=s.owner AND r.object_type=s.type AND r.object_id=s.id AND r.outcome IN ('emitted','merged'))
+         ORDER BY s.id LIMIT $8`,
+        [model.projection, owner, objectType, input.source, lastId, input.observedAt, replacement.buildId, batchSize], client,
+      );
+      if (!rows.length) break;
+      await graph.ingestBatch(rows.map(({ id }) => ({ ref: { type: objectType, id }, properties: null })), input.source, input.observedAt);
+      lastId = rows[rows.length - 1]!.id;
+    }
+    await db.query(
+      `UPDATE ${db.schema}.index_streams SET replacement_at=$5,replacement_digest=$6
+       WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,
+      [...scope, input.stream, input.observedAt, replacement.fingerprint], client,
+    );
   }
   async runOne(): Promise<boolean> {
     return profileDatabase(profile => this.applyOne(profile));
@@ -220,12 +281,27 @@ export class Indexing {
           : { owner: String(row.owner), scopes: row.scopes };
         const access=await Access.load(this.db,principalInput,client,[String(row.ontology)]);
         access.requireWriteScope(String(row.owner));
-        const input=indexingInputSchema.parse(row.input); authorize(access,model,input.source);
+        const input=storedInputSchema.parse(row.input); authorize(access,model,input.source);
         const graph=new Objects(this.db,model,access,client,{requestId:String(row.id),executor:{kind:'indexer',id:'eigos-indexer'}});
+        // Replacement enumerates all current source-owned keys while ordinary object writes take the shared lock.
+        if (input.replacement) this.db.requireExclusive(client, 'authoritative datasource replacement');
         await graph.lockWrites();
+        const latest = (await this.db.query<{ replacement_at: Date; replacement_digest: string }>(
+          `SELECT replacement_at,replacement_digest FROM ${this.db.schema}.index_streams
+           WHERE owner=$1 AND ontology=$2 AND source=$3 AND replacement_at IS NOT NULL
+           ORDER BY replacement_at DESC LIMIT 1`, [graph.owner, model.document.id, input.source], client,
+        )).rows[0];
+        const observed = Date.parse(input.observedAt), watermark = latest?.replacement_at.getTime() ?? -Infinity;
+        if (latest && observed === watermark && input.replacement && latest.replacement_digest !== input.replacement.fingerprint)
+          throw new Conflict('One snapshot observation time contains different datasource outputs');
         // Objects resolves source values with user edits and journals changes in this transaction.
-        const batch=mapRows(model,input); objects=batch.length;
-        await graph.ingestBatch(batch,input.source,input.observedAt);
+        if (observed > watermark) {
+          if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
+          else {
+            const batch=mapRows(model,input); objects=batch.length;
+            await graph.ingestBatch(batch,input.source,input.observedAt);
+          }
+        }
         await access.refresh(client,[String(row.ontology)]);
         await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
         await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,applied_at=now() WHERE id=$1`,[row.id],client);

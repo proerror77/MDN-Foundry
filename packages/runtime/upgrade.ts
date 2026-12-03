@@ -277,6 +277,21 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       );
     },
   },
+  {
+    id: 'pipeline-full-snapshot-reconciliation',
+    phase: 'expand',
+    description: 'Store complete-input receipts, staged pipeline output, and datasource replacement watermarks',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'input_snapshots', column: 'complete_input', definition: 'boolean' }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_row_outcomes', column: 'index_payload', definition: 'jsonb' }, opts);
+      await ensureColumnOnline(db, { table: 'index_streams', column: 'replacement_at', definition: 'timestamptz' }, opts);
+      await ensureColumnOnline(db, { table: 'index_streams', column: 'replacement_digest', definition: 'text' }, opts);
+      await createIndexConcurrently(db, {
+        name: 'pipeline_replacement_page', table: 'pipeline_row_outcomes', definition: '(build_id,id) WHERE index_payload IS NOT NULL',
+      }, opts);
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {

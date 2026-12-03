@@ -754,3 +754,102 @@ test('D1 PR-2 & PR-3: Organizations (org:<id>) pipeline execution, Indexing.runO
     assert.equal(q.rows[0]!.cnt, 0, `Outsider should see 0 rows in ${tbl}`);
   }
 });
+
+test('authoritative full builds retract only the datasource contribution and preserve prior state on incomplete input', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-authoritative-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'input.csv');
+  const opts = { allowedInputRoots: [dir], snapshotStorageRoot: join(dir, 'snapshots') };
+  const snapshots = new InputSnapshots(f.db, opts);
+  const pipelines = new Pipelines(f.db, opts);
+  const index = new Indexing(f.db);
+  const graph = new Objects(f.db, f.model, f.access);
+  await setGrants(f.db, 'platform-owner', [
+    ...businessGrants(f.model), { resource: f.model.document.id, permission: 'edit_definition' },
+    { resource: resource(f.model.document.id, 'datasource', 'TestInventory'), permission: 'ingest_source' },
+  ]);
+  await f.access.refresh();
+  writeFileSync(path, 'id,name\n');
+  await new DataConnections(f.db, opts).register(f.access, f.model, {
+    name: 'inventory', datasource: 'TestInventory', kind: 'file_csv', config: { path },
+  });
+  async function register(name: string, authoritative: boolean) {
+    return pipelines.register(f.access, f.model, {
+      name, version: '1.0.0', targetDatasource: 'TestInventory', definition: {
+        ...(authoritative ? { fullSyncBehavior: 'replace_datasource' } : {}),
+        primaryInput: 'raw', inputs: [{ alias: 'raw', connectionName: 'inventory' }],
+        expectations: [{ name: 'key', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' }],
+      },
+    });
+  }
+  const replace = await register('replace', true), legacy = await register('legacy', false);
+  const time = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+  async function capture(body: string, second: number, partial = false) {
+    writeFileSync(path, 'id,name\n' + body);
+    return snapshots.capture(f.access, f.model, {
+      connectionName: 'inventory', observedAt: time(second), ...(partial ? { watermarkFrom: 'previous' } : {}),
+    });
+  }
+  const build = (snap: {id: string; observedAt: string}, pipeline = replace, mode = 'full') =>
+    pipelines.run(f.access, f.model, { pipelineId: pipeline.id, inputSnapshots: { raw: snap.id }, mode, observedAt: snap.observedAt });
+  const ids = async () => (await graph.query({ type: 'TestRecord', limit: 100 })).items.map(o => o.properties.id).sort();
+  const ref = (id: string) => ({ type: 'TestRecord', id });
+
+  // A pre-upgrade/upsert pipeline already owns this source's data. A different source contributes to C.
+  await build(await capture('A,Alpha\nB,Beta\nC,CRM\n', 1), legacy);
+  await build(await capture('A,Alpha v2\n', 2), legacy);
+  await drainIndexing(index);
+  assert.deepEqual(await ids(), ['A','B','C']);
+  await graph.ingestBatch([{ ref: ref('C'), properties: {id: 'C', name: 'Other source'} }], 'AnotherSource', time(0));
+  const a = await graph.read(ref('A'));
+  await graph.edit(ref('A'), a.revision, { name: 'User edit' });
+  const rejected = await build(await capture('A,Changed\n,Malformed\n', 3));
+  assert.equal(rejected.state, 'aborted');
+  assert.deepEqual(rejected.indexTxIds, []);
+  assert.ok(rejected.expectationReport.some(check => check.kind === 'complete_snapshot' && !check.passed));
+  const partial = await capture('A,Filtered\n', 4, true);
+  assert.equal((await build(partial)).state, 'aborted');
+  assert.equal((await build(partial, replace, 'incremental')).state, 'succeeded');
+  await drainIndexing(index);
+  assert.deepEqual(await ids(), ['A','B','C']);
+
+  const full = await capture('A,Latest\n', 6);
+  const stale = await capture('D,Delayed\n', 5);
+  await build(full);
+  await pipelines.run(f.access, f.model, {
+    pipelineId: replace.id, inputSnapshots: { raw: stale.id }, stream: 'delayed-snapshot',
+  });
+  await Promise.all([drainIndexing(index), drainIndexing(new Indexing(f.db))]);
+  assert.deepEqual(await ids(), ['A','C']);
+  assert.equal((await graph.read(ref('A'))).properties.name, 'User edit');
+  assert.equal((await graph.read(ref('C'))).properties.name, 'Other source');
+  await build(full);
+  await build(stale, replace, 'incremental');
+  await drainIndexing(index);
+  assert.deepEqual(await ids(), ['A','C']);
+  const empty = await capture('', 7);
+  const canceled = await build(empty);
+  await index.cancel(f.access, f.model, canceled.indexTxIds[0]!);
+  await drainIndexing(index);
+  assert.deepEqual(await ids(), ['A','C']);
+  await build(empty);
+  await drainIndexing(index);
+  assert.deepEqual(await ids(), ['C']);
+
+  // Simulate an interrupted staged build. The indexer may have processed rows before it detects
+  // the count mismatch; neither those writes nor the snapshot watermark may commit.
+  const repaired = await build(await capture('D,Delta\nE,Echo\n', 8));
+  const indexTxId = repaired.indexTxIds[0]!;
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_row_outcomes SET index_payload=NULL WHERE build_id=$1 AND object_id='E'`, [repaired.id]);
+  await drainIndexing(index);
+  assert.equal((await index.inspect(f.access, f.model, indexTxId)).state, 'failed');
+  assert.deepEqual(await ids(), ['C']);
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_row_outcomes SET index_payload=$2 WHERE build_id=$1 AND object_id='E'`,
+    [repaired.id, { id: 'E', name: 'Echo' }]);
+  await index.retry(f.access, f.model, indexTxId);
+  await drainIndexing(index);
+  assert.equal((await index.inspect(f.access, f.model, indexTxId)).state, 'applied');
+  assert.deepEqual(await ids(), ['C','D','E']);
+});

@@ -176,6 +176,7 @@ export interface InputSnapshotRecord {
   owner: string;
   ontology: string;
   snapshotDigest: string;
+  completeInput: boolean;
   schema: ProbedSchema;
   rowCount: number;
   watermarkFrom: string | null;
@@ -1354,6 +1355,7 @@ export async function initializeDataConnections(db: Database): Promise<void> {
       UNIQUE (connection_id, snapshot_digest, observed_at)
     );
     ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS capture_options jsonb NOT NULL DEFAULT '{}'::jsonb;
+    ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS complete_input boolean;
     CREATE INDEX IF NOT EXISTS input_snapshots_owner_lookup
       ON ${s}.input_snapshots (owner, ontology, connection_id, observed_at DESC);
   `);
@@ -1402,6 +1404,7 @@ function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, du
     owner: String(row.owner),
     ontology: String(row.ontology),
     snapshotDigest: String(row.snapshot_digest),
+    completeInput: row.complete_input === true,
     schema: probedSchemaSchema.parse(row.schema_json),
     rowCount: Number(row.row_count),
     watermarkFrom: row.watermark_from !== null && row.watermark_from !== undefined ? String(row.watermark_from) : null,
@@ -1843,8 +1846,8 @@ export class InputSnapshots {
     return this.db.withOwner(access.actorOwner, async () => {
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.input_snapshots
-          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by, complete_input)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
          ON CONFLICT (connection_id, snapshot_digest, observed_at) DO NOTHING
          RETURNING *`,
         [
@@ -1862,6 +1865,7 @@ export class InputSnapshots {
           JSON.stringify(captureOptions),
           JSON.stringify(effectiveClassification),
           access.actorOwner,
+          connection.syncMode === 'snapshot' && input.watermarkFrom === undefined && input.watermarkTo === undefined,
         ],
         client,
       );
