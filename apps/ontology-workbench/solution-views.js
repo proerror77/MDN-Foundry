@@ -19,9 +19,9 @@ export async function renderSolutionViews(container, ctx) {
     const receipt = element('div', { role: 'status' });
     container.replaceChildren(heading(installation.solution, installation.version, button('应用列表', home)),
       nav, receipt, content);
-    const authorizedActions = (view, object) => installation.views.filter(other =>
-      other.action && other.objectType === view.objectType &&
-      Object.entries(other.where ?? {}).every(([name, value]) => Object.hasOwn(object.properties, name) && object.properties[name] === value));
+    const matches = (object, view) => object.ref.type === view.objectType &&
+      Object.entries(view.where ?? {}).every(([name, value]) =>
+        Object.hasOwn(object.properties, name) && object.properties[name] === value);
     function actionForm(view, object, target, refresh) {
       const action = view.action;
       const initial = Object.fromEntries(object ? action.objectInputs.map(name => [name, object.ref]) : []);
@@ -57,21 +57,18 @@ export async function renderSolutionViews(container, ctx) {
       const results = element('div');
       const detail = element('div');
       let selection = 0;
-      const matches = (object, where) => Object.entries(where ?? {}).every(([name, value]) =>
-        Object.hasOwn(object.properties, name) && object.properties[name] === value);
       const actions = element('div');
       section.append(element('h2', {}, view.title), results, detail, actions);
       async function inspect(ref) {
         const generation = ++selection;
         const object = await service('read_object', { object: ref });
         if (!detail.isConnected || generation !== selection) return;
-        if (!matches(object, view.where)) { await refresh(); return; }
-        const related = installation.views.find(other => other.kind === 'detail' &&
-          other.objectType === view.objectType && Object.entries(other.where ?? {}).every(
-            ([name, value]) => Object.hasOwn(object.properties, name) && object.properties[name] === value));
+        if (!matches(object, view)) { await refresh(); return; }
+        const related = installation.views.find(other => other.kind === 'detail' && matches(object, other));
         const display = view.kind === 'list' || view.kind === 'approval_queue' ? (related ?? view) : view;
         const fields = display.columns.map(column => [column, stringify(object.properties[column])]);
-        const commands = authorizedActions(view, object);
+        const commands = installation.views.filter(other => other.action && matches(object, other) &&
+          !(other.id === view.id && ['action_form', 'approval_queue'].includes(view.kind)));
         detail.replaceChildren(surface(element('h3', {}, display.title + ' · ' + object.ref.id),
           table(['属性', '值'], fields),
           commands.map(candidate => button(candidate.title, () =>
