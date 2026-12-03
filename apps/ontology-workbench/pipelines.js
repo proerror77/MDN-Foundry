@@ -33,7 +33,7 @@ export async function renderPipelines(container, ctx) {
 
   const buildActions = build => {
     const buttons = [];
-    const failed = build.visibility?.failedTransactionIds ?? [];
+    const failed = build.visibility?.retryableTransactionIds ?? [];
     for (const id of failed) {
       buttons.push(button(failed.length === 1 ? '重试索引' : '重试索引 ' + id.slice(0, 8), () => retryFailedIndex(id)));
     }
