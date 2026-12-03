@@ -1,3 +1,4 @@
+import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { solutionInstallJobsDdl } from './solution-packages.js';
 import { Ontology } from '../ontology/model.js';
@@ -107,6 +108,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         { name: 'pipeline_sync_schedules_due', table: 'pipeline_sync_schedules', definition: '(enabled, next_run_at ASC)' },
         opts,
       );
+    },
+  },
+  {
+    id: 'resource-catalog-history-indexes',
+    phase: 'expand',
+    description: 'Index historical resource lookups, dependency references and catalog pages',
+    onlineSafe: true,
+    async apply(db, options) {
+      for (const index of catalogHistoryIndexes) await createIndexConcurrently(db, index, options);
     },
   },
   {

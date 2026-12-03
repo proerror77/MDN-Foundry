@@ -119,6 +119,17 @@ function collectRuleDependencies(
   return dedupeSorted(deps);
 }
 
+// Shared by fresh installs and the concurrent-index migration for existing installations.
+export const catalogHistoryIndexes = [
+  { table: 'candidate_bundles', name: 'candidate_bundles_catalog_page', definition: '(owner, ontology, bundle_digest COLLATE "C")' },
+  { table: 'candidate_bundles', name: 'candidate_bundles_base_lookup', definition: '(owner, ontology, base_bundle_digest)' },
+  { table: 'candidate_bundles', name: 'candidate_bundles_pipeline_dependencies', definition: "USING gin (jsonb_path_query_array(manifest, '$.pipelines.*.pipelineId'))" },
+  { table: 'candidate_bundles', name: 'candidate_bundles_artifact_dependencies', definition: "USING gin (jsonb_path_query_array(manifest, '$.externalArtifacts.*.rid'))" },
+  { table: 'solution_installations', name: 'solution_installations_catalog_page', definition: '(owner, ontology, id)' },
+  { table: 'solution_installations', name: 'solution_installations_bundle_lookup', definition: '(owner, ontology, bundle_digest)' },
+] as const;
+const uuidLocator = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
 type HistorySelection =
   | { page: z.output<typeof listResourcesSchema> }
   | { rids: string[] }
@@ -246,6 +257,11 @@ export class ResourceCatalog {
       )).rows;
 
       for (const row of pipeRows) {
+        try {
+          authorizeDatasourceAccess(access, model, row.target_datasource, false);
+        } catch {
+          continue;
+        }
         const rid = foundryPipelineRid(row.id);
         const deps: string[] = [ontRid];
         const def = row.definition ?? {};
@@ -656,46 +672,86 @@ export class ResourceCatalog {
   /** Fetch only the requested page, exact historical IDs, or immediate dependents.
    * The visible history of a customer may span many more releases than a discovery page. */
   private async history(
-    access: Access, model: PublishedOntology, selection: HistorySelection, limit: number, client?: Sql,
+    access: Access, model: PublishedOntology, selection: HistorySelection, limit: number, visible: ReadonlyMap<string, CatalogResourceEntry>, client?: Sql,
   ): Promise<CatalogResourceEntry[]> {
     const ontology = model.document.id;
     const owner = access.principal.owner;
     const prefix = `${MDN_RID_PREFIX}.foundry.${DEFAULT_RID_INSTANCE}.`;
     const params: unknown[] = [owner, ontology, prefix, foundryOntologyRid(ontology), limit];
-    let condition: string;
+    const bind = (value: unknown) => '$' + params.push(value);
+    const locators = (rids: string[], kind: FoundryRidType) => {
+      const head = prefix + kind + '.';
+      return rids.filter(rid => rid.startsWith(head)).map(rid => rid.slice(head.length));
+    };
+    let bundles = 'TRUE', installs = 'TRUE';
+    const installName = "solution_id || '@' || solution_version || ' (' || customer_id || ')'";
     if ('page' in selection) {
       const { cursor, query, kinds } = selection.page;
-      params.push(cursor ?? '', query?.toLowerCase() ?? '', kinds?.length ? kinds : null);
-      condition = `rid COLLATE "C" > $6 AND (strpos(lower(name), $7) > 0 OR strpos(lower(rid), $7) > 0)
-        AND ($8::text[] IS NULL OR kind = ANY($8))`;
+      const pageCondition = (kind: FoundryRidType, name: string, id: string) => {
+        if (kinds?.length && !kinds.includes(kind)) return 'FALSE';
+        const head = prefix + kind + '.';
+        const clauses = [];
+        if (cursor?.startsWith(head)) {
+          const key = cursor.slice(head.length);
+          clauses.push(id === 'id' && uuidLocator.test(key)
+            ? 'id > ' + bind(key) + '::uuid'
+            : id + '::text COLLATE "C" > ' + bind(key));
+        } else if (cursor && cursor >= head) return 'FALSE';
+        if (query) {
+          const pattern = bind(query);
+          clauses.push(`(strpos(lower(${name}), ${pattern}) > 0 OR strpos(lower(${bind(head)} || ${id}::text), ${pattern}) > 0)`);
+        }
+        return clauses.join(' AND ') || 'TRUE';
+      };
+      bundles = pageCondition('candidate-bundle', 'name', 'bundle_digest');
+      installs = pageCondition('solution-installation', installName, 'id');
     } else if ('rids' in selection) {
-      condition = 'rid = ANY($6::text[])';
-      params.push(selection.rids);
-    } else {
-      condition = 'dependencies && $6::text[]';
-      params.push(selection.dependOn);
+      const digests = locators(selection.rids, 'candidate-bundle');
+      const ids = locators(selection.rids, 'solution-installation').filter(id => uuidLocator.test(id));
+      if (!digests.length && !ids.length) return [];
+      bundles = digests.length ? `bundle_digest = ANY(${bind(digests)}::text[])` : 'FALSE';
+      installs = ids.length ? `id = ANY(${bind(ids)}::uuid[])` : 'FALSE';
+    } else if (!selection.dependOn.includes(foundryOntologyRid(ontology))) {
+      const parents = locators(selection.dependOn, 'candidate-bundle');
+      const pipelines = locators(selection.dependOn, 'pipeline');
+      const conditions = [];
+      if (parents.length) {
+        const digests = bind(parents);
+        conditions.push(`base_bundle_digest = ANY(${digests}::text[])`);
+        installs = `bundle_digest = ANY(${digests}::text[])`;
+      } else installs = 'FALSE';
+      if (pipelines.length) {
+        conditions.push(`jsonb_path_query_array(manifest, '$.pipelines.*.pipelineId') ?| ${bind(pipelines)}::text[]`);
+      }
+      conditions.push(`jsonb_path_query_array(manifest, '$.externalArtifacts.*.rid') ?| ${bind(selection.dependOn)}::text[]`);
+      bundles = '(' + conditions.join(' OR ') + ')';
     }
     const s = this.db.schema;
     const result = await this.db.withOwner(access.actorOwner, () => this.db.query<CatalogResourceEntry>(`
       WITH history AS (
-        SELECT $3 || 'candidate-bundle.' || bundle_digest AS rid, 'candidate-bundle' AS kind,
+        (SELECT $3 || 'candidate-bundle.' || bundle_digest AS rid, 'candidate-bundle' AS kind,
           name, ontology_release AS version, state AS status,
           array_remove(ARRAY[$4::text, $3 || 'candidate-bundle.' || base_bundle_digest], NULL)
             || ARRAY(SELECT $3 || 'pipeline.' || (value->>'pipelineId') FROM jsonb_each(manifest->'pipelines'))
             || ARRAY(SELECT value->>'rid' FROM jsonb_each(manifest->'externalArtifacts')) AS dependencies,
           jsonb_build_object('bundleDigest', bundle_digest, 'ontologyRelease', ontology_release) AS metadata
-        FROM ${s}.candidate_bundles WHERE owner=$1 AND ontology=$2
+        FROM ${s}.candidate_bundles WHERE owner=$1 AND ontology=$2 AND ${bundles}
+        ORDER BY bundle_digest COLLATE "C" LIMIT $5)
         UNION ALL
-        SELECT $3 || 'solution-installation.' || id::text, 'solution-installation',
-          solution_id || '@' || solution_version || ' (' || customer_id || ')', solution_version, state,
+        (SELECT $3 || 'solution-installation.' || id::text, 'solution-installation',
+          ${installName}, solution_version, state,
           array_remove(ARRAY[$4::text, $3 || 'candidate-bundle.' || bundle_digest], NULL),
           jsonb_build_object('installationId', id, 'customerId', customer_id,
             'solutionId', solution_id, 'bundleDigest', bundle_digest)
-        FROM ${s}.solution_installations WHERE owner=$1 AND ontology=$2
+        FROM ${s}.solution_installations WHERE owner=$1 AND ontology=$2 AND ${installs}
+        ORDER BY id LIMIT $5)
       )
-      SELECT * FROM history WHERE ${condition} ORDER BY rid COLLATE "C" LIMIT $5
+      SELECT * FROM history ORDER BY rid COLLATE "C" LIMIT $5
     `, params, client));
-    return result.rows.map(row => ({ ...row, ontology, owner, dependencies: dedupeSorted(row.dependencies) }));
+    // Historical manifests can reference a pipeline or endpoint whose current grants have changed.
+    const dataKinds = ['pipeline', 'data-connection', 'compute-endpoint'] as const;
+    return result.rows.map(row => ({ ...row, ontology, owner, dependencies: dedupeSorted(row.dependencies.filter(rid =>
+      visible.has(rid) || !dataKinds.some(kind => rid.startsWith(prefix + kind + '.')))) }));
   }
 
   async listResources(
@@ -709,7 +765,7 @@ export class ResourceCatalog {
     const kindFilter = input.kinds?.length ? new Set<FoundryRidType>(input.kinds) : null;
     const queryLower = input.query?.trim().toLowerCase() ?? null;
 
-    const history = await this.history(access, model, { page: input }, input.limit + 1, client);
+    const history = await this.history(access, model, { page: { ...input, query: queryLower || undefined } }, input.limit + 1, catalog, client);
     const sorted = [...catalog.values(), ...history]
       .filter(entry => !input.cursor || entry.rid > input.cursor)
       .filter(entry => !kindFilter || kindFilter.has(entry.kind))
@@ -741,7 +797,7 @@ export class ResourceCatalog {
     const load = (entries: CatalogResourceEntry[]) => {
       for (const entry of entries) catalog.set(entry.rid, entry);
     };
-    if (!catalog.has(parsed.rid)) load(await this.history(access, model, { rids: [parsed.rid] }, 1, client));
+    if (!catalog.has(parsed.rid)) load(await this.history(access, model, { rids: [parsed.rid] }, 1, catalog, client));
     const root = catalog.get(parsed.rid);
     if (!root) throw new NotFound(`Resource not found in active catalog: ${parsed.rid}`);
 
@@ -782,7 +838,7 @@ export class ResourceCatalog {
         if (upstream) {
           const refs = frontier.flatMap(rid => catalog.get(rid)!.dependencies);
           const missing = [...new Set(refs.filter(rid => !catalog.has(rid)))];
-          if (missing.length) load(await this.history(access, model, { rids: missing }, missing.length, client));
+          if (missing.length) load(await this.history(access, model, { rids: missing }, input.maxNodes - visited.size + 1, catalog, client));
           for (const rid of frontier) {
             for (const dep of catalog.get(rid)!.dependencies) connect(rid, dep);
           }
@@ -790,7 +846,7 @@ export class ResourceCatalog {
           for (const rid of frontier) {
             for (const dependent of dependents.get(rid) ?? []) connect(dependent, rid);
           }
-          const rows = await this.history(access, model, { dependOn: frontier }, input.maxNodes + 1, client);
+          const rows = await this.history(access, model, { dependOn: frontier }, input.maxNodes + 1, catalog, client);
           load(rows);
           for (const row of rows) {
             for (const dep of row.dependencies) {
