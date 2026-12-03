@@ -625,7 +625,7 @@ export class Objects {
     for (const { source, object } of records) {
       this.access.readRow(this.model, object.ref.type, object.properties);
       targets.get(key(source))?.push({ ...object, properties: Object.fromEntries(fields.map(field => [field,
-        this.visibleViewField(target, field) && this.access.cell(this.model, object.ref.type, field, object.properties) ? object.properties[field] : null])) });
+        this.storedViewValue(object, target, field, field)])) });
     }
     return targets;
   }
@@ -878,6 +878,11 @@ export class Objects {
     const items=matching.slice(offset,end).map(object=>args.select?{...object,properties:Object.fromEntries(args.select.map(field=>[field,nestedValue(object.properties,field)]))}:object);
     return {items,cursor:end<matching.length?Buffer.from(JSON.stringify({query:identity,offset:end})).toString('base64url'):undefined};
   }
+  private storedViewValue(object: ObjectData, view: string, field: string, local: string) {
+    if (!this.visibleViewField(view, field)) return null;
+    if (!Object.hasOwn(object.properties, local)) return undefined;
+    return this.access.cell(this.model, object.ref.type, local, object.properties) ? object.properties[local] : null;
+  }
   private visibleViewField(view: string, field: string) {
     const label = this.model.interfaces.get(view)?.properties[field]?.classification;
     if (!this.access.canSeeModelData(label)) return false;
@@ -1049,8 +1054,7 @@ export class Objects {
     const items = records.map(object => { this.access.readRow(this.model,object.ref.type,object.properties); return { ...object, properties: Object.fromEntries(fields.flatMap(field => {
       const local = this.model.propertyName(object.ref.type, args.type, field);
       if (local === undefined) return [];
-      const shown = this.visibleViewField(args.type, field);
-      return [[field, !shown ? null : !Object.hasOwn(object.properties, local) ? undefined : this.access.cell(this.model, object.ref.type, local, object.properties) ? object.properties[local] : null]];
+      return [[field, this.storedViewValue(object, args.type, field, local)]];
     })) }; });
     const last = records.at(-1)?.ref;
     return { items, cursor: result.rows.length > args.limit && last ? Buffer.from(JSON.stringify({ query: queryDigest, ...last })).toString('base64url') : undefined };
