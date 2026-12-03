@@ -6,6 +6,7 @@ const labels = {
   aborted: '构建已中止',
   build_failed: '构建失败',
   canceled: '索引已取消',
+  superseded: '已由更新批次取代',
   partial: '部分可查',
   no_change: '无索引变更',
   unavailable: '可查状态未确认',
