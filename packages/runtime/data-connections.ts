@@ -21,6 +21,8 @@ import type { PublishedOntology } from './metadata.js';
 import { Access, resource } from './access.js';
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database, Sql } from './database.js';
+import { probeParquetBuffer, probeParquetFile, readParquetFile, readParquetRows } from './parquet-input.js';
+export { probeParquetBuffer, probeParquetFile } from './parquet-input.js';
 
 /**
  * Palantir Data Connection aligned source registry, schema probing, and immutable input snapshots (D1 PR-1).
@@ -290,8 +292,17 @@ function compareWatermark(a: string, b: string, colType: ProbedColumnType | unde
   if (colType === 'timestamp') {
     const ta = Date.parse(a);
     const tb = Date.parse(b);
-    if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+    if (!Number.isNaN(ta) && !Number.isNaN(tb)) {
+      if (ta !== tb) return ta - tb;
+      // Date.parse resolves milliseconds; retain the remainder for micro/nanosecond checkpoints.
+      const submillis = (s: string) => (s.match(/:\d{2}\.(\d+)/)?.[1] ?? '').padEnd(9, '0').slice(3, 9);
+      return submillis(a).localeCompare(submillis(b));
+    }
   } else if (colType === 'integer' || colType === 'number') {
+    if (colType === 'integer' && /^-?\d+$/.test(a) && /^-?\d+$/.test(b)) {
+      const left = BigInt(a), right = BigInt(b);
+      return left < right ? -1 : left > right ? 1 : 0;
+    }
     const na = Number(a);
     const nb = Number(b);
     if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
@@ -329,6 +340,7 @@ const snapshotCaptureOptionsSchema = z.discriminatedUnion('storageFormat', [
   }),
   z.strictObject({
     storageFormat: z.literal('ndjson'),
+    parquetLocators: z.literal(true).optional(),
   }),
 ]);
 type SnapshotCaptureOptions = z.infer<typeof snapshotCaptureOptionsSchema>;
@@ -488,198 +500,6 @@ function probeCsvContent(content: string, delimiter: string, hasHeader: boolean)
     nullable: nullable[idx]!,
   }));
   return { schema: { format: 'csv', columns }, rowCount: objects.length, rows: objects, lineNumbers };
-}
-
-/**
- * Minimal zero-dependency Thrift Compact Protocol reader for Parquet FileMetaData footer.
- * Reads FileMetaData.schema (field 2: list<SchemaElement>) and FileMetaData.num_rows (field 3: i64).
- */
-class CompactReader {
-  offset = 0;
-  constructor(private readonly buf: Buffer) {}
-
-  readByte(): number {
-    if (this.offset >= this.buf.length) throw new InvalidInput('Unexpected EOF reading Parquet metadata');
-    return this.buf[this.offset++]!;
-  }
-
-  readVarint(): bigint {
-    let shift = 0n;
-    let result = 0n;
-    for (;;) {
-      const b = this.readByte();
-      result |= BigInt(b & 0x7f) << shift;
-      if ((b & 0x80) === 0) return result;
-      shift += 7n;
-      if (shift > 64n) throw new InvalidInput('Malformed Parquet varint');
-    }
-  }
-
-  readZigZag(): bigint {
-    const n = this.readVarint();
-    return (n >> 1n) ^ -(n & 1n);
-  }
-
-  readBinary(): Buffer {
-    const len = Number(this.readVarint());
-    if (len < 0 || this.offset + len > this.buf.length) throw new InvalidInput('Malformed Parquet binary length');
-    const slice = this.buf.subarray(this.offset, this.offset + len);
-    this.offset += len;
-    return slice;
-  }
-
-  readFieldHeader(lastFieldId: number): { fieldId: number; type: number } | null {
-    const byte = this.readByte();
-    if (byte === 0) return null;
-    const type = byte & 0x0f;
-    const delta = (byte >> 4) & 0x0f;
-    const fieldId = delta === 0 ? Number(this.readZigZag()) : lastFieldId + delta;
-    return { fieldId, type };
-  }
-
-  readListHeader(): { elemType: number; count: number } {
-    const byte = this.readByte();
-    const elemType = byte & 0x0f;
-    let count = (byte >> 4) & 0x0f;
-    if (count === 15) count = Number(this.readVarint());
-    return { elemType, count };
-  }
-
-  skip(type: number): void {
-    switch (type) {
-      case 1: // TRUE
-      case 2: // FALSE
-        return;
-      case 3: // BYTE
-        this.readByte();
-        return;
-      case 4: // I16
-      case 5: // I32
-      case 6: // I64
-        this.readVarint();
-        return;
-      case 7: // DOUBLE
-        this.offset += 8;
-        if (this.offset > this.buf.length) throw new InvalidInput('Unexpected EOF skipping Parquet double');
-        return;
-      case 8: // BINARY
-        this.readBinary();
-        return;
-      case 9: // LIST
-      case 10: { // SET
-        const { elemType, count } = this.readListHeader();
-        for (let i = 0; i < count; i++) this.skip(elemType);
-        return;
-      }
-      case 11: { // MAP
-        const count = Number(this.readVarint());
-        if (count === 0) return;
-        const kv = this.readByte();
-        const kType = (kv >> 4) & 0x0f;
-        const vType = kv & 0x0f;
-        for (let i = 0; i < count; i++) {
-          this.skip(kType);
-          this.skip(vType);
-        }
-        return;
-      }
-      case 12: { // STRUCT
-        let last = 0;
-        for (;;) {
-          const h = this.readFieldHeader(last);
-          if (!h) break;
-          last = h.fieldId;
-          this.skip(h.type);
-        }
-        return;
-      }
-      default:
-        throw new InvalidInput(`Unsupported Parquet Thrift compact type: ${type}`);
-    }
-  }
-}
-
-function mapParquetPhysicalType(physicalType: number | undefined, convertedType: number | undefined): ProbedColumnType {
-  // ConvertedType: UTF8=0, DATE=6, TIME_MILLIS=7, TIME_MICROS=8, TIMESTAMP_MILLIS=9, TIMESTAMP_MICROS=10, JSON=22
-  if (convertedType === 0) return 'string';
-  if (convertedType === 6 || convertedType === 9 || convertedType === 10) return 'timestamp';
-  if (convertedType === 22) return 'json';
-  switch (physicalType) {
-    case 0: return 'boolean';
-    case 1: // INT32
-    case 2: // INT64
-      return 'integer';
-    case 3: // INT96 (legacy timestamp)
-      return 'timestamp';
-    case 4: // FLOAT
-    case 5: // DOUBLE
-      return 'number';
-    case 6: // BYTE_ARRAY
-    case 7: // FIXED_LEN_BYTE_ARRAY
-      return 'binary';
-    default:
-      return 'unknown';
-  }
-}
-
-export function probeParquetBuffer(bytes: Buffer): { schema: ProbedSchema; rowCount: number } {
-  if (bytes.length < 12) throw new InvalidInput('File is too small to be a valid Parquet file');
-  if (bytes.subarray(0, 4).toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet header magic');
-  if (bytes.subarray(bytes.length - 4).toString('ascii') !== 'PAR1') throw new InvalidInput('Invalid Parquet footer magic');
-  const footerLen = bytes.readUInt32LE(bytes.length - 8);
-  if (footerLen === 0 || footerLen + 12 > bytes.length || footerLen > 16 * 1024 * 1024) {
-    throw new InvalidInput('Invalid Parquet footer length');
-  }
-  const footer = bytes.subarray(bytes.length - 8 - footerLen, bytes.length - 8);
-  const reader = new CompactReader(footer);
-  let lastField = 0;
-  let rowCount = 0;
-  const columns: ProbedColumn[] = [];
-  for (;;) {
-    const header = reader.readFieldHeader(lastField);
-    if (!header) break;
-    lastField = header.fieldId;
-    if (header.fieldId === 2 && header.type === 9) {
-      const { count } = reader.readListHeader();
-      for (let i = 0; i < count; i++) {
-        let elemLast = 0;
-        let physicalType: number | undefined;
-        let repetitionType: number | undefined;
-        let name: string | undefined;
-        let numChildren: number | undefined;
-        let convertedType: number | undefined;
-        for (;;) {
-          const eh = reader.readFieldHeader(elemLast);
-          if (!eh) break;
-          elemLast = eh.fieldId;
-          if (eh.fieldId === 1 && eh.type === 5) physicalType = Number(reader.readZigZag());
-          else if (eh.fieldId === 3 && eh.type === 5) repetitionType = Number(reader.readZigZag());
-          else if (eh.fieldId === 4 && eh.type === 8) name = reader.readBinary().toString('utf8');
-          else if (eh.fieldId === 5 && eh.type === 5) numChildren = Number(reader.readZigZag());
-          else if (eh.fieldId === 6 && eh.type === 5) convertedType = Number(reader.readZigZag());
-          else reader.skip(eh.type);
-        }
-        // Skip root schema element (which has numChildren > 0 and no physicalType)
-        if (name && physicalType !== undefined && (numChildren === undefined || numChildren === 0)) {
-          columns.push({
-            name,
-            type: mapParquetPhysicalType(physicalType, convertedType),
-            nullable: repetitionType !== 0, // REQUIRED = 0, OPTIONAL = 1, REPEATED = 2
-          });
-        }
-      }
-    } else if (header.fieldId === 3 && header.type === 6) {
-      rowCount = Number(reader.readZigZag());
-    } else {
-      reader.skip(header.type);
-    }
-  }
-  return { schema: { format: 'parquet', columns }, rowCount };
-}
-
-export async function probeParquetFile(filePath: string): Promise<{ schema: ProbedSchema; rowCount: number }> {
-  const bytes = await readFile(filePath);
-  return probeParquetBuffer(bytes);
 }
 
 function mapPgOidToColumnType(oid: number): ProbedColumnType {
@@ -1716,13 +1536,42 @@ export class InputSnapshots {
     } else if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
-      const bytes = await readFile(resolvedPath);
-      snapshotDigest = createHash('sha256').update(bytes).digest('hex');
+      const bytes = await readParquetFile(resolvedPath);
       const probed = probeParquetBuffer(bytes);
       schema = probed.schema;
       rowCount = probed.rowCount;
       captureOptions = { storageFormat: 'parquet' };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.parquet', bytes);
+      let payload: Buffer = bytes;
+      let extension = '.parquet';
+      if (connection.watermarkColumn) {
+        const key = connection.watermarkColumn;
+        const column = schema.columns.find(col => col.name === key);
+        if (!column) throw new InvalidInput('Missing Parquet watermark column: ' + key);
+        const rows = await readParquetRows(bytes);
+        const bounded = connection.syncMode === 'incremental' && (watermarkFrom !== null || watermarkTo !== null);
+        const selected = bounded ? rows.filter(({ data }) => {
+          if (data[key] == null) return false;
+          const value = String(data[key]);
+          return (watermarkFrom === null || compareWatermark(value, watermarkFrom, column.type) > 0)
+            && (watermarkTo === null || compareWatermark(value, watermarkTo, column.type) <= 0);
+        }) : rows;
+        if (bounded) {
+          // Persist the exact selection and original physical row locators, independent of future connection changes.
+          payload = Buffer.from(selected.map(row => JSON.stringify(row)).join('\n'));
+          extension = '.ndjson';
+          captureOptions = { storageFormat: 'ndjson', parquetLocators: true };
+        }
+        rowCount = selected.length;
+        const marks = selected.filter(({ data }) => data[key] != null).map(({ data }) => String(data[key]))
+          .sort((a, b) => compareWatermark(a, b, column.type));
+        if (marks.length) {
+          watermarkFrom ??= marks[0]!;
+          watermarkTo ??= marks[marks.length - 1]!;
+        }
+      }
+      if (rowCount > input.maxRows) throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
+      snapshotDigest = createHash('sha256').update(payload).digest('hex');
+      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extension, payload);
     } else if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
       const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
@@ -1939,7 +1788,11 @@ export class InputSnapshots {
     return visible;
   }
 
-  async readAllRows(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql): Promise<{
+  async readAllRows(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql) {
+    return this.readRows(access, model, snapshotId, client);
+  }
+
+  private async readRows(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql, limit?: number): Promise<{
     snapshot: InputSnapshotRecord;
     rows: { rowLocator: string; data: Record<string, unknown> }[];
   }> {
@@ -1954,18 +1807,19 @@ export class InputSnapshots {
     });
     if (!metaRow) throw new NotFound('Input snapshot not found');
     const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
-    if (opts.storageFormat === 'parquet') {
-      throw new Conflict('Row-level reading for Parquet snapshots requires the DataFusion pipeline executor');
-    }
-    const content = await readFile(snapshot.storageUri, opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
+    const bytes = opts.storageFormat === 'parquet' ? await readParquetFile(snapshot.storageUri) : await readFile(snapshot.storageUri);
+    if (createHash('sha256').update(bytes).digest('hex') !== snapshot.snapshotDigest) throw new Conflict('Input snapshot digest mismatch');
+    if (opts.storageFormat === 'parquet') return { snapshot, rows: await readParquetRows(bytes, limit) };
+    const content = bytes.toString(opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
     if (opts.storageFormat === 'csv') {
       const { rows, lineNumbers } = probeCsvContent(content, opts.delimiter, opts.hasHeader);
       return {
         snapshot,
-        rows: rows.map((data, idx) => ({ rowLocator: `csv:line=${lineNumbers[idx]!}`, data })),
+        rows: rows.slice(0, limit).map((data, idx) => ({ rowLocator: `csv:line=${lineNumbers[idx]!}`, data })),
       };
     }
-    const lines = content.split('\n').filter(Boolean);
+    const lines = content.split('\n').filter(Boolean).slice(0, limit);
+    if (opts.parquetLocators) return { snapshot, rows: lines.map(line => JSON.parse(line)) };
     return {
       snapshot,
       rows: lines.map((line, idx) => ({
@@ -1980,7 +1834,7 @@ export class InputSnapshots {
     rows: Record<string, unknown>[];
   }> {
     const input = previewInputSnapshotSchema.parse(raw);
-    const { snapshot, rows } = await this.readAllRows(access, model, input.snapshotId, client);
-    return { snapshot, rows: rows.slice(0, input.limit).map(item => item.data) };
+    const { snapshot, rows } = await this.readRows(access, model, input.snapshotId, client, input.limit);
+    return { snapshot, rows: rows.map(item => item.data) };
   }
 }

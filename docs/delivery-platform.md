@@ -21,7 +21,7 @@
 
 ### 2.1 只读数据连接（`packages/runtime/data-connections.ts`）
 支持四类只读外部连接，均受数据源 `ingest_source` 权限、密级标记（`classification`）及 `eigos_owner_isolation` RLS 保护：
-- `file_csv` / `file_parquet`：受限于运维配置的 `allowedInputRoots` 根目录（防路径穿越与符号链接逃逸）。
+- `file_csv` / `file_parquet`：受限于运维配置的 `allowedInputRoots` 根目录（防路径穿越与符号链接逃逸）。 Parquet 文件可直接预览、构建及按水位增量同步。Engine 随包提供行解码，支持未压缩、Snappy、Gzip、Brotli、Zstd 和 LZ4。单文件上限为 64 MiB、10 万物理行、128 MiB 未压缩行组；采集默认最多 5 万输出行。血缘使用从 1 起算的物理行号（如 `parquet:row=2`）。DECIMAL 与超出 JavaScript 安全整数范围的 INT64 使用十进制字符串，二进制值使用 Base64。
 - `postgres_readonly`：强制单条只读 `SELECT` / `WITH` 语句（拒绝写关键字与多语句），凭据仅通过 `secretRef` 解析。
 - `http_json`：默认强制 HTTPS、禁止内嵌凭据、禁止重定向（`redirect: 'error'`）、DNS 解析校验阻断环回与私网/元数据 IP（SSRF 防护）、支持 `itemsPath` 嵌套数组路径、NDJSON、字节上限与超时控制，并支持 `watermarkParam` / `watermarkToParam` 增量水位查询。
 

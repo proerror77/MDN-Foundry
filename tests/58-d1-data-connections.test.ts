@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,74 +8,12 @@ import { Access, businessGrants, resource, setGrants } from '../packages/runtime
 import { ComponentSourceSecrets, sealSourceSecrets } from '../packages/runtime/component-source-secrets.js';
 import { DataConnections, InputSnapshots, parseCsvRecords, probeParquetFile } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
+import { Indexing } from '../packages/runtime/indexing.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { Lineage, Pipelines } from '../packages/runtime/pipelines.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { fixture } from './platform-fixture.js';
-
-/** Encodes an unsigned varint for Thrift Compact Protocol. */
-function encodeVarint(value: bigint): number[] {
-  const out: number[] = [];
-  let v = value;
-  for (;;) {
-    let b = Number(v & 0x7fn);
-    v >>= 7n;
-    if (v !== 0n) b |= 0x80;
-    out.push(b);
-    if (v === 0n) return out;
-  }
-}
-
-function encodeZigZag(value: number): number[] {
-  const n = BigInt(value);
-  const zz = (n << 1n) ^ (n >> 63n);
-  return encodeVarint(zz < 0n ? BigInt.asUintN(64, zz) : zz);
-}
-
-/** Builds a minimal valid Parquet file with PAR1 magic and Thrift Compact FileMetaData footer. */
-function buildSyntheticParquet(columns: { name: string; physicalType: number; required?: boolean; convertedType?: number }[], numRows: number): Buffer {
-  const chunks: number[] = [];
-  // FileMetaData:
-  // field 1: version (i32 = 1) -> delta 1, type 5 (I32) => 0x15
-  chunks.push(0x15, ...encodeZigZag(1));
-  // field 2: schema (list<SchemaElement>) -> delta 1, type 9 (LIST) => 0x19
-  const totalElems = columns.length + 1;
-  chunks.push(0x19);
-  if (totalElems < 15) {
-    chunks.push((totalElems << 4) | 12); // count | STRUCT(12)
-  } else {
-    chunks.push((15 << 4) | 12, ...encodeVarint(BigInt(totalElems)));
-  }
-  // Root SchemaElement: field 4 name="schema" (type 8 BINARY), field 5 num_children (type 5 I32)
-  const rootName = Buffer.from('schema', 'utf8');
-  chunks.push((4 << 4) | 8, ...encodeVarint(BigInt(rootName.length)), ...rootName);
-  chunks.push((1 << 4) | 5, ...encodeZigZag(columns.length));
-  chunks.push(0x00); // end root struct
-
-  for (const col of columns) {
-    // field 1: type (i32)
-    chunks.push((1 << 4) | 5, ...encodeZigZag(col.physicalType));
-    // field 3: repetition_type (i32: REQUIRED=0, OPTIONAL=1) -> delta 2
-    chunks.push((2 << 4) | 5, ...encodeZigZag(col.required ? 0 : 1));
-    // field 4: name (string) -> delta 1
-    const nameBytes = Buffer.from(col.name, 'utf8');
-    chunks.push((1 << 4) | 8, ...encodeVarint(BigInt(nameBytes.length)), ...nameBytes);
-    if (col.convertedType !== undefined) {
-      // field 6: converted_type (i32) -> delta 2
-      chunks.push((2 << 4) | 5, ...encodeZigZag(col.convertedType));
-    }
-    chunks.push(0x00); // end SchemaElement struct
-  }
-
-  // field 3: num_rows (i64) -> delta 1, type 6 (I64) => 0x16
-  chunks.push(0x16, ...encodeZigZag(numRows));
-  chunks.push(0x00); // end FileMetaData struct
-
-  const footer = Buffer.from(chunks);
-  const footerLen = Buffer.alloc(4);
-  footerLen.writeUInt32LE(footer.length, 0);
-  const magic = Buffer.from('PAR1', 'ascii');
-  return Buffer.concat([magic, footer, footerLen, magic]);
-}
 
 test('D1 PR-1: CSV & Parquet connections, schema probing, immutable snapshots, and path containment', async t => {
   const f = await fixture();
@@ -107,17 +45,8 @@ test('D1 PR-1: CSV & Parquet connections, schema probing, immutable snapshots, a
   symlinkSync(secretOutsidePath, symlinkEscapePath);
 
   const parquetPath = join(allowedDir, 'crm_deals.parquet');
-  writeFileSync(
-    parquetPath,
-    buildSyntheticParquet(
-      [
-        { name: 'deal_id', physicalType: 6, required: true, convertedType: 0 },
-        { name: 'amount_cents', physicalType: 2, required: true },
-        { name: 'probability', physicalType: 5, required: false },
-      ],
-      42,
-    ),
-  );
+  // Three PyArrow-written Zstd row groups, including a large integer, DECIMAL, binary, list and nanosecond timestamp.
+  copyFileSync(new URL('./fixtures/customers.parquet', import.meta.url), parquetPath);
 
   // Grant edit_definition + ingest_source + read_source for TestInventory
   await setGrants(f.db, 'platform-owner', [
@@ -194,22 +123,59 @@ test('D1 PR-1: CSV & Parquet connections, schema probing, immutable snapshots, a
 
   // Register, probe, and capture Parquet connection
   const directParquet = await probeParquetFile(parquetPath);
-  assert.equal(directParquet.rowCount, 42);
-  assert.deepEqual(directParquet.schema.columns, [
-    { name: 'deal_id', type: 'string', nullable: false },
-    { name: 'amount_cents', type: 'integer', nullable: false },
-    { name: 'probability', type: 'number', nullable: true },
+  assert.equal(directParquet.rowCount, 3);
+  assert.deepEqual(directParquet.schema.columns.slice(0, 3), [
+    { name: 'id', type: 'string', nullable: false },
+    { name: 'name', type: 'string', nullable: true },
+    { name: 'seq', type: 'integer', nullable: false },
   ]);
 
   await connections.register(access, f.model, {
-    name: 'crm-deals-parquet',
-    kind: 'file_parquet',
-    config: { path: parquetPath },
+    name: 'crm-deals-parquet', kind: 'file_parquet', config: { path: parquetPath }, datasource: 'TestInventory',
+    syncMode: 'incremental', watermarkColumn: 'seq',
   });
-  const pqSnap = await snapshots.capture(access, f.model, { connectionName: 'crm-deals-parquet', observedAt });
-  assert.equal(pqSnap.rowCount, 42);
+  const capture = { connectionName: 'crm-deals-parquet', observedAt };
+  await assert.rejects(snapshots.capture(access, f.model, { ...capture, maxRows: 2 }), /maxRows/);
+  const pqSnap = await snapshots.capture(access, f.model, capture);
+  assert.equal(pqSnap.rowCount, 3);
   assert.equal(pqSnap.schema.format, 'parquet');
-  assert.equal(pqSnap.schema.columns.length, 3);
+  const window = await snapshots.capture(access, f.model, { ...capture, watermarkFrom: '9007199254740992', watermarkTo: '9007199254740993' });
+  assert.equal(window.rowCount, 1);
+  const boundedRows = await snapshots.readAllRows(access, f.model, window.id);
+  assert.equal(boundedRows.rows[0]!.rowLocator, 'parquet:row=2');
+  assert.equal(boundedRows.rows[0]!.data.name, 'Beta');
+  rmSync(parquetPath);
+  assert.deepEqual((await snapshots.previewRows(access, f.model, { snapshotId: pqSnap.id, limit: 1 })).rows, [{
+    id: 'A', name: 'Alpha', seq: '9007199254740992', revenue: '123456789012345678.90',
+    recorded: '1969-12-31T23:59:59.876543211Z', payload: 'AP8=', tags: ['east', 'west'],
+  }]);
+
+  const pipes = new Pipelines(f.db, { allowedInputRoots: [allowedDir], snapshotStorageRoot: storageDir });
+  const graph = new Objects(f.db, f.model, access);
+  writeFileSync(csvPath, 'id,name\nA,Alpha\nB,Beta\nC,\n');
+  const csv = await snapshots.capture(access, f.model, { connectionName: csvConn.name });
+  for (const snapshot of [csv, pqSnap]) {
+    const pipe = await pipes.register(access, f.model, {
+      name: 'customers-' + snapshot.schema.format, version: '1.0.0', targetDatasource: 'TestInventory',
+      definition: { primaryInput: 'raw', inputs: [{ alias: 'raw', connectionName: snapshot.connectionName }],
+        steps: [], expectations: [{ name: 'name-required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' }] },
+    });
+    const args = { pipelineId: pipe.id, inputSnapshots: { raw: snapshot.id } };
+    assert.equal((await pipes.preview(access, f.model, args)).emittedRows, 2);
+    const build = await pipes.run(access, f.model, args);
+    assert.equal(build.state, 'succeeded');
+    assert.equal(build.emittedRows, 2);
+    const invalid = await pipes.listQuarantined(access, f.model, build.id, 'open');
+    assert.equal(invalid[0]!.rowLocator, snapshot === csv ? 'csv:line=4' : 'parquet:row=3');
+    assert.equal(await new Indexing(f.db).runOne(), true);
+    const objects = (await graph.query({ type: 'TestRecord', limit: 3 })).items;
+    assert.deepEqual(objects.map(item => item.properties).sort((a, b) => String(a.id).localeCompare(String(b.id))),
+      [{ id: 'A', name: 'Alpha' }, { id: 'B', name: 'Beta' }]);
+    const trace = await new Lineage(f.db).traceProperty(access, f.model, 'TestRecord', 'name');
+    assert.ok(trace.inputFields.includes('snapshot:' + snapshot.id + ':col:name'));
+  }
+  writeFileSync(pqSnap.storageUri, 'changed');
+  await assert.rejects(snapshots.previewRows(access, f.model, { snapshotId: pqSnap.id }), /digest mismatch/);
 });
 
 test('D1 PR-1: postgres_readonly connection uses ComponentSourceSecrets, enforces read-only, and captures incremental watermarks', async t => {
