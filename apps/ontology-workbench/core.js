@@ -192,7 +192,7 @@ async function request(path, input, options = {}) {
       $('#definition-status').textContent = '连接后加载已授权的定义';
       $('#main').replaceChildren(empty('请重新连接账户。'));
     }
-    throw new Error(body.error || '请求失败');
+    throw Object.assign(new Error(body.error || '请求失败'), { status: response.status });
   }
   return body;
 }

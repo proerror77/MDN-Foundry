@@ -182,6 +182,10 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
     assert.equal((await objects.read(ref)).properties.status,'contacted');
     await page.getByRole('button',{name:'待跟进数'}).click();
     await page.locator('#main section p').getByText('0',{exact:true}).waitFor();
+    // The user can still read Leads, but a retired installation must not keep serving its old view.
+    await f.db.query(`UPDATE ${f.db.schema}.solution_installations SET state='superseded' WHERE id=$1`, [installed.installation.id]);
+    await page.getByRole('button',{name:'刷新数据'}).click();
+    await page.getByText('此视图已不可用。', {exact:true}).waitFor();
     assert.deepEqual(errors, []);
   });
 }

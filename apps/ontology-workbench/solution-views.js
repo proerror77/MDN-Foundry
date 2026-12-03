@@ -119,7 +119,12 @@ export async function renderSolutionViews(container, ctx) {
         try {
           try {
             status = await service('get_object_sync_status', { installationId: installation.id, objectType: view.objectType });
-          } catch {
+          } catch (error) {
+            if (error.status === 403 || error.status === 404) {
+              if (section.isConnected) container.replaceChildren(heading('业务应用'),
+                empty('此视图已不可用。'), button('重新读取应用列表', () => renderSolutionViews(container, ctx)));
+              return;
+            }
             status = { state: 'unavailable', capturedAt: null, visibleAsOf: null };
           }
           if (!section.isConnected) return;
