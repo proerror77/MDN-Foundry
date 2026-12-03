@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { chromium } from 'playwright-core';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
@@ -18,9 +18,7 @@ import { SolutionInstaller, packageSolution } from '../packages/runtime/solution
 import { installedSolutionViews } from '../packages/runtime/solution-views.js';
 import { fixture } from './platform-fixture.js';
 
-test('installed CRM views use the organization member’s grants, object query and committed Action', async t => {
-  const f = await fixture();
-  t.after(f.close);
+function crmSolution() {
   const doc: OntologyDocument = {
     id: 'SalesOps', version: '1', interfaceTypes: [], linkTypes: [], functionTypes: [], dataSources: [],
     objectTypes: [{ apiName: 'Lead', displayName: '线索', description: 'CRM lead', primaryKey: 'id',
@@ -43,31 +41,38 @@ test('installed CRM views use the organization member’s grants, object query a
       { id: 'open-count', kind: 'metric', title: '待跟进数', objectType: 'Lead', where: { status: 'open' } },
     ],
   });
+  return { doc, model, pkg };
+}
+
+async function verifyCustomer(t: TestContext, customer: string, solution: ReturnType<typeof crmSolution>) {
+  const { doc, model, pkg } = solution;
+  const f = await fixture();
+  t.after(f.close);
   const scopes = ['ontology:read','ontology:write'];
-  const operator = { owner: 'solution-publisher', scopes };
-  const seller = { owner: 'sales-user', scopes };
-  const viewer = { owner: 'sales-viewer', scopes: ['ontology:read'] };
+  const operator = { owner: customer + '-publisher', scopes };
+  const seller = { owner: customer + '-seller', scopes };
+  const viewer = { owner: customer + '-viewer', scopes: ['ontology:read'] };
   await setGrants(f.db, operator.owner, [...businessGrants(model),
     ...(['edit_definition','manage_definition'] as const).map(permission => ({resource: doc.id, permission}))]);
   for (const person of [seller,viewer]) await setGrants(f.db, person.owner, businessGrants(model));
   const admin = await Access.load(f.db, operator);
   const orgs = new Organizations(f.db);
-  await orgs.create(admin, {id:'sales', displayName:'Sales', members: [
+  await orgs.create(admin, {id:customer, displayName:customer, members: [
     {memberOwner:seller.owner, role:'editor'}, {memberOwner:viewer.owner, role:'viewer'},
   ]});
   await admin.refresh();
-  const org = admin.forOrganization('sales');
+  const org = admin.forOrganization(customer);
   const capabilities = assembleRuntime(f.db, [], new Map(), new Map());
   const meta = new Metadata(f.db, doc.id);
   const installer = new SolutionInstaller(f.db, {dataConnections: { snapshotStorageRoot: tmpdir() }});
   const installed = await installer.install(org, meta, capabilities, org, pkg,
-    {format:'mdn-solution-overlay-v1',customerId:'north',organizationId:'sales'});
+    {format:'mdn-solution-overlay-v1',customerId:customer,organizationId:customer});
   const objects = new Objects(f.db, installed.model, org);
-  const ref = {type:'Lead', id:'L-1'};
+  const ref = {type:'Lead', id:customer + '-L1'};
   await objects.create(ref, { id:ref.id, name:'北辰', status:'open' });
   const reader = await Access.load(f.db, viewer);
   assert.deepEqual((await installedSolutionViews(f.db, reader, installed.model)).items, []);
-  const limited = await installedSolutionViews(f.db, reader.forOrganization('sales'), installed.model);
+  const limited = await installedSolutionViews(f.db, reader.forOrganization(customer), installed.model);
   assert.equal(limited.items.length,1);
   assert.ok(limited.items[0]!.views.some(view => view.kind === 'metric'));
   assert.ok(limited.items[0]!.views.every(view => !view.action && view.kind !== 'action_form'));
@@ -105,11 +110,11 @@ test('installed CRM views use the organization member’s grants, object query a
     });
     await page.getByRole('button',{name:'业务应用'}).click();
     await page.getByText('当前作用域没有可用的业务应用。').waitFor();
-    await page.locator('#organization-scope').selectOption('sales');
+    await page.locator('#organization-scope').selectOption(customer);
     await page.getByRole('button',{name:'打开应用'}).click();
     await page.getByRole('cell',{name:'北辰'}).waitFor();
-    await page.getByRole('button',{name:'L-1',exact:true}).click();
-    await page.getByRole('heading',{name:'客户详情 · L-1'}).waitFor();
+    await page.getByRole('button',{name:ref.id,exact:true}).click();
+    await page.getByRole('heading',{name:'客户详情 · ' + ref.id}).waitFor();
     await page.locator('#main .surface').getByRole('button',{name:'登记跟进',exact:true}).click();
     await page.getByRole('button',{name:'提交操作'}).click();
     await page.getByText('操作已提交 · FollowUp').waitFor();
@@ -120,4 +125,11 @@ test('installed CRM views use the organization member’s grants, object query a
     await page.locator('#main section p').getByText('0',{exact:true}).waitFor();
     assert.deepEqual(errors, []);
   });
+}
+
+test('the same installed CRM views and Action run with independent customer overlays and identities', async t => {
+  const solution = crmSolution();
+  for (const customer of ['north-sales', 'south-sales']) {
+    await t.test(customer, customerTest => verifyCustomer(customerTest, customer, solution));
+  }
 });
