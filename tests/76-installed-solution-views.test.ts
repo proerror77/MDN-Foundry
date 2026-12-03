@@ -129,6 +129,7 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
         t.diagnostic(response.status() + ' ' + new URL(response.url()).pathname + ' ' + await response.text().catch(() => ''));
       }
     });
+    await page.clock.install();
     await page.goto(origin + '/workbench/');
     await page.locator('#welcome-connect').click();
     await page.locator('#login input[type=password]').fill(token);
@@ -182,6 +183,17 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
     assert.equal((await objects.read(ref)).properties.status,'contacted');
     await page.getByRole('button',{name:'待跟进数'}).click();
     await page.locator('#main section p').getByText('0',{exact:true}).waitFor();
+    if (customer === 'south-sales') {
+      // The visible observation timestamp is unchanged even though another batch added a row between polls.
+      await writeFile(join(root,'leads.csv'), 'id,name,status\nL-2,新客户,open\n');
+      const another = await new InputSnapshots(f.db,options).capture(org, installed.model, {connectionName:'crm', observedAt});
+      await new Pipelines(f.db,options).run(org, installed.model,
+        {pipelineId:installed.pipelines.leads!.id, inputSnapshots:{raw:another.id}, observedAt});
+      assert.equal(await indexer.runOne(),true);
+      await page.clock.fastForward(31000);
+      await page.locator('#main section p').getByText('1',{exact:true}).waitFor();
+      assert.equal(await page.locator('[role="status"] time').last().getAttribute('datetime'), observedAt);
+    }
     // The user can still read Leads, but a retired installation must not keep serving its old view.
     await f.db.query(`UPDATE ${f.db.schema}.solution_installations SET state='superseded' WHERE id=$1`, [installed.installation.id]);
     await page.getByRole('button',{name:'刷新数据'}).click();

@@ -79,6 +79,7 @@ export async function renderSolutionViews(container, ctx) {
         }
       }
       let pageToken;
+      let currentCursor;
       let dataGeneration = 0;
       async function refresh(cursor, keepForm = false) {
         if (!keepForm) selection++;
@@ -91,6 +92,7 @@ export async function renderSolutionViews(container, ctx) {
         }
         const page = await liveQuery({ ...query, limit: 50, ...(cursor ? { cursor } : {}) });
         if (!section.isConnected || generation !== dataGeneration) return;
+        currentCursor = cursor;
         pageToken = page.cursor;
         results.replaceChildren(page.items.length
           ? surface(table(['对象', ...view.columns], page.items.map(object => [
@@ -109,6 +111,8 @@ export async function renderSolutionViews(container, ctx) {
         }
       }
       let previousStatus;
+      let lastDataRead = 0;
+      const refreshInterval = 30000;
       let pending = false;
       let timer;
       async function updateFreshness(force = false) {
@@ -129,9 +133,19 @@ export async function renderSolutionViews(container, ctx) {
           }
           if (!section.isConnected) return;
           const fingerprint = JSON.stringify([status.state, status.capturedAt, status.visibleAsOf]);
-          if (force || fingerprint !== previousStatus) {
-            await refresh(undefined, previousStatus !== undefined);
+          // A slower input can hold the displayed timestamps fixed while newer rows become visible.
+          if (force || fingerprint !== previousStatus || Date.now() - lastDataRead >= refreshInterval) {
+            const cursor = force ? undefined : currentCursor;
+            try {
+              await refresh(cursor, previousStatus !== undefined);
+            } catch (error) {
+              if (!cursor || ![400, 409].includes(error.status)) throw error;
+              await refresh(undefined, true);
+            }
             if (!section.isConnected) return;
+            lastDataRead = Date.now();
+          }
+          if (fingerprint !== previousStatus) {
             freshness.replaceChildren(
               element('span', {}, syncStateLabel(status.state)),
               ...(status.capturedAt ? [' · 最近采集批次 ', syncTime(element, status.capturedAt)] : []),
@@ -145,13 +159,13 @@ export async function renderSolutionViews(container, ctx) {
           if (force) throw error;
         } finally {
           pending = false;
-          const delay = status?.state === 'waiting' || status?.state === 'partial' ? 3000 : 30000;
+          const delay = status?.state === 'waiting' || status?.state === 'partial' ? 3000 : refreshInterval;
           if (section.isConnected) timer = setTimeout(poll, delay);
         }
       }
       function poll() {
         if (!section.isConnected) return;
-        if (document.hidden) timer = setTimeout(poll, 30000);
+        if (document.hidden) timer = setTimeout(poll, refreshInterval);
         else void updateFreshness();
       }
       await updateFreshness(true);
