@@ -14,6 +14,8 @@ import {
   agentsAgentRid,
   agentsEvalDatasetRid,
   foundryActionRid,
+  foundryCandidateBundleRid,
+  foundrySolutionInstallationRid,
   foundryAgentProfileRid,
   foundryDataConnectionRid,
   foundryDataSourceRid,
@@ -291,7 +293,7 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
     datasource: 'ShipmentFeed',
     config: { path: csvPath, delimiter: ',', hasHeader: true, encoding: 'utf8' },
   });
-  const pipeline = await alice.registerPipeline<{ id: string; name: string; version: string }>({
+  const pipeline = await alice.registerPipeline<{ id: string; name: string; version: string; definitionDigest: string }>({
     name: 'ingest-shipments',
     version: '1.0.0',
     targetDatasource: 'ShipmentFeed',
@@ -409,4 +411,41 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
   });
   assert.equal(propLineage.root.rid, propRid);
   assert.ok(propLineage.nodes.some(n => n.rid === objRid));
+  // An installation and its bound bundle must remain reachable after both drop out of the newest 50.
+  const first = await alice.createCandidateBundle<{ bundleDigest: string }>({
+    name: 'original-customer-bundle', ontologyRelease: model.release,
+    pipelines: { shipments: { pipelineId: pipeline.id, version: '1.0.0', definitionDigest: pipeline.definitionDigest } },
+  });
+  const originalInstall = randomUUID();
+  await f.db.query(`INSERT INTO ${f.db.schema}.solution_installations
+    (id,owner,customer_id,ontology,solution_id,solution_version,package_digest,overlay_digest,
+     solution_config_digest,ontology_release,bundle_digest,state,installed_by)
+    SELECT CASE WHEN i=0 THEN $1::uuid ELSE gen_random_uuid() END,$2,'test', $3,'crm','1.0.0','p','o',
+      'c',$4,$5,'installed',$2 FROM generate_series(0,51) i`,
+    [originalInstall, alicePrincipal.owner, doc.id, model.release, first.bundleDigest]);
+  for (let i = 0; i < 51; i++) {
+    await alice.createCandidateBundle({name: 'candidate-' + i, ontologyRelease: model.release,
+      solutionConfigDigest: i.toString(16).padStart(64, '0')});
+  }
+  const installationRid = foundrySolutionInstallationRid(originalInstall);
+  const bundleRid = foundryCandidateBundleRid(first.bundleDigest);
+  const history = await alice.resourceLineage<{ nodes: {rid: string}[]; truncated: boolean }>({
+    rid: installationRid, direction: 'upstream',
+  });
+  assert.equal(history.truncated, false);
+  assert.ok([bundleRid, pipeRid, connRid].every(rid => history.nodes.some(node => node.rid === rid)));
+  const consumers = await alice.resourceLineage<{nodes: {rid: string}[]; truncated: boolean}>({
+    rid: bundleRid, direction: 'downstream', maxNodes: 3,
+  });
+  assert.equal(consumers.nodes.length, 3);
+  assert.equal(consumers.truncated, true);
+  const matches = await alice.listResources<{rid: string}>({query: 'original-customer-bundle'});
+  assert.deepEqual(matches.items.map(item => item.rid), [bundleRid]);
+  const page1 = await alice.listResources<{rid: string}>({kinds: ['candidate-bundle'], limit: 26});
+  assert.ok(page1.cursor);
+  const page2 = await alice.listResources<{rid: string}>({kinds: ['candidate-bundle'], limit: 26, cursor: page1.cursor});
+  assert.equal(page2.cursor, undefined);
+  assert.equal(new Set([...page1.items, ...page2.items].map(item => item.rid)).size, 52);
+  await assert.rejects(bob.resourceLineage({rid: installationRid}), /not found/i);
+
 });

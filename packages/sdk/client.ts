@@ -533,17 +533,17 @@ export class OntologyClient {
     return this.service<T>('compare_sample_builds', input, options);
   }
   listResources<T = Record<string, unknown>>(
-    input: { kinds?: string[]; query?: string; limit?: number; ontologyRelease?: string } = {},
+    input: { kinds?: string[]; query?: string; limit?: number; cursor?: string; ontologyRelease?: string } = {},
     options?: ServiceCallOptions,
   ) {
-    return this.service<{ ontology: string; ontologyRelease: string; owner: string; items: T[] }>(
+    return this.service<{ ontology: string; ontologyRelease: string; owner: string; items: T[]; cursor?: string }>(
       'list_resources',
       input,
       options,
     );
   }
   resourceLineage<T = Record<string, unknown>>(
-    input: { rid: string; direction?: 'upstream' | 'downstream' | 'both'; maxDepth?: number; ontologyRelease?: string },
+    input: { rid: string; direction?: 'upstream' | 'downstream' | 'both'; maxDepth?: number; maxNodes?: number; ontologyRelease?: string },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('resource_lineage', input, options);
