@@ -34,6 +34,8 @@
 
 覆盖使用主输入的采集时间排序。相同采集时间与相同输出可以重试，较早的索引输入不能覆盖后来生效的权威快照。所有输入均须是无水位范围、按 `snapshot` 模式采集的完整快照。旧版快照缺少完整性记录时需要重新采集。存在部分输入、隔离行或失败质量检查时，本次全量构建中止。新建空快照可以撤回该来源的全部贡献。增量和隔离行重放只更新给出的行。覆盖构建提交一笔索引事务，等索引回执为 `applied` 后，可在对象查询中看到结果。
 
+HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数，例如 `itemsPath: "items", completeExport: { completePath: "export.complete", totalRowsPath: "export.totalRows" }`。只有 HTTP 200、无分段或下一页响应头、导出标记严格为 `true` 且总行数等于实际记录数时，采集回执才可用于权威覆盖。字段含义由上游数据接口约定，末页标记和单页大小不能作为全集证明。普通 HTTP 列表仍可作为追加更新输入。
+
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
 - `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态。
 - `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(actor)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。可作为可选调度器注入 `apps/worker/worker.ts`。

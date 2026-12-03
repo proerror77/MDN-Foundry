@@ -285,6 +285,7 @@ test('D1 PR-1: postgres_readonly connection uses ComponentSourceSecrets, enforce
     observedAt: '2026-11-30T02:00:00Z',
   });
   assert.equal(incSnap.rowCount, 2);
+  assert.equal(incSnap.completeInput, false);
   assert.equal(incSnap.watermarkFrom, '2026-11-29T08:00:00Z');
   assert.ok(incSnap.watermarkTo?.startsWith('2026-11-29T10:00:00'));
 
@@ -476,6 +477,7 @@ test('D1 PR-1 regressions: quoted empty CSV rows, CSV incremental watermarks, im
     observedAt: '2026-11-30T05:00:00Z',
   });
   assert.equal(incSnap.rowCount, 1);
+  assert.equal(incSnap.completeInput, false);
   const incPreview = await snapshots.previewRows(orgA, f.model, { snapshotId: incSnap.id });
   assert.deepEqual(incPreview.rows.map(r => r.id), ['E-2']);
 

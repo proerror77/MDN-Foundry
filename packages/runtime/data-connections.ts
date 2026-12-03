@@ -63,9 +63,11 @@ const postgresReadOnlyConfigSchema = z.strictObject({
   { message: 'Specify exactly one of table or query for postgres_readonly connections' },
 );
 
+const responsePathSchema = z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/);
 const httpJsonConfigSchema = z.strictObject({
   url: z.url().max(2048),
-  itemsPath: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).optional(),
+  itemsPath: responsePathSchema.optional(),
+  completeExport: z.strictObject({ completePath: responsePathSchema, totalRowsPath: responsePathSchema }).optional(),
   watermarkParam: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/).optional(),
   watermarkToParam: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/).optional(),
   headers: z.record(z.string().min(1).max(64), z.string().max(512)).optional(),
@@ -341,6 +343,7 @@ const snapshotCaptureOptionsSchema = z.discriminatedUnion('storageFormat', [
   z.strictObject({
     storageFormat: z.literal('ndjson'),
     parquetLocators: z.literal(true).optional(),
+    verifiedHttpRows: z.number().int().nonnegative().optional(),
   }),
 ]);
 type SnapshotCaptureOptions = z.infer<typeof snapshotCaptureOptionsSchema>;
@@ -789,16 +792,17 @@ function probeJsonRows(rows: Record<string, unknown>[]): ProbedSchema {
   };
 }
 
-function extractItemsAtPath(payload: unknown, itemsPath?: string): Record<string, unknown>[] {
-  let target: unknown = payload;
-  if (itemsPath) {
-    for (const segment of itemsPath.split('.')) {
-      if (!target || typeof target !== 'object' || Array.isArray(target)) {
-        throw new Conflict(`http_json itemsPath "${itemsPath}" did not resolve to an array`);
-      }
-      target = Reflect.get(target, segment);
-    }
+function valueAtHttpPath(payload: unknown, path: string): unknown {
+  let item = payload;
+  for (const key of path.split('.')) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || !Object.hasOwn(item, key)) return undefined;
+    item = Reflect.get(item, key);
   }
+  return item;
+}
+
+function extractItemsAtPath(payload: unknown, itemsPath?: string): Record<string, unknown>[] {
+  const target = itemsPath ? valueAtHttpPath(payload, itemsPath) : payload;
   if (!Array.isArray(target)) {
     throw new Conflict('http_json response must be a JSON array (or specify itemsPath pointing to an array)');
   }
@@ -815,7 +819,13 @@ function extractItemsAtPath(payload: unknown, itemsPath?: string): Record<string
 type HttpJsonRawResponse = {
   body: Buffer;
   contentType: string;
+  wholeResponse: boolean;
 };
+
+function isWholeHttpResponse(status: number, contentRange: string | string[] | undefined | null, link: string | string[] | undefined | null) {
+  // Only successful non-range exports can attest completeness. Reject pagination links conservatively.
+  return status === 200 && !contentRange && !/;\s*rel\s*=\s*(?:"[^"]*\bnext\b[^"]*"|next\b)/i.test(Array.isArray(link) ? link.join(',') : link ?? '');
+}
 
 async function pinnedHttpGet(
   url: URL,
@@ -964,7 +974,9 @@ async function pinnedHttpGet(
         }
         const rawCt = res.headers['content-type'];
         const contentType = Array.isArray(rawCt) ? rawCt.join(', ') : (rawCt ?? '');
-        finish(undefined, { body: Buffer.concat(chunks), contentType });
+        finish(undefined, { body: Buffer.concat(chunks), contentType,
+          wholeResponse: isWholeHttpResponse(statusCode, res.headers['content-range'], res.headers.link),
+        });
       });
       res.on('aborted', () => {
         finish(new Conflict('http_json upstream aborted response'));
@@ -1039,6 +1051,7 @@ async function fetchWithCustomClient(
     return {
       body: Buffer.concat(chunks),
       contentType: response.headers.get('content-type') ?? '',
+      wholeResponse: isWholeHttpResponse(response.status, response.headers.get('content-range'), response.headers.get('link')),
     };
   } finally {
     clearTimeout(timer);
@@ -1061,7 +1074,7 @@ async function fetchHttpJsonRows(
     watermarkTo?: string | null;
     maxRows?: number;
   },
-): Promise<{ rows: Record<string, unknown>[]; schema: ProbedSchema }> {
+): Promise<{ rows: Record<string, unknown>[]; schema: ProbedSchema; verifiedHttpRows?: number }> {
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
   // When using the default pinned client, DNS validation executes directly inside the connect-time socket lookup
   // so there is no second resolution vulnerable to DNS rebinding. Custom fetch implementations still run preflight.
@@ -1088,7 +1101,7 @@ async function fetchHttpJsonRows(
     const secret = await secrets.get(secretRef);
     headers[config.authHeader] = `${config.authPrefix}${secret}`;
   }
-  const { body, contentType } = options.httpFetch
+  const { body, contentType, wholeResponse } = options.httpFetch
     ? await fetchWithCustomClient(url, headers, config, options.httpFetch)
     : await pinnedHttpGet(url, headers, {
         timeoutMs: config.timeoutMs,
@@ -1099,6 +1112,7 @@ async function fetchHttpJsonRows(
   const rawText = body.toString('utf8').trim();
   if (!rawText) return { rows: [], schema: { format: 'json', columns: [] } };
   let rows: Record<string, unknown>[];
+  let envelope: unknown;
   if (!config.itemsPath && (contentType.includes('ndjson') || (!rawText.startsWith('[') && !rawText.startsWith('{')) || (rawText.startsWith('{') && rawText.includes('\n')))) {
     try {
       const parsed = JSON.parse(rawText);
@@ -1113,12 +1127,16 @@ async function fetchHttpJsonRows(
       });
     }
   } else {
-    rows = extractItemsAtPath(JSON.parse(rawText), config.itemsPath);
+    envelope = JSON.parse(rawText);
+    rows = extractItemsAtPath(envelope, config.itemsPath);
   }
   if (options.maxRows !== undefined && rows.length > options.maxRows) {
     throw new Conflict(`Snapshot exceeds maxRows limit (${options.maxRows})`);
   }
-  return { rows, schema: probeJsonRows(rows) };
+  const proof = config.completeExport;
+  const verified = proof && wholeResponse && valueAtHttpPath(envelope, proof.completePath) === true
+    && valueAtHttpPath(envelope, proof.totalRowsPath) === rows.length;
+  return { rows, schema: probeJsonRows(rows), ...(verified ? { verifiedHttpRows: rows.length } : {}) };
 }
 
 export async function initializeDataConnections(db: Database): Promise<void> {
@@ -1217,6 +1235,8 @@ function mapConnectionRow(row: Record<string, unknown>): DataConnectionRecord {
 }
 
 function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, duplicate = false): InputSnapshotRecord {
+  const schema = probedSchemaSchema.parse(row.schema_json);
+  const options = row.capture_options as Partial<{ verifiedHttpRows: number }> | null;
   return {
     id: String(row.id),
     connectionId: String(row.connection_id),
@@ -1224,8 +1244,8 @@ function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, du
     owner: String(row.owner),
     ontology: String(row.ontology),
     snapshotDigest: String(row.snapshot_digest),
-    completeInput: row.complete_input === true,
-    schema: probedSchemaSchema.parse(row.schema_json),
+    completeInput: row.complete_input === true && (schema.format !== 'json' || options?.verifiedHttpRows === Number(row.row_count)),
+    schema,
     rowCount: Number(row.row_count),
     watermarkFrom: row.watermark_from !== null && row.watermark_from !== undefined ? String(row.watermark_from) : null,
     watermarkTo: row.watermark_to !== null && row.watermark_to !== undefined ? String(row.watermark_to) : null,
@@ -1611,7 +1631,7 @@ export class InputSnapshots {
       snapshotDigest = createHash('sha256').update(bytes).digest('hex');
       schema = fetched.schema;
       rowCount = finalRows.length;
-      captureOptions = { storageFormat: 'ndjson' };
+      captureOptions = { storageFormat: 'ndjson', verifiedHttpRows: fetched.verifiedHttpRows };
       storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', bytes);
     } else {
       const config = postgresReadOnlyConfigSchema.parse(connection.config);
@@ -1691,6 +1711,8 @@ export class InputSnapshots {
       storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', captured.bytes);
     }
 
+    const completeInput = connection.syncMode === 'snapshot' && input.watermarkFrom === undefined && input.watermarkTo === undefined
+      && (connection.kind !== 'http_json' || (captureOptions.storageFormat === 'ndjson' && captureOptions.verifiedHttpRows === rowCount));
     const id = randomUUID();
     return this.db.withOwner(access.actorOwner, async () => {
       const inserted = await this.db.query(
@@ -1714,7 +1736,7 @@ export class InputSnapshots {
           JSON.stringify(captureOptions),
           JSON.stringify(effectiveClassification),
           access.actorOwner,
-          connection.syncMode === 'snapshot' && input.watermarkFrom === undefined && input.watermarkTo === undefined,
+          completeInput,
         ],
         client,
       );
@@ -1730,6 +1752,8 @@ export class InputSnapshots {
       if (!existing.rows[0]) throw new Conflict('Failed to load existing input snapshot');
       const existingRecord = mapSnapshotRow(existing.rows[0], connection.name, true);
       access.requireDataClassification(existingRecord.classification);
+      if (existingRecord.completeInput && !completeInput)
+        throw new Conflict('Capture completeness differs from the existing observation; capture at a new observedAt');
       return existingRecord;
     });
   }

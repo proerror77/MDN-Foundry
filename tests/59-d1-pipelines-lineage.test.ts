@@ -853,3 +853,72 @@ test('authoritative full builds retract only the datasource contribution and pre
   assert.equal((await index.inspect(f.access, f.model, indexTxId)).state, 'applied');
   assert.deepEqual(await ids(), ['C','D','E']);
 });
+
+test('single-page HTTP responses require positive whole-export evidence before a full replacement', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-http-coverage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let payload: unknown, status = 200;
+  let headers: Record<string, string> = {};
+  const opts = {
+    snapshotStorageRoot: dir, allowLocalHttp: true,
+    httpFetch: async () => new Response(JSON.stringify(payload), { status, headers }),
+  };
+  const connections = new DataConnections(f.db, opts), snapshots = new InputSnapshots(f.db, opts);
+  const pipelines = new Pipelines(f.db, opts), index = new Indexing(f.db);
+  await setGrants(f.db, 'platform-owner', [
+    ...businessGrants(f.model), { resource: f.model.document.id, permission: 'edit_definition' },
+    { resource: resource(f.model.document.id, 'datasource', 'TestInventory'), permission: 'ingest_source' },
+  ]);
+  await f.access.refresh();
+  const config = { url: 'http://127.0.0.1/feed', itemsPath: 'items' };
+  const connection = { name: 'feed', kind: 'http_json', datasource: 'TestInventory' };
+  await connections.register(f.access, f.model, { ...connection, config });
+  const pipeline = await pipelines.register(f.access, f.model, {
+    name: 'load-http', version: '1.0.0', targetDatasource: 'TestInventory',
+    definition: { fullSyncBehavior: 'replace_datasource', primaryInput: 'raw', inputs: [{ alias: 'raw', connectionName: 'feed' }] },
+  });
+  let second = 0;
+  const capture = (input: { observedAt?: string; watermarkFrom?: string } = {}) => snapshots.capture(f.access, f.model, {
+    connectionName: 'feed', observedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, ++second)).toISOString(), ...input,
+  });
+  const run = (id: string) => pipelines.run(f.access, f.model, { pipelineId: pipeline.id, inputSnapshots: { raw: id } });
+  const pair = [{ id: 'A', name: 'Alpha' }, { id: 'B', name: 'Beta' }];
+  payload = { items: pair, export: { complete: true, total: 2 } };
+  const legacy = await capture();
+  assert.equal(legacy.completeInput, false);
+  assert.equal((await run(legacy.id)).state, 'aborted');
+  await connections.register(f.access, f.model, {
+    ...connection, config: { ...config, completeExport: { completePath: 'export.complete', totalRowsPath: 'export.total' } },
+  });
+  const verified = await capture();
+  assert.equal(verified.completeInput, true);
+  assert.equal((await run(verified.id)).state, 'succeeded');
+  await drainIndexing(index);
+  const ids = async () => (await new Objects(f.db, f.model, f.access).query({ type:'TestRecord' })).items.map(r => r.ref.id).sort();
+
+  for (const response of [
+    { body: { items: [pair[0]], nextCursor: 'more' } },
+    { body: { items: [pair[0]], export: { complete: false, total: 1 } } },
+    { body: { items: [pair[0]], export: { complete: true, total: 2 } } },
+    { body: { items: [pair[0]], export: { complete: true, total: 1 } }, headers: { Link: '</more>; rel="next"' } },
+    { body: { items: [pair[0]], export: { complete: true, total: 1 } }, status: 206 },
+  ]) {
+    payload = response.body; status = response.status ?? 200; headers = response.headers ?? {};
+    const partial = await capture();
+    assert.equal(partial.completeInput, false);
+    assert.equal((await run(partial.id)).state, 'aborted');
+  }
+  assert.deepEqual(await ids(), ['A','B']);
+  payload = { items: pair, export: { complete: false, total: 2 } }; status=200; headers={};
+  await assert.rejects(capture({ observedAt: verified.observedAt }), /completeness differs/);
+  // The broad complete_input field alone, e.g. an older receipt, is insufficient for an HTTP source.
+  await f.db.query(`UPDATE ${f.db.schema}.input_snapshots SET complete_input=true WHERE id=$1`, [legacy.id]);
+  assert.equal((await snapshots.get(f.access, f.model, legacy.id)).completeInput, false);
+  payload = { items: [pair[0]], export: { complete: true, total: 1 } };
+  assert.equal((await capture({watermarkFrom:'window-start'})).completeInput, false);
+  assert.equal((await run((await capture()).id)).state, 'succeeded');
+  await drainIndexing(index);
+  assert.deepEqual(await ids(), ['A']);
+});
