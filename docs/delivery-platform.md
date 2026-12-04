@@ -96,6 +96,29 @@ node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install 
 4. 非作废或已被 `bundle_activation_receipts` 引用的候选包在每个 `(bundle_digest, policy)` 下的最新评估记录；
 5. 永不删除 `bundle_activation_receipts`、`pipeline_definitions`、`data_connections` 与 `solution_installations`。
 
+### 6.1 对象最新血缘、快照载荷与日常清理命令
+
+`prune({ preserveLatestObjectOutcomes: true })` 另外保留每个对象最近一次行结果所在的过期构建：保留其构建记录、`lineage_edges` 和它最后产出的对象行结果，删除其余行结果。`trace_object_lineage` 因此总能追到对象最近一次来自哪个构建、快照和行位置。
+
+`packages/runtime/snapshot-retention.ts` 中的 `SnapshotPayloadRetention` 清理快照载荷文件，保留 `input_snapshots` 记录：
+1. 同一内容的快照共用一个载荷文件。共用该文件的快照全部早于保留期且都不再需要时，才删除文件；
+2. 每个数据连接的最新快照、运行中构建的输入、含未解决隔离行的构建输入，以及隔离行的来源快照，始终保留；
+3. 采集复用已有载荷时刷新文件修改时间。清理先把文件改为暂存名；修改时间仍在保留期内则恢复。采集发现文件已移走时重新写入；
+4. 删除后在快照记录上写入 `payload_expired_at`。读取这类快照时返回冲突错误，提示重新采集；
+5. 只处理快照根目录内的文件，并删除一天前遗留的 `.tmp` / `.expiring` 临时文件。快照根目录只能由一个安装使用。
+
+日常维护命令，建议每天运行一次：
+
+```bash
+node node_modules/@mdn-foundry/engine/apps/engine.js prune-delivery-artifacts [--dry-run] [--days=30] [--payload-days=7] [--owner=OWNER]
+```
+
+默认构建、行结果和字段血缘保留 30 天，每个对象的最新血缘长期保留；快照载荷保留 7 天。输出中 `artifacts` 为构建清理计数，`payloads` 为载荷清理计数；未配置 `EIGOS_PIPELINE_SNAPSHOT_DIR` 时 `payloads` 为 `null`。命令读取所有 owner 的数据：启用 owner 隔离时，经 `ADMIN_DATABASE_URL` 使用 schema 所有者连接。升级到此版本后，先运行 `upgrade` 或在线升级以添加 `payload_expired_at` 与 `skip_unchanged` 列；所有进程都运行新版本后再启用此命令。可先加 `--dry-run` 查看计数。
+
+### 6.2 输入未变时跳过构建
+
+`configure_pipeline_sync_schedule` 可设置 `skipUnchanged: true`。排程到期时照常采集快照。满足以下条件时不运行构建，只推进下次运行时间，`last_build_id` 仍指向上次构建：上次构建成功，使用当前发布版本和同一管道定义，没有失败或取消的索引事务，且各输入的内容摘要、解析选项、完整性和数据分级都与上次相同。重新配置时省略该字段会保留原设置。此选项默认关闭，因为跳过的全量构建不会再用同一快照覆盖其他写入方在此期间对对象的修改。
+
 ## 已安装方案的业务视图
 
 在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案。服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。

@@ -17,6 +17,8 @@ export const configurePipelineSyncScheduleSchema = z.strictObject({
   mode: z.enum(['full', 'incremental']).default('incremental'),
   enabled: z.boolean().default(true),
   startImmediately: z.boolean().default(false),
+  /** Skip the build when the inputs match the last successful build's. Left out, an existing schedule keeps its choice. */
+  skipUnchanged: z.boolean().optional(),
 });
 
 export const setPipelineSyncScheduleEnabledSchema = z.strictObject({
@@ -38,6 +40,7 @@ export interface PipelineSyncScheduleRecord {
   lastError: string | null;
   consecutiveFailures: number;
   checkpoints: Record<string, string>;
+  skipUnchanged: boolean;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -78,6 +81,7 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS claim_token uuid;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS skip_unchanged boolean NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS pipeline_sync_schedules_due
       ON ${s}.pipeline_sync_schedules (enabled, next_run_at ASC);
   `);
@@ -107,6 +111,7 @@ function mapScheduleRow(row: Record<string, unknown>): PipelineSyncScheduleRecor
     lastError: row.last_error ? String(row.last_error) : null,
     consecutiveFailures: Number(row.consecutive_failures ?? 0),
     checkpoints: parseCheckpoints(row.checkpoints),
+    skipUnchanged: row.skip_unchanged === true,
     createdBy: String(row.created_by),
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
@@ -120,6 +125,8 @@ export interface PipelineSyncTickResult {
   ontology: string;
   ok: boolean;
   fenced?: boolean;
+  /** The inputs matched the last successful build's, so no build ran. */
+  skipped?: boolean;
   build?: PipelineBuildRecord;
   error?: string;
 }
@@ -155,15 +162,16 @@ export class PipelineSyncScheduler {
       : new Date(Date.now() + input.intervalSeconds * 1000);
     const id = randomUUID();
     const res = await this.db.query(
-      `INSERT INTO ${this.db.schema}.pipeline_sync_schedules
-        (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      `INSERT INTO ${this.db.schema}.pipeline_sync_schedules AS existing
+        (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, created_by, skip_unchanged)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,coalesce($10::boolean, false))
        ON CONFLICT (owner, ontology, pipeline_id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
          mode = excluded.mode,
          enabled = excluded.enabled,
          next_run_at = excluded.next_run_at,
          created_by = excluded.created_by,
+         skip_unchanged = coalesce($10::boolean, existing.skip_unchanged),
          updated_at = now()
        RETURNING *`,
       [
@@ -176,6 +184,7 @@ export class PipelineSyncScheduler {
         input.enabled,
         nextRunAt,
         access.actorOwner,
+        input.skipUnchanged ?? null,
       ],
       client,
     );
@@ -314,6 +323,33 @@ export class PipelineSyncScheduler {
         }
       }
 
+      if (claimed.skipUnchanged && claimed.lastBuildId
+        && await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, Object.values(inputSnapshots))) {
+        const skippedRes = await this.db.query(
+          `UPDATE ${s}.pipeline_sync_schedules
+           SET last_run_at=$3,
+               last_error=NULL,
+               consecutive_failures=0,
+               checkpoints=$4,
+               next_run_at=$5,
+               claim_token=NULL,
+               lease_until=NULL,
+               updated_at=now()
+           WHERE id=$1 AND claim_token=$2`,
+          [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000)],
+        );
+        const fenced = skippedRes.rowCount !== 1;
+        return {
+          scheduleId: claimed.id,
+          pipelineId: claimed.pipelineId,
+          owner: claimed.owner,
+          ontology: claimed.ontology,
+          ok: !fenced,
+          skipped: true,
+          ...(fenced ? { fenced, error: 'Schedule lease was superseded before completion' } : {}),
+        };
+      }
+
       const build = await this.pipelines.run(access, model, {
         pipelineId: pipeline.id,
         inputSnapshots,
@@ -398,5 +434,47 @@ export class PipelineSyncScheduler {
       clearInterval(renewTimer);
       await renewing;
     }
+  }
+
+  /**
+   * Whether `buildId` already consumed these inputs: it succeeded on the live release for this pipeline, none of its
+   * index transactions failed, and its snapshots match these in content, capture options, completeness and
+   * classification.
+   */
+  private async inputsUnchanged(
+    access: Access,
+    model: PublishedOntology,
+    pipelineId: string,
+    buildId: string,
+    snapshotIds: string[],
+  ): Promise<boolean> {
+    const s = this.db.schema;
+    return this.db.withOwner(access.actorOwner, async () => {
+      const { rows: [row] } = await this.db.query<{ unchanged: boolean }>(
+        `WITH previous_build AS (
+           SELECT b.input_snapshot_ids, b.index_tx_ids
+           FROM ${s}.pipeline_builds b
+           WHERE b.id = $1 AND b.owner = $2 AND b.ontology = $3 AND b.pipeline_id = $4 AND b.release = $5
+             AND b.state = 'succeeded'
+         ),
+         previous_inputs AS (
+           SELECT i.connection_id, i.snapshot_digest, i.capture_options, i.complete_input, i.classification
+           FROM previous_build p JOIN ${s}.input_snapshots i ON i.id = ANY(p.input_snapshot_ids)
+         ),
+         current_inputs AS (
+           SELECT connection_id, snapshot_digest, capture_options, complete_input, classification
+           FROM ${s}.input_snapshots WHERE id = ANY($6::uuid[])
+         )
+         SELECT EXISTS (SELECT 1 FROM previous_build)
+           AND NOT EXISTS (
+             SELECT 1 FROM previous_build p JOIN ${s}.index_transactions t ON t.id = ANY(p.index_tx_ids)
+             WHERE t.state IN ('failed', 'canceled')
+           )
+           AND NOT EXISTS (SELECT * FROM previous_inputs EXCEPT SELECT * FROM current_inputs)
+           AND NOT EXISTS (SELECT * FROM current_inputs EXCEPT SELECT * FROM previous_inputs) AS unchanged`,
+        [buildId, access.principal.owner, model.document.id, pipelineId, model.release, snapshotIds],
+      );
+      return row?.unchanged === true;
+    });
   }
 }

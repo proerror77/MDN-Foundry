@@ -1,0 +1,347 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { DeliveryArtifactRetention } from '../packages/runtime/log-retention.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { PipelineSyncScheduler } from '../packages/runtime/pipeline-sync.js';
+import { Lineage, Pipelines } from '../packages/runtime/pipelines.js';
+import { pruneDeliveryArtifacts, SnapshotPayloadRetention } from '../packages/runtime/snapshot-retention.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { fixture } from './platform-fixture.js';
+
+const DAY = 86_400_000;
+
+const ontology: OntologyDocument = {
+  id: 'PayloadRetentionLab',
+  version: '1',
+  objectTypes: [
+    {
+      apiName: 'Shipment',
+      displayName: 'Shipment',
+      description: 'Payload retention test shipment',
+      primaryKey: 'id',
+      titleProperty: 'code',
+      properties: {
+        id: { description: 'Shipment ID', schema: { type: 'string', minLength: 1 }, required: true },
+        code: { description: 'Shipment code', schema: { type: 'string', minLength: 1 }, required: true },
+        etaHours: { description: 'ETA hours', schema: { type: 'number' }, required: true },
+      },
+      interfaces: {},
+    },
+  ],
+  interfaceTypes: [],
+  linkTypes: [],
+  functionTypes: [
+    {
+      apiName: 'ReadShipmentFeed',
+      description: 'Source reader for shipments',
+      parameters: { type: 'object' },
+      returns: { type: 'object' },
+      source: 'FreightFeed',
+    },
+  ],
+  dataSources: [
+    {
+      apiName: 'ShipmentFeed',
+      objectType: 'Shipment',
+      function: 'ReadShipmentFeed',
+      properties: { id: 'id', code: 'code', etaHours: 'etaHours' },
+    },
+  ],
+  actionTypes: [],
+};
+
+const bindings = {
+  describe: () => ({
+    functions: { ReadShipmentFeed: 'ReadShipmentFeed:v1' },
+    sources: { FreightFeed: 'FreightFeed:v1' },
+  }),
+};
+
+async function lab(t: TestContext) {
+  const f = await fixture();
+  t.after(f.close);
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-payload-retention-'));
+  const inputDir = join(workDir, 'inputs');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(inputDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  await setGrants(f.db, 'publisher', [
+    { resource: 'PlatformFixture', permission: 'manage_definition' },
+    { resource: ontology.id, permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metadata = new Metadata(f.db, ontology.id);
+  const model = await metadata.publish(ontology, bindings, f.publisher);
+  const owner = 'payload-owner';
+  await setGrants(f.db, owner, [
+    ...businessGrants(model),
+    { resource: ontology.id, permission: 'view_definition' },
+    { resource: ontology.id, permission: 'edit_definition' },
+    { resource: ontology.id, permission: 'manage_definition' },
+    { resource: resource(ontology.id, 'datasource', 'ShipmentFeed'), permission: 'ingest_source' },
+  ]);
+  const access = await Access.load(f.db, { owner, scopes: ['ontology:read', 'ontology:write'] });
+  const options = { allowedInputRoots: [inputDir], snapshotStorageRoot: snapshotDir };
+  const connections = new DataConnections(f.db, options);
+  const snapshots = new InputSnapshots(f.db, options);
+  const pipelines = new Pipelines(f.db, options);
+  const write = (name: string, body: string) => writeFileSync(join(inputDir, name), body, 'utf8');
+  // A connection's file must exist when it is registered.
+  const connect = async (name: string, body: string) => {
+    write(`${name}.csv`, body);
+    await connections.register(access, model, { name, kind: 'file_csv', datasource: 'ShipmentFeed', config: { path: `${name}.csv` } });
+    return pipelines.register(access, model, {
+      name: `pipe-${name}`,
+      version: '1.0.0',
+      targetDatasource: 'ShipmentFeed',
+      definition: {
+        primaryInput: 'raw',
+        inputs: [{ alias: 'raw', connectionName: name }],
+        steps: [{ id: 'parse', kind: 'normalize', rules: [{ field: 'etaHours', parseNumber: true }] }],
+        expectations: [{ name: 'eta-not-null', kind: 'not_null', field: 'etaHours', onFailure: 'quarantine_row' }],
+      },
+    });
+  };
+  const capture = (connectionName: string, observedAt: string) => snapshots.capture(access, model, { connectionName, observedAt });
+  return { f, metadata, model, owner, access, options, snapshots, pipelines, snapshotDir, inputDir, write, connect, capture };
+}
+
+test('snapshot payload retention removes expired payload files and keeps the snapshot records', async t => {
+  const { f, model, owner, access, snapshots, pipelines, snapshotDir, inputDir, write, connect, capture } = await lab(t);
+  const s = f.db.schema;
+
+  // conn-a: a payload only an old snapshot uses (v1), and one the latest snapshot shares (v2).
+  await connect('conn-a', 'id,code,etaHours\na1,A-1,1\n');
+  const a1 = await capture('conn-a', '2026-01-01T00:00:00Z');
+  write('conn-a.csv', 'id,code,etaHours\na1,A-1,2\n');
+  const a2 = await capture('conn-a', '2026-01-02T00:00:00Z');
+  // A capture that reuses a payload refreshes its mtime, so retention sees it in use.
+  utimesSync(a2.storageUri, new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
+  const a3 = await capture('conn-a', '2026-01-03T00:00:00Z');
+  assert.equal(a3.storageUri, a2.storageUri);
+  assert.ok(statSync(a3.storageUri).mtimeMs > Date.now() - 60_000, 'reusing a payload refreshes its mtime');
+
+  // conn-b: an old snapshot read by a build with an open quarantined row stays.
+  const pipeB = await connect('conn-b', 'id,code,etaHours\nb1,B-1,\n');
+  const b1 = await capture('conn-b', '2026-01-01T00:00:00Z');
+  const quarantinedBuild = await pipelines.run(access, model, { pipelineId: pipeB.id, inputSnapshots: { raw: b1.id }, mode: 'full' });
+  assert.equal((await pipelines.listQuarantined(access, model, quarantinedBuild.id)).length, 1);
+  write('conn-b.csv', 'id,code,etaHours\nb1,B-1,5\n');
+  await capture('conn-b', '2026-01-02T00:00:00Z');
+
+  // conn-c: an old payload a capture touched within the window stays.
+  await connect('conn-c', 'id,code,etaHours\nc1,C-1,1\n');
+  const c1 = await capture('conn-c', '2026-01-01T00:00:00Z');
+  write('conn-c.csv', 'id,code,etaHours\nc1,C-1,2\n');
+  await capture('conn-c', '2026-01-02T00:00:00Z');
+
+  // conn-d: a record whose payload lies outside the snapshot root is never touched.
+  await connect('conn-d', 'id,code,etaHours\nd1,D-1,1\n');
+  const d1 = await capture('conn-d', '2026-01-01T00:00:00Z');
+  write('conn-d.csv', 'id,code,etaHours\nd1,D-1,2\n');
+  await capture('conn-d', '2026-01-02T00:00:00Z');
+  const outside = join(inputDir, 'outside-copy.csv');
+  copyFileSync(d1.storageUri, outside);
+  await f.db.query(`UPDATE ${s}.input_snapshots SET storage_uri=$2 WHERE id=$1`, [d1.id, outside]);
+
+  const now = new Date(Date.now() + 30 * DAY);
+  utimesSync(c1.storageUri, new Date(now.getTime() - DAY), new Date(now.getTime() - DAY));
+
+  // Leftovers of interrupted writes: only matching names older than a day go.
+  const ownerDir = dirname(a1.storageUri);
+  assert.equal(ownerDir, join(snapshotDir, createHash('sha256').update(owner).digest('hex').slice(0, 24)));
+  const staleTemp = join(ownerDir, `.${'0'.repeat(64)}.csv.${randomUUID()}.tmp`);
+  const freshTemp = join(ownerDir, `.${'1'.repeat(64)}.csv.${randomUUID()}.expiring`);
+  const foreign = join(ownerDir, '.notes.tmp');
+  for (const path of [staleTemp, freshTemp, foreign]) writeFileSync(path, 'x');
+  utimesSync(staleTemp, new Date(now.getTime() - 2 * DAY), new Date(now.getTime() - 2 * DAY));
+  utimesSync(freshTemp, new Date(now.getTime() - 3_600_000), new Date(now.getTime() - 3_600_000));
+  utimesSync(foreign, new Date(now.getTime() - 9 * DAY), new Date(now.getTime() - 9 * DAY));
+
+  const retention = new SnapshotPayloadRetention(f.db, snapshotDir);
+  const preview = await retention.prune({ days: 7, now, dryRun: true });
+  assert.deepEqual(
+    { expired: { ...preview.expired, bytes: preview.expired.bytes > 0 }, reused: preview.reused, outsideRoot: preview.outsideRoot, temporaryFiles: preview.temporaryFiles },
+    { expired: { payloads: 1, bytes: true, snapshots: 1 }, reused: 1, outsideRoot: 1, temporaryFiles: 1 },
+  );
+  assert.ok(existsSync(a1.storageUri) && existsSync(staleTemp), 'a dry run changes nothing');
+
+  const pruned = await retention.prune({ days: 7, now });
+  assert.deepEqual(pruned.expired, preview.expired);
+  assert.equal(pruned.reused, 1);
+  assert.equal(pruned.outsideRoot, 1);
+  assert.equal(pruned.temporaryFiles, 1);
+
+  assert.equal(existsSync(a1.storageUri), false, 'the payload only an old snapshot used is gone');
+  assert.ok(existsSync(a2.storageUri), 'the payload the latest snapshot shares stays');
+  assert.ok(existsSync(b1.storageUri), 'a payload a quarantine replay may need stays');
+  assert.ok(existsSync(c1.storageUri), 'a payload reused within the window stays');
+  assert.ok(existsSync(outside), 'a payload outside the snapshot root is never touched');
+  assert.deepEqual([existsSync(staleTemp), existsSync(freshTemp), existsSync(foreign)], [false, true, true]);
+
+  const marked = await f.db.query<{ id: string; payload_expired_at: Date | null }>(
+    `SELECT id, payload_expired_at FROM ${s}.input_snapshots WHERE id = ANY($1::uuid[]) ORDER BY observed_at, id`,
+    [[a1.id, a2.id, a3.id, b1.id, c1.id, d1.id]],
+  );
+  assert.equal(marked.rowCount, 6, 'snapshot records are kept');
+  assert.deepEqual(marked.rows.filter(row => row.payload_expired_at).map(row => row.id), [a1.id]);
+  await assert.rejects(snapshots.readAllRows(access, model, a1.id), /payload expired under snapshot retention/);
+  assert.equal((await snapshots.readAllRows(access, model, a3.id)).rows.length, 1);
+  assert.equal((await snapshots.readAllRows(access, model, b1.id)).rows.length, 1);
+
+  const again = await retention.prune({ days: 7, now });
+  assert.deepEqual(again.expired, { payloads: 0, bytes: 0, snapshots: 0 });
+
+  // Capturing the same content again writes the payload back.
+  write('conn-a.csv', 'id,code,etaHours\na1,A-1,1\n');
+  const a4 = await capture('conn-a', '2026-01-04T00:00:00Z');
+  assert.equal(a4.storageUri, a1.storageUri);
+  assert.equal((await snapshots.readAllRows(access, model, a4.id)).rows.length, 1);
+});
+
+test('delivery retention keeps each object\'s latest lineage and sheds the rest of its build', async t => {
+  const { f, model, access, pipelines, write, connect, capture } = await lab(t);
+  const s = f.db.schema;
+  const pipe = await connect('conn-l', 'id,code,etaHours\n');
+  const run = async (body: string, observedAt: string) => {
+    write('conn-l.csv', body);
+    const snap = await capture('conn-l', observedAt);
+    return pipelines.run(access, model, { pipelineId: pipe.id, inputSnapshots: { raw: snap.id }, mode: 'full' });
+  };
+  // l3 leaves the source after the first build, so that build holds its latest lineage.
+  const first = await run('id,code,etaHours\nl1,L-1,1\nl2,L-2,2\nl3,L-3,3\n', '2026-01-01T00:00:00Z');
+  const second = await run('id,code,etaHours\nl1,L-1,1\nl2,L-2,2\n', '2026-01-02T00:00:00Z');
+  const third = await run('id,code,etaHours\nl1,L-1,1\nl2,L-2,4\n', '2026-01-03T00:00:00Z');
+  const count = async (table: string, buildId: string) =>
+    Number((await f.db.query(`SELECT count(*) AS n FROM ${s}.${table} WHERE build_id=$1`, [buildId])).rows[0]!.n);
+  assert.deepEqual([await count('pipeline_row_outcomes', first.id), await count('pipeline_row_outcomes', second.id)], [3, 2]);
+  const secondEdges = await count('lineage_edges', second.id);
+  const firstEdges = await count('lineage_edges', first.id);
+  assert.ok(secondEdges > 0 && firstEdges > 0);
+
+  const retention = new DeliveryArtifactRetention(f.db);
+  const now = new Date(Date.now() + 60 * DAY);
+  const withoutObjects = await retention.prune({ days: 30, now, dryRun: true });
+  assert.equal(withoutObjects.deleted.pipelineBuilds, 2, 'without the option both older builds go');
+  assert.equal(withoutObjects.objectLineage, undefined);
+
+  const preview = await retention.prune({ days: 30, now, dryRun: true, preserveLatestObjectOutcomes: true });
+  assert.deepEqual(preview.objectLineage, { retainedBuilds: 1, supersededOutcomes: 2 });
+  assert.deepEqual(preview.deleted, {
+    pipelineRowOutcomes: 4,
+    quarantinedRows: 0,
+    lineageEdges: secondEdges,
+    pipelineBuilds: 1,
+    candidateBundleEvaluations: 0,
+  });
+  assert.equal(await count('pipeline_row_outcomes', first.id), 3, 'a dry run changes nothing');
+
+  const pruned = await retention.prune({ days: 30, now, preserveLatestObjectOutcomes: true });
+  assert.deepEqual(pruned.deleted, preview.deleted);
+  assert.deepEqual(pruned.objectLineage, preview.objectLineage);
+  const builds = (await f.db.query(`SELECT id FROM ${s}.pipeline_builds WHERE id = ANY($1::uuid[])`, [[first.id, second.id, third.id]]))
+    .rows.map(row => row.id).sort();
+  assert.deepEqual(builds, [first.id, third.id].sort());
+  const firstOutcomes = await f.db.query(`SELECT object_id FROM ${s}.pipeline_row_outcomes WHERE build_id=$1`, [first.id]);
+  assert.deepEqual(firstOutcomes.rows.map(row => row.object_id), ['l3']);
+  assert.equal(await count('lineage_edges', first.id), firstEdges);
+  assert.equal(await count('pipeline_row_outcomes', third.id), 2);
+
+  const lineage = new Lineage(f.db);
+  const l3 = await lineage.traceObject(access, model, { type: 'Shipment', id: 'l3' });
+  assert.deepEqual(l3.records.map(record => record.buildId), [first.id]);
+  assert.ok(l3.edges.length > 0, 'the field lineage of the kept build stays');
+  const l1 = await lineage.traceObject(access, model, { type: 'Shipment', id: 'l1' });
+  assert.deepEqual(l1.records.map(record => record.buildId), [third.id]);
+
+  const again = await retention.prune({ days: 30, now, preserveLatestObjectOutcomes: true });
+  assert.deepEqual(again.objectLineage, { retainedBuilds: 1, supersededOutcomes: 0 });
+  assert.equal(again.deleted.pipelineBuilds, 0);
+
+  // The maintenance command runs both retentions with the agreed defaults.
+  const both = await pruneDeliveryArtifacts(f.db, undefined, { days: 30, payloadDays: 7, now, dryRun: true });
+  assert.equal(both.payloads, null, 'without a snapshot root payloads are left alone');
+  assert.deepEqual(both.artifacts.objectLineage, { retainedBuilds: 1, supersededOutcomes: 0 });
+});
+
+test('a sync schedule that skips unchanged inputs runs no build until the inputs change', async t => {
+  const { f, metadata, model, access, options, write, connect } = await lab(t);
+  const s = f.db.schema;
+  const pipe = await connect('conn-s', 'id,code,etaHours\ns1,S-1,1\n');
+  const scheduler = new PipelineSyncScheduler(f.db, options);
+  const configured = await scheduler.configure(access, model, {
+    pipelineId: pipe.id, intervalSeconds: 60, mode: 'full', startImmediately: true, skipUnchanged: true,
+  });
+  assert.equal(configured.skipUnchanged, true);
+
+  // Whole seconds: schedule times round-trip through the database without milliseconds.
+  let now = new Date(Math.ceil((Date.now() + 1000) / 1000) * 1000);
+  const tick = async () => {
+    now = new Date(now.getTime() + 61_000);
+    return scheduler.tickOne(metadata, now);
+  };
+  const builds = async () => Number((await f.db.query(
+    `SELECT count(*) AS n FROM ${s}.pipeline_builds WHERE pipeline_id=$1`, [pipe.id])).rows[0]!.n);
+
+  const first = await tick();
+  assert.equal(first?.ok, true);
+  assert.equal(first?.skipped, undefined);
+  assert.equal(await builds(), 1);
+
+  const skipped = await tick();
+  assert.deepEqual({ ok: skipped?.ok, skipped: skipped?.skipped, build: skipped?.build }, { ok: true, skipped: true, build: undefined });
+  assert.equal(await builds(), 1);
+  const [schedule] = await scheduler.list(access, model);
+  assert.equal(schedule!.lastBuildId, first!.build!.id, 'the last build stays the one that consumed these inputs');
+  assert.equal(schedule!.consecutiveFailures, 0);
+  assert.equal(schedule!.lastRunAt, now.toISOString());
+  assert.equal(schedule!.nextRunAt, new Date(now.getTime() + 60_000).toISOString());
+
+  write('conn-s.csv', 'id,code,etaHours\ns1,S-1,2\n');
+  const changed = await tick();
+  assert.equal(changed?.skipped, undefined);
+  assert.equal(await builds(), 2);
+
+  // Reconfiguring without the option keeps it; turning it off builds every time again.
+  const kept = await scheduler.configure(access, model, { pipelineId: pipe.id, intervalSeconds: 60, mode: 'full', startImmediately: true });
+  assert.equal(kept.skipUnchanged, true);
+  assert.equal((await tick())?.skipped, true);
+  await scheduler.configure(access, model, { pipelineId: pipe.id, intervalSeconds: 60, mode: 'full', startImmediately: true, skipUnchanged: false });
+  assert.equal((await tick())?.skipped, undefined);
+  assert.equal(await builds(), 3);
+
+  // A failed last build is never treated as having consumed the inputs.
+  await scheduler.configure(access, model, { pipelineId: pipe.id, intervalSeconds: 60, mode: 'full', startImmediately: true, skipUnchanged: true });
+  const [latest] = await scheduler.list(access, model);
+  await f.db.query(`UPDATE ${s}.pipeline_builds SET state='failed' WHERE id=$1`, [latest!.lastBuildId]);
+  assert.equal((await tick())?.skipped, undefined);
+  assert.equal(await builds(), 4);
+});
+
+test('an online upgrade adds the payload retention and unchanged-sync columns to an older database', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const s = f.db.schema;
+  // Match a 0.16 database from before payload retention.
+  await f.db.query(`ALTER TABLE ${s}.input_snapshots DROP COLUMN payload_expired_at`);
+  await f.db.query(`ALTER TABLE ${s}.pipeline_sync_schedules DROP COLUMN skip_unchanged`);
+  const upgraded = await upgradePublicationStorage(f.db, { mode: 'online', lockTimeoutMs: 250, maxLockAttempts: 2 });
+  assert.equal(upgraded.mode, 'online');
+  await f.db.query(`SELECT payload_expired_at FROM ${s}.input_snapshots LIMIT 0`);
+  const { rows: [column] } = await f.db.query<{ is_nullable: string; column_default: string }>(
+    `SELECT is_nullable, column_default FROM information_schema.columns
+     WHERE table_schema = trim(both '"' from $1) AND table_name = 'pipeline_sync_schedules'
+       AND column_name = 'skip_unchanged'`,
+    [s],
+  );
+  assert.deepEqual(column, { is_nullable: 'NO', column_default: 'false' });
+});

@@ -313,6 +313,18 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await runLockSafeDdl(db, solutionInstallJobsDdl(db.schema), opts);
     },
   },
+  {
+    id: 'pipeline-payload-retention-and-unchanged-sync',
+    phase: 'expand',
+    description: 'Mark snapshots whose payload retention removed, and let sync schedules skip builds of unchanged inputs',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'input_snapshots', column: 'payload_expired_at', definition: 'timestamptz' }, opts);
+      await ensureColumnOnline(db, {
+        table: 'pipeline_sync_schedules', column: 'skip_unchanged', definition: 'boolean NOT NULL DEFAULT false',
+      }, opts);
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {
