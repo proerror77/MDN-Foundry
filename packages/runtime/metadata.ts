@@ -14,6 +14,7 @@ import {
 import {
   copySemanticIndexes,
   moveSemanticIndexesInPlace,
+  retireSemanticIndex,
   semanticFingerprint,
   syncSemanticIndexesIncremental,
   validateSemanticIndexes,
@@ -2170,6 +2171,37 @@ export class Metadata {
         objectsDeleted: objectsRes.rowCount ?? 0,
         linksDeleted: linksRes.rowCount ?? 0,
       };
+    });
+  }
+
+  /**
+   * Retires a semantic index of the Ontology: removes its configuration, vectors and cursors from every publication,
+   * so a publication that changes or removes its embedding Function no longer conflicts with it. Searches by its name
+   * then find no index. Retirement needs `manage_definition` and runs on the admin connection under the publication
+   * lock, because the vectors of every owner go.
+   */
+  async retireSemanticIndex(
+    access: Access,
+    name: string,
+    ontologyId = this.ontologyId,
+    options?: { catalogRole?: string },
+  ) {
+    await access.refresh();
+    access.require(ontologyId, 'manage_definition', ontologyId);
+    const targetDb = this.adminDb;
+    return targetDb.transaction(async client => {
+      await targetDb.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [targetDb.lockKey('publication', ontologyId)],
+        client,
+      );
+      await assertCatalogUnrestricted(targetDb, client, 'Metadata.retireSemanticIndex', options?.catalogRole);
+      const live = (await targetDb.query<{ release: string }>(
+        `SELECT release FROM ${targetDb.schema}.ontology WHERE id=$1`, [ontologyId], client)).rows[0]?.release;
+      const retired = await retireSemanticIndex(targetDb, ontologyId, name, live, client);
+      if (targetDb === this.db) await access.refresh(client);
+      else await access.refresh();
+      return retired;
     });
   }
 

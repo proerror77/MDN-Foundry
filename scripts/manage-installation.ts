@@ -20,7 +20,7 @@ export async function manageInstallation(installation: Installation, [command, a
         version: model.document.version, digest: model.digest, document: model.document }) + '\n');
     } else console.log(JSON.stringify({ id: model.document.id, version: model.document.version, digest: model.digest,
       objects: model.objects.size, interfaces: model.interfaces.size, links: model.links.size, actions: model.actions.size, functions: model.functions.size }));
-  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate', 'prune-projections', 'reconcile-solution-install'].includes(command ?? '')) {
+  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate', 'prune-projections', 'retire-semantic-index', 'reconcile-solution-install'].includes(command ?? '')) {
     const opened = openInstallation(installation);
     const { db } = opened;
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL;
@@ -66,6 +66,10 @@ export async function manageInstallation(installation: Installation, [command, a
       } else if (command === 'prune-projections') {
         const access = await Access.load(db, publisher);
         console.log(JSON.stringify(await metadata.pruneRetiredProjections(access, model.document.id)));
+      } else if (command === 'retire-semantic-index') {
+        if (!argument) throw new Error('Provide the name of the semantic index to retire');
+        const access = await Access.load(db, publisher);
+        console.log(JSON.stringify(await metadata.retireSemanticIndex(access, argument, model.document.id)));
       } else {
         await db.withOwner(publisher.owner, async () => {
           const access = await Access.load(db, publisher), bindings = installation.assemble(db);

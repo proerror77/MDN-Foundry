@@ -13,13 +13,8 @@ import { Objects, querySchema } from './objects.js';
 import { checkScenario, viewTables } from './scenario-store.js';
 import { scenarioMetadataType } from './scenario-metadata.js';
 import { pgvectorNamespace } from './semantic-pgvector.js';
-import { semanticIndexBinding } from './semantic-publication.js';
+import { semanticIndexBinding, semanticIndexName as indexName } from './semantic-publication.js';
 import { nestedValue, propertyPathSchema } from './query-filter.js';
-
-const indexName = z
-  .string()
-  .regex(/^[A-Za-z][A-Za-z0-9]*$/)
-  .max(80);
 export const semanticConfigureSchema = z.strictObject({
   name: indexName,
   type: z.string().min(1),

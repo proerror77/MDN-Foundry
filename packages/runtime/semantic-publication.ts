@@ -1,8 +1,14 @@
 import { createHash } from 'node:crypto';
-import { Conflict } from '../core/identity.js';
+import { z } from 'zod';
+import { Conflict, NotFound } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
 import type { Database, Sql } from './database.js';
 import type { BindingManifest } from './metadata.js';
+
+export const semanticIndexName = z
+  .string()
+  .regex(/^[A-Za-z][A-Za-z0-9]*$/)
+  .max(80);
 
 export type SemanticIndexInput = {
   name: string; type: string; property: string; embeddingFunction: string; dimensions: number;
@@ -21,6 +27,53 @@ type StoredSemanticIndex = {
 };
 
 const DEFAULT_SEMANTIC_PAGE_SIZE = 500;
+
+export type RetiredSemanticIndex = {
+  name: string;
+  /** Whether the live publication had the index. */
+  live: boolean;
+  /** Publications that had the index, live, prepared and retired ones. */
+  releases: number;
+  vectors: number;
+  cursors: number;
+};
+
+/**
+ * Deletes a semantic index from every publication of `ontology`: its configuration, vectors and cursors. No later
+ * publication carries or validates it, so its embedding Function can change or be removed, and its name can be
+ * configured again. A prepared candidate loses it too, because activation copies indexes onto the candidate's own rows.
+ *
+ * The caller holds the publication lock on a connection that row security does not restrict. Locking the configuration
+ * rows first makes an indexer write that already holds them finish before its vectors are deleted; a later write fails
+ * on the missing configuration.
+ */
+export async function retireSemanticIndex(
+  db: Database,
+  ontology: string,
+  name: string,
+  liveRelease: string | undefined,
+  client: Sql,
+): Promise<RetiredSemanticIndex> {
+  semanticIndexName.parse(name);
+  const configured = (await db.query<{ release: string }>(
+    `SELECT release FROM ${db.schema}.semantic_indexes WHERE ontology=$1 AND name=$2 ORDER BY release FOR UPDATE`,
+    [ontology, name],
+    client,
+  )).rows;
+  if (!configured.length) throw new NotFound(`Semantic index ${name} is not configured`);
+  const cursors = await db.query(
+    `DELETE FROM ${db.schema}.semantic_index_cursors WHERE ontology=$1 AND name=$2`, [ontology, name], client);
+  const vectors = await db.query(
+    `DELETE FROM ${db.schema}.semantic_vectors WHERE ontology=$1 AND name=$2`, [ontology, name], client);
+  await db.query(`DELETE FROM ${db.schema}.semantic_indexes WHERE ontology=$1 AND name=$2`, [ontology, name], client);
+  return {
+    name,
+    live: configured.some(row => row.release === liveRelease),
+    releases: configured.length,
+    vectors: vectors.rowCount ?? 0,
+    cursors: cursors.rowCount ?? 0,
+  };
+}
 
 /** Configuration and publication use the same stored-text and versioned-model contract. */
 export function semanticIndexBinding(model: Ontology, bindings: BindingManifest, input: SemanticIndexInput) {
