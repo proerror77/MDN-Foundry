@@ -10,6 +10,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { Metadata, type ProjectionTransform } from '../packages/runtime/metadata.js';
+import { pruneDeliveryArtifacts, type DeliveryRetentionRun } from '../packages/runtime/snapshot-retention.js';
 
 export async function manageInstallation(installation: Installation, [command, argument, ...remaining]: string[]) {
   if (command === 'check' || command === 'export') {
@@ -92,5 +93,42 @@ export async function manageInstallation(installation: Installation, [command, a
       await catalogDb?.close();
       await db.close();
     }
+  } else if (command === 'prune-delivery-artifacts') {
+    const run = deliveryRetentionRun([argument, ...remaining]);
+    const { db } = openInstallation(installation);
+    const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL;
+    const schemaOwner = adminUrl && adminUrl !== process.env.DATABASE_URL
+      ? new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, db.runtimeId, undefined, false)
+      : db;
+    try {
+      const snapshotRoot = configuredDataConnectionOptions()?.snapshotStorageRoot;
+      console.log(JSON.stringify(await pruneDeliveryArtifacts(schemaOwner, snapshotRoot, run)));
+    } finally {
+      if (schemaOwner !== db) await schemaOwner.close();
+      await db.close();
+    }
   } else throw new Error('Unsupported installation command: ' + command);
+}
+
+/** `prune-delivery-artifacts [--dry-run] [--days=30] [--payload-days=7] [--owner=OWNER]` */
+function deliveryRetentionRun(args: (string | undefined)[]): DeliveryRetentionRun {
+  const run: DeliveryRetentionRun = { days: 30, payloadDays: 7, dryRun: false };
+  for (const arg of args) {
+    if (!arg) continue;
+    const match = /^--(dry-run|days|payload-days|owner)(?:=(.+))?$/.exec(arg);
+    if (!match) throw new Error(`Unknown option ${arg}; use --dry-run, --days=N, --payload-days=N or --owner=OWNER`);
+    const [, flag, value] = match;
+    if (flag === 'dry-run') {
+      if (value !== undefined) throw new Error('--dry-run takes no value');
+      run.dryRun = true;
+    } else if (value === undefined) throw new Error(`Give --${flag} a value`);
+    else if (flag === 'owner') run.owner = value;
+    else {
+      const days = Number(value);
+      if (!Number.isInteger(days) || days < 1) throw new Error(`--${flag} needs a positive whole number of days`);
+      if (flag === 'days') run.days = days;
+      else run.payloadDays = days;
+    }
+  }
+  return run;
 }

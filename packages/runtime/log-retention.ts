@@ -312,6 +312,12 @@ export interface DeliveryArtifactRetentionOptions {
   dryRun?: boolean;
   /** Minimum latest builds retained per (owner, ontology, pipeline_id) regardless of age. Defaults to 1. */
   preserveLatestBuildsPerPipeline?: number;
+  /**
+   * Keep every object's latest lineage regardless of age: an expired build that produced an object's latest row
+   * outcome keeps its build record, its lineage edges and the outcomes of the objects it last produced. Its other
+   * outcomes are deleted.
+   */
+  preserveLatestObjectOutcomes?: boolean;
 }
 
 export interface DeliveryArtifactRetentionResult {
@@ -324,6 +330,8 @@ export interface DeliveryArtifactRetentionResult {
     pipelineBuilds: number;
     candidateBundleEvaluations: number;
   };
+  /** Present with `preserveLatestObjectOutcomes`: expired builds kept for object lineage, and outcomes they shed. */
+  objectLineage?: { retainedBuilds: number; supersededOutcomes: number };
 }
 
 /**
@@ -413,7 +421,11 @@ export class DeliveryArtifactRetention {
         [owner, preserveLatest, cutoff],
         client,
       );
-      const prunableBuildIds = buildRows.map(r => r.id);
+      const objectLineageBuildIds = options.preserveLatestObjectOutcomes
+        ? await this.objectLineageBuilds(buildRows.map(r => r.id), owner, client)
+        : [];
+      const retainedForObjects = new Set(objectLineageBuildIds);
+      const prunableBuildIds = buildRows.map(r => r.id).filter(id => !retainedForObjects.has(id));
 
       // 2. Count / delete dependent row outcomes for prunable builds first (frees FK to quarantined_rows).
       const { rows: [outcomeRow] } = await this.db.query<{ n: number }>(
@@ -421,7 +433,16 @@ export class DeliveryArtifactRetention {
         [prunableBuildIds],
         client,
       );
-      const pipelineRowOutcomes = outcomeRow?.n ?? 0;
+      const { rows: [supersededRow] } = objectLineageBuildIds.length
+        ? await this.db.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM ${s}.pipeline_row_outcomes o
+           WHERE o.build_id = ANY($1::uuid[]) AND ${supersededOutcome(s)}`,
+          [objectLineageBuildIds],
+          client,
+        )
+        : { rows: [{ n: 0 }] };
+      const supersededOutcomes = supersededRow?.n ?? 0;
+      const pipelineRowOutcomes = (outcomeRow?.n ?? 0) + supersededOutcomes;
 
       // 3. Identify resolved & expired quarantined_rows whose referencing outcomes are all being pruned.
       const { rows: quarantinedRowsToDelete } = await this.db.query<{ id: string }>(
@@ -488,6 +509,13 @@ export class DeliveryArtifactRetention {
             client,
           );
         }
+        if (objectLineageBuildIds.length) {
+          await this.db.query(
+            `DELETE FROM ${s}.pipeline_row_outcomes o WHERE o.build_id = ANY($1::uuid[]) AND ${supersededOutcome(s)}`,
+            [objectLineageBuildIds],
+            client,
+          );
+        }
         if (prunableQuarantinedIds.length) {
           await this.db.query(
             `DELETE FROM ${s}.quarantined_rows WHERE id = ANY($1::uuid[])`,
@@ -527,7 +555,55 @@ export class DeliveryArtifactRetention {
           pipelineBuilds: prunableBuildIds.length,
           candidateBundleEvaluations: prunableEvalIds.length,
         },
+        ...(options.preserveLatestObjectOutcomes
+          ? { objectLineage: { retainedBuilds: objectLineageBuildIds.length, supersededOutcomes } }
+          : {}),
       };
     });
   }
+
+  /**
+   * Expired builds that produced some object's latest row outcome, plus the builds they must keep with them: their
+   * replay parents and the replays of their quarantined rows, as for kept builds.
+   */
+  private async objectLineageBuilds(candidates: string[], owner: string | null, client: Sql): Promise<string[]> {
+    if (!candidates.length) return [];
+    const s = this.db.schema;
+    const { rows } = await this.db.query<{ id: string }>(
+      `WITH RECURSIVE candidates AS (
+         SELECT unnest($1::uuid[]) AS id
+       ),
+       latest AS (
+         SELECT DISTINCT ON (o.owner, o.ontology, o.object_type, o.object_id) o.build_id
+         FROM ${s}.pipeline_row_outcomes o
+         WHERE o.object_type IS NOT NULL AND o.object_id IS NOT NULL
+           AND ($2::text IS NULL OR o.owner = $2)
+         ORDER BY o.owner, o.ontology, o.object_type, o.object_id, o.created_at DESC, o.id DESC
+       ),
+       build_links AS (
+         SELECT id AS from_id, parent_build_id AS to_id
+         FROM ${s}.pipeline_builds WHERE parent_build_id IS NOT NULL
+         UNION
+         SELECT build_id AS from_id, replayed_build_id AS to_id
+         FROM ${s}.quarantined_rows WHERE replayed_build_id IS NOT NULL
+       ),
+       held AS (
+         SELECT DISTINCT l.build_id AS id FROM latest l JOIN candidates c ON c.id = l.build_id
+         UNION
+         SELECT bl.to_id FROM build_links bl JOIN held h ON h.id = bl.from_id
+       )
+       SELECT h.id::text AS id FROM held h JOIN candidates c ON c.id = h.id`,
+      [candidates, owner],
+      client,
+    );
+    return rows.map(row => row.id);
+  }
+}
+
+/** A row outcome `o` that no object's lineage needs: it names no object, or a later build produced that object. */
+function supersededOutcome(schema: string) {
+  return `(o.object_type IS NULL OR o.object_id IS NULL OR EXISTS (
+    SELECT 1 FROM ${schema}.pipeline_row_outcomes n
+    WHERE n.owner = o.owner AND n.ontology = o.ontology AND n.object_type = o.object_type AND n.object_id = o.object_id
+      AND n.build_id <> o.build_id AND (n.created_at, n.id) > (o.created_at, o.id)))`;
 }

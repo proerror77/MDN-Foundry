@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
-import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
@@ -1194,6 +1194,7 @@ export async function initializeDataConnections(db: Database): Promise<void> {
     );
     ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS capture_options jsonb NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS complete_input boolean;
+    ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS payload_expired_at timestamptz;
     CREATE INDEX IF NOT EXISTS input_snapshots_owner_lookup
       ON ${s}.input_snapshots (owner, ontology, connection_id, observed_at DESC);
   `);
@@ -1469,7 +1470,10 @@ export class InputSnapshots {
     const fileName = `${snapshotDigest}${extension}`;
     const targetPath = join(targetDir, fileName);
     try {
-      await stat(targetPath);
+      // Snapshots with the same content share one payload. Touching it tells snapshot retention the payload is in use;
+      // retention moves a payload aside before deleting it, so a payload that is gone by now is written again below.
+      const touchedAt = new Date();
+      await utimes(targetPath, touchedAt, touchedAt);
       return targetPath;
     } catch {
       const tmpPath = join(targetDir, `.${fileName}.${randomUUID()}.tmp`);
@@ -1831,7 +1835,13 @@ export class InputSnapshots {
     });
     if (!metaRow) throw new NotFound('Input snapshot not found');
     const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
-    const bytes = opts.storageFormat === 'parquet' ? await readParquetFile(snapshot.storageUri) : await readFile(snapshot.storageUri);
+    let bytes: Buffer<ArrayBuffer>;
+    try {
+      bytes = opts.storageFormat === 'parquet' ? await readParquetFile(snapshot.storageUri) : await readFile(snapshot.storageUri);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      throw await this.missingPayload(access, snapshot.id, client);
+    }
     if (createHash('sha256').update(bytes).digest('hex') !== snapshot.snapshotDigest) throw new Conflict('Input snapshot digest mismatch');
     if (opts.storageFormat === 'parquet') return { snapshot, rows: await readParquetRows(bytes, limit) };
     const content = bytes.toString(opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
@@ -1851,6 +1861,19 @@ export class InputSnapshots {
         data: JSON.parse(line) as Record<string, unknown>,
       })),
     };
+  }
+
+  /** Explains a snapshot whose payload file is gone: snapshot retention removed it, or the storage lost it. */
+  private async missingPayload(access: Access, snapshotId: string, client?: Sql): Promise<Conflict> {
+    // SELECT * keeps this working on a database that the payload retention upgrade has not reached yet.
+    const row = await this.db.withOwner(access.actorOwner, async () => (await this.db.query(
+      `SELECT * FROM ${this.db.schema}.input_snapshots WHERE id=$1`, [snapshotId], client)).rows[0]);
+    const expiredAt = row?.payload_expired_at;
+    if (expiredAt) {
+      const when = expiredAt instanceof Date ? expiredAt.toISOString() : new Date(String(expiredAt)).toISOString();
+      return new Conflict(`Input snapshot ${snapshotId} payload expired under snapshot retention at ${when}; capture a new snapshot`);
+    }
+    return new Conflict(`Input snapshot ${snapshotId} payload is missing from snapshot storage; capture a new snapshot`);
   }
 
   async previewRows(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{

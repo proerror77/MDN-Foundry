@@ -435,7 +435,10 @@ export class OntologyClient {
     return this.service<T>('trace_property_lineage', { objectType, property }, options);
   }
   configurePipelineSyncSchedule<T = Record<string, unknown>>(
-    input: { pipelineId: string; intervalSeconds: number; mode?: 'full' | 'incremental'; enabled?: boolean; startImmediately?: boolean },
+    input: {
+      pipelineId: string; intervalSeconds: number; mode?: 'full' | 'incremental'; enabled?: boolean; startImmediately?: boolean;
+      skipUnchanged?: boolean;
+    },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('configure_pipeline_sync_schedule', input, options);
