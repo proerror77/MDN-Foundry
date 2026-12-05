@@ -42,6 +42,9 @@ const connectionSchema = z.strictObject({
   oauth: oauthSchema.optional(),
   webhooks: z.array(z.strictObject({ method: webhookMethod, path: webhookPath, clearance: classificationSchema }))
     .min(1).max(50).optional(),
+  // POST endpoints that only compute an answer at the provider, such as embeddings or search, and change nothing there.
+  // A read-only Function may POST to exactly these paths; any other write is an Action effect.
+  readPostPaths: z.array(webhookPath).min(1).max(50).optional(),
 }).refine(value => !value.bearerSecret || !value.oauth, 'Configure one Source credential mechanism');
 export const componentHttpConnections = z.record(ontologyName, connectionSchema);
 type Method = z.infer<typeof method>;
@@ -272,6 +275,13 @@ export class ComponentSourceEgress {
           throw new InvalidInput('Webhook targets need unique allowed methods and paths');
         destinations.add(key);
       }
+      const readPosts = new Set<string>();
+      for (const path of connection.readPostPaths ?? []) {
+        const target = targetUrl(connection, path).href;
+        if (!connection.methods.includes('POST') || readPosts.has(target))
+          throw new InvalidInput('Read POST paths need POST among the Source methods and unique paths');
+        readPosts.add(target);
+      }
       if (connection.oauth?.grant === 'refresh_token' && !this.grants)
         throw new Error('Configure encrypted Source OAuth grant storage');
     }
@@ -282,6 +292,14 @@ export class ComponentSourceEgress {
     if (!connection) throw new PermissionDenied('The declared Source has no HTTP connection');
     const { oauth, ...transport } = connection;
     return digest({ ...transport, baseUrl: connection.baseUrl.href, ...(oauth ? { oauth: { ...oauth, tokenUrl: oauth.tokenUrl.href } } : {}) });
+  }
+
+  /** Whether a read-only Function may POST to `path`: one of the Source's read POST paths, compared as resolved URLs. */
+  private readPost(connection: Connection, path: string) {
+    if (!connection.readPostPaths) return false;
+    let target: string;
+    try { target = targetUrl(connection, path).href; } catch { return false; }
+    return connection.readPostPaths.some(allowed => targetUrl(connection, allowed).href === target);
   }
 
   webhookBinding(source: string, method: Method, path: string, label?: Classification) {
@@ -368,7 +386,8 @@ export class ComponentSourceEgress {
       const parsed = outboundRequest.safeParse(raw);
       if (!parsed.success) throw new InvalidInput('Invalid Source request');
       const { path, method, body, contentType } = parsed.data;
-      if (!connection.methods.includes(method) || context.mode === 'read' && !['GET', 'HEAD'].includes(method))
+      const readOnly = ['GET', 'HEAD'].includes(method) || method === 'POST' && this.readPost(connection, path);
+      if (!connection.methods.includes(method) || context.mode === 'read' && !readOnly)
         throw new PermissionDenied('The Source request method is not allowed');
       if (body !== undefined && ['GET', 'HEAD'].includes(method)) throw new InvalidInput('A read request cannot have a body');
       const url = targetUrl(connection, path);
