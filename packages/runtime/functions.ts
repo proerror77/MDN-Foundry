@@ -52,6 +52,72 @@ export const withScenarioPARead = (handler: FunctionHandler): FunctionHandler =>
   Object.assign(handler, { scenarioPARead: true as const });
 export const withScenarioEvaluation = (handler: FunctionHandler): FunctionHandler =>
   Object.assign(handler, { scenarioEvaluation: true as const });
+
+/**
+ * How many object reads one Function call runs at once. Each read on the pool takes a connection, and a follow of a type
+ * with derived properties opens its own transaction, so a handler that fans out over every linked object (one listing
+ * dozens of matters issued 156 reads at once) would otherwise take the whole pool and fail other requests.
+ */
+export const FUNCTION_READ_CONCURRENCY = 4;
+const AsyncFunction = (async () => {}).constructor;
+const boundedGraphs = new WeakSet<object>();
+
+/**
+ * The graph a JavaScript Function handler sees: its asynchronous methods (reads, follows, queries) run at most `limit`
+ * at a time, in call order. Everything else passes through, the graph's own internal calls are not counted, and
+ * `instanceof` still holds.
+ */
+export function boundedReads<T extends object>(graph: T, limit = FUNCTION_READ_CONCURRENCY): T {
+  if (boundedGraphs.has(graph)) return graph;
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active -= 1;
+  };
+  const turn = () => new Promise<void>(resolve => {
+    if (active < limit) {
+      active += 1;
+      resolve();
+    } else waiting.push(resolve);
+  });
+  // Decided by the class's method: an object-scoped graph replaces its methods with own arrow functions.
+  const asynchronous = (property: PropertyKey) => {
+    for (let proto = Object.getPrototypeOf(graph); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, property);
+      if (descriptor) return descriptor.value instanceof AsyncFunction;
+    }
+    return false;
+  };
+  const methods = new Map<PropertyKey, { value: (...args: unknown[]) => unknown; method: (...args: unknown[]) => unknown }>();
+  const bounded = new Proxy(graph, {
+    get(target, property) {
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value !== 'function') return value;
+      // A proxy must return a frozen own property as it is.
+      const own = Object.getOwnPropertyDescriptor(target, property);
+      if (own && !own.configurable && !own.writable) return value;
+      const known = methods.get(property);
+      if (known?.value === value) return known.method;
+      const method = asynchronous(property)
+        ? async (...args: unknown[]) => {
+          await turn();
+          try {
+            return await value.apply(target, args);
+          } finally {
+            release();
+          }
+        }
+        : value.bind(target);
+      methods.set(property, { value: value as (...args: unknown[]) => unknown, method });
+      return method;
+    },
+  });
+  boundedGraphs.add(bounded);
+  return bounded;
+}
+
 type Definition = OntologyDocument['functionTypes'][number];
 export interface VersionedFunction {
   definition: Definition & { version: string };
@@ -170,8 +236,9 @@ export class Functions {
         context.signal.throwIfAborted();
       }
       return this.measure(model, definition, context, async () => {
-        const output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? context : {
-          ...context, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
+        const handlerContext = { ...context, objects: boundedReads(context.objects) };
+        const output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? handlerContext : {
+          ...handlerContext, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
         }), name);
         context.signal.throwIfAborted();
         const result = validator(definition.returns).safeParse(output);
