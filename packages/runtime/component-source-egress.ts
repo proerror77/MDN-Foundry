@@ -97,11 +97,19 @@ function isLoopbackAddress(address: string, family: number) {
   return loopbackNetworks.check(address, family === 4 ? 'ipv4' : 'ipv6');
 }
 
+export function isLoopbackIpAddress(address: string, family: number): boolean {
+  return isLoopbackAddress(address, family);
+}
+
 function allowedAddress(address: string, family: number, networks?: BlockList) {
   const type = family === 4 ? 'ipv4' : 'ipv6';
   if (reservedMetadata.check(address, type)) return false;
   if (networks) return networks.check(address, type);
   return !restricted.check(address, type) && (family === 4 || globalV6.check(address, 'ipv6'));
+}
+
+export function isAllowedPublicIpAddress(address: string, family: number): boolean {
+  return allowedAddress(address, family);
 }
 
 export interface SafeOutboundHttpOptions {

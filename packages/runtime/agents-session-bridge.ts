@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { z } from 'zod';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import type { AgentDriver } from './agent.js';
 import type { ChangeWake, GeofenceTransition } from './change-subscriptions.js';
+import { isAllowedPublicIpAddress, isLoopbackIpAddress } from './component-source-egress.js';
 import type { Database } from './database.js';
 import type { Task } from './tasks.js';
 
@@ -51,6 +54,8 @@ export const MDN_AGENTS_SESSION_CONVERSATION_PREFIX = 'mdn-agents:session:';
 const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const NON_NEGATIVE_INT_STRING = /^\d+$/;
 const CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/u;
+const MAX_SUCCESS_RESPONSE_BYTES = 1024 * 1024;
+const MAX_ERROR_RESPONSE_BYTES = 16 * 1024;
 
 const commitsWindowSchema = z.strictObject({
   after: z.string().regex(NON_NEGATIVE_INT_STRING),
@@ -169,6 +174,8 @@ export interface ChangeWakeDeliveryReceipt {
 
 export type PermanentDeliveryErrorCode =
   | 'invalid_wake_payload'
+  | 'unauthorized_wake'
+  | 'egress_denied'
   | 'unroutable_conversation'
   | 'session_not_found'
   | 'auth_denied'
@@ -190,6 +197,7 @@ export class RetryableDeliveryError extends Error {
   readonly status?: number;
   readonly attempt: number;
   readonly maxAttempts: number;
+  readonly refundAttempt: boolean;
 
   constructor(
     message: string,
@@ -199,6 +207,7 @@ export class RetryableDeliveryError extends Error {
       status?: number;
       attempt: number;
       maxAttempts: number;
+      refundAttempt?: boolean;
       cause?: unknown;
     },
   ) {
@@ -209,6 +218,7 @@ export class RetryableDeliveryError extends Error {
     this.status = details.status;
     this.attempt = details.attempt;
     this.maxAttempts = details.maxAttempts;
+    this.refundAttempt = details.refundAttempt ?? false;
   }
 }
 
@@ -271,6 +281,8 @@ export interface MdnAgentsSessionBridgeOptions {
   maxRetryDelayMs?: number;
   /** Optional custom `fetch` implementation for testing or custom transports. */
   fetchImpl?: typeof fetch;
+  /** Optional DNS lookup override for testing SSRF/egress validation. */
+  dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   /** Optional clock override for deterministic tests. */
   now?: () => number;
 }
@@ -476,11 +488,6 @@ function tryParseJsonObject(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function looksLikeChangeWakeLine(line: string): boolean {
-  const obj = tryParseJsonObject(line);
-  return obj?.event === 'ontology_changes' || obj?.event === 'machinery_replanned';
-}
-
 function isNonWakeTask(task: Task): boolean {
   return Boolean(
     task.input.scheduledAction
@@ -491,27 +498,27 @@ function isNonWakeTask(task: Task): boolean {
 }
 
 /**
- * Returns true if the task represents (or appears to represent) a Foundry change-subscription wake.
- * Ordinary user inquiry tasks, action invocations, continuations, scheduled actions, and cognitive
- * workflows always return `false`.
+ * Returns true ONLY if the task is an authenticated server-originated Foundry change-subscription
+ * wake (`task.task_kind === 'foundry_change_wake'`). Ordinary `'user'` tasks are never intercepted
+ * regardless of message text or `request_id`.
  */
 export function isFoundryChangeWakeTask(task: Task): boolean {
+  if (task.task_kind !== 'foundry_change_wake') return false;
   if (isNonWakeTask(task)) return false;
-  if (task.request_id.startsWith('subscription:')) return true;
-  const lines = task.input.message.split('\n').map(line => line.trim()).filter(Boolean);
-  return lines.length > 0 && lines.some(looksLikeChangeWakeLine);
+  return true;
 }
 
 /**
- * Parses a Foundry `Task` (including coalesced multi-wake conversation batches) into normalized
- * change wake entries. Returns `null` for ordinary non-wake tasks. Throws `PermanentDeliveryError`
- * if a subscription wake task is malformed or mixed with non-wake messages.
+ * Parses an authenticated Foundry change-subscription wake `Task` (including coalesced multi-wake
+ * conversation batches) into normalized change wake entries. Returns `null` for ordinary non-wake
+ * tasks (`task_kind !== 'foundry_change_wake'`). Throws `PermanentDeliveryError` if a wake task
+ * payload is malformed.
  */
 export function parseFoundryChangeWakeTask(
   task: Task,
   inboxEvents?: readonly TaskInboxEventRow[],
 ): ParsedChangeWakeEntry[] | null {
-  if (isNonWakeTask(task)) return null;
+  if (task.task_kind !== 'foundry_change_wake' || isNonWakeTask(task)) return null;
   const rawEntries: Array<{ message: string; requestId?: string }> = inboxEvents && inboxEvents.length > 0
     ? [...inboxEvents]
         .sort((left, right) => left.position - right.position)
@@ -525,11 +532,6 @@ export function parseFoundryChangeWakeTask(
           requestId: all.length === 1 ? task.request_id : undefined,
         }));
 
-  const isSubscriptionTask = task.request_id.startsWith('subscription:');
-  const hasAnyWakeLine = rawEntries.some(entry => looksLikeChangeWakeLine(entry.message));
-  if (!isSubscriptionTask && !hasAnyWakeLine) {
-    return null;
-  }
   if (rawEntries.length === 0) {
     throw new PermanentDeliveryError('Foundry change-subscription wake task has an empty message', {
       code: 'invalid_wake_payload',
@@ -699,25 +701,158 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
 }
 
-async function readSanitizedErrorDetail(response: Response): Promise<string> {
-  try {
-    const text = await response.text();
-    if (!text.trim()) return response.statusText || `HTTP ${response.status}`;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error: unknown }).error === 'string') {
-        return sanitizeDetail((parsed as { error: string }).error);
-      }
-      if (parsed && typeof parsed === 'object' && 'message' in parsed && typeof (parsed as { message: unknown }).message === 'string') {
-        return sanitizeDetail((parsed as { message: string }).message);
-      }
-    } catch {
-      // Non-JSON response body; fall back to bounded plain text.
-    }
-    return sanitizeDetail(text);
-  } catch {
-    return response.statusText || `HTTP ${response.status}`;
+class ResponseBodyTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`MDN-Agents response exceeded maximum allowed size (${maxBytes} bytes)`);
+    this.name = 'ResponseBodyTooLargeError';
   }
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  mode: 'strict' | 'truncate',
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
+  if (mode === 'strict') {
+    const contentLengthHeader = response.headers.get('content-length');
+    if (contentLengthHeader && /^\d+$/.test(contentLengthHeader.trim())) {
+      const declaredBytes = Number(contentLengthHeader.trim());
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        void response.body?.cancel().catch(() => {});
+        throw new ResponseBodyTooLargeError(maxBytes);
+      }
+    }
+  }
+  if (!response.body) {
+    const text = await response.text();
+    const byteLength = Buffer.byteLength(text, 'utf8');
+    if (byteLength > maxBytes) {
+      if (mode === 'strict') throw new ResponseBodyTooLargeError(maxBytes);
+      return Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let aborted = false;
+  let rejectAbort!: (reason: unknown) => void;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  abortPromise.catch(() => {});
+  const onAbort = () => {
+    aborted = true;
+    void reader.cancel(signal.reason).catch(() => {});
+    rejectAbort(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    for (;;) {
+      const readResult = await Promise.race([reader.read(), abortPromise]);
+      if (readResult.done) break;
+      const chunk = readResult.value;
+      if (!chunk || chunk.byteLength === 0) continue;
+      if (totalBytes + chunk.byteLength > maxBytes) {
+        if (mode === 'strict') {
+          void reader.cancel(new ResponseBodyTooLargeError(maxBytes)).catch(() => {});
+          throw new ResponseBodyTooLargeError(maxBytes);
+        }
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          chunks.push(chunk.subarray(0, remaining));
+          totalBytes += remaining;
+        }
+        void reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(chunk);
+      totalBytes += chunk.byteLength;
+    }
+    if (aborted || signal.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    try { reader.releaseLock(); } catch { /* Already released or cancelled. */ }
+  }
+}
+
+function isRedirectFetchError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const message = 'message' in current && typeof (current as { message?: unknown }).message === 'string'
+      ? (current as { message: string }).message.toLowerCase()
+      : '';
+    if (message.includes('redirect')) return true;
+    current = 'cause' in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
+function isBlockedSpecialHostname(hostname: string): boolean {
+  return (
+    hostname === 'metadata.google.internal'
+    || hostname === 'metadata'
+    || hostname.endsWith('.local')
+    || hostname.endsWith('.internal')
+  );
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  const family = isIP(hostname);
+  return family !== 0 && isLoopbackIpAddress(hostname, family);
+}
+
+function validateAndNormalizeBaseUrl(rawBaseUrl: string): {
+  baseUrl: string;
+  protocol: 'http:' | 'https:';
+  hostname: string;
+} {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawBaseUrl);
+  } catch {
+    throw new Error('Invalid MDN-Agents baseUrl');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`MDN-Agents baseUrl must use http: or https: protocol (got ${parsedUrl.protocol})`);
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('MDN-Agents baseUrl must not embed credentials');
+  }
+  if (parsedUrl.search || parsedUrl.hash) {
+    throw new Error('MDN-Agents baseUrl must not contain query parameters or fragments');
+  }
+  const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!hostname) {
+    throw new Error('MDN-Agents baseUrl must include a hostname');
+  }
+  const isLoopback = isLoopbackHostname(hostname);
+  if (parsedUrl.protocol === 'http:' && !isLoopback) {
+    throw new Error('MDN-Agents baseUrl must use https: for non-loopback hosts');
+  }
+  if (!isLoopback) {
+    if (isBlockedSpecialHostname(hostname)) {
+      throw new Error('MDN-Agents baseUrl cannot target local or metadata hostnames');
+    }
+    const family = isIP(hostname);
+    if (family !== 0 && !isAllowedPublicIpAddress(hostname, family)) {
+      throw new Error('MDN-Agents baseUrl cannot target restricted, private, or metadata IP addresses');
+    }
+  }
+  const cleanPath = parsedUrl.pathname.replace(/\/+$/, '');
+  return {
+    baseUrl: `${parsedUrl.origin}${cleanPath}`,
+    protocol: parsedUrl.protocol,
+    hostname,
+  };
 }
 
 export interface TaskRunner {
@@ -730,6 +865,8 @@ export interface TaskRunner {
  */
 export class MdnAgentsSessionBridge implements TaskRunner {
   private readonly baseUrl: string;
+  private readonly baseProtocol: 'http:' | 'https:';
+  private readonly baseHostname: string;
   private readonly authToken?: string;
   private readonly tenantId?: string;
   private readonly subject?: string;
@@ -743,22 +880,18 @@ export class MdnAgentsSessionBridge implements TaskRunner {
   private readonly initialRetryDelayMs: number;
   private readonly maxRetryDelayMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasCustomFetch: boolean;
+  private readonly dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   private readonly now: () => number;
 
   constructor(options: MdnAgentsSessionBridgeOptions) {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(options.baseUrl);
-    } catch {
-      throw new Error(`Invalid MDN-Agents baseUrl: ${options.baseUrl}`);
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error(`MDN-Agents baseUrl must use http: or https: protocol (got ${parsedUrl.protocol})`);
-    }
+    const validated = validateAndNormalizeBaseUrl(options.baseUrl);
     if (options.tenantId !== undefined && !normalizeUuid(options.tenantId)) {
       throw new Error('MDN-Agents tenantId must be a valid UUID');
     }
-    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.baseUrl = validated.baseUrl;
+    this.baseProtocol = validated.protocol;
+    this.baseHostname = validated.hostname;
     this.authToken = options.authToken?.trim() || undefined;
     this.tenantId = options.tenantId ? normalizeUuid(options.tenantId) : undefined;
     this.subject = options.subject?.trim() || undefined;
@@ -773,7 +906,9 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       : undefined;
     this.initialRetryDelayMs = Math.max(10, options.initialRetryDelayMs ?? 1_000);
     this.maxRetryDelayMs = Math.max(this.initialRetryDelayMs, options.maxRetryDelayMs ?? 30_000);
+    this.hasCustomFetch = options.fetchImpl !== undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.dnsLookup = options.dnsLookup;
     this.now = options.now ?? Date.now;
   }
 
@@ -790,6 +925,94 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       [task.id, task.owner],
     );
     return rows.length > 0 ? rows : undefined;
+  }
+
+  private async verifyAuthorizedSubscriptions(
+    task: Task,
+    entries: readonly ParsedChangeWakeEntry[],
+    db?: Database,
+  ): Promise<void> {
+    const activeDb = db ?? this.db;
+    if (!activeDb) {
+      throw new PermanentDeliveryError(
+        'Cannot verify Foundry change-subscription ownership without database access',
+        { code: 'unauthorized_wake', conversationId: task.conversation_id ?? undefined },
+      );
+    }
+    if (!task.conversation_id) {
+      throw new PermanentDeliveryError(
+        'Cannot verify Foundry change-subscription wake: missing conversationId',
+        { code: 'unroutable_conversation' },
+      );
+    }
+    const subscriptionIds = [...new Set(entries.map(entry => entry.wake.subscription))];
+    const params: unknown[] = [subscriptionIds, task.owner, task.conversation_id];
+    const ontologyClause = task.ontology ? ' AND ontology = $4' : '';
+    if (task.ontology) params.push(task.ontology);
+    const { rows } = await activeDb.query<{ id: string }>(
+      `SELECT id::text AS id FROM ${activeDb.schema}.change_subscriptions
+       WHERE id = ANY($1::uuid[]) AND owner = $2 AND conversation_id = $3 AND cancelled_at IS NULL${ontologyClause}`,
+      params,
+    );
+    const validIds = new Set(rows.map(row => row.id.toLowerCase()));
+    for (const subId of subscriptionIds) {
+      if (!validIds.has(subId.toLowerCase())) {
+        throw new PermanentDeliveryError(
+          'Foundry change-subscription wake is not authorized for an active subscription',
+          { code: 'unauthorized_wake', conversationId: task.conversation_id },
+        );
+      }
+    }
+  }
+
+  private async syncTaskMaxAttempts(task: Task, db?: Database): Promise<void> {
+    if (this.maxAttemptsOverride === undefined || !task.token) return;
+    const activeDb = db ?? this.db;
+    if (!activeDb) return;
+    if (task.max_attempts === this.maxAttemptsOverride) return;
+    await activeDb.query(
+      `UPDATE ${activeDb.schema}.tasks SET max_attempts = $2 WHERE id = $1 AND token = $3 AND state = 'working'`,
+      [task.id, this.maxAttemptsOverride, task.token],
+    );
+  }
+
+  private async verifyEgressHost(task: Task, sessionId: string, conversationId: string): Promise<void> {
+    if (isIP(this.baseHostname) !== 0) return;
+    if (this.hasCustomFetch && !this.dnsLookup) return;
+    const lookupFn = this.dnsLookup ?? ((host: string) => lookup(host, { all: true }));
+    let addresses: Array<{ address: string; family: number }>;
+    try {
+      addresses = await lookupFn(this.baseHostname);
+    } catch (error) {
+      const detail = error instanceof Error ? sanitizeDetail(error.message, 120) : 'DNS lookup failed';
+      this.throwTransientOrExhausted(
+        task,
+        sessionId,
+        `MDN-Agents egress host lookup failed: ${detail}`,
+        { code: 'network_error', cause: error },
+      );
+    }
+    if (!addresses.length) {
+      throw new PermanentDeliveryError(
+        'MDN-Agents egress host could not be resolved to an allowed address',
+        { code: 'egress_denied', sessionId, conversationId },
+      );
+    }
+    for (const { address, family } of addresses) {
+      if (this.baseProtocol === 'http:') {
+        if (!isLoopbackIpAddress(address, family)) {
+          throw new PermanentDeliveryError(
+            'Plain HTTP MDN-Agents egress is restricted to loopback addresses',
+            { code: 'egress_denied', sessionId, conversationId },
+          );
+        }
+      } else if (!isAllowedPublicIpAddress(address, family) && !isLoopbackIpAddress(address, family)) {
+        throw new PermanentDeliveryError(
+          'MDN-Agents egress host resolved to a restricted, private, or metadata IP address',
+          { code: 'egress_denied', sessionId, conversationId },
+        );
+      }
+    }
   }
 
   private retryDelayMs(attempt: number, retryAfterHeader: string | null): number {
@@ -832,32 +1055,49 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     );
   }
 
+  private throwWorkerAbort(task: Task, message: string, cause?: unknown): never {
+    throw new RetryableDeliveryError(
+      message,
+      new Date(this.now() + 50).toISOString(),
+      {
+        code: 'network_error',
+        attempt: Math.max(1, Number(task.attempts ?? 1) || 1),
+        maxAttempts: this.maxAttemptsOverride ?? Math.max(1, Number(task.max_attempts ?? 3) || 3),
+        refundAttempt: true,
+        cause,
+      },
+    );
+  }
+
   async deliverTask(
     task: Task,
     signal: AbortSignal,
     options?: { db?: Database },
   ): Promise<ChangeWakeDeliveryReceipt> {
     if (signal.aborted) {
-      throw new RetryableDeliveryError(
+      this.throwWorkerAbort(
+        task,
         'Foundry change-subscription wake interrupted by worker abort before delivery',
-        new Date(this.now() + 50).toISOString(),
-        {
-          code: 'network_error',
-          attempt: Math.max(1, Number(task.attempts ?? 1) || 1),
-          maxAttempts: this.maxAttemptsOverride ?? Math.max(1, Number(task.max_attempts ?? 3) || 3),
-          cause: signal.reason,
-        },
+        signal.reason,
       );
+    }
+    if (task.task_kind !== 'foundry_change_wake' || isNonWakeTask(task)) {
+      throw new PermanentDeliveryError('Task is not an authenticated Foundry change-subscription wake', {
+        code: 'unauthorized_wake',
+        conversationId: task.conversation_id ?? undefined,
+      });
     }
     const inboxEvents = await this.loadInboxEvents(task, options?.db);
     const parsed = parseFoundryChangeWakeTask(task, inboxEvents);
     if (!parsed) {
-      throw new PermanentDeliveryError('Task is not a Foundry change-subscription wake', {
-        code: 'invalid_wake_payload',
+      throw new PermanentDeliveryError('Task is not an authenticated Foundry change-subscription wake', {
+        code: 'unauthorized_wake',
         conversationId: task.conversation_id ?? undefined,
       });
     }
-    const conversationId = task.conversation_id;
+    await this.verifyAuthorizedSubscriptions(task, parsed, options?.db);
+    await this.syncTaskMaxAttempts(task, options?.db);
+    const conversationId = task.conversation_id!;
     const sessionId = await resolveMdnAgentsSessionId(conversationId, {
       sessionMap: this.sessionMap,
       resolveSessionId: this.resolveSessionIdCallback,
@@ -865,7 +1105,8 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       owner: task.owner,
       taskId: task.id,
     });
-    const built = buildMdnAgentsWakeEvents(sessionId, conversationId!, parsed);
+    await this.verifyEgressHost(task, sessionId, conversationId);
+    const built = buildMdnAgentsWakeEvents(sessionId, conversationId, parsed);
     const body: MdnAgentsSendSessionEventsRequest = {
       events: built.map(item => item.incomingEvent),
     };
@@ -898,155 +1139,242 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     timeoutTimer.unref?.();
     const requestSignal = AbortSignal.any([signal, timeoutController.signal]);
 
-    let response: Response;
     try {
-      response = await this.fetchImpl(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: requestSignal,
-      });
-    } catch (error) {
-      if (signal.aborted) {
-        throw new RetryableDeliveryError(
-          `MDN-Agents session ${sessionId} wake interrupted by worker abort`,
-          new Date(this.now() + 50).toISOString(),
-          {
-            code: 'network_error',
-            attempt: Math.max(1, Number(task.attempts ?? 1) || 1),
-            maxAttempts: this.maxAttemptsOverride ?? Math.max(1, Number(task.max_attempts ?? 3) || 3),
-            cause: error,
-          },
-        );
-      }
-      if (timeoutController.signal.aborted) {
-        this.throwTransientOrExhausted(
-          task,
-          sessionId,
-          `MDN-Agents session ${sessionId} wake timed out after ${this.requestTimeoutMs}ms`,
-          { code: 'timeout', cause: error },
-        );
-      }
-      const detail = error instanceof Error ? sanitizeDetail(error.message, 160) : 'network failure';
-      this.throwTransientOrExhausted(
-        task,
-        sessionId,
-        `MDN-Agents session ${sessionId} wake transport error: ${detail}`,
-        { code: 'network_error', cause: error },
-      );
-    } finally {
-      clearTimeout(timeoutTimer);
-    }
-
-    if (response.ok) {
-      let rawJson: unknown;
+      let response: Response;
       try {
-        rawJson = await response.json();
+        response = await this.fetchImpl(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: requestSignal,
+        });
       } catch (error) {
-        throw new PermanentDeliveryError(
-          `MDN-Agents session ${sessionId} returned invalid JSON on HTTP ${response.status}`,
-          {
-            code: 'invalid_response',
-            status: response.status,
+        if (signal.aborted) {
+          this.throwWorkerAbort(
+            task,
+            `MDN-Agents session ${sessionId} wake interrupted by worker abort`,
+            error,
+          );
+        }
+        if (timeoutController.signal.aborted) {
+          this.throwTransientOrExhausted(
+            task,
             sessionId,
-            conversationId: conversationId!,
-            cause: error,
-          },
-        );
-      }
-      const parsedResponse = sessionEventsResponseSchema.safeParse(rawJson);
-      if (!parsedResponse.success || parsedResponse.data.length !== built.length) {
-        throw new PermanentDeliveryError(
-          `MDN-Agents session ${sessionId} returned unexpected session events response (expected ${built.length} event(s))`,
-          {
-            code: 'invalid_response',
-            status: response.status,
-            sessionId,
-            conversationId: conversationId!,
-          },
-        );
-      }
-      const deliveries: ChangeWakeDeliveryItem[] = built.map((item, idx) => {
-        const remote = parsedResponse.data[idx]!;
-        const remoteSessionId = remote.session_id.toLowerCase();
-        if (remoteSessionId !== sessionId) {
+            `MDN-Agents session ${sessionId} wake timed out after ${this.requestTimeoutMs}ms`,
+            { code: 'timeout', cause: error },
+          );
+        }
+        if (isRedirectFetchError(error)) {
           throw new PermanentDeliveryError(
-            `MDN-Agents response session_id mismatch: expected ${sessionId}, got ${remoteSessionId}`,
+            `MDN-Agents session ${sessionId} wake rejected unexpected HTTP redirect`,
             {
-              code: 'session_mismatch',
-              status: response.status,
+              code: 'invalid_response',
               sessionId,
-              conversationId: conversationId!,
+              conversationId,
+              cause: error,
             },
           );
         }
-        if (remote.event_type !== item.incomingEvent.type) {
+        const detail = error instanceof Error ? sanitizeDetail(error.message, 160) : 'network failure';
+        this.throwTransientOrExhausted(
+          task,
+          sessionId,
+          `MDN-Agents session ${sessionId} wake transport error: ${detail}`,
+          { code: 'network_error', cause: error },
+        );
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        void response.body?.cancel().catch(() => {});
+        throw new PermanentDeliveryError(
+          `MDN-Agents session ${sessionId} returned unexpected HTTP redirect (HTTP ${response.status})`,
+          {
+            code: 'invalid_response',
+            status: response.status,
+            sessionId,
+            conversationId,
+          },
+        );
+      }
+
+      if (response.ok) {
+        let rawText: string;
+        try {
+          rawText = await readBoundedResponseText(response, MAX_SUCCESS_RESPONSE_BYTES, 'strict', requestSignal);
+        } catch (error) {
+          if (signal.aborted) {
+            this.throwWorkerAbort(
+              task,
+              `MDN-Agents session ${sessionId} wake interrupted by worker abort while reading response body`,
+              error,
+            );
+          }
+          if (timeoutController.signal.aborted) {
+            this.throwTransientOrExhausted(
+              task,
+              sessionId,
+              `MDN-Agents session ${sessionId} wake timed out after ${this.requestTimeoutMs}ms while reading response body`,
+              { code: 'timeout', cause: error },
+            );
+          }
+          if (error instanceof ResponseBodyTooLargeError) {
+            throw new PermanentDeliveryError(
+              `MDN-Agents session ${sessionId} returned oversized response body on HTTP ${response.status}`,
+              {
+                code: 'invalid_response',
+                status: response.status,
+                sessionId,
+                conversationId,
+                cause: error,
+              },
+            );
+          }
+          const detail = error instanceof Error ? sanitizeDetail(error.message, 160) : 'stream read failure';
+          this.throwTransientOrExhausted(
+            task,
+            sessionId,
+            `MDN-Agents session ${sessionId} wake response stream interrupted: ${detail}`,
+            { code: 'network_error', cause: error },
+          );
+        }
+
+        let rawJson: unknown;
+        try {
+          rawJson = JSON.parse(rawText);
+        } catch (error) {
           throw new PermanentDeliveryError(
-            `MDN-Agents response event_type mismatch: expected ${item.incomingEvent.type}, got ${remote.event_type}`,
+            `MDN-Agents session ${sessionId} returned invalid JSON on HTTP ${response.status}`,
             {
               code: 'invalid_response',
               status: response.status,
               sessionId,
-              conversationId: conversationId!,
+              conversationId,
+              cause: error,
             },
           );
         }
+        const parsedResponse = sessionEventsResponseSchema.safeParse(rawJson);
+        if (!parsedResponse.success || parsedResponse.data.length !== built.length) {
+          throw new PermanentDeliveryError(
+            `MDN-Agents session ${sessionId} returned unexpected session events response (expected ${built.length} event(s))`,
+            {
+              code: 'invalid_response',
+              status: response.status,
+              sessionId,
+              conversationId,
+            },
+          );
+        }
+        const deliveries: ChangeWakeDeliveryItem[] = built.map((item, idx) => {
+          const remote = parsedResponse.data[idx]!;
+          const remoteSessionId = remote.session_id.toLowerCase();
+          if (remoteSessionId !== sessionId) {
+            throw new PermanentDeliveryError(
+              `MDN-Agents response session_id mismatch: expected ${sessionId}, got ${remoteSessionId}`,
+              {
+                code: 'session_mismatch',
+                status: response.status,
+                sessionId,
+                conversationId,
+              },
+            );
+          }
+          if (remote.event_type !== item.incomingEvent.type) {
+            throw new PermanentDeliveryError(
+              `MDN-Agents response event_type mismatch: expected ${item.incomingEvent.type}, got ${remote.event_type}`,
+              {
+                code: 'invalid_response',
+                status: response.status,
+                sessionId,
+                conversationId,
+              },
+            );
+          }
+          const remoteEventId = remote.id.toLowerCase();
+          if (remoteEventId !== item.deterministicEventId) {
+            throw new PermanentDeliveryError(
+              `MDN-Agents response event id mismatch: expected ${item.deterministicEventId}, got ${remoteEventId}`,
+              {
+                code: 'invalid_response',
+                status: response.status,
+                sessionId,
+                conversationId,
+              },
+            );
+          }
+          return {
+            event: item.entry.wake.event,
+            eventType: item.incomingEvent.type,
+            subscription: item.entry.wake.subscription,
+            requestId: item.entry.requestId,
+            commits: item.entry.wake.commits,
+            idempotencyKey: item.incomingEvent.idempotency_key,
+            deterministicEventId: item.deterministicEventId,
+            remoteEventId,
+            remoteEventSeq: remote.seq,
+          };
+        });
         return {
-          event: item.entry.wake.event,
-          eventType: item.incomingEvent.type,
-          subscription: item.entry.wake.subscription,
-          requestId: item.entry.requestId,
-          commits: item.entry.wake.commits,
-          idempotencyKey: item.incomingEvent.idempotency_key,
-          deterministicEventId: item.deterministicEventId,
-          remoteEventId: remote.id.toLowerCase(),
-          remoteEventSeq: remote.seq,
+          delivered: true,
+          sessionId,
+          conversationId,
+          deliveries,
         };
-      });
-      return {
-        delivered: true,
-        sessionId,
-        conversationId: conversationId!,
-        deliveries,
-      };
-    }
+      }
 
-    const detail = await readSanitizedErrorDetail(response);
-    if (isRetryableStatus(response.status)) {
-      this.throwTransientOrExhausted(
-        task,
-        sessionId,
-        `MDN-Agents session ${sessionId} wake failed with HTTP ${response.status}: ${detail}`,
-        {
-          code: response.status === 429 ? 'rate_limited' : 'upstream_unavailable',
-          status: response.status,
-          retryAfterHeader: response.headers.get('retry-after'),
-        },
-      );
-    }
+      // Drain bounded error body under the same timeout/abort lifecycle without echoing raw upstream bodies.
+      try {
+        await readBoundedResponseText(response, MAX_ERROR_RESPONSE_BYTES, 'truncate', requestSignal);
+      } catch (error) {
+        if (signal.aborted) {
+          this.throwWorkerAbort(
+            task,
+            `MDN-Agents session ${sessionId} wake interrupted by worker abort while reading error response`,
+            error,
+          );
+        }
+        // For non-ok responses where error body timed out or reset, proceed with HTTP status classification.
+      }
 
-    if (response.status === 404) {
+      if (isRetryableStatus(response.status)) {
+        this.throwTransientOrExhausted(
+          task,
+          sessionId,
+          `MDN-Agents session ${sessionId} wake failed with HTTP ${response.status}`,
+          {
+            code: response.status === 429 ? 'rate_limited' : 'upstream_unavailable',
+            status: response.status,
+            retryAfterHeader: response.headers.get('retry-after'),
+          },
+        );
+      }
+
+      if (response.status === 404) {
+        throw new PermanentDeliveryError(
+          `MDN-Agents session ${sessionId} not found (HTTP 404)`,
+          { code: 'session_not_found', status: 404, sessionId, conversationId },
+        );
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw new PermanentDeliveryError(
+          `MDN-Agents denied wake for session ${sessionId} (HTTP ${response.status})`,
+          { code: 'auth_denied', status: response.status, sessionId, conversationId },
+        );
+      }
+      if (response.status === 409) {
+        throw new PermanentDeliveryError(
+          `MDN-Agents session ${sessionId} rejected wake due to session state conflict (HTTP 409)`,
+          { code: 'session_conflict', status: 409, sessionId, conversationId },
+        );
+      }
       throw new PermanentDeliveryError(
-        `MDN-Agents session ${sessionId} not found (HTTP 404): ${detail}`,
-        { code: 'session_not_found', status: 404, sessionId, conversationId: conversationId! },
+        `MDN-Agents session ${sessionId} rejected wake with HTTP ${response.status}`,
+        { code: 'client_error', status: response.status, sessionId, conversationId },
       );
+    } finally {
+      clearTimeout(timeoutTimer);
     }
-    if (response.status === 401 || response.status === 403) {
-      throw new PermanentDeliveryError(
-        `MDN-Agents denied wake for session ${sessionId} (HTTP ${response.status}): ${detail}`,
-        { code: 'auth_denied', status: response.status, sessionId, conversationId: conversationId! },
-      );
-    }
-    if (response.status === 409) {
-      throw new PermanentDeliveryError(
-        `MDN-Agents session ${sessionId} rejected wake due to session state conflict (HTTP 409): ${detail}`,
-        { code: 'session_conflict', status: 409, sessionId, conversationId: conversationId! },
-      );
-    }
-    throw new PermanentDeliveryError(
-      `MDN-Agents session ${sessionId} rejected wake with HTTP ${response.status}: ${detail}`,
-      { code: 'client_error', status: response.status, sessionId, conversationId: conversationId! },
-    );
   }
 
   /** Implements Foundry `Worker`'s `agent.run(task, signal)` contract for change-subscription wake tasks. */
@@ -1133,6 +1461,16 @@ function readBridgeEnv(
 }
 
 /**
+ * Returns the configured maximum wake delivery attempts from `FOUNDRY_AGENTS_MAX_ATTEMPTS`
+ * (or vendor fallback env vars), if set.
+ */
+export function configuredMdnAgentsMaxAttempts(
+  env: Record<string, string | undefined> = process.env,
+): number | undefined {
+  return parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_MAX_ATTEMPTS', env), 'FOUNDRY_AGENTS_MAX_ATTEMPTS');
+}
+
+/**
  * Constructs an `MdnAgentsSessionBridge` from environment variables when `FOUNDRY_AGENTS_API_URL`
  * (or `MDN_FOUNDRY_AGENTS_API_URL` / `EIGOS_AGENTS_API_URL`) is configured; returns `undefined` otherwise.
  */
@@ -1152,7 +1490,7 @@ export function configuredMdnAgentsSessionBridge(
     sessionMap,
     allowDirectUuid: parseBooleanEnv(readBridgeEnv('AGENTS_ALLOW_DIRECT_UUID', env), true),
     requestTimeoutMs: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_TIMEOUT_MS', env), 'FOUNDRY_AGENTS_TIMEOUT_MS'),
-    maxAttempts: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_MAX_ATTEMPTS', env), 'FOUNDRY_AGENTS_MAX_ATTEMPTS'),
+    maxAttempts: configuredMdnAgentsMaxAttempts(env),
     initialRetryDelayMs: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_RETRY_DELAY_MS', env), 'FOUNDRY_AGENTS_RETRY_DELAY_MS'),
     maxRetryDelayMs: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_MAX_RETRY_DELAY_MS', env), 'FOUNDRY_AGENTS_MAX_RETRY_DELAY_MS'),
     db,
