@@ -8,6 +8,7 @@ import { Clarification } from '../../packages/runtime/agent.js';
 import { Tasks, type Task } from '../../packages/runtime/tasks.js';
 import { DeferredExecution } from '../../packages/runtime/scheduled-actions.js';
 import { ProviderBudgetExceeded } from '../../packages/runtime/provider-budgets.js';
+import { PermanentDeliveryError, RetryableDeliveryError } from '../../packages/runtime/agents-session-bridge.js';
 
 type TaskLane = 'scheduled' | 'interactive';
 
@@ -69,10 +70,11 @@ export class Worker {
       if (error instanceof DeferredExecution) return await this.tasks.defer(task, error.until).then(() => 'deferred', () => 'uncommitted');
       // A provider call over its owner's budget waits for the budget instead of failing the task (runtime budget 06.3).
       if (error instanceof ProviderBudgetExceeded) return await this.tasks.postpone(task, error.until).then(() => 'deferred', () => 'uncommitted');
+      if (error instanceof RetryableDeliveryError) return await this.tasks.postpone(task, error.until).then(() => 'deferred', () => 'uncommitted');
       const clarification = error instanceof Clarification;
       const state = clarification ? 'input-required' : 'failed';
       if (!clarification) console.error('Inquiry execution failed', error instanceof Error ? error.message : 'Unknown error');
-      const safeError=error instanceof Conflict||error instanceof PermissionDenied?error.message:'Execution failed. Check the original operation and configured source before retrying.';
+      const safeError=error instanceof Conflict||error instanceof PermissionDenied||error instanceof PermanentDeliveryError?error.message:'Execution failed. Check the original operation and configured source before retrying.';
       return await this.tasks.finish(task, state, clarification ? error.choices ?? null : null,
         clarification ? error.message : safeError, clarification ? error.permissions : [],
         clarification ? error.continuation : undefined).then(() => state, () => 'uncommitted');
