@@ -917,6 +917,7 @@ export class Database {
       ALTER TABLE ${s}.tasks ADD COLUMN IF NOT EXISTS message_count integer NOT NULL DEFAULT 1;
       ALTER TABLE ${s}.tasks ADD COLUMN IF NOT EXISTS task_kind text NOT NULL DEFAULT 'user';
       ALTER TABLE ${s}.tasks ADD COLUMN IF NOT EXISTS first_claimed_at timestamptz;
+      ALTER TABLE ${s}.tasks ADD COLUMN IF NOT EXISTS cooperative_refunds integer NOT NULL DEFAULT 0;
       CREATE INDEX IF NOT EXISTS tasks_queue ON ${s}.tasks(state,created_at);
       CREATE INDEX IF NOT EXISTS tasks_submitted_available ON ${s}.tasks(available_at,created_at) WHERE state='submitted';
       CREATE INDEX IF NOT EXISTS tasks_working_lease ON ${s}.tasks(lease_until) WHERE state='working';

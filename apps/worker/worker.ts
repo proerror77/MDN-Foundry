@@ -70,7 +70,10 @@ export class Worker {
       if (error instanceof DeferredExecution) return await this.tasks.defer(task, error.until).then(() => 'deferred', () => 'uncommitted');
       // A provider call over its owner's budget waits for the budget instead of failing the task (runtime budget 06.3).
       if (error instanceof ProviderBudgetExceeded) return await this.tasks.postpone(task, error.until).then(() => 'deferred', () => 'uncommitted');
-      if (error instanceof RetryableDeliveryError) return await this.tasks.postpone(task, error.until, { refundAttempt: error.refundAttempt }).then(() => 'deferred', () => 'uncommitted');
+      if (error instanceof RetryableDeliveryError) return await this.tasks.postpone(task, error.until, {
+        refundAttempt: error.refundAttempt,
+        maxCooperativeRefunds: error.maxCooperativeRefunds,
+      }).then(() => 'deferred', () => 'uncommitted');
       const clarification = error instanceof Clarification;
       const state = clarification ? 'input-required' : 'failed';
       if (!clarification) console.error('Inquiry execution failed', error instanceof Error ? error.message : 'Unknown error');

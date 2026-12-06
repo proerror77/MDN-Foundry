@@ -4,8 +4,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { Worker } from '../apps/worker/worker.js';
+import { readConfig } from '../packages/core/config.js';
+import { InvalidInput, type Principal } from '../packages/core/identity.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -208,7 +211,10 @@ async function startMockMdnAgentsServer(options: {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${port}`;
-  const close = () => new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+  const close = () => new Promise<void>((resolve, reject) => {
+    server.closeAllConnections?.();
+    server.close(err => err ? reject(err) : resolve());
+  });
   return {
     baseUrl,
     sessions,
@@ -333,33 +339,112 @@ test('Bridge contract unit: session routing, deterministic idempotency & Rust pa
   const sessionA = '11111111-2222-4333-8444-555555555555';
   const sessionB = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 
-  // 1. Session routing rules.
-  assert.equal(await resolveMdnAgentsSessionId(sessionA.toUpperCase()), sessionA);
-  assert.equal(await resolveMdnAgentsSessionId(`mdn-agents:session:${sessionA.toUpperCase()}`), sessionA);
-  assert.equal(
-    await resolveMdnAgentsSessionId('conv-mapped', { sessionMap: { 'conv-mapped': sessionB.toUpperCase() } }),
-    sessionB,
+  // 1. Session routing rules (fail closed by default; owner-scoped sessionMap; explicit allowDirectUuid opt-in).
+  await assert.rejects(
+    resolveMdnAgentsSessionId(sessionA.toUpperCase(), { owner: 'owner-a' }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
   );
+  await assert.rejects(
+    resolveMdnAgentsSessionId(`mdn-agents:session:${sessionA.toUpperCase()}`, { owner: 'owner-a' }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
+  );
+  assert.equal(await resolveMdnAgentsSessionId(sessionA.toUpperCase(), { allowDirectUuid: true, owner: 'owner-a' }), sessionA);
   assert.equal(
-    await resolveMdnAgentsSessionId('conv-dynamic', {
-      resolveSessionId: async id => (id === 'conv-dynamic' ? sessionB : undefined),
+    await resolveMdnAgentsSessionId(`mdn-agents:session:${sessionA.toUpperCase()}`, { allowDirectUuid: true, owner: 'owner-a' }),
+    sessionA,
+  );
+  // Direct UUID with allowedDirectUuidOwners restricts direct routing to allowlisted owners only.
+  assert.equal(
+    await resolveMdnAgentsSessionId(sessionA, {
+      allowDirectUuid: true,
+      allowedDirectUuidOwners: ['owner-a'],
+      owner: 'owner-a',
+    }),
+    sessionA,
+  );
+  await assert.rejects(
+    resolveMdnAgentsSessionId(sessionA, {
+      allowDirectUuid: true,
+      allowedDirectUuidOwners: ['owner-a'],
+      owner: 'owner-attacker',
+    }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
+  );
+  // Owner-scoped sessionMap: nested `{ [owner]: { [conversationId]: sessionId } }`.
+  assert.equal(
+    await resolveMdnAgentsSessionId('conv-nested', {
+      owner: 'owner-a',
+      sessionMap: { 'owner-a': { 'conv-nested': sessionB.toUpperCase() } },
     }),
     sessionB,
   );
   await assert.rejects(
-    resolveMdnAgentsSessionId(sessionA, { allowDirectUuid: false }),
+    resolveMdnAgentsSessionId('conv-nested', {
+      owner: 'owner-attacker',
+      sessionMap: { 'owner-a': { 'conv-nested': sessionB } },
+    }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
+  );
+  // Owner-scoped sessionMap: composite `"<owner>::<conversationId>"`.
+  assert.equal(
+    await resolveMdnAgentsSessionId('conv-composite', {
+      owner: 'owner-a',
+      sessionMap: { 'owner-a::conv-composite': sessionB.toUpperCase() },
+    }),
+    sessionB,
+  );
+  await assert.rejects(
+    resolveMdnAgentsSessionId('conv-composite', {
+      owner: 'owner-attacker',
+      sessionMap: { 'owner-a::conv-composite': sessionB },
+    }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
+  );
+  // Bare sessionMap keys fail closed unless sessionMapOwner explicitly matches owner.
+  await assert.rejects(
+    resolveMdnAgentsSessionId('conv-bare', {
+      owner: 'owner-a',
+      sessionMap: { 'conv-bare': sessionB },
+    }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
+  );
+  assert.equal(
+    await resolveMdnAgentsSessionId('conv-bare', {
+      owner: 'owner-a',
+      sessionMap: { 'conv-bare': sessionB.toUpperCase() },
+      sessionMapOwner: 'owner-a',
+    }),
+    sessionB,
+  );
+  await assert.rejects(
+    resolveMdnAgentsSessionId('conv-bare', {
+      owner: 'owner-attacker',
+      sessionMap: { 'conv-bare': sessionB },
+      sessionMapOwner: 'owner-a',
+    }),
+    error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
+  );
+  assert.equal(
+    await resolveMdnAgentsSessionId('conv-dynamic', {
+      owner: 'owner-a',
+      resolveSessionId: async (id, ctx) => (id === 'conv-dynamic' && ctx.owner === 'owner-a' ? sessionB : undefined),
+    }),
+    sessionB,
+  );
+  await assert.rejects(
+    resolveMdnAgentsSessionId(sessionA, { allowDirectUuid: false, owner: 'owner-a' }),
     error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
   );
   await assert.rejects(
-    resolveMdnAgentsSessionId('not-a-uuid'),
+    resolveMdnAgentsSessionId('not-a-uuid', { allowDirectUuid: true, owner: 'owner-a' }),
     error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
   );
   await assert.rejects(
-    resolveMdnAgentsSessionId('mdn-agents:session:bad-id'),
+    resolveMdnAgentsSessionId('mdn-agents:session:bad-id', { allowDirectUuid: true, owner: 'owner-a' }),
     error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
   );
   await assert.rejects(
-    resolveMdnAgentsSessionId(null),
+    resolveMdnAgentsSessionId(null, { allowDirectUuid: true, owner: 'owner-a' }),
     error => error instanceof PermanentDeliveryError && error.code === 'unroutable_conversation',
   );
 
@@ -485,8 +570,11 @@ test('Bridge contract unit: session routing, deterministic idempotency & Rust pa
     EIGOS_AGENTS_API_URL: 'http://127.0.0.1:9991',
     FOUNDRY_AGENTS_API_URL: 'http://127.0.0.1:9992/',
     FOUNDRY_AGENTS_TENANT_ID: sessionB,
-    FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ 'alias-1': sessionA }),
+    FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ 'owner-a': { 'alias-1': sessionA }, 'owner-b::alias-2': sessionB }),
+    FOUNDRY_AGENTS_SESSION_MAP_OWNER: 'owner-a',
     FOUNDRY_AGENTS_ALLOW_DIRECT_UUID: 'false',
+    FOUNDRY_AGENTS_DIRECT_UUID_OWNERS: 'owner-a, owner-b',
+    FOUNDRY_AGENTS_MAX_COOPERATIVE_REFUNDS: '4',
   });
   assert.ok(envBridge instanceof MdnAgentsSessionBridge);
 });
@@ -515,7 +603,9 @@ test('E2E: Foundry ChangeSubscriptions (ontology_changes + geofence + machinery_
       authToken: 'bridge-secret-token',
       tenantId: '22222222-3333-4444-8555-666666666666',
       subject: 'foundry-change-bridge',
-      sessionMap: { 'conv-geofence-alias': sessionMapped },
+      sessionMap: { [`${principal.owner}::conv-geofence-alias`]: sessionMapped },
+      allowDirectUuid: true,
+      allowedDirectUuidOwners: [principal.owner],
       db: f.db,
       initialRetryDelayMs: 10,
       maxRetryDelayMs: 50,
@@ -665,6 +755,7 @@ test('E2E reliability: transient 503/429 retry, post-commit crash & worker resta
 
     const bridge1 = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
+      allowDirectUuid: true,
       db: f.db,
       initialRetryDelayMs: 10,
       maxRetryDelayMs: 25,
@@ -696,6 +787,7 @@ test('E2E reliability: transient 503/429 retry, post-commit crash & worker resta
     await delay(25);
     const bridge2 = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
+      allowDirectUuid: true,
       db: f.db,
       initialRetryDelayMs: 10,
       maxRetryDelayMs: 25,
@@ -752,7 +844,7 @@ test('E2E reliability: transient 503/429 retry, post-commit crash & worker resta
 
     const worker3 = new Worker(
       tasks,
-      new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, db: f.db, initialRetryDelayMs: 10 }),
+      new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, allowDirectUuid: true, db: f.db, initialRetryDelayMs: 10 }),
     );
     assert.equal(await worker3.runOne(), true);
 
@@ -812,7 +904,7 @@ test('E2E: coalesced multi-wake batch within batchWindowMs delivers each wake wi
     assert.equal(queuedTasks[0]!.message_count, 2);
 
     await makeTasksImmediatelyAvailable(f.db);
-    const bridge = new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, db: f.db });
+    const bridge = new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, allowDirectUuid: true, db: f.db });
     const worker = new Worker(tasks, bridge);
     assert.equal(await worker.runOne(), true);
 
@@ -862,6 +954,7 @@ test('E2E: permanent errors (404 unknown session, 401 auth denied, 409 terminal 
       new MdnAgentsSessionBridge({
         baseUrl: mock.baseUrl,
         authToken: secretToken,
+        allowDirectUuid: true,
         db: f.db,
         maxAttempts: 2,
         initialRetryDelayMs: 10,
@@ -931,7 +1024,7 @@ test('E2E: permanent errors (404 unknown session, 401 auth denied, 409 terminal 
     const badToken = 'wrong-secret-token-xyz';
     const badWorker = new Worker(
       tasks,
-      new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, authToken: badToken, db: f.db }),
+      new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, authToken: badToken, allowDirectUuid: true, db: f.db }),
     );
     assert.equal(await badWorker.runOne(), true);
     const authTask = await findTask(authSession);
@@ -977,6 +1070,8 @@ test('E2E integration: createWorker() env wiring and OntologyAgent AgentDriver a
     const wiredWorker = createWorker(f.db, f.metadata, installedCapabilities, fallbackDriver, {
       FOUNDRY_AGENTS_API_URL: mock.baseUrl,
       FOUNDRY_AGENTS_API_TOKEN: 'worker-env-token',
+      FOUNDRY_AGENTS_ALLOW_DIRECT_UUID: 'true',
+      FOUNDRY_AGENTS_DIRECT_UUID_OWNERS: principal.owner,
     });
 
     await subs.subscribe(f.access, f.model, {
@@ -1009,6 +1104,7 @@ test('E2E integration: createWorker() env wiring and OntologyAgent AgentDriver a
     const bridge = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
       authToken: 'worker-env-token',
+      allowDirectUuid: true,
       db: f.db,
     });
     const driverPrompts: string[] = [];
@@ -1077,6 +1173,7 @@ test('E2E transport resilience: network error retries cleanly and graceful worke
     let fetchAttempt = 0;
     const flakyBridge = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
+      allowDirectUuid: true,
       db: f.db,
       initialRetryDelayMs: 10,
       maxRetryDelayMs: 25,
@@ -1103,6 +1200,7 @@ test('E2E transport resilience: network error retries cleanly and graceful worke
     const inFlight = new Promise<void>(resolve => { resolveInFlight = resolve; });
     const abortingBridge = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
+      allowDirectUuid: true,
       db: f.db,
       initialRetryDelayMs: 10,
       fetchImpl: async (_input, init) => {
@@ -1127,7 +1225,7 @@ test('E2E transport resilience: network error retries cleanly and graceful worke
 
     // 3. Next attempt from fresh Worker 3 succeeds and delivers wake once.
     await delay(70);
-    const worker3 = new Worker(tasks, new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, db: f.db }));
+    const worker3 = new Worker(tasks, new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, allowDirectUuid: true, db: f.db }));
     assert.equal(await worker3.runOne(), true);
     const finalRow = (await f.db.query<{ state: string }>(
       `SELECT state FROM ${f.db.schema}.tasks WHERE id=$1`,
@@ -1169,21 +1267,23 @@ test('Regression [P0-1]: untrusted user task cannot forge change wake or probe M
       links: [],
     });
 
-    // Attacker submits two forged tasks via public Tasks.submit (same path as POST /tasks, MCP submit_task, A2A).
+    // Attacker submits a forged task via public Tasks.submit (same path as POST /tasks, MCP submit_task, A2A).
     const forged1 = await tasks.submit(attackerPrincipal, {
       requestId: 'ordinary-user-req-1',
       conversationId: victimSessionId,
       message: forgedPayload,
     });
-    const forged2 = await tasks.submit(attackerPrincipal, {
-      requestId: `subscription:${fakeSubId}:0`,
-      conversationId: nonexistentSessionId,
-      message: forgedPayload,
-    });
+    // Reserved `subscription:` requestId prefix is rejected outright with InvalidInput (HTTP 400).
+    await assert.rejects(
+      tasks.submit(attackerPrincipal, {
+        requestId: `subscription:${fakeSubId}:0`,
+        conversationId: nonexistentSessionId,
+        message: forgedPayload,
+      }),
+      error => error instanceof InvalidInput && /subscription:/i.test(error.message),
+    );
     assert.equal(forged1.task_kind, 'user');
-    assert.equal(forged2.task_kind, 'user');
     assert.equal(isFoundryChangeWakeTask(forged1), false);
-    assert.equal(isFoundryChangeWakeTask(forged2), false);
 
     await makeTasksImmediatelyAvailable(f.db);
     const fallbackPrompts: string[] = [];
@@ -1205,25 +1305,22 @@ test('Regression [P0-1]: untrusted user task cannot forge change wake or probe M
     });
 
     assert.equal(await wiredWorker.runOne('interactive'), true);
-    assert.equal(await wiredWorker.runOne('interactive'), true);
     assert.equal(await wiredWorker.runOne('interactive'), false);
 
     // Bridge MUST NOT make any HTTP call to MDN-Agents for forged user tasks.
     assert.equal(mock.requests.length, 0, 'Forged user tasks must never trigger MDN-Agents egress');
     assert.equal(mock.sessions.get(victimSessionId)!.events.length, 0);
-    assert.equal(fallbackPrompts.length, 2, 'User tasks must route to normal OntologyAgent, never bridge');
+    assert.equal(fallbackPrompts.length, 1, 'User tasks must route to normal OntologyAgent, never bridge');
 
     // No 404/session-existence oracle in attacker-visible task state.
     const seen1 = await tasks.get(attackerPrincipal, forged1.id);
-    const seen2 = await tasks.get(attackerPrincipal, forged2.id);
     assert.ok(!(seen1.error ?? '').includes('404'));
-    assert.ok(!(seen2.error ?? '').includes('404'));
-    assert.ok(!(seen2.error ?? '').includes('session not found'));
 
     // Direct deliverTask() on a user task fails closed without HTTP egress.
     const bridge = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
       authToken: 'worker-priv-secret',
+      allowDirectUuid: true,
       db: f.db,
     });
     await assert.rejects(
@@ -1356,6 +1453,7 @@ test('Regression [P1-1]: user inquiry and change-subscription wake in same conve
     };
     const worker = createWorker(f.db, f.metadata, installedCapabilities, fallbackDriver, {
       FOUNDRY_AGENTS_API_URL: mock.baseUrl,
+      FOUNDRY_AGENTS_ALLOW_DIRECT_UUID: 'true',
     });
 
     let ran = 0;
@@ -1403,6 +1501,7 @@ test('Regression [P1-2]: fresh wake never coalesces into postponed/attempted wak
 
     const bridge = new MdnAgentsSessionBridge({
       baseUrl: mock.baseUrl,
+      allowDirectUuid: true,
       db: f.db,
       maxAttempts: 3,
       initialRetryDelayMs: 5000,
@@ -1463,6 +1562,7 @@ test('Regression [P1-2]: fresh wake never coalesces into postponed/attempted wak
       tasks,
       new MdnAgentsSessionBridge({
         baseUrl: mock.baseUrl,
+        allowDirectUuid: true,
         db: f.db,
         fetchImpl: async (_input, init) => {
           resolveInFlight();
@@ -1547,7 +1647,7 @@ test('Regression [P1-3]: 302 redirect downgrade and mismatched remoteEventId fai
     );
     const redirectWorker = new Worker(
       tasks,
-      new MdnAgentsSessionBridge({ baseUrl: `http://127.0.0.1:${port}/redirect`, db: f.db }),
+      new MdnAgentsSessionBridge({ baseUrl: `http://127.0.0.1:${port}/redirect`, allowDirectUuid: true, db: f.db }),
     );
     assert.equal(await redirectWorker.runOne(), true);
     const redirTask = (await f.db.query<{ state: string; error: string | null }>(
@@ -1563,7 +1663,7 @@ test('Regression [P1-3]: 302 redirect downgrade and mismatched remoteEventId fai
     await makeTasksImmediatelyAvailable(f.db);
     const mismatchWorker = new Worker(
       tasks,
-      new MdnAgentsSessionBridge({ baseUrl: `http://127.0.0.1:${port}`, db: f.db }),
+      new MdnAgentsSessionBridge({ baseUrl: `http://127.0.0.1:${port}`, allowDirectUuid: true, db: f.db }),
     );
     assert.equal(await mismatchWorker.runOne(), true);
     const mismatchTask = (await f.db.query<{ state: string; error: string | null }>(
@@ -1645,6 +1745,7 @@ test('Regression [P1-4]: timeout spans body read, mid-body TCP reset/abort retri
     behavior = 'stall_body';
     const bridge = new MdnAgentsSessionBridge({
       baseUrl,
+      allowDirectUuid: true,
       db: f.db,
       requestTimeoutMs: 150,
       maxAttempts: 5,
@@ -1682,7 +1783,7 @@ test('Regression [P1-4]: timeout spans body read, mid-body TCP reset/abort retri
     onStallHeadersSent = stallReady;
     const abortingWorker = new Worker(
       tasks,
-      new MdnAgentsSessionBridge({ baseUrl, db: f.db, requestTimeoutMs: 5_000, maxAttempts: 5 }),
+      new MdnAgentsSessionBridge({ baseUrl, allowDirectUuid: true, db: f.db, requestTimeoutMs: 5_000, maxAttempts: 5 }),
     );
     const runPromise = abortingWorker.runOne();
     await stallPromise;
@@ -1771,7 +1872,7 @@ test('Regression [P2-1]: maxAttempts=5 persisted & honored by Tasks.reapDeadLett
     assert.equal(stillLive.max_attempts, 5);
 
     // Next claim recovers it on attempt 4 and delivers cleanly!
-    const worker = new Worker(tasks, new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, db: f.db, maxAttempts: 5 }));
+    const worker = new Worker(tasks, new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, allowDirectUuid: true, db: f.db, maxAttempts: 5 }));
     assert.equal(await worker.runOne(), true);
     const recovered = (await f.db.query<{ state: string; attempts: number }>(
       `SELECT state, attempts FROM ${f.db.schema}.tasks WHERE id=$1`,
@@ -1796,6 +1897,7 @@ test('Regression [P2-1]: maxAttempts=5 persisted & honored by Tasks.reapDeadLett
         tasks,
         new MdnAgentsSessionBridge({
           baseUrl: mock.baseUrl,
+          allowDirectUuid: true,
           db: f.db,
           maxAttempts: 2,
           fetchImpl: async (_input, init) => {
@@ -1822,7 +1924,7 @@ test('Regression [P2-1]: maxAttempts=5 persisted & honored by Tasks.reapDeadLett
     assert.equal(afterRestarts.attempts, 0, '3 graceful rolling restarts must refund all 3 attempts');
     assert.equal(afterRestarts.max_attempts, 2);
 
-    const finalWorker = new Worker(tasks, new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, db: f.db, maxAttempts: 2 }));
+    const finalWorker = new Worker(tasks, new MdnAgentsSessionBridge({ baseUrl: mock.baseUrl, allowDirectUuid: true, db: f.db, maxAttempts: 2 }));
     assert.equal(await finalWorker.runOne(), true);
     const doneRow = (await f.db.query<{ state: string; attempts: number }>(
       `SELECT state, attempts FROM ${f.db.schema}.tasks WHERE id=$1`,
@@ -1898,6 +2000,7 @@ test('Regression [P2-2]: baseUrl rejects query/fragment/credentials/SSRF targets
     let fetchCalls = 0;
     const ssrfBridge = new MdnAgentsSessionBridge({
       baseUrl: 'https://agents.example.com',
+      allowDirectUuid: true,
       db: f.db,
       dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
       fetchImpl: async () => {
@@ -1913,8 +2016,529 @@ test('Regression [P2-2]: baseUrl rejects query/fragment/credentials/SSRF targets
       [principal.owner, sessionId],
     )).rows[0]!;
     assert.equal(row.state, 'failed');
-    assert.match(row.error ?? '', /restricted, private, or metadata/i);
+    assert.match(row.error ?? '', /restricted, private, loopback, or metadata/i);
   } finally {
+    await f.close();
+  }
+});
+
+test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed (default & sessionMap) with 0 upstream requests and GET /tasks/:id redacts wake result/error', async () => {
+  const f = await createBridgeDb();
+  const mock = await startMockMdnAgentsServer({ expectedToken: 'worker-priv-token' });
+  let server: ReturnType<ReturnType<typeof createHostApp>['app']['listen']> | undefined;
+
+  try {
+    const victimOwner = 'owner-victim-r2';
+    const attackerOwner = 'owner-attacker-r2';
+    const victimPrincipal: Principal = {
+      owner: victimOwner,
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    };
+    const victimMemberPrincipal: Principal = {
+      owner: victimOwner,
+      scopes: ['tasks:read', 'tasks:write'],
+      memberAccess: true,
+    };
+    const attackerPrincipal: Principal = {
+      owner: attackerOwner,
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    };
+
+    await setGrants(f.db, victimOwner, businessGrants(f.model, true));
+    await setGrants(f.db, attackerOwner, businessGrants(f.model, true));
+
+    const config = readConfig({
+      DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: 'dev-unused-synthetic-token-0123456789abcdef',
+    });
+    const installedCapabilities = {
+      ...f.capabilities,
+      projectTaskResult: (value: unknown) => value,
+    };
+    const host = createHostApp(config, f.db, installedCapabilities, f.doc.id, async token => {
+      if (token === 'victim-token') return victimPrincipal;
+      if (token === 'victim-member-token') return victimMemberPrincipal;
+      if (token === 'attacker-token') return attackerPrincipal;
+      throw new Error('Unauthorized');
+    });
+    server = host.app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => server!.once('listening', resolve));
+    const { port } = server.address() as AddressInfo;
+    const gatewayUrl = `http://127.0.0.1:${port}`;
+
+    const gwPost = async (token: string, path: string, body: unknown) => {
+      const res = await fetch(`${gatewayUrl}${path}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    };
+    const gwGet = async (token: string, path: string) => {
+      const res = await fetch(`${gatewayUrl}${path}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    };
+
+    const tasks = new Tasks(f.db, f.metadata);
+    const subs = new ChangeSubscriptions(f.db, tasks, undefined, f.metadata);
+    const victimAccess = await Access.load(f.db, victimPrincipal);
+    const attackerAccess = await Access.load(f.db, attackerPrincipal);
+    const victimGraph = new Objects(f.db, f.model, victimAccess);
+    const attackerGraph = new Objects(f.db, f.model, attackerAccess);
+
+    const victimActiveSession = randomUUID();
+    const victimMissingSession = randomUUID();
+    const victimTerminalSession = randomUUID();
+    mock.addSession(victimActiveSession, 'idle');
+    mock.addSession(victimTerminalSession, 'terminated');
+
+    // 1. Default config (`FOUNDRY_AGENTS_ALLOW_DIRECT_UUID` unset -> defaults to false):
+    //    attacker subscribes via live HTTP using victim's active session UUID and missing UUID.
+    const subAttackDirect = await gwPost('attacker-token', '/ontology/services/subscribe_changes', {
+      requestId: 'attack-direct-uuid',
+      conversationId: victimActiveSession,
+      types: ['Order'],
+    });
+    assert.equal(subAttackDirect.status, 200);
+    const subAttackPrefix = await gwPost('attacker-token', '/ontology/services/subscribe_changes', {
+      requestId: 'attack-prefix-uuid',
+      conversationId: `mdn-agents:session:${victimActiveSession}`,
+      types: ['Order'],
+    });
+    assert.equal(subAttackPrefix.status, 200);
+    //    attacker also subscribes to conversationIds that belong to victim in sessionMap (nested, composite, bare).
+    const subAttackNested = await gwPost('attacker-token', '/ontology/services/subscribe_changes', {
+      requestId: 'attack-nested-map',
+      conversationId: 'victim-nested-conv',
+      types: ['Order'],
+    });
+    assert.equal(subAttackNested.status, 200);
+    const subAttackComposite = await gwPost('attacker-token', '/ontology/services/subscribe_changes', {
+      requestId: 'attack-composite-map',
+      conversationId: 'victim-composite-conv',
+      types: ['Order'],
+    });
+    assert.equal(subAttackComposite.status, 200);
+    const subAttackBare = await gwPost('attacker-token', '/ontology/services/subscribe_changes', {
+      requestId: 'attack-bare-map',
+      conversationId: 'victim-bare-conv',
+      types: ['Order'],
+    });
+    assert.equal(subAttackBare.status, 200);
+
+    await attackerGraph.create({ type: 'Order', id: 'ord-atk-1' }, { id: 'ord-atk-1', title: 'Atk 1', status: 'open' });
+    for (let i = 0; i < 5; i++) assert.equal(await subs.scanOne(true), true);
+    await makeTasksImmediatelyAvailable(f.db);
+
+    const noopDriver: AgentDriver = { model: 'unused', async run() { throw new Error('must not run LLM'); } };
+    const defaultWorker = createWorker(f.db, f.metadata, installedCapabilities, noopDriver, {
+      FOUNDRY_AGENTS_API_URL: mock.baseUrl,
+      FOUNDRY_AGENTS_API_TOKEN: 'worker-priv-token',
+      FOUNDRY_AGENTS_SUBJECT: 'foundry-bridge-sa',
+      FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({
+        [victimOwner]: { 'victim-nested-conv': victimActiveSession },
+        [`${victimOwner}::victim-composite-conv`]: victimActiveSession,
+        'victim-bare-conv': victimActiveSession,
+      }),
+      FOUNDRY_AGENTS_SESSION_MAP_OWNER: victimOwner,
+    });
+
+    for (let i = 0; i < 5; i++) assert.equal(await defaultWorker.runOne('interactive'), true);
+    assert.equal(await defaultWorker.runOne('interactive'), false);
+
+    // CRITICAL: 0 HTTP requests reached MDN-Agents for ANY of attacker's 5 subscriptions!
+    assert.equal(mock.requests.length, 0, 'Cross-owner attacker wakes MUST send 0 HTTP requests to MDN-Agents');
+    assert.equal(mock.sessions.get(victimActiveSession)!.events.length, 0);
+
+    // Verify attacker's GET /tasks/:id returns generic redacted error only.
+    const atkRows = (await f.db.query<{ id: string; state: string }>(
+      `SELECT id, state FROM ${f.db.schema}.tasks WHERE owner=$1`,
+      [attackerOwner],
+    )).rows;
+    assert.equal(atkRows.length, 5);
+    for (const row of atkRows) {
+      assert.equal(row.state, 'failed');
+      const seen = await gwGet('attacker-token', `/tasks/${row.id}`);
+      assert.equal(seen.status, 200);
+      assert.equal(seen.body.error, 'Change-subscription wake delivery failed');
+      assert.equal(seen.body.result, null);
+    }
+
+    // 2. Also verify unscoped bare sessionMap WITHOUT sessionMapOwner rejects even victimOwner!
+    const subUnscoped = await gwPost('victim-token', '/ontology/services/subscribe_changes', {
+      requestId: 'victim-unscoped-bare',
+      conversationId: 'unscoped-bare-key',
+      types: ['Order'],
+    });
+    assert.equal(subUnscoped.status, 200);
+    await victimGraph.create({ type: 'Order', id: 'ord-vic-0' }, { id: 'ord-vic-0', title: 'Vic 0', status: 'open' });
+    assert.equal(await subs.scanOne(true), true);
+    await makeTasksImmediatelyAvailable(f.db);
+    const unscopedMapWorker = createWorker(f.db, f.metadata, installedCapabilities, noopDriver, {
+      FOUNDRY_AGENTS_API_URL: mock.baseUrl,
+      FOUNDRY_AGENTS_API_TOKEN: 'worker-priv-token',
+      FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ 'unscoped-bare-key': victimActiveSession }),
+    });
+    assert.equal(await unscopedMapWorker.runOne('interactive'), true);
+    assert.equal(mock.requests.length, 0, 'Bare sessionMap without sessionMapOwner must fail closed');
+
+    // 3. Victim's own owner-scoped subscriptions deliver cleanly (nested active, composite 404, bare 409)
+    //    AND live HTTP GET /tasks/:id redacts sessionId / remoteEventSeq / HTTP 404 / HTTP 409 for BOTH owner and memberAccess!
+    await gwPost('victim-token', '/ontology/services/subscribe_changes', {
+      requestId: 'victim-active-sub',
+      conversationId: 'victim-nested-conv',
+      types: ['Shipment'],
+    });
+    await gwPost('victim-token', '/ontology/services/subscribe_changes', {
+      requestId: 'victim-404-sub',
+      conversationId: 'victim-missing-conv',
+      types: ['Shipment'],
+    });
+    await gwPost('victim-token', '/ontology/services/subscribe_changes', {
+      requestId: 'victim-409-sub',
+      conversationId: 'victim-terminal-conv',
+      types: ['Shipment'],
+    });
+    await victimGraph.create({ type: 'Shipment', id: 'ship-vic-1' }, { id: 'ship-vic-1', code: 'SH-VIC-1' });
+    // Scan across all active subscriptions (5 attacker + 4 victim) so round-robin reaches all 3 new victim subscriptions.
+    for (let i = 0; i < 9; i++) assert.equal(await subs.scanOne(true), true);
+    await makeTasksImmediatelyAvailable(f.db);
+
+    const victimWorker = createWorker(f.db, f.metadata, installedCapabilities, noopDriver, {
+      FOUNDRY_AGENTS_API_URL: mock.baseUrl,
+      FOUNDRY_AGENTS_API_TOKEN: 'worker-priv-token',
+      FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({
+        [victimOwner]: { 'victim-nested-conv': victimActiveSession },
+        [`${victimOwner}::victim-missing-conv`]: victimMissingSession,
+        'victim-terminal-conv': victimTerminalSession,
+      }),
+      FOUNDRY_AGENTS_SESSION_MAP_OWNER: victimOwner,
+    });
+    assert.equal(await victimWorker.runOne('interactive'), true);
+    assert.equal(await victimWorker.runOne('interactive'), true);
+    assert.equal(await victimWorker.runOne('interactive'), true);
+
+    assert.equal(mock.sessions.get(victimActiveSession)!.events.length, 1);
+
+    const victimTasks = (await f.db.query<Task>(
+      `SELECT * FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id IN ('victim-nested-conv','victim-missing-conv','victim-terminal-conv')`,
+      [victimOwner],
+    )).rows;
+    const byConv = new Map(victimTasks.map(row => [row.conversation_id!, row]));
+
+    // Completed wake: DB keeps full diagnostic receipt; GET /tasks/:id returns only safe summary { delivered: true, deliveryCount: 1 }!
+    const okDb = byConv.get('victim-nested-conv')!;
+    assert.equal(okDb.state, 'completed');
+    const dbReceipt = okDb.result as ChangeWakeDeliveryReceipt;
+    assert.equal(dbReceipt.sessionId, victimActiveSession);
+    assert.equal(dbReceipt.deliveries[0]!.remoteEventSeq, 1);
+
+    for (const tok of ['victim-token', 'victim-member-token']) {
+      const okHttp = await gwGet(tok, `/tasks/${okDb.id}`);
+      assert.equal(okHttp.status, 200);
+      assert.equal(okHttp.body.state, 'completed');
+      assert.equal(okHttp.body.error, null);
+      assert.deepEqual(okHttp.body.result, { delivered: true, deliveryCount: 1 });
+      const serialized = JSON.stringify(okHttp.body);
+      assert.ok(!serialized.includes(victimActiveSession), 'GET /tasks/:id must never expose sessionId');
+      assert.ok(!serialized.includes('remoteEventSeq'), 'GET /tasks/:id must never expose remoteEventSeq');
+      assert.ok(!serialized.includes('remoteEventId'), 'GET /tasks/:id must never expose remoteEventId');
+    }
+
+    // Failed 404 & 409 wakes: DB retains operator diagnostics; GET /tasks/:id redacts HTTP 404 / 409 / sessionId for BOTH owner and memberAccess!
+    for (const [conv, expectedDbPattern] of [
+      ['victim-missing-conv', /HTTP 404/],
+      ['victim-terminal-conv', /HTTP 409/],
+    ] as const) {
+      const failDb = byConv.get(conv)!;
+      assert.equal(failDb.state, 'failed');
+      assert.match(failDb.error ?? '', expectedDbPattern);
+
+      for (const tok of ['victim-token', 'victim-member-token']) {
+        const failHttp = await gwGet(tok, `/tasks/${failDb.id}`);
+        assert.equal(failHttp.status, 200);
+        assert.equal(failHttp.body.state, 'failed');
+        assert.equal(failHttp.body.result, null);
+        assert.equal(failHttp.body.error, 'Change-subscription wake delivery failed');
+        const serialized = JSON.stringify(failHttp.body);
+        assert.ok(!serialized.includes('404') && !serialized.includes('409'));
+        assert.ok(!serialized.includes(victimMissingSession) && !serialized.includes(victimTerminalSession));
+      }
+    }
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => server!.close(err => err ? reject(err) : resolve()));
+    }
+    await mock.close();
+    await f.close();
+  }
+});
+
+test('Regression [P1-R1]: non-loopback HTTPS hostname resolving to 127.0.0.1/::1 is blocked as SSRF and default transport pins verified DNS IP (no TOCTOU)', async () => {
+  const f = await createBridgeDb();
+  const mock = await startMockMdnAgentsServer();
+  try {
+    const graph = new Objects(f.db, f.model, f.access);
+    const tasks = new Tasks(f.db, f.metadata);
+    const subs = new ChangeSubscriptions(f.db, tasks, undefined, f.metadata);
+
+    const sessionV4 = randomUUID();
+    const sessionV6 = randomUUID();
+    const sessionMixed = randomUUID();
+    const sessionPinned = randomUUID();
+    mock.addSession(sessionPinned);
+
+    await subs.subscribe(f.access, f.model, { requestId: 'sub-p1r1-v4', conversationId: sessionV4, types: ['Order'] });
+    await subs.subscribe(f.access, f.model, { requestId: 'sub-p1r1-v6', conversationId: sessionV6, types: ['Order'] });
+    await subs.subscribe(f.access, f.model, { requestId: 'sub-p1r1-mixed', conversationId: sessionMixed, types: ['Order'] });
+    await graph.create({ type: 'Order', id: 'ord-p1r1-1' }, { id: 'ord-p1r1-1', title: 'P1R1', status: 'open' });
+    assert.equal(await subs.scanOne(true), true);
+    assert.equal(await subs.scanOne(true), true);
+    assert.equal(await subs.scanOne(true), true);
+    await makeTasksImmediatelyAvailable(f.db);
+
+    const lookupCases: Array<{ conv: string; addresses: Array<{ address: string; family: number }> }> = [
+      { conv: sessionV4, addresses: [{ address: '127.0.0.1', family: 4 }] },
+      { conv: sessionV6, addresses: [{ address: '::1', family: 6 }] },
+      { conv: sessionMixed, addresses: [{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }] },
+    ];
+
+    for (const testCase of lookupCases) {
+      // Pause the other two tasks so we run exactly this case deterministically.
+      await f.db.query(
+        `UPDATE ${f.db.schema}.tasks SET available_at = CASE WHEN conversation_id = $1 THEN now() - interval '1 second' ELSE now() + interval '10 minutes' END WHERE state = 'submitted'`,
+        [testCase.conv],
+      );
+      let fetchCalls = 0;
+      const ssrfWorker = new Worker(
+        tasks,
+        new MdnAgentsSessionBridge({
+          baseUrl: 'https://evil.example.com',
+          allowDirectUuid: true,
+          db: f.db,
+          dnsLookup: async () => testCase.addresses,
+          fetchImpl: async () => {
+            fetchCalls++;
+            return new Response('[]', { status: 200 });
+          },
+        }),
+      );
+      assert.equal(await ssrfWorker.runOne(), true);
+      assert.equal(fetchCalls, 0, `Non-loopback HTTPS resolving to ${JSON.stringify(testCase.addresses)} must be blocked before fetch`);
+      const row = (await f.db.query<{ state: string; error: string | null }>(
+        `SELECT state, error FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id=$2`,
+        [principal.owner, testCase.conv],
+      )).rows[0]!;
+      assert.equal(row.state, 'failed');
+      assert.match(row.error ?? '', /restricted, private, loopback, or metadata/i);
+    }
+
+    // DNS pinning proof on default transport (NO custom fetchImpl):
+    // Stateful dnsLookup returns 127.0.0.1 on call #1, then switches to 169.254.169.254 on call #2.
+    // Default transport resolves ONCE, validates, and connects directly to pinned 127.0.0.1!
+    const mockPort = new URL(mock.baseUrl).port;
+    await subs.subscribe(f.access, f.model, { requestId: 'sub-p1r1-pinned', conversationId: sessionPinned, types: ['Shipment'] });
+    await graph.create({ type: 'Shipment', id: 'ship-p1r1-1' }, { id: 'ship-p1r1-1', code: 'SH-PIN' });
+    assert.equal(await subs.scanOne(true), true);
+    await makeTasksImmediatelyAvailable(f.db);
+
+    let dnsCalls = 0;
+    const pinnedWorker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: `http://localhost:${mockPort}`,
+        allowDirectUuid: true,
+        db: f.db,
+        dnsLookup: async () => {
+          dnsCalls++;
+          return dnsCalls === 1
+            ? [{ address: '127.0.0.1', family: 4 }]
+            : [{ address: '169.254.169.254', family: 4 }];
+        },
+      }),
+    );
+    assert.equal(await pinnedWorker.runOne(), true);
+    assert.equal(dnsCalls, 1, 'Pinned default transport must resolve DNS exactly once per delivery');
+    assert.equal(mock.sessions.get(sessionPinned)!.events.length, 1);
+  } finally {
+    await mock.close();
+    await f.close();
+  }
+});
+
+test('Regression [P2-R1]: repeated worker.stop() aborts hit cooperative refund cap with escalating backoff and terminate cleanly', async () => {
+  const f = await createBridgeDb();
+  const mock = await startMockMdnAgentsServer();
+  try {
+    const graph = new Objects(f.db, f.model, f.access);
+    const tasks = new Tasks(f.db, f.metadata);
+    const subs = new ChangeSubscriptions(f.db, tasks, undefined, f.metadata, { wakeMaxAttempts: 2 });
+
+    const sessionId = randomUUID();
+    mock.addSession(sessionId);
+    await subs.subscribe(f.access, f.model, { requestId: 'sub-p2r1-cap', conversationId: sessionId, types: ['Order'] });
+    await graph.create({ type: 'Order', id: 'ord-p2r1-1' }, { id: 'ord-p2r1-1', title: 'Cap Test', status: 'open' });
+    assert.equal(await subs.scanOne(true), true);
+    await makeTasksImmediatelyAvailable(f.db);
+
+    const maxCooperativeRefunds = 3;
+    const observedBackoffsMs: number[] = [];
+
+    const runOneAbortedStop = async () => {
+      let resolveInFlight!: () => void;
+      const inFlight = new Promise<void>(resolve => { resolveInFlight = resolve; });
+      const startedAt = Date.now();
+      const abortWorker = new Worker(
+        tasks,
+        new MdnAgentsSessionBridge({
+          baseUrl: mock.baseUrl,
+          allowDirectUuid: true,
+          db: f.db,
+          maxAttempts: 2,
+          maxCooperativeRefunds,
+          initialRetryDelayMs: 50,
+          maxRetryDelayMs: 5000,
+          fetchImpl: async (_input, init) => {
+            resolveInFlight();
+            await new Promise<void>((_res, rej) => {
+              init?.signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')), { once: true });
+            });
+            throw new Error('unreachable');
+          },
+        }),
+      );
+      const runPromise = abortWorker.runOne();
+      await inFlight;
+      abortWorker.stop();
+      assert.equal(await runPromise, true);
+      const row = (await f.db.query<{ state: string; attempts: number; cooperative_refunds: number; available_at: Date; error: string | null }>(
+        `SELECT state, attempts, cooperative_refunds, available_at, error FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id=$2`,
+        [principal.owner, sessionId],
+      )).rows[0]!;
+      observedBackoffsMs.push(row.available_at.getTime() - startedAt);
+      return row;
+    };
+
+    // Stops 1..3 refund attempts (0) and increment cooperative_refunds 1..3 with escalating backoff.
+    for (let i = 1; i <= maxCooperativeRefunds; i++) {
+      const row = await runOneAbortedStop();
+      assert.equal(row.state, 'submitted');
+      assert.equal(row.attempts, 0, `Stop #${i} within cap must refund attempt`);
+      assert.equal(row.cooperative_refunds, i);
+      await makeTasksImmediatelyAvailable(f.db);
+    }
+    // Verify escalating backoff across refunds (50ms -> 100ms -> 200ms).
+    assert.ok(observedBackoffsMs[2]! > observedBackoffsMs[0]!, `Expected escalating backoff, got ${JSON.stringify(observedBackoffsMs)}`);
+
+    // Stop 4 exceeds refund cap (3) -> no longer refunded; attempt 1/2 is consumed.
+    const afterCap1 = await runOneAbortedStop();
+    assert.equal(afterCap1.state, 'submitted');
+    assert.equal(afterCap1.attempts, 1, 'Stop after refund cap must consume normal attempt 1/2');
+    assert.equal(afterCap1.cooperative_refunds, maxCooperativeRefunds);
+    await makeTasksImmediatelyAvailable(f.db);
+
+    // Stop 5 consumes attempt 2/2 -> task terminates cleanly as failed (dead-lettered, never loops forever!).
+    const afterCap2 = await runOneAbortedStop();
+    assert.equal(afterCap2.state, 'failed', 'Task must terminate cleanly after exhausting refunds + maxAttempts');
+    assert.equal(afterCap2.attempts, 2);
+    assert.equal(afterCap2.cooperative_refunds, maxCooperativeRefunds);
+    assert.match(afterCap2.error ?? '', /exhausted 2\/2 attempts/);
+    assert.match(afterCap2.error ?? '', /cooperative refund limit 3 reached/);
+  } finally {
+    await mock.close();
+    await f.close();
+  }
+});
+
+test('Regression [P2-R2]: public POST /tasks rejects reserved subscription: requestId (HTTP 400) so same-owner squatting can never wedge ChangeSubscriptions.scanOne()', async () => {
+  const f = await createBridgeDb();
+  const mock = await startMockMdnAgentsServer();
+  let server: ReturnType<ReturnType<typeof createHostApp>['app']['listen']> | undefined;
+
+  try {
+    const ownerPrincipal: Principal = {
+      owner: principal.owner,
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    };
+    const memberPrincipal: Principal = {
+      owner: principal.owner,
+      scopes: ['tasks:read', 'tasks:write'],
+      memberAccess: true,
+    };
+    const config = readConfig({
+      DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: 'dev-unused-synthetic-token-0123456789abcdef',
+    });
+    const host = createHostApp(
+      config,
+      f.db,
+      { ...f.capabilities, projectTaskResult: value => value },
+      f.doc.id,
+      async token => (token === 'member-token' ? memberPrincipal : ownerPrincipal),
+    );
+    server = host.app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => server!.once('listening', resolve));
+    const { port } = server.address() as AddressInfo;
+    const gatewayUrl = `http://127.0.0.1:${port}`;
+
+    const graph = new Objects(f.db, f.model, f.access);
+    const tasks = new Tasks(f.db, f.metadata);
+    const subs = new ChangeSubscriptions(f.db, tasks, undefined, f.metadata);
+
+    const sessionId = randomUUID();
+    mock.addSession(sessionId);
+    const sub = await subs.subscribe(f.access, f.model, {
+      requestId: 'sub-p2r2-target',
+      conversationId: 'owner-conv-p2r2',
+      types: ['Order'],
+    });
+
+    // Restricted same-owner memberAccess principal attempts to squat on `subscription:<sub.id>:<position>` via live HTTP POST /tasks!
+    for (const squatRequestId of [`subscription:${sub.id}:${sub.position}`, `SUBSCRIPTION:${sub.id}:${sub.position}`]) {
+      const squatRes = await fetch(`${gatewayUrl}/tasks`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer member-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          requestId: squatRequestId,
+          conversationId: 'owner-conv-p2r2',
+          message: 'squat attempt',
+        }),
+      });
+      assert.equal(squatRes.status, 400, `Squatting on ${squatRequestId} must be rejected with HTTP 400`);
+    }
+
+    // Now owner commits a real Order change -> ChangeSubscriptions.scanOne(true) advances position and submits the wake cleanly!
+    await graph.create({ type: 'Order', id: 'ord-p2r2-1' }, { id: 'ord-p2r2-1', title: 'Not Wedged', status: 'open' });
+    assert.equal(await subs.scanOne(true), true);
+
+    const subRow = (await f.db.query<{ position: string }>(
+      `SELECT position::text FROM ${f.db.schema}.change_subscriptions WHERE id=$1`,
+      [sub.id],
+    )).rows[0]!;
+    assert.notEqual(subRow.position, sub.position, 'Subscription position must advance cleanly without wedging');
+
+    await makeTasksImmediatelyAvailable(f.db);
+    const worker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: mock.baseUrl,
+        sessionMap: { [principal.owner]: { 'owner-conv-p2r2': sessionId } },
+        db: f.db,
+      }),
+    );
+    assert.equal(await worker.runOne(), true);
+    assert.equal(mock.sessions.get(sessionId)!.events.length, 1);
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => server!.close(err => err ? reject(err) : resolve()));
+    }
+    await mock.close();
     await f.close();
   }
 });

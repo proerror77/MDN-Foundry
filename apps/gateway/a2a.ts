@@ -14,7 +14,7 @@ import type { Sql } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
 import { extractOntologyContracts } from '../../packages/runtime/network-federation.js';
 import { PARequests } from '../../packages/runtime/pa.js';
-import { Tasks, type Task, type TaskResultProjection } from '../../packages/runtime/tasks.js';
+import { publicTaskError, publicTaskResult, Tasks, type Task, type TaskResultProjection } from '../../packages/runtime/tasks.js';
 import { publicError } from './public-error.js';
 
 export class AgentUser implements User {
@@ -28,9 +28,9 @@ const memberAction = z.strictObject({
   read: actionResultReadSchema.optional(),
 });
 const taskView = (task: Task, projectResult: TaskResultProjection) => {
-  const result = projectResult(task.result);
+  const result = publicTaskResult(task, projectResult);
   return A2ATask.fromJSON({ id: task.id, contextId: task.conversation_id ?? task.id, status: { state: states[task.state], timestamp: task.updated_at.toISOString() },
-    artifacts: result ? [{ artifactId: task.id, name: 'Task result', parts: [{ data: result, mediaType: 'application/json' }] }] : [], metadata: { error: task.error } });
+    artifacts: result ? [{ artifactId: task.id, name: 'Task result', parts: [{ data: result, mediaType: 'application/json' }] }] : [], metadata: { error: publicTaskError(task) } });
 };
 export function agentCard(
   url: string,

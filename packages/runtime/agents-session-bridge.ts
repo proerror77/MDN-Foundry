@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
@@ -7,16 +10,18 @@ import type { AgentDriver } from './agent.js';
 import type { ChangeWake, GeofenceTransition } from './change-subscriptions.js';
 import { isAllowedPublicIpAddress, isLoopbackIpAddress } from './component-source-egress.js';
 import type { Database } from './database.js';
-import type { Task } from './tasks.js';
+import { DEFAULT_MAX_COOPERATIVE_REFUNDS, type Task } from './tasks.js';
 
 /**
  * Cross-repo delivery contract: MDN Foundry change subscriptions -> SAME MDN-Agents Session.
  *
  * 1. Session routing:
  *    - Foundry `conversationId` resolves to an existing MDN-Agents `session_id` UUID via:
- *      (a) explicit `resolveSessionId` callback or `sessionMap` (`FOUNDRY_AGENTS_SESSION_MAP`), or
- *      (b) `mdn-agents:session:<uuid>` prefix, or
- *      (c) direct RFC-4122 UUID when `allowDirectUuid` is true (default).
+ *      (a) explicit `resolveSessionId` callback (receives `{ owner, taskId }`), or
+ *      (b) owner-scoped `sessionMap` (`{ [owner]: { [conversationId]: sessionId } }`,
+ *          `"<owner>::<conversationId>": "<sessionId>"`, or bare keys ONLY when `sessionMapOwner` matches `task.owner`), or
+ *      (c) `mdn-agents:session:<uuid>` prefix / direct RFC-4122 UUID ONLY when `allowDirectUuid` is explicitly `true`
+ *          (default `false`, and optionally restricted to `allowedDirectUuidOwners`).
  *    - Unroutable `conversationId` or remote 404/409 fails permanently with `PermanentDeliveryError`.
  *    - This bridge NEVER calls `POST /api/sessions` or creates a stray session/workflow.
  *
@@ -50,6 +55,7 @@ export const FOUNDRY_WAKE_IDEMPOTENCY_PREFIX = 'foundry-wake:v1:';
 export const MDN_AGENTS_DURABLE_RECORD_DOMAIN = 'mdn-agents-durable-record-v1';
 export const MDN_AGENTS_FOUNDRY_WAKE_RECORD_KIND = 'foundry-change-wake';
 export const MDN_AGENTS_SESSION_CONVERSATION_PREFIX = 'mdn-agents:session:';
+export const SESSION_MAP_OWNER_DELIMITER = '::';
 
 const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const NON_NEGATIVE_INT_STRING = /^\d+$/;
@@ -198,6 +204,7 @@ export class RetryableDeliveryError extends Error {
   readonly attempt: number;
   readonly maxAttempts: number;
   readonly refundAttempt: boolean;
+  readonly maxCooperativeRefunds?: number;
 
   constructor(
     message: string,
@@ -208,6 +215,7 @@ export class RetryableDeliveryError extends Error {
       attempt: number;
       maxAttempts: number;
       refundAttempt?: boolean;
+      maxCooperativeRefunds?: number;
       cause?: unknown;
     },
   ) {
@@ -219,6 +227,7 @@ export class RetryableDeliveryError extends Error {
     this.attempt = details.attempt;
     this.maxAttempts = details.maxAttempts;
     this.refundAttempt = details.refundAttempt ?? false;
+    this.maxCooperativeRefunds = details.maxCooperativeRefunds;
   }
 }
 
@@ -252,6 +261,10 @@ export type SessionIdResolver = (
   context: { owner: string; taskId: string },
 ) => string | undefined | Promise<string | undefined>;
 
+export type OwnerScopedSessionMap =
+  | ReadonlyMap<string, string>
+  | Readonly<Record<string, string | Readonly<Record<string, string>>>>;
+
 export interface MdnAgentsSessionBridgeOptions {
   /** Base URL of MDN-Agents API (e.g. `http://127.0.0.1:8080`). */
   baseUrl: string;
@@ -263,18 +276,28 @@ export interface MdnAgentsSessionBridgeOptions {
   subject?: string;
   /** Optional extra static headers (never overrides `Content-Type` or `Idempotency-Key`). */
   headers?: Readonly<Record<string, string>>;
-  /** Optional explicit mapping from Foundry `conversationId` -> MDN-Agents `session_id` UUID. */
-  sessionMap?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+  /**
+   * Optional explicit owner-scoped mapping from Foundry `(owner, conversationId)` -> MDN-Agents `session_id` UUID.
+   * Supports nested `{ [owner]: { [conversationId]: sessionId } }`, composite `"<owner>::<conversationId>": sessionId`,
+   * or bare `"<conversationId>": sessionId` ONLY when `sessionMapOwner` is explicitly configured and matches `task.owner`.
+   */
+  sessionMap?: OwnerScopedSessionMap;
+  /** Explicit single owner allowed to match bare (unscoped) keys in `sessionMap`. */
+  sessionMapOwner?: string;
   /** Optional dynamic resolver from Foundry `conversationId` -> MDN-Agents `session_id` UUID. */
   resolveSessionId?: SessionIdResolver;
-  /** Allow direct UUID and `mdn-agents:session:<uuid>` routing when not found in `sessionMap` (default: true). */
+  /** Allow direct UUID and `mdn-agents:session:<uuid>` routing when not found in `sessionMap` (default: false, fail closed). */
   allowDirectUuid?: boolean;
+  /** Optional allowlist of Foundry owners permitted to use direct UUID routing when `allowDirectUuid: true`. */
+  allowedDirectUuidOwners?: ReadonlySet<string> | readonly string[];
   /** Optional Foundry `Database` handle used to look up per-event `request_id` rows in `task_inbox_events` for coalesced batches. */
   db?: Database;
   /** Per-request HTTP timeout in milliseconds (default: 15000). */
   requestTimeoutMs?: number;
   /** Maximum delivery attempts before dead-lettering a transient failure (defaults to `task.max_attempts ?? 3`). */
   maxAttempts?: number;
+  /** Maximum cooperative `worker.stop()` attempt refunds before consuming normal retry attempts (default: 5). */
+  maxCooperativeRefunds?: number;
   /** Initial exponential backoff delay in milliseconds after a transient failure (default: 1000). */
   initialRetryDelayMs?: number;
   /** Maximum backoff / Retry-After delay in milliseconds (default: 30000). */
@@ -343,16 +366,59 @@ function assertCleanIdPart(value: string, label: string): string {
   return value;
 }
 
+function lookupOwnerScopedSessionMap(
+  sessionMap: OwnerScopedSessionMap,
+  owner: string,
+  conversationId: string,
+  sessionMapOwner?: string,
+): string | undefined {
+  if (!owner) return undefined;
+  const recordMap = sessionMap instanceof Map
+    ? undefined
+    : (sessionMap as Readonly<Record<string, string | Readonly<Record<string, string>>>>);
+  if (recordMap && Object.hasOwn(recordMap, owner)) {
+    const ownerBucket = recordMap[owner];
+    if (ownerBucket && typeof ownerBucket === 'object' && Object.hasOwn(ownerBucket, conversationId)) {
+      const candidate = ownerBucket[conversationId];
+      if (typeof candidate === 'string') return candidate;
+    }
+  }
+  if (!owner.includes(SESSION_MAP_OWNER_DELIMITER)) {
+    const compositeKey = `${owner}${SESSION_MAP_OWNER_DELIMITER}${conversationId}`;
+    if (sessionMap instanceof Map) {
+      const candidate = sessionMap.get(compositeKey);
+      if (candidate !== undefined) return candidate;
+    } else if (recordMap && Object.hasOwn(recordMap, compositeKey)) {
+      const candidate = recordMap[compositeKey];
+      if (typeof candidate === 'string') return candidate;
+    }
+  }
+  const scopedOwner = sessionMapOwner?.trim();
+  if (scopedOwner && owner === scopedOwner && !conversationId.includes(SESSION_MAP_OWNER_DELIMITER)) {
+    if (sessionMap instanceof Map) {
+      return sessionMap.get(conversationId);
+    }
+    if (recordMap && Object.hasOwn(recordMap, conversationId)) {
+      const candidate = recordMap[conversationId];
+      if (typeof candidate === 'string') return candidate;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Resolves a Foundry `conversationId` to an existing MDN-Agents `session_id` UUID.
+ * Resolves a Foundry `(owner, conversationId)` pair to an existing MDN-Agents `session_id` UUID.
+ * Fails closed unless matched by an owner-aware resolver/sessionMap binding or an explicit `allowDirectUuid: true` opt-in.
  * Fails permanently rather than ever creating a stray session or workflow.
  */
 export async function resolveMdnAgentsSessionId(
   conversationId: string | null | undefined,
   options: {
-    sessionMap?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+    sessionMap?: OwnerScopedSessionMap;
+    sessionMapOwner?: string;
     resolveSessionId?: SessionIdResolver;
     allowDirectUuid?: boolean;
+    allowedDirectUuidOwners?: ReadonlySet<string> | readonly string[];
     owner?: string;
     taskId?: string;
   } = {},
@@ -364,9 +430,10 @@ export async function resolveMdnAgentsSessionId(
     );
   }
   const rawConversationId = conversationId;
+  const owner = options.owner?.trim() ?? '';
   if (options.resolveSessionId) {
     const resolved = await options.resolveSessionId(rawConversationId, {
-      owner: options.owner ?? '',
+      owner,
       taskId: options.taskId ?? '',
     });
     if (resolved !== undefined) {
@@ -381,11 +448,12 @@ export async function resolveMdnAgentsSessionId(
     }
   }
   if (options.sessionMap) {
-    const mapped = options.sessionMap instanceof Map
-      ? options.sessionMap.get(rawConversationId)
-      : Object.hasOwn(options.sessionMap, rawConversationId)
-        ? (options.sessionMap as Readonly<Record<string, string>>)[rawConversationId]
-        : undefined;
+    const mapped = lookupOwnerScopedSessionMap(
+      options.sessionMap,
+      owner,
+      rawConversationId,
+      options.sessionMapOwner,
+    );
     if (mapped !== undefined) {
       const normalized = normalizeUuid(mapped);
       if (!normalized) {
@@ -397,23 +465,32 @@ export async function resolveMdnAgentsSessionId(
       return normalized;
     }
   }
-  if (options.allowDirectUuid !== false) {
-    if (rawConversationId.startsWith(MDN_AGENTS_SESSION_CONVERSATION_PREFIX)) {
-      const suffix = rawConversationId.slice(MDN_AGENTS_SESSION_CONVERSATION_PREFIX.length);
-      const normalized = normalizeUuid(suffix);
-      if (!normalized) {
-        throw new PermanentDeliveryError(
-          `Foundry conversationId "${sanitizeDetail(rawConversationId, 80)}" has invalid MDN-Agents session UUID after prefix "${MDN_AGENTS_SESSION_CONVERSATION_PREFIX}"`,
-          { code: 'unroutable_conversation', conversationId: rawConversationId },
+  if (options.allowDirectUuid === true) {
+    const directUuidOwnerAllowed = options.allowedDirectUuidOwners === undefined
+      ? true
+      : owner.length > 0 && (
+          Array.isArray(options.allowedDirectUuidOwners)
+            ? options.allowedDirectUuidOwners.includes(owner)
+            : (options.allowedDirectUuidOwners as ReadonlySet<string>).has(owner)
         );
+    if (directUuidOwnerAllowed) {
+      if (rawConversationId.startsWith(MDN_AGENTS_SESSION_CONVERSATION_PREFIX)) {
+        const suffix = rawConversationId.slice(MDN_AGENTS_SESSION_CONVERSATION_PREFIX.length);
+        const normalized = normalizeUuid(suffix);
+        if (!normalized) {
+          throw new PermanentDeliveryError(
+            `Foundry conversationId "${sanitizeDetail(rawConversationId, 80)}" has invalid MDN-Agents session UUID after prefix "${MDN_AGENTS_SESSION_CONVERSATION_PREFIX}"`,
+            { code: 'unroutable_conversation', conversationId: rawConversationId },
+          );
+        }
+        return normalized;
       }
-      return normalized;
+      const direct = normalizeUuid(rawConversationId);
+      if (direct) return direct;
     }
-    const direct = normalizeUuid(rawConversationId);
-    if (direct) return direct;
   }
   throw new PermanentDeliveryError(
-    `Cannot route Foundry conversationId "${sanitizeDetail(rawConversationId, 80)}" to an MDN-Agents session UUID: pass a session UUID, "${MDN_AGENTS_SESSION_CONVERSATION_PREFIX}<uuid>", or configure an explicit sessionMap entry`,
+    `Cannot route Foundry conversationId "${sanitizeDetail(rawConversationId, 80)}" to an MDN-Agents session UUID: configure an owner-scoped sessionMap binding, resolveSessionId callback, or explicit allowDirectUuid opt-in`,
     { code: 'unroutable_conversation', conversationId: rawConversationId },
   );
 }
@@ -783,6 +860,225 @@ async function readBoundedResponseText(
   }
 }
 
+interface BridgeHttpResponse {
+  status: number;
+  ok: boolean;
+  headers: Headers;
+  readBoundedText(maxBytes: number, mode: 'strict' | 'truncate', signal: AbortSignal): Promise<string>;
+  discard(): void;
+}
+
+function readBoundedIncomingMessage(
+  response: IncomingMessage,
+  maxBytes: number,
+  mode: 'strict' | 'truncate',
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    response.destroy();
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  if (mode === 'strict') {
+    const rawContentLength = response.headers['content-length'];
+    const headerValue = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+    if (headerValue && /^\d+$/.test(headerValue.trim())) {
+      const declaredBytes = Number(headerValue.trim());
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        response.destroy();
+        return Promise.reject(new ResponseBodyTooLargeError(maxBytes));
+      }
+    }
+  }
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    let ended = false;
+
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+      response.removeListener('data', onData);
+      response.removeListener('end', onEnd);
+      response.removeListener('aborted', onAborted);
+      response.removeListener('close', onClose);
+      response.removeListener('error', onError);
+    };
+    const finishResolve = (text: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(text);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const destroyQuietly = () => {
+      response.on('error', () => {});
+      response.destroy();
+    };
+    const onAbort = () => {
+      finishReject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      destroyQuietly();
+    };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      if (totalBytes + buf.length > maxBytes) {
+        if (mode === 'strict') {
+          finishReject(new ResponseBodyTooLargeError(maxBytes));
+          destroyQuietly();
+          return;
+        }
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          chunks.push(buf.subarray(0, remaining));
+          totalBytes += remaining;
+        }
+        const truncated = Buffer.concat(chunks, totalBytes).toString('utf8');
+        finishResolve(truncated);
+        destroyQuietly();
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.length;
+    };
+    const onEnd = () => {
+      ended = true;
+      if (signal.aborted) {
+        finishReject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      if (!response.complete) {
+        finishReject(new Error('MDN-Agents response stream terminated before completion'));
+        return;
+      }
+      finishResolve(Buffer.concat(chunks, totalBytes).toString('utf8'));
+    };
+    const onAborted = () => {
+      if (signal.aborted) {
+        finishReject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      finishReject(new Error('MDN-Agents response stream aborted'));
+    };
+    const onClose = () => {
+      if (!ended) {
+        if (signal.aborted) {
+          finishReject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        } else {
+          finishReject(new Error('MDN-Agents response connection closed prematurely'));
+        }
+      }
+    };
+    const onError = (err: Error) => {
+      if (signal.aborted) {
+        finishReject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      finishReject(err);
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    response.on('data', onData);
+    response.once('end', onEnd);
+    response.once('aborted', onAborted);
+    response.once('close', onClose);
+    response.once('error', onError);
+    response.resume();
+  });
+}
+
+function sendPinnedHttpRequest(
+  endpoint: string,
+  options: {
+    headers: Headers;
+    body: string;
+    addresses: readonly { address: string; family: number }[];
+    signal: AbortSignal;
+  },
+): Promise<BridgeHttpResponse> {
+  if (options.signal.aborted) {
+    return Promise.reject(options.signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  const url = new URL(endpoint);
+  const pinnedList: LookupAddress[] = options.addresses.map(item => ({ address: item.address, family: item.family }));
+  const headerRecord: Record<string, string> = {};
+  options.headers.forEach((value, key) => {
+    headerRecord[key] = value;
+  });
+  const bodyBuffer = Buffer.from(options.body, 'utf8');
+  headerRecord['content-length'] = String(bodyBuffer.byteLength);
+
+  const lookupPinned = ((
+    _hostname: string,
+    lookupOptions: { all?: boolean; family?: number | string },
+    callback: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ) => {
+    if (lookupOptions?.all) {
+      callback(null, pinnedList);
+      return;
+    }
+    const requestedFamily = lookupOptions?.family === 4 || lookupOptions?.family === 6 ? lookupOptions.family : undefined;
+    const chosen = (requestedFamily ? pinnedList.find(item => item.family === requestedFamily) : undefined) ?? pinnedList[0]!;
+    callback(null, chosen.address, chosen.family);
+  }) as NonNullable<Parameters<typeof httpRequest>[1]>['lookup'];
+
+  const doRequest = url.protocol === 'http:' ? httpRequest : httpsRequest;
+  const singleFamily = pinnedList.every(item => item.family === pinnedList[0]!.family)
+    ? pinnedList[0]!.family
+    : undefined;
+
+  return new Promise<BridgeHttpResponse>((resolve, reject) => {
+    let headersReceived = false;
+    const outgoing = doRequest(
+      url,
+      {
+        method: 'POST',
+        headers: headerRecord,
+        signal: options.signal,
+        agent: false,
+        ...(singleFamily !== undefined ? { family: singleFamily } : {}),
+        lookup: lookupPinned,
+      },
+      response => {
+        headersReceived = true;
+        // Pause immediately so no data/end events fire before the caller chooses strict vs truncate body read.
+        response.pause();
+        const resHeaders = new Headers();
+        for (const [key, rawValue] of Object.entries(response.headers)) {
+          if (rawValue === undefined) continue;
+          if (Array.isArray(rawValue)) {
+            for (const item of rawValue) resHeaders.append(key, item);
+          } else {
+            resHeaders.set(key, rawValue);
+          }
+        }
+        const status = response.statusCode ?? 502;
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          headers: resHeaders,
+          readBoundedText: (maxBytes, mode, signal) => readBoundedIncomingMessage(response, maxBytes, mode, signal),
+          discard: () => {
+            response.destroy();
+          },
+        });
+      },
+    );
+    outgoing.on('error', error => {
+      if (!headersReceived) {
+        reject(options.signal.aborted ? (options.signal.reason ?? error) : error);
+      }
+      // After response headers arrive, body/abort errors are handled via the response stream listeners.
+    });
+    outgoing.end(bodyBuffer);
+  });
+}
+
 function isRedirectFetchError(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
@@ -867,16 +1163,20 @@ export class MdnAgentsSessionBridge implements TaskRunner {
   private readonly baseUrl: string;
   private readonly baseProtocol: 'http:' | 'https:';
   private readonly baseHostname: string;
+  private readonly baseIsLoopback: boolean;
   private readonly authToken?: string;
   private readonly tenantId?: string;
   private readonly subject?: string;
   private readonly extraHeaders: Readonly<Record<string, string>>;
-  private readonly sessionMap?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+  private readonly sessionMap?: OwnerScopedSessionMap;
+  private readonly sessionMapOwner?: string;
   private readonly resolveSessionIdCallback?: SessionIdResolver;
   private readonly allowDirectUuid: boolean;
+  private readonly allowedDirectUuidOwners?: ReadonlySet<string>;
   private readonly db?: Database;
   private readonly requestTimeoutMs: number;
   private readonly maxAttemptsOverride?: number;
+  private readonly maxCooperativeRefunds: number;
   private readonly initialRetryDelayMs: number;
   private readonly maxRetryDelayMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -892,18 +1192,26 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     this.baseUrl = validated.baseUrl;
     this.baseProtocol = validated.protocol;
     this.baseHostname = validated.hostname;
+    this.baseIsLoopback = isLoopbackHostname(validated.hostname);
     this.authToken = options.authToken?.trim() || undefined;
     this.tenantId = options.tenantId ? normalizeUuid(options.tenantId) : undefined;
     this.subject = options.subject?.trim() || undefined;
     this.extraHeaders = options.headers ? { ...options.headers } : {};
     this.sessionMap = options.sessionMap;
+    this.sessionMapOwner = options.sessionMapOwner?.trim() || undefined;
     this.resolveSessionIdCallback = options.resolveSessionId;
-    this.allowDirectUuid = options.allowDirectUuid ?? true;
+    this.allowDirectUuid = options.allowDirectUuid ?? false;
+    this.allowedDirectUuidOwners = options.allowedDirectUuidOwners !== undefined
+      ? new Set(options.allowedDirectUuidOwners)
+      : undefined;
     this.db = options.db;
     this.requestTimeoutMs = Math.max(100, options.requestTimeoutMs ?? 15_000);
     this.maxAttemptsOverride = options.maxAttempts !== undefined
       ? Math.max(1, Math.floor(options.maxAttempts))
       : undefined;
+    this.maxCooperativeRefunds = options.maxCooperativeRefunds !== undefined
+      ? Math.max(0, Math.floor(options.maxCooperativeRefunds))
+      : DEFAULT_MAX_COOPERATIVE_REFUNDS;
     this.initialRetryDelayMs = Math.max(10, options.initialRetryDelayMs ?? 1_000);
     this.maxRetryDelayMs = Math.max(this.initialRetryDelayMs, options.maxRetryDelayMs ?? 30_000);
     this.hasCustomFetch = options.fetchImpl !== undefined;
@@ -976,9 +1284,16 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     );
   }
 
-  private async verifyEgressHost(task: Task, sessionId: string, conversationId: string): Promise<void> {
-    if (isIP(this.baseHostname) !== 0) return;
-    if (this.hasCustomFetch && !this.dnsLookup) return;
+  private async resolveAndVerifyEgressHost(
+    task: Task,
+    sessionId: string,
+    conversationId: string,
+  ): Promise<Array<{ address: string; family: number }> | undefined> {
+    const literalFamily = isIP(this.baseHostname);
+    if (literalFamily !== 0) {
+      return [{ address: this.baseHostname, family: literalFamily }];
+    }
+    if (this.hasCustomFetch && !this.dnsLookup) return undefined;
     const lookupFn = this.dnsLookup ?? ((host: string) => lookup(host, { all: true }));
     let addresses: Array<{ address: string; family: number }>;
     try {
@@ -999,20 +1314,23 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       );
     }
     for (const { address, family } of addresses) {
-      if (this.baseProtocol === 'http:') {
+      if (this.baseProtocol === 'http:' || this.baseIsLoopback) {
         if (!isLoopbackIpAddress(address, family)) {
           throw new PermanentDeliveryError(
-            'Plain HTTP MDN-Agents egress is restricted to loopback addresses',
+            this.baseProtocol === 'http:'
+              ? 'Plain HTTP MDN-Agents egress is restricted to loopback addresses'
+              : 'Loopback MDN-Agents hostname must resolve only to loopback addresses',
             { code: 'egress_denied', sessionId, conversationId },
           );
         }
-      } else if (!isAllowedPublicIpAddress(address, family) && !isLoopbackIpAddress(address, family)) {
+      } else if (!isAllowedPublicIpAddress(address, family)) {
         throw new PermanentDeliveryError(
-          'MDN-Agents egress host resolved to a restricted, private, or metadata IP address',
+          'MDN-Agents egress host resolved to a restricted, private, loopback, or metadata IP address',
           { code: 'egress_denied', sessionId, conversationId },
         );
       }
     }
+    return addresses;
   }
 
   private retryDelayMs(attempt: number, retryAfterHeader: string | null): number {
@@ -1055,15 +1373,26 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     );
   }
 
-  private throwWorkerAbort(task: Task, message: string, cause?: unknown): never {
+  private throwWorkerAbort(task: Task, sessionId: string | undefined, message: string, cause?: unknown): never {
+    const cooperativeRefunds = Math.max(0, Number(task.cooperative_refunds ?? 0) || 0);
+    if (cooperativeRefunds >= this.maxCooperativeRefunds) {
+      this.throwTransientOrExhausted(
+        task,
+        sessionId ?? task.conversation_id ?? 'unknown',
+        `${message} (cooperative refund limit ${this.maxCooperativeRefunds} reached)`,
+        { code: 'network_error', cause },
+      );
+    }
+    const delayMs = Math.min(this.maxRetryDelayMs, 50 * (2 ** cooperativeRefunds));
     throw new RetryableDeliveryError(
       message,
-      new Date(this.now() + 50).toISOString(),
+      new Date(this.now() + delayMs).toISOString(),
       {
         code: 'network_error',
         attempt: Math.max(1, Number(task.attempts ?? 1) || 1),
         maxAttempts: this.maxAttemptsOverride ?? Math.max(1, Number(task.max_attempts ?? 3) || 3),
         refundAttempt: true,
+        maxCooperativeRefunds: this.maxCooperativeRefunds,
         cause,
       },
     );
@@ -1077,6 +1406,7 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     if (signal.aborted) {
       this.throwWorkerAbort(
         task,
+        undefined,
         'Foundry change-subscription wake interrupted by worker abort before delivery',
         signal.reason,
       );
@@ -1100,12 +1430,14 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     const conversationId = task.conversation_id!;
     const sessionId = await resolveMdnAgentsSessionId(conversationId, {
       sessionMap: this.sessionMap,
+      sessionMapOwner: this.sessionMapOwner,
       resolveSessionId: this.resolveSessionIdCallback,
       allowDirectUuid: this.allowDirectUuid,
+      allowedDirectUuidOwners: this.allowedDirectUuidOwners,
       owner: task.owner,
       taskId: task.id,
     });
-    await this.verifyEgressHost(task, sessionId, conversationId);
+    const verifiedAddresses = await this.resolveAndVerifyEgressHost(task, sessionId, conversationId);
     const built = buildMdnAgentsWakeEvents(sessionId, conversationId, parsed);
     const body: MdnAgentsSendSessionEventsRequest = {
       events: built.map(item => item.incomingEvent),
@@ -1134,25 +1466,46 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     }
 
     const endpoint = `${this.baseUrl}/api/sessions/${sessionId}/events`;
+    const serializedBody = JSON.stringify(body);
     const timeoutController = new AbortController();
     const timeoutTimer = setTimeout(() => timeoutController.abort(), this.requestTimeoutMs);
     timeoutTimer.unref?.();
     const requestSignal = AbortSignal.any([signal, timeoutController.signal]);
 
     try {
-      let response: Response;
+      let response: BridgeHttpResponse;
       try {
-        response = await this.fetchImpl(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-          redirect: 'error',
-          signal: requestSignal,
-        });
+        if (this.hasCustomFetch) {
+          const fetchResponse = await this.fetchImpl(endpoint, {
+            method: 'POST',
+            headers,
+            body: serializedBody,
+            redirect: 'error',
+            signal: requestSignal,
+          });
+          response = {
+            status: fetchResponse.status,
+            ok: fetchResponse.ok,
+            headers: fetchResponse.headers,
+            readBoundedText: (maxBytes, mode, readSignal) =>
+              readBoundedResponseText(fetchResponse, maxBytes, mode, readSignal),
+            discard: () => {
+              void fetchResponse.body?.cancel().catch(() => {});
+            },
+          };
+        } else {
+          response = await sendPinnedHttpRequest(endpoint, {
+            headers,
+            body: serializedBody,
+            addresses: verifiedAddresses!,
+            signal: requestSignal,
+          });
+        }
       } catch (error) {
         if (signal.aborted) {
           this.throwWorkerAbort(
             task,
+            sessionId,
             `MDN-Agents session ${sessionId} wake interrupted by worker abort`,
             error,
           );
@@ -1186,7 +1539,7 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       }
 
       if (response.status >= 300 && response.status < 400) {
-        void response.body?.cancel().catch(() => {});
+        response.discard();
         throw new PermanentDeliveryError(
           `MDN-Agents session ${sessionId} returned unexpected HTTP redirect (HTTP ${response.status})`,
           {
@@ -1201,11 +1554,12 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       if (response.ok) {
         let rawText: string;
         try {
-          rawText = await readBoundedResponseText(response, MAX_SUCCESS_RESPONSE_BYTES, 'strict', requestSignal);
+          rawText = await response.readBoundedText(MAX_SUCCESS_RESPONSE_BYTES, 'strict', requestSignal);
         } catch (error) {
           if (signal.aborted) {
             this.throwWorkerAbort(
               task,
+              sessionId,
               `MDN-Agents session ${sessionId} wake interrupted by worker abort while reading response body`,
               error,
             );
@@ -1325,11 +1679,12 @@ export class MdnAgentsSessionBridge implements TaskRunner {
 
       // Drain bounded error body under the same timeout/abort lifecycle without echoing raw upstream bodies.
       try {
-        await readBoundedResponseText(response, MAX_ERROR_RESPONSE_BYTES, 'truncate', requestSignal);
+        await response.readBoundedText(MAX_ERROR_RESPONSE_BYTES, 'truncate', requestSignal);
       } catch (error) {
         if (signal.aborted) {
           this.throwWorkerAbort(
             task,
+            sessionId,
             `MDN-Agents session ${sessionId} wake interrupted by worker abort while reading error response`,
             error,
           );
@@ -1430,7 +1785,10 @@ export function createMdnAgentsSessionBridgeDriver(
   };
 }
 
-const sessionMapSchema = z.record(z.string().min(1).max(128), z.uuid());
+const sessionMapSchema = z.record(
+  z.string().min(1).max(256),
+  z.union([z.uuid(), z.record(z.string().min(1).max(128), z.uuid())]),
+);
 
 function parseBooleanEnv(value: string | undefined, defaultValue: boolean): boolean {
   if (value === undefined) return defaultValue;
@@ -1447,6 +1805,21 @@ function parseOptionalPositiveIntEnv(value: string | undefined, name: string): n
     throw new Error(`${name} must be a positive integer`);
   }
   return parsed;
+}
+
+function parseOptionalNonNegativeIntEnv(value: string | undefined, name: string): number | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return parsed;
+}
+
+function parseOptionalOwnerListEnv(value: string | undefined): string[] | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  const owners = value.split(',').map(item => item.trim()).filter(Boolean);
+  return owners.length > 0 ? owners : undefined;
 }
 
 function readBridgeEnv(
@@ -1488,9 +1861,15 @@ export function configuredMdnAgentsSessionBridge(
     tenantId: readBridgeEnv('AGENTS_TENANT_ID', env),
     subject: readBridgeEnv('AGENTS_SUBJECT', env),
     sessionMap,
-    allowDirectUuid: parseBooleanEnv(readBridgeEnv('AGENTS_ALLOW_DIRECT_UUID', env), true),
+    sessionMapOwner: readBridgeEnv('AGENTS_SESSION_MAP_OWNER', env),
+    allowDirectUuid: parseBooleanEnv(readBridgeEnv('AGENTS_ALLOW_DIRECT_UUID', env), false),
+    allowedDirectUuidOwners: parseOptionalOwnerListEnv(readBridgeEnv('AGENTS_DIRECT_UUID_OWNERS', env)),
     requestTimeoutMs: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_TIMEOUT_MS', env), 'FOUNDRY_AGENTS_TIMEOUT_MS'),
     maxAttempts: configuredMdnAgentsMaxAttempts(env),
+    maxCooperativeRefunds: parseOptionalNonNegativeIntEnv(
+      readBridgeEnv('AGENTS_MAX_COOPERATIVE_REFUNDS', env),
+      'FOUNDRY_AGENTS_MAX_COOPERATIVE_REFUNDS',
+    ),
     initialRetryDelayMs: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_RETRY_DELAY_MS', env), 'FOUNDRY_AGENTS_RETRY_DELAY_MS'),
     maxRetryDelayMs: parseOptionalPositiveIntEnv(readBridgeEnv('AGENTS_MAX_RETRY_DELAY_MS', env), 'FOUNDRY_AGENTS_MAX_RETRY_DELAY_MS'),
     db,

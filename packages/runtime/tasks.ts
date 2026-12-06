@@ -2,7 +2,7 @@ import { applyLegacyActionInput, legacyActionInput } from './legacy-action-input
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
-import { Conflict, NotFound, PermissionDenied, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
 import type { Sql } from './database.js';
 import { Database } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -23,7 +23,11 @@ export interface CodeExecutionRecord {
 
 export type TaskKind = 'user' | 'foundry_change_wake';
 
-export interface Task { id: string; owner: string; request_id: string; task_kind?: TaskKind; ontology?: string; input: z.infer<typeof storedInputSchema> & {scheduledAction?:ScheduledCall; codeDigest?: string; codeResult?: { value: unknown; requirements: Requirement[] }}; release: string; scopes: string[]; state: string; token: string | null; result: unknown; result_permissions?: Requirement[] | null; error: string | null; created_at: Date; available_at?: Date; first_claimed_at?: Date | null; updated_at: Date; execution_step?:number; attempts?: number; max_attempts?: number; conversation_id?: string | null; cognitive_context?: CognitiveContext | null }
+export const DEFAULT_MAX_COOPERATIVE_REFUNDS = 5;
+export const RESERVED_CHANGE_WAKE_REQUEST_ID_PREFIX = 'subscription:';
+export const REDACTED_CHANGE_WAKE_ERROR = 'Change-subscription wake delivery failed';
+
+export interface Task { id: string; owner: string; request_id: string; task_kind?: TaskKind; ontology?: string; input: z.infer<typeof storedInputSchema> & {scheduledAction?:ScheduledCall; codeDigest?: string; codeResult?: { value: unknown; requirements: Requirement[] }}; release: string; scopes: string[]; state: string; token: string | null; result: unknown; result_permissions?: Requirement[] | null; error: string | null; created_at: Date; available_at?: Date; first_claimed_at?: Date | null; updated_at: Date; execution_step?:number; attempts?: number; max_attempts?: number; cooperative_refunds?: number; conversation_id?: string | null; cognitive_context?: CognitiveContext | null }
 type InboxTask = Task & { conversation_batch: string; message_count: number; collecting: boolean };
 const batchWindowMs = 2000;
 const maxBatchMessages = 16;
@@ -45,15 +49,38 @@ export const taskPrincipal = (task: Task): Principal =>
   ({ owner: task.owner, scopes: task.scopes, memberAccess: task.input.memberAccess, clientId: task.input.paClient });
 export const currentTaskExecution = new AsyncLocalStorage<{ task: Task; tasks: Tasks }>();
 export type TaskResultProjection = (result: unknown) => unknown;
+
+export function redactPublicChangeWakeResult(result: unknown): { delivered: boolean; deliveryCount: number } | null {
+  if (result === null || result === undefined) return null;
+  if (typeof result === 'object' && !Array.isArray(result)) {
+    const record = result as { delivered?: unknown; deliveries?: unknown };
+    const delivered = record.delivered === true;
+    const deliveryCount = Array.isArray(record.deliveries) ? record.deliveries.length : 0;
+    return { delivered, deliveryCount };
+  }
+  return { delivered: false, deliveryCount: 0 };
+}
+
+export function publicTaskResult(task: Task, project: TaskResultProjection): unknown {
+  if (task.task_kind === 'foundry_change_wake') {
+    return redactPublicChangeWakeResult(task.result);
+  }
+  return project(task.result);
+}
+
+export function publicTaskError(task: Task): string | null {
+  if (task.task_kind === 'foundry_change_wake') {
+    return task.error !== null ? REDACTED_CHANGE_WAKE_ERROR : null;
+  }
+  return task.error;
+}
+
 export const publicTask = (task: Task, project: TaskResultProjection) => {
   const wait = task.input.placeContinuation;
   const pending = task.state === 'input-required' && task.result != null ? wait?.pending : undefined;
   const legacy = pending && wait ? legacyActionInput(wait) : undefined;
-  const safeError = task.task_kind === 'foundry_change_wake' && task.state === 'failed' && task.input.memberAccess
-    ? 'Change-subscription wake delivery failed'
-    : task.error;
   return { id: task.id, ...(task.conversation_id ? { conversationId: task.conversation_id } : {}),
-    state: task.state, result: project(task.result), error: safeError, createdAt: task.created_at, updatedAt: task.updated_at,
+    state: task.state, result: publicTaskResult(task, project), error: publicTaskError(task), createdAt: task.created_at, updatedAt: task.updated_at,
     ...(pending && wait ? { inputRequest: { requestId: pending.id, purpose: pending.purpose,
       ...(legacy ? { responseSchema: legacy.responseSchema } : {}) } } : {}) };
 };
@@ -193,6 +220,9 @@ export class Tasks {
   }): Promise<Task> {
     requireScope(principal, 'tasks:write');
     const input = parseSubmission(raw);
+    if (taskKind === 'user' && input.requestId.toLowerCase().startsWith(RESERVED_CHANGE_WAKE_REQUEST_ID_PREFIX)) {
+      throw new InvalidInput('Request ID prefix "subscription:" is reserved for internal change-subscription wakes');
+    }
     const effectiveMaxAttempts = maxAttempts !== undefined ? Math.max(1, Math.floor(maxAttempts)) : 3;
     const invocation = actionInvocation && taskActionSchema.parse(actionInvocation);
     const fingerprint = digest(
@@ -338,7 +368,7 @@ export class Tasks {
       await recordActionConfirmation(this.db, model, access, task, client, continuation, 'confirmed');
     }
     const changed = await this.db.query<Task>(`UPDATE ${this.db.schema}.tasks SET input=$2::jsonb,
-      state='submitted',error=NULL,result=NULL,result_permissions=NULL,execution_step=execution_step+1,attempts=0,
+      state='submitted',error=NULL,result=NULL,result_permissions=NULL,execution_step=execution_step+1,attempts=0,cooperative_refunds=0,
       available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
       [task.id, JSON.stringify(nextInput)], client);
     await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
@@ -459,7 +489,7 @@ export class Tasks {
     if(!task.input.scheduledAction||Date.parse(until)<=Date.now()||Date.parse(until)>=Date.parse(task.input.scheduledAction.deadline))throw new Conflict('Invalid scheduled continuation');
     await this.db.transaction(async client=>{
       await this.current(task,client,true);
-      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,execution_step=execution_step+1,attempts=0,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,[task.id,until],client);
+      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,execution_step=execution_step+1,attempts=0,cooperative_refunds=0,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,[task.id,until],client);
       await this.db.query(`UPDATE ${this.db.schema}.scheduled_actions SET continue_at=NULL WHERE owner=$1 AND id=$2 AND task_id=$3`,[task.owner,task.input.scheduledAction!.scheduleId,task.id],client);
     });
   }
@@ -467,16 +497,26 @@ export class Tasks {
    * Puts a task back in the queue until `until`, as when its owner's budget for a provider is used up. It then runs again
    * from the start, as a task whose lease expired does; its Actions are idempotent by request.
    * When `refundAttempt` is true (e.g. cooperative `worker.stop()`), the attempt increment from `claim()` is refunded
-   * so rolling restarts do not exhaust the task's retry budget.
+   * up to `maxCooperativeRefunds` (default 5) so rolling restarts do not exhaust the task's retry budget while still
+   * preventing infinite abort loops.
    */
-  async postpone(task: Task, until: string, options?: { refundAttempt?: boolean }) {
+  async postpone(task: Task, until: string, options?: { refundAttempt?: boolean; maxCooperativeRefunds?: number }) {
     if (!Number.isFinite(Date.parse(until))) throw new Conflict('Invalid task retry time');
+    const refundCap = Math.max(0, Math.floor(options?.maxCooperativeRefunds ?? DEFAULT_MAX_COOPERATIVE_REFUNDS));
     await this.db.transaction(async client => {
       await this.current(task, client, true);
       if (options?.refundAttempt) {
         await this.db.query(
-          `UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,attempts=GREATEST(0,attempts-1),token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-          [task.id, until], client,
+          `UPDATE ${this.db.schema}.tasks
+           SET state='submitted',
+               available_at=$2,
+               attempts=CASE WHEN cooperative_refunds < $3 THEN GREATEST(0, attempts-1) ELSE attempts END,
+               cooperative_refunds=CASE WHEN cooperative_refunds < $3 THEN cooperative_refunds+1 ELSE cooperative_refunds END,
+               token=NULL,
+               lease_until=NULL,
+               updated_at=now()
+           WHERE id=$1`,
+          [task.id, until, refundCap], client,
         );
       } else {
         await this.db.query(
