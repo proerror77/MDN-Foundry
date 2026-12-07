@@ -2542,3 +2542,446 @@ test('Regression [P2-R2]: public POST /tasks rejects reserved subscription: requ
     await f.close();
   }
 });
+
+test('Private-network allowlist: fail-closed default, CIDR/host allowlists (IPv4/IPv6/K8s/internal), metadata hard-denial, and DNS rebinding rejection', async () => {
+  const tenantId = '33333333-4444-4555-8666-777777777777';
+
+  // 1. Default (unset allowlist) remains 100% fail-closed.
+  for (const url of [
+    'https://10.42.1.20:8443',
+    'https://172.16.5.4:8443',
+    'https://192.168.1.10:8443',
+    'https://[fd12:3456::10]:8443',
+    'https://agents.default.svc.cluster.local:8443',
+    'https://agents.prod.internal:8443',
+    'http://agents.example.com:8080',
+    'http://10.42.1.20:8080',
+  ]) {
+    assert.throws(() => new MdnAgentsSessionBridge({ baseUrl: url }), `Default config must reject ${url}`);
+  }
+  // allowPrivateHttp alone without any private CIDR/host allowlist still fails closed.
+  assert.throws(
+    () => new MdnAgentsSessionBridge({ baseUrl: 'http://agents.example.com', allowPrivateHttp: true }),
+    /must use https: for non-loopback/i,
+  );
+  assert.throws(
+    () => new MdnAgentsSessionBridge({ baseUrl: 'http://10.42.1.20:8080', allowPrivateHttp: true }),
+    /restricted, private, or metadata/i,
+  );
+
+  // Invalid CIDR and host rule syntax fail loudly at construction.
+  for (const badCidr of ['10.0.0.1', '10.0.0.0/33', '10.0.0.0/-1', 'not-an-ip/24', 'fd00::/129']) {
+    assert.throws(
+      () => new MdnAgentsSessionBridge({ baseUrl: 'https://agents.example.com', allowedPrivateCidrs: [badCidr] }),
+      /Invalid allowedPrivateCidrs/i,
+      `Malformed CIDR ${badCidr} must throw`,
+    );
+  }
+  for (const badHost of ['', '*', '*.', 'https://agents.internal', 'agents.internal/path', 'agents.*.internal', '10.0.0.5']) {
+    assert.throws(
+      () => new MdnAgentsSessionBridge({ baseUrl: 'https://agents.example.com', allowedPrivateHosts: [badHost] }),
+      /Invalid allowedPrivateHosts/i,
+      `Malformed host rule ${badHost} must throw`,
+    );
+  }
+
+  // 2. Explicit CIDR/host allowlists accept valid private endpoints and reject non-allowlisted ones.
+  assert.ok(
+    new MdnAgentsSessionBridge({
+      baseUrl: 'https://10.42.1.20:8443',
+      allowedPrivateCidrs: ['10.42.0.0/16'],
+    }) instanceof MdnAgentsSessionBridge,
+  );
+  assert.ok(
+    new MdnAgentsSessionBridge({
+      baseUrl: 'https://[fd12:3456::10]:8443',
+      allowedPrivateCidrs: ['fd12:3456::/48'],
+    }) instanceof MdnAgentsSessionBridge,
+  );
+  // Plain HTTP to allowlisted private IP requires explicit allowPrivateHttp: true.
+  assert.throws(
+    () => new MdnAgentsSessionBridge({
+      baseUrl: 'http://10.42.1.20:8080',
+      allowedPrivateCidrs: ['10.42.0.0/16'],
+    }),
+    /must use https: for non-loopback/i,
+  );
+  assert.ok(
+    new MdnAgentsSessionBridge({
+      baseUrl: 'http://10.42.1.20:8080',
+      allowedPrivateCidrs: ['10.42.0.0/16'],
+      allowPrivateHttp: true,
+    }) instanceof MdnAgentsSessionBridge,
+  );
+  // Non-allowlisted private IPs are still rejected.
+  for (const deniedUrl of ['https://10.99.1.20:8443', 'https://172.16.0.5:8443', 'https://192.168.1.5:8443', 'https://[fd99::1]:8443']) {
+    assert.throws(
+      () => new MdnAgentsSessionBridge({
+        baseUrl: deniedUrl,
+        allowedPrivateCidrs: ['10.42.0.0/16', 'fd12:3456::/48'],
+      }),
+      /restricted, private, or metadata/i,
+      `Non-allowlisted private IP ${deniedUrl} must be rejected`,
+    );
+  }
+  // K8s .svc.cluster.local and .internal allowlisting via exact or wildcard suffix.
+  assert.ok(
+    new MdnAgentsSessionBridge({
+      baseUrl: 'https://agents.default.svc.cluster.local:8443',
+      allowedPrivateHosts: ['*.svc.cluster.local'],
+    }) instanceof MdnAgentsSessionBridge,
+  );
+  assert.ok(
+    new MdnAgentsSessionBridge({
+      baseUrl: 'https://agents.prod.internal:8443',
+      allowedPrivateHosts: ['agents.prod.internal'],
+    }) instanceof MdnAgentsSessionBridge,
+  );
+  assert.throws(
+    () => new MdnAgentsSessionBridge({
+      baseUrl: 'https://other.prod.internal:8443',
+      allowedPrivateHosts: ['agents.prod.internal'],
+    }),
+    /local or metadata hostnames/i,
+  );
+  assert.throws(
+    () => new MdnAgentsSessionBridge({
+      baseUrl: 'http://agents.default.svc.cluster.local:8080',
+      allowedPrivateHosts: ['*.svc.cluster.local'],
+    }),
+    /must use https: for non-loopback/i,
+  );
+  assert.ok(
+    new MdnAgentsSessionBridge({
+      baseUrl: 'http://agents.default.svc.cluster.local:8080',
+      allowedPrivateHosts: ['*.svc.cluster.local'],
+      allowPrivateHttp: true,
+    }) instanceof MdnAgentsSessionBridge,
+  );
+
+  // 3. HARD UNCONDITIONAL metadata & link-local denial override even with overly broad allowlists!
+  const overlyBroadOptions = {
+    allowedPrivateCidrs: ['0.0.0.0/0', '169.254.0.0/16', '::/0', 'fe80::/10', 'fd00::/8'],
+    allowedPrivateHosts: ['*.internal', '*.google.internal', 'metadata.google.internal', 'metadata', 'instance-data.ec2.internal'],
+    allowPrivateHttp: true,
+  };
+  for (const blockedUrl of [
+    'https://169.254.169.254',
+    'http://169.254.169.254',
+    'https://169.254.170.2',
+    'https://100.100.100.200',
+    'https://[fe80::1]',
+    'https://[fd00:ec2::254]',
+    'https://[::ffff:169.254.169.254]',
+    'https://metadata.google.internal',
+    'http://metadata.google.internal',
+    'https://metadata',
+    'https://instance-data.ec2.internal',
+    // Public IP (including IPv4-mapped IPv6) over plain HTTP must still be rejected even with 0.0.0.0/0, ::/0 + allowPrivateHttp: true!
+    'http://93.184.216.34',
+    'http://[::ffff:93.184.216.34]',
+  ]) {
+    assert.throws(
+      () => new MdnAgentsSessionBridge({ baseUrl: blockedUrl, ...overlyBroadOptions }),
+      `Overly broad allowlist must STILL unconditionally block ${blockedUrl}`,
+    );
+  }
+
+  // 4. Environment configuration wiring (MDN_FOUNDRY_AGENTS_BRIDGE_* and FOUNDRY_AGENTS_*).
+  const envConfigured = configuredMdnAgentsSessionBridge({
+    MDN_FOUNDRY_AGENTS_API_URL: 'https://agents.default.svc.cluster.local:8443',
+    MDN_FOUNDRY_AGENTS_BRIDGE_ALLOWED_CIDRS: '10.96.0.0/12, fd12:3456::/48',
+    MDN_FOUNDRY_AGENTS_BRIDGE_ALLOWED_HOSTS: '*.svc.cluster.local, agents.prod.internal',
+  });
+  assert.ok(envConfigured instanceof MdnAgentsSessionBridge);
+  assert.throws(
+    () => configuredMdnAgentsSessionBridge({
+      MDN_FOUNDRY_AGENTS_API_URL: 'https://metadata.google.internal',
+      MDN_FOUNDRY_AGENTS_BRIDGE_ALLOWED_CIDRS: '0.0.0.0/0',
+      MDN_FOUNDRY_AGENTS_BRIDGE_ALLOWED_HOSTS: '*.internal, metadata.google.internal',
+    }),
+    /local or metadata hostnames/i,
+  );
+  // Canonical FOUNDRY_AGENTS_* takes precedence over MDN_FOUNDRY_AGENTS_BRIDGE_*.
+  assert.throws(
+    () => configuredMdnAgentsSessionBridge({
+      FOUNDRY_AGENTS_API_URL: 'https://10.42.1.20:8443',
+      FOUNDRY_AGENTS_ALLOWED_CIDRS: '10.99.0.0/16',
+      MDN_FOUNDRY_AGENTS_BRIDGE_ALLOWED_CIDRS: '10.42.0.0/16',
+    }),
+    /restricted, private, or metadata/i,
+  );
+
+  // 5. Runtime DNS resolution, header preservation, non-allowlisted private IP rejection,
+  //    metadata hard-denial override, and DNS rebinding rejection across retries.
+  const f = await createBridgeDb();
+  try {
+    const graph = new Objects(f.db, f.model, f.access);
+    const tasks = new Tasks(f.db, f.metadata);
+    const subs = new ChangeSubscriptions(f.db, tasks, undefined, f.metadata);
+
+    const makeWakeTask = async (convId: string, orderId: string) => {
+      // Cancel earlier test subscriptions so scanOne(true) runs in O(1) for each case.
+      await f.db.query(
+        `UPDATE ${f.db.schema}.change_subscriptions SET cancelled_at = now() WHERE owner=$1 AND cancelled_at IS NULL`,
+        [principal.owner],
+      );
+      await subs.subscribe(f.access, f.model, { requestId: `sub-${orderId}`, conversationId: convId, types: ['Order'] });
+      await graph.create({ type: 'Order', id: orderId }, { id: orderId, title: orderId, status: 'open' });
+      assert.equal(await subs.scanOne(true), true);
+      await f.db.query(
+        `UPDATE ${f.db.schema}.tasks SET available_at = CASE WHEN conversation_id = $1 THEN now() - interval '1 second' ELSE now() + interval '10 minutes' END WHERE state = 'submitted'`,
+        [convId],
+      );
+    };
+
+    const okFetch = (expectedSession: string, capturedHeaders: Headers[]) => async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      capturedHeaders.push(headers);
+      const parsedBody = JSON.parse(String(init?.body)) as MdnAgentsSendSessionEventsRequest;
+      const events: MdnAgentsSessionEventResponse[] = parsedBody.events.map((ev, i) => ({
+        id: deriveMdnAgentsWakeEventId(expectedSession, ev.idempotency_key),
+        session_id: expectedSession,
+        seq: i + 1,
+        event_type: ev.type,
+      }));
+      return new Response(JSON.stringify(events), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+
+    // 5a. K8s .svc.cluster.local + IPv4 CIDR acceptance & auth header preservation.
+    const k8sSession = randomUUID();
+    await makeWakeTask(k8sSession, 'ord-priv-k8s-v4');
+    const k8sHeaders: Headers[] = [];
+    const k8sWorker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: 'https://agents.default.svc.cluster.local:8443',
+        authToken: 'vpc-secret-token',
+        tenantId,
+        subject: 'foundry-k8s-bridge',
+        allowDirectUuid: true,
+        allowedPrivateHosts: ['*.svc.cluster.local'],
+        allowedPrivateCidrs: ['10.96.0.0/12'],
+        db: f.db,
+        dnsLookup: async () => [{ address: '10.96.12.34', family: 4 }],
+        fetchImpl: okFetch(k8sSession, k8sHeaders),
+      }),
+    );
+    assert.equal(await k8sWorker.runOne(), true);
+    assert.equal(k8sHeaders.length, 1);
+    assert.equal(k8sHeaders[0]!.get('authorization'), 'Bearer vpc-secret-token');
+    assert.equal(k8sHeaders[0]!.get('x-mdn-agents-tenant-id'), tenantId);
+    assert.equal(k8sHeaders[0]!.get('x-mdn-agents-subject'), 'foundry-k8s-bridge');
+    assert.match(k8sHeaders[0]!.get('idempotency-key') ?? '', /^foundry-wake:v1:[0-9a-f]{64}$/);
+
+    // 5b. Internal .internal host + IPv6 ULA CIDR acceptance.
+    const v6Session = randomUUID();
+    await makeWakeTask(v6Session, 'ord-priv-v6');
+    const v6Headers: Headers[] = [];
+    const v6Worker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: 'https://agents.prod.internal:8443',
+        authToken: 'v6-secret-token',
+        allowDirectUuid: true,
+        allowedPrivateHosts: ['agents.prod.internal'],
+        allowedPrivateCidrs: ['fd12:3456::/48'],
+        db: f.db,
+        dnsLookup: async () => [{ address: 'fd12:3456::42', family: 6 }],
+        fetchImpl: okFetch(v6Session, v6Headers),
+      }),
+    );
+    assert.equal(await v6Worker.runOne(), true);
+    assert.equal(v6Headers.length, 1);
+    assert.equal(v6Headers[0]!.get('authorization'), 'Bearer v6-secret-token');
+
+    // 5c. Host allowlisted WITHOUT CIDR filter permits standard RFC1918/ULA private IPs, still blocks metadata/loopback.
+    const hostOnlySession = randomUUID();
+    await makeWakeTask(hostOnlySession, 'ord-priv-host-only');
+    const hostOnlyHeaders: Headers[] = [];
+    const hostOnlyWorker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: 'https://agents.default.svc.cluster.local:8443',
+        allowDirectUuid: true,
+        allowedPrivateHosts: ['*.svc.cluster.local'],
+        db: f.db,
+        dnsLookup: async () => [{ address: '172.20.14.9', family: 4 }],
+        fetchImpl: okFetch(hostOnlySession, hostOnlyHeaders),
+      }),
+    );
+    assert.equal(await hostOnlyWorker.runOne(), true);
+    assert.equal(hostOnlyHeaders.length, 1);
+
+    // 5d. Non-allowlisted private IP (when CIDR allowlist is configured) is rejected before fetch.
+    const outsideCidrSession = randomUUID();
+    await makeWakeTask(outsideCidrSession, 'ord-priv-outside');
+    let outsideFetchCalls = 0;
+    const outsideWorker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: 'https://agents.default.svc.cluster.local:8443',
+        allowDirectUuid: true,
+        allowedPrivateHosts: ['*.svc.cluster.local'],
+        allowedPrivateCidrs: ['10.96.0.0/12'],
+        db: f.db,
+        dnsLookup: async () => [{ address: '192.168.99.5', family: 4 }],
+        fetchImpl: async () => {
+          outsideFetchCalls++;
+          return new Response('[]', { status: 200 });
+        },
+      }),
+    );
+    assert.equal(await outsideWorker.runOne(), true);
+    assert.equal(outsideFetchCalls, 0);
+    const outsideRow = (await f.db.query<{ state: string; error: string | null }>(
+      `SELECT state, error FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id=$2`,
+      [principal.owner, outsideCidrSession],
+    )).rows[0]!;
+    assert.equal(outsideRow.state, 'failed');
+    assert.match(outsideRow.error ?? '', /restricted, private, loopback, or metadata/i);
+
+    // 5e. Metadata & link-local IPs resolved via DNS are ALWAYS hard-denied even under overly broad CIDRs.
+    const hardDeniedAddresses: Array<{ label: string; addresses: Array<{ address: string; family: number }> }> = [
+      { label: 'imds-v4', addresses: [{ address: '169.254.169.254', family: 4 }] },
+      { label: 'link-local-v4', addresses: [{ address: '169.254.10.20', family: 4 }] },
+      { label: 'link-local-v6', addresses: [{ address: 'fe80::1', family: 6 }] },
+      { label: 'imds-v6', addresses: [{ address: 'fd00:ec2::254', family: 6 }] },
+      { label: 'mapped-imds', addresses: [{ address: '::ffff:169.254.169.254', family: 6 }] },
+      { label: 'loopback-v4', addresses: [{ address: '127.0.0.1', family: 4 }] },
+      { label: 'loopback-v6', addresses: [{ address: '::1', family: 6 }] },
+      { label: 'mixed-good-and-imds', addresses: [{ address: '10.96.12.34', family: 4 }, { address: '169.254.169.254', family: 4 }] },
+    ];
+    for (const tc of hardDeniedAddresses) {
+      const denySession = randomUUID();
+      await makeWakeTask(denySession, `ord-deny-${tc.label}`);
+      let fetchCalls = 0;
+      const denyWorker = new Worker(
+        tasks,
+        new MdnAgentsSessionBridge({
+          baseUrl: 'https://agents.prod.internal:8443',
+          allowDirectUuid: true,
+          ...overlyBroadOptions,
+          db: f.db,
+          dnsLookup: async () => tc.addresses,
+          fetchImpl: async () => {
+            fetchCalls++;
+            return new Response('[]', { status: 200 });
+          },
+        }),
+      );
+      assert.equal(await denyWorker.runOne(), true);
+      assert.equal(fetchCalls, 0, `Hard-denied DNS result ${tc.label} must never reach fetch`);
+      const row = (await f.db.query<{ state: string }>(
+        `SELECT state FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id=$2`,
+        [principal.owner, denySession],
+      )).rows[0]!;
+      assert.equal(row.state, 'failed');
+    }
+
+    // 5f. Plain HTTP with allowPrivateHttp: true still blocks public internet DNS resolutions (including IPv4-mapped IPv6).
+    for (const [label, addr] of [
+      ['v4', { address: '93.184.216.34', family: 4 }],
+      ['mapped-v6', { address: '::ffff:93.184.216.34', family: 6 }],
+    ] as const) {
+      const pubHttpSession = randomUUID();
+      await makeWakeTask(pubHttpSession, `ord-priv-pub-http-${label}`);
+      let pubHttpFetchCalls = 0;
+      const pubHttpWorker = new Worker(
+        tasks,
+        new MdnAgentsSessionBridge({
+          baseUrl: 'http://agents.vpc.example.com:8080',
+          allowDirectUuid: true,
+          allowedPrivateCidrs: ['0.0.0.0/0', '::/0'],
+          allowPrivateHttp: true,
+          db: f.db,
+          dnsLookup: async () => [addr],
+          fetchImpl: async () => {
+            pubHttpFetchCalls++;
+            return new Response('[]', { status: 200 });
+          },
+        }),
+      );
+      assert.equal(await pubHttpWorker.runOne(), true);
+      assert.equal(pubHttpFetchCalls, 0, `Plain HTTP must never reach public internet IP (${label}) even with allowPrivateHttp: true`);
+    }
+
+    // 5g. DNS rebinding between retry attempt 1 (allowlisted private IP -> 503) and attempt 2 (rebound to 169.254.169.254 -> denied!).
+    const rebindSession = randomUUID();
+    await makeWakeTask(rebindSession, 'ord-priv-rebind');
+    let rebindLookupCount = 0;
+    let rebindFetchCount = 0;
+    const rebindWorker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: 'https://agents.default.svc.cluster.local:8443',
+        allowDirectUuid: true,
+        allowedPrivateHosts: ['*.svc.cluster.local'],
+        allowedPrivateCidrs: ['10.96.0.0/12'],
+        db: f.db,
+        initialRetryDelayMs: 10,
+        maxRetryDelayMs: 20,
+        dnsLookup: async () => {
+          rebindLookupCount++;
+          return rebindLookupCount === 1
+            ? [{ address: '10.96.12.34', family: 4 }]
+            : [{ address: '169.254.169.254', family: 4 }];
+        },
+        fetchImpl: async () => {
+          rebindFetchCount++;
+          return new Response('{"error":"busy"}', { status: 503, headers: { 'retry-after': '0' } });
+        },
+      }),
+    );
+    assert.equal(await rebindWorker.runOne(), true);
+    assert.equal(rebindLookupCount, 1);
+    assert.equal(rebindFetchCount, 1);
+    await delay(25);
+    await f.db.query(
+      `UPDATE ${f.db.schema}.tasks SET available_at = now() - interval '1 second' WHERE owner=$1 AND conversation_id=$2`,
+      [principal.owner, rebindSession],
+    );
+    assert.equal(await rebindWorker.runOne(), true);
+    assert.equal(rebindLookupCount, 2);
+    assert.equal(rebindFetchCount, 1, 'Rebound metadata IP on retry attempt 2 must be blocked before fetch');
+    const rebindRow = (await f.db.query<{ state: string; error: string | null }>(
+      `SELECT state, error FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id=$2`,
+      [principal.owner, rebindSession],
+    )).rows[0]!;
+    assert.equal(rebindRow.state, 'failed');
+    assert.match(rebindRow.error ?? '', /restricted, private, loopback, or metadata/i);
+
+    // 5h. Default transport (NO custom fetchImpl) pins the verified private IP with strictly one DNS lookup.
+    const pinnedPrivSession = randomUUID();
+    await makeWakeTask(pinnedPrivSession, 'ord-priv-pinned-default');
+    let pinnedPrivDnsCalls = 0;
+    const pinnedPrivWorker = new Worker(
+      tasks,
+      new MdnAgentsSessionBridge({
+        baseUrl: 'https://agents.default.svc.cluster.local:1',
+        allowDirectUuid: true,
+        allowedPrivateHosts: ['*.svc.cluster.local'],
+        allowedPrivateCidrs: ['10.96.0.0/12'],
+        db: f.db,
+        maxAttempts: 1,
+        requestTimeoutMs: 250,
+        dnsLookup: async () => {
+          pinnedPrivDnsCalls++;
+          return pinnedPrivDnsCalls === 1
+            ? [{ address: '10.96.12.34', family: 4 }]
+            : [{ address: '169.254.169.254', family: 4 }];
+        },
+      }),
+    );
+    assert.equal(await pinnedPrivWorker.runOne(), true);
+    assert.equal(pinnedPrivDnsCalls, 1, 'Default transport must resolve allowlisted private host strictly once per attempt');
+    const pinnedPrivRow = (await f.db.query<{ state: string; error: string | null }>(
+      `SELECT state, error FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id=$2`,
+      [principal.owner, pinnedPrivSession],
+    )).rows[0]!;
+    assert.equal(pinnedPrivRow.state, 'failed');
+    assert.match(pinnedPrivRow.error ?? '', /exhausted 1\/1 attempts/);
+  } finally {
+    await f.close();
+  }
+});
