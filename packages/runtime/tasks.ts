@@ -2,7 +2,7 @@ import { applyLegacyActionInput, legacyActionInput } from './legacy-action-input
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
-import { Conflict, NotFound, PermissionDenied, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
 import type { Sql } from './database.js';
 import { Database } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -21,7 +21,13 @@ export interface CodeExecutionRecord {
   requirements?: Requirement[];
 }
 
-export interface Task { id: string; owner: string; request_id: string; input: z.infer<typeof storedInputSchema> & {scheduledAction?:ScheduledCall; codeDigest?: string; codeResult?: { value: unknown; requirements: Requirement[] }}; release: string; scopes: string[]; state: string; token: string | null; result: unknown; result_permissions?: Requirement[] | null; error: string | null; created_at: Date; available_at?: Date; updated_at: Date; execution_step?:number; conversation_id?: string | null; cognitive_context?: CognitiveContext | null }
+export type TaskKind = 'user' | 'foundry_change_wake';
+
+export const DEFAULT_MAX_COOPERATIVE_REFUNDS = 5;
+export const RESERVED_CHANGE_WAKE_REQUEST_ID_PREFIX = 'subscription:';
+export const REDACTED_CHANGE_WAKE_ERROR = 'Change-subscription wake delivery failed';
+
+export interface Task { id: string; owner: string; request_id: string; task_kind?: TaskKind; ontology?: string; input: z.infer<typeof storedInputSchema> & {scheduledAction?:ScheduledCall; codeDigest?: string; codeResult?: { value: unknown; requirements: Requirement[] }}; release: string; scopes: string[]; state: string; token: string | null; result: unknown; result_permissions?: Requirement[] | null; error: string | null; created_at: Date; available_at?: Date; first_claimed_at?: Date | null; updated_at: Date; execution_step?:number; attempts?: number; max_attempts?: number; cooperative_refunds?: number; conversation_id?: string | null; cognitive_context?: CognitiveContext | null }
 type InboxTask = Task & { conversation_batch: string; message_count: number; collecting: boolean };
 const batchWindowMs = 2000;
 const maxBatchMessages = 16;
@@ -43,12 +49,38 @@ export const taskPrincipal = (task: Task): Principal =>
   ({ owner: task.owner, scopes: task.scopes, memberAccess: task.input.memberAccess, clientId: task.input.paClient });
 export const currentTaskExecution = new AsyncLocalStorage<{ task: Task; tasks: Tasks }>();
 export type TaskResultProjection = (result: unknown) => unknown;
+
+export function redactPublicChangeWakeResult(result: unknown): { delivered: boolean; deliveryCount: number } | null {
+  if (result === null || result === undefined) return null;
+  if (typeof result === 'object' && !Array.isArray(result)) {
+    const record = result as { delivered?: unknown; deliveries?: unknown };
+    const delivered = record.delivered === true;
+    const deliveryCount = Array.isArray(record.deliveries) ? record.deliveries.length : 0;
+    return { delivered, deliveryCount };
+  }
+  return { delivered: false, deliveryCount: 0 };
+}
+
+export function publicTaskResult(task: Task, project: TaskResultProjection): unknown {
+  if (task.task_kind === 'foundry_change_wake') {
+    return redactPublicChangeWakeResult(task.result);
+  }
+  return project(task.result);
+}
+
+export function publicTaskError(task: Task): string | null {
+  if (task.task_kind === 'foundry_change_wake') {
+    return task.error !== null ? REDACTED_CHANGE_WAKE_ERROR : null;
+  }
+  return task.error;
+}
+
 export const publicTask = (task: Task, project: TaskResultProjection) => {
   const wait = task.input.placeContinuation;
   const pending = task.state === 'input-required' && task.result != null ? wait?.pending : undefined;
   const legacy = pending && wait ? legacyActionInput(wait) : undefined;
   return { id: task.id, ...(task.conversation_id ? { conversationId: task.conversation_id } : {}),
-    state: task.state, result: project(task.result), error: task.error, createdAt: task.created_at, updatedAt: task.updated_at,
+    state: task.state, result: publicTaskResult(task, project), error: publicTaskError(task), createdAt: task.created_at, updatedAt: task.updated_at,
     ...(pending && wait ? { inputRequest: { requestId: pending.id, purpose: pending.purpose,
       ...(legacy ? { responseSchema: legacy.responseSchema } : {}) } } : {}) };
 };
@@ -157,13 +189,41 @@ export class Tasks {
     if (!found) return undefined;
     return { task: await this.visible(principal, found.task), value: found.value };
   }
-  async submit(principal: Principal, raw: unknown, { assignConversation = false, authorize, actionInvocation, expectedRelease, ontologyId = this.metadata.ontologyId, admit, transaction, codeExecution }: {
+  async submit(principal: Principal, raw: unknown, options: {
     assignConversation?: boolean; authorize?: (client: Sql) => Promise<void>; actionInvocation?: z.infer<typeof taskActionSchema>;
     transaction?: Sql; expectedRelease?: string; ontologyId?: string; admit?: (client: Sql, model: PublishedOntology) => Promise<void>;
-    codeExecution?: CodeExecutionRecord;
+    codeExecution?: CodeExecutionRecord; maxAttempts?: number;
   } = {}): Promise<Task> {
+    return this.submitInternal(principal, raw, { ...options, taskKind: 'user' });
+  }
+  /**
+   * Server-internal entrypoint used exclusively by `ChangeSubscriptions` to submit authenticated
+   * `foundry_change_wake` tasks. Public entrypoints always write `task_kind = 'user'`.
+   */
+  async submitChangeWake(
+    principal: Principal,
+    raw: { requestId: string; conversationId: string; message: string },
+    options: {
+      ontologyId?: string;
+      expectedRelease?: string;
+      admit?: (client: Sql, model: PublishedOntology) => Promise<void>;
+      transaction?: Sql;
+      maxAttempts?: number;
+    } = {},
+  ): Promise<Task> {
+    return this.submitInternal(principal, raw, { ...options, taskKind: 'foundry_change_wake' });
+  }
+  private async submitInternal(principal: Principal, raw: unknown, { assignConversation = false, authorize, actionInvocation, expectedRelease, ontologyId = this.metadata.ontologyId, admit, transaction, codeExecution, taskKind, maxAttempts }: {
+    assignConversation?: boolean; authorize?: (client: Sql) => Promise<void>; actionInvocation?: z.infer<typeof taskActionSchema>;
+    transaction?: Sql; expectedRelease?: string; ontologyId?: string; admit?: (client: Sql, model: PublishedOntology) => Promise<void>;
+    codeExecution?: CodeExecutionRecord; taskKind: TaskKind; maxAttempts?: number;
+  }): Promise<Task> {
     requireScope(principal, 'tasks:write');
     const input = parseSubmission(raw);
+    if (taskKind === 'user' && input.requestId.toLowerCase().startsWith(RESERVED_CHANGE_WAKE_REQUEST_ID_PREFIX)) {
+      throw new InvalidInput('Request ID prefix "subscription:" is reserved for internal change-subscription wakes');
+    }
+    const effectiveMaxAttempts = maxAttempts !== undefined ? Math.max(1, Math.floor(maxAttempts)) : 3;
     const invocation = actionInvocation && taskActionSchema.parse(actionInvocation);
     const fingerprint = digest(
       codeExecution
@@ -188,6 +248,7 @@ export class Tasks {
         JOIN ${table} t ON t.id=e.task_id AND t.owner=e.owner WHERE e.owner=$1 AND e.request_id=$2 AND e.ontology=$3`, [owner, input.requestId, ontologyId], client)).rows[0];
       const prior = existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`, [owner, input.requestId, ontologyId], client)).rows[0];
       if (prior) {
+        if ((prior.task_kind ?? 'user') !== taskKind) throw new Conflict('Request ID already used with different input');
         if (prior.input.paClient && prior.input.paClient !== principal.clientId) throw new Conflict('Request ID belongs to another PA');
         if (codeExecution) {
           if (prior.input.codeDigest !== codeExecution.digest) throw new Conflict('Request ID already used with different input');
@@ -211,14 +272,25 @@ export class Tasks {
       const id = randomUUID();
       const conversation = input.conversationId ?? (assignConversation ? id : null);
       const scopes = [...principal.scopes];
+      let latestBatch = 0n;
       let latest: InboxTask | undefined;
       if (conversation) {
         await this.lockInboxKey(client, ['conversation', ontologyId, owner, conversation]);
-        latest = (await this.db.query<InboxTask>(`SELECT *,state='submitted' AND available_at>clock_timestamp() AS collecting FROM ${table}
-          WHERE owner=$1 AND conversation_id=$2 AND ontology=$3 ORDER BY conversation_batch DESC LIMIT 1`, [owner, conversation, ontologyId], client)).rows[0];
+        const batchRow = (await this.db.query<{ max_batch: string }>(
+          `SELECT COALESCE(MAX(conversation_batch),0)::text AS max_batch FROM ${table}
+           WHERE owner=$1 AND conversation_id=$2 AND ontology=$3`,
+          [owner, conversation, ontologyId], client,
+        )).rows[0];
+        latestBatch = BigInt(batchRow?.max_batch ?? '0');
+        latest = (await this.db.query<InboxTask>(
+          `SELECT *,state='submitted' AND attempts=0 AND first_claimed_at IS NULL AND available_at>clock_timestamp() AS collecting FROM ${table}
+           WHERE owner=$1 AND conversation_id=$2 AND ontology=$3 AND task_kind=$4 ORDER BY conversation_batch DESC LIMIT 1`,
+          [owner, conversation, ontologyId, taskKind], client,
+        )).rows[0];
       }
       let submitted: Task | undefined, position = 1;
       if (!invocation && !latest?.input.actionInvocation && latest?.collecting && latest.message_count < maxBatchMessages && latest.release === model.release
+          && (latest.max_attempts ?? 3) === effectiveMaxAttempts
           && digest([...new Set(latest.scopes)].sort()) === digest([...new Set(scopes)].sort())
           && latest.input.message.length + 1 + input.message.length <= maxBatchLength
           && Boolean(latest.input.memberAccess) === Boolean(principal.memberAccess)
@@ -226,15 +298,15 @@ export class Tasks {
           && digest(taskOptions.parse(latest.input)) === digest(taskOptions.parse(input))) {
         const merged = { ...latest.input, message: `${latest.input.message}\n${input.message}` };
         submitted = (await this.db.query<Task>(`UPDATE ${table} SET input=$2,input_digest=$3,message_count=$4,updated_at=clock_timestamp()
-          WHERE id=$1 AND state='submitted' AND available_at>clock_timestamp() RETURNING *`,
-          [latest.id, merged, digest(merged), latest.message_count + 1], client)).rows[0];
+          WHERE id=$1 AND state='submitted' AND attempts=0 AND first_claimed_at IS NULL AND task_kind=$5 AND available_at>clock_timestamp() RETURNING *`,
+          [latest.id, merged, digest(merged), latest.message_count + 1, taskKind], client)).rows[0];
         if (submitted) position = latest.message_count + 1;
       }
       if (!submitted) {
-        const batch = conversation ? (BigInt(latest?.conversation_batch ?? '0') + 1n).toString() : null;
-        submitted = (await this.db.query<Task>(`INSERT INTO ${table}(id,owner,request_id,input_digest,input,release,scopes,conversation_id,conversation_batch,available_at)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()+$10::int*interval '1 ms') ON CONFLICT(ontology,owner,request_id) DO NOTHING RETURNING *`,
-          [id, owner, input.requestId, fingerprint, stored, model.release, JSON.stringify(scopes), conversation, batch, conversation ? batchWindowMs : 0], client)).rows[0];
+        const batch = conversation ? (latestBatch + 1n).toString() : null;
+        submitted = (await this.db.query<Task>(`INSERT INTO ${table}(id,owner,request_id,input_digest,input,release,scopes,conversation_id,conversation_batch,available_at,task_kind,max_attempts)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()+$10::int*interval '1 ms',$11,$12) ON CONFLICT(ontology,owner,request_id) DO NOTHING RETURNING *`,
+          [id, owner, input.requestId, fingerprint, stored, model.release, JSON.stringify(scopes), conversation, batch, conversation ? batchWindowMs : 0, taskKind, effectiveMaxAttempts], client)).rows[0];
         if (!submitted) throw new Conflict('Request ID already used with different input');
       }
       if (conversation) await this.db.query(`INSERT INTO ${events}(owner,request_id,input_digest,message,task_id,position,ontology) VALUES($1,$2,$3,$4,$5,$6,$7)`,
@@ -296,7 +368,7 @@ export class Tasks {
       await recordActionConfirmation(this.db, model, access, task, client, continuation, 'confirmed');
     }
     const changed = await this.db.query<Task>(`UPDATE ${this.db.schema}.tasks SET input=$2::jsonb,
-      state='submitted',error=NULL,result=NULL,result_permissions=NULL,execution_step=execution_step+1,attempts=0,
+      state='submitted',error=NULL,result=NULL,result_permissions=NULL,execution_step=execution_step+1,attempts=0,cooperative_refunds=0,
       available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
       [task.id, JSON.stringify(nextInput)], client);
     await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
@@ -390,7 +462,8 @@ export class Tasks {
       }
       // Recheck in a fresh statement after taking the conversation lock.
       const result = await this.db.query<Task>(`UPDATE ${table} t SET state='working',token=$2,
-        lease_until=clock_timestamp()+interval '30 seconds',attempts=attempts+1,updated_at=clock_timestamp()
+        lease_until=clock_timestamp()+interval '30 seconds',attempts=attempts+1,
+        first_claimed_at=COALESCE(first_claimed_at,clock_timestamp()),updated_at=clock_timestamp()
         WHERE t.id=$1 AND ${atHead} RETURNING t.*`, [candidate.id, randomUUID()], client);
       if (result.rows[0]) await this.db.query(`INSERT INTO ${this.db.schema}.task_turns(owner,served_at) VALUES($1,clock_timestamp())
         ON CONFLICT (owner) DO UPDATE SET served_at=excluded.served_at`, [candidate.owner], client);
@@ -416,20 +489,41 @@ export class Tasks {
     if(!task.input.scheduledAction||Date.parse(until)<=Date.now()||Date.parse(until)>=Date.parse(task.input.scheduledAction.deadline))throw new Conflict('Invalid scheduled continuation');
     await this.db.transaction(async client=>{
       await this.current(task,client,true);
-      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,execution_step=execution_step+1,attempts=0,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,[task.id,until],client);
+      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,execution_step=execution_step+1,attempts=0,cooperative_refunds=0,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,[task.id,until],client);
       await this.db.query(`UPDATE ${this.db.schema}.scheduled_actions SET continue_at=NULL WHERE owner=$1 AND id=$2 AND task_id=$3`,[task.owner,task.input.scheduledAction!.scheduleId,task.id],client);
     });
   }
   /**
    * Puts a task back in the queue until `until`, as when its owner's budget for a provider is used up. It then runs again
    * from the start, as a task whose lease expired does; its Actions are idempotent by request.
+   * When `refundAttempt` is true (e.g. cooperative `worker.stop()`), the attempt increment from `claim()` is refunded
+   * up to `maxCooperativeRefunds` (default 5) so rolling restarts do not exhaust the task's retry budget while still
+   * preventing infinite abort loops.
    */
-  async postpone(task: Task, until: string) {
+  async postpone(task: Task, until: string, options?: { refundAttempt?: boolean; maxCooperativeRefunds?: number }) {
     if (!Number.isFinite(Date.parse(until))) throw new Conflict('Invalid task retry time');
+    const refundCap = Math.max(0, Math.floor(options?.maxCooperativeRefunds ?? DEFAULT_MAX_COOPERATIVE_REFUNDS));
     await this.db.transaction(async client => {
       await this.current(task, client, true);
-      await this.db.query(`UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-        [task.id, until], client);
+      if (options?.refundAttempt) {
+        await this.db.query(
+          `UPDATE ${this.db.schema}.tasks
+           SET state='submitted',
+               available_at=$2,
+               attempts=CASE WHEN cooperative_refunds < $3 THEN GREATEST(0, attempts-1) ELSE attempts END,
+               cooperative_refunds=CASE WHEN cooperative_refunds < $3 THEN cooperative_refunds+1 ELSE cooperative_refunds END,
+               token=NULL,
+               lease_until=NULL,
+               updated_at=now()
+           WHERE id=$1`,
+          [task.id, until, refundCap], client,
+        );
+      } else {
+        await this.db.query(
+          `UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+          [task.id, until], client,
+        );
+      }
     });
   }
   async finish(task: Task, state: 'completed' | 'failed' | 'input-required', result: unknown,

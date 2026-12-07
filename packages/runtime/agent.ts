@@ -33,6 +33,12 @@ export interface AgentDriver {
   readonly model: string;
   readonly provider?: string;
   run(prompt: string, tools: ReadonlyMap<string, AgentTool>, signal: AbortSignal): Promise<void>;
+  /** Optional direct task handler for non-LLM task consumers (e.g., change-subscription bridges). */
+  handleTask?(
+    task: Task,
+    signal: AbortSignal,
+    context: { db: Database; tasks: Tasks },
+  ): Promise<{ handled: true; result: unknown } | { handled: false }>;
 }
 
 const accountQueryTools = new Set([
@@ -124,6 +130,12 @@ export class OntologyAgent {
       } catch (error) {
         if (!(error instanceof Clarification)) throw error;
         throw new Clarification(error.message, error.choices, access.dataRequirements(), error.continuation);
+      }
+    }
+    if (!cognitive && this.driver.handleTask) {
+      const direct = await this.driver.handleTask(task, outerSignal, { db: this.db, tasks: this.tasks });
+      if (direct.handled) {
+        return new TaskResult(direct.result, []);
       }
     }
     const egress = new ModelEgress(this.db, principal.owner, this.driver.model, this.driver.provider);

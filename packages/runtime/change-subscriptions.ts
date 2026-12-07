@@ -18,6 +18,7 @@ import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects, querySchema } from './objects.js';
 import type { Tasks } from './tasks.js';
+import { configuredMdnAgentsMaxAttempts } from './agents-session-bridge.js';
 import { timeSeriesSpatialFilterSchema } from './time-series-sync.js';
 
 /**
@@ -90,8 +91,20 @@ function objectInsideGeofence(object: ObjectData | null, geofence: GeofenceWatch
 
 export class ChangeSubscriptions {
   private readonly metadata: Metadata;
-  constructor(private readonly db: Database, private readonly tasks: Tasks, private readonly planner?: MachineryWatchPlanner, metadata?: Metadata) {
+  private readonly wakeMaxAttempts?: number;
+  constructor(
+    private readonly db: Database,
+    private readonly tasks: Tasks,
+    private readonly planner?: MachineryWatchPlanner,
+    metadata?: Metadata,
+    options?: { wakeMaxAttempts?: number },
+  ) {
     this.metadata = metadata ?? new Metadata(db);
+    this.wakeMaxAttempts = options?.wakeMaxAttempts;
+  }
+
+  private resolveWakeMaxAttempts(): number | undefined {
+    return this.wakeMaxAttempts ?? configuredMdnAgentsMaxAttempts(process.env);
   }
 
   /**
@@ -199,8 +212,8 @@ export class ChangeSubscriptions {
         if (change.signature !== row.plan_digest) {
           const message = JSON.stringify({ event: 'machinery_replanned', subscription: row.id, object: watch.object,
             release: watch.release, commits: { after: row.position, through: change.end } });
-          await this.tasks.submit(principal, { requestId: `subscription:${row.id}:${row.position}`, conversationId: row.conversation_id,
-            message }, { ontologyId: row.ontology, expectedRelease: watch.release, transaction: client });
+          await this.tasks.submitChangeWake(principal, { requestId: `subscription:${row.id}:${row.position}`, conversationId: row.conversation_id,
+            message }, { ontologyId: row.ontology, expectedRelease: watch.release, transaction: client, maxAttempts: this.resolveWakeMaxAttempts() });
         }
       }
       await this.db.query(`UPDATE ${s}.change_subscriptions SET position=$2,plan_digest=coalesce($3,plan_digest) WHERE id=$1`,
@@ -349,8 +362,8 @@ export class ChangeSubscriptions {
       };
       try {
         // The request ID names the window's start, so a retried or concurrent dispatch of the same window is the same task.
-        await this.tasks.submit(principal, { requestId: `subscription:${claimed.id}:${after}`, message: JSON.stringify(wake), conversationId: claimed.conversation_id },
-          { ontologyId: claimed.ontology, admit: client => advance(client) });
+        await this.tasks.submitChangeWake(principal, { requestId: `subscription:${claimed.id}:${after}`, message: JSON.stringify(wake), conversationId: claimed.conversation_id },
+          { ontologyId: claimed.ontology, admit: client => advance(client), maxAttempts: this.resolveWakeMaxAttempts() });
       } catch (error) { if (!(error instanceof Conflict)) throw error; }
     });
     return true;

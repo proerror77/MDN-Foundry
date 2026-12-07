@@ -2,6 +2,7 @@ import type { Installation, InstalledRuntime } from '../../packages/runtime/inst
 import { checkInstallation, openInstallation } from '../../packages/runtime/open-installation.js';
 import { Tasks } from '../../packages/runtime/tasks.js';
 import { OntologyAgent, type AgentDriver } from '../../packages/runtime/agent.js';
+import { configuredMdnAgentsSessionBridge, type MdnAgentsSessionBridge } from '../../packages/runtime/agents-session-bridge.js';
 import { Worker } from './worker.js';
 import { ScheduledActions, ScheduledActionRunner } from '../../packages/runtime/scheduled-actions.js';
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
@@ -16,16 +17,19 @@ export function createWorker(
   capabilities: InstalledRuntime,
   driver: AgentDriver,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { dataConnections?: DataConnectionOptions },
+  options?: { dataConnections?: DataConnectionOptions; agentsSessionBridge?: MdnAgentsSessionBridge },
 ): Worker {
   const tasks = new Tasks(db, metadata);
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const pipelineSync = connOpts
     ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
     : undefined;
+  const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, { sandbox: db.sandboxEnabled });
+  const agentsBridge = options?.agentsSessionBridge ?? configuredMdnAgentsSessionBridge(env, db);
+  const agent = agentsBridge ? agentsBridge.wrapAgent(ontologyAgent) : ontologyAgent;
   return new Worker(
     tasks,
-    new OntologyAgent(db, metadata, tasks, capabilities, driver, { sandbox: db.sandboxEnabled }),
+    agent,
     new ScheduledActions(db, metadata, capabilities.scheduledTerminals),
     new ScheduledActionRunner(db, metadata, tasks, capabilities.actions),
     undefined,
