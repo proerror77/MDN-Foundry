@@ -1,5 +1,25 @@
 import { syncStateLabel, syncTime } from './sync-status.js';
 
+export function schemaHasProperty(schema, name) {
+  if (!schema || typeof schema !== 'object') return false;
+  if (schema.properties && typeof schema.properties === 'object' && Object.hasOwn(schema.properties, name)) {
+    return true;
+  }
+  const variants = schema.oneOf ?? schema.anyOf;
+  return Array.isArray(variants) && variants.some(choice => schemaHasProperty(choice, name));
+}
+
+export function buildActionInitial(action, object) {
+  if (!object || !action) return {};
+  const objectInputs = Array.isArray(action.objectInputs) ? action.objectInputs : [];
+  const initial = Object.fromEntries(objectInputs.map(name => [name, object.ref]));
+  if (objectInputs.length > 0 && object.revision != null && schemaHasProperty(action.parameters, 'expectedRevision') &&
+      !Object.hasOwn(initial, 'expectedRevision')) {
+    initial.expectedRevision = object.revision;
+  }
+  return initial;
+}
+
 // Installed applications always operate on the selected live owner/organization.
 export async function renderSolutionViews(container, ctx) {
   const { element, field, button, heading, surface, table, empty, service, request, jsonSchemaForm,
@@ -26,7 +46,7 @@ export async function renderSolutionViews(container, ctx) {
         Object.hasOwn(object.properties, name) && object.properties[name] === value);
     function actionForm(view, object, target, refresh) {
       const action = view.action;
-      const initial = Object.fromEntries(object ? action.objectInputs.map(name => [name, object.ref]) : []);
+      const initial = buildActionInitial(action, object);
       const form = jsonSchemaForm(action.parameters, initial);
       let requestId = crypto.randomUUID();
       let previousInput;
@@ -70,6 +90,7 @@ export async function renderSolutionViews(container, ctx) {
         const commands = installation.views.filter(other => other.action && matches(object, other) &&
           !(other.id === view.id && ['action_form', 'approval_queue'].includes(view.kind)));
         detail.replaceChildren(surface(element('h3', {}, display.title + ' · ' + object.ref.id),
+          object.revision != null && element('p', { class: 'subtle' }, `${object.ref.type} · 修订 ${object.revision}`),
           table(['属性', '值'], fields),
           commands.map(candidate => button(candidate.title, () =>
             actionForm(candidate, object, actions, refresh)))));
@@ -114,44 +135,55 @@ export async function renderSolutionViews(container, ctx) {
       let lastDataRead = 0;
       const refreshInterval = 30000;
       let pending = false;
+      let queuedForce = false;
       let timer;
       async function updateFreshness(force = false) {
-        if (pending || !section.isConnected) return;
+        if (!section.isConnected) return;
+        if (pending) {
+          if (force) queuedForce = true;
+          return;
+        }
         pending = true;
         clearTimeout(timer);
         let status;
+        let runForce = force;
         try {
-          try {
-            status = await service('get_object_sync_status', { installationId: installation.id, objectType: view.objectType });
-          } catch (error) {
-            if (error.status === 403 || error.status === 404) {
-              if (section.isConnected) container.replaceChildren(heading('业务应用'),
-                empty('此视图已不可用。'), button('重新读取应用列表', () => renderSolutionViews(container, ctx)));
-              return;
-            }
-            status = { state: 'unavailable', capturedAt: null, visibleAsOf: null };
-          }
-          if (!section.isConnected) return;
-          const fingerprint = JSON.stringify([status.state, status.capturedAt, status.visibleAsOf]);
-          // A slower input can hold the displayed timestamps fixed while newer rows become visible.
-          if (force || fingerprint !== previousStatus || Date.now() - lastDataRead >= refreshInterval) {
-            const cursor = force ? undefined : currentCursor;
+          for (;;) {
+            queuedForce = false;
             try {
-              await refresh(cursor, previousStatus !== undefined);
+              status = await service('get_object_sync_status', { installationId: installation.id, objectType: view.objectType });
             } catch (error) {
-              if (!cursor || ![400, 409].includes(error.status)) throw error;
-              await refresh(undefined, true);
+              if (error.status === 403 || error.status === 404) {
+                if (section.isConnected) container.replaceChildren(heading('业务应用'),
+                  empty('此视图已不可用。'), button('重新读取应用列表', () => renderSolutionViews(container, ctx)));
+                return;
+              }
+              status = { state: 'unavailable', capturedAt: null, visibleAsOf: null };
             }
             if (!section.isConnected) return;
-            lastDataRead = Date.now();
-          }
-          if (fingerprint !== previousStatus) {
-            freshness.replaceChildren(
-              element('span', {}, syncStateLabel(status.state)),
-              ...(status.capturedAt ? [' · 最近采集批次 ', syncTime(element, status.capturedAt)] : []),
-              ...(status.visibleAsOf ? [' · 已确认可查批次 ', syncTime(element, status.visibleAsOf)] : []),
-            );
-            previousStatus = fingerprint;
+            const fingerprint = JSON.stringify([status.state, status.capturedAt, status.visibleAsOf]);
+            // A slower input can hold the displayed timestamps fixed while newer rows become visible.
+            if (runForce || fingerprint !== previousStatus || Date.now() - lastDataRead >= refreshInterval) {
+              const cursor = runForce ? undefined : currentCursor;
+              try {
+                await refresh(cursor, !runForce && previousStatus !== undefined);
+              } catch (error) {
+                if (!cursor || ![400, 409].includes(error.status)) throw error;
+                await refresh(undefined, true);
+              }
+              if (!section.isConnected) return;
+              lastDataRead = Date.now();
+            }
+            if (fingerprint !== previousStatus) {
+              freshness.replaceChildren(
+                element('span', {}, syncStateLabel(status.state)),
+                ...(status.capturedAt ? [' · 最近采集批次 ', syncTime(element, status.capturedAt)] : []),
+                ...(status.visibleAsOf ? [' · 已确认可查批次 ', syncTime(element, status.visibleAsOf)] : []),
+              );
+              previousStatus = fingerprint;
+            }
+            if (!queuedForce || !section.isConnected) break;
+            runForce = true;
           }
         } catch (error) {
           freshness.textContent = '数据刷新失败，请重试。';
@@ -159,6 +191,7 @@ export async function renderSolutionViews(container, ctx) {
           if (force) throw error;
         } finally {
           pending = false;
+          queuedForce = false;
           const delay = status?.state === 'waiting' || status?.state === 'partial' ? 3000 : refreshInterval;
           if (section.isConnected) timer = setTimeout(poll, delay);
         }
