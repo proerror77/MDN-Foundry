@@ -44,6 +44,7 @@ export async function initializeIndexing(db: Database) {
     ALTER TABLE ${db.schema}.index_transactions DROP CONSTRAINT IF EXISTS index_transactions_state_check;
     ALTER TABLE ${db.schema}.index_transactions ADD CONSTRAINT index_transactions_state_check CHECK(state IN('pending','applied','failed','canceled'));
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS actor_owner text;
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS applied_to_projection boolean;
     CREATE INDEX IF NOT EXISTS index_transactions_queue ON ${db.schema}.index_transactions(state,submitted_at);`);
 }
 
@@ -295,7 +296,8 @@ export class Indexing {
         if (latest && observed === watermark && input.replacement && latest.replacement_digest !== input.replacement.fingerprint)
           throw new Conflict('One snapshot observation time contains different datasource outputs');
         // Objects resolves source values with user edits and journals changes in this transaction.
-        if (observed > watermark) {
+        const applyToProjection = observed > watermark;
+        if (applyToProjection) {
           if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
           else {
             const batch=mapRows(model,input); objects=batch.length;
@@ -304,7 +306,7 @@ export class Indexing {
         }
         await access.refresh(client,[String(row.ontology)]);
         await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
-        await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,applied_at=now() WHERE id=$1`,[row.id],client);
+        await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,applied_at=now(),applied_to_projection=$2 WHERE id=$1`,[row.id,applyToProjection],client);
         return true;
       }, 'indexing.apply');
     } catch (error) {

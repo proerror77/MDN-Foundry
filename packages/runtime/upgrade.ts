@@ -304,6 +304,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   {
+    id: 'index-transaction-projection-disposition',
+    phase: 'expand',
+    description: 'Record whether a completed index transaction passed the source replacement fence',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'index_transactions', column: 'applied_to_projection', definition: 'boolean' }, opts);
+    },
+  },
+  {
     id: 'solution-install-jobs',
     phase: 'expand',
     description: 'Track retryable customer Solution installs and their committed receipts',

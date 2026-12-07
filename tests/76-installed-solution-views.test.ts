@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
@@ -9,18 +11,23 @@ import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
-import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Indexing } from '../packages/runtime/indexing.js';
+import { InputSnapshots } from '../packages/runtime/data-connections.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { SolutionInstaller, packageSolution } from '../packages/runtime/solution-packages.js';
-import { installedSolutionViews } from '../packages/runtime/solution-views.js';
+import { installedSolutionViews, objectSyncStatus } from '../packages/runtime/solution-views.js';
 import { fixture } from './platform-fixture.js';
 
 function crmSolution() {
   const doc: OntologyDocument = {
-    id: 'SalesOps', version: '1', interfaceTypes: [], linkTypes: [], functionTypes: [], dataSources: [],
+    id: 'SalesOps', version: '1', interfaceTypes: [], linkTypes: [],
+    functionTypes: [{ apiName: 'ReadLeads', description: 'Synthetic lead feed', parameters: {type:'object'}, returns: {type:'object'}, source:'LeadFeed' }],
+    dataSources: [{ apiName:'LeadFeed', objectType:'Lead', function:'ReadLeads', properties:{id:'id', name:'name', status:'status'} }],
     objectTypes: [{ apiName: 'Lead', displayName: '线索', description: 'CRM lead', primaryKey: 'id',
       titleProperty: 'name', scope: 'organization', interfaces: {}, properties: Object.fromEntries(
         ['id', 'name', 'status'].map(name => [name, { description: name, required: true, schema: { type: 'string' } }])) }],
@@ -33,6 +40,8 @@ function crmSolution() {
   const model = new Ontology(doc);
   const pkg = packageSolution({solutionId: 'crm', version: '1.0.0', description: 'Sales team workspace',
     ontologyPackage: {format: 'eigos-ontology-package-v1', ontology: doc.id, version: doc.version, document: doc, digest: model.digest},
+    pipelineTemplates: [{ alias:'leads', name:'import-leads', version:'1.0.0', targetDatasource:'LeadFeed',
+      definition:{primaryInput:'raw', inputs:[{alias:'raw',connectionName:'crm'}], steps:[], expectations:[]} }],
     views: [
       { id: 'leads', kind: 'list', title: '待跟进线索', objectType: 'Lead', columns: ['name'], where: { status: 'open' } },
       { id: 'card', kind: 'detail', title: '客户详情', objectType: 'Lead', columns: ['name', 'status'] },
@@ -52,9 +61,12 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
   const operator = { owner: customer + '-publisher', scopes };
   const seller = { owner: customer + '-seller', scopes };
   const viewer = { owner: customer + '-viewer', scopes: ['ontology:read'] };
-  await setGrants(f.db, operator.owner, [...businessGrants(model),
-    ...(['edit_definition','manage_definition'] as const).map(permission => ({resource: doc.id, permission}))]);
-  for (const person of [seller,viewer]) await setGrants(f.db, person.owner, businessGrants(model));
+  const operatorGrants = [...businessGrants(model),
+    { resource: resource(doc.id, 'datasource', 'LeadFeed'), permission: 'ingest_source' as const },
+    ...(['edit_definition','manage_definition'] as const).map(permission => ({resource: doc.id, permission}))];
+  await setGrants(f.db, operator.owner, operatorGrants);
+  await setGrants(f.db, seller.owner, businessGrants(model));
+  await setGrants(f.db, viewer.owner, businessGrants(model).filter(grant => grant.permission !== 'read_source'));
   const admin = await Access.load(f.db, operator);
   const orgs = new Organizations(f.db);
   await orgs.create(admin, {id:customer, displayName:customer, members: [
@@ -62,14 +74,25 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
   ]});
   await admin.refresh();
   const org = admin.forOrganization(customer);
-  const capabilities = assembleRuntime(f.db, [], new Map(), new Map());
-  const meta = new Metadata(f.db, doc.id);
-  const installer = new SolutionInstaller(f.db, {dataConnections: { snapshotStorageRoot: tmpdir() }});
-  const installed = await installer.install(org, meta, capabilities, org, pkg,
-    {format:'mdn-solution-overlay-v1',customerId:customer,organizationId:customer});
-  const objects = new Objects(f.db, installed.model, org);
+  const capabilities = assembleRuntime(f.db, doc.functionTypes, new Map([['ReadLeads', async () => ({})]]),
+    new Map([['LeadFeed', { async assertCurrent() {}, async apply() { throw new Error('Unexpected source write'); } }]]));
+  const root = await mkdtemp(join(tmpdir(), 'foundry-crm-sync-'));
+  t.after(() => rm(root, { recursive:true, force:true }));
+  const options = { snapshotStorageRoot:root, allowedInputRoots:[root] };
   const ref = {type:'Lead', id:customer + '-L1'};
-  await objects.create(ref, { id:ref.id, name:'北辰', status:'open' });
+  await writeFile(join(root,'leads.csv'), 'id,name,status\n' + ref.id + ',北辰,open\n');
+  const meta = new Metadata(f.db, doc.id);
+  const installer = new SolutionInstaller(f.db, {dataConnections: options});
+  const installed = await installer.install(org, meta, capabilities, org, pkg,
+    {format:'mdn-solution-overlay-v1',customerId:customer,organizationId:customer,
+     dataConnections:[{name:'crm',kind:'file_csv',datasource:'LeadFeed',config:{path:'leads.csv'}}]});
+  const objects = new Objects(f.db, installed.model, org);
+  const observedAt = '2026-11-15T08:00:00.000Z';
+  const snap = await new InputSnapshots(f.db,options).capture(org, installed.model, {connectionName:'crm', observedAt});
+  const build = await new Pipelines(f.db,options).run(org, installed.model,
+    {pipelineId:installed.pipelines.leads!.id, inputSnapshots:{raw:snap.id}, observedAt});
+  assert.equal(build.state,'succeeded');
+  assert.equal((await objects.query({type:'Lead'})).items.length,0);
   const reader = await Access.load(f.db, viewer);
   assert.deepEqual((await installedSolutionViews(f.db, reader, installed.model)).items, []);
   const limited = await installedSolutionViews(f.db, reader.forOrganization(customer), installed.model);
@@ -77,18 +100,23 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
   assert.ok(limited.items[0]!.views.some(view => view.kind === 'metric'));
   assert.ok(limited.items[0]!.views.every(view => !view.action && view.kind !== 'action_form'));
   assert.equal('details' in limited.items[0]!, false);
+  const waiting = await objectSyncStatus(f.db, reader.forOrganization(customer), installed.model,
+    {installationId:installed.installation.id, objectType:'Lead'});
+  assert.deepEqual(waiting, {state:'waiting', capturedAt:observedAt, visibleAsOf:null});
   await t.test('member opens installed queue, submits action, sees receipt and refreshed count', {
     skip: !process.env.WORKBENCH_CHROME && 'Set WORKBENCH_CHROME to run the real browser',
   }, async t => {
     const token = 'sales-member-access-token-'.repeat(2);
+    const operatorToken = 'sales-operator-access-token-'.repeat(2);
     const server = createServer().listen(0, '127.0.0.1');
     await once(server, 'listening');
     t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
     const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
     const config = readConfig({DATABASE_URL:process.env.EIGOS_TEST_DATABASE_URL, PUBLIC_URL: origin,
-      EIGOS_AUTH_MODE:'development', EIGOS_DEV_TOKEN:token});
+      EIGOS_AUTH_MODE:'development', EIGOS_DEV_TOKEN:token,
+      EIGOS_PIPELINE_SNAPSHOT_DIR:root, EIGOS_PIPELINE_INPUT_ROOTS:root});
     const host = createHostApp(config, f.db, {...capabilities, projectTaskResult: value => value}, doc.id,
-      async supplied => { assert.equal(supplied, token); return seller; });
+      async supplied => { if (supplied === operatorToken) return operator; assert.equal(supplied, token); return seller; });
     server.on('request',host.app);
     const browser = await chromium.launch({executablePath:process.env.WORKBENCH_CHROME, headless:true});
     t.after(() => browser.close());
@@ -101,6 +129,7 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
         t.diagnostic(response.status() + ' ' + new URL(response.url()).pathname + ' ' + await response.text().catch(() => ''));
       }
     });
+    await page.clock.install();
     await page.goto(origin + '/workbench/');
     await page.locator('#welcome-connect').click();
     await page.locator('#login input[type=password]').fill(token);
@@ -112,7 +141,38 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
     await page.getByText('当前作用域没有可用的业务应用。').waitFor();
     await page.locator('#organization-scope').selectOption(customer);
     await page.getByRole('button',{name:'打开应用'}).click();
+    await page.getByText('等待索引', {exact:true}).waitFor();
+    await page.getByText('没有符合条件的对象。').waitFor();
+    assert.equal(await page.getByRole('button',{name:'重试索引'}).count(),0);
+    const indexer = new Indexing(f.db);
+    if (customer === 'north-sales') {
+      await setGrants(f.db, operator.owner, operatorGrants.filter(g => g.permission !== 'ingest_source'));
+      assert.equal(await indexer.runOne(), true);
+      await setGrants(f.db, operator.owner, operatorGrants);
+      await page.getByRole('button', {name:'刷新数据'}).click();
+      await page.getByText('索引失败', {exact:true}).waitFor();
+      const ops = await browser.newPage();
+      await ops.goto(origin + '/workbench/');
+      await ops.locator('#welcome-connect').click();
+      await ops.locator('#login input[type=password]').fill(operatorToken);
+      await ops.locator('#login').getByRole('button',{name:'连接',exact:true}).click();
+      await ops.locator('#login').waitFor({state:'hidden'});
+      await ops.locator('#organization-scope').selectOption(customer);
+      await ops.getByRole('button',{name:'数据管道',exact:true}).click();
+      const failedRow = ops.getByRole('row').filter({hasText:build.id.slice(0,8)});
+      await failedRow.getByText('索引失败', {exact:true}).waitFor();
+      await failedRow.getByRole('button',{name:'重试索引'}).click();
+      await failedRow.getByText('等待索引', {exact:true}).waitFor();
+      assert.equal((await indexer.inspect(org, installed.model, build.indexTxIds[0]!)).state, 'pending');
+      await ops.close();
+      await page.getByRole('button', {name:'刷新数据'}).click();
+      await page.getByText('等待索引', {exact:true}).waitFor();
+    }
+    assert.equal(await indexer.runOne(),true);
+    await page.getByText('已可查', {exact:true}).waitFor();
     await page.getByRole('cell',{name:'北辰'}).waitFor();
+    await page.locator('[role="status"] time').last().waitFor();
+    assert.equal(await page.locator('[role="status"] time').last().getAttribute('datetime'), observedAt);
     await page.getByRole('button',{name:ref.id,exact:true}).click();
     await page.getByRole('heading',{name:'客户详情 · ' + ref.id}).waitFor();
     await page.locator('#main .surface').getByRole('button',{name:'登记跟进',exact:true}).click();
@@ -123,6 +183,21 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
     assert.equal((await objects.read(ref)).properties.status,'contacted');
     await page.getByRole('button',{name:'待跟进数'}).click();
     await page.locator('#main section p').getByText('0',{exact:true}).waitFor();
+    if (customer === 'south-sales') {
+      // The visible observation timestamp is unchanged even though another batch added a row between polls.
+      await writeFile(join(root,'leads.csv'), 'id,name,status\nL-2,新客户,open\n');
+      const another = await new InputSnapshots(f.db,options).capture(org, installed.model, {connectionName:'crm', observedAt});
+      await new Pipelines(f.db,options).run(org, installed.model,
+        {pipelineId:installed.pipelines.leads!.id, inputSnapshots:{raw:another.id}, observedAt});
+      assert.equal(await indexer.runOne(),true);
+      await page.clock.fastForward(31000);
+      await page.locator('#main section p').getByText('1',{exact:true}).waitFor();
+      assert.equal(await page.locator('[role="status"] time').last().getAttribute('datetime'), observedAt);
+    }
+    // The user can still read Leads, but a retired installation must not keep serving its old view.
+    await f.db.query(`UPDATE ${f.db.schema}.solution_installations SET state='superseded' WHERE id=$1`, [installed.installation.id]);
+    await page.getByRole('button',{name:'刷新数据'}).click();
+    await page.getByText('此视图已不可用。', {exact:true}).waitFor();
     assert.deepEqual(errors, []);
   });
 }

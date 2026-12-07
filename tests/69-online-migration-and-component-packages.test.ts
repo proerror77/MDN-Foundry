@@ -145,6 +145,8 @@ test('online-migration: static DDL guard, release mode assessment, concurrent lo
   const metadata = new Metadata(f.db, 'OnlineOps');
   const publishedV1 = await metadata.publish(sampleOntology('1'), emptyBindings, f.publisher);
 
+  // Match a v0.16 database that predates durable projection-disposition receipts.
+  await f.db.query(`ALTER TABLE ${f.db.schema}.index_transactions DROP COLUMN applied_to_projection`);
   // First install RLS in maintenance mode (baseline state of a live cluster)
   const initialRls = await installOwnerIsolation(f.db);
   assert.ok(initialRls.tables.length >= 38);
@@ -162,6 +164,7 @@ test('online-migration: static DDL guard, release mode assessment, concurrent lo
     // Online storage upgrade & online RLS check MUST complete without waiting on writerClient!
     const storageResult = await upgradePublicationStorage(f.db, { mode: 'online', lockTimeoutMs: 250, maxLockAttempts: 2 });
     assert.equal(storageResult.mode, 'online');
+    await f.db.query(`SELECT applied_to_projection FROM ${f.db.schema}.index_transactions LIMIT 0`);
 
     const onlineRls = await installOwnerIsolation(f.db, { mode: 'online', lockTimeoutMs: 250, maxLockAttempts: 2 });
     assert.deepEqual(onlineRls.updatedTables, [], 'Already-configured RLS tables must be skipped with zero locks');

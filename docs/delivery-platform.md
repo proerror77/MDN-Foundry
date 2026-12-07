@@ -42,6 +42,12 @@ HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数�
 
 ---
 
+### 构建完成与业务可查时间
+
+工作台「数据管道」分别显示构建结果和原始索引事务的状态。构建成功时可以推进排程的采集水位；所有原始事务应用成功后才确认该批输出可查。运营人员可以从构建记录重试失败的原事务，再刷新查看索引完成时间。没有产生索引变更的批次不会推进已确认可查批次的来源时间。
+
+「业务应用」按当前组织、方案安装和对象类型显示来源观测时间。多条已安装管道共同供数时，已确认可查批次取各管道最近一次完整应用的非重放批次中最早的来源时间。缺少任一管道的证明时，页面不显示该时间。用户可以主动刷新；等待索引时，页面会自动更新列表或指标，保留正在填写的表单。
+
 ## 3. D2 跨层影响分析、样本 Diff 与 CandidateBundle 激活门禁
 
 - **跨层影响分析（`analyze_change_impact`）**：支持从上游源字段、管道、`changedProperties`、`changedInterfaces`、`changedFunctions`、`changedActions` 任意入口出发，沿派生属性、接口、函数、操作（Actions）、Agent Profiles、Machinery ProcessLogs、决策策略与自动化规则计算完整影响半径，并输出规范的跨平台资源标识符 `affectedRids`（`rid.mdn.foundry.main.<type>.<locator>`）与确定性 `impactDigest`，供 MDN Agents 自动路由受影响的 Evolve 评测套件。

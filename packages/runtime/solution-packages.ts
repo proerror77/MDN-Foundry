@@ -260,6 +260,27 @@ function computePackageDigest(payload: Omit<SolutionPackage, 'packageDigest'>): 
   });
 }
 
+function validateSolutionViews(model: Ontology, views: SolutionPackage['views']): void {
+  const viewIds = new Set<string>();
+  for (const view of views) {
+    if (viewIds.has(view.id)) throw new InvalidInput(`Duplicate view id "${view.id}"`);
+    viewIds.add(view.id);
+    const ot = model.objects.get(view.objectType);
+    if (!ot) throw new InvalidInput(`View "${view.id}" references unknown ObjectType "${view.objectType}"`);
+    if (view.kind === 'action_form' && !view.action) {
+      throw new InvalidInput(`Action form "${view.id}" requires an Action`);
+    }
+    if (view.action && !model.actions.has(view.action)) {
+      throw new InvalidInput(`View "${view.id}" references unknown Action "${view.action}"`);
+    }
+    for (const col of [...(view.columns ?? []), ...Object.keys(view.where ?? {})]) {
+      if (!ot.properties[col]) {
+        throw new InvalidInput(`View "${view.id}" references unknown property "${view.objectType}.${col}"`);
+      }
+    }
+  }
+}
+
 /**
  * Deterministically validates and seals an immutable `SolutionPackage` (`mdn-solution-package-v1`)
  * that can be installed across multiple isolated customer environments.
@@ -306,22 +327,7 @@ export function packageSolution(raw: unknown): SolutionPackage {
     normalizedPolicies.push(pol.evaluatorKind ? { policy: pol.policy, evaluatorKind: pol.evaluatorKind } : { policy: pol.policy });
   }
 
-  // Validate declarative view definitions against resolved Ontology
-  const viewIds = new Set<string>();
-  for (const view of input.views) {
-    if (viewIds.has(view.id)) throw new InvalidInput(`Duplicate view id "${view.id}"`);
-    viewIds.add(view.id);
-    const ot = model.objects.get(view.objectType);
-    if (!ot) throw new InvalidInput(`View "${view.id}" references unknown ObjectType "${view.objectType}"`);
-    if (view.action && !model.actions.has(view.action)) {
-      throw new InvalidInput(`View "${view.id}" references unknown Action "${view.action}"`);
-    }
-    for (const col of [...(view.columns ?? []), ...Object.keys(view.where ?? {})]) {
-      if (!ot.properties[col]) {
-        throw new InvalidInput(`View "${view.id}" references unknown property "${view.objectType}.${col}"`);
-      }
-    }
-  }
+  validateSolutionViews(model, input.views);
 
   const unsigned: Omit<SolutionPackage, 'packageDigest'> = {
     format: 'mdn-solution-package-v1',
@@ -392,6 +398,7 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     }
   }
   const resolvedOntology = new Ontology(resolvedDoc);
+  validateSolutionViews(resolvedOntology, pkg.views);
 
   // 3. Validate customer connection names are unique
   const connectionNames = new Set<string>();

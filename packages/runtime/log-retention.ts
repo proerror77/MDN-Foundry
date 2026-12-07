@@ -1,3 +1,4 @@
+import { captureTimeSql, fullyIndexedSql } from './pipeline-visibility.js';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -344,6 +345,7 @@ export interface DeliveryArtifactRetentionResult {
  *   via `parent_build_id` by any kept build;
  * - Any build referenced by an open or non-expired quarantined row, by a recent `execution_trace` row, or by
  *   `pipeline_sync_schedules.last_build_id`;
+ * - The most recent captured and fully indexed ordinary batches for each active pipeline publication;
  * - The latest evaluation per `(bundle_digest, policy)` for any non-superseded bundle or any bundle referenced by
  *   `bundle_activation_receipts`;
  * - `bundle_activation_receipts`, `pipeline_definitions`, `data_connections`, and `solution_installations`.
@@ -378,10 +380,24 @@ export class DeliveryArtifactRetention {
            FROM ${s}.pipeline_builds
            WHERE ($1::text IS NULL OR owner = $1)
          ),
+         observations AS MATERIALIZED (
+           SELECT b.id,b.pipeline_id,b.started_at,${captureTimeSql(s)} AS observed_at,
+             ${fullyIndexedSql(s)} AS indexed
+           FROM ${s}.pipeline_builds b
+           JOIN ${s}.ontology active ON active.id=b.ontology AND active.release=b.release
+           WHERE ($1::text IS NULL OR b.owner=$1) AND b.mode<>'replay_quarantined'
+         ),
+         freshness_evidence AS (
+           (SELECT DISTINCT ON (pipeline_id) id FROM observations
+            ORDER BY pipeline_id,observed_at DESC NULLS LAST,started_at DESC,id DESC)
+           UNION
+           (SELECT DISTINCT ON (pipeline_id) id FROM observations WHERE indexed AND observed_at IS NOT NULL
+            ORDER BY pipeline_id,observed_at DESC,started_at DESC,id DESC)
+         ),
          directly_kept AS (
            SELECT r.id
            FROM ranked r
-           WHERE r.rn <= $2
+           WHERE r.rn <= $2 OR r.id IN (SELECT id FROM freshness_evidence)
              OR r.completed_at >= $3
              OR EXISTS (
                SELECT 1 FROM ${s}.index_transactions i

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { digest } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -148,6 +149,28 @@ function buildCrmSolutionPackage(version: string, withHealthScore = false) {
     ],
   });
 }
+
+test('action forms require a bound Action at packaging and when importing a previously sealed package', () => {
+  const { ontologyPackage } = buildCrmSolutionPackage('1.0.0');
+  const input = { solutionId: 'crm', version: '1.0.0', description: 'CRM views', ontologyPackage };
+  const form = { id: 'follow-up', title: 'Follow up', kind: 'action_form', objectType: 'CustomerAccount' };
+  const missingAction = { message: 'Action form "follow-up" requires an Action' };
+  assert.throws(() => packageSolution({ ...input, views: [form] }), missingAction);
+  assert.throws(() => packageSolution({ ...input, views: [{ ...form, action: 'Unknown' }] }),
+    /View "follow-up" references unknown Action "Unknown"/);
+
+  const list = { ...form, kind: 'list' };
+  const valid = packageSolution({ ...input, views: [list] });
+  const overlay = { format: 'mdn-solution-overlay-v1', customerId: 'acme' };
+  assert.deepEqual(resolveSolutionForCustomer(valid, overlay).views, [list]);
+
+  // v0.16 could seal actionless forms. Supply a matching digest to exercise import-time validation.
+  const { packageDigest, ...unsigned } = valid;
+  const { document, ...identity } = ontologyPackage;
+  const oldPackage = { ...unsigned, views: [form] };
+  const oldDigest = digest({ ...oldPackage, ontologyPackage: identity });
+  assert.throws(() => resolveSolutionForCustomer({ ...oldPackage, packageDigest: oldDigest }, overlay), missingAction);
+});
 
 async function createIsolatedCustomerEnv(tag: string) {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
