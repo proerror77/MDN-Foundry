@@ -603,6 +603,7 @@ async function renderObjects() {
       lastQuery = { type, limit: 50, ...(predicates.length ? { filter: { op: 'all', predicates } } : {}) };
       page = await query({ ...lastQuery, ...(append && nextCursor ? { cursor: nextCursor } : {}) });
     }
+    if (!results.isConnected) return;
     state.rows = append ? [...state.rows, ...page.items] : page.items;
     nextCursor = page.cursor;
     const schema = state.model.objectTypes.find((t) => t.apiName === type);
@@ -2612,7 +2613,9 @@ const pages = {
   pipelines: renderPipelinesPage,
   governanceBundles: renderGovernanceBundlesPage,
 };
+let renderGeneration = 0;
 async function render() {
+  const generation = ++renderGeneration;
   cleanup();
   cleanup = () => {};
   if (!state.token || (!state.model && !['published', 'solutionViews'].includes(state.page))) return;
@@ -2620,6 +2623,7 @@ async function render() {
   try {
     await pages[state.page]();
   } catch (error) {
+    if (generation !== renderGeneration) return;
     $('#main').replaceChildren(
       heading(document.querySelector(`[data-page="${state.page}"]`)?.textContent || '工作台'),
       element('div', { class: 'error' }, error.message),

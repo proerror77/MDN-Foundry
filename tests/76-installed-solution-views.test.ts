@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { chromium } from 'playwright-core';
 import { createHostApp } from '../apps/gateway/host.js';
@@ -32,6 +33,7 @@ function crmSolution() {
       titleProperty: 'name', scope: 'organization', interfaces: {}, properties: Object.fromEntries(
         ['id', 'name', 'status'].map(name => [name, { description: name, required: true, schema: { type: 'string' } }])) }],
     actionTypes: [{ apiName: 'FollowUp', description: 'Record follow-up', parameters: { type: 'object',
+      additionalProperties: false,
       properties: { lead: { type: 'object' } }, required: ['lead'] }, objectParameters: { lead: 'Lead' },
       submissionCriteria: [], rules: [{ op: 'editObject', object: { parameter: 'lead' },
         expectedRevision: { literal: 1 }, properties: { status: { literal: 'contacted' } } }],
@@ -175,7 +177,9 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
     assert.equal(await page.locator('[role="status"] time').last().getAttribute('datetime'), observedAt);
     await page.getByRole('button',{name:ref.id,exact:true}).click();
     await page.getByRole('heading',{name:'客户详情 · ' + ref.id}).waitFor();
+    await page.getByText('Lead · 修订 1', {exact:true}).waitFor();
     await page.locator('#main .surface').getByRole('button',{name:'登记跟进',exact:true}).click();
+    assert.equal(await page.getByLabel(/^expectedRevision/).count(), 0);
     await page.getByRole('button',{name:'提交操作'}).click();
     await page.getByText('操作已提交 · FollowUp').waitFor();
     await page.getByText(/^回执 [a-f0-9-]{36}$/).waitFor();
@@ -207,4 +211,312 @@ test('the same installed CRM views and Action run with independent customer over
   for (const customer of ['north-sales', 'south-sales']) {
     await t.test(customer, customerTest => verifyCustomer(customerTest, customer, solution));
   }
+});
+
+test('solution-views helpers pre-fill expectedRevision only for object-bound actions declaring it', async () => {
+  const mod = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/solution-views.js')).href) as {
+    schemaHasProperty: (schema: unknown, name: string) => boolean;
+    buildActionInitial: (action: unknown, object: unknown) => Record<string, unknown>;
+  };
+  const obj = { ref: { type: 'Commitment', id: 'c-1' }, revision: 4, properties: { status: 'open' } };
+
+  // Pre-fills both objectInputs and expectedRevision when declared in parameters.properties
+  assert.deepEqual(
+    mod.buildActionInitial(
+      {
+        name: 'FulfillCommitment',
+        objectInputs: ['commitment'],
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            commitment: { type: 'object' },
+            expectedRevision: { type: 'integer', minimum: 1 },
+          },
+          required: ['commitment', 'expectedRevision'],
+        },
+      },
+      obj,
+    ),
+    { commitment: { type: 'Commitment', id: 'c-1' }, expectedRevision: 4 },
+  );
+
+  // Supports revision === 0 (non-nullish)
+  assert.deepEqual(
+    mod.buildActionInitial(
+      {
+        name: 'Touch',
+        objectInputs: ['item'],
+        parameters: { type: 'object', properties: { item: { type: 'object' }, expectedRevision: { type: 'integer' } } },
+      },
+      { ...obj, revision: 0 },
+    ),
+    { item: { type: 'Commitment', id: 'c-1' }, expectedRevision: 0 },
+  );
+
+  // Supports oneOf/anyOf top-level schemas declaring expectedRevision
+  assert.equal(
+    mod.schemaHasProperty(
+      { oneOf: [{ type: 'object', properties: { expectedRevision: { type: 'integer' } } }] },
+      'expectedRevision',
+    ),
+    true,
+  );
+
+  // Does NOT inject expectedRevision when absent from schema (additionalProperties: false safety)
+  const withoutRev = mod.buildActionInitial(
+    {
+      name: 'CommentOnly',
+      objectInputs: ['commitment'],
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { commitment: { type: 'object' }, note: { type: 'string' } },
+        required: ['commitment'],
+      },
+    },
+    obj,
+  );
+  assert.deepEqual(withoutRev, { commitment: { type: 'Commitment', id: 'c-1' } });
+  assert.equal(Object.hasOwn(withoutRev, 'expectedRevision'), false);
+
+  // Does NOT inject expectedRevision for non-object-bound actions (empty objectInputs) or missing object
+  assert.deepEqual(
+    mod.buildActionInitial(
+      {
+        name: 'CreateCommitment',
+        objectInputs: [],
+        parameters: { type: 'object', properties: { expectedRevision: { type: 'integer' } } },
+      },
+      obj,
+    ),
+    {},
+  );
+  assert.deepEqual(
+    mod.buildActionInitial(
+      {
+        name: 'FulfillCommitment',
+        objectInputs: ['commitment'],
+        parameters: { type: 'object', properties: { commitment: { type: 'object' }, expectedRevision: { type: 'integer' } } },
+      },
+      undefined,
+    ),
+    {},
+  );
+});
+
+test('Solution Views displays object.revision and pre-fills expectedRevision for revision-guarded actions end-to-end', {
+  skip: !process.env.WORKBENCH_CHROME && 'Set WORKBENCH_CHROME to run the real browser',
+}, async t => {
+  const doc: OntologyDocument = {
+    id: 'RevOps', version: '1', interfaceTypes: [], linkTypes: [],
+    functionTypes: [], dataSources: [],
+    objectTypes: [{
+      apiName: 'Task', displayName: '任务', description: 'Work task', primaryKey: 'id',
+      titleProperty: 'title', scope: 'organization', interfaces: {},
+      properties: {
+        id: { description: 'id', required: true, schema: { type: 'string' } },
+        title: { description: 'title', required: true, schema: { type: 'string' } },
+        status: { description: 'status', required: true, schema: { type: 'string' } },
+      },
+    }],
+    actionTypes: [
+      {
+        apiName: 'RenameTask',
+        description: 'Rename task with optimistic lock',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            task: { type: 'object' },
+            expectedRevision: { type: 'integer', minimum: 1 },
+            title: { type: 'string' },
+          },
+          required: ['task', 'expectedRevision', 'title'],
+        },
+        objectParameters: { task: 'Task' },
+        submissionCriteria: [],
+        rules: [{
+          op: 'editObject',
+          object: { parameter: 'task' },
+          expectedRevision: { parameter: 'expectedRevision' },
+          properties: { title: { parameter: 'title' } },
+        }],
+        result: { type: 'Task', id: { parameter: 'task', path: ['id'] } },
+      },
+      {
+        apiName: 'TouchNoRev',
+        description: 'Action without expectedRevision and strict additionalProperties',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            task: { type: 'object' },
+            title: { type: 'string' },
+          },
+          required: ['task', 'title'],
+        },
+        objectParameters: { task: 'Task' },
+        submissionCriteria: [],
+        rules: [{
+          op: 'editObject',
+          object: { parameter: 'task' },
+          expectedRevision: { literal: 2 },
+          properties: { title: { parameter: 'title' } },
+        }],
+        result: { type: 'Task', id: { parameter: 'task', path: ['id'] } },
+      },
+      {
+        apiName: 'CompleteTask',
+        description: 'Complete task with optimistic lock',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            task: { type: 'object' },
+            expectedRevision: { type: 'integer', minimum: 1 },
+          },
+          required: ['task', 'expectedRevision'],
+        },
+        objectParameters: { task: 'Task' },
+        submissionCriteria: [],
+        rules: [{
+          op: 'editObject',
+          object: { parameter: 'task' },
+          expectedRevision: { parameter: 'expectedRevision' },
+          properties: { status: { literal: 'done' } },
+        }],
+        result: { type: 'Task', id: { parameter: 'task', path: ['id'] } },
+      },
+    ],
+  };
+  const model = new Ontology(doc);
+  const pkg = packageSolution({
+    solutionId: 'tasks-rev', version: '1.0.0', description: 'Revision-guarded task workspace',
+    ontologyPackage: { format: 'eigos-ontology-package-v1', ontology: doc.id, version: doc.version, document: doc, digest: model.digest },
+    views: [
+      { id: 'open-tasks', kind: 'list', title: '进行中任务', objectType: 'Task', columns: ['title', 'status'], where: { status: 'open' } },
+      { id: 'task-detail', kind: 'detail', title: '任务详情', objectType: 'Task', columns: ['title', 'status'] },
+      { id: 'rename-task', kind: 'action_form', title: '重命名任务', action: 'RenameTask', objectType: 'Task' },
+      { id: 'touch-no-rev', kind: 'action_form', title: '无版本重命名', action: 'TouchNoRev', objectType: 'Task' },
+      { id: 'complete-queue', kind: 'approval_queue', title: '待完成队列', action: 'CompleteTask', objectType: 'Task', where: { status: 'open' } },
+    ],
+  });
+
+  const f = await fixture();
+  t.after(f.close);
+  const customer = 'rev-customer';
+  const scopes = ['ontology:read', 'ontology:write'];
+  const operator = { owner: customer + '-publisher', scopes };
+  const member = { owner: customer + '-member', scopes };
+  await setGrants(f.db, operator.owner, [
+    ...businessGrants(model),
+    ...(['edit_definition', 'manage_definition'] as const).map(permission => ({ resource: doc.id, permission })),
+  ]);
+  await setGrants(f.db, member.owner, businessGrants(model));
+  const admin = await Access.load(f.db, operator);
+  const orgs = new Organizations(f.db);
+  await orgs.create(admin, { id: customer, displayName: customer, members: [{ memberOwner: member.owner, role: 'editor' }] });
+  await admin.refresh();
+  const org = admin.forOrganization(customer);
+  const capabilities = assembleRuntime(f.db, doc.functionTypes, new Map(), new Map());
+  const meta = new Metadata(f.db, doc.id);
+  const root = await mkdtemp(join(tmpdir(), 'foundry-rev-views-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installer = new SolutionInstaller(f.db, { dataConnections: { snapshotStorageRoot: root, allowedInputRoots: [root] } });
+  const installed = await installer.install(org, meta, capabilities, org, pkg, {
+    format: 'mdn-solution-overlay-v1', customerId: customer, organizationId: customer,
+  });
+  const objects = new Objects(f.db, installed.model, org);
+  const taskRef = { type: 'Task', id: 'T-1' };
+  await objects.create(taskRef, { id: 'T-1', title: '初始任务', status: 'open' });
+  assert.equal((await objects.read(taskRef)).revision, 1);
+
+  const token = 'rev-member-access-token-'.repeat(2);
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, PUBLIC_URL: origin,
+    EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token,
+  });
+  const host = createHostApp(config, f.db, { ...capabilities, projectTaskResult: value => value }, doc.id,
+    async supplied => { assert.equal(supplied, token); return member; });
+  server.on('request', host.app);
+
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const errors: string[] = [];
+  const actionPayloads: Array<{ action: string; input: Record<string, unknown> }> = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('request', req => {
+    if (req.method() === 'POST' && new URL(req.url()).pathname === '/ontology/actions') {
+      actionPayloads.push(req.postDataJSON() as { action: string; input: Record<string, unknown> });
+    }
+  });
+
+  await page.goto(origin + '/workbench/');
+  await page.locator('#welcome-connect').click();
+  await page.locator('#login input[type=password]').fill(token);
+  await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#login').waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '业务应用' }).click();
+  await page.locator('#organization-scope').selectOption(customer);
+  await page.getByRole('button', { name: '打开应用' }).click();
+
+  // 1. Detail view displays object.revision and revision-guarded action pre-fills both task & expectedRevision
+  await page.getByRole('button', { name: 'T-1', exact: true }).click();
+  await page.getByRole('heading', { name: '任务详情 · T-1' }).waitFor();
+  await page.getByText('Task · 修订 1', { exact: true }).waitFor();
+  await page.locator('#main .surface').getByRole('button', { name: '重命名任务', exact: true }).click();
+  assert.deepEqual(JSON.parse(await page.getByLabel('task *').inputValue()), taskRef);
+  assert.equal(await page.getByLabel('expectedRevision *').inputValue(), '1');
+  // Submit without typing into expectedRevision
+  await page.getByLabel('title *').fill('已改名任务');
+  await page.getByRole('button', { name: '提交操作' }).click();
+  await page.getByText('操作已提交 · RenameTask').waitFor();
+  await page.getByRole('cell', { name: '已改名任务' }).waitFor();
+  assert.equal((await objects.read(taskRef)).revision, 2);
+  assert.deepEqual(actionPayloads.at(-1)?.input, { task: taskRef, expectedRevision: 1, title: '已改名任务' });
+
+  // 2. Re-inspecting shows updated revision 2; strict action without expectedRevision omits it
+  await page.getByRole('button', { name: 'T-1', exact: true }).click();
+  await page.getByText('Task · 修订 2', { exact: true }).waitFor();
+  await page.locator('#main .surface').getByRole('button', { name: '无版本重命名', exact: true }).click();
+  assert.deepEqual(JSON.parse(await page.getByLabel('task *').inputValue()), taskRef);
+  assert.equal(await page.getByLabel(/^expectedRevision/).count(), 0);
+  await page.getByLabel('title *').fill('再次改名任务');
+  await page.getByRole('button', { name: '提交操作' }).click();
+  await page.getByText('操作已提交 · TouchNoRev').waitFor();
+  await page.getByRole('cell', { name: '再次改名任务' }).waitFor();
+  assert.equal((await objects.read(taskRef)).revision, 3);
+  assert.deepEqual(actionPayloads.at(-1)?.input, { task: taskRef, title: '再次改名任务' });
+  assert.equal(Object.hasOwn(actionPayloads.at(-1)!.input, 'expectedRevision'), false);
+
+  // 3. External edit advances revision to 4; manual 刷新数据 clears stale detail so re-inspect reads revision 4
+  await page.getByRole('button', { name: 'T-1', exact: true }).click();
+  await page.getByText('Task · 修订 3', { exact: true }).waitFor();
+  await objects.edit(taskRef, 3, { title: '外部更新任务' });
+  assert.equal((await objects.read(taskRef)).revision, 4);
+  await page.getByRole('button', { name: '刷新数据' }).click();
+  await page.getByRole('cell', { name: '外部更新任务' }).waitFor();
+  assert.equal(await page.getByText('Task · 修订 3', { exact: true }).count(), 0);
+
+  // 4. approval_queue auto-opens revision-guarded CompleteTask with expectedRevision=4 and submits cleanly
+  await page.getByRole('button', { name: '待完成队列', exact: true }).click();
+  await page.getByRole('button', { name: 'T-1', exact: true }).click();
+  await page.getByText('Task · 修订 4', { exact: true }).waitFor();
+  assert.deepEqual(JSON.parse(await page.getByLabel('task *').inputValue()), taskRef);
+  assert.equal(await page.getByLabel('expectedRevision *').inputValue(), '4');
+  await page.getByRole('button', { name: '提交操作' }).click();
+  await page.getByText('操作已提交 · CompleteTask').waitFor();
+  await page.getByText('没有符合条件的对象。').waitFor();
+  const completed = await objects.read(taskRef);
+  assert.equal(completed.properties.status, 'done');
+  assert.equal(completed.revision, 5);
+  assert.deepEqual(actionPayloads.at(-1)?.input, { task: taskRef, expectedRevision: 4 });
+  assert.deepEqual(errors, []);
 });
