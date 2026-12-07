@@ -1270,13 +1270,13 @@ function isAuthorizedPrivateIp(
   if (isLoopbackIpAddress(address, family)) return false;
   if (isAllowedPublicIpAddress(address, family)) return false;
   const type = family === 4 ? 'ipv4' : 'ipv6';
+  // Positively restrict private authorization (including IPv4-mapped IPv6 like ::ffff:93.184.216.34)
+  // to recognized private address space so broad CIDRs (0.0.0.0/0, ::/0) cannot authorize public endpoints.
+  if (!STANDARD_PRIVATE_NETWORKS.check(address, type)) return false;
   if (policy.cidrList) {
     return policy.cidrList.check(address, type);
   }
-  if (hostAllowlisted) {
-    return STANDARD_PRIVATE_NETWORKS.check(address, type);
-  }
-  return false;
+  return hostAllowlisted;
 }
 
 function isLoopbackHostname(hostname: string): boolean {

@@ -2677,8 +2677,9 @@ test('Private-network allowlist: fail-closed default, CIDR/host allowlists (IPv4
     'http://metadata.google.internal',
     'https://metadata',
     'https://instance-data.ec2.internal',
-    // Public IP over plain HTTP must still be rejected even with 0.0.0.0/0 + allowPrivateHttp: true!
+    // Public IP (including IPv4-mapped IPv6) over plain HTTP must still be rejected even with 0.0.0.0/0, ::/0 + allowPrivateHttp: true!
     'http://93.184.216.34',
+    'http://[::ffff:93.184.216.34]',
   ]) {
     assert.throws(
       () => new MdnAgentsSessionBridge({ baseUrl: blockedUrl, ...overlyBroadOptions }),
@@ -2878,27 +2879,32 @@ test('Private-network allowlist: fail-closed default, CIDR/host allowlists (IPv4
       assert.equal(row.state, 'failed');
     }
 
-    // 5f. Plain HTTP with allowPrivateHttp: true still blocks public internet DNS resolutions.
-    const pubHttpSession = randomUUID();
-    await makeWakeTask(pubHttpSession, 'ord-priv-pub-http');
-    let pubHttpFetchCalls = 0;
-    const pubHttpWorker = new Worker(
-      tasks,
-      new MdnAgentsSessionBridge({
-        baseUrl: 'http://agents.vpc.example.com:8080',
-        allowDirectUuid: true,
-        allowedPrivateCidrs: ['0.0.0.0/0'],
-        allowPrivateHttp: true,
-        db: f.db,
-        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-        fetchImpl: async () => {
-          pubHttpFetchCalls++;
-          return new Response('[]', { status: 200 });
-        },
-      }),
-    );
-    assert.equal(await pubHttpWorker.runOne(), true);
-    assert.equal(pubHttpFetchCalls, 0, 'Plain HTTP must never reach public internet IPs even with allowPrivateHttp: true');
+    // 5f. Plain HTTP with allowPrivateHttp: true still blocks public internet DNS resolutions (including IPv4-mapped IPv6).
+    for (const [label, addr] of [
+      ['v4', { address: '93.184.216.34', family: 4 }],
+      ['mapped-v6', { address: '::ffff:93.184.216.34', family: 6 }],
+    ] as const) {
+      const pubHttpSession = randomUUID();
+      await makeWakeTask(pubHttpSession, `ord-priv-pub-http-${label}`);
+      let pubHttpFetchCalls = 0;
+      const pubHttpWorker = new Worker(
+        tasks,
+        new MdnAgentsSessionBridge({
+          baseUrl: 'http://agents.vpc.example.com:8080',
+          allowDirectUuid: true,
+          allowedPrivateCidrs: ['0.0.0.0/0', '::/0'],
+          allowPrivateHttp: true,
+          db: f.db,
+          dnsLookup: async () => [addr],
+          fetchImpl: async () => {
+            pubHttpFetchCalls++;
+            return new Response('[]', { status: 200 });
+          },
+        }),
+      );
+      assert.equal(await pubHttpWorker.runOne(), true);
+      assert.equal(pubHttpFetchCalls, 0, `Plain HTTP must never reach public internet IP (${label}) even with allowPrivateHttp: true`);
+    }
 
     // 5g. DNS rebinding between retry attempt 1 (allowlisted private IP -> 503) and attempt 2 (rebound to 169.254.169.254 -> denied!).
     const rebindSession = randomUUID();
