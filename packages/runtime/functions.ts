@@ -60,35 +60,142 @@ export const withScenarioEvaluation = (handler: FunctionHandler): FunctionHandle
  */
 export const FUNCTION_READ_CONCURRENCY = 4;
 const AsyncFunction = (async () => {}).constructor;
-const boundedGraphs = new WeakSet<object>();
 
-/**
- * The graph a JavaScript Function handler sees: its asynchronous methods (reads, follows, queries) run at most `limit`
- * at a time, in call order. Everything else passes through, the graph's own internal calls are not counted, and
- * `instanceof` still holds.
- */
-export function boundedReads<T extends object>(graph: T, limit = FUNCTION_READ_CONCURRENCY): T {
-  if (boundedGraphs.has(graph)) return graph;
-  let active = 0;
-  const waiting: (() => void)[] = [];
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active -= 1;
-  };
-  const turn = () => new Promise<void>(resolve => {
-    if (active < limit) {
-      active += 1;
-      resolve();
-    } else waiting.push(resolve);
-  });
+interface QueuedRead {
+  scope?: ReadScope;
+  start: () => void;
+  cancel: (reason: Error) => void;
+}
+
+class ReadLimiter {
+  private active = 0;
+  private deferPump = false;
+  private readonly waiting: QueuedRead[] = [];
+
+  constructor(readonly limit: number) {}
+
+  acquire(scope: ReadScope | undefined, onStart: () => void): Promise<void> {
+    if (scope?.isClosed()) return Promise.reject(scope.closeError());
+    if (!this.deferPump && this.active < this.limit) {
+      this.active += 1;
+      onStart();
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const entry: QueuedRead = {
+        scope,
+        start: () => {
+          scope?.waiting.delete(entry);
+          onStart();
+          resolve();
+        },
+        cancel: reason => {
+          scope?.waiting.delete(entry);
+          reject(reason);
+        },
+      };
+      this.waiting.push(entry);
+      scope?.waiting.add(entry);
+    });
+  }
+
+  cancelWaiter(entry: QueuedRead, reason: Error): void {
+    const index = this.waiting.indexOf(entry);
+    if (index >= 0) this.waiting.splice(index, 1);
+    entry.cancel(reason);
+  }
+
+  release(rejected: boolean): void {
+    this.active -= 1;
+    if (rejected && this.waiting.length > 0) {
+      // Give the rejection a full microtask turn to propagate through Promise.all and the
+      // handler so the invocation scope can cancel waiting reads before another one starts.
+      if (!this.deferPump) {
+        this.deferPump = true;
+        setImmediate(() => {
+          this.deferPump = false;
+          this.pump();
+        });
+      }
+      return;
+    }
+    this.pump();
+  }
+
+  private pump(): void {
+    if (this.deferPump) return;
+    while (this.active < this.limit && this.waiting.length > 0) {
+      const next = this.waiting.shift()!;
+      if (next.scope?.isClosed()) {
+        next.cancel(next.scope.closeError());
+        continue;
+      }
+      this.active += 1;
+      next.start();
+    }
+  }
+}
+
+class ReadScope {
+  private closed = false;
+  private error: Error | undefined;
+  private closing: Promise<void> | undefined;
+  readonly waiting = new Set<QueuedRead>();
+  readonly inFlight = new Set<Promise<void>>();
+  readonly children = new Set<ReadScope>();
+
+  constructor(private readonly limiter: ReadLimiter, private readonly parent?: ReadScope) {
+    parent?.children.add(this);
+  }
+
+  isClosed(): boolean {
+    return this.closed || Boolean(this.parent?.isClosed());
+  }
+
+  closeError(): Error {
+    return this.error ?? this.parent?.closeError() ?? new Error('Function invocation ended before queued read started');
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closed = true;
+    const reason = this.error ?? new Error('Function invocation ended before queued read started');
+    this.error = reason;
+    this.parent?.children.delete(this);
+    const childCloses: Promise<void>[] = [];
+    for (const child of [...this.children]) {
+      childCloses.push(child.close());
+    }
+    for (const entry of [...this.waiting]) {
+      this.limiter.cancelWaiter(entry, reason);
+    }
+    this.waiting.clear();
+    this.closing = (async () => {
+      while (this.inFlight.size > 0 || childCloses.length > 0) {
+        const pending = [...this.inFlight, ...childCloses.splice(0)];
+        await Promise.allSettled(pending);
+      }
+    })();
+    return this.closing;
+  }
+}
+
+interface BoundedGraphMeta {
+  target: object;
+  limiter: ReadLimiter;
+  scope?: ReadScope;
+}
+
+const boundedGraphs = new WeakMap<object, BoundedGraphMeta>();
+
+function createBoundedProxy<T extends object>(graph: T, limiter: ReadLimiter, scope?: ReadScope): T {
   // Decided by the class's method: an object-scoped graph replaces its methods with own arrow functions.
-  const asynchronous = (property: PropertyKey) => {
+  const asynchronous = (property: PropertyKey, value: unknown) => {
     for (let proto = Object.getPrototypeOf(graph); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
       const descriptor = Object.getOwnPropertyDescriptor(proto, property);
       if (descriptor) return descriptor.value instanceof AsyncFunction;
     }
-    return false;
+    return value instanceof AsyncFunction;
   };
   const methods = new Map<PropertyKey, { value: (...args: unknown[]) => unknown; method: (...args: unknown[]) => unknown }>();
   const bounded = new Proxy(graph, {
@@ -100,22 +207,71 @@ export function boundedReads<T extends object>(graph: T, limit = FUNCTION_READ_C
       if (own && !own.configurable && !own.writable) return value;
       const known = methods.get(property);
       if (known?.value === value) return known.method;
-      const method = asynchronous(property)
-        ? async (...args: unknown[]) => {
-          await turn();
-          try {
-            return await value.apply(target, args);
-          } finally {
-            release();
-          }
+      const method = asynchronous(property, value)
+        ? (...args: unknown[]) => {
+          if (scope?.isClosed()) return Promise.reject(scope.closeError());
+          let finish!: () => void;
+          const settled = new Promise<void>(resolve => { finish = resolve; });
+          const onStart = () => { scope?.inFlight.add(settled); };
+          return (async () => {
+            let acquired = false;
+            let rejected = false;
+            try {
+              await limiter.acquire(scope, onStart);
+              acquired = true;
+              if (scope?.isClosed()) throw scope.closeError();
+              return await value.apply(target, args);
+            } catch (error) {
+              rejected = true;
+              throw error;
+            } finally {
+              if (acquired) {
+                scope?.inFlight.delete(settled);
+                limiter.release(rejected);
+                finish();
+              }
+            }
+          })();
         }
         : value.bind(target);
       methods.set(property, { value: value as (...args: unknown[]) => unknown, method });
       return method;
     },
   });
-  boundedGraphs.add(bounded);
+  boundedGraphs.set(bounded, { target: graph, limiter, ...(scope ? { scope } : {}) });
   return bounded;
+}
+
+export interface BoundedReadsScope<T extends object> {
+  readonly objects: T;
+  /** Cancel all unstarted queued reads and wait for active in-flight reads to settle. */
+  close(): Promise<void>;
+}
+
+/**
+ * Creates a bounded read proxy scoped to one invocation: when `close()` runs, unstarted queued
+ * reads are immediately cancelled and active in-flight reads are drained to settlement before
+ * `close()` resolves.
+ */
+export function createBoundedReadsScope<T extends object>(graph: T, limit = FUNCTION_READ_CONCURRENCY): BoundedReadsScope<T> {
+  const existing = boundedGraphs.get(graph);
+  const target = (existing?.target ?? graph) as T;
+  const limiter = existing?.limiter ?? new ReadLimiter(limit);
+  const scope = new ReadScope(limiter, existing?.scope);
+  return {
+    objects: createBoundedProxy(target, limiter, scope),
+    close: () => scope.close(),
+  };
+}
+
+/**
+ * The graph a JavaScript Function handler sees: its asynchronous methods (reads, follows, queries) run at most `limit`
+ * at a time, in call order. Everything else passes through, the graph's own internal calls are not counted, and
+ * `instanceof` still holds.
+ */
+export function boundedReads<T extends object>(graph: T, limit = FUNCTION_READ_CONCURRENCY): T {
+  if (boundedGraphs.has(graph)) return graph;
+  return createBoundedProxy(graph, new ReadLimiter(limit));
 }
 
 type Definition = OntologyDocument['functionTypes'][number];
@@ -236,10 +392,16 @@ export class Functions {
         context.signal.throwIfAborted();
       }
       return this.measure(model, definition, context, async () => {
-        const handlerContext = { ...context, objects: boundedReads(context.objects) };
-        const output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? handlerContext : {
-          ...handlerContext, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
-        }), name);
+        const readScope = createBoundedReadsScope(context.objects);
+        const handlerContext = { ...context, objects: readScope.objects };
+        let output: unknown;
+        try {
+          output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? handlerContext : {
+            ...handlerContext, edit: undefined, validateScenarioAction: undefined, assertDispatch: undefined, deferEffect: undefined,
+          }), name);
+        } finally {
+          await readScope.close();
+        }
         context.signal.throwIfAborted();
         const result = validator(definition.returns).safeParse(output);
         if (!options?.deferPostRefresh || !result.success) {

@@ -130,6 +130,7 @@ export class Database {
    * own queue ordered them, instead of calling `client.query` while it is busy, which pg 8 deprecates and pg 9 rejects.
    */
   private readonly connectionTurns = new WeakMap<Sql, Promise<void>>();
+  private readonly connectionAliases = new WeakMap<Sql, Sql>();
   private readonly objectAccess = new AsyncLocalStorage<true>();
   private readonly objectLockReportMs = Number(process.env.EIGOS_OBJECT_LOCK_REPORT_MS ?? 0);
   private readonly connectionString: string;
@@ -176,11 +177,16 @@ export class Database {
     }
     this.pool.on('error', error => process.stderr.write(`PostgreSQL connection error: ${error.name}\n`));
   }
+  /** Routes statements issued through a wrapped transaction handle onto the underlying connection's turn queue. */
+  aliasConnection(wrapper: Sql, underlying: Sql): void {
+    this.connectionAliases.set(wrapper, this.connectionAliases.get(underlying) ?? underlying);
+  }
   /** Runs `statement` when the statements queued before it on a dedicated connection are done; pools run it at once. */
   private onConnection<T>(client: Sql, statement: () => Promise<T>): Promise<T> {
     if (client === this.pool || client === this.queryPool || client instanceof pg.Pool) return statement();
-    const turn = (this.connectionTurns.get(client) ?? Promise.resolve()).then(statement);
-    this.connectionTurns.set(client, turn.then(() => undefined, () => undefined));
+    const connection = this.connectionAliases.get(client) ?? client;
+    const turn = (this.connectionTurns.get(connection) ?? Promise.resolve()).then(statement);
+    this.connectionTurns.set(connection, turn.then(() => undefined, () => undefined));
     return turn;
   }
   async query<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool): Promise<pg.QueryResult<T>> {

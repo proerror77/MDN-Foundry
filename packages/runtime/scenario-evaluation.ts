@@ -176,6 +176,7 @@ export class ScenarioEvaluations {
           return rawClient.query(text, values);
         }) as Sql['query'],
       };
+      this.db.aliasConnection(client, rawClient);
       const scoped = candidateBase ? model.scoped(undefined, { base: candidateBase, client }) : model;
       if (scoped.evaluation) {
         const ready = await this.db.query(`SELECT 1 FROM ${this.db.schema}.ontology o JOIN ${this.db.schema}.releases r ON r.digest=$3
