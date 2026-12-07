@@ -124,6 +124,13 @@ export class Database {
   private readonly editLocks = new WeakMap<Sql, { since: number; profiles: readonly DatabaseProfile[] }>();
   private readonly sharedEditLocks = new WeakSet<Sql>();
   private readonly objectScopes = new WeakMap<Sql, ObjectScope>();
+  /**
+   * The last statement queued on each dedicated connection. A connection runs one statement at a time, so callers that
+   * issue several at once on a transaction (derived-property enrichment does) take turns here, in call order as pg's
+   * own queue ordered them, instead of calling `client.query` while it is busy, which pg 8 deprecates and pg 9 rejects.
+   */
+  private readonly connectionTurns = new WeakMap<Sql, Promise<void>>();
+  private readonly connectionAliases = new WeakMap<Sql, Sql>();
   private readonly objectAccess = new AsyncLocalStorage<true>();
   private readonly objectLockReportMs = Number(process.env.EIGOS_OBJECT_LOCK_REPORT_MS ?? 0);
   private readonly connectionString: string;
@@ -170,6 +177,18 @@ export class Database {
     }
     this.pool.on('error', error => process.stderr.write(`PostgreSQL connection error: ${error.name}\n`));
   }
+  /** Routes statements issued through a wrapped transaction handle onto the underlying connection's turn queue. */
+  aliasConnection(wrapper: Sql, underlying: Sql): void {
+    this.connectionAliases.set(wrapper, this.connectionAliases.get(underlying) ?? underlying);
+  }
+  /** Runs `statement` when the statements queued before it on a dedicated connection are done; pools run it at once. */
+  private onConnection<T>(client: Sql, statement: () => Promise<T>): Promise<T> {
+    if (client === this.pool || client === this.queryPool || client instanceof pg.Pool) return statement();
+    const connection = this.connectionAliases.get(client) ?? client;
+    const turn = (this.connectionTurns.get(connection) ?? Promise.resolve()).then(statement);
+    this.connectionTurns.set(connection, turn.then(() => undefined, () => undefined));
+    return turn;
+  }
   async query<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool): Promise<pg.QueryResult<T>> {
     if (this.ownerIsolation && client === this.pool && this.ownerContext.getStore()) {
       return this.transaction(connection => this.query<T>(text, values, connection));
@@ -196,7 +215,7 @@ export class Database {
     this.queries++;
     const profiles = activeProfiles(), started = performance.now();
     try {
-      const result = await client.query<T>(text, values);
+      const result = await this.onConnection(client, () => client.query<T>(text, values));
       if (txSecurity && !endsOrDynamicTx && REPEATABLE_READ_STATEMENT.test(text)) {
         txSecurity.repeatableRead = true;
       }
@@ -674,7 +693,8 @@ export class Database {
       }
       return result;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => {});
+      // After the statements already queued on this connection, so none of them runs outside the transaction.
+      await this.onConnection(client, () => client.query('ROLLBACK')).catch(() => {});
       throw error;
     } finally {
       const held = this.editLocks.get(client);
