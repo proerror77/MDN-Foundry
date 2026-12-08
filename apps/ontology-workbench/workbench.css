@@ -4379,3 +4379,298 @@ dialog.modal-wide {
     z-index: 30;
   }
 }
+
+
+/* Isolated Machinery Zero-SVG Canvas Process Graph */
+.machinery-canvas-shell {
+  margin-top: 12px;
+}
+
+.machinery-canvas-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 368px);
+  gap: 14px;
+  align-items: start;
+}
+
+.machinery-canvas-surface {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.machinery-canvas-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.machinery-canvas-summary,
+.machinery-canvas-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.machinery-canvas-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.machinery-canvas-pill.accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.machinery-canvas-pill.ok {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.machinery-canvas-pill.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.machinery-canvas-host {
+  position: relative;
+  width: 100%;
+  height: clamp(520px, calc(100vh - 270px), 660px);
+  background: #f8fafc;
+}
+
+.machinery-canvas-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.machinery-canvas-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.machinery-canvas-swatch.line {
+  display: inline-block;
+  width: 20px;
+  height: 0;
+  border-top-width: 2.5px;
+  border-top-style: solid;
+}
+
+.machinery-canvas-swatch.line.conforming {
+  border-top-color: #0f766e;
+}
+
+.machinery-canvas-swatch.line.deviation {
+  border-top-color: #dc2626;
+  border-top-style: dashed;
+}
+
+.machinery-canvas-swatch.line.expected-only {
+  border-top-color: #94a3b8;
+  border-top-style: dashed;
+}
+
+.machinery-canvas-swatch.bar {
+  display: inline-block;
+  width: 6px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.machinery-canvas-swatch.bar.breach {
+  background: #dc2626;
+}
+
+.machinery-canvas-swatch.bar.terminal {
+  background: #15803d;
+}
+
+.machinery-canvas-inspector {
+  padding: 14px 16px;
+  max-height: clamp(520px, calc(100vh - 240px), 710px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.machinery-canvas-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.machinery-canvas-inspector-head h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.machinery-canvas-inspector-head small {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.machinery-canvas-kv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.machinery-canvas-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.machinery-canvas-kv.full {
+  grid-column: 1 / -1;
+}
+
+.machinery-canvas-kv span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.machinery-canvas-kv strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.machinery-canvas-kv strong.tone-danger {
+  color: var(--danger-text);
+}
+
+.machinery-canvas-kv strong.tone-ok {
+  color: var(--success-text);
+}
+
+.machinery-canvas-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.machinery-canvas-group p {
+  margin: 0;
+}
+
+.machinery-canvas-group-title {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+
+.machinery-canvas-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.machinery-canvas-chip-list button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.machinery-canvas-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.machinery-canvas-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.machinery-canvas-list-item strong {
+  display: block;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.machinery-canvas-list-item small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.machinery-canvas-list-item button {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.machinery-canvas-inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+tbody tr.machinery-canvas-row-match {
+  background: var(--surface-selected);
+}
+
+tbody tr.machinery-canvas-row-match td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+@media (max-width: 1180px) {
+  .machinery-canvas-layout {
+    grid-template-columns: 1fr;
+  }
+  .machinery-canvas-inspector {
+    max-height: none;
+  }
+}

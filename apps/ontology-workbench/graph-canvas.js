@@ -23,6 +23,7 @@ const CARD_MAX_W = 244;
 const CARD_MAX_W_METRIC = 276;
 const CARD_H_FULL = 56;
 const CARD_H_METRIC = 76;
+const CARD_H_RICH = 72;
 const CARD_H_COMPACT = 42;
 const CARD_RADIUS = 8;
 
@@ -117,6 +118,38 @@ function quadTangent(p0, c, p2, t) {
     x: 2 * mt * (c.x - p0.x) + 2 * t * (p2.x - c.x),
     y: 2 * mt * (c.y - p0.y) + 2 * t * (p2.y - c.y),
   };
+}
+
+function segmentIntersectsRect(ax, ay, bx, by, rx, ry, rw, rh) {
+  const minX = rx - rw / 2;
+  const maxX = rx + rw / 2;
+  const minY = ry - rh / 2;
+  const maxY = ry + rh / 2;
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const checks = [
+    [-dx, ax - minX],
+    [dx, maxX - ax],
+    [-dy, ay - minY],
+    [dy, maxY - ay],
+  ];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-6) {
+      if (q < 0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1;
 }
 
 function distToSegmentSq(px, py, ax, ay, bx, by) {
@@ -270,6 +303,11 @@ export function createGraphCanvas(container, options = {}) {
       ctx.font = `500 10.5px ${FONT_MONO}`;
       subW = ctx.measureText(node.sublabel).width;
     }
+    let footerW = 0;
+    if (node.footer) {
+      ctx.font = `600 10.5px ${FONT_SANS}`;
+      footerW = ctx.measureText(node.footer).width;
+    }
     let badgeW = 0;
     if (node.badge) {
       ctx.font = `600 10px ${FONT_SANS}`;
@@ -281,9 +319,19 @@ export function createGraphCanvas(container, options = {}) {
       metricW = ctx.measureText(node.metric).width + 18;
     }
     ctx.restore();
-    const contentW = Math.max(labelW + (badgeW ? badgeW + 10 : 0), subW, metricW) + 28;
-    node.w = clamp(Math.ceil(contentW), CARD_MIN_W, node.metric ? CARD_MAX_W_METRIC : CARD_MAX_W);
-    node.h = node.metric ? CARD_H_METRIC : node.sublabel ? CARD_H_FULL : CARD_H_COMPACT;
+    if (node.compact) {
+      const minW = node.minWidth ?? 78;
+      const maxW = node.maxWidth ?? 140;
+      node.w = clamp(Math.ceil(labelW + (badgeW ? badgeW + 8 : 0) + 24), minW, maxW);
+      node.h = node.sublabel ? 44 : 36;
+      node.badgeW = badgeW;
+      return;
+    }
+    const maxW = node.maxWidth ?? (node.metric ? CARD_MAX_W_METRIC : CARD_MAX_W);
+    const minW = node.minWidth ?? CARD_MIN_W;
+    const contentW = Math.max(labelW + (badgeW ? badgeW + 10 : 0), subW, metricW, footerW) + 28;
+    node.w = clamp(Math.ceil(contentW), minW, maxW);
+    node.h = node.metric ? CARD_H_METRIC : node.footer ? CARD_H_RICH : node.sublabel ? CARD_H_FULL : CARD_H_COMPACT;
     node.badgeW = badgeW;
   }
 
@@ -429,6 +477,118 @@ export function createGraphCanvas(container, options = {}) {
     const targets = new Map();
     const count = state.nodes.length;
     if (!count) return targets;
+
+    if (options.hierarchicalDirection === 'lr') {
+      const layers = new Map();
+      const hasExplicitRanks = state.nodes.some((n) => Number.isFinite(n.rank));
+      if (hasExplicitRanks) {
+        for (const n of state.nodes) {
+          const lvl = Number.isFinite(n.rank) ? n.rank : 0;
+          const arr = layers.get(lvl) ?? [];
+          arr.push(n);
+          layers.set(lvl, arr);
+        }
+      } else {
+        const out = new Map(state.nodes.map((n) => [n.id, []]));
+        const indeg = new Map(state.nodes.map((n) => [n.id, 0]));
+        for (const e of state.edges) {
+          if (!e._valid || e.source === e.target) continue;
+          out.get(e.source)?.push(e.target);
+          indeg.set(e.target, (indeg.get(e.target) ?? 0) + 1);
+        }
+        const roots = state.nodes.filter((n) => n.isRoot || (indeg.get(n.id) ?? 0) === 0);
+        const startNodes = roots.length ? roots : [state.nodes[0]];
+        const dist = new Map(startNodes.map((n) => [n.id, 0]));
+        const q = startNodes.map((n) => n.id);
+        while (q.length) {
+          const cur = q.shift();
+          const d = dist.get(cur);
+          for (const nb of out.get(cur) ?? []) {
+            if (!dist.has(nb)) {
+              dist.set(nb, d + 1);
+              q.push(nb);
+            }
+          }
+        }
+        const maxD = Math.max(0, ...dist.values());
+        for (const n of state.nodes) {
+          const lvl = dist.has(n.id) ? dist.get(n.id) : maxD + 1;
+          const arr = layers.get(lvl) ?? [];
+          arr.push(n);
+          layers.set(lvl, arr);
+        }
+      }
+
+      const sortedCols = [...layers.keys()].sort((a, b) => a - b);
+      const colGap = 152;
+      const rowGap = 76;
+      const colWidths = sortedCols.map((lvl) =>
+        Math.max(...layers.get(lvl).map((n) => n.w), 88),
+      );
+      const totalW =
+        colWidths.reduce((sum, w) => sum + w, 0) + Math.max(0, sortedCols.length - 1) * colGap;
+      let cursorX = -totalW / 2;
+
+      sortedCols.forEach((lvl, cIdx) => {
+        const group = layers.get(lvl).sort((a, b) => {
+          const oA = Number.isFinite(a.order) ? a.order : 0;
+          const oB = Number.isFinite(b.order) ? b.order : 0;
+          if (oA !== oB) return oA - oB;
+          return b.degree - a.degree || String(a.id).localeCompare(String(b.id));
+        });
+        const colW = colWidths[cIdx];
+        const colCenterX = cursorX + colW / 2;
+        const totalH =
+          group.reduce((sum, n) => sum + n.h, 0) + Math.max(0, group.length - 1) * rowGap;
+        let cursorY = -totalH / 2;
+        for (const n of group) {
+          targets.set(n.id, { x: colCenterX, y: cursorY + n.h / 2 });
+          cursorY += n.h + rowGap;
+        }
+        cursorX += colW + colGap;
+      });
+      return targets;
+    }
+
+    const hasExplicitRanks = state.nodes.some((n) => Number.isFinite(n.rank));
+    if (options.hierarchicalDirection === 'tb' && hasExplicitRanks) {
+      const layers = new Map();
+      for (const n of state.nodes) {
+        const lvl = Number.isFinite(n.rank) ? n.rank : 0;
+        const arr = layers.get(lvl) ?? [];
+        arr.push(n);
+        layers.set(lvl, arr);
+      }
+      const sortedRows = [...layers.keys()].sort((a, b) => a - b);
+      const rowGap = 58;
+      const colGap = 56;
+      const rowHeights = sortedRows.map((lvl) =>
+        Math.max(...layers.get(lvl).map((n) => n.h), 36),
+      );
+      const totalH =
+        rowHeights.reduce((sum, h) => sum + h, 0) + Math.max(0, sortedRows.length - 1) * rowGap;
+      let cursorY = -totalH / 2;
+
+      sortedRows.forEach((lvl, rIdx) => {
+        const group = layers.get(lvl).sort((a, b) => {
+          const oA = Number.isFinite(a.order) ? a.order : 0;
+          const oB = Number.isFinite(b.order) ? b.order : 0;
+          if (oA !== oB) return oA - oB;
+          return b.degree - a.degree || String(a.id).localeCompare(String(b.id));
+        });
+        const rowH = rowHeights[rIdx];
+        const rowCenterY = cursorY + rowH / 2;
+        const totalW =
+          group.reduce((sum, n) => sum + n.w, 0) + Math.max(0, group.length - 1) * colGap;
+        let cursorX = -totalW / 2;
+        for (const n of group) {
+          targets.set(n.id, { x: cursorX + n.w / 2, y: rowCenterY });
+          cursorX += n.w + colGap;
+        }
+        cursorY += rowH + rowGap;
+      });
+      return targets;
+    }
 
     const root = state.nodes.find((n) => n.isRoot);
     const layers = new Map();
@@ -938,7 +1098,58 @@ export function createGraphCanvas(container, options = {}) {
       const pairCount = e._pairCount || 1;
       const pairIdx = e._pairIndex || 0;
       const offsetSlot = pairIdx - (pairCount - 1) / 2;
-      const curveOffset = pairCount === 1 ? 0 : offsetSlot * clamp(dist * 0.25, 50, 86);
+      const isMostlyVertical = Math.abs(dy) > Math.abs(dx) * 1.15;
+      const pairSpan = isMostlyVertical ? clamp(dist * 1.15, 148, 220) : clamp(dist * 0.28, 60, 96);
+      let curveOffset = pairCount === 1 ? 0 : offsetSlot * pairSpan;
+
+      if (pairCount === 1) {
+        if (Number.isFinite(e.curveOffset)) {
+          curveOffset = e.curveOffset;
+        } else if (options.avoidNodeOverlap) {
+          const isTB = options.hierarchicalDirection === 'tb';
+          const isBackward = isTB
+            ? src.y > tgt.y + 24
+            : options.hierarchicalDirection === 'lr' && src.x > tgt.x + 24;
+          if (isBackward) {
+            // Quadratic Bezier midpoint reaches 0.5 * curveOffset from chord, so size by card extent
+            const magnitude = isTB
+              ? Math.max(src.w, tgt.w) + 120
+              : clamp(dist * 0.34, 118, 210);
+            if (isTB) {
+              const sideSign = e.curveDirection === 'right' ? 1 : -1;
+              const nxPos = nx >= 0 ? 1 : -1;
+              curveOffset = sideSign * nxPos * magnitude;
+            } else {
+              const dirSign = e.curveDirection === 'up' ? -1 : 1;
+              const nyDown = ny >= 0 ? 1 : -1;
+              curveOffset = dirSign * nyDown * magnitude;
+            }
+          } else {
+            let maxBlockerW = 0;
+            let maxBlockerH = 0;
+            for (const other of state.nodes) {
+              if (other.id === src.id || other.id === tgt.id) continue;
+              if (segmentIntersectsRect(src.x, src.y, tgt.x, tgt.y, other.x, other.y, other.w + 22, other.h + 22)) {
+                maxBlockerW = Math.max(maxBlockerW, other.w);
+                maxBlockerH = Math.max(maxBlockerH, other.h);
+              }
+            }
+            if (maxBlockerW > 0) {
+              if (isTB) {
+                const magnitude = maxBlockerW + 148;
+                const sideSign = e.curveDirection === 'left' ? -1 : 1;
+                const nxPos = nx >= 0 ? 1 : -1;
+                curveOffset = sideSign * nxPos * magnitude;
+              } else {
+                const magnitude = Math.max(maxBlockerH + 108, clamp(dist * 0.36, 136, 224));
+                const dirSign = e.curveDirection === 'down' ? 1 : -1;
+                const nyDown = ny >= 0 ? 1 : -1;
+                curveOffset = dirSign * nyDown * magnitude;
+              }
+            }
+          }
+        }
+      }
 
       const midBaseX = (src.x + tgt.x) / 2;
       const midBaseY = (src.y + tgt.y) / 2;
@@ -947,7 +1158,7 @@ export function createGraphCanvas(container, options = {}) {
       // Clip endpoints cleanly to rounded card perimeters using control point tangent direction
       const p0 = intersectBox(src.x, src.y, src.w / 2, src.h / 2, c.x, c.y, 2);
       const p2 = intersectBox(tgt.x, tgt.y, tgt.w / 2, tgt.h / 2, c.x, c.y, 4);
-      const labelT = pairCount >= 3 ? 0.5 + (pairIdx % 2 === 0 ? -0.09 : 0.09) : 0.5;
+      const labelT = pairCount >= 2 ? 0.5 + (pairIdx % 2 === 0 ? -0.06 : 0.06) : 0.5;
       const mid = quadPoint(p0, c, p2, labelT);
       const tan = quadTangent(p0, c, p2, 0.96);
 
@@ -993,7 +1204,7 @@ export function createGraphCanvas(container, options = {}) {
   function shouldDrawEdgeLabel(edge, isFocused, zoom) {
     if (!edge.label && !edge.badge) return false;
     if (isFocused) return true;
-    if (state.showEdgeLabels === 'always') return zoom >= 0.5;
+    if (state.showEdgeLabels === 'always') return zoom >= 0.42;
     if (state.showEdgeLabels === 'focus') return false;
     // 'auto': show all labels on smaller graphs or when zoomed in close, otherwise spotlight reveals them
     const totalEdges = state.edgeGeoms.length;
@@ -1010,6 +1221,11 @@ export function createGraphCanvas(container, options = {}) {
     const isIncident =
       focus?.kind === 'node' && (e.source === focus.nodeId || e.target === focus.nodeId);
     const highlighted = isSelected || isHovered || isIncident;
+    const baseStroke = e.strokeColor || e.accent || '#94a3b8';
+    const hiStroke = e.highlightColor || '#0f6258';
+    const incidentStroke = e.strokeColor || e.accent || '#187569';
+    const baseWidth = Number.isFinite(e.width) ? e.width : e.accent ? 1.65 : 1.35;
+    const dashPattern = Array.isArray(e.dash) && e.dash.length ? e.dash : e.dashed ? [6, 4] : null;
 
     ctx.save();
     ctx.globalAlpha = opacity;
@@ -1030,18 +1246,21 @@ export function createGraphCanvas(container, options = {}) {
       ctx.moveTo(geom.p0.x, geom.p0.y);
       ctx.quadraticCurveTo(geom.c.x, geom.c.y, geom.p2.x, geom.p2.y);
     }
-    const baseStroke = e.accent || '#94a3b8';
-    ctx.strokeStyle = isSelected || isHovered ? '#0f6258' : isIncident ? (e.accent || '#187569') : baseStroke;
-    ctx.lineWidth = (isSelected || isHovered ? 2.4 : isIncident ? 2.0 : e.accent ? 1.65 : 1.35) / Math.max(0.7, Math.min(1.2, zoom));
-    if (e.dashed) ctx.setLineDash([6, 4]);
+    if (dashPattern) {
+      ctx.setLineDash(dashPattern);
+    }
+    ctx.strokeStyle = isSelected || isHovered ? hiStroke : isIncident ? incidentStroke : baseStroke;
+    ctx.lineWidth =
+      (isSelected || isHovered ? Math.max(2.4, baseWidth + 0.9) : isIncident ? Math.max(2.0, baseWidth + 0.45) : baseWidth) /
+      Math.max(0.7, Math.min(1.2, zoom));
     ctx.lineCap = 'round';
     ctx.stroke();
-    if (e.dashed) ctx.setLineDash([]);
+    if (dashPattern) ctx.setLineDash([]);
 
     // Directional arrowhead
     if (e.directed !== false) {
-      const headLen = highlighted ? 9.5 : 8;
-      const headHalfW = highlighted ? 4.3 : 3.6;
+      const headLen = highlighted ? 9.5 : Math.max(8, 7 + baseWidth * 0.5);
+      const headHalfW = highlighted ? 4.3 : Math.max(3.6, 3 + baseWidth * 0.28);
       const ang = geom.arrowAngle;
       ctx.beginPath();
       ctx.moveTo(geom.p2.x, geom.p2.y);
@@ -1054,7 +1273,7 @@ export function createGraphCanvas(container, options = {}) {
         geom.p2.y - headLen * Math.sin(ang) + headHalfW * Math.cos(ang),
       );
       ctx.closePath();
-      ctx.fillStyle = isSelected || isHovered ? '#0f6258' : isIncident ? (e.accent || '#187569') : (e.accent || '#64748b');
+      ctx.fillStyle = isSelected || isHovered ? hiStroke : isIncident ? incidentStroke : (e.arrowColor || e.strokeColor || e.accent || '#64748b');
       ctx.fill();
     }
 
@@ -1066,7 +1285,7 @@ export function createGraphCanvas(container, options = {}) {
       const fullText = badgeText ? (labelText ? `${labelText} · ${badgeText}` : badgeText) : labelText;
       if (fullText) {
         ctx.font = `${highlighted ? 600 : 500} 10.5px ${FONT_SANS}`;
-        const display = truncateText(ctx, fullText, 148);
+        const display = truncateText(ctx, fullText, 168);
         const textW = ctx.measureText(display).width;
         const padX = 7;
         const pillW = textW + padX * 2;
@@ -1077,13 +1296,23 @@ export function createGraphCanvas(container, options = {}) {
         geom.pill = { x: px, y: py, w: pillW, h: pillH };
 
         roundedRectPath(ctx, px, py, pillW, pillH, 10);
-        ctx.fillStyle = isSelected || isHovered ? '#e6f3f0' : 'rgba(255, 255, 255, 0.94)';
+        ctx.fillStyle = isSelected || isHovered
+          ? (e.pillBg || '#e6f3f0')
+          : (e.pillBg || 'rgba(255, 255, 255, 0.94)');
         ctx.fill();
-        ctx.strokeStyle = isSelected || isHovered ? '#0f6258' : isIncident ? '#9fd0c8' : '#dce3ea';
-        ctx.lineWidth = isSelected || isHovered ? 1.4 : 1;
+        ctx.strokeStyle = isSelected || isHovered
+          ? hiStroke
+          : isIncident
+            ? (e.pillBorder || '#9fd0c8')
+            : (e.pillBorder || '#dce3ea');
+        ctx.lineWidth = isSelected || isHovered ? 1.5 : 1;
         ctx.stroke();
 
-        ctx.fillStyle = isSelected || isHovered ? '#0a4d45' : isIncident ? '#0f172a' : '#475569';
+        ctx.fillStyle = isSelected || isHovered
+          ? (e.pillColor || '#0a4d45')
+          : isIncident
+            ? (e.pillColor || '#0f172a')
+            : (e.pillColor || '#475569');
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(display, geom.mid.x, geom.mid.y + 0.5);
@@ -1123,7 +1352,7 @@ export function createGraphCanvas(container, options = {}) {
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = isSelected || isHovered ? 5 : 2;
     roundedRectPath(ctx, x, y, n.w, n.h, CARD_RADIUS);
-    ctx.fillStyle = n.status === 'deprecated' ? '#f8fafc' : '#ffffff';
+    ctx.fillStyle = n.fill || (n.status === 'deprecated' ? '#f8fafc' : '#ffffff');
     ctx.fill();
     ctx.restore();
 
@@ -1142,15 +1371,17 @@ export function createGraphCanvas(container, options = {}) {
     // Card border
     roundedRectPath(ctx, x, y, n.w, n.h, CARD_RADIUS);
     ctx.strokeStyle = isSelected
-      ? '#0f6258'
+      ? (n.selectedBorderColor || '#0f6258')
       : isHovered
-        ? '#0f6258'
+        ? (n.selectedBorderColor || '#0f6258')
         : isSearchMatch
           ? '#1d5fa7'
-          : n.isRoot
-            ? '#0f6258'
-            : '#d4dde7';
-    ctx.lineWidth = isSelected || isHovered || isSearchMatch ? 1.8 : n.isRoot ? 1.5 : 1;
+          : n.borderColor
+            ? n.borderColor
+            : n.isRoot
+              ? '#0f6258'
+              : '#d4dde7';
+    ctx.lineWidth = isSelected || isHovered || isSearchMatch ? 1.8 : n.borderColor || n.isRoot ? 1.4 : 1;
     ctx.stroke();
 
     // Pin indicator dot (top-left inside accent area if pinned by drag)
@@ -1162,9 +1393,10 @@ export function createGraphCanvas(container, options = {}) {
     }
 
     // Zoom-adaptive LOD typography
-    const showBadge = Boolean(n.badge) && zoom >= 0.42;
-    const showSub = Boolean(n.sublabel) && zoom >= 0.44;
+    const showBadge = Boolean(n.badge) && zoom >= 0.4;
+    const showSub = Boolean(n.sublabel) && zoom >= 0.42;
     const showMetric = Boolean(n.metric) && zoom >= 0.42;
+    const showFooter = Boolean(n.footer) && zoom >= 0.42;
     const innerLeft = x + 13;
     const innerRight = x + n.w - 11;
 
@@ -1172,19 +1404,19 @@ export function createGraphCanvas(container, options = {}) {
     let badgeReserved = 0;
     if (showBadge) {
       ctx.font = `600 10px ${FONT_SANS}`;
-      const badgeText = truncateText(ctx, n.badge, 84);
+      const badgeText = truncateText(ctx, n.badge, 92);
       const bw = ctx.measureText(badgeText).width + 12;
       const bh = 18;
       const bx = innerRight - bw;
-      const by = showSub || showMetric ? y + 9 : y + (n.h - bh) / 2;
+      const by = showSub || showMetric || showFooter ? y + 9 : y + (n.h - bh) / 2;
       const badgeStyle = TONE_STYLES[n.badgeTone] || (isSelected ? TONE_STYLES.accent : TONE_STYLES.neutral);
       roundedRectPath(ctx, bx, by, bw, bh, 9);
-      ctx.fillStyle = badgeStyle.bg;
+      ctx.fillStyle = n.badgeBg || badgeStyle.bg;
       ctx.fill();
-      ctx.strokeStyle = badgeStyle.border;
+      ctx.strokeStyle = n.badgeBorder || badgeStyle.border;
       ctx.lineWidth = 0.85;
       ctx.stroke();
-      ctx.fillStyle = badgeStyle.text;
+      ctx.fillStyle = n.badgeColor || badgeStyle.text;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(badgeText, bx + bw / 2, by + bh / 2 + 0.5);
@@ -1198,7 +1430,7 @@ export function createGraphCanvas(container, options = {}) {
     ctx.fillStyle = n.status === 'deprecated' ? '#64748b' : '#0f172a';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const primaryY = showSub || showMetric ? y + 19 : y + n.h / 2 + 0.5;
+    const primaryY = showSub || showMetric || showFooter ? y + 19 : y + n.h / 2 + 0.5;
     ctx.fillText(truncateText(ctx, n.label || n.id, maxLabelW), innerLeft, primaryY);
 
     // Secondary muted monospace API name / subtitle
@@ -1226,6 +1458,14 @@ export function createGraphCanvas(container, options = {}) {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(truncateText(ctx, n.metric, mw - 12), innerLeft + 6, my + mh / 2 + 0.5);
+    }
+
+    // Optional tertiary footer line (e.g. SLA breach / metric readout)
+    if (showFooter) {
+      ctx.font = `600 10.5px ${FONT_SANS}`;
+      ctx.fillStyle = n.footerColor || '#0f6258';
+      const maxFooterW = Math.max(24, innerRight - innerLeft);
+      ctx.fillText(truncateText(ctx, n.footer, maxFooterW), innerLeft, y + 57);
     }
 
     // Experimental / deprecated small dot next to accent
@@ -1604,8 +1844,8 @@ export function createGraphCanvas(container, options = {}) {
   function fitToView(animate = true) {
     const b = computeBounds(true);
     if (!b) return;
-    const padX = state.layout === 'dag' ? 36 : 76;
-    const padY = state.layout === 'dag' ? 32 : 68;
+    const padX = state.layout === 'dag' ? 36 : options.compactPadding ? 54 : 76;
+    const padY = state.layout === 'dag' ? 32 : options.compactPadding ? 38 : 68;
     const bw = Math.max(160, b.maxX - b.minX);
     const bh = Math.max(120, b.maxY - b.minY);
     const availW = Math.max(160, state.width - padX * 2);
@@ -1861,3 +2101,5 @@ export function createGraphCanvas(container, options = {}) {
   }
   return api;
 }
+
+export { createGraphCanvas as createCanvasGraph };

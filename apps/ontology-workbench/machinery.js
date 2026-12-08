@@ -1,75 +1,862 @@
+import { createCanvasGraph } from './graph-canvas.js';
 import { renderInterestList, showObjectInterests } from './observation-interests.js';
 
 const duration = value => value == null ? '—' : new Intl.NumberFormat('zh-CN', {
   maximumFractionDigits: 1, style: 'unit', unit: value < 60000 ? 'second' : value < 3600000 ? 'minute' : 'hour',
 }).format(value / (value < 60000 ? 1000 : value < 3600000 ? 60000 : 3600000));
 
+function formatSlaSeconds(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return null;
+  if (seconds >= 172800) {
+    const days = seconds / 86400;
+    return (Number.isInteger(days) ? days : Number(days.toFixed(1))) + 'd';
+  }
+  if (seconds >= 3600) {
+    const hours = seconds / 3600;
+    return (Number.isInteger(hours) ? hours : Number(hours.toFixed(1))) + 'h';
+  }
+  if (seconds >= 60) {
+    const mins = seconds / 60;
+    return (Number.isInteger(mins) ? mins : Number(mins.toFixed(1))) + 'm';
+  }
+  return seconds + 's';
+}
+
 const status = { conforming: '符合', deviation: '偏离', unknown: '证据不足' };
 const localTime = iso => new Date(iso).toLocaleString('zh-CN');
 const edgeText = edge => (edge.from ?? '开始') + ' → ' + (edge.to ?? '结束');
+const edgeIdOf = edge => (edge.from ?? '__start__') + '->' + (edge.to ?? '__end__');
 
 const views = [
   ['count', 'historical', '曾经计数'], ['count', 'current', '当前计数'],
   ['duration', 'historical', '历史停留'], ['duration', 'current', '当前停留'],
 ];
 
+const availability = { ready: '可提交', needs_input: '需补参数', needs_check: '待检查', blocked: '条件阻塞' };
+
 /** A node's or an edge's number in the selected view, or its count when no view is selected. */
 const viewValue = (kind, value) => value == null ? '—' : kind === 'duration' ? duration(value) : String(value);
-const metricValue = (metric, value) => value == null ? '—'
-  : new Intl.NumberFormat('zh-CN', { maximumFractionDigits: metric.decimals ?? 2 }).format(value) + (metric.unit ? ' ' + metric.unit : '');
+const metricValue = (metric, value) => {
+  if (value == null) return '—';
+  const formatted = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: metric.decimals ?? 2 }).format(value);
+  if (!metric.unit) return formatted;
+  if (metric.unit === '$' || metric.unit === '¥' || metric.unit === '€') return metric.unit + formatted;
+  return formatted + ' ' + metric.unit;
+};
 
-function processGraph(result, element, button, selectState) {
-  const states = result.states;
-  if (!states.length) return null;
-  const view = result.view, metrics = result.metrics ?? {};
+function compactMetric(metric, value) {
+  if (!metric || value == null) return null;
+  const abs = Math.abs(value);
+  let formatted;
+  if (abs >= 1_000_000) formatted = Number((value / 1_000_000).toFixed(1)) + 'M';
+  else if (abs >= 10_000) formatted = Number((value / 1_000).toFixed(abs >= 100_000 ? 0 : 1)) + 'k';
+  else formatted = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: metric.decimals ?? 2 }).format(value);
+  if (!metric.unit) return formatted;
+  if (metric.unit === '$' || metric.unit === '¥' || metric.unit === '€') return metric.unit + formatted;
+  return formatted + ' ' + metric.unit;
+}
+
+function transitionKind(edge) {
+  if (edge.expected === false) return 'deviation';
+  if (edge.expected === true && !edge.count) return 'expectedOnly';
+  if (edge.expected === true) return 'conforming';
+  return 'unmodeled';
+}
+
+function transitionKindLabel(kind) {
+  if (kind === 'conforming') return '符合预期';
+  if (kind === 'deviation') return '偏离 / 未定义';
+  if (kind === 'expectedOnly') return '未触发参考边';
+  return '已观察转换';
+}
+
+function computeStateRanks(states, transitions) {
+  const names = states.map(row => row.name);
+  const nameSet = new Set(names);
+  const terminalSet = new Set(states.filter(row => row.terminal).map(row => row.name));
+
+  const primaryEdges = transitions.filter(edge => edge.expected === true);
+  const rankingEdges = primaryEdges.length ? primaryEdges : transitions.filter(edge => edge.expected !== false);
+  const fallbackEdges = transitions;
+
+  const buildAdj = edgeList => {
+    const out = new Map(names.map(name => [name, []]));
+    const indeg = new Map(names.map(name => [name, 0]));
+    const starts = new Set();
+    for (const edge of edgeList) {
+      if (edge.from === null && edge.to && nameSet.has(edge.to)) {
+        starts.add(edge.to);
+        continue;
+      }
+      if (edge.from && edge.to && edge.from !== edge.to && nameSet.has(edge.from) && nameSet.has(edge.to)) {
+        if (!out.get(edge.from).includes(edge.to)) {
+          out.get(edge.from).push(edge.to);
+          indeg.set(edge.to, (indeg.get(edge.to) ?? 0) + 1);
+        }
+      }
+    }
+    return { out, indeg, starts };
+  };
+
+  const primary = buildAdj(rankingEdges);
+  for (const name of names) {
+    if ((primary.indeg.get(name) ?? 0) === 0 && !terminalSet.has(name)) primary.starts.add(name);
+  }
+  if (!primary.starts.size && names.length) primary.starts.add(names[0]);
+
+  // Longest-path DAG ranking on primary expected flow (cycle-safe via bounded relaxation)
+  const ranks = new Map();
+  for (const s of primary.starts) ranks.set(s, 1);
+  const maxPasses = Math.max(1, names.length);
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let changed = false;
+    for (const [from, targets] of primary.out) {
+      const fromRank = ranks.get(from);
+      if (fromRank === undefined) continue;
+      for (const to of targets) {
+        const nextRank = fromRank + 1;
+        if (nextRank <= names.length && (ranks.get(to) ?? 0) < nextRank) {
+          ranks.set(to, nextRank);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Fallback BFS for any state only reachable via deviation/unmodeled edges
+  const fallback = buildAdj(fallbackEdges);
+  const q = [...ranks.keys()];
+  while (q.length) {
+    const cur = q.shift();
+    const curRank = ranks.get(cur);
+    for (const next of fallback.out.get(cur) ?? []) {
+      if (!ranks.has(next)) {
+        ranks.set(next, curRank + 1);
+        q.push(next);
+      }
+    }
+  }
+
+  let maxNonTerminal = 1;
+  for (const name of names) {
+    if (!ranks.has(name)) ranks.set(name, maxNonTerminal + 1);
+    if (!terminalSet.has(name)) maxNonTerminal = Math.max(maxNonTerminal, ranks.get(name));
+  }
+  for (const term of terminalSet) {
+    ranks.set(term, Math.max(ranks.get(term) ?? 1, maxNonTerminal + 1));
+  }
+  return ranks;
+}
+
+function buildProcessGraphData(result, showUnusedRef) {
+  const view = result.view;
+  const metrics = result.metrics ?? {};
   const nodeView = new Map((view?.nodes ?? []).map(node => [node.state, node]));
   const edgeView = new Map((view?.edges ?? []).map(edge => [edgeText(edge), edge.value]));
   const nodeMetric = new Map((metrics.node?.values ?? []).map(row => [row.state, row]));
   const edgeMetric = new Map((metrics.edge?.values ?? []).map(row => [edgeText(row), row]));
-  const width = 720, step = 36;
-  const height = Math.max(90, states.length * step + 28);
-  const svg = (type, attributes, text) => {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', type);
-    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
-    if (text) node.textContent = text;
-    return node;
-  };
-  const graph = svg('svg', { viewBox: '0 0 ' + width + ' ' + height,
-    class: 'machinery-graph', role: 'img', 'aria-label': '实际与预期流程图' });
-  const y = index => 28 + index * step;
-  const positions = new Map(states.map((row, index) => [row.name, y(index)]));
-  result.transitions.forEach((edge, i) => {
-    const start = edge.from === null ? 10 : positions.get(edge.from);
-    const end = edge.to === null ? height - 5 : positions.get(edge.to);
-    if (start === undefined || end === undefined) return;
-    const x = 224 + (i % 12) * 34;
-    // Edge thickness is the flow: the view's value for the edge, or its transitions without a view (Sankey).
-    const flow = view ? edgeView.get(edgeText(edge)) ?? 0 : edge.count;
-    const kind = edge.expected === false ? 'unexpected' : edge.count ? 'observed' : 'expected';
-    const curve = svg('path', {
-      d: 'M 199 ' + start + ' C ' + x + ' ' + start + ', ' + x + ' ' + end + ', 205 ' + end,
-      class: kind, 'stroke-width': 1 + Math.min(8, Math.log2(1 + flow)),
+
+  const visibleTransitions = result.transitions.filter(edge => {
+    const kind = transitionKind(edge);
+    if (kind === 'expectedOnly' && !showUnusedRef) return false;
+    return true;
+  });
+
+  const ranks = computeStateRanks(result.states, result.transitions);
+  const maxRank = Math.max(1, ...ranks.values());
+  const hasStart = visibleTransitions.some(edge => edge.from === null);
+  const hasEnd = visibleTransitions.some(edge => edge.to === null);
+
+  const nodes = [];
+  if (hasStart) {
+    nodes.push({
+      id: '__start__',
+      label: '开始',
+      rank: 0,
+      order: 0,
+      isRoot: true,
+      compact: true,
+      minWidth: 78,
+      maxWidth: 96,
+      accent: '#0f6258',
+      fill: '#ecfdf5',
+      borderColor: '#9fd0c8',
+      data: { kind: 'sentinel', role: 'start' },
+      tooltip: { title: '流程起点', lines: ['实例进入初始状态的入口节点'] },
     });
+  }
+
+  result.states.forEach((row, index) => {
+    const shown = nodeView.get(row.name);
+    const metric = nodeMetric.get(row.name);
+    const tone = metric?.color ?? shown?.color;
+    const hasBreach = row.breaches > 0;
+    const sla = formatSlaSeconds(row.dwellSeconds);
+    const metricCompact = metric && metric.value != null ? compactMetric(metrics.node, metric.value) : null;
+
+    let accent = row.current > 0 ? '#0f6258' : '#64748b';
+    let fill = '#ffffff';
+    let borderColor = row.current > 0 ? '#9fd0c8' : '#cbd5e1';
+    let selectedBorderColor = '#0f6258';
+    let badgeBg = row.current > 0 ? '#e6f3f0' : '#f1f5f9';
+    let badgeBorder = row.current > 0 ? '#9fd0c8' : '#dde4ec';
+    let badgeColor = row.current > 0 ? '#0f6258' : '#475569';
+    let footerColor = '#0f6258';
+
+    if (hasBreach || tone === 'red') {
+      accent = '#dc2626';
+      fill = '#fef2f2';
+      borderColor = '#f87171';
+      selectedBorderColor = '#b91c1c';
+      badgeBg = '#fee2e2';
+      badgeBorder = '#fca5a5';
+      badgeColor = '#991b1b';
+      footerColor = '#b91c1c';
+    } else if (tone === 'amber') {
+      accent = '#d97706';
+      fill = '#fffbeb';
+      borderColor = '#f59e0b';
+      selectedBorderColor = '#b45309';
+      badgeBg = '#fef3c7';
+      badgeBorder = '#fcd34d';
+      badgeColor = '#92400e';
+      footerColor = '#b45309';
+    } else if (row.terminal || tone === 'green') {
+      accent = '#15803d';
+      fill = '#f0fdf4';
+      borderColor = '#86efac';
+      selectedBorderColor = '#15803d';
+      badgeBg = '#dcfce7';
+      badgeBorder = '#86efac';
+      badgeColor = '#166534';
+      footerColor = '#166534';
+    }
+
+    const badge = row.terminal
+      ? (row.current > 0 ? '终态 · ' + row.current : '终态')
+      : '进行中 ' + row.current;
+
+    const subParts = [
+      '曾到 ' + row.ever,
+      sla ? 'SLA ' + sla : null,
+      view ? viewValue(view.kind, shown?.value) : (row.historical.p50Ms != null ? 'P50 ' + duration(row.historical.p50Ms) : null),
+    ].filter(Boolean);
+
+    const footerParts = [
+      hasBreach ? 'SLA 超标 ' + row.breaches + ' 次' : null,
+      metricCompact ? ((metrics.node.label ? metrics.node.label + ' ' : '') + metricCompact) : null,
+      !hasBreach && !metricCompact && row.currentDuration.maxMs != null ? '当前最长 ' + duration(row.currentDuration.maxMs) : null,
+    ].filter(Boolean);
+
+    const tooltipLines = [
+      '当前处于: ' + row.current + ' · 曾经到达: ' + row.ever + (row.terminal ? '（终态）' : ''),
+      '历史 P50: ' + duration(row.historical.p50Ms) + ' · 历史 P95: ' + duration(row.historical.p95Ms),
+      row.currentDuration.maxMs != null ? '当前最长停留: ' + duration(row.currentDuration.maxMs) : null,
+      sla ? 'SLA 停留阈值: ' + sla + (hasBreach ? '（超标 ' + row.breaches + ' 次）' : '（未超标）') : null,
+      metric && metric.value != null
+        ? metrics.node.label + ': ' + metricValue(metrics.node, metric.value) + '（' + metric.cases + ' 个一致实例）'
+        : null,
+    ].filter(Boolean);
+
+    nodes.push({
+      id: row.name,
+      label: row.name,
+      sublabel: subParts.join(' · '),
+      footer: footerParts.length ? footerParts.join(' · ') : undefined,
+      footerColor,
+      badge,
+      badgeBg,
+      badgeBorder,
+      badgeColor,
+      accent,
+      fill,
+      borderColor,
+      selectedBorderColor,
+      maxWidth: 268,
+      minWidth: 172,
+      rank: ranks.get(row.name) ?? 1,
+      order: index,
+      isRoot: !hasStart && (ranks.get(row.name) === 1),
+      data: { kind: 'state', row, shown, metric },
+      tooltip: {
+        title: row.name,
+        subtitle: row.terminal ? '终态状态' : hasBreach ? 'SLA 停留超标告警' : '流程状态',
+        lines: tooltipLines,
+      },
+    });
+  });
+
+  if (hasEnd) {
+    nodes.push({
+      id: '__end__',
+      label: '结束',
+      rank: maxRank + 1,
+      order: 0,
+      compact: true,
+      minWidth: 78,
+      maxWidth: 96,
+      accent: '#475569',
+      fill: '#f1f5f9',
+      borderColor: '#cbd5e1',
+      data: { kind: 'sentinel', role: 'end' },
+      tooltip: { title: '流程终点', lines: ['实例退出追踪或归档的终点节点'] },
+    });
+  }
+
+  const edges = visibleTransitions.map(edge => {
+    const kind = transitionKind(edge);
+    const flow = view ? (edgeView.get(edgeText(edge)) ?? 0) : edge.count;
     const metric = edgeMetric.get(edgeText(edge));
-    curve.append(svg('title', {}, edgeText(edge) + ' · ' + edge.count + ' 次'
-      + (view ? ' · ' + viewValue('count', flow) + ' 个流程' : '')
-      + (metric ? ' · ' + metrics.edge.label + ' ' + metricValue(metrics.edge, metric.value) : '')));
-    graph.append(curve, svg('path', { d: 'M 205 ' + (end - 3) + ' L 199 ' + end + ' L 205 ' + (end + 3), class: kind }));
+    const metricCompact = metric && metric.value != null ? compactMetric(metrics.edge, metric.value) : null;
+    const observedActionNames = Object.keys(edge.observedActions ?? {});
+    const actionLabel = edge.action || observedActionNames[0] || '';
+    const countText = kind === 'expectedOnly' ? '未触发' : edge.count + ' 次';
+
+    let strokeColor = '#0f766e';
+    let highlightColor = '#0a4d45';
+    let arrowColor = '#0f766e';
+    let dash = null;
+    let pillBg = 'rgba(230, 247, 244, 0.96)';
+    let pillBorder = '#7cc4b8';
+    let pillColor = '#0a4d45';
+
+    if (kind === 'deviation') {
+      strokeColor = '#dc2626';
+      highlightColor = '#991b1b';
+      arrowColor = '#dc2626';
+      dash = [7, 4];
+      pillBg = 'rgba(254, 242, 242, 0.96)';
+      pillBorder = '#f87171';
+      pillColor = '#991b1b';
+    } else if (kind === 'expectedOnly') {
+      strokeColor = '#94a3b8';
+      highlightColor = '#475569';
+      arrowColor = '#94a3b8';
+      dash = [4, 4];
+      pillBg = 'rgba(248, 250, 252, 0.94)';
+      pillBorder = '#cbd5e1';
+      pillColor = '#64748b';
+    } else if (kind === 'unmodeled') {
+      strokeColor = '#0e7490';
+      highlightColor = '#155e75';
+      arrowColor = '#0e7490';
+      pillBg = 'rgba(240, 249, 255, 0.96)';
+      pillBorder = '#bae6fd';
+      pillColor = '#0c4a6e';
+    }
+
+    const width = kind === 'expectedOnly'
+      ? 1.35
+      : 1.7 + Math.min(4.6, Math.log2(1 + Math.max(0, flow)) * 1.15);
+
+    const label = kind === 'deviation'
+      ? (actionLabel ? '偏离 · ' + actionLabel : '偏离')
+      : (actionLabel || (kind === 'expectedOnly' ? '参考路径' : ''));
+    const badge = [countText, metricCompact].filter(Boolean).join(' · ');
+
+    const tooltipLines = [
+      '类型: ' + transitionKindLabel(kind),
+      '转换次数: ' + edge.count + ' 次 · 涉及实例: ' + edge.cases + ' 个',
+      edge.action ? '绑定操作 (Action): ' + edge.action : null,
+      observedActionNames.length ? '实际观察操作: ' + observedActionNames.join('、') : null,
+      view ? '视图计数: ' + viewValue('count', flow) + ' 个流程' : null,
+      metric && metric.value != null ? metrics.edge.label + ': ' + metricValue(metrics.edge, metric.value) : null,
+    ].filter(Boolean);
+
+    return {
+      id: edgeIdOf(edge),
+      source: edge.from ?? '__start__',
+      target: edge.to ?? '__end__',
+      directed: true,
+      label,
+      badge,
+      width,
+      strokeColor,
+      highlightColor,
+      arrowColor,
+      dash,
+      pillBg,
+      pillBorder,
+      pillColor,
+      curveDirection: kind === 'deviation' ? 'right' : 'left',
+      data: { kind, edge, metric, flow },
+      tooltip: {
+        title: edgeText(edge),
+        subtitle: transitionKindLabel(kind),
+        lines: tooltipLines,
+      },
+    };
   });
-  states.forEach((row, index) => {
-    const shown = nodeView.get(row.name), metric = nodeMetric.get(row.name);
-    // A metric's color reflects its thresholds; otherwise a duration view's color compares the dwell target.
-    const color = metric?.color ?? shown?.color;
-    graph.append(svg('rect', { x: 0, y: y(index) - 13, width: 192, height: 26, rx: 4, ...(color ? { class: 'tone-' + color } : {}) }));
-    const label = row.name.length > 14 ? row.name.slice(0, 14) + '…' : row.name;
-    const parts = [label, view && viewValue(view.kind, shown?.value), metric && metricValue(metrics.node, metric.value)].filter(Boolean);
-    const text = svg('text', { x: 9, y: y(index) + 4 }, parts.join(' · '));
-    text.append(svg('title', {}, row.name + (metric ? ' · ' + metrics.node.label + ' ' + metricValue(metrics.node, metric.value) + ' · ' + metric.cases + ' 个一致流程' : '')));
-    graph.append(text);
+
+  return { nodes, edges };
+}
+
+function processGraph({
+  result,
+  bindings,
+  input,
+  element,
+  button,
+  service,
+  openActions,
+  detail,
+  selectState,
+  selectEdge,
+  onInspectState,
+  onScrollToBreakdown,
+  registerGraph,
+}) {
+  const states = result.states;
+  if (!states.length) return null;
+
+  const view = result.view;
+  const metrics = result.metrics ?? {};
+  const nodeView = new Map((view?.nodes ?? []).map(node => [node.state, node]));
+  const nodeMetric = new Map((metrics.node?.values ?? []).map(row => [row.state, row]));
+  const edgeMetric = new Map((metrics.edge?.values ?? []).map(row => [edgeText(row), row]));
+  const stateByName = new Map(states.map(row => [row.name, row]));
+
+  const observedEdges = result.transitions.filter(edge => edge.count > 0);
+  const unusedRefEdges = result.transitions.filter(edge => transitionKind(edge) === 'expectedOnly');
+  const deviationEdges = result.findings?.observedOnly ?? result.transitions.filter(edge => edge.expected === false);
+  const totalBreaches = states.reduce((sum, row) => sum + (row.breaches || 0), 0);
+
+  let showUnusedRef = observedEdges.length === 0 && unusedRefEdges.length > 0;
+  let currentLayout = 'hierarchical';
+  let inspectToken = 0;
+
+  const canvasHost = element('div', { class: 'machinery-canvas-host' });
+  const inspector = element('aside', {
+    class: 'machinery-canvas-inspector surface',
+    'aria-label': '流程图检视面板',
   });
-  return element('div', { class: 'section' }, graph,
+
+  const graph = createCanvasGraph(canvasHost, {
+    layout: currentLayout,
+    hierarchicalDirection: 'tb',
+    compactPadding: true,
+    avoidNodeOverlap: true,
+    showEdgeLabels: 'always',
+    ariaLabel: '实际与预期流程图',
+    emptyText: '当前窗口暂无可展示的流程状态。',
+    onSelectNode(node) {
+      if (!node || node.data?.kind !== 'state') {
+        onInspectState(null);
+        renderOverview();
+        return;
+      }
+      renderStateInspector(node.id);
+    },
+    onSelectEdge(edge) {
+      onInspectState(null);
+      if (!edge || !edge.data?.edge) {
+        renderOverview();
+        return;
+      }
+      renderEdgeInspector(edge.data.edge);
+    },
+  });
+  registerGraph(graph);
+
+  function syncData(animateFit = false) {
+    const { nodes, edges } = buildProcessGraphData(result, showUnusedRef);
+    graph.setData(nodes, edges, { fit: true, animateFit });
+  }
+
+  function makePill(text, cls = '') {
+    return element('span', { class: 'machinery-canvas-pill' + (cls ? ' ' + cls : '') }, text);
+  }
+
+  function renderOverview() {
+    inspectToken++;
+    const conf = result.conformance ?? { conforming: 0, deviation: 0, unknown: 0 };
+    const bottleneckList = (result.findings?.bottlenecks ?? []).slice(0, 5);
+    const deviationList = deviationEdges.slice(0, 5);
+
+    inspector.replaceChildren(...[
+      element('div', { class: 'machinery-canvas-inspector-head' },
+        element('div', {},
+          element('h4', {}, '流程运行概览'),
+          element('small', {}, '点击画布上的状态节点或转换连线查看详情'),
+        ),
+      ),
+      element('div', { class: 'machinery-canvas-kv-grid' },
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '符合预期'), element('strong', { class: 'tone-ok' }, String(conf.conforming))),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '偏离实例'), element('strong', { class: conf.deviation > 0 ? 'tone-danger' : '' }, String(conf.deviation))),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, 'SLA 超标'), element('strong', { class: totalBreaches > 0 ? 'tone-danger' : '' }, totalBreaches + ' 次')),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '未触发参考边'), element('strong', {}, String(unusedRefEdges.length))),
+      ),
+      bottleneckList.length > 0 && element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' }, '重点瓶颈与 SLA 状态'),
+        element('div', { class: 'machinery-canvas-chip-list' },
+          bottleneckList.map(row => button(
+            row.state + ' · P95 ' + duration(row.completedP95Ms) + (row.breaches > 0 ? ' · 超SLA ' + row.breaches : ''),
+            () => {
+              graph.setSelection({ nodeId: row.state });
+              renderStateInspector(row.state);
+            },
+            row.breaches > 0 ? 'danger' : undefined,
+          )),
+        ),
+      ),
+      deviationList.length > 0 && element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' }, '检测到的偏离转换'),
+        element('div', { class: 'machinery-canvas-chip-list' },
+          deviationList.map(edge => button(
+            edgeText(edge) + ' · ' + edge.count + ' 次',
+            () => {
+              graph.setSelection({ edgeId: edgeIdOf(edge) });
+              renderEdgeInspector(edge);
+            },
+            'danger',
+          )),
+        ),
+      ),
+      element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' }, '状态快速定位'),
+        element('div', { class: 'machinery-canvas-chip-list' },
+          states.map(row => button(
+            row.name + ' (' + row.current + ')',
+            () => {
+              graph.setSelection({ nodeId: row.name });
+              renderStateInspector(row.name);
+            },
+          )),
+        ),
+      ),
+    ].filter(Boolean));
+  }
+
+  function renderStateInspector(stateName) {
+    const token = ++inspectToken;
+    const row = stateByName.get(stateName);
+    if (!row) {
+      renderOverview();
+      return;
+    }
+    onInspectState(stateName);
+
+    const shown = nodeView.get(stateName);
+    const metric = nodeMetric.get(stateName);
+    const sla = formatSlaSeconds(row.dwellSeconds);
+    const incoming = result.transitions.filter(edge => edge.to === stateName);
+    const outgoing = result.transitions.filter(edge => edge.from === stateName);
+    const matchingCases = result.cases.filter(item => item.current === stateName);
+    const visitedCases = matchingCases.length
+      ? matchingCases
+      : result.cases.filter(item => item.states.includes(stateName));
+    const relatedRules = (bindings?.items ?? []).filter(
+      rule => rule.process.to === stateName || rule.process.from === stateName,
+    );
+    const refOutgoing = (result.reference?.transitions ?? []).filter(edge => edge.from === stateName && edge.action);
+
+    const nextActionsHost = element('div', { class: 'machinery-canvas-group' });
+    const renderStaticModelActions = () => {
+      if (!refOutgoing.length) {
+        nextActionsHost.replaceChildren(
+          element('div', { class: 'machinery-canvas-group-title' }, '可用下游操作 (Action)'),
+          element('p', { class: 'subtle' }, '该状态暂无模型绑定的下游 Action。'),
+        );
+        return;
+      }
+      const sampleCase = matchingCases[0] ?? null;
+      nextActionsHost.replaceChildren(
+        element('div', { class: 'machinery-canvas-group-title' }, '可用下游操作 (Action)'),
+        element('div', { class: 'machinery-canvas-list' },
+          refOutgoing.map(edge => element('div', { class: 'machinery-canvas-list-item' },
+            element('div', {},
+              element('strong', {}, edge.action),
+              element('small', {}, '目标状态: ' + (edge.to ?? '结束')),
+            ),
+            sampleCase && button('查看操作', () => openActions(sampleCase.object, [edge.action])),
+          )),
+        ),
+      );
+    };
+
+    renderStaticModelActions();
+    const hasExecutableTransitions = (result.reference?.transitions ?? []).some(edge => edge.execution);
+    if (!input.externalSource && hasExecutableTransitions && matchingCases[0]) {
+      const sampleCase = matchingCases[0];
+      nextActionsHost.replaceChildren(
+        element('div', { class: 'machinery-canvas-group-title' }, '下一步可执行操作 (machinery_next_actions)'),
+        element('p', { class: 'subtle' }, '正在检查实例 ' + sampleCase.object.id + ' 的可用操作…'),
+      );
+      service('machinery_next_actions', { object: sampleCase.object, process: input.type })
+        .then(next => {
+          if (token !== inspectToken) return;
+          if (!next?.items?.length) {
+            renderStaticModelActions();
+            return;
+          }
+          nextActionsHost.replaceChildren(
+            element('div', { class: 'machinery-canvas-group-title' }, '下一步可执行操作 · ' + sampleCase.object.id),
+            element('div', { class: 'machinery-canvas-list' },
+              next.items.map(action => element('div', { class: 'machinery-canvas-list-item' },
+                element('div', {},
+                  element('strong', {}, action.action + ' → ' + action.to),
+                  element('small', {},
+                    (availability[action.status] ?? action.status)
+                    + (action.missing?.length ? ' · 缺少: ' + action.missing.join('、') : ''),
+                  ),
+                ),
+                ['ready', 'needs_input'].includes(action.status)
+                  && button('查看操作', () => openActions(sampleCase.object, [action.action], action.input)),
+              )),
+            ),
+          );
+        })
+        .catch(() => {
+          if (token === inspectToken) renderStaticModelActions();
+        });
+    }
+
+    const healthBadge = row.breaches > 0
+      ? makePill('SLA 超标 ' + row.breaches + ' 次', 'danger')
+      : row.terminal
+        ? makePill('终态', 'ok')
+        : makePill('进行中 ' + row.current, 'accent');
+
+    const renderTransitionChips = (title, list) => element('div', { class: 'machinery-canvas-group' },
+      element('div', { class: 'machinery-canvas-group-title' }, title + ' (' + list.length + ')'),
+      list.length
+        ? element('div', { class: 'machinery-canvas-chip-list' },
+          list.map(edge => {
+            const kind = transitionKind(edge);
+            const actionName = edge.action || Object.keys(edge.observedActions ?? {})[0];
+            const label = edgeText(edge)
+              + (actionName ? ' · ' + actionName : '')
+              + ' (' + (kind === 'expectedOnly' ? '未触发' : edge.count + '次') + ')';
+            return button(label, () => {
+              if (kind === 'expectedOnly' && !showUnusedRef) {
+                showUnusedRef = true;
+                unusedToggleBtn.setAttribute('aria-pressed', 'true');
+                unusedToggleBtn.classList.add('active');
+                syncData(false);
+              }
+              graph.setSelection({ edgeId: edgeIdOf(edge) });
+              renderEdgeInspector(edge);
+            }, kind === 'deviation' ? 'danger' : undefined);
+          }),
+        )
+        : element('p', { class: 'subtle' }, '无'),
+    );
+
+    inspector.replaceChildren(...[
+      element('div', { class: 'machinery-canvas-inspector-head' },
+        element('div', {},
+          element('h4', {}, row.name),
+          element('small', {}, '状态节点详情'),
+        ),
+        healthBadge,
+      ),
+      element('div', { class: 'machinery-canvas-kv-grid' },
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '当前处于'), element('strong', {}, String(row.current))),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '曾经到达'), element('strong', {}, String(row.ever))),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '历史 P50'), element('strong', {}, duration(row.historical.p50Ms))),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '历史 P95'), element('strong', {}, duration(row.historical.p95Ms))),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '当前最长停留'), element('strong', {}, duration(row.currentDuration.maxMs))),
+        element('div', { class: 'machinery-canvas-kv' },
+          element('span', {}, 'SLA 阈值 / 超标'),
+          element('strong', { class: row.breaches > 0 ? 'tone-danger' : '' }, (sla ?? '未配置') + (sla ? ' / ' + row.breaches + ' 次' : '')),
+        ),
+        metric && metric.value != null && element('div', { class: 'machinery-canvas-kv full' },
+          element('span', {}, metrics.node.label + '（' + metric.cases + ' 个一致实例）'),
+          element('strong', {}, metricValue(metrics.node, metric.value)),
+        ),
+        view && element('div', { class: 'machinery-canvas-kv full' },
+          element('span', {}, '当前视图值'),
+          element('strong', {}, viewValue(view.kind, shown?.value)),
+        ),
+      ),
+      renderTransitionChips('入边转换', incoming),
+      renderTransitionChips('出边转换', outgoing),
+      nextActionsHost,
+      relatedRules.length > 0 && element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' }, '已绑定状态规则 (' + relatedRules.length + ')'),
+        element('div', { class: 'machinery-canvas-list' },
+          relatedRules.map(rule => element('div', { class: 'machinery-canvas-list-item' },
+            element('div', {},
+              element('strong', {}, rule.name),
+              element('small', {},
+                (rule.process.dwellSeconds ? '停留 ' + formatSlaSeconds(rule.process.dwellSeconds) + ' 后' : '进入时')
+                + ' · ' + (rule.enabled ? '已启用' : '已停用'),
+              ),
+            ),
+          )),
+        ),
+      ),
+      element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' },
+          (matchingCases.length ? '当前停留实例' : '曾经过该状态的实例') + ' (' + visitedCases.length + ')',
+        ),
+        visitedCases.length
+          ? element('div', { class: 'machinery-canvas-list' },
+            visitedCases.slice(0, 6).map(item => element('div', { class: 'machinery-canvas-list-item' },
+              element('div', {},
+                element('strong', {}, item.object.id),
+                element('small', {}, (status[item.conformance] ?? item.conformance) + ' · ' + item.transitions + ' 次转换'),
+              ),
+              button('查看时间线', () => detail(item)),
+            )),
+          )
+          : element('p', { class: 'subtle' }, '当前页暂无匹配实例。'),
+      ),
+      element('div', { class: 'machinery-canvas-inspector-actions' },
+        button('按该状态筛选分析', () => selectState(stateName), 'primary'),
+        button('定位瓶颈与实例表', () => onScrollToBreakdown(stateName)),
+        button('返回概览', () => {
+          graph.setSelection({});
+          onInspectState(null);
+          renderOverview();
+        }, 'ghost'),
+      ),
+    ].filter(Boolean));
+  }
+
+  function renderEdgeInspector(edge) {
+    inspectToken++;
+    const kind = transitionKind(edge);
+    const metric = edgeMetric.get(edgeText(edge));
+    const observedActions = Object.entries(edge.observedActions ?? {}).map(([k, v]) => k + ' (' + v + ')');
+    const observedSources = Object.entries(edge.observedSources ?? {}).map(([k, v]) => k + ' (' + v + ')');
+    const pillClass = kind === 'deviation' ? 'danger' : kind === 'conforming' ? 'ok' : '';
+
+    inspector.replaceChildren(...[
+      element('div', { class: 'machinery-canvas-inspector-head' },
+        element('div', {},
+          element('h4', {}, edgeText(edge)),
+          element('small', {}, '状态转换详情'),
+        ),
+        makePill(transitionKindLabel(kind), pillClass),
+      ),
+      element('div', { class: 'machinery-canvas-kv-grid' },
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '观察次数'), element('strong', {}, edge.count + ' 次')),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '涉及流程实例'), element('strong', {}, edge.cases + ' 个')),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '作为末次转换'), element('strong', {}, (edge.last ?? 0) + ' 个')),
+        element('div', { class: 'machinery-canvas-kv' }, element('span', {}, '模型绑定操作'), element('strong', {}, edge.action ?? '—')),
+        metric && metric.value != null && element('div', { class: 'machinery-canvas-kv full' },
+          element('span', {}, metrics.edge.label),
+          element('strong', {}, metricValue(metrics.edge, metric.value)),
+        ),
+      ),
+      element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' }, '实际观察操作 (Action)'),
+        element('p', { class: 'subtle' }, observedActions.length ? observedActions.join('、') : '—'),
+      ),
+      element('div', { class: 'machinery-canvas-group' },
+        element('div', { class: 'machinery-canvas-group-title' }, '观察来源 (Source)'),
+        element('p', { class: 'subtle' }, observedSources.length ? observedSources.join('、') : '—'),
+      ),
+      element('div', { class: 'machinery-canvas-inspector-actions' },
+        button('按该转换筛选分析', () => selectEdge(edge), 'primary'),
+        edge.from && button('查看源状态', () => {
+          graph.setSelection({ nodeId: edge.from });
+          renderStateInspector(edge.from);
+        }),
+        edge.to && button('查看目标状态', () => {
+          graph.setSelection({ nodeId: edge.to });
+          renderStateInspector(edge.to);
+        }),
+        button('返回概览', () => {
+          graph.setSelection({});
+          renderOverview();
+        }, 'ghost'),
+      ),
+    ].filter(Boolean));
+  }
+
+  // Toolbar: summary pills + unused reference edge toggle + layout segmented control
+  const unusedLabel = unusedRefEdges.length > 0
+    ? '显示未触发参考边 (' + unusedRefEdges.length + ')'
+    : '显示未触发参考边';
+  const unusedToggleBtn = element('button', {
+    type: 'button',
+    class: 'pill-toggle' + (showUnusedRef ? ' active' : ''),
+    'aria-pressed': String(showUnusedRef),
+    onclick: () => {
+      showUnusedRef = !showUnusedRef;
+      unusedToggleBtn.setAttribute('aria-pressed', String(showUnusedRef));
+      unusedToggleBtn.classList.toggle('active', showUnusedRef);
+      syncData(true);
+    },
+  }, unusedLabel);
+
+  const layoutSpecs = [
+    ['hierarchical', '分层'],
+    ['force', '力导向'],
+    ['radial', '环形'],
+  ];
+  const layoutButtons = layoutSpecs.map(([mode, label]) => {
+    const btn = element('button', {
+      type: 'button',
+      class: 'seg-btn' + (mode === currentLayout ? ' active' : ''),
+      'aria-pressed': String(mode === currentLayout),
+      onclick: () => {
+        currentLayout = mode;
+        for (const [m, b] of layoutButtons) {
+          const active = m === currentLayout;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        }
+        graph.setLayout(mode);
+      },
+    }, label);
+    return [mode, btn];
+  });
+
+  const toolbar = element('div', { class: 'machinery-canvas-toolbar' },
+    element('div', { class: 'machinery-canvas-summary' },
+      element('span', { class: 'graph-toolbar-title' }, '实际与预期流程图'),
+      makePill(states.length + ' 个状态'),
+      makePill(observedEdges.length + ' 条实际转换', 'accent'),
+      deviationEdges.length > 0 && makePill(deviationEdges.length + ' 条偏离', 'danger'),
+      totalBreaches > 0 && makePill('SLA 超标 ' + totalBreaches + ' 次', 'danger'),
+    ),
+    element('div', { class: 'machinery-canvas-actions' },
+      unusedToggleBtn,
+      element('div', { class: 'segmented-control', role: 'group', 'aria-label': '流程图布局切换' },
+        ...layoutButtons.map(([, btn]) => btn),
+      ),
+    ),
+  );
+
+  const legend = element('div', { class: 'machinery-canvas-legend' },
+    element('span', { class: 'machinery-canvas-legend-item' },
+      element('span', { class: 'machinery-canvas-swatch line conforming', 'aria-hidden': 'true' }), '符合预期转换',
+    ),
+    element('span', { class: 'machinery-canvas-legend-item' },
+      element('span', { class: 'machinery-canvas-swatch line deviation', 'aria-hidden': 'true' }), '偏离 / 未定义转换',
+    ),
+    element('span', { class: 'machinery-canvas-legend-item' },
+      element('span', { class: 'machinery-canvas-swatch line expected-only', 'aria-hidden': 'true' }), '未触发参考边',
+    ),
+    element('span', { class: 'machinery-canvas-legend-item' },
+      element('span', { class: 'machinery-canvas-swatch bar breach', 'aria-hidden': 'true' }), 'SLA 超标状态',
+    ),
+    element('span', { class: 'machinery-canvas-legend-item' },
+      element('span', { class: 'machinery-canvas-swatch bar terminal', 'aria-hidden': 'true' }), '终态',
+    ),
+    element('span', { class: 'graph-hint-text' }, '点击节点或连线查看详情 · 滚轮缩放 · 拖拽平移'),
+  );
+
+  const surfaceWrap = element('div', { class: 'machinery-canvas-surface surface' },
+    toolbar,
+    canvasHost,
+    legend,
+  );
+
+  const shell = element('div', { class: 'machinery-canvas-shell section' },
+    element('div', { class: 'machinery-canvas-layout' }, surfaceWrap, inspector),
     element('div', { class: 'toolbar' }, states.map(row =>
-      button(row.name + ' · ' + row.current, () => selectState(row.name)))));
+      button(row.name + ' · ' + row.current, () => selectState(row.name)))),
+  );
+
+  syncData(false);
+  renderOverview();
+
+  return shell;
 }
 
 /** Select several states (now in or ever in) or transitions (ever through or last), as Machinery's outputs do. */
@@ -90,14 +877,21 @@ function selectionPanel(result, element, button, select, choose) {
 export async function renderMachinery(body, ui) {
   const { element, button, field, select, table, modal, jsonInput, service, proposalDialog, inspectTask, openActions, openEvaluation } = ui;
 
+  let activeGraph = null;
+  const setActiveGraph = graph => {
+    if (activeGraph && activeGraph !== graph) activeGraph.destroy();
+    activeGraph = graph;
+  };
+
   async function open() {
     const [processes, reviews, sets] = await Promise.all([
       service('machinery_processes'), service('machinery_reviews'), service('list_sets'),
     ]);
-    const interests=element('div',{class:'section'});
-    await renderInterestList(ui,interests);
+    const interests = element('div', { class: 'section' });
+    await renderInterestList(ui, interests);
     if (!processes.items.length) {
-      body.replaceChildren(element('h3',{},'我的后台跟进'), interests, element('p', {}, '当前身份没有可读的过程日志。'));
+      setActiveGraph(null);
+      body.replaceChildren(element('h3', {}, '我的后台跟进'), interests, element('p', {}, '当前身份没有可读的过程日志。'));
       return;
     }
     const type = select(processes.items.map(item => [item.type, item.name]),
@@ -107,7 +901,7 @@ export async function renderMachinery(body, ui) {
     const day = date => new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     const from = element('input', { type: 'date', value: day(new Date(today.getTime() - 7 * 86400000)) });
     const to = element('input', { type: 'date', value: day(today) });
-    const externalSource = element('input',{placeholder:'留空使用 本体提交历史'});
+    const externalSource = element('input', { placeholder: '留空使用 本体提交历史' });
     const minCases = element('input', { type: 'number', min: 1, value: 1 });
     const coverage = element('input', { type: 'number', min: 1, max: 100, value: 100 });
     const clocks = [['recordedAt', '记录时间'], ['observedAt', '来源观察时间']];
@@ -124,13 +918,13 @@ export async function renderMachinery(body, ui) {
     };
 
     async function render(input = { type: type.value, ...dateRange(),
-      ...(set.value ? { setId: set.value } : {}), ...(externalSource.value ? {externalSource:externalSource.value} : {}), includeIdle: includeIdle.checked, durationClock: durationClock.value,
+      ...(set.value ? { setId: set.value } : {}), ...(externalSource.value ? { externalSource: externalSource.value } : {}), includeIdle: includeIdle.checked, durationClock: durationClock.value,
       mining: { minCases: Number(minCases.value), coveragePercent: Number(coverage.value) } }, loaded) {
       const id = ++generation;
       progress.textContent = '正在读取过程日志…';
       try {
         const [result, bindings] = await Promise.all([
-          loaded ?? service('machinery_analysis', input), service('machinery_rule_bindings', {type:input.type}),
+          loaded ?? service('machinery_analysis', input), service('machinery_rule_bindings', { type: input.type }),
         ]);
         const fixed = { ...input, to: result.to };
         if (id !== generation) return;
@@ -138,7 +932,7 @@ export async function renderMachinery(body, ui) {
           return (async () => {
             const data = await service('machinery_analysis', {
               type: input.type, from: input.from, to: result.to, object: item.object, durationClock: result.durationClock,
-              ...(input.externalSource ? {externalSource:input.externalSource} : {}),
+              ...(input.externalSource ? { externalSource: input.externalSource } : {}),
             });
             const entry = data.cases[0];
             if (!entry) throw new Error('当前查询范围内没有可读的完整记录。');
@@ -163,7 +957,6 @@ export async function renderMachinery(body, ui) {
               : null;
             const actions = transitions.filter(edge => edge.from === entry.current && edge.action && !edge.execution)
               .map(edge => edge.action);
-            const availability = { ready: '可提交', needs_input: '需补参数', needs_check: '待检查', blocked: '条件阻塞' };
             const candidates = next?.items.length ? element('section', {}, element('h4', {}, '下一步操作'), table(
               ['动作', '目标状态', '可用性', '缺少参数', ''],
               next.items.map(action => [
@@ -224,13 +1017,40 @@ export async function renderMachinery(body, ui) {
               } } });
             }),
           )));
+        const bottlenecksHeading = element('h3', {}, '瓶颈排名');
         const bottlenecks = table(['瓶颈状态', '累计停留', '历史 P95', '当前最长', '超过目标'],
           result.findings.bottlenecks.map(row => [row.state, duration(row.totalMs),
             duration(row.completedP95Ms), duration(row.currentMaxMs), row.breaches]),
           index => render({ ...fixed, offset: 0, filter: { state: result.findings.bottlenecks[index].state } }));
+        const casesHeading = element('h3', {}, '流程实例');
         const cases = table(['流程实例', '窗口末状态', '一致性', '状态转换'],
           result.cases.map(item => [item.object.id, item.current, status[item.conformance], item.transitions]),
           index => detail(result.cases[index]));
+
+        const highlightStateRows = stateName => {
+          const mark = (tbl, matcher) => {
+            const rows = tbl.querySelectorAll('tbody tr');
+            rows.forEach((tr, idx) => {
+              tr.classList.toggle('machinery-canvas-row-match', Boolean(stateName) && matcher(idx));
+            });
+          };
+          mark(bottlenecks, idx => result.findings.bottlenecks[idx]?.state === stateName);
+          mark(dwell, idx => result.states[idx]?.name === stateName);
+          mark(cases, idx => {
+            const item = result.cases[idx];
+            return Boolean(item && (item.current === stateName || item.states.includes(stateName)));
+          });
+        };
+
+        const scrollToBreakdown = stateName => {
+          highlightStateRows(stateName);
+          const firstMatch = bottlenecks.querySelector('tbody tr.machinery-canvas-row-match')
+            ?? cases.querySelector('tbody tr.machinery-canvas-row-match')
+            ?? bottlenecksHeading
+            ?? casesHeading;
+          firstMatch?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        };
+
         const author = button('编辑流程模型', async () => {
           const prior = result.reference ?? { states: [], transitions: [] };
           const editor = jsonInput({
@@ -258,7 +1078,7 @@ export async function renderMachinery(body, ui) {
             ),
           ));
         });
-        const processStates = processes.items.find(process=>process.type===input.type)?.states ?? [];
+        const processStates = processes.items.find(process => process.type === input.type)?.states ?? [];
         const configureRule = button('配置状态规则', async () => {
           const { items } = await service('workflows');
           const workflows = items.filter(item => !item.kind);
@@ -273,19 +1093,19 @@ export async function renderMachinery(body, ui) {
             const selected = ui.actions.find(item => item.apiName === action.value);
             const process = processes.items.find(item => item.type === input.type);
             parameters.value = JSON.stringify(Object.fromEntries(Object.entries(selected?.objectParameters ?? {})
-              .filter(([,target]) => target === process?.objectType).map(([key]) => [key,{object:true}])), null, 2);
+              .filter(([, target]) => target === process?.objectType).map(([key]) => [key, { object: true }])), null, 2);
           };
           action.onchange = setDefaults;
           setDefaults();
           const editor = element('div');
           const message = element('input', { placeholder: '可选，例如：路线停留超过一小时' });
-          const mode = select([['notify','通知我'], ...(actionNames.length ? [['action','Action']] : []),
-            ...(workflows.length ? [['workflow','Workflow']] : [])], 'notify');
+          const mode = select([['notify', '通知我'], ...(actionNames.length ? [['action', 'Action']] : []),
+            ...(workflows.length ? [['workflow', 'Workflow']] : [])], 'notify');
           const showEffect = () => editor.replaceChildren(...(mode.value === 'action'
-            ? [field('触发操作',action),field('参数绑定',parameters,'用 {"object":true} 引用当前实例，或用 {"property":"属性名"}、{"literal":值} 提供参数。')]
-            : mode.value === 'notify' ? [field('通知内容',message,'送到“我的流程通知”，你的 PA 也能读取。停留规则只在实例到期时仍处于该状态才通知。')]
-            : [field('触发流程',workflow)]));
-          mode.onchange=showEffect;
+            ? [field('触发操作', action), field('参数绑定', parameters, '用 {"object":true} 引用当前实例，或用 {"property":"属性名"}、{"literal":值} 提供参数。')]
+            : mode.value === 'notify' ? [field('通知内容', message, '送到“我的流程通知”，你的 PA 也能读取。停留规则只在实例到期时仍处于该状态才通知。')]
+            : [field('触发流程', workflow)]));
+          mode.onchange = showEffect;
           showEffect();
           const enabled = element('input', { type: 'checkbox' });
           modal('状态触发规则', element('div', { class: 'section' },
@@ -293,8 +1113,8 @@ export async function renderMachinery(body, ui) {
             field('执行方式', mode), editor, field('启用规则', enabled),
             button('保存规则', async () => {
               await service('save_rule', { name: name.value, enabled: enabled.checked,
-                ...(mode.value === 'action' ? {effect:{action:action.value,input:JSON.parse(parameters.value)}}
-                  : mode.value === 'notify' ? {notify:message.value ? {message:message.value} : {}} : {workflow:workflow.value}),
+                ...(mode.value === 'action' ? { effect: { action: action.value, input: JSON.parse(parameters.value) } }
+                  : mode.value === 'notify' ? { notify: message.value ? { message: message.value } : {} } : { workflow: workflow.value }),
                 process: { type: input.type, to: trigger.value,
                   ...(dwellSeconds.value ? { dwellSeconds: Number(dwellSeconds.value) } : {}) } });
               document.querySelector('#editor').close();
@@ -306,31 +1126,49 @@ export async function renderMachinery(body, ui) {
         function renderBindings(page) {
           const rows = page.items.map(rule => [
             rule.name, (rule.process.from === null ? '开始' : rule.process.from ?? '任意') + ' → ' + (rule.process.to ?? '任意'),
-            rule.process.dwellSeconds ? rule.process.dwellSeconds+' 秒后' : '进入时',
-            rule.effect.action ?? ('Workflow '+rule.effect.workflow),
+            rule.process.dwellSeconds ? rule.process.dwellSeconds + ' 秒后' : '进入时',
+            rule.effect.action ?? ('Workflow ' + rule.effect.workflow),
             rule.enabled ? '已启用' : '已停用',
-            rule.error || (rule.latestRun ? rule.latestRun.state+' · '+localTime(rule.latestRun.updatedAt) : '无可见运行'),
+            rule.error || (rule.latestRun ? rule.latestRun.state + ' · ' + localTime(rule.latestRun.updatedAt) : '无可见运行'),
           ]);
           rulePanel.replaceChildren(
-            rows.length ? table(['规则','触发转换','时机','执行效果','状态','本修订最近运行'],rows) : element('p',{},'当前页没有可见的状态规则。'),
-            ...(page.cursor ? [button('下一页规则',async()=>renderBindings(await service('machinery_rule_bindings',{type:input.type,cursor:page.cursor})))] : []),
+            rows.length ? table(['规则', '触发转换', '时机', '执行效果', '状态', '本修订最近运行'], rows) : element('p', {}, '当前页没有可见的状态规则。'),
+            ...(page.cursor ? [button('下一页规则', async () => renderBindings(await service('machinery_rule_bindings', { type: input.type, cursor: page.cursor })))] : []),
           );
         }
         renderBindings(bindings);
         progress.textContent = result.casesTotal + ' 个流程实例 · 耗时按'
           + (result.durationClock === 'observedAt' ? '来源观察时间' : '记录时间');
-        const setName=element('input',{placeholder:'待复用实例名称'});
-        const setMode=select([['static','保存当前实例（静态）'],['dynamic','每次读取重新分析（动态）']],'static');
-        const saved=element('div',{role:'status'});
-        const viewBar=element('div',{class:'toolbar'},...views.map(([kind,scope,label])=>
-          button(label,()=>render({...fixed,view:{kind,scope}}),input.view?.kind===kind&&input.view?.scope===scope?'primary':undefined)),
-          input.view&&button('不用视图',()=>{const {view:_view,...rest}=fixed;return render(rest);}));
+        const setName = element('input', { placeholder: '待复用实例名称' });
+        const setMode = select([['static', '保存当前实例（静态）'], ['dynamic', '每次读取重新分析（动态）']], 'static');
+        const saved = element('div', { role: 'status' });
+        const viewBar = element('div', { class: 'toolbar' }, ...views.map(([kind, scope, label]) =>
+          button(label, () => render({ ...fixed, view: { kind, scope } }), input.view?.kind === kind && input.view?.scope === scope ? 'primary' : undefined)),
+          input.view && button('不用视图', () => { const { view: _view, ...rest } = fixed; return render(rest); }));
+
+        setActiveGraph(null);
+        const graphSection = processGraph({
+          result,
+          bindings,
+          input,
+          element,
+          button,
+          service,
+          openActions,
+          detail,
+          selectState: name => render({ ...fixed, offset: 0, filter: { state: name, current: true } }),
+          selectEdge: edge => render({ ...fixed, offset: 0, filter: { edge: { from: edge.from, to: edge.to } } }),
+          onInspectState: highlightStateRows,
+          onScrollToBreakdown: scrollToBreakdown,
+          registerGraph: setActiveGraph,
+        });
+
         output.replaceChildren(
-          result.casesTotal>0&&element('div',{class:'toolbar'},setName,setMode,button('保存匹配实例为对象集',async()=>{
-            const result=await service('save_machinery_cases',{analysis:fixed,name:setName.value,requestId:crypto.randomUUID(),mode:setMode.value});
-            saved.replaceChildren(element('span',{},'对象集 '+result.id+' 已保存。'),
-              button('用对象集试跑',()=>openEvaluation(result.id)));
-          }),saved),
+          result.casesTotal > 0 && element('div', { class: 'toolbar' }, setName, setMode, button('保存匹配实例为对象集', async () => {
+            const savedSet = await service('save_machinery_cases', { analysis: fixed, name: setName.value, requestId: crypto.randomUUID(), mode: setMode.value });
+            saved.replaceChildren(element('span', {}, '对象集 ' + savedSet.id + ' 已保存。'),
+              button('用对象集试跑', () => openEvaluation(savedSet.id)));
+          }), saved),
           element('div', { class: 'toolbar' },
             (input.filter || input.focus) && button('清除筛选', () => render()),
             ...Object.entries(result.conformance).map(([key, count]) =>
@@ -338,21 +1176,25 @@ export async function renderMachinery(body, ui) {
             author, processStates.length > 0 && configureRule,
           ),
           element('h3', {}, '流程图'), viewBar,
-          processGraph(result, element, button, name => render({ ...fixed, offset: 0, filter: { state: name, current: true } })),
+          graphSection,
           selectionPanel(result, element, button, select, filter => render({ ...fixed, offset: 0, filter })),
           element('h3', {}, '实际路径'), pathTable,
-          element('h3', {}, '瓶颈排名'), bottlenecks,
+          bottlenecksHeading, bottlenecks,
           element('h3', {}, '状态停留'), dwell, distribution,
           element('h3', {}, '转换与预期流程'), transitions,
           element('h3', {}, '我的状态触发规则'), rulePanel,
-          element('h3', {}, '流程实例'), cases,
+          casesHeading, cases,
           element('div', { class: 'toolbar' },
             !!input.offset && button('上一页', () => render({ ...fixed, offset: Math.max(input.offset - 25, 0) })),
             result.nextOffset !== null && button('下一页', () => render({ ...fixed, offset: result.nextOffset })),
           ),
         );
       } catch (error) {
-        if (id === generation) { progress.textContent = ''; output.replaceChildren(); }
+        if (id === generation) {
+          setActiveGraph(null);
+          progress.textContent = '';
+          output.replaceChildren();
+        }
         throw error;
       }
     }
@@ -407,13 +1249,13 @@ export async function renderMachinery(body, ui) {
         }, 'primary')));
     }
     showReviews();
-    const liveProcess=select(processes.items.map(process=>[process.type,process.name]),type.value);
-    const originalId=element('input',{placeholder:'输入原对象 ID'});
-    const inspectInterest=button('查看或登记跟进',async()=>{
-      const process=processes.items.find(item=>item.type===liveProcess.value);
-      const id=originalId.value.trim();
-      if(!id)throw new Error('请输入原对象 ID。');
-      await showObjectInterests(ui,process,{type:process.objectType,id});
+    const liveProcess = select(processes.items.map(process => [process.type, process.name]), type.value);
+    const originalId = element('input', { placeholder: '输入原对象 ID' });
+    const inspectInterest = button('查看或登记跟进', async () => {
+      const process = processes.items.find(item => item.type === liveProcess.value);
+      const id = originalId.value.trim();
+      if (!id) throw new Error('请输入原对象 ID。');
+      await showObjectInterests(ui, process, { type: process.objectType, id });
     });
     const inbox = element('div', { class: 'section' });
     async function showNotifications(cursor) {
@@ -427,12 +1269,12 @@ export async function renderMachinery(body, ui) {
       page.cursor && button('更早的通知', () => showNotifications(page.cursor)));
     }
     await showNotifications();
-    body.replaceChildren(element('h3',{},'我的后台跟进'), interests, element('h3',{},'我的流程通知'), inbox,
-      element('div',{class:'toolbar'},field('原对象流程',liveProcess),field('原对象 ID',originalId),inspectInterest),
+    body.replaceChildren(element('h3', {}, '我的后台跟进'), interests, element('h3', {}, '我的流程通知'), inbox,
+      element('div', { class: 'toolbar' }, field('原对象流程', liveProcess), field('原对象 ID', originalId), inspectInterest),
       element('div', { class: 'toolbar' },
-      field('流程', type), field('对象集', set), field('外部历史来源',externalSource), field('起始日期', from), field('结束日期', to),
-      field('挖掘所需最少实例', minCases), field('挖掘覆盖率（%）', coverage),
-      field('耗时依据', durationClock), field('包含窗口内无转换的实例', includeIdle), button('分析流程', () => render(), 'primary')),
+        field('流程', type), field('对象集', set), field('外部历史来源', externalSource), field('起始日期', from), field('结束日期', to),
+        field('挖掘所需最少实例', minCases), field('挖掘覆盖率（%）', coverage),
+        field('耗时依据', durationClock), field('包含窗口内无转换的实例', includeIdle), button('分析流程', () => render(), 'primary')),
       reviewPanel, progress, output);
     await render();
   }
