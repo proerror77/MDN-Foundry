@@ -17,7 +17,55 @@ const state = {
 };
 let cleanup = () => {};
 let formatModulePromise = null;
-const loadFormat = () => (formatModulePromise ??= import('./format.js'));
+function isStaleModuleImportError(error) {
+  const message = String(error?.message ?? error ?? '');
+  return (
+    /Failed to fetch dynamically imported module/i.test(message) ||
+    /error loading dynamically imported module/i.test(message) ||
+    /Importing a module script failed/i.test(message) ||
+    /ChunkLoadError/i.test(message)
+  );
+}
+function showUpgradeReloadNotice() {
+  const box = $('#notice');
+  if (!box) return;
+  box.style.background = '#1e3a5f';
+  box.replaceChildren(
+    element('span', {}, '工作台已升级到新版本，请刷新页面加载最新界面'),
+    element(
+      'button',
+      {
+        type: 'button',
+        class: 'notice-reload-btn',
+        onclick: () => location.reload(),
+      },
+      '刷新页面',
+    ),
+  );
+  box.hidden = false;
+  clearTimeout(notice.timer);
+}
+async function loadModule(loader) {
+  try {
+    return await loader();
+  } catch (error) {
+    if (isStaleModuleImportError(error)) {
+      showUpgradeReloadNotice();
+      throw Object.assign(new Error('工作台已升级到新版本，请刷新页面加载最新界面'), {
+        staleBuild: true,
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+const loadFormat = () => {
+  formatModulePromise ??= loadModule(() => import('./format.js')).catch((error) => {
+    formatModulePromise = null;
+    throw error;
+  });
+  return formatModulePromise;
+};
 
 function updateTopbarContext() {
   const ctx = $('#topbar-context');
@@ -1051,11 +1099,25 @@ async function renderFunctionInvocations() {
   await load();
 }
 
+function isProcessLogType(type) {
+  if (!type) return false;
+  if (type.typeClasses?.some((item) => item.kind === 'machinery-log')) return true;
+  if (/(?:Process|Transition|State)Log$/i.test(type.apiName ?? '')) return true;
+  if (/process log|流程日志|状态日志|过程日志/i.test(type.displayName ?? '')) return true;
+  return false;
+}
+function cardinalityLabel(link) {
+  const from = link?.from?.cardinality === 'one' ? '1' : 'N';
+  const to = link?.to?.cardinality === 'one' ? '1' : from === 'N' ? 'M' : 'N';
+  return `${from}:${to}`;
+}
 async function renderModel() {
   state.raw ??= await service('raw_definition');
   const baseRelease = state.membership.release;
-  const draft = structuredClone(state.raw),
-    selected = { group: 'objectTypes', index: 0 };
+  const draft = structuredClone(state.raw);
+  draft.objectTypes ??= [];
+  draft.linkTypes ??= [];
+  const selected = { group: 'objectTypes', index: 0 };
   const groups = [
     ['objectTypes', '对象类型'],
     ['interfaceTypes', 'Interfaces'],
@@ -1066,9 +1128,313 @@ async function renderModel() {
     ['linkTypes', '关系类型'],
     ['actionTypes', '操作类型'],
   ];
-  const group = select(groups, selected.group),
-    list = element('div', { class: 'list model-tree' }),
-    editor = element('div', { class: 'surface pad' });
+  const graphCapableGroups = new Set(['objectTypes', 'linkTypes']);
+  let viewMode = state.modelView ?? 'graph';
+  const processLogTypes = () => (draft.objectTypes ?? []).filter(isProcessLogType);
+  let hideProcessLogs = processLogTypes().length > 0;
+  let searchQuery = '';
+  let graphLayout = state.modelGraphLayout ?? 'force';
+  let graphController = null;
+
+  const group = select(groups, selected.group);
+  const list = element('div', { class: 'list model-tree' });
+  const editor = element('div', { class: 'surface pad model-editor-pane' });
+  const bodyHost = element('div', { class: 'model-body-host' });
+  const graphCanvasHost = element('div', { class: 'model-graph-canvas-host' });
+  const graphStats = element('div', { class: 'graph-stats-strip' });
+  const graphSearchInput = element('input', {
+    type: 'search',
+    class: 'graph-search-input',
+    placeholder: '搜索对象类型或关系，回车定位…',
+    'aria-label': '搜索本体对象类型或关系',
+  });
+  const searchHint = element('span', { class: 'graph-search-hint' });
+
+  const viewGraphBtn = element(
+    'button',
+    {
+      type: 'button',
+      class: 'seg-btn',
+      role: 'tab',
+      onclick: () => setViewMode('graph'),
+    },
+    '网状图谱',
+  );
+  const viewListBtn = element(
+    'button',
+    {
+      type: 'button',
+      class: 'seg-btn',
+      role: 'tab',
+      onclick: () => setViewMode('list'),
+    },
+    '列表表单',
+  );
+  const viewSwitcher = element(
+    'div',
+    { class: 'segmented-control', role: 'tablist', 'aria-label': '建模视图切换' },
+    viewGraphBtn,
+    viewListBtn,
+  );
+
+  const layoutButtons = [
+    ['force', '力导向'],
+    ['radial', '环形'],
+    ['hierarchical', '分层'],
+  ].map(([mode, label]) =>
+    element(
+      'button',
+      {
+        type: 'button',
+        class: 'pill-toggle',
+        'data-layout-mode': mode,
+        onclick: () => {
+          graphLayout = mode;
+          state.modelGraphLayout = mode;
+          updateLayoutButtons();
+          graphController?.setLayout(mode);
+        },
+      },
+      label,
+    ),
+  );
+  const updateLayoutButtons = () => {
+    for (const btn of layoutButtons) {
+      const active = btn.dataset.layoutMode === graphLayout;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  };
+
+  const noiseFilterBtn = element('button', {
+    type: 'button',
+    class: 'pill-toggle',
+    onclick: () => {
+      hideProcessLogs = !hideProcessLogs;
+      updateNoiseFilterButton();
+      syncGraph({ preservePositions: false, fit: true });
+      updateGraphStats();
+    },
+  });
+  const updateNoiseFilterButton = () => {
+    const count = processLogTypes().length;
+    noiseFilterBtn.hidden = count === 0;
+    noiseFilterBtn.textContent = `隐藏流程日志 (${count})`;
+    noiseFilterBtn.classList.toggle('active', hideProcessLogs);
+    noiseFilterBtn.setAttribute('aria-pressed', String(hideProcessLogs));
+  };
+
+  const isGraphModeActive = () => viewMode === 'graph' && graphCapableGroups.has(group.value);
+
+  const updateViewSwitcher = () => {
+    const graphActive = isGraphModeActive();
+    viewGraphBtn.classList.toggle('active', graphActive);
+    viewGraphBtn.setAttribute('aria-selected', String(graphActive));
+    viewListBtn.classList.toggle('active', !graphActive);
+    viewListBtn.setAttribute('aria-selected', String(!graphActive));
+  };
+
+  const buildTypeGroupMap = () => {
+    const map = new Map();
+    for (const tg of draft.typeGroups ?? []) {
+      for (const apiName of tg.objectTypes ?? []) {
+        if (!map.has(apiName)) map.set(apiName, tg.apiName);
+      }
+    }
+    return map;
+  };
+
+  const buildSchemaGraphData = () => {
+    const allTypes = draft.objectTypes ?? [];
+    const visibleTypes = hideProcessLogs ? allTypes.filter((t) => !isProcessLogType(t)) : allTypes;
+    const visibleSet = new Set(visibleTypes.map((t) => t.apiName));
+    const allLinks = draft.linkTypes ?? [];
+    const visibleLinks = allLinks.filter((l) => visibleSet.has(l.from?.type) && visibleSet.has(l.to?.type));
+
+    const linkCountByType = new Map();
+    for (const l of visibleLinks) {
+      linkCountByType.set(l.from.type, (linkCountByType.get(l.from.type) ?? 0) + 1);
+      if (l.to.type !== l.from.type) {
+        linkCountByType.set(l.to.type, (linkCountByType.get(l.to.type) ?? 0) + 1);
+      }
+    }
+    const groupMap = buildTypeGroupMap();
+
+    const nodes = visibleTypes.map((type) => {
+      const propCount = Object.keys(type.properties ?? {}).length;
+      const relCount = linkCountByType.get(type.apiName) ?? 0;
+      const cat = groupMap.get(type.apiName) ?? type.groups?.[0] ?? type.apiName;
+      const statusText =
+        type.status === 'experimental' ? '实验' : type.status === 'deprecated' ? '已弃用' : '正式使用';
+      return {
+        id: type.apiName,
+        label: type.displayName || type.apiName,
+        sublabel: type.apiName,
+        badge: `${propCount}P · ${relCount}L`,
+        category: cat,
+        status: type.status ?? 'active',
+        tooltip: {
+          title: type.displayName || type.apiName,
+          subtitle: type.apiName,
+          lines: [
+            `属性 ${propCount} 个 · 关联关系 ${relCount} 条 · ${statusText}`,
+            ...(type.description ? [type.description] : []),
+          ],
+        },
+        data: type,
+      };
+    });
+
+    const edges = visibleLinks.map((link, idx) => {
+      const card = cardinalityLabel(link);
+      const fromType = visibleTypes.find((t) => t.apiName === link.from.type);
+      const toType = visibleTypes.find((t) => t.apiName === link.to.type);
+      return {
+        id: `link:${idx}:${link.apiName}`,
+        source: link.from.type,
+        target: link.to.type,
+        label: link.from?.name || link.apiName,
+        sublabel: link.apiName,
+        badge: card,
+        tooltip: {
+          title: `${link.apiName} (${card})`,
+          subtitle: `${fromType?.displayName || link.from.type} → ${toType?.displayName || link.to.type}`,
+          lines: [
+            `正向导航: ${link.from?.name ?? '—'} · 反向导航: ${link.to?.name ?? '—'}`,
+            ...(link.description ? [link.description] : []),
+          ],
+        },
+        data: { link, index: allLinks.indexOf(link) },
+      };
+    });
+
+    return { nodes, edges };
+  };
+
+  const updateGraphStats = () => {
+    const { nodes, edges } = buildSchemaGraphData();
+    let neighborCount = 0;
+    let selectionSummary = '未选中';
+    if (group.value === 'objectTypes') {
+      const cur = draft.objectTypes?.[selected.index];
+      if (cur) {
+        const adj = new Set();
+        for (const e of edges) {
+          if (e.source === cur.apiName) adj.add(e.target);
+          if (e.target === cur.apiName) adj.add(e.source);
+        }
+        neighborCount = adj.size;
+        selectionSummary = `${cur.displayName || cur.apiName}（${neighborCount} 个邻接类型）`;
+      }
+    } else if (group.value === 'linkTypes') {
+      const cur = draft.linkTypes?.[selected.index];
+      if (cur) {
+        selectionSummary = `关系 ${cur.apiName}（${cur.from?.type ?? '?'} → ${cur.to?.type ?? '?'}）`;
+      }
+    }
+    graphStats.replaceChildren(
+      element('span', { class: 'graph-stat-pill' }, `对象类型 ${nodes.length}`),
+      element('span', { class: 'graph-stat-pill' }, `链接关系 ${edges.length}`),
+      element('span', { class: 'graph-stat-pill accent' }, `当前选中：${selectionSummary}`),
+      element('span', { class: 'spacer' }),
+      element('span', { class: 'graph-hint-text' }, '点击节点或连线编辑 · 滚轮缩放 · 拖拽移位 · Esc 取消聚焦'),
+    );
+  };
+
+  const syncGraphSelection = () => {
+    if (!graphController) return;
+    if (group.value === 'objectTypes') {
+      const cur = draft.objectTypes?.[selected.index];
+      graphController.setSelection({ nodeId: cur?.apiName ?? null, edgeId: null });
+    } else if (group.value === 'linkTypes') {
+      const cur = draft.linkTypes?.[selected.index];
+      const { edges } = buildSchemaGraphData();
+      const matched = cur ? edges.find((e) => e.data.index === selected.index) : null;
+      graphController.setSelection({ nodeId: null, edgeId: matched?.id ?? null });
+    } else {
+      graphController.setSelection({ nodeId: null, edgeId: null });
+    }
+  };
+
+  const syncGraph = (opts = { preservePositions: true, fit: false }) => {
+    updateNoiseFilterButton();
+    if (!graphController) return;
+    const { nodes, edges } = buildSchemaGraphData();
+    graphController.setData(nodes, edges, opts);
+    syncGraphSelection();
+    applyGraphSearch(false);
+    updateGraphStats();
+  };
+
+  const applyGraphSearch = (flyToFirst = false) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) {
+      searchHint.textContent = '';
+      graphController?.setSearchMatches(null);
+      return;
+    }
+    const { nodes, edges } = buildSchemaGraphData();
+    const matchedNodes = nodes.filter(
+      (n) =>
+        n.id.toLowerCase().includes(q) ||
+        (n.label ?? '').toLowerCase().includes(q) ||
+        (n.data?.description ?? '').toLowerCase().includes(q),
+    );
+    const matchedEdges = edges.filter(
+      (e) =>
+        (e.sublabel ?? '').toLowerCase().includes(q) ||
+        (e.label ?? '').toLowerCase().includes(q) ||
+        (e.data?.link?.to?.name ?? '').toLowerCase().includes(q),
+    );
+    const ids = new Set(matchedNodes.map((n) => n.id));
+    for (const e of matchedEdges) {
+      ids.add(e.source);
+      ids.add(e.target);
+    }
+    graphController?.setSearchMatches(ids);
+    if (matchedNodes.length || matchedEdges.length) {
+      searchHint.textContent = `匹配 ${matchedNodes.length} 个类型 · ${matchedEdges.length} 条关系`;
+    } else {
+      searchHint.textContent = '无匹配项';
+    }
+    if (flyToFirst) {
+      if (matchedNodes.length > 0) {
+        const target = matchedNodes[0];
+        const idx = draft.objectTypes.findIndex((t) => t.apiName === target.id);
+        if (idx >= 0) {
+          group.value = 'objectTypes';
+          selected.group = 'objectTypes';
+          show(idx);
+          graphController?.focusNode(target.id, { select: true, zoom: 0.95 });
+        }
+      } else if (matchedEdges.length > 0) {
+        const edge = matchedEdges[0];
+        if (edge.data.index >= 0) {
+          group.value = 'linkTypes';
+          selected.group = 'linkTypes';
+          show(edge.data.index);
+          graphController?.focusEdge(edge.id, { select: true, zoom: 1.1 });
+        }
+      }
+    }
+  };
+
+  graphSearchInput.addEventListener('input', () => {
+    searchQuery = graphSearchInput.value;
+    applyGraphSearch(false);
+  });
+  graphSearchInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      searchQuery = graphSearchInput.value;
+      applyGraphSearch(true);
+    } else if (event.key === 'Escape') {
+      graphSearchInput.value = '';
+      searchQuery = '';
+      applyGraphSearch(false);
+    }
+  });
+
   const persist = async () => {
     const name = element('input', { value: '工作台定义修改' });
     const version = element('input', { value: draft.version, required: true });
@@ -1077,7 +1443,8 @@ async function renderModel() {
       element(
         'div',
         {},
-        field('提案名称', name), field('本体版本', version),
+        field('提案名称', name),
+        field('本体版本', version),
         button(
           '保存提案',
           async () => {
@@ -1096,23 +1463,102 @@ async function renderModel() {
       ),
     );
   };
+
+  const renderObjectNeighborChips = (value) => {
+    const incident = (draft.linkTypes ?? [])
+      .map((link, idx) => ({ link, idx }))
+      .filter(({ link }) => link.from?.type === value.apiName || link.to?.type === value.apiName);
+    if (!incident.length) return null;
+    const chips = element('div', { class: 'neighbor-chips' });
+    for (const { link } of incident) {
+      const isOut = link.from?.type === value.apiName;
+      const otherName = isOut ? link.to?.type : link.from?.type;
+      const otherType = (draft.objectTypes ?? []).find((t) => t.apiName === otherName);
+      const navName = isOut ? link.from?.name || link.apiName : link.to?.name || link.apiName;
+      const arrow = isOut ? '→' : '←';
+      chips.append(
+        element(
+          'button',
+          {
+            type: 'button',
+            class: 'neighbor-chip',
+            title: `${link.apiName} (${cardinalityLabel(link)})`,
+            onclick: () => {
+              const targetIdx = (draft.objectTypes ?? []).findIndex((t) => t.apiName === otherName);
+              if (targetIdx < 0) return;
+              if (hideProcessLogs && isProcessLogType(draft.objectTypes[targetIdx])) {
+                hideProcessLogs = false;
+                updateNoiseFilterButton();
+                syncGraph({ preservePositions: false, fit: false });
+              }
+              group.value = 'objectTypes';
+              selected.group = 'objectTypes';
+              show(targetIdx);
+              graphController?.focusNode(otherName, { select: true, zoom: 0.95 });
+            },
+          },
+          element('span', { class: 'neighbor-chip-rel' }, `${arrow} ${navName}`),
+          element('span', { class: 'neighbor-chip-target' }, otherType?.displayName || otherName),
+        ),
+      );
+    }
+    return element(
+      'div',
+      { class: 'neighbor-summary' },
+      element('div', { class: 'neighbor-summary-label' }, `关联类型 (${incident.length})`),
+      chips,
+    );
+  };
+
   const show = (index) => {
+    selected.group = group.value;
     selected.index = index;
     const value = draft[group.value]?.[index];
     editor.replaceChildren();
     if (!value) {
       editor.append(empty('选择或添加一个定义。'));
+      syncGraphSelection();
+      updateGraphStats();
       return;
     }
+    const titleHeading = element('h2', {}, value.displayName && group.value === 'objectTypes' ? `${value.displayName}` : value.apiName);
+    const titleSub =
+      group.value === 'objectTypes' && value.displayName && value.displayName !== value.apiName
+        ? element('span', { class: 'code subtle' }, value.apiName)
+        : null;
+    const headerRow = element(
+      'div',
+      { class: 'model-editor-header' },
+      element('div', { class: 'model-editor-title-group' }, titleHeading, titleSub),
+      group.value === 'linkTypes' && element('span', { class: 'badge' }, cardinalityLabel(value)),
+    );
+    editor.append(headerRow);
+
+    if (group.value === 'objectTypes') {
+      const neighborBlock = renderObjectNeighborChips(value);
+      if (neighborBlock) editor.append(neighborBlock);
+    }
+
     const apiName = element('input', { value: value.apiName }),
       description = element('input', { value: value.description ?? '' });
     apiName.oninput = () => {
+      const oldName = value.apiName;
       value.apiName = apiName.value;
+      if (group.value === 'objectTypes' && oldName && oldName !== apiName.value) {
+        for (const l of draft.linkTypes ?? []) {
+          if (l.from?.type === oldName) l.from.type = apiName.value;
+          if (l.to?.type === oldName) l.to.type = apiName.value;
+        }
+      }
+      if (!value.displayName || group.value !== 'objectTypes') titleHeading.textContent = apiName.value;
+      if (titleSub) titleSub.textContent = apiName.value;
+      redrawList();
+      syncGraph({ preservePositions: true, fit: false });
     };
     description.oninput = () => {
       value.description = description.value;
     };
-    editor.append(element('h2', {}, value.apiName), field('API 名称', apiName), field('说明', description));
+    editor.append(field('API 名称', apiName), field('说明', description));
     if (group.value !== 'typeGroups')
       editor.append(
         field(
@@ -1124,13 +1570,21 @@ async function renderModel() {
               ['deprecated', '已弃用'],
             ],
             value.status ?? 'active',
-            (status) => (value.status = status),
+            (status) => {
+              value.status = status;
+              syncGraph({ preservePositions: true, fit: false });
+            },
           ),
         ),
       );
     if (group.value === 'objectTypes') {
       const display = element('input', { value: value.displayName ?? value.apiName });
-      display.oninput = () => (value.displayName = display.value);
+      display.oninput = () => {
+        value.displayName = display.value;
+        titleHeading.textContent = display.value || value.apiName;
+        redrawList();
+        syncGraph({ preservePositions: true, fit: false });
+      };
       editor.append(field('显示名称', display));
       const keys = select(Object.keys(value.properties), value.primaryKey, (key) => (value.primaryKey = key)),
         titles = select(
@@ -1144,7 +1598,7 @@ async function renderModel() {
     }
     if (value.properties) {
       const properties = element('div', { class: 'section' });
-      const redraw = () =>
+      const redraw = () => {
         properties.replaceChildren(
           table(
             ['属性', '类型或引用', '必填', ''],
@@ -1163,6 +1617,8 @@ async function renderModel() {
             editProperty(value, '', { description: '', schema: { type: 'string' }, required: false }, redraw),
           ),
         );
+        syncGraph({ preservePositions: true, fit: false });
+      };
       redraw();
       editor.append(properties);
     }
@@ -1183,37 +1639,187 @@ async function renderModel() {
       version.onchange = () => (value.version = version.value);
       editor.append(field('版本', version));
     }
-    if(group.value==='linkTypes'){
-      for(const side of ['from','to']){
-        value[side]??={type:draft.objectTypes[0]?.apiName ?? '',name:side==='from'?'related':'relatedFrom',cardinality:'many'};
-        const name=element('input',{value:value[side].name});name.oninput=()=>value[side].name=name.value;
-        editor.append(element('h3',{},side==='from'?'关系起点':'关系终点'),field('对象类型',select(draft.objectTypes.map(type=>type.apiName),value[side].type,type=>value[side].type=type)),field('导航名称',name),field('基数',select([['one','单个对象'],['many','多个对象']],value[side].cardinality,cardinality=>value[side].cardinality=cardinality)));
+    if (group.value === 'linkTypes') {
+      for (const side of ['from', 'to']) {
+        value[side] ??= {
+          type: draft.objectTypes[0]?.apiName ?? '',
+          name: side === 'from' ? 'related' : 'relatedFrom',
+          cardinality: 'many',
+        };
+        const name = element('input', { value: value[side].name });
+        name.oninput = () => {
+          value[side].name = name.value;
+          syncGraph({ preservePositions: true, fit: false });
+        };
+        editor.append(
+          element('h3', {}, side === 'from' ? '关系起点' : '关系终点'),
+          field(
+            '对象类型',
+            select(
+              draft.objectTypes.map((type) => type.apiName),
+              value[side].type,
+              (type) => {
+                value[side].type = type;
+                syncGraph({ preservePositions: true, fit: false });
+              },
+            ),
+          ),
+          field('导航名称', name),
+          field(
+            '基数',
+            select(
+              [
+                ['one', '单个对象'],
+                ['many', '多个对象'],
+              ],
+              value[side].cardinality,
+              (cardinality) => {
+                value[side].cardinality = cardinality;
+                syncGraph({ preservePositions: true, fit: false });
+              },
+            ),
+          ),
+        );
       }
     }
-    if(['sharedProperties','valueTypes'].includes(group.value)){
-      value.schema??={type:'string'};
-      editor.append(field('基础类型',select(['string','number','integer','boolean'],value.schema.type??'string',type=>value.schema.type=type)));
-      for(const [key,label] of [['pattern','文本格式（正则）'],['minimum','最小值'],['maximum','最大值'],['minLength','最短文本长度'],['maxLength','最长文本长度']]){
-        const input=element('input',{value:value.schema[key]??'',type:key==='pattern'?'text':'number'});input.oninput=()=>{if(input.value==='')delete value.schema[key];else value.schema[key]=key==='pattern'?input.value:Number(input.value);};editor.append(field(label,input));
+    if (['sharedProperties', 'valueTypes'].includes(group.value)) {
+      value.schema ??= { type: 'string' };
+      editor.append(
+        field(
+          '基础类型',
+          select(['string', 'number', 'integer', 'boolean'], value.schema.type ?? 'string', (type) => (value.schema.type = type)),
+        ),
+      );
+      for (const [key, label] of [
+        ['pattern', '文本格式（正则）'],
+        ['minimum', '最小值'],
+        ['maximum', '最大值'],
+        ['minLength', '最短文本长度'],
+        ['maxLength', '最长文本长度'],
+      ]) {
+        const input = element('input', {
+          value: value.schema[key] ?? '',
+          type: key === 'pattern' ? 'text' : 'number',
+        });
+        input.oninput = () => {
+          if (input.value === '') delete value.schema[key];
+          else value.schema[key] = key === 'pattern' ? input.value : Number(input.value);
+        };
+        editor.append(field(label, input));
       }
     }
-    if(group.value==='structTypes'){
-      const fields=element('div'),draw=()=>{
-        fields.replaceChildren(table(['字段','类型','必填'],Object.entries(value.fields??{}).map(([name,schema])=>[name,select(['string','number','integer','boolean'],schema.type,type=>schema.type=type),button((value.required??[]).includes(name)?'必填':'可选',()=>{value.required??=[];value.required=value.required.includes(name)?value.required.filter(item=>item!==name):[...value.required,name];draw();})])));
-      };draw();const name=element('input',{placeholder:'新字段名称'});
-      editor.append(fields,field('主字段',select([['','展示全部字段'],...Object.keys(value.fields??{})],value.mainField??'',selected=>{if(selected)value.mainField=selected;else delete value.mainField;})),field('添加字段',name),button('添加字段',()=>{value.fields??={};value.fields[name.value]={type:'string'};name.value='';draw();}));
+    if (group.value === 'structTypes') {
+      const fields = element('div'),
+        draw = () => {
+          fields.replaceChildren(
+            table(
+              ['字段', '类型', '必填'],
+              Object.entries(value.fields ?? {}).map(([name, schema]) => [
+                name,
+                select(['string', 'number', 'integer', 'boolean'], schema.type, (type) => (schema.type = type)),
+                button((value.required ?? []).includes(name) ? '必填' : '可选', () => {
+                  value.required ??= [];
+                  value.required = value.required.includes(name)
+                    ? value.required.filter((item) => item !== name)
+                    : [...value.required, name];
+                  draw();
+                }),
+              ]),
+            ),
+          );
+        };
+      draw();
+      const name = element('input', { placeholder: '新字段名称' });
+      editor.append(
+        fields,
+        field(
+          '主字段',
+          select(
+            [['', '展示全部字段'], ...Object.keys(value.fields ?? {})],
+            value.mainField ?? '',
+            (selectedField) => {
+              if (selectedField) value.mainField = selectedField;
+              else delete value.mainField;
+            },
+          ),
+        ),
+        field('添加字段', name),
+        button('添加字段', () => {
+          value.fields ??= {};
+          value.fields[name.value] = { type: 'string' };
+          name.value = '';
+          draw();
+        }),
+      );
     }
-    if(group.value==='actionTypes'){
-      const mode=select([['function','函数实现'],['rules','声明式编辑']],value.function?'function':'rules'),container=element('div');
-      const draw=()=>{
-        if(mode.value==='function'){
-          const choices=state.model.functionTypes.filter(fn=>fn.edits),picker=select(choices.map(fn=>fn.apiName),value.function??choices[0]?.apiName);
-          container.replaceChildren(field('编辑函数',picker),button('使用函数契约',()=>{const fn=choices.find(fn=>fn.apiName===picker.value);if(!fn)throw new Error('没有已发布的编辑函数');value.function=fn.apiName;value.parameters=structuredClone(fn.parameters);value.objectParameters={};value.submissionCriteria??=[];delete value.rules;delete value.result;notice('已使用该函数的输入契约');}));
-        }else{
-          const type=select(draft.objectTypes.map(type=>type.apiName),draft.objectTypes[0].apiName);
-          container.replaceChildren(field('新建对象类型',type),button('生成创建对象规则',()=>{const object=draft.objectTypes.find(item=>item.apiName===type.value),fields=Object.entries(state.model.objectTypes.find(item=>item.apiName===type.value)?.properties??object.properties).filter(([,property])=>!property.derived);value.parameters={type:'object',properties:Object.fromEntries(fields.map(([name,property])=>[name,property.schema])),required:fields.filter(([,property])=>property.required).map(([name])=>name),additionalProperties:false};value.objectParameters={};value.submissionCriteria=[];value.rules=[{op:'createObject',object:{type:type.value,id:{parameter:object.primaryKey}},properties:Object.fromEntries(fields.map(([name])=>[name,{parameter:name}]))}];value.result={type:type.value,id:{parameter:object.primaryKey}};delete value.function;notice('创建规则已写入草稿');}));
+    if (group.value === 'actionTypes') {
+      const mode = select(
+          [
+            ['function', '函数实现'],
+            ['rules', '声明式编辑'],
+          ],
+          value.function ? 'function' : 'rules',
+        ),
+        container = element('div');
+      const draw = () => {
+        if (mode.value === 'function') {
+          const choices = state.model.functionTypes.filter((fn) => fn.edits),
+            picker = select(
+              choices.map((fn) => fn.apiName),
+              value.function ?? choices[0]?.apiName,
+            );
+          container.replaceChildren(
+            field('编辑函数', picker),
+            button('使用函数契约', () => {
+              const fn = choices.find((fn) => fn.apiName === picker.value);
+              if (!fn) throw new Error('没有已发布的编辑函数');
+              value.function = fn.apiName;
+              value.parameters = structuredClone(fn.parameters);
+              value.objectParameters = {};
+              value.submissionCriteria ??= [];
+              delete value.rules;
+              delete value.result;
+              notice('已使用该函数的输入契约');
+            }),
+          );
+        } else {
+          const type = select(
+            draft.objectTypes.map((type) => type.apiName),
+            draft.objectTypes[0]?.apiName,
+          );
+          container.replaceChildren(
+            field('新建对象类型', type),
+            button('生成创建对象规则', () => {
+              const object = draft.objectTypes.find((item) => item.apiName === type.value),
+                fields = Object.entries(
+                  state.model.objectTypes.find((item) => item.apiName === type.value)?.properties ??
+                    object.properties,
+                ).filter(([, property]) => !property.derived);
+              value.parameters = {
+                type: 'object',
+                properties: Object.fromEntries(fields.map(([name, property]) => [name, property.schema])),
+                required: fields.filter(([, property]) => property.required).map(([name]) => name),
+                additionalProperties: false,
+              };
+              value.objectParameters = {};
+              value.submissionCriteria = [];
+              value.rules = [
+                {
+                  op: 'createObject',
+                  object: { type: type.value, id: { parameter: object.primaryKey } },
+                  properties: Object.fromEntries(fields.map(([name]) => [name, { parameter: name }])),
+                },
+              ];
+              value.result = { type: type.value, id: { parameter: object.primaryKey } };
+              delete value.function;
+              notice('创建规则已写入草稿');
+            }),
+          );
         }
-      };mode.onchange=draw;draw();editor.append(field('操作实现',mode),container);
+      };
+      mode.onchange = draw;
+      draw();
+      editor.append(field('操作实现', mode), container);
     }
     const advanced = jsonInput(value);
     editor.append(
@@ -1227,21 +1833,126 @@ async function renderModel() {
           draft[group.value][index] = updated;
           show(index);
           redrawList();
+          syncGraph({ preservePositions: true, fit: false });
           notice('已应用到当前草稿');
         }),
       ),
     );
+    syncGraphSelection();
+    updateGraphStats();
   };
+
   const redrawList = () =>
     list.replaceChildren(
       ...(draft[group.value] ?? []).map((value, index) =>
-        button(value.displayName || value.apiName, () => show(index)),
+        button(
+          value.displayName || value.apiName,
+          () => show(index),
+          index === selected.index && group.value === selected.group ? 'active' : '',
+        ),
       ),
     );
+
+  const destroyGraph = () => {
+    graphController?.destroy();
+    graphController = null;
+  };
+
+  const mountBody = async () => {
+    destroyGraph();
+    updateViewSwitcher();
+    if (isGraphModeActive()) {
+      updateLayoutButtons();
+      updateNoiseFilterButton();
+      const graphSurface = element(
+        'section',
+        { class: 'surface model-graph-surface' },
+        element(
+          'div',
+          { class: 'graph-toolbar' },
+          element('div', { class: 'graph-search-wrap' }, graphSearchInput, searchHint),
+          element('div', { class: 'graph-toolbar-pills', role: 'group', 'aria-label': '图谱布局' }, ...layoutButtons),
+          noiseFilterBtn,
+        ),
+        graphCanvasHost,
+        graphStats,
+      );
+      bodyHost.replaceChildren(element('div', { class: 'model-graph-layout' }, graphSurface, editor));
+      const { createGraphCanvas } = await loadModule(() => import('./graph-canvas.js'));
+      if (!graphCanvasHost.isConnected) return;
+      const { nodes, edges } = buildSchemaGraphData();
+      graphController = createGraphCanvas(graphCanvasHost, {
+        layout: graphLayout,
+        nodes,
+        edges,
+        ariaLabel: '本体建模 Schema 关系网状图谱',
+        emptyText: '当前本体尚未定义对象类型，点击「添加定义」开始建模。',
+        onSelectNode: (node) => {
+          if (!node) {
+            updateGraphStats();
+            return;
+          }
+          const idx = (draft.objectTypes ?? []).findIndex((t) => t.apiName === node.id);
+          if (idx >= 0) {
+            group.value = 'objectTypes';
+            selected.group = 'objectTypes';
+            redrawList();
+            show(idx);
+          }
+        },
+        onSelectEdge: (edge) => {
+          if (!edge) {
+            updateGraphStats();
+            return;
+          }
+          const idx = edge.data?.index ?? -1;
+          if (idx >= 0) {
+            group.value = 'linkTypes';
+            selected.group = 'linkTypes';
+            redrawList();
+            show(idx);
+          }
+        },
+        onDoubleClickNode: (node) => {
+          if (node) graphController?.focusNode(node.id, { select: true, zoom: 1.25 });
+        },
+      });
+      cleanup = destroyGraph;
+      syncGraphSelection();
+      updateGraphStats();
+    } else {
+      bodyHost.replaceChildren(element('div', { class: 'split model-layout' }, list, editor));
+      cleanup = () => {};
+    }
+  };
+
+  const setViewMode = (mode) => {
+    viewMode = mode;
+    state.modelView = mode;
+    if (mode === 'graph' && !graphCapableGroups.has(group.value)) {
+      group.value = 'objectTypes';
+      selected.group = 'objectTypes';
+      redrawList();
+      show(0);
+    }
+    void mountBody().catch((error) => notice(error.message, true));
+  };
+
   group.onchange = () => {
     redrawList();
     show(0);
+    const shouldBeGraph = isGraphModeActive();
+    if (shouldBeGraph && !graphController) {
+      void mountBody().catch((error) => notice(error.message, true));
+    } else if (!shouldBeGraph && graphController) {
+      void mountBody().catch((error) => notice(error.message, true));
+    } else {
+      updateViewSwitcher();
+      syncGraphSelection();
+      updateGraphStats();
+    }
   };
+
   $('#main').replaceChildren(
     heading(
       '本体建模',
@@ -1265,6 +1976,7 @@ async function renderModel() {
       'div',
       { class: 'toolbar' },
       group,
+      viewSwitcher,
       button('添加定义', () => {
         const groupName = group.value;
         const minimal =
@@ -1281,43 +1993,63 @@ async function renderModel() {
                 },
                 interfaces: {},
               }
-            : groupName === 'valueTypes'
-              ? { apiName: 'NewValue', version: '1', description: '可复用业务值', schema: { type: 'string' } }
-              : groupName === 'sharedProperties'
-                ? {
-                    apiName: 'NewProperty',
-                    description: '共享属性',
-                    schema: { type: 'string' },
-                    required: false,
-                  }
-                : groupName === 'structTypes'
+            : groupName === 'linkTypes'
+              ? {
+                  apiName: 'NewLink',
+                  description: '新建对象关联关系',
+                  from: {
+                    type: draft.objectTypes[0]?.apiName ?? '',
+                    name: 'related',
+                    cardinality: 'many',
+                  },
+                  to: {
+                    type: draft.objectTypes[0]?.apiName ?? '',
+                    name: 'relatedFrom',
+                    cardinality: 'many',
+                  },
+                }
+              : groupName === 'valueTypes'
+                ? { apiName: 'NewValue', version: '1', description: '可复用业务值', schema: { type: 'string' } }
+                : groupName === 'sharedProperties'
                   ? {
-                      apiName: 'NewStruct',
-                      description: '复合属性',
-                      fields: { value: { type: 'string' } },
-                      mainField: 'value',
+                      apiName: 'NewProperty',
+                      description: '共享属性',
+                      schema: { type: 'string' },
+                      required: false,
                     }
-                  : groupName === 'typeGroups'
+                  : groupName === 'structTypes'
                     ? {
-                        apiName: 'NewGroup',
-                        displayName: '新分组',
-                        description: '对象类型分组',
-                        objectTypes: [],
+                        apiName: 'NewStruct',
+                        description: '复合属性',
+                        fields: { value: { type: 'string' } },
+                        mainField: 'value',
                       }
-                    : groupName === 'interfaceTypes'
+                    : groupName === 'typeGroups'
                       ? {
-                          apiName: 'NewInterface',
-                          description: '共享业务能力',
-                          properties: {},
-                          optionalProperties: [],
-                          links: {},
-                          actions: {},
+                          apiName: 'NewGroup',
+                          displayName: '新分组',
+                          description: '对象类型分组',
+                          objectTypes: [],
                         }
-                      : { apiName: 'NewDefinition', description: '请在完整定义中设置端点或规则' };
+                      : groupName === 'interfaceTypes'
+                        ? {
+                            apiName: 'NewInterface',
+                            description: '共享业务能力',
+                            properties: {},
+                            optionalProperties: [],
+                            links: {},
+                            actions: {},
+                          }
+                        : { apiName: 'NewDefinition', description: '请在完整定义中设置端点或规则' };
         draft[groupName] ??= [];
         draft[groupName].push(minimal);
+        const newIdx = draft[groupName].length - 1;
         redrawList();
-        show(draft[groupName].length - 1);
+        show(newIdx);
+        syncGraph({ preservePositions: true, fit: true });
+        if (groupName === 'objectTypes') {
+          graphController?.focusNode(minimal.apiName, { select: true });
+        }
       }),
       button('导出资源包', async () => {
         const value = draft[group.value]?.[selected.index];
@@ -1383,10 +2115,11 @@ async function renderModel() {
         );
       }),
     ),
-    element('div', { class:'split model-layout' }, list, editor),
+    bodyHost,
   );
   redrawList();
   show(0);
+  await mountBody();
 }
 function editProperty(owner, name, property, done) {
   const key = element('input', { value: name }),
@@ -1680,7 +2413,7 @@ function migrationDialog() {
 }
 
 async function openScenarioEvaluation(method, scenarios, initialSet) {
-  const { scenarioEvaluation } = await import('./scenario-evaluation.js');
+  const { scenarioEvaluation } = await loadModule(() => import('./scenario-evaluation.js'));
   return scenarioEvaluation({
     element, field, button, modal, table, jsonInput, jsonSchemaForm, stringify, select, service, model: state.model, trialPreset: solution.trialPreset,
   }, scenarios)[method](initialSet);
@@ -1970,75 +2703,399 @@ async function renderScenarios(reviewPage = 1) {
     ),
   );
 }
-function drawGraph(container, graph) {
-  container.replaceChildren();
-  const canvas = element('canvas'),
-    labels = element('div', { class: 'graph-labels' });
-  container.append(canvas, labels);
-  const context = canvas.getContext('2d');
-  const width = Math.max(500, container.clientWidth),
-    height = 500,
-    ratio = devicePixelRatio || 1;
-  canvas.width = width * ratio;
-  canvas.height = height * ratio;
-  context.scale(ratio, ratio);
-  const positions = new Map();
-  graph.nodes.forEach((object, index) => {
-    const angle = index === 0 ? 0 : ((index - 1) / Math.max(1, graph.nodes.length - 1)) * Math.PI * 2;
-    const position =
-      index === 0
-        ? [width / 2, height / 2]
-        : [width / 2 + Math.cos(angle) * Math.min(width * 0.34, 320), height / 2 + Math.sin(angle) * 180];
-    positions.set(JSON.stringify(object.ref), position);
-    const label = button(titleOf(object), async () => {
-      state.graphRoot = object.ref;
-      await renderGraph();
-    });
-    label.style.left = position[0] + 'px';
-    label.style.top = position[1] + 'px';
-    label.title = object.ref.type + '/' + object.ref.id;
-    labels.append(label);
-  });
-  context.strokeStyle = '#b7cbc1';
-  context.lineWidth = 1.4;
-  for (const link of graph.edges) {
-    const from = positions.get(JSON.stringify(link.from)),
-      to = positions.get(JSON.stringify(link.to));
-    if (!from || !to) continue;
-    context.beginPath();
-    context.moveTo(...from);
-    context.lineTo(...to);
-    context.stroke();
-    context.fillStyle = '#70857a';
-    context.font = '10px Inter, sans-serif';
-    context.fillText(link.name, (from[0] + to[0]) / 2, (from[1] + to[1]) / 2 - 5);
-  }
-}
 async function renderGraph() {
+  if (!state.model?.objectTypes?.length) {
+    $('#main').replaceChildren(heading('关系与模拟'), empty('当前本体没有可见的对象类型。'));
+    return;
+  }
   const type = select(
-    state.model.objectTypes.map((type) => [type.apiName, type.displayName]),
+    state.model.objectTypes.map((item) => [item.apiName, item.displayName]),
     state.graphRoot?.type ?? state.model.objectTypes[0]?.apiName,
   );
-  const id = element('input', { value: state.graphRoot?.id ?? '', placeholder: '起始对象 ID' }),
-    depth = select([1, 2, 3], 1);
-  const diagram = element('div', { class: 'diagram' });
+  const datalistId = 'graph-root-options-' + ++fieldSequence;
+  const datalist = element('datalist', { id: datalistId });
+  const id = element('input', {
+    class: 'graph-object-picker',
+    list: datalistId,
+    value: state.graphRoot?.id ?? '',
+    placeholder: '搜索对象名称或输入对象 ID',
+    'aria-label': '起始对象',
+  });
+  const depth = select(
+    [
+      ['1', '1 跳'],
+      ['2', '2 跳'],
+      ['3', '3 跳'],
+    ],
+    String(state.graphDepth ?? 1),
+    (v) => {
+      state.graphDepth = Number(v);
+    },
+  );
+  const limitSelect = select(
+    [
+      ['60', '60 节点'],
+      ['100', '100 节点'],
+      ['150', '150 节点'],
+    ],
+    String(state.graphLimit ?? 100),
+    (v) => {
+      state.graphLimit = Number(v);
+    },
+  );
+
+  let graphLayout = state.relationsGraphLayout ?? 'force';
+  let graphController = null;
+  let currentObjects = new Map(); // refKey -> object
+  let pickerCandidates = []; // [{ id, title, display }]
+  let loadGeneration = 0;
+
+  const truncateBanner = element('div', { class: 'graph-truncate-banner', role: 'status', hidden: true });
+  const canvasHost = element('div', { class: 'relations-graph-canvas-host' });
+  const graphStats = element('div', { class: 'graph-stats-strip' });
+  const inspector = surface(
+    element(
+      'div',
+      { class: 'inspector-empty' },
+      element('strong', {}, '关系对象检视'),
+      element('span', {}, '单击图谱中的任意节点查看完整标题与属性，双击节点可切换中心继续展开。'),
+    ),
+  );
+
+  const layoutButtons = [
+    ['force', '力导向'],
+    ['radial', '环形'],
+    ['hierarchical', '分层'],
+  ].map(([mode, label]) =>
+    element(
+      'button',
+      {
+        type: 'button',
+        class: 'pill-toggle',
+        'data-layout-mode': mode,
+        onclick: () => {
+          graphLayout = mode;
+          state.relationsGraphLayout = mode;
+          updateLayoutButtons();
+          graphController?.setLayout(mode);
+        },
+      },
+      label,
+    ),
+  );
+  const updateLayoutButtons = () => {
+    for (const btn of layoutButtons) {
+      const active = btn.dataset.layoutMode === graphLayout;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  };
+  updateLayoutButtons();
+
+  const destroyGraph = () => {
+    graphController?.destroy();
+    graphController = null;
+  };
+
+  const populateObjectPicker = async (objectType) => {
+    try {
+      const page = await query({ type: objectType, limit: 50 });
+      pickerCandidates = page.items.map((obj) => {
+        const title = titleOf(obj);
+        return { id: obj.ref.id, title, display: `${title} (${obj.ref.id})`, object: obj };
+      });
+      datalist.replaceChildren(
+        ...pickerCandidates.map((item) =>
+          element('option', { value: item.id, label: item.title !== item.id ? item.display : item.id }),
+        ),
+      );
+      return page.items;
+    } catch {
+      pickerCandidates = [];
+      datalist.replaceChildren();
+      return [];
+    }
+  };
+
+  const resolveInputObjectId = (rawInput) => {
+    const trimmed = String(rawInput ?? '').trim();
+    if (!trimmed) return '';
+    // Direct ID match
+    const byId = pickerCandidates.find((c) => c.id === trimmed);
+    if (byId) return byId.id;
+    // Matched "Title (id)" format or exact title match
+    const byDisplay = pickerCandidates.find((c) => c.display === trimmed || c.title === trimmed);
+    if (byDisplay) return byDisplay.id;
+    const parenMatch = trimmed.match(/\(([^()]+)\)$/);
+    if (parenMatch) {
+      const candidate = pickerCandidates.find((c) => c.id === parenMatch[1]);
+      if (candidate) return candidate.id;
+    }
+    return trimmed;
+  };
+
+  const showNodeInspector = async (object) => {
+    if (!object) {
+      inspector.replaceChildren(
+        element(
+          'div',
+          { class: 'inspector-empty' },
+          element('strong', {}, '关系对象检视'),
+          element('span', {}, '单击图谱中的任意节点查看完整标题与属性，双击节点可切换中心继续展开。'),
+        ),
+      );
+      return;
+    }
+    const fmt = await loadFormat();
+    if (!inspector.isConnected) return;
+    const schema = state.model.objectTypes.find((t) => t.apiName === object.ref.type);
+    const propKeys = Object.keys(schema?.properties ?? object.properties ?? {});
+    const isRoot =
+      state.graphRoot &&
+      state.graphRoot.type === object.ref.type &&
+      state.graphRoot.id === object.ref.id;
+    inspector.replaceChildren(
+      element(
+        'div',
+        { class: 'inspector-card' },
+        element(
+          'div',
+          { class: 'inspector-header' },
+          element('h2', {}, titleOf(object)),
+          element(
+            'div',
+            { class: 'inspector-meta-row' },
+            element('span', { class: 'badge' }, schema?.displayName || object.ref.type),
+            isRoot && element('span', { class: 'badge' }, '当前中心'),
+            element('p', { class: 'inspector-rev' }, `修订 ${object.revision ?? '—'}`),
+          ),
+          element('div', { class: 'code subtle' }, `${object.ref.type} / ${object.ref.id}`),
+          element(
+            'div',
+            { class: 'inspector-actions' },
+            !isRoot &&
+              button(
+                '以此为中心展开',
+                async () => {
+                  type.value = object.ref.type;
+                  id.value = object.ref.id;
+                  state.graphRoot = object.ref;
+                  await populateObjectPicker(object.ref.type);
+                  await load();
+                },
+                'primary',
+              ),
+            button('执行操作', () => actionDialog(object)),
+            button('编辑历史', async () => {
+              const history = await service('edit_history', { object: object.ref });
+              modal(
+                '编辑历史',
+                history.items.length
+                  ? table(
+                      ['操作', '时间', '修改后'],
+                      history.items.map((item) => [
+                        item.operation,
+                        fmt.renderTime(element, item.at),
+                        fmt.formatCellValue(element, item.after),
+                      ]),
+                    )
+                  : empty('没有可见的编辑记录。'),
+              );
+            }),
+          ),
+        ),
+        element(
+          'dl',
+          { class: 'inspector-props' },
+          propKeys.map((name) => {
+            const raw = object.properties?.[name];
+            const wide =
+              typeof raw === 'object' ||
+              (typeof raw === 'string' && raw.length > 26) ||
+              /summary|description|note|content|body|title/i.test(name);
+            return element(
+              'div',
+              { class: `inspector-prop${wide ? ' wide' : ''}` },
+              element('dt', {}, name),
+              element('dd', {}, displayProperty(raw, schema?.properties?.[name], name, fmt)),
+            );
+          }),
+        ),
+      ),
+    );
+  };
+
   const load = async () => {
-    if (!id.value) {
-      const page = await query({ type: type.value, limit: 1 });
-      if (!page.items.length) {
-        diagram.replaceChildren(empty('当前类型没有对象。'));
+    const seq = ++loadGeneration;
+    let resolvedId = resolveInputObjectId(id.value);
+    if (!resolvedId) {
+      const items = pickerCandidates.length
+        ? pickerCandidates.map((c) => c.object)
+        : await populateObjectPicker(type.value);
+      if (seq !== loadGeneration || !canvasHost.isConnected) return;
+      if (!items.length) {
+        destroyGraph();
+        truncateBanner.hidden = true;
+        canvasHost.replaceChildren(empty('当前类型没有可展开的对象。'));
+        graphStats.replaceChildren(element('span', { class: 'graph-stat-pill' }, '节点 0'), element('span', { class: 'graph-stat-pill' }, '关系 0'));
+        await showNodeInspector(null);
         return;
       }
-      id.value = page.items[0].ref.id;
+      resolvedId = items[0].ref.id;
+      id.value = resolvedId;
+    } else {
+      id.value = resolvedId;
     }
-    state.graphRoot = { type: type.value, id: id.value };
+
+    state.graphRoot = { type: type.value, id: resolvedId };
+    const requestedLimit = Number(limitSelect.value) || 100;
     const graph = await service('explore_graph', {
       object: state.graphRoot,
       depth: Number(depth.value),
+      limit: requestedLimit,
+      truncate: true,
       ...(state.scenario ? { scenarioId: state.scenario } : {}),
     });
-    drawGraph(diagram, graph);
+    if (seq !== loadGeneration || !canvasHost.isConnected) return;
+
+    if (graph.truncated) {
+      truncateBanner.textContent = `已展示前 ${graph.nodes.length} 个关联节点，可双击任意节点切换中心继续展开`;
+      truncateBanner.hidden = false;
+    } else {
+      truncateBanner.hidden = true;
+    }
+
+    currentObjects = new Map();
+    const rootKey = JSON.stringify(state.graphRoot);
+    const canvasNodes = graph.nodes.map((obj) => {
+      const key = JSON.stringify(obj.ref);
+      currentObjects.set(key, obj);
+      const schema = state.model.objectTypes.find((t) => t.apiName === obj.ref.type);
+      const fullTitle = titleOf(obj);
+      const isRoot = key === rootKey;
+      const previewLines = Object.entries(obj.properties ?? {})
+        .filter(([k, v]) => v != null && v !== '' && k !== schema?.titleProperty && typeof v !== 'object')
+        .slice(0, 3)
+        .map(([k, v]) => `${k}: ${String(v).slice(0, 48)}`);
+      return {
+        id: key,
+        label: fullTitle,
+        sublabel: `${obj.ref.type} · ${obj.ref.id}`,
+        badge: isRoot ? '中心' : schema?.displayName || obj.ref.type,
+        category: obj.ref.type,
+        isRoot,
+        tooltip: {
+          title: fullTitle,
+          subtitle: `${schema?.displayName || obj.ref.type} (${obj.ref.type}/${obj.ref.id})`,
+          lines: previewLines,
+        },
+        data: obj,
+      };
+    });
+
+    const pairEdges = new Map();
+    const canvasEdges = [];
+    for (const link of graph.edges ?? []) {
+      const src = JSON.stringify(link.from);
+      const tgt = JSON.stringify(link.to);
+      if (!currentObjects.has(src) || !currentObjects.has(tgt)) continue;
+      // Collapse reverse traversal of the same link type between the same two objects into one clean edge
+      const a = src < tgt ? src : tgt;
+      const b = src < tgt ? tgt : src;
+      const pairTypeKey = `${link.type}|${a}|${b}`;
+      const existing = pairEdges.get(pairTypeKey);
+      if (existing) {
+        if (link.name && link.name !== existing.label && !existing._reverseNames.has(link.name)) {
+          existing._reverseNames.add(link.name);
+          existing.tooltip.lines.push(`反向导航: ${link.name}`);
+        }
+        continue;
+      }
+      const edgeItem = {
+        id: pairTypeKey,
+        source: src,
+        target: tgt,
+        label: link.name || link.type,
+        sublabel: link.type,
+        _reverseNames: new Set([link.name]),
+        tooltip: {
+          title: link.name || link.type,
+          subtitle: link.type,
+          lines: [`${titleOf(currentObjects.get(src))} → ${titleOf(currentObjects.get(tgt))}`],
+        },
+        data: link,
+      };
+      pairEdges.set(pairTypeKey, edgeItem);
+      canvasEdges.push(edgeItem);
+    }
+
+    const { createGraphCanvas } = await loadModule(() => import('./graph-canvas.js'));
+    if (seq !== loadGeneration || !canvasHost.isConnected) return;
+
+    destroyGraph();
+    graphController = createGraphCanvas(canvasHost, {
+      layout: graphLayout,
+      nodes: canvasNodes,
+      edges: canvasEdges,
+      selectedNodeId: currentObjects.has(rootKey) ? rootKey : null,
+      ariaLabel: '关系与模拟对象网络图谱',
+      emptyText: '当前对象暂无可见的关联关系。',
+      onSelectNode: (node) => {
+        void showNodeInspector(node?.data ?? null).catch((error) => notice(error.message, true));
+      },
+      onDoubleClickNode: async (node) => {
+        if (!node?.data) return;
+        const nextRef = node.data.ref;
+        type.value = nextRef.type;
+        id.value = nextRef.id;
+        state.graphRoot = nextRef;
+        await populateObjectPicker(nextRef.type);
+        await load();
+      },
+    });
+    cleanup = destroyGraph;
+
+    graphStats.replaceChildren(
+      element('span', { class: 'graph-stat-pill' }, `节点 ${canvasNodes.length}`),
+      element('span', { class: 'graph-stat-pill' }, `连线 ${canvasEdges.length}`),
+      ...(state.scenario ? [element('span', { class: 'graph-stat-pill accent' }, '方案 ' + state.scenario.slice(0, 8))] : []),
+      element('span', { class: 'spacer' }),
+      element('span', { class: 'graph-hint-text' }, '单击查看详情 · 双击切换中心展开 · 滚轮缩放 · 拖拽移位'),
+    );
+
+    const rootObj = currentObjects.get(rootKey) ?? graph.nodes[0] ?? null;
+    await showNodeInspector(rootObj);
   };
+
+  type.addEventListener('change', async () => {
+    id.value = '';
+    await populateObjectPicker(type.value);
+    if (pickerCandidates.length > 0) {
+      id.value = pickerCandidates[0].id;
+    }
+  });
+  id.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void load().catch((error) => notice(error.message, true));
+    }
+  });
+
+  const graphSurface = element(
+    'section',
+    { class: 'surface relations-graph-surface' },
+    element(
+      'div',
+      { class: 'graph-toolbar' },
+      element('span', { class: 'graph-toolbar-title' }, '对象关联网络'),
+      element('span', { class: 'spacer' }),
+      element('div', { class: 'graph-toolbar-pills', role: 'group', 'aria-label': '图谱布局' }, ...layoutButtons),
+    ),
+    truncateBanner,
+    canvasHost,
+    graphStats,
+  );
+
   $('#main').replaceChildren(
     heading(
       '关系与模拟',
@@ -2056,10 +3113,12 @@ async function renderGraph() {
     ),
     element(
       'div',
-      { class: 'toolbar' },
+      { class: 'toolbar graph-query-toolbar' },
       type,
       id,
-      field('关系深度', depth),
+      datalist,
+      element('label', { class: 'inline-select-label' }, '深度', depth),
+      element('label', { class: 'inline-select-label' }, '上限', limitSelect),
       button('展开关系', load, 'primary'),
       button('比较计算', () => {
         const functions = state.model.functionTypes.filter((fn) => !fn.edits && !fn.source);
@@ -2128,11 +3187,9 @@ async function renderGraph() {
         modal('选择模拟函数', element('div', {}, picker, holder));
       }),
     ),
-    surface(
-      diagram,
-      element('div', { class: 'legend' }, '点击节点可继续展开。图中仅显示当前身份可读取的对象。'),
-    ),
+    element('div', { class: 'relations-graph-layout' }, graphSurface, inspector),
   );
+  await populateObjectPicker(type.value);
   await load();
 }
 async function renderPublishedWorkflows() {
@@ -2573,7 +3630,7 @@ async function renderProcesses(reviewPage = 1) {
   ]);
   const machinery = element('div', { class: 'section' });
   const loadMachinery = async () => {
-    const { renderMachinery } = await import('./machinery.js');
+    const { renderMachinery } = await loadModule(() => import('./machinery.js'));
     await renderMachinery(machinery, { observationPreset: await solution.observationPreset?.(), preferredProcess:solution.preferredProcess, actions:state.model?.actionTypes ?? [], functions:state.model?.functionTypes ?? [],
       objectTypes:state.model?.objectTypes ?? [], scopes:state.identity?.scopes ?? [], evaluate:(name,input)=>request('/ontology/functions',{ontology:state.ontology,function:name,input}),
       element, button, field, select, table, modal, jsonInput, service, proposalDialog,
@@ -2689,7 +3746,7 @@ async function setOrganization(orgId) {
   updateTopbarContext();
 }
 async function renderOrganizationsPage() {
-  const { renderOrganizations } = await import('./organizations.js');
+  const { renderOrganizations } = await loadModule(() => import('./organizations.js'));
   await renderOrganizations($('#main'), {
     element, field, button, heading, surface, table, empty, notice, modal, select, service, state, setOrganization, refreshOrganizations,
   });
@@ -2697,7 +3754,7 @@ async function renderOrganizationsPage() {
 async function renderPipelinesPage() {
   const container = element('div');
   $('#main').replaceChildren(container);
-  const { renderPipelines } = await import('./pipelines.js');
+  const { renderPipelines } = await loadModule(() => import('./pipelines.js'));
   if (!container.isConnected) return;
   await renderPipelines(container, {
     element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, handleAuthExpired,
@@ -2711,14 +3768,14 @@ async function renderPipelinesPage() {
   });
 }
 async function renderGovernanceBundlesPage() {
-  const { renderGovernanceBundles } = await import('./governance-bundles.js');
+  const { renderGovernanceBundles } = await loadModule(() => import('./governance-bundles.js'));
   await renderGovernanceBundles($('#main'), {
     element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
     openInstallation: id => { state.solutionInstallation = id; navigate('solutionViews'); },
   });
 }
 async function renderSqlStudioPage() {
-  const { renderSqlStudio } = await import('./sql-studio.js');
+  const { renderSqlStudio } = await loadModule(() => import('./sql-studio.js'));
   await renderSqlStudio($('#main'), {
     element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, stringify, download,
   });
@@ -2729,7 +3786,7 @@ const pages = {
   solutionViews: async () => {
     const container = element('div');
     $('#main').replaceChildren(container);
-    const { renderSolutionViews } = await import('./solution-views.js');
+    const { renderSolutionViews } = await loadModule(() => import('./solution-views.js'));
     await renderSolutionViews(container, {
       element, field, button, heading, surface, table, empty, service, request, jsonSchemaForm, stringify,
       ontology: state.ontology, organization: state.organization, installationId: state.solutionInstallation,
@@ -2758,6 +3815,19 @@ async function render() {
     await pages[state.page]();
   } catch (error) {
     if (generation !== renderGeneration) return;
+    if (error?.staleBuild || isStaleModuleImportError(error)) {
+      showUpgradeReloadNotice();
+      $('#main').replaceChildren(
+        heading(document.querySelector(`[data-page="${state.page}"]`)?.textContent || '工作台'),
+        element(
+          'div',
+          { class: 'upgrade-banner', role: 'alert' },
+          element('span', {}, '工作台已升级到新版本，请刷新页面加载最新界面'),
+          button('刷新页面', () => location.reload(), 'primary'),
+        ),
+      );
+      return;
+    }
     $('#main').replaceChildren(
       heading(document.querySelector(`[data-page="${state.page}"]`)?.textContent || '工作台'),
       element('div', { class: 'error' }, error.message),

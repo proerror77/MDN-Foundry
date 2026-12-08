@@ -23,6 +23,7 @@ export const graphSchema = z.strictObject({
   object: objectRefSchema,
   depth: z.number().int().min(1).max(3).default(1),
   limit: z.number().int().min(1).max(150).default(60),
+  truncate: z.boolean().default(false),
 });
 export const mapSchema = z.strictObject({ query: querySchema, property: z.string().default('coordinates') });
 export async function initializeApplications(db: Database) {
@@ -151,8 +152,10 @@ export class Applications {
     const root = await objects.read(input.object),
       nodes = new Map([[JSON.stringify(root.ref), root]]),
       edges: unknown[] = [];
+    let truncated = false;
     let frontier = [root.ref];
     for (let depth = 0; depth < input.depth; depth++) {
+      if (!frontier.length) break;
       const next: ObjectRef[] = [];
       for (const ref of frontier) {
         const links = [...model.links.values()].flatMap((link) =>
@@ -164,11 +167,40 @@ export class Applications {
           if (!access.canDefine(model, 'link', link.type)) continue;
           const target = model.navigation(ref.type, link.name).target;
           if (!access.canRead(model, target)) continue;
-          for (const neighbor of await objects.follow(ref, link.name, ref.type, input.limit)) {
+          let neighbors;
+          if (!input.truncate) {
+            neighbors = await objects.follow(ref, link.name, ref.type, input.limit);
+          } else {
+            try {
+              neighbors = await objects.follow(ref, link.name, ref.type, input.limit);
+            } catch (error) {
+              if (!(error instanceof Conflict) || !/complete read limit/i.test(error.message)) throw error;
+              // Single relationship exceeded input.limit; page bounded results instead of failing.
+              truncated = true;
+              neighbors = [];
+              let cursor: string | undefined;
+              while (neighbors.length < input.limit) {
+                const page = await objects.query({
+                  type: target,
+                  from: { object: ref, link: link.name },
+                  limit: Math.min(100, input.limit - neighbors.length),
+                  ...(cursor ? { cursor } : {}),
+                });
+                neighbors.push(...page.items);
+                cursor = page.cursor;
+                if (!cursor) break;
+              }
+            }
+          }
+          for (const neighbor of neighbors) {
             const key = JSON.stringify(neighbor.ref);
             if (!nodes.has(key)) {
-              if (nodes.size === input.limit)
-                throw new Conflict('Graph exceeds the selected node limit; reduce depth');
+              if (nodes.size >= input.limit) {
+                if (!input.truncate)
+                  throw new Conflict('Graph exceeds the selected node limit; reduce depth');
+                truncated = true;
+                continue;
+              }
               nodes.set(key, neighbor);
               next.push(neighbor.ref);
             }
@@ -178,7 +210,7 @@ export class Applications {
       }
       frontier = next;
     }
-    return { nodes: [...nodes.values()], edges };
+    return { nodes: [...nodes.values()], edges, truncated, limit: input.limit };
   }
   async map(access: Access, model: PublishedOntology, raw: unknown) {
     const input = mapSchema.parse(raw),

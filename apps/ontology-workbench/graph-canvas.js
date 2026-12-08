@@ -1,0 +1,1648 @@
+// Zero-SVG 60fps HiDPI HTML5 Canvas 2D interactive network graph engine.
+// Designed for MDN Foundry Ontology Workbench (Operate Light aesthetic).
+// Zero external dependencies, zero SVG, safe DOM node APIs only.
+
+const PALETTE = [
+  '#0f6258', // Foundry teal
+  '#1d5fa7', // Cobalt
+  '#4f46e5', // Indigo
+  '#0e7490', // Cyan
+  '#b45309', // Amber
+  '#15803d', // Emerald
+  '#be123c', // Rose
+  '#475569', // Slate
+];
+
+const FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif";
+const FONT_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
+
+const MIN_ZOOM = 0.22;
+const MAX_ZOOM = 2.8;
+const CARD_MIN_W = 152;
+const CARD_MAX_W = 244;
+const CARD_H_FULL = 56;
+const CARD_H_COMPACT = 42;
+const CARD_RADIUS = 8;
+
+function hashString(text) {
+  let h = 2166136261;
+  const s = String(text ?? '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function categoryColor(key) {
+  return PALETTE[hashString(key || 'default') % PALETTE.length];
+}
+
+function clamp(v, min, max) {
+  return v < min ? min : v > max ? max : v;
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function roundedRectPath(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function truncateText(ctx, text, maxWidth) {
+  const s = String(text ?? '');
+  if (!s || maxWidth <= 8) return '';
+  if (ctx.measureText(s).width <= maxWidth) return s;
+  const ellipsis = '…';
+  const ellW = ctx.measureText(ellipsis).width;
+  if (ellW >= maxWidth) return ellipsis;
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(s.slice(0, mid)).width + ellW <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return s.slice(0, lo) + ellipsis;
+}
+
+// Compute intersection point of a ray starting at box center (cx, cy) toward (tx, ty)
+// with the box boundary (halfW, halfH) expanded by pad.
+function intersectBox(cx, cy, halfW, halfH, tx, ty, pad = 3) {
+  const dx = tx - cx;
+  const dy = ty - cy;
+  if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) return { x: cx, y: cy };
+  const hw = halfW + pad;
+  const hh = halfH + pad;
+  const sx = Math.abs(dx) > 1e-4 ? hw / Math.abs(dx) : Infinity;
+  const sy = Math.abs(dy) > 1e-4 ? hh / Math.abs(dy) : Infinity;
+  const t = Math.min(sx, sy);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+function quadPoint(p0, c, p2, t) {
+  const mt = 1 - t;
+  return {
+    x: mt * mt * p0.x + 2 * mt * t * c.x + t * t * p2.x,
+    y: mt * mt * p0.y + 2 * mt * t * c.y + t * t * p2.y,
+  };
+}
+
+function quadTangent(p0, c, p2, t) {
+  const mt = 1 - t;
+  return {
+    x: 2 * mt * (c.x - p0.x) + 2 * t * (p2.x - c.x),
+    y: 2 * mt * (c.y - p0.y) + 2 * t * (p2.y - c.y),
+  };
+}
+
+function distToSegmentSq(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return (px - ax) ** 2 + (py - ay) ** 2;
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+  const projX = ax + t * dx;
+  const projY = ay + t * dy;
+  return (px - projX) ** 2 + (py - projY) ** 2;
+}
+
+function dom(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== false && v !== null) el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child !== undefined && child !== null && child !== false) {
+      el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+  }
+  return el;
+}
+
+export function createGraphCanvas(container, options = {}) {
+  const state = {
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    edgeById: new Map(),
+    edgeGeoms: [],
+    adjacency: new Map(),
+    layout: options.layout || 'force',
+    selectedNodeId: options.selectedNodeId ?? null,
+    selectedEdgeId: options.selectedEdgeId ?? null,
+    hoveredNodeId: null,
+    hoveredEdgeId: null,
+    searchMatches: null, // Set<string> | null
+    showEdgeLabels: options.showEdgeLabels || 'auto',
+    emptyText: options.emptyText || '暂无可展示的关系图谱数据。',
+    // Camera in world coordinates: screenX = (worldX - cam.x) * cam.zoom + width / 2
+    cam: { x: 0, y: 0, zoom: 1 },
+    camTarget: null, // { x, y, zoom } for smooth fly-to
+    // Physics & animation
+    alpha: 0,
+    layoutTargets: null, // Map<id, { x, y }> for smooth transitions into radial/hierarchical
+    draggingNode: null,
+    dragMoved: false,
+    dragStartScreen: null,
+    dragNodeOffset: null,
+    panning: false,
+    panStartScreen: null,
+    panStartCam: null,
+    lastClick: { id: null, time: 0 },
+    hasUserMovedCamera: false,
+    width: 600,
+    height: 500,
+    dpr: Math.min(window.devicePixelRatio || 1, 2.5),
+    rafId: 0,
+    destroyed: false,
+    reducedMotion: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false,
+  };
+
+  // Build pure HTML wrapper (ZERO SVG anywhere inside viewport!)
+  const viewport = dom('div', { class: 'graph-viewport', 'data-graph-engine': 'canvas2d' });
+  const canvas = dom('canvas', {
+    class: 'graph-canvas',
+    tabindex: '0',
+    role: 'img',
+    'aria-label': options.ariaLabel || '交互式本体关系网络图谱',
+  });
+  const srSummary = dom('div', { class: 'sr-only', 'aria-live': 'polite' });
+  const emptyOverlay = dom('div', { class: 'graph-empty-overlay', hidden: true }, state.emptyText);
+  const tooltip = dom('div', { class: 'graph-tooltip', hidden: true });
+
+  const zoomReadout = dom('span', { class: 'graph-zoom-readout', 'aria-label': '当前缩放比例' }, '100%');
+  const controls = dom(
+    'div',
+    { class: 'graph-controls', role: 'toolbar', 'aria-label': '图谱视图控制' },
+    dom('button', { type: 'button', class: 'graph-ctrl-btn', title: '放大', 'aria-label': '放大', onclick: () => api.zoomBy(1.25) }, '+'),
+    zoomReadout,
+    dom('button', { type: 'button', class: 'graph-ctrl-btn', title: '缩小', 'aria-label': '缩小', onclick: () => api.zoomBy(0.8) }, '−'),
+    dom('span', { class: 'graph-ctrl-sep', 'aria-hidden': 'true' }),
+    dom('button', { type: 'button', class: 'graph-ctrl-btn text', title: '适应画布', onclick: () => api.fitToView(true) }, '适应画布'),
+    dom('button', { type: 'button', class: 'graph-ctrl-btn text', title: '重新排布', onclick: () => api.relayout() }, '重新排布'),
+  );
+
+  viewport.append(canvas, srSummary, emptyOverlay, tooltip, controls);
+  container.replaceChildren(viewport);
+
+  const ctx = canvas.getContext('2d');
+
+  // --- Coordinate transforms ---
+  function screenToWorld(sx, sy) {
+    return {
+      x: (sx - state.width / 2) / state.cam.zoom + state.cam.x,
+      y: (sy - state.height / 2) / state.cam.zoom + state.cam.y,
+    };
+  }
+
+  function worldToScreen(wx, wy) {
+    return {
+      x: (wx - state.cam.x) * state.cam.zoom + state.width / 2,
+      y: (wy - state.cam.y) * state.cam.zoom + state.height / 2,
+    };
+  }
+
+  function updateZoomReadout() {
+    zoomReadout.textContent = Math.round(state.cam.zoom * 100) + '%';
+  }
+
+  // --- Sizing & HiDPI ---
+  function resize() {
+    if (state.destroyed) return;
+    const rect = viewport.getBoundingClientRect();
+    const w = Math.max(240, Math.round(rect.width || container.clientWidth || 640));
+    const h = Math.max(280, Math.round(rect.height || container.clientHeight || 520));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const sizeChanged = w !== state.width || h !== state.height;
+    if (!sizeChanged && dpr === state.dpr && canvas.width === Math.round(w * dpr)) {
+      return;
+    }
+    state.width = w;
+    state.height = h;
+    state.dpr = dpr;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    if (sizeChanged && state.nodes.length > 0 && !state.hasUserMovedCamera) {
+      fitToView(false);
+    } else {
+      scheduleFrame();
+    }
+  }
+
+  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+  if (resizeObserver) resizeObserver.observe(viewport);
+
+  // --- Node geometry measurement ---
+  function measureNode(node) {
+    ctx.save();
+    ctx.font = `600 13px ${FONT_SANS}`;
+    const labelW = ctx.measureText(node.label || node.id).width;
+    let subW = 0;
+    if (node.sublabel) {
+      ctx.font = `500 10.5px ${FONT_MONO}`;
+      subW = ctx.measureText(node.sublabel).width;
+    }
+    let badgeW = 0;
+    if (node.badge) {
+      ctx.font = `600 10px ${FONT_SANS}`;
+      badgeW = ctx.measureText(node.badge).width + 14;
+    }
+    ctx.restore();
+    const contentW = Math.max(labelW + (badgeW ? badgeW + 10 : 0), subW) + 28;
+    node.w = clamp(Math.ceil(contentW), CARD_MIN_W, CARD_MAX_W);
+    node.h = node.sublabel ? CARD_H_FULL : CARD_H_COMPACT;
+    node.badgeW = badgeW;
+  }
+
+  // --- Adjacency & parallel edge grouping ---
+  function rebuildTopology() {
+    state.adjacency.clear();
+    for (const n of state.nodes) {
+      state.adjacency.set(n.id, new Set());
+      n.degree = 0;
+    }
+    const pairBuckets = new Map();
+    const selfBuckets = new Map();
+    for (const e of state.edges) {
+      const src = state.nodeById.get(e.source);
+      const tgt = state.nodeById.get(e.target);
+      if (!src || !tgt) {
+        e._valid = false;
+        continue;
+      }
+      e._valid = true;
+      src.degree++;
+      if (e.source !== e.target) tgt.degree++;
+      state.adjacency.get(e.source)?.add(e.target);
+      state.adjacency.get(e.target)?.add(e.source);
+
+      if (e.source === e.target) {
+        const list = selfBuckets.get(e.source) ?? [];
+        list.push(e);
+        selfBuckets.set(e.source, list);
+      } else {
+        const a = e.source < e.target ? e.source : e.target;
+        const b = e.source < e.target ? e.target : e.source;
+        const key = a + '\0' + b;
+        const list = pairBuckets.get(key) ?? [];
+        list.push(e);
+        pairBuckets.set(key, list);
+      }
+    }
+    for (const list of pairBuckets.values()) {
+      const count = list.length;
+      list.forEach((e, idx) => {
+        e._pairIndex = idx;
+        e._pairCount = count;
+        e._canonical = e.source < e.target ? 1 : -1;
+      });
+    }
+    for (const list of selfBuckets.values()) {
+      list.forEach((e, idx) => {
+        e._loopIndex = idx;
+        e._loopCount = list.length;
+      });
+    }
+  }
+
+  // --- Initial placement & layout algorithms ---
+  function seedForcePositions(preserveExisting) {
+    const count = state.nodes.length;
+    if (!count) return;
+    // Sort deterministically by root first, then highest degree, then id
+    const ordered = [...state.nodes].sort((a, b) => {
+      if (a.isRoot !== b.isRoot) return a.isRoot ? -1 : 1;
+      if (b.degree !== a.degree) return b.degree - a.degree;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    const spread = Math.max(150, Math.sqrt(count) * 110);
+    ordered.forEach((n, idx) => {
+      if (preserveExisting && Number.isFinite(n.x) && Number.isFinite(n.y)) return;
+      if (idx === 0) {
+        n.x = 0;
+        n.y = 0;
+      } else {
+        const r = Math.sqrt(idx / count) * spread + 90;
+        const theta = idx * goldenAngle + (hashString(n.id) % 360) * 0.0005;
+        n.x = Math.cos(theta) * r;
+        n.y = Math.sin(theta) * r * 0.78;
+      }
+      n.vx = 0;
+      n.vy = 0;
+    });
+  }
+
+  function computeRadialTargets() {
+    const targets = new Map();
+    const count = state.nodes.length;
+    if (!count) return targets;
+    const root = state.nodes.find((n) => n.isRoot) ||
+      [...state.nodes].sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id))[0];
+
+    // BFS rings from root (disconnected nodes go to outer ring)
+    const dist = new Map([[root.id, 0]]);
+    const queue = [root.id];
+    while (queue.length) {
+      const cur = queue.shift();
+      const d = dist.get(cur);
+      const neighbors = [...(state.adjacency.get(cur) ?? [])].sort();
+      for (const nb of neighbors) {
+        if (!dist.has(nb)) {
+          dist.set(nb, d + 1);
+          queue.push(nb);
+        }
+      }
+    }
+    const maxConn = Math.max(0, ...dist.values());
+    const rings = new Map();
+    for (const n of state.nodes) {
+      const layer = dist.has(n.id) ? dist.get(n.id) : maxConn + 1;
+      const arr = rings.get(layer) ?? [];
+      arr.push(n);
+      rings.set(layer, arr);
+    }
+
+    const sortedLayers = [...rings.keys()].sort((a, b) => a - b);
+    let prevRadius = 0;
+    for (const layer of sortedLayers) {
+      const ringNodes = rings.get(layer).sort((a, b) => {
+        const cA = a.category || '';
+        const cB = b.category || '';
+        return cA.localeCompare(cB) || b.degree - a.degree || a.id.localeCompare(b.id);
+      });
+      if (layer === 0 && ringNodes.length === 1) {
+        targets.set(ringNodes[0].id, { x: 0, y: 0 });
+        prevRadius = 0;
+        continue;
+      }
+      const neededCircumference = ringNodes.reduce((sum, n) => sum + Math.max(n.w, 180) + 46, 0);
+      const radius = Math.max(prevRadius + 210, neededCircumference / (Math.PI * 2));
+      prevRadius = radius;
+      const step = (Math.PI * 2) / ringNodes.length;
+      const offset = -Math.PI / 2 + (layer % 2 === 0 ? 0 : step * 0.5);
+      ringNodes.forEach((n, i) => {
+        const angle = offset + i * step;
+        targets.set(n.id, {
+          x: Math.cos(angle) * radius,
+          y: Math.sin(angle) * radius * 0.85,
+        });
+      });
+    }
+    return targets;
+  }
+
+  function computeHierarchicalTargets() {
+    const targets = new Map();
+    const count = state.nodes.length;
+    if (!count) return targets;
+
+    const root = state.nodes.find((n) => n.isRoot);
+    const layers = new Map();
+
+    if (root) {
+      const dist = new Map([[root.id, 0]]);
+      const q = [root.id];
+      while (q.length) {
+        const cur = q.shift();
+        const d = dist.get(cur);
+        for (const nb of [...(state.adjacency.get(cur) ?? [])].sort()) {
+          if (!dist.has(nb)) {
+            dist.set(nb, d + 1);
+            q.push(nb);
+          }
+        }
+      }
+      const maxD = Math.max(0, ...dist.values());
+      for (const n of state.nodes) {
+        const lvl = dist.has(n.id) ? dist.get(n.id) : maxD + 1;
+        const arr = layers.get(lvl) ?? [];
+        arr.push(n);
+        layers.set(lvl, arr);
+      }
+    } else {
+      // Schema / undirected clustering by connectivity tier:
+      // Tier 0: core hubs (top degree); Tier 1: connected domain types; Tier 2: leaves; Tier 3: isolated
+      const degrees = state.nodes.map((n) => n.degree).sort((a, b) => b - a);
+      const hubCutoff = Math.max(3, degrees[Math.min(Math.floor(count * 0.2), count - 1)] || 3);
+      for (const n of state.nodes) {
+        let lvl = 1;
+        if (n.degree === 0) lvl = 3;
+        else if (n.degree >= hubCutoff) lvl = 0;
+        else if (n.degree === 1) lvl = 2;
+        const arr = layers.get(lvl) ?? [];
+        arr.push(n);
+        layers.set(lvl, arr);
+      }
+    }
+
+    const rowGap = 152;
+    const colGap = 42;
+    const maxPerRow = 6;
+    const visualRows = [];
+
+    for (const lvl of [...layers.keys()].sort((a, b) => a - b)) {
+      const group = layers.get(lvl).sort((a, b) => {
+        const cA = a.category || '';
+        const cB = b.category || '';
+        return cA.localeCompare(cB) || b.degree - a.degree || a.id.localeCompare(b.id);
+      });
+      for (let i = 0; i < group.length; i += maxPerRow) {
+        visualRows.push(group.slice(i, i + maxPerRow));
+      }
+    }
+
+    const totalH = (visualRows.length - 1) * rowGap;
+    visualRows.forEach((row, rIdx) => {
+      const y = rIdx * rowGap - totalH / 2;
+      const totalW = row.reduce((sum, n) => sum + n.w, 0) + Math.max(0, row.length - 1) * colGap;
+      let cursorX = -totalW / 2;
+      for (const n of row) {
+        targets.set(n.id, { x: cursorX + n.w / 2, y });
+        cursorX += n.w + colGap;
+      }
+    });
+    return targets;
+  }
+
+  // --- Damped Force-Directed physics tick ---
+  function stepForcePhysics() {
+    const nodes = state.nodes;
+    const nLen = nodes.length;
+    if (nLen <= 1) {
+      state.alpha = 0;
+      return false;
+    }
+
+    const alpha = state.alpha;
+    const repulsion = 36000;
+    const gravity = 0.016;
+    const padX = 40;
+    const padY = 32;
+
+    // 1. Coulomb repulsion + bounding-box separation
+    for (let i = 0; i < nLen; i++) {
+      const a = nodes[i];
+      for (let j = i + 1; j < nLen; j++) {
+        const b = nodes[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let distSq = dx * dx + dy * dy;
+        if (distSq < 1) {
+          const angle = ((i * 73 + j * 37) % 360) * (Math.PI / 180);
+          dx = Math.cos(angle) * 2;
+          dy = Math.sin(angle) * 2;
+          distSq = 4;
+        }
+        const dist = Math.sqrt(distSq);
+        const f = (repulsion * alpha) / Math.max(distSq, 1200);
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        if (!a.pinned && a !== state.draggingNode) {
+          a.vx -= fx;
+          a.vy -= fy;
+        }
+        if (!b.pinned && b !== state.draggingNode) {
+          b.vx += fx;
+          b.vy += fy;
+        }
+
+        // Exact AABB collision push with generous card clearance
+        const minX = (a.w + b.w) / 2 + padX;
+        const minY = (a.h + b.h) / 2 + padY;
+        const overlapX = minX - Math.abs(dx);
+        const overlapY = minY - Math.abs(dy);
+        if (overlapX > 0 && overlapY > 0) {
+          const pushStrength = 0.42;
+          if (overlapX < overlapY) {
+            const sign = dx >= 0 ? 1 : -1;
+            const shift = overlapX * pushStrength * sign;
+            if (!a.pinned && a !== state.draggingNode) a.x -= shift * 0.5;
+            if (!b.pinned && b !== state.draggingNode) b.x += shift * 0.5;
+          } else {
+            const sign = dy >= 0 ? 1 : -1;
+            const shift = overlapY * pushStrength * sign;
+            if (!a.pinned && a !== state.draggingNode) a.y -= shift * 0.5;
+            if (!b.pinned && b !== state.draggingNode) b.y += shift * 0.5;
+          }
+        }
+      }
+    }
+
+    // 2. Hooke spring attraction along valid non-self edges
+    const seenPairs = new Set();
+    for (const e of state.edges) {
+      if (!e._valid || e.source === e.target) continue;
+      const pairKey = e.source < e.target ? e.source + '\0' + e.target : e.target + '\0' + e.source;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+
+      const a = state.nodeById.get(e.source);
+      const b = state.nodeById.get(e.target);
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      const restLen = 275 + Math.min(4, (e._pairCount || 1) - 1) * 36;
+      const k = 0.045 * alpha;
+      const force = (dist - restLen) * k;
+      const fx = (dx / dist) * force;
+      const fy = (dy / dist) * force;
+      if (!a.pinned && a !== state.draggingNode) {
+        a.vx += fx;
+        a.vy += fy;
+      }
+      if (!b.pinned && b !== state.draggingNode) {
+        b.vx -= fx;
+        b.vy -= fy;
+      }
+    }
+
+    // 3. Center gravity & damped velocity integration
+    let maxSpeed = 0;
+    const damping = 0.80;
+    const maxStep = 28;
+    for (const n of nodes) {
+      if (n.pinned || n === state.draggingNode) {
+        n.vx = 0;
+        n.vy = 0;
+        continue;
+      }
+      n.vx -= n.x * gravity * alpha;
+      n.vy -= n.y * gravity * alpha;
+      n.vx *= damping;
+      n.vy *= damping;
+      const speed = Math.hypot(n.vx, n.vy);
+      if (speed > maxStep) {
+        n.vx = (n.vx / speed) * maxStep;
+        n.vy = (n.vy / speed) * maxStep;
+      }
+      n.x += n.vx;
+      n.y += n.vy;
+      if (speed > maxSpeed) maxSpeed = speed;
+    }
+
+    state.alpha *= 0.965;
+    if (state.alpha < 0.008 && maxSpeed < 0.16 && !state.draggingNode) {
+      state.alpha = 0;
+      return false;
+    }
+    return true;
+  }
+
+  function stepLayoutTransition() {
+    if (!state.layoutTargets) return false;
+    let moving = false;
+    const rate = state.reducedMotion ? 1 : 0.22;
+    for (const n of state.nodes) {
+      if (n === state.draggingNode) continue;
+      const target = state.layoutTargets.get(n.id);
+      if (!target) continue;
+      const dx = target.x - n.x;
+      const dy = target.y - n.y;
+      if (Math.abs(dx) < 0.35 && Math.abs(dy) < 0.35) {
+        n.x = target.x;
+        n.y = target.y;
+      } else {
+        n.x += dx * rate;
+        n.y += dy * rate;
+        moving = true;
+      }
+    }
+    if (!moving) state.layoutTargets = null;
+    return moving;
+  }
+
+  function stepCameraTween() {
+    if (!state.camTarget) return false;
+    const rate = state.reducedMotion ? 1 : 0.2;
+    const t = state.camTarget;
+    const dx = t.x - state.cam.x;
+    const dy = t.y - state.cam.y;
+    const dz = t.zoom - state.cam.zoom;
+    if (Math.abs(dx) < 0.4 && Math.abs(dy) < 0.4 && Math.abs(dz) < 0.002) {
+      state.cam.x = t.x;
+      state.cam.y = t.y;
+      state.cam.zoom = t.zoom;
+      state.camTarget = null;
+      updateZoomReadout();
+      return false;
+    }
+    state.cam.x += dx * rate;
+    state.cam.y += dy * rate;
+    state.cam.zoom += dz * rate;
+    updateZoomReadout();
+    return true;
+  }
+
+  // --- Spotlight opacity targets & smooth lerp ---
+  function getFocusSet() {
+    const focusNodeId = state.hoveredNodeId ?? state.selectedNodeId;
+    const focusEdgeId = !state.hoveredNodeId ? (state.hoveredEdgeId ?? state.selectedEdgeId) : null;
+    if (focusNodeId && state.nodeById.has(focusNodeId)) {
+      const neighbors = state.adjacency.get(focusNodeId) ?? new Set();
+      return { kind: 'node', nodeId: focusNodeId, neighbors };
+    }
+    if (focusEdgeId && state.edgeById.has(focusEdgeId)) {
+      const edge = state.edgeById.get(focusEdgeId);
+      return { kind: 'edge', edgeId: focusEdgeId, endpoints: new Set([edge.source, edge.target]) };
+    }
+    if (state.searchMatches && state.searchMatches.size > 0) {
+      return { kind: 'search', matches: state.searchMatches };
+    }
+    return null;
+  }
+
+  function stepSpotlightAlphas(focus) {
+    let changing = false;
+    const rate = state.reducedMotion ? 1 : 0.24;
+    for (const n of state.nodes) {
+      let target = 1;
+      if (focus) {
+        if (focus.kind === 'node') {
+          target = n.id === focus.nodeId || focus.neighbors.has(n.id) ? 1 : 0.18;
+        } else if (focus.kind === 'edge') {
+          target = focus.endpoints.has(n.id) ? 1 : 0.18;
+        } else if (focus.kind === 'search') {
+          target = focus.matches.has(n.id) ? 1 : 0.22;
+        }
+      }
+      if (n._opacity === undefined) n._opacity = target;
+      const diff = target - n._opacity;
+      if (Math.abs(diff) < 0.008) {
+        n._opacity = target;
+      } else {
+        n._opacity += diff * rate;
+        changing = true;
+      }
+    }
+    for (const e of state.edges) {
+      if (!e._valid) continue;
+      let target = 1;
+      if (focus) {
+        if (focus.kind === 'node') {
+          target = e.source === focus.nodeId || e.target === focus.nodeId ? 1 : 0.14;
+        } else if (focus.kind === 'edge') {
+          target = e.id === focus.edgeId ? 1 : 0.14;
+        } else if (focus.kind === 'search') {
+          target = focus.matches.has(e.source) || focus.matches.has(e.target) ? 0.9 : 0.16;
+        }
+      }
+      if (e._opacity === undefined) e._opacity = target;
+      const diff = target - e._opacity;
+      if (Math.abs(diff) < 0.008) {
+        e._opacity = target;
+      } else {
+        e._opacity += diff * rate;
+        changing = true;
+      }
+    }
+    return changing;
+  }
+
+  // --- Edge geometry computation (automatic parallel curving + self-loops + box clipping) ---
+  function computeEdgeGeometries() {
+    const geoms = [];
+    for (const e of state.edges) {
+      if (!e._valid) continue;
+      const src = state.nodeById.get(e.source);
+      const tgt = state.nodeById.get(e.target);
+
+      if (e.source === e.target) {
+        // Self-loop arcing gracefully off top-right corner of the card
+        const loopIdx = e._loopIndex || 0;
+        const spread = 44 + loopIdx * 28;
+        const p0 = { x: src.x + src.w * 0.26, y: src.y - src.h / 2 - 2 };
+        const p2 = { x: src.x + src.w / 2 + 2, y: src.y - src.h * 0.12 };
+        const c = { x: src.x + src.w / 2 + spread * 1.15, y: src.y - src.h / 2 - spread * 1.15 };
+        const mid = quadPoint(p0, c, p2, 0.5);
+        const tan = quadTangent(p0, c, p2, 0.96);
+        geoms.push({
+          edge: e,
+          isSelf: true,
+          p0,
+          c,
+          p2,
+          mid,
+          arrowAngle: Math.atan2(tan.y, tan.x),
+          pill: null,
+        });
+        continue;
+      }
+
+      const dx = tgt.x - src.x;
+      const dy = tgt.y - src.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+
+      // Canonical normal vector so A->B and B->A fan out on OPPOSITE sides
+      const canonDx = e._canonical * dx;
+      const canonDy = e._canonical * dy;
+      const nx = -canonDy / dist;
+      const ny = canonDx / dist;
+
+      const pairCount = e._pairCount || 1;
+      const pairIdx = e._pairIndex || 0;
+      const offsetSlot = pairIdx - (pairCount - 1) / 2;
+      const curveOffset = pairCount === 1 ? 0 : offsetSlot * clamp(dist * 0.25, 50, 86);
+
+      const midBaseX = (src.x + tgt.x) / 2;
+      const midBaseY = (src.y + tgt.y) / 2;
+      const c = { x: midBaseX + nx * curveOffset, y: midBaseY + ny * curveOffset };
+
+      // Clip endpoints cleanly to rounded card perimeters using control point tangent direction
+      const p0 = intersectBox(src.x, src.y, src.w / 2, src.h / 2, c.x, c.y, 2);
+      const p2 = intersectBox(tgt.x, tgt.y, tgt.w / 2, tgt.h / 2, c.x, c.y, 4);
+      const labelT = pairCount >= 3 ? 0.5 + (pairIdx % 2 === 0 ? -0.09 : 0.09) : 0.5;
+      const mid = quadPoint(p0, c, p2, labelT);
+      const tan = quadTangent(p0, c, p2, 0.96);
+
+      geoms.push({
+        edge: e,
+        isSelf: false,
+        p0,
+        c,
+        p2,
+        mid,
+        arrowAngle: Math.atan2(tan.y, tan.x),
+        pill: null,
+      });
+    }
+    state.edgeGeoms = geoms;
+  }
+
+  // --- Rendering ---
+  function drawBackground() {
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, state.width, state.height);
+
+    // Subtle crisp world-space dot grid (Palantir Operate canvas look)
+    const zoom = state.cam.zoom;
+    const baseStep = zoom < 0.45 ? 48 : 24;
+    const dotAlpha = clamp((zoom - 0.25) * 0.9, 0.18, 0.65);
+    const tl = screenToWorld(0, 0);
+    const br = screenToWorld(state.width, state.height);
+    const startX = Math.floor(tl.x / baseStep) * baseStep;
+    const startY = Math.floor(tl.y / baseStep) * baseStep;
+
+    ctx.fillStyle = `rgba(148, 163, 184, ${dotAlpha.toFixed(2)})`;
+    const dotR = zoom >= 0.9 ? 1.15 : 0.95;
+    for (let wx = startX; wx <= br.x; wx += baseStep) {
+      const sx = (wx - state.cam.x) * zoom + state.width / 2;
+      for (let wy = startY; wy <= br.y; wy += baseStep) {
+        const sy = (wy - state.cam.y) * zoom + state.height / 2;
+        ctx.fillRect(sx - dotR * 0.5, sy - dotR * 0.5, dotR * 1.4, dotR * 1.4);
+      }
+    }
+  }
+
+  function shouldDrawEdgeLabel(edge, isFocused, zoom) {
+    if (!edge.label && !edge.badge) return false;
+    if (isFocused) return true;
+    if (state.showEdgeLabels === 'always') return zoom >= 0.5;
+    if (state.showEdgeLabels === 'focus') return false;
+    // 'auto': show all labels on smaller graphs or when zoomed in close, otherwise spotlight reveals them
+    const totalEdges = state.edgeGeoms.length;
+    if (totalEdges <= 14 && zoom >= 0.62) return true;
+    if (totalEdges <= 28 && zoom >= 0.92) return true;
+    return zoom >= 1.25;
+  }
+
+  function drawEdge(geom, focus, zoom) {
+    const e = geom.edge;
+    const opacity = e._opacity ?? 1;
+    const isSelected = e.id === state.selectedEdgeId;
+    const isHovered = e.id === state.hoveredEdgeId;
+    const isIncident =
+      focus?.kind === 'node' && (e.source === focus.nodeId || e.target === focus.nodeId);
+    const highlighted = isSelected || isHovered || isIncident;
+
+    ctx.save();
+    ctx.globalAlpha = opacity;
+
+    // Curve stroke
+    ctx.beginPath();
+    ctx.moveTo(geom.p0.x, geom.p0.y);
+    ctx.quadraticCurveTo(geom.c.x, geom.c.y, geom.p2.x, geom.p2.y);
+    ctx.strokeStyle = isSelected || isHovered ? '#0f6258' : isIncident ? '#187569' : '#94a3b8';
+    ctx.lineWidth = (isSelected || isHovered ? 2.4 : isIncident ? 1.9 : 1.35) / Math.max(0.7, Math.min(1.2, zoom));
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // Directional arrowhead
+    if (e.directed !== false) {
+      const headLen = highlighted ? 9.5 : 8;
+      const headHalfW = highlighted ? 4.3 : 3.6;
+      const ang = geom.arrowAngle;
+      ctx.beginPath();
+      ctx.moveTo(geom.p2.x, geom.p2.y);
+      ctx.lineTo(
+        geom.p2.x - headLen * Math.cos(ang) + headHalfW * Math.sin(ang),
+        geom.p2.y - headLen * Math.sin(ang) - headHalfW * Math.cos(ang),
+      );
+      ctx.lineTo(
+        geom.p2.x - headLen * Math.cos(ang) - headHalfW * Math.sin(ang),
+        geom.p2.y - headLen * Math.sin(ang) + headHalfW * Math.cos(ang),
+      );
+      ctx.closePath();
+      ctx.fillStyle = isSelected || isHovered ? '#0f6258' : isIncident ? '#187569' : '#64748b';
+      ctx.fill();
+    }
+
+    // Centered pill label
+    geom.pill = null;
+    if (shouldDrawEdgeLabel(e, highlighted, zoom)) {
+      const labelText = e.label || '';
+      const badgeText = e.badge || '';
+      const fullText = badgeText ? (labelText ? `${labelText} · ${badgeText}` : badgeText) : labelText;
+      if (fullText) {
+        ctx.font = `${highlighted ? 600 : 500} 10.5px ${FONT_SANS}`;
+        const display = truncateText(ctx, fullText, 148);
+        const textW = ctx.measureText(display).width;
+        const padX = 7;
+        const pillW = textW + padX * 2;
+        const pillH = 20;
+        const px = geom.mid.x - pillW / 2;
+        const py = geom.mid.y - pillH / 2;
+
+        geom.pill = { x: px, y: py, w: pillW, h: pillH };
+
+        roundedRectPath(ctx, px, py, pillW, pillH, 10);
+        ctx.fillStyle = isSelected || isHovered ? '#e6f3f0' : 'rgba(255, 255, 255, 0.94)';
+        ctx.fill();
+        ctx.strokeStyle = isSelected || isHovered ? '#0f6258' : isIncident ? '#9fd0c8' : '#dce3ea';
+        ctx.lineWidth = isSelected || isHovered ? 1.4 : 1;
+        ctx.stroke();
+
+        ctx.fillStyle = isSelected || isHovered ? '#0a4d45' : isIncident ? '#0f172a' : '#475569';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(display, geom.mid.x, geom.mid.y + 0.5);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawNode(n, focus, zoom) {
+    const opacity = n._opacity ?? 1;
+    const isSelected = n.id === state.selectedNodeId;
+    const isHovered = n.id === state.hoveredNodeId;
+    const isSearchMatch = Boolean(state.searchMatches?.has(n.id));
+    const accent = n.accent || categoryColor(n.category || n.id);
+    const x = n.x - n.w / 2;
+    const y = n.y - n.h / 2;
+
+    ctx.save();
+    ctx.globalAlpha = opacity;
+
+    // Outer focus/selection/root halo
+    if (isSelected || isSearchMatch || n.isRoot) {
+      roundedRectPath(ctx, x - 4, y - 4, n.w + 8, n.h + 8, CARD_RADIUS + 3);
+      ctx.fillStyle = isSelected
+        ? 'rgba(15, 98, 88, 0.14)'
+        : isSearchMatch
+          ? 'rgba(29, 95, 167, 0.15)'
+          : 'rgba(15, 98, 88, 0.10)';
+      ctx.fill();
+    }
+
+    // Card elevation shadow & fill
+    ctx.save();
+    ctx.shadowColor = isSelected || isHovered ? 'rgba(15, 23, 42, 0.16)' : 'rgba(15, 23, 42, 0.08)';
+    ctx.shadowBlur = isSelected || isHovered ? 16 : 9;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = isSelected || isHovered ? 5 : 2;
+    roundedRectPath(ctx, x, y, n.w, n.h, CARD_RADIUS);
+    ctx.fillStyle = n.status === 'deprecated' ? '#f8fafc' : '#ffffff';
+    ctx.fill();
+    ctx.restore();
+
+    // Clipped left accent bar hugging rounded corners
+    ctx.save();
+    roundedRectPath(ctx, x, y, n.w, n.h, CARD_RADIUS);
+    ctx.clip();
+    ctx.fillStyle = accent;
+    ctx.fillRect(x, y, 4.5, n.h);
+    if (isSelected) {
+      ctx.fillStyle = 'rgba(15, 98, 88, 0.04)';
+      ctx.fillRect(x + 4.5, y, n.w - 4.5, n.h);
+    }
+    ctx.restore();
+
+    // Card border
+    roundedRectPath(ctx, x, y, n.w, n.h, CARD_RADIUS);
+    ctx.strokeStyle = isSelected
+      ? '#0f6258'
+      : isHovered
+        ? '#0f6258'
+        : isSearchMatch
+          ? '#1d5fa7'
+          : n.isRoot
+            ? '#0f6258'
+            : '#d4dde7';
+    ctx.lineWidth = isSelected || isHovered || isSearchMatch ? 1.8 : n.isRoot ? 1.5 : 1;
+    ctx.stroke();
+
+    // Pin indicator dot (top-left inside accent area if pinned by drag)
+    if (n.pinned) {
+      ctx.beginPath();
+      ctx.arc(x + n.w - 7, y + 7, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#0f6258';
+      ctx.fill();
+    }
+
+    // Zoom-adaptive LOD typography
+    const showBadge = Boolean(n.badge) && zoom >= 0.52;
+    const showSub = Boolean(n.sublabel) && zoom >= 0.56;
+    const innerLeft = x + 13;
+    const innerRight = x + n.w - 11;
+
+    // Right compact badge pill
+    let badgeReserved = 0;
+    if (showBadge) {
+      ctx.font = `600 10px ${FONT_SANS}`;
+      const badgeText = truncateText(ctx, n.badge, 72);
+      const bw = ctx.measureText(badgeText).width + 12;
+      const bh = 18;
+      const bx = innerRight - bw;
+      const by = showSub ? y + 9 : y + (n.h - bh) / 2;
+      roundedRectPath(ctx, bx, by, bw, bh, 9);
+      ctx.fillStyle = isSelected ? '#e6f3f0' : '#f1f5f9';
+      ctx.fill();
+      ctx.strokeStyle = isSelected ? '#9fd0c8' : '#dde4ec';
+      ctx.lineWidth = 0.85;
+      ctx.stroke();
+      ctx.fillStyle = isSelected ? '#0f6258' : '#475569';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, bx + bw / 2, by + bh / 2 + 0.5);
+      badgeReserved = bw + 8;
+    }
+
+    // Primary label
+    const maxLabelW = Math.max(24, innerRight - innerLeft - badgeReserved);
+    const labelFontSize = zoom < 0.5 ? 14.5 : 13;
+    ctx.font = `600 ${labelFontSize}px ${FONT_SANS}`;
+    ctx.fillStyle = n.status === 'deprecated' ? '#64748b' : '#0f172a';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const primaryY = showSub ? y + 19 : y + n.h / 2 + 0.5;
+    ctx.fillText(truncateText(ctx, n.label || n.id, maxLabelW), innerLeft, primaryY);
+
+    // Secondary muted monospace API name / subtitle
+    if (showSub) {
+      ctx.font = `500 10.5px ${FONT_MONO}`;
+      ctx.fillStyle = '#64748b';
+      const maxSubW = Math.max(24, innerRight - innerLeft);
+      ctx.fillText(truncateText(ctx, n.sublabel, maxSubW), innerLeft, y + 39);
+    }
+
+    // Experimental / deprecated small dot next to accent
+    if (n.status === 'experimental' || n.status === 'deprecated') {
+      ctx.beginPath();
+      ctx.arc(x + n.w - 8, y + n.h - 8, 3, 0, Math.PI * 2);
+      ctx.fillStyle = n.status === 'experimental' ? '#d97706' : '#94a3b8';
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function renderFrame() {
+    state.rafId = 0;
+    if (state.destroyed) return;
+
+    const physicsActive = state.layout === 'force' && state.alpha > 0 ? stepForcePhysics() : false;
+    const layoutActive = stepLayoutTransition();
+    const camActive = stepCameraTween();
+    const focus = getFocusSet();
+    const alphaActive = stepSpotlightAlphas(focus);
+
+    computeEdgeGeometries();
+
+    ctx.save();
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    drawBackground();
+
+    if (state.nodes.length > 0) {
+      ctx.save();
+      ctx.translate(state.width / 2, state.height / 2);
+      ctx.scale(state.cam.zoom, state.cam.zoom);
+      ctx.translate(-state.cam.x, -state.cam.y);
+
+      // Draw dim edges first, then highlighted edges on top
+      const dimEdges = [];
+      const hiEdges = [];
+      for (const geom of state.edgeGeoms) {
+        const e = geom.edge;
+        const isHi =
+          e.id === state.selectedEdgeId ||
+          e.id === state.hoveredEdgeId ||
+          (focus?.kind === 'node' && (e.source === focus.nodeId || e.target === focus.nodeId));
+        if (isHi) hiEdges.push(geom);
+        else dimEdges.push(geom);
+      }
+      for (const g of dimEdges) drawEdge(g, focus, state.cam.zoom);
+      for (const g of hiEdges) drawEdge(g, focus, state.cam.zoom);
+
+      // Draw dim nodes first, then focused/hovered/selected nodes on top
+      const dimNodes = [];
+      const hiNodes = [];
+      for (const n of state.nodes) {
+        const isHi =
+          n.id === state.selectedNodeId ||
+          n.id === state.hoveredNodeId ||
+          (focus?.kind === 'node' && (n.id === focus.nodeId || focus.neighbors.has(n.id)));
+        if (isHi) hiNodes.push(n);
+        else dimNodes.push(n);
+      }
+      for (const n of dimNodes) drawNode(n, focus, state.cam.zoom);
+      for (const n of hiNodes) drawNode(n, focus, state.cam.zoom);
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    if (physicsActive || layoutActive || camActive || alphaActive || state.draggingNode) {
+      scheduleFrame();
+    }
+  }
+
+  function scheduleFrame() {
+    if (state.destroyed || state.rafId) return;
+    state.rafId = requestAnimationFrame(renderFrame);
+  }
+
+  // --- Hit-testing in world coordinates ---
+  function hitTestNode(wx, wy) {
+    // Check selected/hovered nodes first (they are drawn on top)
+    for (const id of [state.hoveredNodeId, state.selectedNodeId]) {
+      if (!id) continue;
+      const n = state.nodeById.get(id);
+      if (n && wx >= n.x - n.w / 2 && wx <= n.x + n.w / 2 && wy >= n.y - n.h / 2 && wy <= n.y + n.h / 2) {
+        return n;
+      }
+    }
+    for (let i = state.nodes.length - 1; i >= 0; i--) {
+      const n = state.nodes[i];
+      if (wx >= n.x - n.w / 2 && wx <= n.x + n.w / 2 && wy >= n.y - n.h / 2 && wy <= n.y + n.h / 2) {
+        return n;
+      }
+    }
+    return null;
+  }
+
+  function hitTestEdge(wx, wy) {
+    const tol = Math.max(7, 9 / state.cam.zoom);
+    const tolSq = tol * tol;
+    let best = null;
+    let bestDistSq = tolSq;
+
+    for (let i = state.edgeGeoms.length - 1; i >= 0; i--) {
+      const g = state.edgeGeoms[i];
+      // 1. Direct hit on edge label pill if drawn
+      if (g.pill) {
+        const p = g.pill;
+        if (wx >= p.x - 2 && wx <= p.x + p.w + 2 && wy >= p.y - 2 && wy <= p.y + p.h + 2) {
+          return g.edge;
+        }
+      }
+      // 2. Sample quadratic Bezier polyline (12 segments -> fast & exact)
+      let prev = g.p0;
+      for (let s = 1; s <= 12; s++) {
+        const cur = quadPoint(g.p0, g.c, g.p2, s / 12);
+        const dSq = distToSegmentSq(wx, wy, prev.x, prev.y, cur.x, cur.y);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          best = g.edge;
+        }
+        prev = cur;
+      }
+    }
+    return best;
+  }
+
+  // --- Hover tooltip (HTML overlay, safe DOM nodes) ---
+  function updateTooltip(sx, sy, node, edge) {
+    if (state.draggingNode || state.panning || (!node && !edge)) {
+      tooltip.hidden = true;
+      return;
+    }
+    const spec = node?.tooltip ?? edge?.tooltip;
+    const title = spec?.title ?? node?.label ?? edge?.label ?? '';
+    const subtitle = spec?.subtitle ?? node?.sublabel ?? edge?.sublabel ?? '';
+    const lines = spec?.lines ?? [];
+    if (!title && !subtitle && !lines.length) {
+      tooltip.hidden = true;
+      return;
+    }
+    tooltip.replaceChildren(
+      ...[
+        title && dom('div', { class: 'graph-tooltip-title' }, title),
+        subtitle && dom('div', { class: 'graph-tooltip-sub' }, subtitle),
+        ...lines.map((line) => dom('div', { class: 'graph-tooltip-line' }, line)),
+      ].filter(Boolean),
+    );
+    tooltip.hidden = false;
+
+    const tipW = tooltip.offsetWidth || 200;
+    const tipH = tooltip.offsetHeight || 60;
+    let left = sx + 14;
+    let top = sy + 14;
+    if (left + tipW > state.width - 10) left = Math.max(10, sx - tipW - 14);
+    if (top + tipH > state.height - 10) top = Math.max(10, sy - tipH - 14);
+    tooltip.style.left = left + 'px';
+    tooltip.style.top = top + 'px';
+  }
+
+  // --- Pointer & Keyboard Interaction ---
+  function getCanvasPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function onPointerDown(event) {
+    if (event.button !== 0) return;
+    canvas.focus({ preventScroll: true });
+    const pt = getCanvasPoint(event);
+    const world = screenToWorld(pt.x, pt.y);
+    const node = hitTestNode(world.x, world.y);
+
+    state.camTarget = null;
+    if (node) {
+      state.draggingNode = node;
+      state.dragMoved = false;
+      state.dragStartScreen = pt;
+      state.dragNodeOffset = { x: world.x - node.x, y: world.y - node.y };
+      canvas.setPointerCapture?.(event.pointerId);
+      canvas.style.cursor = 'grabbing';
+      tooltip.hidden = true;
+    } else {
+      state.panning = true;
+      state.dragMoved = false;
+      state.panStartScreen = pt;
+      state.panStartCam = { x: state.cam.x, y: state.cam.y };
+      canvas.setPointerCapture?.(event.pointerId);
+      canvas.style.cursor = 'grabbing';
+      tooltip.hidden = true;
+    }
+  }
+
+  function onPointerMove(event) {
+    const pt = getCanvasPoint(event);
+    const world = screenToWorld(pt.x, pt.y);
+
+    if (state.draggingNode) {
+      const movedDist = Math.hypot(pt.x - state.dragStartScreen.x, pt.y - state.dragStartScreen.y);
+      if (movedDist > 4) state.dragMoved = true;
+      if (state.dragMoved) {
+        state.draggingNode.x = world.x - state.dragNodeOffset.x;
+        state.draggingNode.y = world.y - state.dragNodeOffset.y;
+        state.draggingNode.vx = 0;
+        state.draggingNode.vy = 0;
+        state.draggingNode.pinned = true;
+        state.layoutTargets = null;
+        if (state.layout === 'force') state.alpha = Math.max(state.alpha, 0.28);
+        scheduleFrame();
+      }
+      return;
+    }
+
+    if (state.panning) {
+      const dx = pt.x - state.panStartScreen.x;
+      const dy = pt.y - state.panStartScreen.y;
+      if (Math.hypot(dx, dy) > 4) {
+        state.dragMoved = true;
+        state.hasUserMovedCamera = true;
+      }
+      state.cam.x = state.panStartCam.x - dx / state.cam.zoom;
+      state.cam.y = state.panStartCam.y - dy / state.cam.zoom;
+      scheduleFrame();
+      return;
+    }
+
+    // Hover detection
+    const node = hitTestNode(world.x, world.y);
+    const edge = node ? null : hitTestEdge(world.x, world.y);
+    const nextNodeId = node?.id ?? null;
+    const nextEdgeId = edge?.id ?? null;
+
+    if (nextNodeId !== state.hoveredNodeId || nextEdgeId !== state.hoveredEdgeId) {
+      state.hoveredNodeId = nextNodeId;
+      state.hoveredEdgeId = nextEdgeId;
+      options.onHoverChange?.({ node, edge });
+      scheduleFrame();
+    }
+
+    canvas.style.cursor = node || edge ? 'pointer' : 'grab';
+    updateTooltip(pt.x, pt.y, node, edge);
+  }
+
+  function onPointerUp(event) {
+    const pt = getCanvasPoint(event);
+    const world = screenToWorld(pt.x, pt.y);
+
+    if (state.draggingNode) {
+      const node = state.draggingNode;
+      const wasDrag = state.dragMoved;
+      state.draggingNode = null;
+      canvas.releasePointerCapture?.(event.pointerId);
+      canvas.style.cursor = 'pointer';
+
+      if (!wasDrag) {
+        const now = performance.now();
+        const isDouble = state.lastClick.id === node.id && now - state.lastClick.time < 340;
+        state.lastClick = { id: node.id, time: now };
+
+        state.selectedNodeId = node.id;
+        state.selectedEdgeId = null;
+        scheduleFrame();
+        if (isDouble) {
+          node.pinned = false;
+          options.onDoubleClickNode?.(node);
+        } else {
+          options.onSelectNode?.(node);
+        }
+      }
+      return;
+    }
+
+    if (state.panning) {
+      const wasPan = state.dragMoved;
+      state.panning = false;
+      canvas.releasePointerCapture?.(event.pointerId);
+      canvas.style.cursor = 'grab';
+
+      if (!wasPan) {
+        const edge = hitTestEdge(world.x, world.y);
+        if (edge) {
+          state.selectedEdgeId = edge.id;
+          state.selectedNodeId = null;
+          scheduleFrame();
+          options.onSelectEdge?.(edge);
+        } else if (state.selectedNodeId || state.selectedEdgeId) {
+          state.selectedNodeId = null;
+          state.selectedEdgeId = null;
+          scheduleFrame();
+          options.onSelectNode?.(null);
+        }
+      }
+    }
+  }
+
+  function onPointerLeave() {
+    if (!state.draggingNode && !state.panning) {
+      if (state.hoveredNodeId || state.hoveredEdgeId) {
+        state.hoveredNodeId = null;
+        state.hoveredEdgeId = null;
+        options.onHoverChange?.({ node: null, edge: null });
+        scheduleFrame();
+      }
+      tooltip.hidden = true;
+    }
+  }
+
+  function onWheel(event) {
+    event.preventDefault();
+    state.camTarget = null;
+    state.hasUserMovedCamera = true;
+    const pt = getCanvasPoint(event);
+    const before = screenToWorld(pt.x, pt.y);
+    const delta = -event.deltaY;
+    const factor = Math.exp(clamp(delta, -120, 120) * 0.0022);
+    const nextZoom = clamp(state.cam.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+    state.cam.zoom = nextZoom;
+    // Keep cursor anchored on the same world coordinate
+    state.cam.x = before.x - (pt.x - state.width / 2) / nextZoom;
+    state.cam.y = before.y - (pt.y - state.height / 2) / nextZoom;
+    updateZoomReadout();
+    scheduleFrame();
+  }
+
+  function onKeyDown(event) {
+    if (event.key === 'Escape') {
+      if (state.selectedNodeId || state.selectedEdgeId || state.searchMatches) {
+        state.selectedNodeId = null;
+        state.selectedEdgeId = null;
+        state.searchMatches = null;
+        options.onSelectNode?.(null);
+        scheduleFrame();
+      }
+    } else if (event.key === '+' || event.key === '=') {
+      if (document.activeElement === canvas) {
+        event.preventDefault();
+        api.zoomBy(1.2);
+      }
+    } else if (event.key === '-' || event.key === '_') {
+      if (document.activeElement === canvas) {
+        event.preventDefault();
+        api.zoomBy(0.82);
+      }
+    } else if (event.key === '0' && document.activeElement === canvas) {
+      event.preventDefault();
+      api.fitToView(true);
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerUp);
+  canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+  window.addEventListener('keydown', onKeyDown);
+
+  // --- Camera helpers ---
+  function computeBounds(useTargets = false) {
+    if (!state.nodes.length) return null;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of state.nodes) {
+      const pos = useTargets && state.layoutTargets?.get(n.id) ? state.layoutTargets.get(n.id) : n;
+      minX = Math.min(minX, pos.x - n.w / 2);
+      maxX = Math.max(maxX, pos.x + n.w / 2);
+      minY = Math.min(minY, pos.y - n.h / 2);
+      maxY = Math.max(maxY, pos.y + n.h / 2);
+    }
+    return { minX, maxX, minY, maxY };
+  }
+
+  function fitToView(animate = true) {
+    const b = computeBounds(true);
+    if (!b) return;
+    const padX = 76;
+    const padY = 68;
+    const bw = Math.max(160, b.maxX - b.minX);
+    const bh = Math.max(120, b.maxY - b.minY);
+    const availW = Math.max(160, state.width - padX * 2);
+    const availH = Math.max(160, state.height - padY * 2);
+    const zoom = clamp(Math.min(availW / bw, availH / bh), MIN_ZOOM, 1.15);
+    const target = {
+      x: (b.minX + b.maxX) / 2,
+      y: (b.minY + b.maxY) / 2,
+      zoom,
+    };
+    if (animate && !state.reducedMotion) {
+      state.camTarget = target;
+    } else {
+      state.camTarget = null;
+      state.cam = target;
+      updateZoomReadout();
+    }
+    scheduleFrame();
+  }
+
+  function applyCurrentLayout(preservePositions = false) {
+    for (const n of state.nodes) n.pinned = false;
+    if (state.layout === 'force') {
+      state.layoutTargets = null;
+      seedForcePositions(preservePositions);
+      state.alpha = 1;
+      // Warm-start physics synchronously so first painted frame is immediately clean & non-overlapping
+      const warmTicks = preservePositions ? 25 : 95;
+      for (let i = 0; i < warmTicks; i++) {
+        if (!stepForcePhysics()) break;
+      }
+      // Leave slight energy for smooth settling polish
+      state.alpha = Math.min(state.alpha, 0.25);
+    } else if (state.layout === 'radial') {
+      state.alpha = 0;
+      const targets = computeRadialTargets();
+      if (!preservePositions) {
+        for (const n of state.nodes) {
+          const t = targets.get(n.id);
+          if (t) {
+            n.x = t.x;
+            n.y = t.y;
+          }
+        }
+        state.layoutTargets = null;
+      } else {
+        state.layoutTargets = targets;
+      }
+    } else if (state.layout === 'hierarchical') {
+      state.alpha = 0;
+      const targets = computeHierarchicalTargets();
+      if (!preservePositions) {
+        for (const n of state.nodes) {
+          const t = targets.get(n.id);
+          if (t) {
+            n.x = t.x;
+            n.y = t.y;
+          }
+        }
+        state.layoutTargets = null;
+      } else {
+        state.layoutTargets = targets;
+      }
+    }
+  }
+
+  function updateSrSummary() {
+    viewport.dataset.nodeCount = String(state.nodes.length);
+    viewport.dataset.edgeCount = String(state.edges.length);
+    viewport.dataset.layout = state.layout;
+    srSummary.textContent = `图谱包含 ${state.nodes.length} 个节点和 ${state.edges.length} 条关系，当前布局为 ${
+      state.layout === 'force' ? '力导向' : state.layout === 'radial' ? '环形' : '分层'
+    }。`;
+  }
+
+  const api = {
+    setData(rawNodes = [], rawEdges = [], opts = {}) {
+      const prevById = state.nodeById;
+      const preservePositions = Boolean(opts.preservePositions);
+
+      const nextNodes = rawNodes.map((raw) => {
+        const prev = prevById.get(raw.id);
+        const node = {
+          ...raw,
+          x: preservePositions && prev ? prev.x : NaN,
+          y: preservePositions && prev ? prev.y : NaN,
+          vx: preservePositions && prev ? prev.vx : 0,
+          vy: preservePositions && prev ? prev.vy : 0,
+          pinned: preservePositions && prev ? prev.pinned : false,
+          _opacity: prev ? prev._opacity : 1,
+          degree: 0,
+        };
+        measureNode(node);
+        return node;
+      });
+
+      state.nodes = nextNodes;
+      state.nodeById = new Map(nextNodes.map((n) => [n.id, n]));
+      state.edges = rawEdges.map((raw, idx) => ({
+        id: raw.id ?? `edge-${idx}`,
+        ...raw,
+        _opacity: state.edgeById.get(raw.id)?._opacity ?? 1,
+      }));
+      state.edgeById = new Map(state.edges.map((e) => [e.id, e]));
+
+      if (state.selectedNodeId && !state.nodeById.has(state.selectedNodeId)) state.selectedNodeId = null;
+      if (state.selectedEdgeId && !state.edgeById.has(state.selectedEdgeId)) state.selectedEdgeId = null;
+
+      rebuildTopology();
+      emptyOverlay.hidden = state.nodes.length > 0;
+      resize();
+
+      if (state.nodes.length > 0) {
+        const hasNewNodes = !preservePositions || nextNodes.some((n) => !Number.isFinite(n.x));
+        if (hasNewNodes) {
+          applyCurrentLayout(preservePositions);
+        }
+        if (opts.fit !== false) {
+          fitToView(Boolean(opts.animateFit));
+        }
+      }
+      updateSrSummary();
+      scheduleFrame();
+    },
+
+    setLayout(mode) {
+      if (!['force', 'radial', 'hierarchical'].includes(mode)) return;
+      state.layout = mode;
+      applyCurrentLayout(true);
+      fitToView(true);
+      updateSrSummary();
+      scheduleFrame();
+    },
+
+    getLayout() {
+      return state.layout;
+    },
+
+    setSelection({ nodeId = null, edgeId = null } = {}) {
+      state.selectedNodeId = nodeId && state.nodeById.has(nodeId) ? nodeId : null;
+      state.selectedEdgeId = !state.selectedNodeId && edgeId && state.edgeById.has(edgeId) ? edgeId : null;
+      scheduleFrame();
+    },
+
+    setSearchMatches(matchIds) {
+      state.searchMatches = matchIds && matchIds.size > 0 ? new Set(matchIds) : null;
+      scheduleFrame();
+    },
+
+    focusNode(nodeId, opts = {}) {
+      const node = state.nodeById.get(nodeId);
+      if (!node) return false;
+      const targetPos = state.layoutTargets?.get(nodeId) ?? node;
+      if (opts.select) {
+        state.selectedNodeId = nodeId;
+        state.selectedEdgeId = null;
+      }
+      const nextZoom = clamp(opts.zoom ?? Math.max(state.cam.zoom, 1.05), MIN_ZOOM, MAX_ZOOM);
+      if (state.reducedMotion) {
+        state.camTarget = null;
+        state.cam = { x: targetPos.x, y: targetPos.y, zoom: nextZoom };
+        updateZoomReadout();
+      } else {
+        state.camTarget = { x: targetPos.x, y: targetPos.y, zoom: nextZoom };
+      }
+      scheduleFrame();
+      return true;
+    },
+
+    focusEdge(edgeId, opts = {}) {
+      const edge = state.edgeById.get(edgeId);
+      if (!edge) return false;
+      computeEdgeGeometries();
+      const geom = state.edgeGeoms.find((g) => g.edge.id === edgeId);
+      if (!geom) return false;
+      if (opts.select) {
+        state.selectedEdgeId = edgeId;
+        state.selectedNodeId = null;
+      }
+      const nextZoom = clamp(opts.zoom ?? Math.max(state.cam.zoom, 1.0), MIN_ZOOM, MAX_ZOOM);
+      state.camTarget = { x: geom.mid.x, y: geom.mid.y, zoom: nextZoom };
+      scheduleFrame();
+      return true;
+    },
+
+    fitToView,
+
+    relayout() {
+      applyCurrentLayout(false);
+      fitToView(true);
+      scheduleFrame();
+    },
+
+    zoomBy(factor) {
+      state.hasUserMovedCamera = true;
+      const nextZoom = clamp(state.cam.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+      if (state.reducedMotion) {
+        state.cam.zoom = nextZoom;
+        updateZoomReadout();
+      } else {
+        state.camTarget = {
+          x: state.camTarget ? state.camTarget.x : state.cam.x,
+          y: state.camTarget ? state.camTarget.y : state.cam.y,
+          zoom: nextZoom,
+        };
+      }
+      scheduleFrame();
+    },
+
+    getStats() {
+      return {
+        nodeCount: state.nodes.length,
+        edgeCount: state.edges.length,
+        zoom: state.cam.zoom,
+        layout: state.layout,
+        settled: state.alpha === 0 && !state.layoutTargets && !state.camTarget,
+      };
+    },
+
+    getNodeScreenRect(nodeId) {
+      const n = state.nodeById.get(nodeId);
+      if (!n) return null;
+      const center = worldToScreen(n.x, n.y);
+      const w = n.w * state.cam.zoom;
+      const h = n.h * state.cam.zoom;
+      return { x: center.x - w / 2, y: center.y - h / 2, width: w, height: h, cx: center.x, cy: center.y };
+    },
+
+    getEdgeScreenPoint(edgeId) {
+      computeEdgeGeometries();
+      const g = state.edgeGeoms.find((item) => item.edge.id === edgeId);
+      if (!g) return null;
+      return worldToScreen(g.mid.x, g.mid.y);
+    },
+
+    destroy() {
+      state.destroyed = true;
+      if (state.rafId) cancelAnimationFrame(state.rafId);
+      resizeObserver?.disconnect();
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onKeyDown);
+    },
+  };
+
+  resize();
+  if (options.nodes || options.edges) {
+    api.setData(options.nodes || [], options.edges || [], { fit: true });
+  }
+  return api;
+}
