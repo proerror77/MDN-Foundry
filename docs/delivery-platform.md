@@ -1,6 +1,6 @@
-# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.17.1`）
+# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.18.0`）
 
-本文档记录 MDN Foundry 自 `0.9.0` 至 `0.17.1` 持续演进的共享组织图谱与多租户 RLS、D1 数据集成与 FDE 自助导入管道、D2 跨层变更治理门禁、D4a 参数化 Solution 封装及 Operate 模式工作台 / 维护留存契约。
+本文档记录 MDN Foundry 自 `0.9.0` 至 `0.18.0` 持续演进的共享组织图谱与多租户 RLS、D1 数据集成、可视化 Pipeline Builder DAG 与 FDE 自助导入、D2 跨层变更治理门禁、D4a 参数化 Solution 封装及 Operate 模式零 SVG Canvas 工作台 / AI FDE 协同抽屉契约。
 
 ---
 
@@ -138,11 +138,16 @@ node node_modules/@mdn-foundry/engine/apps/engine.js prune-delivery-artifacts [-
 
 `configure_pipeline_sync_schedule` 可设置 `skipUnchanged: true`。排程到期时照常采集快照。满足以下条件时不运行构建，只推进下次运行时间，`last_build_id` 仍指向上次构建：上次构建成功，使用当前发布版本和同一管道定义，没有失败或取消的索引事务，且各输入的内容摘要、解析选项、完整性和数据分级都与上次相同。重新配置时省略该字段会保留原设置。此选项默认关闭，因为跳过的全量构建不会再用同一快照覆盖其他写入方在此期间对对象的修改。
 
-## 7. Operate 模式工作台与已安装方案的业务视图（`0.17.1`）
+## 7. Operate 模式工作台、零 SVG Canvas 套件与已安装方案业务视图（`0.18.0`）
 
-工作台采用高精度浅色 **Operate** 模式壳层（`apps/ontology-workbench/`）：
+工作台采用高精度浅色 **Operate** 模式壳层（`apps/ontology-workbench/`），`/workbench/` HTML 响应固定 `Cache-Control: no-store`，版本化构建目录 `/workbench/build/<digest>/*` 固定 `public, max-age=31536000, immutable`：
 - 左侧 3 组图标侧边栏将 13 个页面归类为 **业务工作区**（业务应用 / 已发布流程 / 对象探索）、**分析与推演**（SQL Studio / 关系与模拟 / 方案比较 / 函数调用）与 **建模与治理**（数据管道 / 本体建模 / 规则与监测 / 流程运行 / 变更与门禁 / 组织与协作）；
-- 顶部 52px 紧凑状态栏动态显示当前本体/作用域上下文徽标（`#topbar-context`）与实时连接状态；数据管道页顶部展示连接、管道、活跃调度与隔离行 4 卡概览条；共享 `format.js` 统一提供人类可读主标题、等宽对象 ID、语义状态胶囊与 `YYYY-MM-DD HH:mm` 时间格式化。
+- 顶部 52px 紧凑状态栏动态显示当前本体/作用域上下文徽标（`#topbar-context`）、AI FDE 抽屉开关与实时连接状态；共享 `format.js` 统一提供人类可读主标题、等宽对象 ID、语义状态胶囊与 `YYYY-MM-DD HH:mm` 时间格式化；
+- **零 SVG 60fps HiDPI Canvas 图谱与编排套件（`graph-canvas.js`、`pipeline-builder.js`、`machinery.js`）**：
+  - 「本体建模」与「关系与模拟」采用零 SVG Canvas 交互网络图（力导向 / 环形 / 分层布局、拖拽缩放、1 跳聚光），搭配有界 `explore_graph`（`truncate=true`）；
+  - 「数据管道」内置 `管道总览` / `可视化编排器 (Pipeline Builder)` 模式切换，以左至右分层 Canvas DAG 可视化多源输入（含 `join` 多入边）、全部 7 类原生变换步骤、全部 7 类 Data Expectations 门禁与目标输出，提供节点配置抽屉、`preview_pipeline` 实时行数叠加、底部「输出预览行 / 被隔离行 / 期望校验汇总」面板与 `trace_property_lineage` 上游血缘高亮；
+  - 「流程运行 / 规则与监测」采用零 SVG Canvas Machinery 流程分析图，支持实际运行态与参考模型对比、SLA 滞留超时告警高亮、1 跳聚光及下一步动作检视；
+- **受治理右侧 AI FDE 协同抽屉（`ai-fde-drawer.js` + `apps/gateway/workbench-aifde-proxy.ts`）**：通过同源 `/workbench/aifde/*` 代理衔接上游 MDN-Agents，提供受双身份审批约束的提案起草/审阅/执行协作与 CSV / JSON / 文档拖拽导入处理，严格遵守 CSP 且零客户端凭据泄露。
 
 在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案（以结构化应用卡片展示方案版本、视图分布与主工作列表入口）；服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。
 
