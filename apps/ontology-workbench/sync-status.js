@@ -1,3 +1,5 @@
+import { formatTimestamp } from './format.js';
+
 const labels = {
   unknown: '暂无可确认的同步记录',
   waiting: '等待索引',
@@ -18,5 +20,5 @@ export function syncStateLabel(state) {
 
 export function syncTime(element, value) {
   if (!value) return '—';
-  return element('time', { datetime: value }, new Date(value).toLocaleString());
+  return element('time', { class: 'val-time', datetime: value, title: value }, formatTimestamp(value));
 }
