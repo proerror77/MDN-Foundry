@@ -15,3 +15,8 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-postgres = "0.7.18"
 tokio-postgres-rustls = "0.13"
 webpki-roots = "0.26"
+
+[profile.release]
+strip = true
+lto = "thin"
+panic = "abort"

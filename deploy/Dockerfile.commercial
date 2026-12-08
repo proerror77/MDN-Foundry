@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+# Hardened Commercial Multi-Stage Distroless Container for MDN Foundry
+#
+# Layer 1 IP protection guarantees in the final image:
+#   - Base: gcr.io/distroless/nodejs22-debian12:nonroot (UID 65532, non-root)
+#   - Zero shell (/bin/sh absent), zero curl/wget/apt/npm
+#   - Zero TypeScript (.ts/.d.ts), zero source maps (.map), zero Rust (.rs)
+#   - Zero readable engine .js files (runs sourceless V8 bytecode bin/foundry-engine.jsc
+#     or native Node SEA binary when built with postject)
+#   - Minified & mangled Ontology Workbench browser assets only
+
+FROM node:22.22.3-bookworm-slim AS builder
+
+WORKDIR /build
+
+# Install dependencies deterministically
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --no-audit --no-fund
+
+# Copy source strictly inside builder stage (never shipped to runtime stage)
+COPY tsconfig.json tsconfig.engine.json tsconfig.sdk.json LICENSE ./
+COPY apps ./apps
+COPY packages ./packages
+COPY scripts ./scripts
+
+# Build commercial stripped bytecode + SEA package and verify zero forbidden artifacts
+RUN npm run pack:commercial -- --out-dir /commercial --skip-tar
+
+# Remove SEA prep blob from runtime stage (only needed if injecting native binary externally)
+RUN rm -rf /commercial/stage/sea
+
+# ------------------------------------------------------------------------------
+# Minimal no-shell distroless non-root runtime image
+# ------------------------------------------------------------------------------
+FROM gcr.io/distroless/nodejs22-debian12:nonroot AS runtime
+
+WORKDIR /app
+
+# Copy ONLY verified stripped commercial artifacts (zero source files)
+COPY --from=builder --chown=nonroot:nonroot /commercial/stage/bin ./bin
+COPY --from=builder --chown=nonroot:nonroot /commercial/stage/workbench ./workbench
+COPY --from=builder --chown=nonroot:nonroot /commercial/stage/implementation.json ./implementation.json
+COPY --from=builder --chown=nonroot:nonroot /commercial/stage/LICENSE ./LICENSE
+COPY --from=builder --chown=nonroot:nonroot /commercial/commercial-manifest.json ./commercial-manifest.json
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=4780 \
+    FOUNDRY_WORKBENCH_DIR=/app/workbench \
+    FOUNDRY_LICENSE_REQUIRED=1
+
+USER nonroot:nonroot
+
+EXPOSE 4780
+
+ENTRYPOINT ["/nodejs/bin/node", "/app/bin/foundry-engine"]
+CMD ["gateway"]
