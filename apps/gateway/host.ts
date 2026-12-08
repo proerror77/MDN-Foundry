@@ -4,7 +4,13 @@ import { FunctionInvocations, functionInvocationsQuery } from '../../packages/ru
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import {Applications} from '../../packages/runtime/applications.js';
 import { ontologyServices, OntologyServiceCache } from '../../packages/runtime/services.js';
-import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import {
+  configuredDataConnectionOptions,
+  DataConnections,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  type DataConnectionOptions,
+  type UploadFormat,
+} from '../../packages/runtime/data-connections.js';
 import { organizationIdSchema } from '../../packages/runtime/organizations.js';
 import express, { type Request } from 'express';
 import type { CallToolResult } from '@modelcontextprotocol/server';
@@ -250,7 +256,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.use(['/mcp','/ontology/services','/ingest/streams'],express.json({limit:'2mb'}));
   const jsonBody = express.json({ limit: '256kb' });
   app.use((req, res, next) => {
-    if (req.path.startsWith('/ingest/listeners/')) return next();
+    if (req.path.startsWith('/ingest/listeners/') || req.path === '/ontology/pipeline-uploads') return next();
     return jsonBody(req, res, next);
   });
   app.use((req, res, next) => {
@@ -560,6 +566,61 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       name: header(req.headers['x-asset-name']??''),
       format: String(req.headers['x-asset-format']??''),
       units: header(req.headers['x-asset-units']??'file units'),
+    }));
+  });
+  const pipelineUploadMaxBytes = configuredDataConnections?.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+  const uploadFormatSchema = z.enum(['auto', 'csv', 'json', 'ndjson']).default('auto');
+  app.post('/ontology/pipeline-uploads', express.raw({ type: () => true, limit: pipelineUploadMaxBytes }), async (req, res) => {
+    const p = principal(req);
+    requireScope(p, 'ontology:write');
+    if (!configuredDataConnections) {
+      throw new Conflict('Pipeline snapshot storage is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    if (!Buffer.isBuffer(req.body)) {
+      throw new InvalidInput('Upload body must be raw file bytes');
+    }
+    const ontology = typeof req.query.ontology === 'string' && req.query.ontology
+      ? ontologyName.parse(req.query.ontology)
+      : ontologyId;
+    const organization = typeof req.query.organization === 'string' && req.query.organization
+      ? organizationIdSchema.parse(req.query.organization)
+      : undefined;
+    const datasource = typeof req.query.datasource === 'string' && req.query.datasource
+      ? ontologyName.parse(req.query.datasource)
+      : undefined;
+    const decodeHeader = (value: unknown): string | undefined => {
+      if (value === undefined || value === null || value === '') return undefined;
+      try { return decodeURIComponent(String(value)); }
+      catch { throw new InvalidInput('Invalid upload header encoding'); }
+    };
+    const filename = decodeHeader(req.headers['x-upload-filename']);
+    const format: UploadFormat = uploadFormatSchema.parse(
+      typeof req.headers['x-upload-format'] === 'string' && req.headers['x-upload-format']
+        ? req.headers['x-upload-format'].trim().toLowerCase()
+        : 'auto',
+    );
+    const delimiter = decodeHeader(req.headers['x-upload-delimiter']);
+    const hasHeaderRaw = typeof req.headers['x-upload-has-header'] === 'string'
+      ? req.headers['x-upload-has-header'].trim().toLowerCase()
+      : undefined;
+    const hasHeader = hasHeaderRaw === undefined || hasHeaderRaw === ''
+      ? true
+      : hasHeaderRaw === 'true' ? true
+        : hasHeaderRaw === 'false' ? false
+          : (() => { throw new InvalidInput('x-upload-has-header must be "true" or "false"'); })();
+    let access = await Access.load(db, p);
+    if (organization !== undefined) {
+      access = access.forOrganization(organization);
+      access.requireWriteScope(access.principal.owner);
+    }
+    const model = await metadata.active(ontology);
+    const connections = new DataConnections(db, configuredDataConnections);
+    res.json(await connections.stageUpload(access, model, req.body, {
+      filename,
+      format,
+      delimiter,
+      hasHeader,
+      datasource,
     }));
   });
   app.get('/ontology/media/:id',async(req,res)=>{

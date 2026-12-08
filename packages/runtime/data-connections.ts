@@ -201,11 +201,35 @@ export type DataConnectionDnsLookup = (hostname: string) => Promise<LookupAddres
 
 export const defaultDnsLookup: DataConnectionDnsLookup = hostname => lookup(hostname, { all: true, verbatim: true });
 
+export const DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_UPLOAD_ROWS = 50_000;
+const STAGED_UPLOAD_PREFIX = 'upload:';
+const STAGED_UPLOAD_PATH_RE = /^upload:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.csv$/;
+const FORBIDDEN_TEXT_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f]/;
+
+export type UploadFormat = 'auto' | 'csv' | 'json' | 'ndjson';
+
+export interface StagedUploadResult {
+  uploadId: string;
+  path: string;
+  filename: string | null;
+  detectedFormat: 'csv' | 'json' | 'ndjson';
+  delimiter: string;
+  hasHeader: boolean;
+  byteLength: number;
+  sha256: string;
+  rowCount: number;
+  schema: ProbedSchema;
+  sampleRows: Record<string, unknown>[];
+}
+
 export interface DataConnectionOptions {
   /** Operator-configured root directories permitted for file_csv / file_parquet inputs. */
   allowedInputRoots?: readonly string[];
   /** Operator-configured root directory where immutable snapshot artifacts are stored. */
   snapshotStorageRoot: string;
+  /** Maximum byte size for browser/API staged uploads (default 10 MiB). */
+  maxUploadBytes?: number;
   /** Encrypted secret resolver (e.g., ComponentSourceSecrets) for postgres_readonly and http_json credentials. */
   secrets?: DataConnectionSecretResolver;
   /** Allow loopback/private IPs and plain HTTP for http_json connections (testing/development only). */
@@ -258,7 +282,56 @@ function quoteIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
-async function resolveContainedFile(rawPath: string, allowedRoots: readonly string[]): Promise<string> {
+interface FileContainmentScope {
+  snapshotStorageRoot?: string;
+  owner: string;
+  ontology: string;
+}
+
+function scopedUploadDir(snapshotStorageRoot: string, owner: string, ontology: string): string {
+  const ownerHash = createHash('sha256').update(owner).digest('hex').slice(0, 24);
+  const ontologyHash = createHash('sha256').update(ontology).digest('hex').slice(0, 24);
+  return join(resolve(snapshotStorageRoot), '_uploads', ownerHash, ontologyHash);
+}
+
+async function resolveContainedFile(
+  rawPath: string,
+  allowedRoots: readonly string[],
+  scope?: FileContainmentScope,
+): Promise<string> {
+  if (rawPath.startsWith(STAGED_UPLOAD_PREFIX)) {
+    const match = STAGED_UPLOAD_PATH_RE.exec(rawPath);
+    if (!match) {
+      throw new PermissionDenied('Invalid staged upload path');
+    }
+    if (!scope?.snapshotStorageRoot) {
+      throw new Conflict('Pipeline snapshot storage is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    const uploadDir = scopedUploadDir(scope.snapshotStorageRoot, scope.owner, scope.ontology);
+    let canonicalUploadDir: string;
+    try {
+      canonicalUploadDir = await realpath(uploadDir);
+    } catch {
+      throw new NotFound('Staged upload file is unavailable');
+    }
+    const candidate = join(canonicalUploadDir, `${match[1]!}.csv`);
+    let resolvedFile: string;
+    try {
+      resolvedFile = await realpath(candidate);
+    } catch {
+      throw new NotFound('Staged upload file is unavailable');
+    }
+    const prefix = canonicalUploadDir.endsWith(sep) ? canonicalUploadDir : canonicalUploadDir + sep;
+    if (!resolvedFile.startsWith(prefix)) {
+      throw new PermissionDenied('Staged upload file escapes caller upload scope');
+    }
+    const info = await stat(resolvedFile);
+    if (!info.isFile()) {
+      throw new InvalidInput('Staged upload path must refer to a regular file');
+    }
+    return resolvedFile;
+  }
+
   if (!allowedRoots.length) {
     throw new PermissionDenied('File data connections require operator-configured allowedInputRoots');
   }
@@ -268,6 +341,19 @@ async function resolveContainedFile(rawPath: string, allowedRoots: readonly stri
     resolvedFile = await realpath(candidate);
   } catch {
     throw new NotFound('Source input file is unavailable');
+  }
+  // Never allow bypassing per-owner upload isolation by pointing an allowedInputRoots path into _uploads.
+  if (scope?.snapshotStorageRoot) {
+    try {
+      const canonicalUploadsRoot = await realpath(join(resolve(scope.snapshotStorageRoot), '_uploads'));
+      const uploadsPrefix = canonicalUploadsRoot.endsWith(sep) ? canonicalUploadsRoot : canonicalUploadsRoot + sep;
+      if (resolvedFile === canonicalUploadsRoot || resolvedFile.startsWith(uploadsPrefix)) {
+        throw new PermissionDenied('Direct path access into managed upload staging directory is forbidden; use upload: reference');
+      }
+    } catch (error) {
+      if (error instanceof PermissionDenied) throw error;
+      // _uploads directory does not exist yet
+    }
   }
   const canonicalRoots: string[] = [];
   for (const root of allowedRoots) {
@@ -288,6 +374,126 @@ async function resolveContainedFile(rawPath: string, allowedRoots: readonly stri
     throw new InvalidInput('Source input path must refer to a regular file');
   }
   return resolvedFile;
+}
+
+function validateUploadFilename(raw?: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 255) {
+    throw new InvalidInput('Upload filename exceeds maximum length of 255 characters');
+  }
+  if (trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    throw new InvalidInput('Upload filename must not contain path separators or traversal sequences');
+  }
+  if (FORBIDDEN_TEXT_CONTROL_RE.test(trimmed)) {
+    throw new InvalidInput('Upload filename contains invalid control characters');
+  }
+  return trimmed;
+}
+
+function detectUploadFormat(filename: string | null, decoded: string, requested?: UploadFormat): {
+  format: 'csv' | 'json' | 'ndjson';
+  defaultDelimiter: string;
+} {
+  if (requested === 'csv' || requested === 'json' || requested === 'ndjson') {
+    return { format: requested, defaultDelimiter: ',' };
+  }
+  const lower = filename?.toLowerCase() ?? '';
+  if (lower.endsWith('.ndjson') || lower.endsWith('.jsonl')) {
+    return { format: 'ndjson', defaultDelimiter: ',' };
+  }
+  if (lower.endsWith('.json')) {
+    return { format: 'json', defaultDelimiter: ',' };
+  }
+  if (lower.endsWith('.tsv')) {
+    return { format: 'csv', defaultDelimiter: '\t' };
+  }
+  if (lower.endsWith('.csv')) {
+    return { format: 'csv', defaultDelimiter: ',' };
+  }
+  const trimmed = decoded.trimStart();
+  if (trimmed.startsWith('[')) return { format: 'json', defaultDelimiter: ',' };
+  if (trimmed.startsWith('{')) return { format: 'ndjson', defaultDelimiter: ',' };
+  return { format: 'csv', defaultDelimiter: ',' };
+}
+
+function parseJsonOrNdjsonUpload(decoded: string, format: 'json' | 'ndjson'): Record<string, unknown>[] {
+  const trimmed = decoded.trim();
+  if (!trimmed) {
+    throw new InvalidInput(`Uploaded ${format.toUpperCase()} file is empty`);
+  }
+  if (format === 'json') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new InvalidInput(`Malformed JSON: ${error instanceof Error ? error.message : 'parse error'}`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new InvalidInput('JSON upload must be a JSON array of objects (or use .ndjson for newline-delimited JSON)');
+    }
+    if (parsed.length === 0) {
+      throw new InvalidInput('Uploaded JSON array contains no rows');
+    }
+    const rows: Record<string, unknown>[] = [];
+    for (let idx = 0; idx < parsed.length; idx++) {
+      const item = parsed[idx];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new InvalidInput(`JSON item at index ${idx} must be a JSON object`);
+      }
+      rows.push(item as Record<string, unknown>);
+    }
+    return rows;
+  }
+  const lines = trimmed.split(/\r?\n/).filter(line => line.trim().length > 0);
+  if (!lines.length) {
+    throw new InvalidInput('Uploaded NDJSON file contains no rows');
+  }
+  const rows: Record<string, unknown>[] = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    let item: unknown;
+    try {
+      item = JSON.parse(lines[idx]!);
+    } catch (error) {
+      throw new InvalidInput(`Malformed NDJSON on line ${idx + 1}: ${error instanceof Error ? error.message : 'parse error'}`);
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new InvalidInput(`NDJSON line ${idx + 1} must be a JSON object`);
+    }
+    rows.push(item as Record<string, unknown>);
+  }
+  return rows;
+}
+
+function normalizeJsonRowsToCsv(rows: Record<string, unknown>[]): { csvBuffer: Buffer; headers: string[] } {
+  const headers: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      if (key.trim() === '') {
+        throw new InvalidInput('JSON objects contain an empty field name');
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        headers.push(key);
+      }
+    }
+  }
+  if (!headers.length) {
+    throw new InvalidInput('Uploaded JSON objects contain no fields');
+  }
+  const flatRows = rows.map(row => {
+    const out: Record<string, unknown> = {};
+    for (const h of headers) {
+      const val = row[h];
+      if (val === null || val === undefined) out[h] = '';
+      else if (typeof val === 'object') out[h] = JSON.stringify(val);
+      else out[h] = val;
+    }
+    return out;
+  });
+  return { csvBuffer: encodeCsvSnapshot(headers, flatRows, ',', true), headers };
 }
 
 function compareWatermark(a: string, b: string, colType: ProbedColumnType | undefined): number {
@@ -1261,6 +1467,8 @@ function mapSnapshotRow(row: Record<string, unknown>, connectionName: string, du
 
 export class DataConnections {
   private readonly allowedInputRoots: readonly string[];
+  private readonly snapshotStorageRoot?: string;
+  private readonly maxUploadBytes: number;
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowLocalHttp: boolean;
   private readonly httpFetch?: typeof fetch;
@@ -1268,13 +1476,262 @@ export class DataConnections {
 
   constructor(
     private readonly db: Database,
-    options: Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowLocalHttp' | 'httpFetch' | 'dnsLookup'> = {},
+    options: Partial<Pick<DataConnectionOptions, 'snapshotStorageRoot' | 'maxUploadBytes'>> & Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowLocalHttp' | 'httpFetch' | 'dnsLookup'> = {},
   ) {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
+    this.snapshotStorageRoot = options.snapshotStorageRoot ? resolve(options.snapshotStorageRoot) : undefined;
+    this.maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
     this.secrets = options.secrets;
     this.allowLocalHttp = options.allowLocalHttp ?? false;
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;
+  }
+
+  private fileScope(access: Access, model: PublishedOntology): FileContainmentScope {
+    return {
+      snapshotStorageRoot: this.snapshotStorageRoot,
+      owner: access.principal.owner,
+      ontology: model.document.id,
+    };
+  }
+
+  async stageUpload(
+    access: Access,
+    model: PublishedOntology,
+    rawBytes: Buffer,
+    options: {
+      filename?: string;
+      format?: UploadFormat;
+      delimiter?: string;
+      hasHeader?: boolean;
+      datasource?: string;
+      sampleLimit?: number;
+    } = {},
+  ): Promise<StagedUploadResult> {
+    if (!this.snapshotStorageRoot) {
+      throw new Conflict('Pipeline snapshot storage is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+    if (options.datasource) {
+      authorizeDatasourceAccess(access, model, options.datasource, true);
+    }
+    const effectiveClassification = combineClassification(model.document.classification, internalClassification);
+    access.requireDataClassification(effectiveClassification);
+
+    const filename = validateUploadFilename(options.filename);
+    if (!Buffer.isBuffer(rawBytes) || rawBytes.byteLength === 0) {
+      throw new InvalidInput('Uploaded file is empty');
+    }
+    if (rawBytes.byteLength > this.maxUploadBytes) {
+      throw new InvalidInput(`Uploaded file exceeds maximum allowed size (${this.maxUploadBytes} bytes)`);
+    }
+    if (rawBytes.includes(0)) {
+      throw new InvalidInput('Uploaded file appears to be binary (NUL byte detected); only UTF-8 CSV, JSON, or NDJSON text files are supported');
+    }
+    let decoded: string;
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+    } catch {
+      throw new InvalidInput('Uploaded file is not valid UTF-8 text');
+    }
+    if (decoded.charCodeAt(0) === 0xfeff) {
+      decoded = decoded.slice(1);
+    }
+    if (FORBIDDEN_TEXT_CONTROL_RE.test(decoded)) {
+      throw new InvalidInput('Uploaded file contains invalid binary control characters');
+    }
+
+    const { format: detectedFormat, defaultDelimiter } = detectUploadFormat(filename, decoded, options.format);
+    const sampleLimit = Math.min(50, Math.max(1, options.sampleLimit ?? 10));
+    let delimiter = options.delimiter ?? defaultDelimiter;
+    let hasHeader = options.hasHeader ?? true;
+    let canonicalCsvBuffer: Buffer;
+    let probed: { schema: ProbedSchema; rowCount: number; rows: Record<string, unknown>[] };
+
+    if (detectedFormat === 'csv') {
+      if (delimiter.length !== 1 || delimiter === '"' || delimiter === '\r' || delimiter === '\n') {
+        throw new InvalidInput('CSV delimiter must be a single character (not quote or newline)');
+      }
+      const parsed = parseCsvRecordsWithLines(decoded, delimiter);
+      if (!parsed.length) {
+        throw new InvalidInput('Uploaded CSV file is empty');
+      }
+      if (hasHeader) {
+        const headerFields = parsed[0]!.fields;
+        if (!headerFields.length || headerFields.some(h => h.trim() === '')) {
+          throw new InvalidInput('CSV header contains an empty column name');
+        }
+        const trimmedHeaders = headerFields.map(h => h.trim());
+        if (new Set(trimmedHeaders).size !== trimmedHeaders.length) {
+          throw new InvalidInput('CSV header contains duplicate column names');
+        }
+      }
+      const csvProbed = probeCsvContent(decoded, delimiter, hasHeader);
+      if (csvProbed.rowCount === 0) {
+        throw new InvalidInput('Uploaded CSV file contains no data rows');
+      }
+      if (csvProbed.rowCount > DEFAULT_MAX_UPLOAD_ROWS) {
+        throw new InvalidInput(`Uploaded file exceeds maximum row limit (${DEFAULT_MAX_UPLOAD_ROWS})`);
+      }
+      // Persist BOM-stripped UTF-8 CSV directly so row locators match the uploaded CSV line numbers.
+      canonicalCsvBuffer = Buffer.from(decoded, 'utf8');
+      probed = csvProbed;
+    } else {
+      const jsonRows = parseJsonOrNdjsonUpload(decoded, detectedFormat);
+      if (jsonRows.length > DEFAULT_MAX_UPLOAD_ROWS) {
+        throw new InvalidInput(`Uploaded file exceeds maximum row limit (${DEFAULT_MAX_UPLOAD_ROWS})`);
+      }
+      const { csvBuffer } = normalizeJsonRowsToCsv(jsonRows);
+      delimiter = ',';
+      hasHeader = true;
+      canonicalCsvBuffer = csvBuffer;
+      probed = probeCsvContent(csvBuffer.toString('utf8'), ',', true);
+    }
+
+    const uploadId = randomUUID();
+    const targetDir = scopedUploadDir(this.snapshotStorageRoot, scopeOwner, model.document.id);
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const targetPath = join(targetDir, `${uploadId}.csv`);
+    const tmpPath = join(targetDir, `.${uploadId}.${randomUUID()}.tmp`);
+    await writeFile(tmpPath, canonicalCsvBuffer, { mode: 0o600 });
+    try {
+      await rename(tmpPath, targetPath);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => {});
+      throw error;
+    }
+
+    return {
+      uploadId,
+      path: `${STAGED_UPLOAD_PREFIX}${uploadId}.csv`,
+      filename,
+      detectedFormat,
+      delimiter,
+      hasHeader,
+      byteLength: canonicalCsvBuffer.byteLength,
+      sha256: createHash('sha256').update(canonicalCsvBuffer).digest('hex'),
+      rowCount: probed.rowCount,
+      schema: probed.schema,
+      sampleRows: probed.rows.slice(0, sampleLimit),
+    };
+  }
+
+  async readStagedUploadRows(
+    access: Access,
+    model: PublishedOntology,
+    config: { path: string; delimiter?: string; hasHeader?: boolean },
+    maxRows = DEFAULT_MAX_UPLOAD_ROWS,
+  ): Promise<{
+    schema: ProbedSchema;
+    rows: { rowLocator: string; data: Record<string, unknown> }[];
+    classification: Classification;
+  }> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    if (!config.path.startsWith(STAGED_UPLOAD_PREFIX)) {
+      throw new PermissionDenied('Draft staged upload preview requires an upload: reference');
+    }
+    const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, this.fileScope(access, model));
+    const content = await readFile(resolvedPath, 'utf8');
+    const delimiter = config.delimiter ?? ',';
+    const hasHeader = config.hasHeader ?? true;
+    const probed = probeCsvContent(content, delimiter, hasHeader);
+    if (probed.rowCount > maxRows) {
+      throw new Conflict(`Draft preview exceeds maxRows limit (${maxRows})`);
+    }
+    const classification = combineClassification(model.document.classification, internalClassification);
+    access.requireDataClassification(classification);
+    return {
+      schema: probed.schema,
+      rows: probed.rows.map((data, idx) => ({ rowLocator: `csv:line=${probed.lineNumbers[idx]!}`, data })),
+      classification,
+    };
+  }
+
+  async readConnectionRows(
+    access: Access,
+    model: PublishedOntology,
+    name: string,
+    maxRows = DEFAULT_MAX_UPLOAD_ROWS,
+    client?: Sql,
+  ): Promise<{
+    connection: DataConnectionRecord;
+    schema: ProbedSchema;
+    rows: { rowLocator: string; data: Record<string, unknown> }[];
+    classification: Classification;
+  }> {
+    const connection = await this.get(access, model, name, client);
+    const scope = this.fileScope(access, model);
+    if (connection.kind === 'file_csv') {
+      const config = fileCsvConfigSchema.parse(connection.config);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
+      const content = await readFile(resolvedPath, config.encoding);
+      const probed = probeCsvContent(content, config.delimiter, config.hasHeader);
+      if (probed.rowCount > maxRows) {
+        throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
+      }
+      return {
+        connection,
+        schema: probed.schema,
+        rows: probed.rows.map((data, idx) => ({ rowLocator: `csv:line=${probed.lineNumbers[idx]!}`, data })),
+        classification: connection.classification,
+      };
+    }
+    if (connection.kind === 'file_parquet') {
+      const config = fileParquetConfigSchema.parse(connection.config);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
+      const bytes = await readParquetFile(resolvedPath);
+      const probed = probeParquetBuffer(bytes);
+      if (probed.rowCount > maxRows) {
+        throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
+      }
+      const rows = await readParquetRows(bytes, maxRows);
+      return { connection, schema: probed.schema, rows, classification: connection.classification };
+    }
+    if (connection.kind === 'http_json') {
+      const config = httpJsonConfigSchema.parse(connection.config);
+      const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
+        allowLocalHttp: this.allowLocalHttp,
+        httpFetch: this.httpFetch,
+        dnsLookup: this.dnsLookup,
+        maxRows,
+      });
+      return {
+        connection,
+        schema: fetched.schema,
+        rows: fetched.rows.map((data, idx) => ({ rowLocator: `ndjson:line=${idx + 1}`, data })),
+        classification: connection.classification,
+      };
+    }
+    const config = postgresReadOnlyConfigSchema.parse(connection.config);
+    const baseSql = buildPostgresSourceSql(config);
+    return withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
+      const res = await pgClient.query(`SELECT * FROM (${baseSql}) AS _src LIMIT $1`, [maxRows + 1]);
+      if (res.rows.length > maxRows) {
+        throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
+      }
+      let nullableMap = new Map<string, boolean>();
+      if (config.table) {
+        const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
+          `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+          [config.schema, config.table],
+        );
+        nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
+      }
+      const columns: ProbedColumn[] = res.fields.map(field => ({
+        name: field.name,
+        type: mapPgOidToColumnType(field.dataTypeID),
+        nullable: nullableMap.get(field.name) ?? true,
+      }));
+      return {
+        connection,
+        schema: { format: 'postgres' as const, columns },
+        rows: res.rows.map((row, idx) => ({ rowLocator: `ndjson:line=${idx + 1}`, data: row as Record<string, unknown> })),
+        classification: connection.classification,
+      };
+    });
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<DataConnectionRecord> {
@@ -1292,7 +1749,7 @@ export class DataConnections {
       validateReadOnlySelectQuery(input.config.query);
     }
     if (input.kind === 'file_csv' || input.kind === 'file_parquet') {
-      await resolveContainedFile(input.config.path, this.allowedInputRoots);
+      await resolveContainedFile(input.config.path, this.allowedInputRoots, this.fileScope(access, model));
     }
     if (input.kind === 'http_json') {
       await validateHttpJsonUrl(input.config.url, this.allowLocalHttp, this.dnsLookup);
@@ -1390,20 +1847,24 @@ export class DataConnections {
     connection: DataConnectionRecord;
     schema: ProbedSchema;
     rowCount: number;
+    sampleRows: Record<string, unknown>[];
   }> {
     const connection = await this.get(access, model, name, client);
+    const scope = this.fileScope(access, model);
     if (connection.kind === 'file_csv') {
       const config = fileCsvConfigSchema.parse(connection.config);
-      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
       const content = await readFile(resolvedPath, config.encoding);
-      const { schema, rowCount } = probeCsvContent(content, config.delimiter, config.hasHeader);
-      return { connection, schema, rowCount };
+      const { schema, rowCount, rows } = probeCsvContent(content, config.delimiter, config.hasHeader);
+      return { connection, schema, rowCount, sampleRows: rows.slice(0, 10) };
     }
     if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
-      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
-      const { schema, rowCount } = await probeParquetFile(resolvedPath);
-      return { connection, schema, rowCount };
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
+      const bytes = await readParquetFile(resolvedPath);
+      const { schema, rowCount } = probeParquetBuffer(bytes);
+      const sample = await readParquetRows(bytes, 10);
+      return { connection, schema, rowCount, sampleRows: sample.map(r => r.data) };
     }
     if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
@@ -1412,12 +1873,12 @@ export class DataConnections {
         httpFetch: this.httpFetch,
         dnsLookup: this.dnsLookup,
       });
-      return { connection, schema, rowCount: rows.length };
+      return { connection, schema, rowCount: rows.length, sampleRows: rows.slice(0, 10) };
     }
     const config = postgresReadOnlyConfigSchema.parse(connection.config);
     const baseSql = buildPostgresSourceSql(config);
     return withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
-      const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 0`);
+      const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 10`);
       const countRes = await pgClient.query<{ cnt: string }>(`SELECT count(*)::text AS cnt FROM (${baseSql}) AS _cnt`);
       let nullableMap = new Map<string, boolean>();
       if (config.table) {
@@ -1436,6 +1897,7 @@ export class DataConnections {
         connection,
         schema: { format: 'postgres', columns },
         rowCount: Number(countRes.rows[0]?.cnt ?? 0),
+        sampleRows: probeRes.rows as Record<string, unknown>[],
       };
     });
   }
@@ -1510,10 +1972,15 @@ export class InputSnapshots {
     let captureOptions: SnapshotCaptureOptions;
     let watermarkFrom: string | null = input.watermarkFrom ?? null;
     let watermarkTo: string | null = input.watermarkTo ?? null;
+    const fileScope: FileContainmentScope = {
+      snapshotStorageRoot: this.snapshotStorageRoot,
+      owner: scopeOwner,
+      ontology: model.document.id,
+    };
 
     if (connection.kind === 'file_csv') {
       const config = fileCsvConfigSchema.parse(connection.config);
-      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
       const rawBytes = await readFile(resolvedPath);
       const probed = probeCsvContent(rawBytes.toString(config.encoding), config.delimiter, config.hasHeader);
       let finalRows = probed.rows;
@@ -1559,7 +2026,7 @@ export class InputSnapshots {
       storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytesToStore);
     } else if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
-      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots);
+      const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
       const bytes = await readParquetFile(resolvedPath);
       const probed = probeParquetBuffer(bytes);
       schema = probed.schema;
