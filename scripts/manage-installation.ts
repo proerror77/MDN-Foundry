@@ -27,7 +27,7 @@ export async function manageInstallation(installation: Installation, [command, a
     const { db } = opened;
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? foundryEnv('ADMIN_DATABASE_URL');
     const catalogDb = adminUrl && adminUrl !== process.env.DATABASE_URL
-      ? new Database(adminUrl, foundryEnv('PG_SCHEMA'), db.runtimeId, undefined, false)
+      ? new Database(adminUrl, foundryEnv('PG_SCHEMA'), db.runtimeId, undefined, false, undefined, undefined, db.ontologyRuntimeIds)
       : undefined;
     const metadata = catalogDb ? new Metadata(db, installation.model.document.id, catalogDb) : opened.metadata;
     const adminOrPrimary = catalogDb ?? db;
@@ -99,7 +99,7 @@ export async function manageInstallation(installation: Installation, [command, a
     const { db } = openInstallation(installation);
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? foundryEnv('ADMIN_DATABASE_URL');
     const schemaOwner = adminUrl && adminUrl !== process.env.DATABASE_URL
-      ? new Database(adminUrl, foundryEnv('PG_SCHEMA'), db.runtimeId, undefined, false)
+      ? new Database(adminUrl, foundryEnv('PG_SCHEMA'), db.runtimeId, undefined, false, undefined, undefined, db.ontologyRuntimeIds)
       : db;
     try {
       const snapshotRoot = configuredDataConnectionOptions()?.snapshotStorageRoot;

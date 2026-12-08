@@ -14,6 +14,7 @@ import { PublishedOntology } from './metadata.js';
 import { Access } from './access.js';
 import { objectRefSchema, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
+import { resolveRuntimeId } from './runtime-id.js';
 import { Objects } from './objects.js';
 import { Functions, type FunctionContext, type ScenarioEvaluation } from './functions.js';
 import { Effects, type ActionEffect } from './effects.js';
@@ -87,8 +88,13 @@ export class Actions {
       ? model.resolveAction(target.object, target.type, target.action, call.input)
       : model.resolveTypeAction(target.implementation!, target.type, target.action, call.input);
   }
+  private assertCurrentRuntime(model: PublishedOntology) {
+    if (model.runtimeId !== resolveRuntimeId(this.db, model.document.id)) {
+      throw new Conflict('Historical Actions are read-only');
+    }
+  }
   private async requireActive(model: PublishedOntology, client?: Sql) {
-    if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+    this.assertCurrentRuntime(model);
     if ((await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`,
       [model.document.id], client)).rows[0]?.release !== model.release)
       throw new Conflict('Historical and prepared Actions are read-only');
@@ -143,7 +149,7 @@ export class Actions {
       client,
     )).rows[0];
     await access.refreshAtEpoch(row?.security_epoch ?? undefined, client);
-    if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+    this.assertCurrentRuntime(model);
     if (row?.active_release !== model.release) throw new Conflict('Historical and prepared Actions are read-only');
   }
   async validateSubmission(access: Access, model: PublishedOntology, call: ActionCall, client: Sql, signal: AbortSignal) {
@@ -235,7 +241,7 @@ export class Actions {
         const owner = access.principal.owner;
         const keys = ids.map(id => this.db.lockKey('action',owner,'main',id));
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended(key,0)) FROM unnest($1::text[]) AS keys(key)', [keys], client);
-        if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+        this.assertCurrentRuntime(model);
         await new Objects(this.db, model, access, client).lockWrites();
         await this.db.lockObjects(client, [key], 'exclusive');
         const principals = items.map(item => item.access);
@@ -291,18 +297,18 @@ export class Actions {
       )).rows[0];
       await access.refreshAtEpoch(row?.security_epoch ?? undefined, suppliedClient);
       access.action(model, actionName);
-      if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+      this.assertCurrentRuntime(model);
       if (row?.active_release !== model.release) throw new Conflict('Historical and prepared Actions are read-only');
     } else {
       if (!hotPrior && !hints?.accessFresh) await access.refresh(suppliedClient);
       access.action(model, actionName);
       if (model.evaluation) {
-        if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+        this.assertCurrentRuntime(model);
         if (!model.scenario || scenarioEvaluation?.client !== model.evaluation.client)
           throw new Conflict('Prepared Actions require a temporary Scenario evaluation');
       } else if (!hotPrior) {
         if (hints?.modelFresh) {
-          if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+          this.assertCurrentRuntime(model);
         } else {
           await this.requireActive(model, suppliedClient);
         }
@@ -479,7 +485,7 @@ export class Actions {
     const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
     if (checkedSubmission) {
       if (hints?.modelFresh && !model.evaluation) {
-        if (model.runtimeId !== this.db.runtimeId) throw new Conflict('Historical Actions are read-only');
+        this.assertCurrentRuntime(model);
         const checkRow = (await this.db.query<{ digest: string | null; active_release: string | null }>(
           `SELECT a.digest,
              (SELECT release FROM ${this.db.schema}.ontology WHERE id=$3) AS active_release

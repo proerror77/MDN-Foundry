@@ -1,13 +1,40 @@
 import { foundryEnv } from '../core/env-compat.js';
 import type { Installation, InstalledRuntime } from './installation.js';
 import { implementationDigest } from './implementation.js';
-import { Database } from './database.js';
+import { Database, type OntologyRuntimeIdsInput } from './database.js';
 import { Metadata } from './metadata.js';
 
-export function openInstallation(installation: Installation) {
+export interface OpenInstallationOptions {
+  /** Additional co-hosted installations sharing this Database pool; each receives its own per-ontology runtimeId. */
+  extraInstallations?: readonly Installation[];
+  /** Additional explicit per-ontology runtimeIds or implementation digests. */
+  ontologyRuntimeIds?: OntologyRuntimeIdsInput;
+}
+
+export function openInstallation(installation: Installation, options?: OpenInstallationOptions) {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
-  const db = new Database(process.env.DATABASE_URL, foundryEnv('PG_SCHEMA'),
-    installation.runtimeId(implementationDigest()), process.env.QUERY_DATABASE_URL);
+  const coreDigest = implementationDigest();
+  const primaryRuntimeId = installation.runtimeId(coreDigest);
+  const perOntology = new Map<string, string>();
+  if (options?.extraInstallations?.length) {
+    perOntology.set(installation.model.document.id, primaryRuntimeId);
+    for (const extra of options.extraInstallations) {
+      perOntology.set(extra.model.document.id, extra.runtimeId(coreDigest));
+    }
+  }
+  const db = new Database(
+    process.env.DATABASE_URL,
+    foundryEnv('PG_SCHEMA'),
+    primaryRuntimeId,
+    process.env.QUERY_DATABASE_URL,
+    undefined,
+    undefined,
+    undefined,
+    perOntology.size > 0 ? perOntology : undefined,
+  );
+  if (options?.ontologyRuntimeIds) {
+    db.registerOntologyRuntimeIds(options.ontologyRuntimeIds, coreDigest);
+  }
   return { installation, db, metadata: new Metadata(db, installation.model.document.id) };
 }
 

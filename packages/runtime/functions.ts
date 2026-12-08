@@ -373,7 +373,7 @@ export class Functions {
     if (definition.implementation?.kind === 'component') return await this.invokeComponent(model, definition, input, context, options);
     if (!entry) throw new Error(`Published Function implementation is unavailable: ${name}`);
     const reply = contract(definition), binding = entry.legacy === reply ? reply : entry.binding;
-    if ((!definition.version && model.runtimeId !== access.runtimeId) || model.bindings.functions[name] !== binding ||
+    if ((!definition.version && model.runtimeId !== access.runtimeIdForOntology(model.document.id)) || model.bindings.functions[name] !== binding ||
         reply !== entry.contract && reply !== entry.legacy) throw new Conflict('Historical Function implementation is unavailable in this runtime');
     if (context.scenarioEvaluation) this.requireScenarioEvaluation(model, name);
     if (model.scenario && definition.source && !(entry.handler.scenarioPARead && definition.edits && context.edit &&
