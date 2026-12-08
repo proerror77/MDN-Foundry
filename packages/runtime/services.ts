@@ -198,6 +198,61 @@ export type OntologyService = {
 export type OntologyServiceMap = Map<string, OntologyService>;
 
 export const DEFAULT_ONTOLOGY_SERVICE_CACHE_SIZE = 32;
+export const DEFAULT_HOT_READ_CACHE_SIZE = 256;
+
+const HOT_READ_OPERATIONS = new Set([
+  'installed_solution_views',
+  'machinery_processes',
+  'machinery_reviews',
+  'list_pipelines',
+]);
+
+interface HotReadCacheState {
+  entries: Map<string, { value: unknown }>;
+  hits: number;
+  misses: number;
+}
+
+const hotReadCaches = new WeakMap<Database, HotReadCacheState>();
+
+function getHotReadCache(db: Database): HotReadCacheState {
+  let state = hotReadCaches.get(db);
+  if (!state) {
+    state = { entries: new Map(), hits: 0, misses: 0 };
+    hotReadCaches.set(db, state);
+  }
+  return state;
+}
+
+/** Returns hit/miss/size metrics for the commit-watermarked hot-read LRU cache on `db`. */
+export function getHotReadCacheStats(db: Database) {
+  const state = getHotReadCache(db);
+  return { hits: state.hits, misses: state.misses, size: state.entries.size, maxEntries: DEFAULT_HOT_READ_CACHE_SIZE };
+}
+
+/** Clears the commit-watermarked hot-read LRU cache on `db` (useful in tests). */
+export function clearHotReadCache(db: Database): void {
+  hotReadCaches.get(db)?.entries.clear();
+}
+
+/**
+ * Cryptographic security fingerprint binding cached responses strictly to one principal's owner,
+ * verified actor, OAuth scopes, readable/writable org scopes, grants, property security, object policies,
+ * group/marking memberships, Workbench role, and sandbox mode. Never shared across different principals.
+ */
+export function principalScopeFingerprint(access: Access, ontology: string, sandboxEnabled: boolean): string {
+  return digest({
+    owner: access.principal.owner,
+    actorOwner: access.actorOwner,
+    memberAccess: Boolean(access.principal.memberAccess),
+    scopes: [...access.principal.scopes].sort(),
+    readableScopes: access.readableScopes,
+    writableScopes: access.writableScopes,
+    visibilityDigest: access.visibilityDigest,
+    workbenchRole: access.workbenchRole(ontology),
+    sandboxEnabled,
+  });
+}
 
 /** Bounded LRU cache for non-default Ontology service maps; the default ontology stays pinned. */
 export class OntologyServiceCache {
@@ -457,7 +512,52 @@ export function ontologyServices(
         else access.requireReadScope(access.principal.owner);
       }
       if (mcpOperatorRead) access.require(ontologyId, 'view_definition', ontologyId, true);
-      const result = await run(access, schema.parse(raw));
+      const parsed = schema.parse(raw);
+      const hasScenario = Boolean(
+        parsed && typeof parsed === 'object' && 'scenarioId' in parsed && (parsed as { scenarioId?: unknown }).scenarioId != null,
+      );
+      if (!write && !hasScenario && HOT_READ_OPERATIONS.has(name)) {
+        const model = await active();
+        if (!model.scenario) {
+          const commitWatermark = await db.getCommitWatermarks(access.readableScopes);
+          const scopeFingerprint = principalScopeFingerprint(access, model.document.id, db.sandboxEnabled);
+          const cacheKey = digest({
+            ontology: model.document.id,
+            releaseDigest: model.release,
+            definitionDigest: model.digest,
+            commitWatermark,
+            introspectionSeq: db.introspectionMutationSeq,
+            organization: organizationId ?? null,
+            principalScopeFingerprint: scopeFingerprint,
+            scenarioId: null,
+            operation: name,
+            mcpOperatorRead,
+            canonicalInputHash: digest(parsed),
+          });
+          const cache = getHotReadCache(db);
+          const cached = cache.entries.get(cacheKey);
+          if (cached) {
+            cache.hits++;
+            cache.entries.delete(cacheKey);
+            cache.entries.set(cacheKey, cached);
+            return structuredClone(cached.value);
+          }
+          cache.misses++;
+          const result = await run(access, parsed);
+          if (!(await access.canReturn(access.dataRequirements()))) {
+            throw new PermissionDenied('Result permissions changed');
+          }
+          cache.entries.delete(cacheKey);
+          cache.entries.set(cacheKey, { value: structuredClone(result) });
+          while (cache.entries.size > DEFAULT_HOT_READ_CACHE_SIZE) {
+            const oldest = cache.entries.keys().next().value;
+            if (oldest === undefined) break;
+            cache.entries.delete(oldest);
+          }
+          return result;
+        }
+      }
+      const result = await run(access, parsed);
       if (!write && !(await access.canReturn(access.dataRequirements())))
         throw new PermissionDenied('Result permissions changed');
       return result;

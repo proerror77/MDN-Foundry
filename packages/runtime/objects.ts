@@ -64,6 +64,24 @@ export type ScenarioObjectWrite = { ref: ObjectRef; fields: Record<string, unkno
 /** One object creation item for `Objects.createBatch`. */
 export type ObjectCreateInput = { ref: ObjectRef; properties: Record<string, unknown>; scope?: string };
 export type ObjectCreateOptions = { scope?: string };
+export interface FollowBatchOptions {
+  /** Maximum targets per source ref (throws Conflict if exceeded when `truncate` is false; caps cleanly when true). */
+  perSourceLimit?: number;
+  /** When true, cap overflowing per-source relationships and return `truncated: true` instead of throwing 409 Conflict. */
+  truncate?: boolean;
+  /** Optional known row owners keyed by `source.id`, avoiding redundant multi-scope source owner lookups. */
+  sourceOwners?: ReadonlyMap<string, string>;
+  /** When true, caller already verified read authorization on every source ref (e.g. prior graph hop). */
+  sourcesVerified?: boolean;
+}
+export interface FollowBatchResult {
+  /** Authorized, masked, derived-enriched targets keyed by `source.id` in deterministic `id COLLATE "C"` order. */
+  bySource: Map<string, ObjectData[]>;
+  /** Resolved storage row owners keyed by target `id` for chaining multi-hop traversals. */
+  targetOwners: Map<string, string>;
+  /** True when at least one source exceeded `perSourceLimit` under `truncate: true`. */
+  truncated: boolean;
+}
 
 function processReleasesCte(db: Database, releaseParam: string) {
   return `process_releases AS (
@@ -293,6 +311,12 @@ export class Objects {
   async readScopeOwner(input: ObjectRef): Promise<string> {
     return (await this.storedWithOwner(input)).rowOwner;
   }
+  /** Returns the cached row owner from the most recent `read()` if it matches `ref` (0 extra queries). */
+  lastReadOwnerFor(ref: ObjectRef): string | undefined {
+    return this.lastReadOwner && this.lastReadOwner.type === ref.type && this.lastReadOwner.id === ref.id
+      ? this.lastReadOwner.owner
+      : undefined;
+  }
   private scopesForTypes(types: readonly string[]): readonly string[] {
     const allowed = new Set<string>();
     for (const type of types) {
@@ -501,7 +525,7 @@ export class Objects {
     return this.visible(object);
   }
   private async linkedSecurityReads(objects: ObjectData[]) {
-    const seen = new Set<string>();
+    const targets: Array<{ object: ObjectData; log: ReturnType<typeof processLogTarget>; ref: ObjectRef; field: string; key: string }> = [];
     for (const object of objects) {
       const log = processLogTarget(this.model, object.ref.type);
       const target = log ? { type: log.objectType, id: String(object.properties.processId), field: log.property }
@@ -509,19 +533,105 @@ export class Objects {
           ? { type: documentType, id: String(object.properties.documentId), field: 'extractedText' }
           : undefined;
       if (!target) continue;
-      const { field, ...ref } = target, key = JSON.stringify(target);
-      if (!seen.has(key)) {
-        seen.add(key);
-        const parent = await this.stored(ref);
-        this.access.readRow(this.model, ref.type, parent.properties, true);
-        if (!this.access.cell(this.model, ref.type, field, parent.properties)) throw new NotFound('Linked data is unavailable');
+      const { field, ...ref } = target;
+      targets.push({ object, log, ref, field, key: JSON.stringify(target) });
+    }
+    if (!targets.length) return;
+    // Deduplicate unique parent (type, id, field) security checks and batch parent loads per type.
+    const uniqueTargets = new Map<string, { ref: ObjectRef; field: string }>();
+    for (const item of targets) {
+      if (!uniqueTargets.has(item.key)) uniqueTargets.set(item.key, { ref: item.ref, field: item.field });
+    }
+    const parentObjects = new Map<string, ObjectData>();
+    if (uniqueTargets.size === 1) {
+      const only = uniqueTargets.values().next().value!;
+      parentObjects.set(JSON.stringify(only.ref), await this.stored(only.ref));
+    } else {
+      const missingByType = new Map<string, string[]>();
+      const seenRef = new Set<string>();
+      for (const { ref } of uniqueTargets.values()) {
+        const refKey = JSON.stringify(ref);
+        if (seenRef.has(refKey)) continue;
+        seenRef.add(refKey);
+        const buffered = HotEditBuffer.for(this.client, this.model, this.owner, ref);
+        if (buffered) {
+          parentObjects.set(refKey, this.row({ ...ref, ...buffered.snapshot() }));
+          continue;
+        }
+        let ids = missingByType.get(ref.type);
+        if (!ids) { ids = []; missingByType.set(ref.type, ids); }
+        ids.push(ref.id);
       }
-      if (log && this.access.needsEgressRead(this.model, ref.type)) {
-        const scopes = this.scopesForType(ref.type);
+      if (missingByType.size) {
+        await checkScopedScenario(this.db, this.model, this.access, this.client);
+        for (const [type, ids] of missingByType) {
+          if (processLogTarget(this.model, type)) this.requireExclusive('process log read');
+          const scopes = this.scopesForType(type);
+          if (!scopes.length) throw new NotFound('Object is unavailable');
+          await this.lockObjectsAcrossScopes(ids.map(id => ({ type, id })), scopes, 'shared');
+          const values: unknown[] = [scopes, type, ids, this.model.projection];
+          const policy = type === documentChunkType || processLogTarget(this.model, type)
+            ? this.access.rowSql(this.model, type, values, 'o.properties')
+            : 'TRUE';
+          const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, [type]);
+          const { rows } = await this.db.readQuery<{ owner: string; type: string; id: string; revision: string; properties: Record<string, unknown> }>(
+            `${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.owner,o.type,o.id,o.revision,o.properties
+             FROM ${tables.objects} o
+             WHERE o.owner=ANY($1::text[]) AND o.type=$2 AND o.id=ANY($3::text[]) AND o.projection=$4 AND ${policy}
+             ORDER BY o.id COLLATE "C", array_position($1::text[], o.owner)`,
+            values,
+            this.client,
+          );
+          for (const row of rows) {
+            const obj = this.row(row);
+            parentObjects.set(JSON.stringify(obj.ref), obj);
+          }
+        }
+      }
+    }
+    const checkedKeys = new Set<string>();
+    const egressByType = new Map<string, Array<{ sequence: unknown; release: unknown }>>();
+    for (const item of targets) {
+      if (!checkedKeys.has(item.key)) {
+        checkedKeys.add(item.key);
+        const parent = parentObjects.get(JSON.stringify(item.ref));
+        if (!parent) throw new NotFound('Object is unavailable');
+        this.access.readRow(this.model, item.ref.type, parent.properties, true);
+        if (!this.access.cell(this.model, item.ref.type, item.field, parent.properties)) {
+          throw new NotFound('Linked data is unavailable');
+        }
+      }
+      if (item.log && this.access.needsEgressRead(this.model, item.ref.type)) {
+        let list = egressByType.get(item.ref.type);
+        if (!list) { list = []; egressByType.set(item.ref.type, list); }
+        list.push({ sequence: item.object.properties.sequence, release: item.object.properties.release });
+      }
+    }
+    for (const [parentType, entries] of egressByType) {
+      const scopes = this.scopesForType(parentType);
+      if (!scopes.length) continue;
+      if (entries.length === 1) {
+        const entry = entries[0]!;
         const history = (await this.db.readQuery(`SELECT before_values,after_values FROM ${this.db.schema}.edit_history
-          WHERE owner=ANY($1::text[]) AND sequence=$2 AND release=$3 LIMIT 1`, [scopes, object.properties.sequence, object.properties.release], this.client)).rows[0];
+          WHERE owner=ANY($1::text[]) AND sequence=$2 AND release=$3 LIMIT 1`, [scopes, entry.sequence, entry.release], this.client)).rows[0];
         for (const properties of [history?.before_values, history?.after_values]) {
-          if (properties) this.access.observeRowClassification(this.model, ref.type, properties);
+          if (properties) this.access.observeRowClassification(this.model, parentType, properties);
+        }
+      } else {
+        const payload = JSON.stringify(entries.map(e => ({ sequence: String(e.sequence), release: String(e.release) })));
+        const { rows } = await this.db.readQuery<{ before_values: Record<string, unknown> | null; after_values: Record<string, unknown> | null }>(
+          `SELECT DISTINCT ON (k.sequence, k.release) h.before_values, h.after_values
+           FROM jsonb_to_recordset($2::jsonb) AS k(sequence bigint, release text)
+           JOIN ${this.db.schema}.edit_history h ON h.sequence=k.sequence AND h.release=k.release
+           WHERE h.owner=ANY($1::text[])
+           ORDER BY k.sequence, k.release`,
+          [scopes, payload],
+          this.client,
+        );
+        for (const history of rows) {
+          for (const properties of [history.before_values, history.after_values]) {
+            if (properties) this.access.observeRowClassification(this.model, parentType, properties);
+          }
         }
       }
     }
@@ -1395,6 +1505,285 @@ export class Objects {
     const evaluator=new DerivedProperties(this), targets=result.rows.map(row=>this.visible(this.row(row)));
     await evaluator.prefetch(targets);
     return Promise.all(targets.map(object=>evaluator.enrich(object)));
+  }
+  /**
+   * Batch multi-source relationship expansion: traverses one `(sourceType, link)` across many source refs
+   * in a single PostgreSQL round-trip while enforcing the exact same object, link, scope, marking, row,
+   * property, and derived-property security rules as `follow()`.
+   */
+  async followBatch(
+    sources: readonly ObjectRef[],
+    link: string,
+    sourceType = sources[0]?.type,
+    view = sourceType,
+    options: FollowBatchOptions = {},
+  ): Promise<FollowBatchResult> {
+    const bySource = new Map<string, ObjectData[]>();
+    const targetOwners = new Map<string, string>();
+    if (!sources.length || !sourceType) return { bySource, targetOwners, truncated: false };
+    const uniqueIds: string[] = [];
+    const seenSourceIds = new Set<string>();
+    for (const raw of sources) {
+      const ref = objectRefSchema.parse(raw);
+      if (ref.type !== sourceType) throw new InvalidInput('Batch relationship traversal requires a single source type');
+      if (!seenSourceIds.has(ref.id)) {
+        seenSourceIds.add(ref.id);
+        uniqueIds.push(ref.id);
+        bySource.set(ref.id, []);
+      }
+    }
+    const maximum = options.perSourceLimit ?? maxCompleteRelationships;
+    if (!Number.isInteger(maximum) || maximum < 1 || maximum > maxCompleteRelationships) {
+      throw new InvalidInput('Relationship read limit is out of range');
+    }
+    const effectiveView = view ?? sourceType;
+    if (capturingDecisionReads()) {
+      let truncated = false;
+      for (const id of uniqueIds) {
+        const ref = { type: sourceType, id };
+        try {
+          bySource.set(id, await this.follow(ref, link, effectiveView, maximum));
+        } catch (error) {
+          if (!options.truncate || !(error instanceof Conflict) || !/complete read limit/i.test(error.message)) throw error;
+          truncated = true;
+          const nav = this.model.navigation(sourceType, link, effectiveView);
+          const items: ObjectData[] = [];
+          let cursor: string | undefined;
+          while (items.length < maximum) {
+            const page = await this.query({
+              type: nav.target,
+              from: { object: ref, link, ...(effectiveView !== sourceType ? { as: effectiveView } : {}) },
+              limit: Math.min(100, maximum - items.length),
+              ...(cursor ? { cursor } : {}),
+            });
+            items.push(...page.items);
+            cursor = page.cursor;
+            if (!cursor) break;
+          }
+          bySource.set(id, items);
+        }
+      }
+      return { bySource, targetOwners, truncated };
+    }
+    if (effectiveView !== sourceType) this.access.definition(this.model, 'interface', effectiveView);
+    const nav = this.model.navigation(sourceType, link, effectiveView);
+    const targetHasDerived = nav.target !== scenarioMetadataType
+      && Object.values(this.model.object(nav.target).properties).some(property => property.derived);
+    const sourceHasDerived = sourceType !== scenarioMetadataType
+      && Object.values(this.model.object(sourceType).properties).some(property => property.derived);
+    if (this.client === this.db.pool && (targetHasDerived || (!options.sourcesVerified && sourceHasDerived))) {
+      const access = await this.access.fork();
+      const result = await this.db.transaction(async client => {
+        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+        const child = new Objects(this.db, this.model, access, client);
+        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+        return child.followBatch(sources, link, sourceType, effectiveView, options);
+      });
+      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+      this.access.adoptReads(access);
+      return result;
+    }
+    this.access.read(this.model, sourceType);
+    if (sourceType !== scenarioMetadataType) this.access.rowRule(this.model, sourceType);
+    this.access.read(this.model, nav.target);
+    this.access.definition(this.model, 'link', nav.link);
+    const label = this.model.links.get(nav.link)?.classification;
+    if (!this.access.canSeeModelData(label)) return { bySource, targetOwners, truncated: false };
+    this.access.observeClassification(label);
+    await checkScopedScenario(this.db, this.model, this.access, this.client);
+    const linkScopes = this.effectiveReadScopes;
+    if (!linkScopes.length) return { bySource, targetOwners, truncated: false };
+    const [from, to] = nav.forward ? ['from', 'to'] : ['to', 'from'];
+    if (this.db.objectScoped(this.client)) {
+      if (processLogTarget(this.model, sourceType) || processLogTarget(this.model, nav.target)) {
+        this.requireExclusive('process log relationship');
+      }
+      const { rows } = await this.db.query(
+        `SELECT l.${to}_type AS type, l.${to}_id AS id FROM ${this.db.schema}.links l
+         WHERE l.projection=$1 AND l.owner=ANY($2::text[]) AND l.type=$3 AND l.${from}_type=$4 AND l.${from}_id=ANY($5::text[]) LIMIT $6`,
+        [this.model.projection, linkScopes, nav.link, sourceType, uniqueIds, this.db.objectLockBudget + 1],
+        this.client,
+      );
+      await this.lockObjectsAcrossScopes(
+        [...uniqueIds.map(id => ({ type: sourceType, id })), ...rows.map(row => ({ type: String(row.type), id: String(row.id) }))],
+        linkScopes,
+        'shared',
+      );
+    }
+    let allowedSourceIds = uniqueIds;
+    if (sourceType === scenarioMetadataType && !options.sourcesVerified) {
+      const checked: string[] = [];
+      for (const id of uniqueIds) {
+        try {
+          await scenarioMetadataRead(this, { type: scenarioMetadataType, id });
+          checked.push(id);
+        } catch (error) {
+          if (!(error instanceof NotFound)) throw error;
+        }
+      }
+      allowedSourceIds = checked;
+      if (!allowedSourceIds.length) return { bySource, targetOwners, truncated: false };
+    }
+    if (nav.target === scenarioMetadataType) {
+      const sourceScopes = sourceType === scenarioMetadataType ? linkScopes : this.scopesForType(sourceType);
+      if (!sourceScopes.length) return { bySource, targetOwners, truncated: false };
+      const values: unknown[] = [linkScopes, nav.link, sourceType, allowedSourceIds, this.model.projection];
+      const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
+      const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
+      let sourceJoin = '';
+      if (!options.sourcesVerified && sourceType !== scenarioMetadataType) {
+        const sourceScopesParam = bind(sourceScopes);
+        const sourcePolicy = this.access.rowSql(this.model, sourceType, values, 's.properties');
+        sourceJoin = `JOIN ${tables.objects} s ON s.projection=l.projection AND s.owner=COALESCE(l.${from}_scope, l.owner)
+          AND s.owner=ANY(${sourceScopesParam}::text[]) AND s.type=l.${from}_type AND s.id=l.${from}_id AND ${sourcePolicy}`;
+      }
+      const limitPlusOne = bind(maximum + 1);
+      const withPrefix = tables.prefix ? tables.prefix.trimEnd() + ', ' : 'WITH ';
+      const result = await this.db.readQuery<{ source_id: string; id: string; rn: string }>(
+        `${withPrefix}deduped AS (
+           SELECT DISTINCT l.${from}_id AS source_id, l.${to}_id AS id
+           FROM ${tables.links} l
+           ${sourceJoin}
+           WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=ANY($4::text[])
+             AND l.${to}_type='OntologyScenario' AND l.projection=$5
+         ), ranked AS (
+           SELECT source_id, id, ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id COLLATE "C") AS rn
+           FROM deduped
+         )
+         SELECT source_id, id, rn FROM ranked WHERE rn <= ${limitPlusOne} ORDER BY source_id COLLATE "C", id COLLATE "C"`,
+        values,
+        this.client,
+      );
+      let truncated = false;
+      const keptRows: { source_id: string; id: string }[] = [];
+      for (const row of result.rows) {
+        if (Number(row.rn) > maximum) {
+          if (!options.truncate) {
+            throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
+          }
+          truncated = true;
+          continue;
+        }
+        keptRows.push({ source_id: String(row.source_id), id: String(row.id) });
+      }
+      const scenarioCache = new Map<string, ObjectData | null>();
+      for (const row of keptRows) {
+        if (!scenarioCache.has(row.id)) {
+          try {
+            scenarioCache.set(row.id, await scenarioMetadataRead(this, { type: scenarioMetadataType, id: row.id }));
+          } catch (error) {
+            if (!(error instanceof NotFound)) throw error;
+            scenarioCache.set(row.id, null);
+          }
+        }
+        const scenarioObj = scenarioCache.get(row.id);
+        if (scenarioObj) bySource.get(row.source_id)?.push(scenarioObj);
+      }
+      return { bySource, targetOwners, truncated };
+    }
+    const targetScopes = this.scopesForType(nav.target);
+    const sourceScopes = sourceType === scenarioMetadataType ? linkScopes : this.scopesForType(sourceType);
+    if (!targetScopes.length || !sourceScopes.length) return { bySource, targetOwners, truncated: false };
+    const values: unknown[] = [linkScopes, nav.link, sourceType, allowedSourceIds, this.model.projection, targetScopes, nav.target];
+    const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
+    const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
+    let sourceJoin = '';
+    const hasAllSourceOwners = Boolean(options.sourceOwners && allowedSourceIds.every(id => options.sourceOwners!.has(id)));
+    if (options.sourcesVerified && linkScopes.length === 1) {
+      sourceJoin = '';
+    } else if (options.sourcesVerified && hasAllSourceOwners) {
+      const ownersParam = bind(allowedSourceIds.map(id => options.sourceOwners!.get(id)!));
+      sourceJoin = `JOIN unnest($4::text[], ${ownersParam}::text[]) AS src(id, owner)
+        ON src.id=l.${from}_id AND src.owner=COALESCE(l.${from}_scope, l.owner)`;
+    } else if (sourceType !== scenarioMetadataType) {
+      const sourceScopesParam = bind(sourceScopes);
+      const sourcePolicy = this.access.rowSql(this.model, sourceType, values, 's.properties');
+      sourceJoin = `JOIN ${tables.objects} s ON s.projection=l.projection AND s.owner=COALESCE(l.${from}_scope, l.owner)
+        AND s.owner=ANY(${sourceScopesParam}::text[]) AND s.type=l.${from}_type AND s.id=l.${from}_id AND ${sourcePolicy}`;
+    }
+    const limitPlusOne = bind(maximum + 1);
+    const withPrefix = tables.prefix ? tables.prefix.trimEnd() + ', ' : 'WITH ';
+    const result = await this.db.readQuery<{
+      source_id: string;
+      target_owner: string;
+      type: string;
+      id: string;
+      revision: string;
+      properties: Record<string, unknown>;
+      rn: string;
+    }>(
+      `${withPrefix}deduped AS (
+         SELECT DISTINCT ON (l.${from}_id COLLATE "C", o.id COLLATE "C")
+           l.${from}_id AS source_id, o.owner AS target_owner, o.type, o.id, o.revision, o.properties
+         FROM ${tables.links} l
+         ${sourceJoin}
+         JOIN ${tables.objects} o
+           ON o.projection=l.projection
+          AND o.owner=COALESCE(l.${to}_scope, l.owner)
+          AND o.owner=ANY($6::text[])
+          AND o.type=l.${to}_type
+          AND o.id=l.${to}_id
+         WHERE l.owner=ANY($1::text[])
+           AND l.type=$2
+           AND l.${from}_type=$3
+           AND l.${from}_id=ANY($4::text[])
+           AND l.projection=$5
+           AND o.type=$7
+           AND ${targetPolicy}
+         ORDER BY l.${from}_id COLLATE "C", o.id COLLATE "C", array_position($1::text[], l.owner)
+       ), ranked AS (
+         SELECT source_id, target_owner, type, id, revision, properties,
+           ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id COLLATE "C") AS rn
+         FROM deduped
+       )
+       SELECT source_id, target_owner, type, id, revision, properties, rn
+       FROM ranked
+       WHERE rn <= ${limitPlusOne}
+       ORDER BY source_id COLLATE "C", id COLLATE "C"`,
+      values,
+      this.client,
+    );
+    let truncated = false;
+    const keptRows: typeof result.rows = [];
+    for (const row of result.rows) {
+      if (Number(row.rn) > maximum) {
+        if (!options.truncate) {
+          throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
+        }
+        truncated = true;
+        continue;
+      }
+      keptRows.push(row);
+    }
+    if (!keptRows.length) return { bySource, targetOwners, truncated };
+    const uniqueRaw = new Map<string, { object: ObjectData; owner: string }>();
+    for (const row of keptRows) {
+      const targetId = String(row.id);
+      if (!uniqueRaw.has(targetId)) {
+        uniqueRaw.set(targetId, { object: this.row(row), owner: String(row.target_owner) });
+      }
+    }
+    const rawList = [...uniqueRaw.values()].map(entry => entry.object);
+    await this.linkedSecurityReads(rawList);
+    const visibleList = rawList.map(record => this.visible(record));
+    let enrichedList = visibleList;
+    if (targetHasDerived && visibleList.length) {
+      const evaluator = new DerivedProperties(this);
+      await evaluator.prefetch(visibleList);
+      enrichedList = await Promise.all(visibleList.map(object => evaluator.enrich(object)));
+    }
+    const enrichedById = new Map<string, ObjectData>();
+    for (const item of enrichedList) {
+      enrichedById.set(item.ref.id, item);
+      const owner = uniqueRaw.get(item.ref.id)?.owner;
+      if (owner) targetOwners.set(item.ref.id, owner);
+    }
+    for (const row of keptRows) {
+      const target = enrichedById.get(String(row.id));
+      if (target) bySource.get(String(row.source_id))?.push(target);
+    }
+    return { bySource, targetOwners, truncated };
   }
   /** Hook for `JournalObjects` to record objects actually inserted by `create`/`createBatch` (whose pre-write state was null). */
   protected onObjectsCreated(_refs: readonly ObjectRef[]): void {}

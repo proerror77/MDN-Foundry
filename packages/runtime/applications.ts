@@ -151,63 +151,142 @@ export class Applications {
       objects = new Objects(this.db, model, access);
     const root = await objects.read(input.object),
       nodes = new Map([[JSON.stringify(root.ref), root]]),
-      edges: unknown[] = [];
+      edges: Array<{ type: string; name: string; from: ObjectRef; to: ObjectRef }> = [],
+      seenEdges = new Set<string>(),
+      nodeOwners = new Map<string, Map<string, string>>();
+    const recordOwner = (type: string, id: string, owner: string | undefined) => {
+      if (!owner) return;
+      let byId = nodeOwners.get(type);
+      if (!byId) {
+        byId = new Map();
+        nodeOwners.set(type, byId);
+      }
+      if (!byId.has(id)) byId.set(id, owner);
+    };
+    recordOwner(root.ref.type, root.ref.id, objects.lastReadOwnerFor(root.ref));
+    const linksByType = new Map<string, Array<{ type: string; name: string; target: string }>>();
+    const authorizedLinksFor = (sourceType: string) => {
+      let cached = linksByType.get(sourceType);
+      if (!cached) {
+        cached = [];
+        for (const link of model.links.values()) {
+          for (const side of [link.from, link.to]) {
+            if (side.type !== sourceType) continue;
+            if (!access.canDefine(model, 'link', link.apiName)) continue;
+            const target = model.navigation(sourceType, side.name).target;
+            if (!access.canRead(model, target)) continue;
+            cached.push({ type: link.apiName, name: side.name, target });
+          }
+        }
+        linksByType.set(sourceType, cached);
+      }
+      return cached;
+    };
+    const BATCH_CONCURRENCY = 6;
+    const runBounded = async <T, R>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> => {
+      const results = new Array<R>(items.length);
+      let cursor = 0;
+      const lanes = Math.min(concurrency, items.length);
+      await Promise.all(
+        Array.from({ length: lanes }, async () => {
+          while (true) {
+            const index = cursor++;
+            if (index >= items.length) return;
+            results[index] = await worker(items[index]!);
+          }
+        }),
+      );
+      return results;
+    };
     let truncated = false;
-    let frontier = [root.ref];
+    let frontier: ObjectRef[] = [root.ref];
     for (let depth = 0; depth < input.depth; depth++) {
       if (!frontier.length) break;
-      const next: ObjectRef[] = [];
+      if (input.truncate && nodes.size >= input.limit && truncated) break;
+      // Group frontier refs by type while preserving deterministic order.
+      const refsByType = new Map<string, ObjectRef[]>();
       for (const ref of frontier) {
-        const links = [...model.links.values()].flatMap((link) =>
-          [link.from, link.to]
-            .filter((side) => side.type === ref.type)
-            .map((side) => ({ type: link.apiName, name: side.name })),
+        let list = refsByType.get(ref.type);
+        if (!list) {
+          list = [];
+          refsByType.set(ref.type, list);
+        }
+        list.push(ref);
+      }
+      type BatchTask = { sourceType: string; link: { type: string; name: string; target: string }; sources: ObjectRef[] };
+      const tasks: BatchTask[] = [];
+      for (const [sourceType, sources] of refsByType) {
+        for (const link of authorizedLinksFor(sourceType)) {
+          tasks.push({ sourceType, link, sources });
+        }
+      }
+      if (!tasks.length) break;
+      const batchResults = new Map<string, Awaited<ReturnType<Objects['followBatch']>>>();
+      const executeTasks = async (slice: readonly BatchTask[]) => {
+        const outputs = await runBounded(slice, BATCH_CONCURRENCY, task =>
+          objects.followBatch(task.sources, task.link.name, task.sourceType, task.sourceType, {
+            perSourceLimit: input.limit,
+            truncate: input.truncate,
+            sourceOwners: nodeOwners.get(task.sourceType),
+            sourcesVerified: true,
+          }),
         );
-        for (const link of links) {
-          if (!access.canDefine(model, 'link', link.type)) continue;
-          const target = model.navigation(ref.type, link.name).target;
-          if (!access.canRead(model, target)) continue;
-          let neighbors;
-          if (!input.truncate) {
-            neighbors = await objects.follow(ref, link.name, ref.type, input.limit);
-          } else {
-            try {
-              neighbors = await objects.follow(ref, link.name, ref.type, input.limit);
-            } catch (error) {
-              if (!(error instanceof Conflict) || !/complete read limit/i.test(error.message)) throw error;
-              // Single relationship exceeded input.limit; page bounded results instead of failing.
-              truncated = true;
-              neighbors = [];
-              let cursor: string | undefined;
-              while (neighbors.length < input.limit) {
-                const page = await objects.query({
-                  type: target,
-                  from: { object: ref, link: link.name },
-                  limit: Math.min(100, input.limit - neighbors.length),
-                  ...(cursor ? { cursor } : {}),
-                });
-                neighbors.push(...page.items);
-                cursor = page.cursor;
-                if (!cursor) break;
-              }
-            }
+        for (let i = 0; i < slice.length; i++) {
+          const task = slice[i]!;
+          const result = outputs[i]!;
+          batchResults.set(`${task.sourceType}\0${task.link.name}`, result);
+          for (const [targetId, owner] of result.targetOwners) {
+            recordOwner(task.link.target, targetId, owner);
           }
-          for (const neighbor of neighbors) {
-            const key = JSON.stringify(neighbor.ref);
-            if (!nodes.has(key)) {
-              if (nodes.size >= input.limit) {
-                if (!input.truncate)
-                  throw new Conflict('Graph exceeds the selected node limit; reduce depth');
-                truncated = true;
-                continue;
+        }
+      };
+      const next: ObjectRef[] = [];
+      const applyLinkNeighbors = (ref: ObjectRef, link: { type: string; name: string; target: string }) => {
+        const result = batchResults.get(`${ref.type}\0${link.name}`);
+        if (!result) return;
+        if (result.truncated) truncated = true;
+        const neighbors = result.bySource.get(ref.id) ?? [];
+        for (const neighbor of neighbors) {
+          const key = JSON.stringify(neighbor.ref);
+          if (!nodes.has(key)) {
+            if (nodes.size >= input.limit) {
+              if (!input.truncate) {
+                throw new Conflict('Graph exceeds the selected node limit; reduce depth');
               }
-              nodes.set(key, neighbor);
-              next.push(neighbor.ref);
+              truncated = true;
+              continue;
             }
+            nodes.set(key, neighbor);
+            next.push(neighbor.ref);
+          }
+          const edgeKey = JSON.stringify([link.type, link.name, ref.type, ref.id, neighbor.ref.type, neighbor.ref.id]);
+          if (!seenEdges.has(edgeKey)) {
+            seenEdges.add(edgeKey);
             edges.push({ type: link.type, name: link.name, from: ref, to: neighbor.ref });
           }
         }
+      };
+      // For a single-node frontier (depth 0), chunk by link wave so strict early termination skips excess link queries.
+      if (frontier.length === 1 && input.truncate) {
+        const ref = frontier[0]!;
+        for (let offset = 0; offset < tasks.length; offset += BATCH_CONCURRENCY) {
+          if (nodes.size >= input.limit && truncated) break;
+          const wave = tasks.slice(offset, offset + BATCH_CONCURRENCY);
+          await executeTasks(wave);
+          for (const task of wave) {
+            applyLinkNeighbors(ref, task.link);
+          }
+        }
+      } else {
+        await executeTasks(tasks);
+        for (const ref of frontier) {
+          if (input.truncate && nodes.size >= input.limit && truncated) break;
+          for (const link of authorizedLinksFor(ref.type)) {
+            applyLinkNeighbors(ref, link);
+          }
+        }
       }
+      if (input.truncate && nodes.size >= input.limit && truncated) break;
       frontier = next;
     }
     return { nodes: [...nodes.values()], edges, truncated, limit: input.limit };

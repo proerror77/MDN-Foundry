@@ -73,6 +73,7 @@ const REPLICA_IDENTITY_TTL_MS = 60_000;
 const GLOBAL_WATERMARK_KEY = '\0global';
 const WRITE_STATEMENT = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|COPY)\b/i;
 const COMMIT_MUTATION_TABLE = /\b(?:edit_history|link_history|change_commits|objects|links|source_values|object_edits)\b/i;
+const INTROSPECTION_MUTATION_TABLE = /\b(?:solution_installations|pipeline_definitions|object_rules|releases|ontology)\b/i;
 const SECURITY_MUTATION_TABLE = /\b(?:resource_grants|property_security|object_policies|security_memberships|ontology_resource_projects|accounts|organizations|organization_members|security_epoch)\b/i;
 const REPEATABLE_READ_STATEMENT = /\bSET\s+TRANSACTION\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\b/i;
 const TRANSACTION_END_OR_DYNAMIC = /\b(?:COMMIT|BEGIN|ABORT|START\s+TRANSACTION|PREPARE\s+TRANSACTION|CALL)\b|\bROLLBACK\b(?!\s+(?:WORK\s+|TRANSACTION\s+)?TO\b)|\bDO\s+(?:LANGUAGE\s+\S+\s+)?(?:\$|')|\bISOLATION\s+LEVEL\s+READ\s+(?:COMMITTED|UNCOMMITTED)\b/i;
@@ -145,7 +146,9 @@ export class Database {
   private readonly verifiedReplicaClients = new WeakMap<PoolClient, { id: string; verifiedAt: number }>();
   private readonly writeWatermarks = new Map<string, { position: string | null; expiresAt: number }>();
   private readonly transactionCommitMutated = new WeakSet<Sql>();
+  private readonly transactionIntrospectionMutated = new WeakSet<Sql>();
   private commitWatermarkWriteSeq = 0;
+  private introspectionWriteSeq = 0;
   private syncedCommitWriteSeq = -1;
   private readonly commitWatermarks = new Map<string, number>();
   private readonly seededCommitScopes = new Set<string>();
@@ -199,9 +202,11 @@ export class Database {
     const rawWrite = WRITE_STATEMENT.test(text);
     const isWrite = Boolean(this.queryPool) && rawWrite;
     const isCommitMutation = rawWrite && COMMIT_MUTATION_TABLE.test(text);
+    const isIntrospectionMutation = rawWrite && INTROSPECTION_MUTATION_TABLE.test(text);
     if (client !== this.pool && client !== this.queryPool) {
       if (isWrite) this.transactionMutated.add(client);
       if (isCommitMutation) this.transactionCommitMutated.add(client);
+      if (isIntrospectionMutation) this.transactionIntrospectionMutated.add(client);
     }
     const txSecurity = client !== this.pool && client !== this.queryPool ? this.transactionSecurity.get(client) : undefined;
     const endsOrDynamicTx = Boolean(txSecurity && TRANSACTION_END_OR_DYNAMIC.test(text));
@@ -225,6 +230,9 @@ export class Database {
       }
       if (isCommitMutation && client === this.pool) {
         this.commitWatermarkWriteSeq++;
+        this.introspectionWriteSeq++;
+      } else if (isIntrospectionMutation && client === this.pool) {
+        this.introspectionWriteSeq++;
       }
       return result;
     }
@@ -622,6 +630,10 @@ export class Database {
     }
     return this.commitListenerSyncNext;
   }
+  /** Monotonic local sequence bumped on writes to introspection-backed tables or object/link commits. */
+  get introspectionMutationSeq(): number {
+    return this.introspectionWriteSeq;
+  }
   async getCommitWatermarks(scopes: readonly string[]): Promise<Record<string, number>> {
     if (!scopes.length) return {};
     const live = await this.ensureCommitListener();
@@ -696,6 +708,9 @@ export class Database {
       }
       if (this.transactionCommitMutated.has(client)) {
         this.commitWatermarkWriteSeq++;
+        this.introspectionWriteSeq++;
+      } else if (this.transactionIntrospectionMutated.has(client)) {
+        this.introspectionWriteSeq++;
       }
       return result;
     } catch (error) {
@@ -711,6 +726,7 @@ export class Database {
       this.transactionSecurity.delete(client);
       this.transactionMutated.delete(client);
       this.transactionCommitMutated.delete(client);
+      this.transactionIntrospectionMutated.delete(client);
       this.transactionTouchedOwners.delete(client);
       this.transactionOwners.delete(client);
       client.release();
@@ -924,6 +940,8 @@ export class Database {
       END $links_fk$;
       CREATE INDEX IF NOT EXISTS links_reverse ON ${s}.links(projection,owner,to_type,to_id,type);
       CREATE INDEX IF NOT EXISTS links_forward ON ${s}.links(projection,owner,from_type,from_id,type);
+      CREATE INDEX IF NOT EXISTS links_type_from ON ${s}.links(projection,type,from_type,from_id,owner);
+      CREATE INDEX IF NOT EXISTS links_type_to ON ${s}.links(projection,type,to_type,to_id,owner);
       CREATE INDEX IF NOT EXISTS links_from_owner_fk ON ${s}.links(projection,from_owner,from_type,from_id);
       CREATE INDEX IF NOT EXISTS links_to_owner_fk ON ${s}.links(projection,to_owner,to_type,to_id);
       CREATE UNIQUE INDEX IF NOT EXISTS links_single_from ON ${s}.links(projection,owner,type,from_type,from_id) WHERE single_from;

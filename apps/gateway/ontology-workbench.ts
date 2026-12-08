@@ -1,13 +1,14 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import express from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join, posix } from 'node:path';
 import type { Config } from '../../packages/core/config.js';
 import type { VerifyToken } from './auth.js';
 import { z } from 'zod';
 import { implementationDigest } from '../../packages/runtime/implementation.js';
 import { isWorkbenchAiFdeConfigured } from './workbench-aifde-proxy.js';
+import { precompressBuffer, sendPrecompressed, type PrecompressedPayload } from './http-compression.js';
 
 const scopes = 'openid ontology:read ontology:write tasks:read tasks:write';
 const deviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -22,6 +23,63 @@ export const WORKBENCH_MODULES = [
 ] as const;
 
 type LoginRateLimit = { max: number; windowMs: number };
+
+const PRELOAD_WORKBENCH_MODULES = [
+  'format.js',
+  'solution-views.js',
+  'graph-canvas.js',
+] as const;
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+interface PrecompressedStaticAsset {
+  readonly payload: PrecompressedPayload;
+  readonly contentType: string;
+}
+
+function loadPrecompressedWorkbenchAssets(directory: string): Map<string, PrecompressedStaticAsset> {
+  const cache = new Map<string, PrecompressedStaticAsset>();
+  if (!existsSync(directory)) return cache;
+  const walk = (absDir: string, relPrefix: string) => {
+    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const absPath = join(absDir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(absPath, relPath);
+      } else if (entry.isFile()) {
+        if (relPath === 'index.html') continue;
+        const ext = extname(entry.name).toLowerCase();
+        const contentType = STATIC_MIME_TYPES[ext];
+        if (!contentType) continue;
+        try {
+          if (!statSync(absPath).isFile()) continue;
+          const raw = readFileSync(absPath);
+          cache.set('/' + relPath, {
+            payload: precompressBuffer(raw, { brotliQuality: 6, gzipLevel: 6 }),
+            contentType,
+          });
+        } catch {
+          // Fall back to express.static if a file cannot be pre-read.
+        }
+      }
+    }
+  };
+  walk(directory, '');
+  return cache;
+}
 type WorkbenchOptions = {
   brand?: string;
   pages?: ReadonlyArray<{ id: string; label: string }>;
@@ -106,6 +164,11 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
   const assetUrl = (path: string) => path.startsWith('/workbench/') ? assetRoot + path.slice('/workbench'.length) : path;
   const imports = options.imports && Object.fromEntries(Object.entries(options.imports).map(([key, path]) => [key, assetUrl(path)]));
   const importMap = imports && JSON.stringify({ imports }).replace(/</g, '\\u003c');
+  const precompressedAssets = loadPrecompressedWorkbenchAssets(directory);
+  const modulePreloadTags = PRELOAD_WORKBENCH_MODULES
+    .filter(file => precompressedAssets.has('/' + file))
+    .map(file => `<link rel="modulepreload" href="${escapeHtml(assetUrl('/workbench/' + file))}" />`)
+    .join('\n    ');
   const html = readFileSync(join(directory, 'index.html'), 'utf8')
     .replace(/(src|href)="(\/workbench\/[^"]+\.(?:js|css))"/g, (_match, attr: string, path: string) => attr + '="' + assetUrl(path) + '"')
     .replaceAll('<!-- brand -->', () => escapeHtml(options.brand ?? 'MDN Foundry'))
@@ -113,7 +176,9 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
     .replace('<!-- solution-style -->', () => options.stylesheet ? '<link rel="stylesheet" href="' + escapeHtml(assetUrl(options.stylesheet)) + '">' : '')
     .replace('<!-- importmap -->', () => importMap ? '<script type="importmap">' + importMap + '</script>' : '')
     .replace('<!-- solution-pages -->', () => (options.pages ?? []).map(page =>
-      '<button data-page="' + escapeHtml(page.id) + '">' + escapeHtml(page.label) + '</button>').join(''));
+      '<button data-page="' + escapeHtml(page.id) + '">' + escapeHtml(page.label) + '</button>').join(''))
+    .replace('</head>', () => (modulePreloadTags ? `    ${modulePreloadTags}\n  </head>` : '</head>'));
+  const htmlPayload = precompressBuffer(Buffer.from(html, 'utf8'), { brotliQuality: 6, gzipLevel: 6 });
   const issuer = config.OAUTH_ISSUER;
   const clientId = config.EIGOS_AUTH_MODE === 'jwt' ? config.OAUTH_WORKBENCH_CLIENT_ID : undefined;
   const cookieOptions = {
@@ -294,13 +359,45 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       session.next = Date.now() + session.interval * 1000;
     }
   });
-  app.get(['/workbench/', '/workbench/index.html'], (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.type('html').send(html);
+  app.get(['/workbench/', '/workbench/index.html'], (req, res) => {
+    sendPrecompressed(req, res, htmlPayload, 'text/html; charset=utf-8', {
+      cacheControl: 'no-store',
+      allowNotModified: false,
+    });
   });
   const assets = express();
   assets.disable('x-powered-by');
   options.mountAssets?.(assets);
+  assets.use('/workbench', (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(req.path);
+    } catch {
+      next();
+      return;
+    }
+    if (decoded.includes('\0') || decoded.includes('\\')) {
+      next();
+      return;
+    }
+    const normalized = posix.normalize(decoded);
+    if (!normalized.startsWith('/') || normalized.includes('..') || normalized.split('/').some(seg => seg.startsWith('.'))) {
+      next();
+      return;
+    }
+    const cached = precompressedAssets.get(normalized);
+    if (!cached) {
+      next();
+      return;
+    }
+    sendPrecompressed(req, res, cached.payload, cached.contentType, {
+      ...(res.locals.immutableAsset ? { cacheControl: 'public, max-age=31536000, immutable' } : {}),
+    });
+  });
   assets.use(
     '/workbench',
     express.static(directory, {
