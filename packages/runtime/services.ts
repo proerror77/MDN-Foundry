@@ -199,21 +199,31 @@ export type OntologyServiceMap = Map<string, OntologyService>;
 
 export const DEFAULT_ONTOLOGY_SERVICE_CACHE_SIZE = 32;
 export const DEFAULT_HOT_READ_CACHE_SIZE = 256;
+/** Bounded TTL for DB-backed hot-read entries so cross-process writes (e.g. indexer daemon, CLI) converge within 5s. */
+export const DEFAULT_HOT_READ_TTL_MS = 5_000;
 
-const HOT_READ_OPERATIONS = new Set([
+/** DB-backed hot reads subject to bounded cross-process TTL in addition to instant local invalidation. */
+const DB_BACKED_HOT_READ_OPERATIONS = new Set([
   'installed_solution_views',
-  'machinery_processes',
   'machinery_reviews',
   'list_pipelines',
 ]);
 
+/** All hot-read introspection operations (`machinery_processes` is pure release-immutable metadata, no TTL needed). */
+const HOT_READ_OPERATIONS = new Set([
+  ...DB_BACKED_HOT_READ_OPERATIONS,
+  'machinery_processes',
+]);
+
 interface HotReadCacheState {
-  entries: Map<string, { value: unknown }>;
+  entries: Map<string, { value: unknown; expiresAt: number }>;
   hits: number;
   misses: number;
 }
 
 const hotReadCaches = new WeakMap<Database, HotReadCacheState>();
+let hotReadClock: () => number = () => Date.now();
+let hotReadTtlMs = DEFAULT_HOT_READ_TTL_MS;
 
 function getHotReadCache(db: Database): HotReadCacheState {
   let state = hotReadCaches.get(db);
@@ -233,6 +243,21 @@ export function getHotReadCacheStats(db: Database) {
 /** Clears the commit-watermarked hot-read LRU cache on `db` (useful in tests). */
 export function clearHotReadCache(db: Database): void {
   hotReadCaches.get(db)?.entries.clear();
+}
+
+/**
+ * Overrides the clock and/or TTL used by DB-backed hot-read cache entries for fast deterministic tests.
+ * Call the returned restore callback (or pass no arguments) to reset to production defaults.
+ */
+export function configureHotReadCacheForTest(options?: { now?: () => number; ttlMs?: number }): () => void {
+  const prevClock = hotReadClock;
+  const prevTtl = hotReadTtlMs;
+  hotReadClock = options?.now ?? (() => Date.now());
+  hotReadTtlMs = options?.ttlMs ?? DEFAULT_HOT_READ_TTL_MS;
+  return () => {
+    hotReadClock = prevClock;
+    hotReadTtlMs = prevTtl;
+  };
 }
 
 /**
@@ -535,20 +560,29 @@ export function ontologyServices(
             canonicalInputHash: digest(parsed),
           });
           const cache = getHotReadCache(db);
+          const now = hotReadClock();
           const cached = cache.entries.get(cacheKey);
           if (cached) {
-            cache.hits++;
+            if (cached.expiresAt > now) {
+              cache.hits++;
+              cache.entries.delete(cacheKey);
+              cache.entries.set(cacheKey, cached);
+              return structuredClone(cached.value);
+            }
             cache.entries.delete(cacheKey);
-            cache.entries.set(cacheKey, cached);
-            return structuredClone(cached.value);
           }
           cache.misses++;
           const result = await run(access, parsed);
           if (!(await access.canReturn(access.dataRequirements()))) {
             throw new PermissionDenied('Result permissions changed');
           }
+          const isDbBacked = DB_BACKED_HOT_READ_OPERATIONS.has(name);
+          const storedAt = hotReadClock();
+          const expiresAt = isDbBacked ? storedAt + Math.max(0, hotReadTtlMs) : Number.POSITIVE_INFINITY;
           cache.entries.delete(cacheKey);
-          cache.entries.set(cacheKey, { value: structuredClone(result) });
+          if (expiresAt > storedAt) {
+            cache.entries.set(cacheKey, { value: structuredClone(result), expiresAt });
+          }
           while (cache.entries.size > DEFAULT_HOT_READ_CACHE_SIZE) {
             const oldest = cache.entries.keys().next().value;
             if (oldest === undefined) break;

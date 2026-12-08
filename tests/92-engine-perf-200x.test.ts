@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import http from 'node:http';
 import { test } from 'node:test';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import pg from 'pg';
 import { createHostApp } from '../apps/gateway/host.js';
 import {
   matchesIfNoneMatch,
@@ -23,7 +24,13 @@ import type { KernelClient } from '../packages/runtime/kernel/client.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
-import { clearHotReadCache, getHotReadCacheStats } from '../packages/runtime/services.js';
+import {
+  clearHotReadCache,
+  configureHotReadCacheForTest,
+  DEFAULT_HOT_READ_TTL_MS,
+  getHotReadCacheStats,
+  ontologyServices,
+} from '../packages/runtime/services.js';
 import { saveWorkshopView } from '../packages/runtime/solution-views.js';
 
 function rawHttpRequest(
@@ -1009,4 +1016,142 @@ test('gateway startup triggers non-blocking eigos-kernel background warm-up when
   assert.equal(sqlPayloads.length, 1);
   assert.equal(sqlPayloads[0]!.sql, 'SELECT 1 AS ready');
   assert.deepEqual(sqlPayloads[0]!.objectTypes, []);
+});
+
+test('hot-read cache TTL expires DB-backed entries for cross-process writes and followBatch disambiguates duplicate multi-scope target IDs', async t => {
+  const f = await openTestDb();
+  t.after(f.close);
+
+  const doc = makePerfOntology('1', 1);
+  const modelDef = new Ontology(doc);
+  const capabilities = assembleRuntime(f.db, doc.functionTypes, new Map([['PingEcho', async input => input]]), new Map());
+  const metadata = new Metadata(f.db, doc.id);
+  const admin: Principal = { owner: 'user:ttl-multiscope-admin', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.db, admin.owner, [...businessGrants(modelDef), { resource: doc.id, permission: 'manage_definition' }]);
+  const published = await metadata.publish(doc, capabilities, await Access.load(f.db, admin));
+
+  // Part A: Deterministic zero-sleep TTL expiry for cross-process writes to DB-backed HOT_READ_OPERATIONS
+  clearHotReadCache(f.db);
+  let fakeNow = 1_000_000;
+  const restoreClock = configureHotReadCacheForTest({ now: () => fakeNow, ttlMs: DEFAULT_HOT_READ_TTL_MS });
+  t.after(restoreClock);
+
+  const services = ontologyServices(
+    f.db,
+    metadata,
+    { ...capabilities, projectTaskResult: value => value },
+    capabilities.functions,
+    capabilities.effects,
+    capabilities.actions,
+    doc.id,
+  );
+  const reviewsSvc = services.get('machinery_reviews')!;
+  const processesSvc = services.get('machinery_processes')!;
+
+  const initialReviews = (await reviewsSvc.invoke(admin, {})) as { items: Array<{ id: string; name: string }> };
+  assert.equal(initialReviews.items.length, 0);
+  const initialProcesses = (await processesSvc.invoke(admin, {})) as { items: unknown[] };
+  assert.ok(initialProcesses.items.length >= 1);
+
+  // Simulate an external daemon / CLI process inserting a Machinery review directly into object_rules
+  // using an independent pg.Client so this process's db.introspectionMutationSeq does NOT change!
+  const seqBeforeExternal = f.db.introspectionMutationSeq;
+  const externalClient = new pg.Client({ connectionString: process.env.EIGOS_TEST_DATABASE_URL! });
+  await externalClient.connect();
+  t.after(() => externalClient.end().catch(() => {}));
+  const externalReviewId = randomUUID();
+  const processLogType = (initialProcesses.items[0] as { type: string }).type;
+  await externalClient.query(
+    `INSERT INTO ${f.db.schema}.object_rules(id, owner, actor_owner, ontology, name, body, revision, enabled, scopes)
+     VALUES($1, $2, $2, $3, $4, $5::jsonb, 1, false, $6::jsonb)`,
+    [
+      externalReviewId,
+      admin.owner,
+      doc.id,
+      'Cross-Process Daemon Review',
+      JSON.stringify({
+        machineryReview: {
+          name: 'Cross-Process Daemon Review',
+          type: processLogType,
+          periodDays: 7,
+          durationClock: 'recordedAt',
+          minCases: 2,
+        },
+      }),
+      JSON.stringify(admin.scopes),
+    ],
+  );
+  assert.equal(f.db.introspectionMutationSeq, seqBeforeExternal, 'External process write must not bump local introspectionMutationSeq');
+
+  // Within TTL (t + 2000ms < 5000ms): DB-backed hot read stays cached (cache hit)
+  fakeNow += 2_000;
+  const hitsBeforeWithinTtl = getHotReadCacheStats(f.db).hits;
+  const withinTtlReviews = (await reviewsSvc.invoke(admin, {})) as { items: Array<{ id: string }> };
+  assert.equal(getHotReadCacheStats(f.db).hits, hitsBeforeWithinTtl + 1, 'Entry must stay cached within TTL');
+  assert.equal(withinTtlReviews.items.length, 0);
+
+  // Past TTL (t + 5001ms > 5000ms): DB-backed hot read expires, misses, and observes cross-process write!
+  fakeNow += DEFAULT_HOT_READ_TTL_MS - 2_000 + 1;
+  const missesBeforeExpiry = getHotReadCacheStats(f.db).misses;
+  const afterTtlReviews = (await reviewsSvc.invoke(admin, {})) as { items: Array<{ id: string; name: string }> };
+  assert.equal(getHotReadCacheStats(f.db).misses, missesBeforeExpiry + 1, 'Expired DB-backed entry must trigger a fresh miss');
+  assert.equal(afterTtlReviews.items.length, 1, 'Fresh read after TTL expiry must see cross-process object_rules write');
+  assert.equal(afterTtlReviews.items[0]!.id, externalReviewId);
+
+  // Meanwhile, release-immutable machinery_processes stays cached past TTL while release & commit watermark are unchanged
+  const hitsBeforeProc = getHotReadCacheStats(f.db).hits;
+  await processesSvc.invoke(admin, {});
+  assert.equal(getHotReadCacheStats(f.db).hits, hitsBeforeProc + 1, 'Release-immutable machinery_processes should remain cached');
+
+  // Part B: Multi-scope target ID disambiguation in Objects.followBatch
+  const adminAccess = await Access.load(f.db, admin);
+  const orgs = new Organizations(f.db);
+  await orgs.create(adminAccess, { id: 'dup-target-org', displayName: 'Duplicate Target Org' });
+
+  // Private scope: p-priv -> Matter(id='shared-m-id', title='Private Scope Matter')
+  const privObjects = new Objects(f.db, published, await Access.load(f.db, admin));
+  await privObjects.createBatch([
+    { ref: { type: 'Person', id: 'p-priv' }, properties: { id: 'p-priv', name: 'Private Source' } },
+    { ref: { type: 'Matter', id: 'shared-m-id' }, properties: { id: 'shared-m-id', title: 'Private Scope Matter' } },
+  ]);
+  await privObjects.link({
+    type: 'PersonOwnsMatter',
+    from: { type: 'Person', id: 'p-priv' },
+    to: { type: 'Matter', id: 'shared-m-id' },
+  });
+
+  // Org scope: p-org -> Matter(id='shared-m-id', title='Org Scope Matter')
+  const orgAccess = (await Access.load(f.db, admin)).forOrganization('dup-target-org');
+  const orgObjects = new Objects(f.db, published, orgAccess);
+  await orgObjects.createBatch([
+    { ref: { type: 'Person', id: 'p-org' }, properties: { id: 'p-org', name: 'Org Source' } },
+    { ref: { type: 'Matter', id: 'shared-m-id' }, properties: { id: 'shared-m-id', title: 'Org Scope Matter' } },
+  ]);
+  await orgObjects.link({
+    type: 'PersonOwnsMatter',
+    from: { type: 'Person', id: 'p-org' },
+    to: { type: 'Matter', id: 'shared-m-id' },
+  });
+
+  // Multi-scope reader sees BOTH private and org scopes simultaneously
+  const multiScopeObjects = new Objects(f.db, published, await Access.load(f.db, admin));
+  const batch = await multiScopeObjects.followBatch(
+    [
+      { type: 'Person', id: 'p-priv' },
+      { type: 'Person', id: 'p-org' },
+    ],
+    'matters',
+    'Person',
+  );
+  const privTargets = batch.bySource.get('p-priv') ?? [];
+  const orgTargets = batch.bySource.get('p-org') ?? [];
+  assert.equal(privTargets.length, 1);
+  assert.equal(orgTargets.length, 1);
+  assert.equal(privTargets[0]!.properties.title, 'Private Scope Matter', 'Private source must resolve its own scope Matter');
+  assert.equal(orgTargets[0]!.properties.title, 'Org Scope Matter', 'Org source must NOT be cross-wired to private scope Matter');
+  assert.equal(
+    batch.targetOwners.has('shared-m-id'),
+    false,
+    'Ambiguous target ID seen across multiple target_owners must be omitted from targetOwners map',
+  );
 });

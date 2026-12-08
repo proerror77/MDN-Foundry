@@ -1759,12 +1759,14 @@ export class Objects {
     if (!keptRows.length) return { bySource, targetOwners, truncated };
     const uniqueRaw = new Map<string, { object: ObjectData; owner: string }>();
     for (const row of keptRows) {
-      const targetId = String(row.id);
-      if (!uniqueRaw.has(targetId)) {
-        uniqueRaw.set(targetId, { object: this.row(row), owner: String(row.target_owner) });
+      const targetOwner = String(row.target_owner);
+      const targetKey = `${targetOwner}\0${String(row.id)}`;
+      if (!uniqueRaw.has(targetKey)) {
+        uniqueRaw.set(targetKey, { object: this.row(row), owner: targetOwner });
       }
     }
-    const rawList = [...uniqueRaw.values()].map(entry => entry.object);
+    const uniqueEntries = [...uniqueRaw.entries()];
+    const rawList = uniqueEntries.map(([, entry]) => entry.object);
     await this.linkedSecurityReads(rawList);
     const visibleList = rawList.map(record => this.visible(record));
     let enrichedList = visibleList;
@@ -1773,14 +1775,25 @@ export class Objects {
       await evaluator.prefetch(visibleList);
       enrichedList = await Promise.all(visibleList.map(object => evaluator.enrich(object)));
     }
-    const enrichedById = new Map<string, ObjectData>();
-    for (const item of enrichedList) {
-      enrichedById.set(item.ref.id, item);
-      const owner = uniqueRaw.get(item.ref.id)?.owner;
-      if (owner) targetOwners.set(item.ref.id, owner);
+    const enrichedByKey = new Map<string, ObjectData>();
+    const ambiguousTargetIds = new Set<string>();
+    for (let i = 0; i < enrichedList.length; i++) {
+      const [targetKey, { owner }] = uniqueEntries[i]!;
+      const item = enrichedList[i]!;
+      enrichedByKey.set(targetKey, item);
+      if (owner) {
+        const existingOwner = targetOwners.get(item.ref.id);
+        if (existingOwner !== undefined && existingOwner !== owner) {
+          ambiguousTargetIds.add(item.ref.id);
+          targetOwners.delete(item.ref.id);
+        } else if (!ambiguousTargetIds.has(item.ref.id)) {
+          targetOwners.set(item.ref.id, owner);
+        }
+      }
     }
     for (const row of keptRows) {
-      const target = enrichedById.get(String(row.id));
+      const targetKey = `${String(row.target_owner)}\0${String(row.id)}`;
+      const target = enrichedByKey.get(targetKey);
       if (target) bySource.get(String(row.source_id))?.push(target);
     }
     return { bySource, targetOwners, truncated };
