@@ -520,3 +520,175 @@ test('Solution Views displays object.revision and pre-fills expectedRevision for
   assert.deepEqual(actionPayloads.at(-1)?.input, { task: taskRef, expectedRevision: 4 });
   assert.deepEqual(errors, []);
 });
+
+test('Workshop redesign helpers classify views, avoid landing on lonely metrics, and format readable values', async () => {
+  const sv = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/solution-views.js')).href) as {
+    classifySolutionViews: (views: unknown[]) => {
+      metrics: Array<{ id: string }>;
+      worklists: Array<{ id: string }>;
+      primaryTabs: Array<{ id: string }>;
+    };
+    pickDefaultView: (views: unknown[]) => { id: string } | null;
+    findTargetViewForMetric: (metric: unknown, views: unknown[]) => { id: string } | null;
+  };
+  const fmt = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/format.js')).href) as {
+    isIsoTimestamp: (v: unknown) => boolean;
+    formatTimestamp: (v: string) => string;
+    resolveStatusMeta: (v: unknown, opts?: { key?: string }) => { tone: string; label: string; raw: string } | null;
+    extractObjectTitle: (obj: unknown, preferredKey?: string) => { key: string; text: string } | null;
+  };
+
+  // Even when metric views appear first, default view lands on the first worklist and primaryTabs excludes detail/object-bound action_form
+  const views = [
+    { id: 'm1', kind: 'metric', title: '待跟进', objectType: 'Task', where: { status: 'follow_up_due' } },
+    { id: 'm2', kind: 'metric', title: '待审批', objectType: 'Commitment', where: { status: 'pending_approval' } },
+    { id: 'd1', kind: 'detail', title: '任务详情', objectType: 'Task', columns: ['title', 'status'] },
+    { id: 'a1', kind: 'action_form', title: '更新任务', objectType: 'Task', action: { name: 'Update', objectInputs: ['task'] } },
+    { id: 'a2', kind: 'action_form', title: '新建任务', objectType: 'Task', action: { name: 'Create', objectInputs: [] } },
+    { id: 'l1', kind: 'list', title: '任务列表', objectType: 'Task', columns: ['title', 'status'], where: { status: 'follow_up_due' } },
+    { id: 'q1', kind: 'approval_queue', title: '审批队列', objectType: 'Commitment', columns: ['title', 'status'], where: { status: 'pending_approval' } },
+  ];
+  const classified = sv.classifySolutionViews(views);
+  assert.deepEqual(classified.metrics.map(v => v.id), ['m1', 'm2']);
+  assert.deepEqual(classified.primaryTabs.map(v => v.id), ['l1', 'q1', 'a2']);
+  assert.equal(sv.pickDefaultView(views)?.id, 'l1');
+  assert.equal(sv.findTargetViewForMetric(views[0], views)?.id, 'l1');
+  assert.equal(sv.findTargetViewForMetric(views[1], views)?.id, 'q1');
+
+  // Fallback when solution has only metric/detail views
+  const metricOnly = [{ id: 'only-m', kind: 'metric', title: '总数', objectType: 'Task' }];
+  assert.equal(sv.pickDefaultView(metricOnly)?.id, 'only-m');
+  assert.deepEqual(sv.classifySolutionViews(metricOnly).primaryTabs.map(v => v.id), ['only-m']);
+
+  // Readable formatting helpers
+  assert.equal(fmt.isIsoTimestamp('2026-12-06T13:30:21.662Z'), true);
+  assert.equal(fmt.isIsoTimestamp('not-a-timestamp'), false);
+  assert.match(fmt.formatTimestamp('2026-12-06T13:30:21.662Z'), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(fmt.resolveStatusMeta('follow_up_due', { key: 'status' })?.tone, 'warning');
+  assert.equal(fmt.resolveStatusMeta('completed', { key: 'status' })?.tone, 'success');
+  assert.equal(fmt.resolveStatusMeta('failed', { key: 'status' })?.tone, 'danger');
+  assert.deepEqual(
+    fmt.extractObjectTitle({ ref: { type: 'Task', id: 'task-ftask-09406b1ef2d8abc504' }, properties: { title: '季度复盘' } }),
+    { key: 'title', text: '季度复盘' },
+  );
+});
+
+test('Workshop renders multi-metric KPI overview strip, lands on worklist instead of metric, and displays master-detail inspector with status pills & formatted timestamps', {
+  skip: !process.env.WORKBENCH_CHROME && 'Set WORKBENCH_CHROME to run the real browser',
+}, async t => {
+  const doc: OntologyDocument = {
+    id: 'WorkshopUx', version: '1', interfaceTypes: [], linkTypes: [], functionTypes: [], dataSources: [],
+    objectTypes: [{
+      apiName: 'FollowUp', displayName: '跟进项', description: 'Follow-up item', primaryKey: 'id',
+      titleProperty: 'title', scope: 'organization', interfaces: {},
+      properties: {
+        id: { description: 'id', required: true, schema: { type: 'string' } },
+        title: { description: 'title', required: true, schema: { type: 'string' } },
+        status: { description: 'status', required: true, schema: { type: 'string' } },
+        dueAt: { description: 'dueAt', required: false, schema: { type: 'string', format: 'date-time' } },
+      },
+    }],
+    actionTypes: [],
+  };
+  const model = new Ontology(doc);
+  const pkg = packageSolution({
+    solutionId: 'workshop-ux', version: '2.0.0', description: 'Multi-metric workshop UX',
+    ontologyPackage: { format: 'eigos-ontology-package-v1', ontology: doc.id, version: doc.version, document: doc, digest: model.digest },
+    views: [
+      { id: 'm-due', kind: 'metric', title: '待跟进数', objectType: 'FollowUp', where: { status: 'follow_up_due' } },
+      { id: 'm-done', kind: 'metric', title: '已完成数', objectType: 'FollowUp', where: { status: 'completed' } },
+      { id: 'list-all', kind: 'list', title: '全部跟进项', objectType: 'FollowUp', columns: ['title', 'status', 'dueAt'] },
+      { id: 'list-due', kind: 'list', title: '待跟进清单', objectType: 'FollowUp', columns: ['title', 'status', 'dueAt'], where: { status: 'follow_up_due' } },
+      { id: 'detail-item', kind: 'detail', title: '跟进详情', objectType: 'FollowUp', columns: ['title', 'status', 'dueAt'] },
+    ],
+  });
+
+  const f = await fixture();
+  t.after(f.close);
+  const customer = 'ux-org';
+  const adminUser = { owner: 'ux-admin', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.db, adminUser.owner, [
+    ...businessGrants(model),
+    ...(['edit_definition', 'manage_definition'] as const).map(permission => ({ resource: doc.id, permission })),
+  ]);
+  const admin = await Access.load(f.db, adminUser);
+  await new Organizations(f.db).create(admin, { id: customer, displayName: 'UX Org', members: [] });
+  await admin.refresh();
+  const org = admin.forOrganization(customer);
+  const capabilities = assembleRuntime(f.db, [], new Map(), new Map());
+  const root = await mkdtemp(join(tmpdir(), 'foundry-ux-views-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installed = await new SolutionInstaller(f.db, { dataConnections: { snapshotStorageRoot: root, allowedInputRoots: [root] } })
+    .install(org, new Metadata(f.db, doc.id), capabilities, org, pkg, {
+      format: 'mdn-solution-overlay-v1', customerId: customer, organizationId: customer,
+    });
+  const objects = new Objects(f.db, installed.model, org);
+  await objects.create({ type: 'FollowUp', id: 'task-ftask-09406b1ef2d8abc504' }, {
+    id: 'task-ftask-09406b1ef2d8abc504',
+    title: '跟进战略客户交付验收',
+    status: 'follow_up_due',
+    dueAt: '2026-12-06T13:30:21.662Z',
+  });
+  await objects.create({ type: 'FollowUp', id: 'task-ftask-done-0001' }, {
+    id: 'task-ftask-done-0001',
+    title: '完成季度安全基线审计',
+    status: 'completed',
+    dueAt: '2026-12-05T09:00:00.000Z',
+  });
+
+  const token = 'ux-token-'.repeat(4);
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, PUBLIC_URL: origin, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token });
+  const host = createHostApp(config, f.db, { ...capabilities, projectTaskResult: v => v }, doc.id, async () => adminUser);
+  server.on('request', host.app);
+
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(8000);
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  await page.goto(origin + '/workbench/');
+  await page.locator('#welcome-connect').click();
+  await page.locator('#login input[type=password]').fill(token);
+  await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#login').waitFor({ state: 'hidden' });
+  await page.locator('#organization-scope').selectOption(customer);
+  await page.getByRole('button', { name: '业务应用', exact: true }).click();
+
+  // App Home renders cards (not bare table) with view breakdown
+  await page.locator('.app-card').waitFor();
+  await page.getByText('2 指标').waitFor();
+  await page.getByRole('button', { name: '打开应用', exact: true }).click();
+
+  // KPI strip renders BOTH metrics side-by-side with live counts while landing on worklist (NOT metric!)
+  const kpiCards = page.locator('.kpi-strip .kpi-card');
+  assert.equal(await kpiCards.count(), 2);
+  await kpiCards.nth(0).getByText('1', { exact: true }).waitFor();
+  await kpiCards.nth(1).getByText('1', { exact: true }).waitFor();
+
+  // Primary tab bar excludes detail & metric views (shows only the 2 list views)
+  assert.equal(await page.locator('.workshop-tabs .workshop-tab').count(), 2);
+
+  // Table leads with human-readable title, renders status pills and concise formatted timestamps (no raw ISO string text)
+  await page.locator('.obj-title', { hasText: '跟进战略客户交付验收' }).waitFor();
+  await page.locator('.status-pill.tone-warning', { hasText: '待跟进' }).first().waitFor();
+  const timeEl = page.locator('tbody time.val-time').first();
+  await timeEl.waitFor();
+  assert.match((await timeEl.textContent()) ?? '', /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  // Master-detail inspector auto-populates right pane with structured property cards
+  await page.locator('.workshop-inspector .inspector-props').waitFor();
+
+  // Clicking first KPI card jumps straight to the matching filtered worklist (待跟进清单)
+  await kpiCards.nth(0).click();
+  await page.locator('.workshop-view-title h2', { hasText: '待跟进清单' }).waitFor();
+  await page.locator('.workshop-view-title .badge', { hasText: '1 条记录' }).waitFor();
+  await page.locator('tbody tr').first().waitFor();
+  assert.equal(await page.locator('tbody tr').count(), 1);
+  assert.deepEqual(errors, []);
+});

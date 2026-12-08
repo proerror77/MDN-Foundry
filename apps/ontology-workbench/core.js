@@ -16,6 +16,35 @@ const state = {
   session: null,
 };
 let cleanup = () => {};
+let formatModulePromise = null;
+const loadFormat = () => (formatModulePromise ??= import('./format.js'));
+
+function updateTopbarContext() {
+  const ctx = $('#topbar-context');
+  if (!ctx) return;
+  if (!state.token) {
+    ctx.hidden = true;
+    ctx.replaceChildren();
+    return;
+  }
+  const orgObj = state.organizations.find((o) => o.id === state.organization);
+  const scopeLabel = orgObj ? `组织 · ${orgObj.displayName}` : state.organization ? `组织 · ${state.organization}` : '个人私有空间';
+  const ontLabel = state.membership?.version ? `${state.ontology} v${state.membership.version}` : state.ontology;
+  ctx.hidden = false;
+  ctx.replaceChildren(
+    ontLabel && element('span', { class: 'context-pill accent', title: state.membership?.release ?? '' }, ontLabel),
+    element('span', { class: 'context-pill' }, scopeLabel),
+  );
+}
+
+function updateNavGroupVisibility() {
+  document.querySelectorAll('.sidebar .nav-group').forEach((group) => {
+    const buttons = [...group.querySelectorAll('[data-page]')];
+    if (buttons.length > 0) {
+      group.hidden = buttons.every((btn) => btn.hidden);
+    }
+  });
+}
 
 function element(tag, attributes = {}, ...children) {
   const node = document.createElement(tag);
@@ -188,10 +217,12 @@ async function request(path, input, options = {}) {
       state.session = null;
       sessionStorage.removeItem(solution.tokenKey);
       $('#connection').textContent = '登录已过期';
+      $('#connection').className = 'connection-pill expired';
       $('#connect').hidden = false;
       $('#account').hidden = true;
       $('#logout').hidden = true;
       $('#definition-status').textContent = '连接后加载已授权的定义';
+      updateTopbarContext();
       $('#main').replaceChildren(empty('请重新连接账户。'));
     }
     throw Object.assign(new Error(body.error || '请求失败'), { status: response.status });
@@ -276,13 +307,16 @@ async function connected() {
       (membership.role === 'member' || item.dataset.page === 'rules' && !membership.canAuthorWorkflows);
     item.classList.toggle('active', item.dataset.page === state.page);
   });
+  updateNavGroupVisibility();
   $('#ontology-name').disabled = membership.role === 'member';
   state.identity = identity;
   $('#connection').textContent = '已连接';
+  $('#connection').className = 'connection-pill connected';
   $('#connect').hidden = true;
   $('#account').hidden = false;
   $('#logout').hidden = false;
   displayPublication(membership);
+  updateTopbarContext();
   state.raw = null;
   await render();
   return identity;
@@ -462,8 +496,8 @@ function jsonSchemaForm(schema, initial = {}) {
     },
   };
 }
-function displayProperty(value, property) {
-  if (value == null) return '—';
+function displayProperty(value, property, key, fmt) {
+  if (value == null || value === '') return fmt ? fmt.formatCellValue(element, value, { key }) : '—';
   const struct = property?.struct;
   if (struct && typeof value === 'object') {
     const structType = state.model.structTypes?.find((type) => type.apiName === struct.type);
@@ -485,16 +519,29 @@ function displayProperty(value, property) {
   }
   const format = property?.format ?? property?.metadata?.format;
   if (typeof value === 'number' && format && ['number', 'percent'].includes(format.kind))
-    return new Intl.NumberFormat(format.locale ?? 'zh-CN', {
-      style: format.kind === 'percent' ? 'percent' : 'decimal',
-      minimumFractionDigits: format.minimumFractionDigits,
-      maximumFractionDigits: format.maximumFractionDigits,
-    }).format(value);
-  if (typeof value === 'number' && format?.kind === 'currency')
-    return new Intl.NumberFormat('zh-CN', { style: 'currency', currency: format.currency || 'CNY' }).format(
-      value,
+    return element(
+      'span',
+      { class: 'val-num' },
+      new Intl.NumberFormat(format.locale ?? 'zh-CN', {
+        style: format.kind === 'percent' ? 'percent' : 'decimal',
+        minimumFractionDigits: format.minimumFractionDigits,
+        maximumFractionDigits: format.maximumFractionDigits,
+      }).format(value),
     );
-  if (property?.schema?.format === 'date-time') return new Date(value).toLocaleString();
+  if (typeof value === 'number' && format?.kind === 'currency')
+    return element(
+      'span',
+      { class: 'val-num' },
+      new Intl.NumberFormat('zh-CN', { style: 'currency', currency: format.currency || 'CNY' }).format(
+        value,
+      ),
+    );
+  if (property?.schema?.format === 'date-time') {
+    return fmt ? fmt.renderTime(element, value) : new Date(value).toLocaleString();
+  }
+  if (fmt) {
+    return fmt.formatCellValue(element, value, { key });
+  }
   return stringify(value);
 }
 async function renderObjects() {
@@ -539,13 +586,14 @@ async function renderObjects() {
   mode.onchange = () => {
     semanticName.hidden = mode.value !== 'semantic';
   };
+  const fmt = await loadFormat();
   const results = surface(empty('选择对象类型后查询')),
     detail = surface(
       element(
         'div',
-        { class: 'detail' },
-        element('h3', {}, '对象详情'),
-        empty('选择一个对象以查看属性、关系和操作。'),
+        { class: 'inspector-empty' },
+        element('strong', {}, '对象检视面板'),
+        element('span', {}, '点击左侧任意对象查看完整属性、关联关系与可执行操作。'),
       ),
     );
   const propertyNames = Object.keys(
@@ -614,20 +662,37 @@ async function renderObjects() {
       ...propertyNames.filter((name) => name !== schema.titleProperty && name !== schema.primaryKey),
       schema.primaryKey,
     ].slice(0, 5);
-    if(mode.value==='semantic')columns.push('__score');
+    if (mode.value === 'semantic') columns.push('__score');
+    const selectRow = (index) => {
+      results.querySelectorAll('tbody tr').forEach((tr, i) => tr.classList.toggle('selected', i === index));
+      return showObject(state.rows[index], detail, fmt);
+    };
     results.replaceChildren(
       state.rows.length
         ? table(
-            columns.map(name=>name==='__score'?'相似度':name),
+            columns.map((name) => (name === '__score' ? '相似度' : name)),
             state.rows.map((object) =>
-              columns.map((name) => name==='__score'?object.semanticScore.toFixed(3):displayProperty(object.properties[name], schema.properties[name])),
+              columns.map((name) =>
+                name === '__score'
+                  ? element('span', { class: 'val-num' }, object.semanticScore.toFixed(3))
+                  : name === schema.titleProperty
+                    ? element('span', { class: 'obj-title' }, stringify(object.properties[name]))
+                    : name === schema.primaryKey
+                      ? element('span', { class: 'code' }, stringify(object.properties[name]))
+                      : displayProperty(object.properties[name], schema.properties[name], name, fmt),
+              ),
             ),
-            (index) => showObject(state.rows[index], detail),
+            selectRow,
           )
         : empty('没有符合条件的对象。'),
     );
-    if (nextCursor) results.append(button('继续加载', () => load(true)));
+    if (nextCursor) {
+      results.append(element('div', { class: 'workshop-pagination' }, button('继续加载', () => load(true))));
+    }
     $('#result-count').textContent = `${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`;
+    if (!append && state.rows.length > 0) {
+      void selectRow(0);
+    }
   };
   search.onkeydown = (event) => {
     if (event.key === 'Enter') load().catch((error) => notice(error.message, true));
@@ -757,31 +822,79 @@ async function renderObjects() {
   );
   await load();
 }
-async function showObject(object, target) {
+async function showObject(object, target, fmtArg) {
   state.selected = object;
+  const fmt = fmtArg ?? (await loadFormat());
   const type = state.model.objectTypes.find((type) => type.apiName === object.ref.type),
     view = await service('object_view', { type: object.ref.type });
+  const isWide = (val, key = '') => {
+    if (val == null) return false;
+    if (typeof val === 'object') return true;
+    if (/summary|description|note|content|body|detail|reason|title/i.test(key)) return true;
+    if (typeof val === 'string') {
+      let units = 0;
+      for (const ch of val) units += ch.charCodeAt(0) > 127 ? 2 : 1;
+      return units > 28;
+    }
+    return false;
+  };
   const node = element(
     'div',
-    { class: 'detail' },
-    element('h2', {}, titleOf(object)),
-    element('p', { class: 'subtle' }, `${object.ref.type} · 修订 ${object.revision}`),
+    { class: 'inspector-card' },
+    element(
+      'div',
+      { class: 'inspector-header' },
+      element('h2', {}, titleOf(object)),
+      element(
+        'div',
+        { class: 'inspector-meta-row' },
+        element('p', { class: 'inspector-rev' }, `${object.ref.type} · 修订 ${object.revision}`),
+        element('span', { class: 'code subtle' }, object.ref.id),
+      ),
+      element(
+        'div',
+        { class: 'inspector-actions' },
+        button('执行操作', () => actionDialog(object), 'primary'),
+        button('编辑历史', async () => {
+          const history = await service('edit_history', { object: object.ref });
+          modal(
+            '编辑历史',
+            history.items.length
+              ? table(
+                  ['操作', '时间', '修改后'],
+                  history.items.map((item) => [
+                    item.operation,
+                    fmt.renderTime(element, item.at),
+                    fmt.formatCellValue(element, item.after),
+                  ]),
+                )
+              : empty('没有可见的编辑记录。'),
+          );
+        }),
+        button('查看图谱', () => {
+          state.graphRoot = object.ref;
+          navigate('graph');
+        }),
+        button('来源身份', () => identityDialog(object)),
+      ),
+    ),
     element(
       'dl',
-      {},
+      { class: 'inspector-props' },
       view.properties
         .filter((name) => type.properties[name])
-        .map((name) =>
-          element(
+        .map((name) => {
+          const raw = object.properties[name];
+          return element(
             'div',
-            { class: 'property' },
+            { class: `inspector-prop${isWide(raw, name) ? ' wide' : ''}` },
             element('dt', {}, name),
-            element('dd', {}, displayProperty(object.properties[name], type.properties[name])),
-          ),
-        ),
+            element('dd', {}, displayProperty(raw, type.properties[name], name, fmt)),
+          );
+        }),
     ),
   );
-  const links = element('div', { class: 'list section' });
+  const links = element('div', { class: 'inspector-actions' });
   for (const link of view.links)
     links.append(
       button(link, async () => {
@@ -798,7 +911,7 @@ async function showObject(object, target) {
                   related.items.map((item) => [titleOf(item), item.ref.type]),
                   (index) => {
                     $('#editor').close();
-                    showObject(related.items[index], target);
+                    showObject(related.items[index], target, fmt);
                   },
                 ),
               )
@@ -806,36 +919,9 @@ async function showObject(object, target) {
         );
       }),
     );
-  node.append(
-    element('h3', {}, '关系'),
-    links,
-    element(
-      'div',
-      { class: 'actions' },
-      button('执行操作', () => actionDialog(object)),
-      button('编辑历史', async () => {
-        const history = await service('edit_history', { object: object.ref });
-        modal(
-          '编辑历史',
-          history.items.length
-            ? table(
-                ['操作', '时间', '修改后'],
-                history.items.map((item) => [
-                  item.operation,
-                  new Date(item.at).toLocaleString(),
-                  stringify(item.after),
-                ]),
-              )
-            : empty('没有可见的编辑记录。'),
-        );
-      }),
-      button('查看图谱', () => {
-        state.graphRoot = object.ref;
-        navigate('graph');
-      }),
-      button('来源身份', () => identityDialog(object)),
-    ),
-  );
+  if (view.links.length > 0) {
+    node.append(element('div', {}, element('h3', {}, '关联关系'), links));
+  }
   target.replaceChildren(node);
 }
 function actionDialog(object, options = {}) {
@@ -2562,6 +2648,7 @@ async function setOrganization(orgId) {
   else sessionStorage.removeItem('foundry_workbench_org');
   const scopeSelect = $('#organization-scope');
   if (scopeSelect) scopeSelect.value = state.organization ?? '';
+  updateTopbarContext();
 }
 async function renderOrganizationsPage() {
   const { renderOrganizations } = await import('./organizations.js');

@@ -1,5 +1,6 @@
 import { syncStateLabel, syncTime } from './sync-status.js';
 import { openFdeImportWizard, openNewConnectionModal } from './import-wizard.js';
+import { renderStatusPill, renderSyncPill, renderTime } from './format.js';
 
 export async function renderPipelines(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, service, state } = ctx;
@@ -24,7 +25,15 @@ export async function renderPipelines(container, ctx) {
   const scheduleByPipeline = new Map(schedRes.items.map((s) => [s.pipelineId, s]));
   const scopeBanner = state.organization ? `当前作用域：org:${state.organization}` : '当前作用域：个人私有空间';
 
-  const buildLabels = { running: '构建中', succeeded: '构建成功', aborted: '构建已中止', failed: '构建失败' };
+  const buildLabels = {
+    running: { label: '构建中', tone: 'info' },
+    succeeded: { label: '构建成功', tone: 'success' },
+    aborted: { label: '构建已中止', tone: 'danger' },
+    failed: { label: '构建失败', tone: 'danger' },
+  };
+
+  const enabledSchedules = schedRes.items.filter((s) => s.enabled).length;
+  const totalQuarantined = buildRes.items.reduce((acc, b) => acc + (Number(b.quarantinedRows) || 0), 0);
 
   const retryFailedIndex = async (id) => {
     await service('retry_index', { id });
@@ -32,16 +41,17 @@ export async function renderPipelines(container, ctx) {
     await renderPipelines(container, ctx);
   };
 
-  const buildActions = build => {
+  const buildActions = (build) => {
     const buttons = [];
     const failed = build.visibility?.retryableTransactionIds ?? [];
     for (const id of failed) {
       buttons.push(button(failed.length === 1 ? '重试索引' : '重试索引 ' + id.slice(0, 8), () => retryFailedIndex(id)));
     }
-    if (build.quarantinedRows > 0) buttons.push(button(
-      `处理隔离行 (${build.quarantinedRows})`, () => openQuarantineModal(build), 'primary',
-    ));
-    return buttons.length ? element('div', { class: 'actions-row' }, buttons) : '—';
+    if (build.quarantinedRows > 0)
+      buttons.push(
+        button(`处理隔离行 (${build.quarantinedRows})`, () => openQuarantineModal(build), 'primary'),
+      );
+    return buttons.length ? element('div', { class: 'actions-row' }, buttons) : element('span', { class: 'val-null' }, '—');
   };
 
   const openQuarantineModal = async (build) => {
@@ -89,9 +99,9 @@ export async function renderPipelines(container, ctx) {
           ? table(
               ['行定位', '状态', '错误码', '详情', '操作'],
               rows.map((r) => [
-                r.rowLocator,
-                r.state,
-                r.reasonCode,
+                element('span', { class: 'code' }, r.rowLocator),
+                renderStatusPill(element, r.state === 'open' ? '待处理' : '已解决', r.state === 'open' ? 'warning' : 'success', r.state),
+                element('span', { class: 'code' }, r.reasonCode),
                 r.reasonDetail,
                 r.state === 'open' ? button('修补并重放', () => openReplayEditor(r), 'primary') : (r.resolutionNote ?? '已处理'),
               ]),
@@ -158,7 +168,7 @@ export async function renderPipelines(container, ctx) {
               mode: modeSelect.value,
             });
             document.querySelector('#editor')?.close();
-            notice(`${buildLabels[build.state] ?? build.state}，写出 ${build.emittedRows} 行，隔离 ${build.quarantinedRows} 行。`);
+            notice(`${buildLabels[build.state]?.label ?? build.state}，写出 ${build.emittedRows} 行，隔离 ${build.quarantinedRows} 行。`);
             await renderPipelines(container, ctx);
           },
           'primary',
@@ -203,49 +213,69 @@ export async function renderPipelines(container, ctx) {
     );
   };
 
-  const unavailableBanner = [connRes, snapRes, pipeRes, buildRes]
-    .map((r) => r.error)
-    .find(Boolean);
+  const unavailableBanner = [connRes, snapRes, pipeRes, buildRes].map((r) => r.error).find(Boolean);
+
+  const sectionHeader = (title, count) =>
+    element('div', { class: 'section-header' }, element('h2', {}, title, element('span', { class: 'badge' }, String(count))));
 
   container.replaceChildren(
-    heading(
-      'D1 数据连接、管道与隔离行',
-      scopeBanner,
-      button(
-        '一键导入数据',
-        () =>
-          openFdeImportWizard(ctx, {
-            connections: connRes.items,
-            pipelines: pipeRes.items,
-            onComplete: () => renderPipelines(container, ctx),
-            openQuarantineModal,
-            retryFailedIndex,
+    ...[
+      heading(
+        'D1 数据连接、管道与隔离行',
+        scopeBanner,
+        button(
+          '一键导入数据',
+          () =>
+            openFdeImportWizard(ctx, {
+              connections: connRes.items,
+              pipelines: pipeRes.items,
+              onComplete: () => renderPipelines(container, ctx),
+              openQuarantineModal,
+              retryFailedIndex,
+            }),
+          'primary',
+        ),
+        button('新建数据连接', () =>
+          openNewConnectionModal(ctx, {
+            onCreated: () => renderPipelines(container, ctx),
           }),
-        'primary',
+        ),
+        button('属性血缘追溯', openLineageModal),
+        button('刷新', () => renderPipelines(container, ctx)),
       ),
-      button('新建数据连接', () =>
-        openNewConnectionModal(ctx, {
-          onCreated: () => renderPipelines(container, ctx),
-        }),
+      element(
+        'section',
+        { class: 'overview-strip', 'aria-label': '数据管道总览' },
+        element('div', { class: 'overview-card' }, element('small', {}, '数据连接'), element('strong', {}, String(connRes.items.length))),
+        element('div', { class: 'overview-card' }, element('small', {}, '已注册管道'), element('strong', {}, String(pipeRes.items.length))),
+        element('div', { class: 'overview-card' }, element('small', {}, '运行中自动排程'), element('strong', {}, String(enabledSchedules))),
+        element(
+          'div',
+          { class: `overview-card ${totalQuarantined > 0 ? 'warn' : 'ok'}` },
+          element('small', {}, '近期隔离行'),
+          element('strong', {}, String(totalQuarantined)),
+        ),
       ),
-      button('属性血缘追溯', openLineageModal),
-      button('刷新', () => renderPipelines(container, ctx)),
-    ),
-    unavailableBanner && element('p', { class: 'subtle' }, `提示：部分管道服务尚未启用或无权限（${unavailableBanner}）`),
+      unavailableBanner && element('p', { class: 'subtle' }, `提示：部分管道服务尚未启用或无权限（${unavailableBanner}）`),
     element(
       'div',
       { class: 'section' },
-      element('h2', {}, '数据连接（Data Connections）'),
+      sectionHeader('数据连接（Data Connections）', connRes.items.length),
       surface(
         connRes.items.length
           ? table(
               ['连接名', '类型', '目标数据源', '同步模式', '水位列', '操作'],
               connRes.items.map((c) => [
-                c.name,
-                c.kind,
-                c.datasource ?? '-',
-                c.syncMode,
-                c.watermarkColumn ?? '-',
+                element('span', { class: 'obj-title' }, c.name),
+                element('span', { class: 'val-chip code' }, c.kind),
+                c.datasource ? element('span', { class: 'code' }, c.datasource) : element('span', { class: 'val-null' }, '—'),
+                renderStatusPill(
+                  element,
+                  c.syncMode === 'incremental' ? '增量同步' : c.syncMode === 'full' ? '全量同步' : c.syncMode,
+                  c.syncMode === 'incremental' ? 'info' : 'neutral',
+                  c.syncMode,
+                ),
+                c.watermarkColumn ? element('span', { class: 'code' }, c.watermarkColumn) : element('span', { class: 'val-null' }, '—'),
                 element(
                   'div',
                   { class: 'actions-row' },
@@ -296,19 +326,28 @@ export async function renderPipelines(container, ctx) {
     element(
       'div',
       { class: 'section' },
-      element('h2', {}, '数据管道与自动同步（Pipelines & Schedules）'),
+      sectionHeader('数据管道与自动同步（Pipelines & Schedules）', pipeRes.items.length),
       surface(
         pipeRes.items.length
           ? table(
               ['管道', '版本', '目标数据源', '自动同步', '采集水位', '已确认可查批次', '操作'],
               pipeRes.items.map((p) => {
                 const s = scheduleByPipeline.get(p.id);
+                const checkpoints = Object.entries(s?.checkpoints ?? {})
+                  .map(([key, value]) => key + ' · ' + value)
+                  .join(' / ');
                 return [
-                  p.name,
-                  p.version,
-                  p.targetDatasource,
-                  s ? `${s.enabled ? '启用' : '暂停'} · 每 ${s.intervalSeconds}s (${s.mode})` : '手动',
-                  Object.entries(s?.checkpoints ?? {}).map(([key, value]) => key + ' · ' + value).join(' / ') || '—',
+                  element('span', { class: 'obj-title' }, p.name),
+                  element('span', { class: 'badge' }, `v${p.version}`),
+                  element('span', { class: 'code' }, p.targetDatasource),
+                  s
+                    ? renderStatusPill(
+                        element,
+                        `${s.enabled ? '启用' : '暂停'} · 每 ${s.intervalSeconds}s (${s.mode})`,
+                        s.enabled ? 'success' : 'warning',
+                      )
+                    : renderStatusPill(element, '手动', 'neutral'),
+                  checkpoints ? element('span', { class: 'code' }, checkpoints) : element('span', { class: 'val-null' }, '—'),
                   syncTime(element, s?.visibility?.visibleAsOf),
                   element(
                     'div',
@@ -331,21 +370,25 @@ export async function renderPipelines(container, ctx) {
     element(
       'div',
       { class: 'section' },
-      element('h2', {}, '构建记录与隔离行（Builds & Quarantine）'),
+      sectionHeader('构建记录与隔离行（Builds & Quarantine）', buildRes.items.length),
       surface(
         buildRes.items.length
           ? table(
-              ['构建 ID', '模式', '构建状态', '对象索引', '来源观测时间', '索引完成时间', '输入/写出/合并/隔离', '操作'],
-              buildRes.items.map((b) => [
-                b.id.slice(0, 8),
-                b.mode,
-                buildLabels[b.state] ?? b.state,
-                syncStateLabel(b.visibility?.state),
-                syncTime(element, b.visibility?.capturedAt),
-                syncTime(element, b.visibility?.appliedAt),
-                `${b.inputRows} / ${b.emittedRows} / ${b.mergedRows} / ${b.quarantinedRows}`,
-                buildActions(b),
-              ]),
+              ['构建 ID', '模式', '构建状态', '对象索引', '来源观测时间', '索引完成时间', '输入 / 写出 / 合并 / 隔离', '操作'],
+              buildRes.items.map((b) => {
+                const bInfo = buildLabels[b.state] ?? { label: b.state, tone: 'neutral' };
+                const syncLabel = syncStateLabel(b.visibility?.state);
+                return [
+                  element('span', { class: 'code' }, b.id.slice(0, 8)),
+                  renderStatusPill(element, b.mode === 'incremental' ? '增量' : b.mode === 'full' ? '全量' : b.mode, 'neutral', b.mode),
+                  renderStatusPill(element, bInfo.label, bInfo.tone, b.state),
+                  renderSyncPill(element, b.visibility?.state, syncLabel),
+                  syncTime(element, b.visibility?.capturedAt),
+                  syncTime(element, b.visibility?.appliedAt),
+                  element('span', { class: 'val-num' }, `${b.inputRows} / ${b.emittedRows} / ${b.mergedRows} / ${b.quarantinedRows}`),
+                  buildActions(b),
+                ];
+              }),
             )
           : empty('暂无管道构建记录。'),
       ),
@@ -353,21 +396,24 @@ export async function renderPipelines(container, ctx) {
     element(
       'div',
       { class: 'section' },
-      element('h2', {}, '不可变输入快照（Input Snapshots）'),
+      sectionHeader('不可变输入快照（Input Snapshots）', snapRes.items.length),
       surface(
         snapRes.items.length
           ? table(
               ['快照 ID', '连接名', '行数', '水位范围', '观测时间'],
               snapRes.items.slice(0, 20).map((s) => [
-                s.id.slice(0, 8),
-                s.connectionName,
-                s.rowCount,
-                s.watermarkFrom || s.watermarkTo ? `${s.watermarkFrom ?? '*'} → ${s.watermarkTo ?? '*'}` : '-',
-                s.observedAt,
+                element('span', { class: 'code' }, s.id.slice(0, 8)),
+                element('span', { class: 'obj-title' }, s.connectionName),
+                element('span', { class: 'val-num' }, String(s.rowCount)),
+                s.watermarkFrom || s.watermarkTo
+                  ? element('span', { class: 'code' }, `${s.watermarkFrom ?? '*'} → ${s.watermarkTo ?? '*'}`)
+                  : element('span', { class: 'val-null' }, '—'),
+                renderTime(element, s.observedAt),
               ]),
             )
           : empty('暂无输入快照。'),
       ),
     ),
+    ].filter(Boolean),
   );
 }
