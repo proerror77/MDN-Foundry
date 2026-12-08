@@ -1,4 +1,5 @@
 import { syncStateLabel, syncTime } from './sync-status.js';
+import { createVirtualTable } from './perf-cache.js';
 import {
   extractObjectTitle,
   formatCellValue,
@@ -200,7 +201,7 @@ export async function renderSolutionViews(container, ctx) {
   };
 
   const scope = { ontology, ...(organization ? { organization } : {}) };
-  const liveQuery = (query) => request('/ontology/query', { ...scope, query });
+  const liveQuery = (query, opts = {}) => request('/ontology/query', { ...scope, query }, opts);
 
   async function open(installation) {
     const readOnlyPreview = Boolean(installation.isAiFdePreview);
@@ -454,6 +455,7 @@ export async function renderSolutionViews(container, ctx) {
       let autoSelectAllowed = true;
       let currentItems = [];
       let rowElements = new Map();
+      let activeVirtualTable = null;
 
       const relatedActionsCount = installation.views.filter(
         (other) => other.action && other.objectType === view.objectType,
@@ -483,6 +485,10 @@ export async function renderSolutionViews(container, ctx) {
       }
 
       function highlightSelectedRow() {
+        if (activeVirtualTable) {
+          activeVirtualTable.setSelected({ key: selectedRefKey });
+          return;
+        }
         for (const [key, tr] of rowElements) {
           const selected = key === selectedRefKey;
           tr.classList.toggle('selected', selected);
@@ -639,6 +645,7 @@ export async function renderSolutionViews(container, ctx) {
         });
 
         rowElements = new Map();
+        activeVirtualTable = null;
 
         if (!currentItems.length) {
           results.replaceChildren(surface(empty('没有符合条件的对象。')));
@@ -652,6 +659,37 @@ export async function renderSolutionViews(container, ctx) {
         // Deduplicate a leading title/name column if it is already promoted into the primary 对象 cell.
         const sampleTitleKey = extractObjectTitle(visibleItems[0])?.key ?? null;
         const extraColumns = (view.columns ?? []).filter((col) => col !== sampleTitleKey);
+
+        const pagination =
+          cursor || pageToken
+            ? element(
+                'div',
+                { class: 'workshop-pagination' },
+                cursor && button('首页', () => refresh()),
+                pageToken && button('下一页', () => refresh(pageToken)),
+              )
+            : null;
+
+        if (visibleItems.length > 60) {
+          const vScroll = createVirtualTable({
+            element,
+            headers: ['对象', ...extraColumns],
+            items: visibleItems,
+            selectedKey: selectedRefKey,
+            getRowKey: (obj) => `${obj.ref.type}:${obj.ref.id}`,
+            renderRowCells: (object) => [
+              renderObjectIdentity(element, button, object, inspect, { preferredKey: sampleTitleKey }),
+              ...extraColumns.map((column) =>
+                formatCellValue(element, object.properties[column], { key: column }),
+              ),
+            ],
+            onSelect: (_idx, object) =>
+              inspect(object.ref).catch((error) => notice(error.message, true)),
+          });
+          activeVirtualTable = vScroll._virtualTable;
+          results.replaceChildren(surface(vScroll, pagination));
+          return;
+        }
 
         const thead = element(
           'thead',
@@ -694,16 +732,6 @@ export async function renderSolutionViews(container, ctx) {
           }),
         );
 
-        const pagination =
-          cursor || pageToken
-            ? element(
-                'div',
-                { class: 'workshop-pagination' },
-                cursor && button('首页', () => refresh()),
-                pageToken && button('下一页', () => refresh(pageToken)),
-              )
-            : null;
-
         results.replaceChildren(
           surface(element('div', { class: 'scroll' }, element('table', {}, thead, tbody)), pagination),
         );
@@ -712,12 +740,20 @@ export async function renderSolutionViews(container, ctx) {
       let pageToken;
       let currentCursor;
       let dataGeneration = 0;
+      let searchDebounceTimer = 0;
 
       searchInput.addEventListener('input', () => {
-        renderFilteredTable(currentCursor, pageToken);
+        clearTimeout(searchDebounceTimer);
+        if (currentItems.length <= 60) {
+          renderFilteredTable(currentCursor, pageToken);
+        } else {
+          searchDebounceTimer = setTimeout(() => {
+            renderFilteredTable(currentCursor, pageToken);
+          }, 100);
+        }
       });
 
-      async function refresh(cursor, keepForm = false) {
+      async function refresh(cursor, keepForm = false, bypassCache = false) {
         if (!keepForm) {
           selection++;
           selectedRefKey = null;
@@ -746,7 +782,7 @@ export async function renderSolutionViews(container, ctx) {
         }
 
         const [page] = await Promise.all([
-          liveQuery({ ...query, limit: 50, ...(cursor ? { cursor } : {}) }),
+          liveQuery({ ...query, limit: 50, ...(cursor ? { cursor } : {}) }, bypassCache ? { bypassCache: true } : {}),
           refreshMetrics(),
         ]);
         if (!section.isConnected || generation !== dataGeneration) return;
@@ -829,10 +865,10 @@ export async function renderSolutionViews(container, ctx) {
                 autoSelectAllowed = false;
               }
               try {
-                await refresh(cursor, !runForce && previousStatus !== undefined);
+                await refresh(cursor, !runForce && previousStatus !== undefined, Boolean(runForce || fingerprint !== previousStatus));
               } catch (error) {
                 if (!cursor || ![400, 409].includes(error.status)) throw error;
-                await refresh(undefined, true);
+                await refresh(undefined, true, true);
               }
               if (!section.isConnected) return;
               lastDataRead = Date.now();

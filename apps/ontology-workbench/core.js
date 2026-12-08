@@ -17,13 +17,115 @@ const state = {
   activeType: null,
   lastError: null,
   pendingPipelineDraft: null,
+  pendingPipelineId: null,
+  pendingModelObjectType: null,
+  pendingMachineryProcess: null,
   pendingSqlDraft: null,
   pendingWorkshopPreview: null,
+  lastRequestMeta: null,
 };
 let cleanup = () => {};
 let formatModulePromise = null;
+let perfModule = null;
+let perfModulePromise = null;
+let perfCache = null;
+let commandPalette = null;
+let commandPalettePromise = null;
+let activePageAbort = null;
+let idlePrefetchTimer = null;
+let idlePrefetchIdleId = null;
 let aiFdeDrawer = null;
 let aiFdeDrawerPromise = null;
+
+function ensurePerfCache() {
+  if (perfCache && perfModule) return Promise.resolve({ perfCache, perfModule });
+  perfModulePromise ??= loadModule(() => import('./perf-cache.js'))
+    .then((mod) => {
+      perfModule = mod;
+      perfCache ??= mod.createWorkbenchPerfCache({ defaultTtlMs: 15_000, defaultStaleTtlMs: 120_000 });
+      window.__foundryPerfCache = perfCache;
+      window.__foundryVirtualTable = mod.createVirtualTable;
+      return { perfCache, perfModule };
+    })
+    .catch((error) => {
+      perfModulePromise = null;
+      if (!error?.staleBuild) console.warn('Perf cache module failed to initialize:', error);
+      return { perfCache: null, perfModule: null };
+    });
+  return perfModulePromise;
+}
+
+function currentCacheScope() {
+  return {
+    ontology: state.ontology || '',
+    organization: state.organization || '',
+    scenarioId: state.scenario || '',
+    releaseDigest: state.membership?.release || '',
+  };
+}
+
+function ensureCommandPalette() {
+  if (commandPalette) return Promise.resolve(commandPalette);
+  commandPalettePromise ??= loadModule(() => import('./command-palette.js'))
+    .then(({ createCommandPalette }) => {
+      commandPalette = createCommandPalette({
+        element,
+        state,
+        navigate,
+        openObjectType: async (apiName) => {
+          if (apiName) {
+            state.group = '';
+            state.type = apiName;
+          }
+          await navigate('objects');
+        },
+        openModelObjectType: async (apiName) => {
+          state.pendingModelObjectType = apiName || null;
+          await navigate('model');
+        },
+        openPipelineBuilder: async (pipelineId) => {
+          state.pendingPipelineId = pipelineId || null;
+          await navigate('pipelines');
+        },
+        openMachineryProcess: async (processName) => {
+          state.pendingMachineryProcess = processName || null;
+          await navigate('processes');
+        },
+        openAiFdeMode: async (modeId) => {
+          const drawer = await ensureAiFdeDrawer();
+          if (drawer) {
+            drawer.open();
+            if (modeId) drawer.setMode(modeId);
+          }
+        },
+        getDynamicResources: async () => {
+          if (!state.token || state.membership?.role === 'member') {
+            return { pipelines: [], processes: [] };
+          }
+          const safeRead = async (name) => {
+            try {
+              const res = await service(name);
+              return Array.isArray(res?.items) ? res.items : Array.isArray(res?.processes) ? res.processes : Array.isArray(res) ? res : [];
+            } catch {
+              return [];
+            }
+          };
+          const [pipelines, processes] = await Promise.all([
+            state.model?.dataSources?.length ? safeRead('list_pipelines') : Promise.resolve([]),
+            safeRead('machinery_processes'),
+          ]);
+          return { pipelines, processes };
+        },
+      });
+      return commandPalette;
+    })
+    .catch((error) => {
+      commandPalettePromise = null;
+      if (!error?.staleBuild) console.warn('Command palette failed to initialize:', error);
+      return null;
+    });
+  return commandPalettePromise;
+}
 function ensureAiFdeDrawer() {
   if (aiFdeDrawer) return Promise.resolve(aiFdeDrawer);
   aiFdeDrawerPromise ??= loadModule(() => import('./ai-fde-drawer.js'))
@@ -185,12 +287,112 @@ function updateTopbarContext() {
   const orgObj = state.organizations.find((o) => o.id === state.organization);
   const scopeLabel = orgObj ? `组织 · ${orgObj.displayName}` : state.organization ? `组织 · ${state.organization}` : '个人私有空间';
   const ontLabel = state.membership?.version ? `${state.ontology} v${state.membership.version}` : state.ontology;
+  const releaseDigest = state.membership?.release ?? '';
   ctx.hidden = false;
   ctx.replaceChildren(
-    ontLabel && element('span', { class: 'context-pill accent', title: state.membership?.release ?? '' }, ontLabel),
+    ontLabel &&
+      element(
+        'button',
+        {
+          type: 'button',
+          class: 'context-pill accent context-pill-copy',
+          title: releaseDigest ? `点击复制发布摘要：${releaseDigest}` : ontLabel,
+          onclick: async (ev) => {
+            if (!releaseDigest) return;
+            const btn = ev.currentTarget;
+            try {
+              await navigator.clipboard?.writeText?.(releaseDigest);
+              btn.dataset.copied = 'true';
+              notice(`已复制发布摘要 ${releaseDigest.slice(0, 12)}…`);
+              setTimeout(() => {
+                if (btn.isConnected) delete btn.dataset.copied;
+              }, 1400);
+            } catch {
+              notice(releaseDigest);
+            }
+          },
+        },
+        ontLabel,
+      ),
     element('span', { class: 'context-pill' }, scopeLabel),
   );
   syncAiFdeContext();
+}
+
+function copyButton(value, label = '复制') {
+  const text = String(value ?? '');
+  const btn = element(
+    'button',
+    {
+      type: 'button',
+      class: 'copy-inline-btn',
+      title: `复制 ${text}`,
+      'aria-label': `${label} ${text}`,
+      onclick: async (event) => {
+        event.stopPropagation();
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+          }
+          btn.textContent = '✓ 已复制';
+          btn.classList.add('copied');
+          setTimeout(() => {
+            if (btn.isConnected) {
+              btn.textContent = label;
+              btn.classList.remove('copied');
+            }
+          }, 1500);
+        } catch {
+          notice('无法访问剪贴板', true);
+        }
+      },
+    },
+    label,
+  );
+  return btn;
+}
+
+function renderTableSkeleton(rowCount = 7) {
+  return element(
+    'div',
+    { class: 'skeleton-table', role: 'status', 'aria-label': '正在加载数据' },
+    element(
+      'div',
+      { class: 'skeleton-row skeleton-head' },
+      element('span', { class: 'skeleton-bar w-28' }),
+      element('span', { class: 'skeleton-bar w-24' }),
+      element('span', { class: 'skeleton-bar w-20' }),
+      element('span', { class: 'skeleton-bar w-16' }),
+    ),
+    Array.from({ length: rowCount }, (_, i) =>
+      element(
+        'div',
+        { class: 'skeleton-row' },
+        element('span', { class: `skeleton-bar ${i % 2 === 0 ? 'w-32' : 'w-24'}` }),
+        element('span', { class: `skeleton-bar ${i % 3 === 0 ? 'w-20' : 'w-28'}` }),
+        element('span', { class: 'skeleton-bar w-16' }),
+        element('span', { class: 'skeleton-bar w-20' }),
+      ),
+    ),
+  );
+}
+
+function renderPageSkeleton(page) {
+  if (page === 'model' || page === 'graph') {
+    return element(
+      'div',
+      { class: 'skeleton-page', role: 'status', 'aria-label': '正在加载视图' },
+      element('div', { class: 'skeleton-header' }, element('span', { class: 'skeleton-bar h-lg w-36' }), element('span', { class: 'skeleton-bar w-48' })),
+      element('div', { class: 'skeleton-canvas-box' }),
+    );
+  }
+  return element(
+    'div',
+    { class: 'skeleton-page', role: 'status', 'aria-label': '正在加载视图' },
+    element('div', { class: 'skeleton-header' }, element('span', { class: 'skeleton-bar h-lg w-32' }), element('span', { class: 'skeleton-bar w-56' })),
+    element('div', { class: 'skeleton-toolbar' }, element('span', { class: 'skeleton-bar h-md w-24' }), element('span', { class: 'skeleton-bar h-md w-40' }), element('span', { class: 'skeleton-bar h-md w-20' })),
+    surface(renderTableSkeleton(6)),
+  );
 }
 
 function updateNavGroupVisibility() {
@@ -290,6 +492,15 @@ function surface(...children) {
   return element('section', { class: 'surface' }, ...children);
 }
 function table(headers, rows, click) {
+  if (rows.length > 60 && perfModule?.createVirtualTable) {
+    return perfModule.createVirtualTable({
+      element,
+      headers,
+      items: rows,
+      renderRowCells: (row) => row,
+      onSelect: click ? (index) => Promise.resolve(click(index)).catch((error) => notice(error.message, true)) : undefined,
+    });
+  }
   return element(
     'div',
     { class: 'scroll' },
@@ -384,12 +595,19 @@ function handleAuthExpired(token) {
   $('#logout').hidden = true;
   $('#definition-status').textContent = '连接后加载已授权的定义';
   updateTopbarContext();
+  cancelIdlePrefetch();
+  if (activePageAbort) {
+    activePageAbort.abort();
+    activePageAbort = null;
+  }
+  perfCache?.invalidateAll();
+  commandPalette?.onDisconnected?.();
   aiFdeDrawer?.onDisconnected?.();
   $('#main').replaceChildren(empty('请重新连接账户。'));
 }
-async function request(path, input, options = {}) {
+async function rawFetchJson(path, input, options = {}) {
   const token = state.token;
-  const { headers: extraHeaders, ...fetchOptions } = options;
+  const { headers: extraHeaders, bypassCache: _b, cache: _c, ...fetchOptions } = options;
   const response = await fetch(path, {
     method: input === undefined ? 'GET' : 'POST',
     ...fetchOptions,
@@ -409,22 +627,51 @@ async function request(path, input, options = {}) {
   }
   return body;
 }
-const service = (name, input = {}) => {
+async function requestWithMeta(path, input, options = {}) {
+  if (perfCache) {
+    const res = await perfCache.fetchWithCache(
+      currentCacheScope(),
+      path,
+      input,
+      (signal) => rawFetchJson(path, input, { ...options, signal: signal ?? options.signal }),
+      options,
+    );
+    state.lastRequestMeta = { path, source: res.source, elapsedMs: res.elapsedMs };
+    return res;
+  }
+  const t0 = performance.now();
+  const data = await rawFetchJson(path, input, options);
+  const elapsedMs = performance.now() - t0;
+  state.lastRequestMeta = { path, source: 'network', elapsedMs };
+  return { data, source: 'network', elapsedMs };
+}
+async function request(path, input, options = {}) {
+  const { data } = await requestWithMeta(path, input, options);
+  return data;
+}
+function servicePayload(input = {}) {
   const payload = { ...input, _ontology: state.ontology };
   if (state.organization && !Object.hasOwn(payload, '_organization')) {
     payload._organization = state.organization;
   } else if (Object.hasOwn(payload, '_organization') && payload._organization === undefined) {
     delete payload._organization;
   }
-  return request('/ontology/services/' + name, payload);
-};
-const query = (input) =>
-  request('/ontology/query', {
-    ontology: state.ontology,
-    query: input,
-    ...(state.scenario ? { scenarioId: state.scenario } : {}),
-    ...(state.organization ? { organization: state.organization } : {}),
-  });
+  return payload;
+}
+const service = (name, input = {}, options = {}) =>
+  request('/ontology/services/' + name, servicePayload(input), options);
+const queryWithMeta = (input, options = {}) =>
+  requestWithMeta(
+    '/ontology/query',
+    {
+      ontology: state.ontology,
+      query: input,
+      ...(state.scenario ? { scenarioId: state.scenario } : {}),
+      ...(state.organization ? { organization: state.organization } : {}),
+    },
+    options,
+  );
+const query = (input, options = {}) => queryWithMeta(input, options).then((res) => res.data);
 // The relationship service rejects more than 100 objects, so related objects page through
 // the authorized Link query. A short page does not end the read; only an empty cursor does.
 const relatedObjectLimit = 1000;
@@ -474,6 +721,8 @@ function displayPublication(membership) {
   status.dataset.release = membership.release ?? '';
 }
 async function connected() {
+  await ensurePerfCache();
+  perfCache?.invalidateAll();
   const identity = await request('/identity');
   // Validate/refresh saved organization before any org-scoped requests so suspended or removed orgs never block login.
   await refreshOrganizations();
@@ -497,9 +746,11 @@ async function connected() {
   $('#logout').hidden = false;
   displayPublication(membership);
   updateTopbarContext();
+  ensureCommandPalette().then((palette) => palette?.onConnected?.());
   ensureAiFdeDrawer().then((drawer) => drawer?.onConnected?.());
   state.raw = null;
   await render();
+  scheduleIdlePrefetch();
   return identity;
 }
 async function connectToken(token) {
@@ -768,7 +1019,14 @@ async function renderObjects() {
     semanticName.hidden = mode.value !== 'semantic';
   };
   const fmt = await loadFormat();
-  const results = surface(empty('选择对象类型后查询')),
+  const initialQueryPayload = {
+    ontology: state.ontology,
+    query: { type, limit: 100 },
+    ...(state.scenario ? { scenarioId: state.scenario } : {}),
+    ...(state.organization ? { organization: state.organization } : {}),
+  };
+  const isInitialWarm = Boolean(perfCache?.getSync(currentCacheScope(), '/ontology/query', initialQueryPayload).hit);
+  const results = surface(isInitialWarm ? element('div') : renderTableSkeleton(7)),
     detail = surface(
       element(
         'div',
@@ -801,42 +1059,41 @@ async function renderObjects() {
       element('summary', {}, '筛选条件'),
       element('div', { class: 'toolbar' }, filterProperty, filterOp, filterValue),
     );
+  const localFilter = element('input', {
+    id: 'objects-local-filter',
+    type: 'search',
+    class: 'local-filter-input',
+    placeholder: '即时过滤已加载行…',
+    'aria-label': '即时过滤已加载对象',
+  });
+  const perfPill = element('span', { id: 'objects-perf-pill', class: 'perf-badge', hidden: true });
   let lastQuery, nextCursor;
-  const load = async (append = false) => {
-    let page;
-    if (mode.value === 'semantic') {
-      if (!semanticName.value) throw new Error('请输入已配置的语义索引名称');
-      const found = await service('semantic_search', {
-        name: semanticName.value, text: search.value,
-        ...(state.scenario ? { scenarioId: state.scenario } : {}),
-      });
-      page = { items: found.items ?? found.results ?? [] };
-      page.items = page.items.map((item) => ({...(item.object ?? item),semanticScore:item.score}));
-      if(page.items.some(item=>item.ref.type!==type))throw new Error('语义索引与当前选择的对象类型不同');
-    } else {
-      const predicates = [];
-      if (search.value)
-        predicates.push({
-          op: 'text',
-          property: state.model.objectTypes.find((t) => t.apiName === type).titleProperty,
-          value: search.value,
-        });
-      if (filterValue.value) {
-        const fieldType = state.model.objectTypes.find((t) => t.apiName === type).properties[
-          filterProperty.value
-        ]?.schema.type;
-        predicates.push({
-          op: filterOp.value,
-          property: filterProperty.value,
-          value: ['number', 'integer'].includes(fieldType) ? Number(filterValue.value) : filterValue.value,
-        });
-      }
-      lastQuery = { type, limit: 50, ...(predicates.length ? { filter: { op: 'all', predicates } } : {}) };
-      page = await query({ ...lastQuery, ...(append && nextCursor ? { cursor: nextCursor } : {}) });
+  let queryAbort = null;
+  let activeVirtualTable = null;
+  let selectedObjectKey = null;
+  let localFilterTimer = 0;
+
+  const prevCleanup = cleanup;
+  cleanup = () => {
+    prevCleanup();
+    clearTimeout(localFilterTimer);
+    if (queryAbort) {
+      queryAbort.abort();
+      queryAbort = null;
     }
-    if (!results.isConnected) return;
-    state.rows = append ? [...state.rows, ...page.items] : page.items;
-    nextCursor = page.cursor;
+  };
+
+  function updatePerfBadge(source, elapsedMs) {
+    if (!perfPill) return;
+    const ms = Math.max(0, Math.round(elapsedMs));
+    const isHit = source === 'fresh' || source === 'stale';
+    perfPill.hidden = false;
+    perfPill.className = `perf-badge${isHit ? ' cache-hit' : ''}`;
+    perfPill.dataset.cacheSource = source;
+    perfPill.textContent = isHit ? `⚡ 缓存命中 · ${ms} ms` : `${ms} ms`;
+  }
+
+  function renderRowsTable(autoSelectFirst = false) {
     const schema = state.model.objectTypes.find((t) => t.apiName === type);
     const columns = [
       schema.titleProperty,
@@ -844,43 +1101,157 @@ async function renderObjects() {
       schema.primaryKey,
     ].slice(0, 5);
     if (mode.value === 'semantic') columns.push('__score');
+
+    const needle = localFilter.value.trim().toLowerCase();
+    const visibleRows = needle
+      ? state.rows.filter((obj) => {
+          if (String(obj.ref?.id ?? '').toLowerCase().includes(needle)) return true;
+          return columns.some((col) => {
+            if (col === '__score') return false;
+            const v = obj.properties?.[col];
+            return v != null && String(v).toLowerCase().includes(needle);
+          });
+        })
+      : state.rows;
+
     const selectRow = (index) => {
-      results.querySelectorAll('tbody tr').forEach((tr, i) => {
-        const selected = i === index;
-        tr.classList.toggle('selected', selected);
-        tr.setAttribute('aria-selected', String(selected));
-      });
-      return showObject(state.rows[index], detail, fmt);
+      const targetObj = visibleRows[index];
+      if (!targetObj) return Promise.resolve();
+      selectedObjectKey = `${targetObj.ref.type}:${targetObj.ref.id}`;
+      if (activeVirtualTable) {
+        activeVirtualTable.setSelected({ index, key: selectedObjectKey });
+      } else {
+        results.querySelectorAll('tbody tr').forEach((tr, i) => {
+          const selected = i === index;
+          tr.classList.toggle('selected', selected);
+          tr.setAttribute('aria-selected', String(selected));
+        });
+      }
+      return showObject(targetObj, detail, fmt);
     };
-    results.replaceChildren(
-      state.rows.length
-        ? table(
-            columns.map((name) => (name === '__score' ? '相似度' : name)),
-            state.rows.map((object) =>
-              columns.map((name) =>
-                name === '__score'
-                  ? element('span', { class: 'val-num' }, object.semanticScore.toFixed(3))
-                  : name === schema.titleProperty
-                    ? element('span', { class: 'obj-title' }, stringify(object.properties[name]))
-                    : name === schema.primaryKey
-                      ? element('span', { class: 'code' }, stringify(object.properties[name]))
-                      : displayProperty(object.properties[name], schema.properties[name], name, fmt),
-              ),
-            ),
-            selectRow,
-          )
-        : empty('没有符合条件的对象。'),
-    );
+
+    const renderCells = (object) =>
+      columns.map((name) =>
+        name === '__score'
+          ? element('span', { class: 'val-num' }, object.semanticScore.toFixed(3))
+          : name === schema.titleProperty
+            ? element('span', { class: 'obj-title' }, stringify(object.properties[name]))
+            : name === schema.primaryKey
+              ? element('span', { class: 'code' }, stringify(object.properties[name]))
+              : displayProperty(object.properties[name], schema.properties[name], name, fmt),
+      );
+
+    activeVirtualTable = null;
+    if (!state.rows.length) {
+      results.replaceChildren(empty('没有符合条件的对象。'));
+    } else if (!visibleRows.length) {
+      results.replaceChildren(empty('当前本地筛选条件下没有匹配对象。'));
+    } else if (visibleRows.length > 60 && perfModule?.createVirtualTable) {
+      const vScroll = perfModule.createVirtualTable({
+        element,
+        headers: columns.map((name) => (name === '__score' ? '相似度' : name)),
+        items: visibleRows,
+        renderRowCells: renderCells,
+        selectedKey: selectedObjectKey,
+        getRowKey: (obj) => `${obj.ref.type}:${obj.ref.id}`,
+        onSelect: (index) => Promise.resolve(selectRow(index)).catch((error) => notice(error.message, true)),
+      });
+      activeVirtualTable = vScroll._virtualTable;
+      results.replaceChildren(vScroll);
+    } else {
+      results.replaceChildren(
+        table(
+          columns.map((name) => (name === '__score' ? '相似度' : name)),
+          visibleRows.map(renderCells),
+          selectRow,
+        ),
+      );
+    }
+
     if (nextCursor) {
       results.append(element('div', { class: 'workshop-pagination' }, button('继续加载', () => load(true))));
     }
-    $('#result-count').textContent = `${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`;
-    if (!append && state.rows.length > 0) {
+    const countNode = $('#result-count');
+    if (countNode) {
+      countNode.textContent = needle
+        ? `显示 ${visibleRows.length} / ${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`
+        : `${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`;
+    }
+    if (autoSelectFirst && visibleRows.length > 0) {
       void selectRow(0).catch((error) => notice(error.message, true));
     }
+  }
+
+  localFilter.addEventListener('input', () => {
+    clearTimeout(localFilterTimer);
+    localFilterTimer = setTimeout(() => {
+      renderRowsTable(false);
+    }, 100);
+  });
+
+  const load = async (append = false, { force = false } = {}) => {
+    if (queryAbort) queryAbort.abort();
+    const controller = new AbortController();
+    queryAbort = controller;
+    let page;
+    let reqMeta = { source: 'network', elapsedMs: 0 };
+    try {
+      if (mode.value === 'semantic') {
+        if (!semanticName.value) throw new Error('请输入已配置的语义索引名称');
+        const t0 = performance.now();
+        const found = await service(
+          'semantic_search',
+          {
+            name: semanticName.value,
+            text: search.value,
+            ...(state.scenario ? { scenarioId: state.scenario } : {}),
+          },
+          { signal: controller.signal },
+        );
+        reqMeta = { source: 'network', elapsedMs: performance.now() - t0 };
+        page = { items: found.items ?? found.results ?? [] };
+        page.items = page.items.map((item) => ({ ...(item.object ?? item), semanticScore: item.score }));
+        if (page.items.some((item) => item.ref.type !== type)) throw new Error('语义索引与当前选择的对象类型不同');
+      } else {
+        const predicates = [];
+        if (search.value)
+          predicates.push({
+            op: 'text',
+            property: state.model.objectTypes.find((t) => t.apiName === type).titleProperty,
+            value: search.value,
+          });
+        if (filterValue.value) {
+          const fieldType = state.model.objectTypes.find((t) => t.apiName === type).properties[
+            filterProperty.value
+          ]?.schema.type;
+          predicates.push({
+            op: filterOp.value,
+            property: filterProperty.value,
+            value: ['number', 'integer'].includes(fieldType) ? Number(filterValue.value) : filterValue.value,
+          });
+        }
+        lastQuery = { type, limit: 100, ...(predicates.length ? { filter: { op: 'all', predicates } } : {}) };
+        const res = await queryWithMeta(
+          { ...lastQuery, ...(append && nextCursor ? { cursor: nextCursor } : {}) },
+          { signal: controller.signal, bypassCache: force },
+        );
+        page = res.data;
+        reqMeta = res;
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError' || controller.signal.aborted) return;
+      throw error;
+    } finally {
+      if (queryAbort === controller) queryAbort = null;
+    }
+    if (!results.isConnected || controller.signal.aborted) return;
+    state.rows = append ? [...state.rows, ...page.items] : page.items;
+    nextCursor = page.cursor;
+    updatePerfBadge(reqMeta.source, reqMeta.elapsedMs);
+    renderRowsTable(!append);
   };
   search.onkeydown = (event) => {
-    if (event.key === 'Enter') load().catch((error) => notice(error.message, true));
+    if (event.key === 'Enter') load(false, { force: true }).catch((error) => notice(error.message, true));
   };
   $('#main').replaceChildren(
     heading(
@@ -956,13 +1327,15 @@ async function renderObjects() {
       mode,
       search,
       semanticName,
-      button('查询', () => load(), 'primary'),
+      button('查询', () => load(false, { force: true }), 'primary'),
     ),
     advanced,
     element(
       'div',
       { class: 'toolbar' },
       element('span', { id: 'result-count', class: 'subtle' }),
+      perfPill,
+      localFilter,
       element('span', { class: 'spacer' }),
       state.scenario && element('span', { class: 'badge' }, '当前方案 ' + state.scenario.slice(0, 8)),
       button('聚合', async () => {
@@ -1053,6 +1426,7 @@ async function showObject(object, target, fmtArg) {
         { class: 'inspector-meta-row' },
         element('p', { class: 'inspector-rev' }, `${object.ref.type} · 修订 ${object.revision}`),
         element('span', { class: 'code subtle' }, object.ref.id),
+        copyButton(object.ref.id, '复制 ID'),
       ),
       element(
         'div',
@@ -1229,12 +1603,20 @@ function cardinalityLabel(link) {
   return `${from}:${to}`;
 }
 async function renderModel() {
-  state.raw ??= await service('raw_definition');
+  const pageSignal = activePageAbort?.signal;
+  const freshRaw = await service('raw_definition', {}, { signal: pageSignal });
+  if (pageSignal?.aborted) return;
+  state.raw = freshRaw;
   const baseRelease = state.membership.release;
   const draft = structuredClone(state.raw);
   draft.objectTypes ??= [];
   draft.linkTypes ??= [];
-  const selected = { group: 'objectTypes', index: 0 };
+  const pendingModelType = state.pendingModelObjectType;
+  state.pendingModelObjectType = null;
+  const pendingIdx = pendingModelType
+    ? draft.objectTypes.findIndex((t) => t.apiName === pendingModelType)
+    : -1;
+  const selected = { group: 'objectTypes', index: pendingIdx >= 0 ? pendingIdx : 0 };
   const groups = [
     ['objectTypes', '对象类型'],
     ['interfaceTypes', 'Interfaces'],
@@ -2239,8 +2621,11 @@ async function renderModel() {
     bodyHost,
   );
   redrawList();
-  show(0);
+  show(selected.index);
   await mountBody();
+  if (pendingModelType && pendingIdx >= 0) {
+    graphController?.focusNode(pendingModelType, { select: true, zoom: 0.95 });
+  }
 }
 function editProperty(owner, name, property, done) {
   const key = element('input', { value: name }),
@@ -3746,13 +4131,19 @@ function inspectTask(task) {
 
 async function renderProcesses(reviewPage = 1) {
   if (typeof reviewPage !== 'number') reviewPage = 1;
+  const pageSignal = activePageAbort?.signal;
+  const pendingProcess = state.pendingMachineryProcess;
+  state.pendingMachineryProcess = null;
   const [tasks, workflows, reviews] = await Promise.all([
-    service('tasks'), service('workflow_runs'), service('pending_scenario_reviews', { page: reviewPage }),
+    service('tasks', {}, { signal: pageSignal }),
+    service('workflow_runs', {}, { signal: pageSignal }),
+    service('pending_scenario_reviews', { page: reviewPage }, { signal: pageSignal }),
   ]);
+  if (pageSignal?.aborted) return;
   const machinery = element('div', { class: 'section' });
-  const loadMachinery = async () => {
+  const loadMachinery = async (preferred = pendingProcess || solution.preferredProcess) => {
     const { renderMachinery } = await loadModule(() => import('./machinery.js'));
-    await renderMachinery(machinery, { observationPreset: await solution.observationPreset?.(), preferredProcess:solution.preferredProcess, actions:state.model?.actionTypes ?? [], functions:state.model?.functionTypes ?? [],
+    await renderMachinery(machinery, { observationPreset: await solution.observationPreset?.(), preferredProcess: preferred, actions:state.model?.actionTypes ?? [], functions:state.model?.functionTypes ?? [],
       objectTypes:state.model?.objectTypes ?? [], scopes:state.identity?.scopes ?? [], evaluate:(name,input)=>request('/ontology/functions',{ontology:state.ontology,function:name,input}),
       element, button, field, select, table, modal, jsonInput, service, proposalDialog,
       openActions: (ref, actions, initial) => actionDialog({ ref }, { actions, initial, live: true }),
@@ -3765,9 +4156,12 @@ async function renderProcesses(reviewPage = 1) {
     });
   };
   $('#main').replaceChildren(
-    heading('流程运行', '追踪原始任务、PA 信息回传及规则触发的执行步骤。', button('刷新', renderProcesses)),
+    heading('流程运行', '追踪原始任务、PA 信息回传及规则触发的执行步骤。', button('刷新', () => {
+      perfCache?.invalidateBuckets(['processes', 'machinery']);
+      return renderProcesses(reviewPage);
+    })),
     element('section', { class: 'section' },
-      element('h2', {}, 'Machinery'), button('打开流程分析', loadMachinery), machinery),
+      element('h2', {}, 'Machinery'), button('打开流程分析', () => loadMachinery()), machinery),
     scenarioReviews(reviews, reviewPage, renderProcesses),
     surface(
       tasks.items.length
@@ -3823,6 +4217,9 @@ async function renderProcesses(reviewPage = 1) {
       ),
     ),
   );
+  if (pendingProcess) {
+    await loadMachinery(pendingProcess);
+  }
 }
 async function refreshOrganizations() {
   const scopeSelect = $('#organization-scope');
@@ -3858,6 +4255,7 @@ async function setOrganization(orgId) {
     state.solutionInstallation = null;
     state.rows = [];
     state.cursor = undefined;
+    perfCache?.invalidateAll();
   }
   state.organization = next;
   if (state.organization) sessionStorage.setItem('foundry_workbench_org', state.organization);
@@ -3879,6 +4277,8 @@ async function renderPipelinesPage() {
   if (!container.isConnected) return;
   const pendingDraft = state.pendingPipelineDraft;
   state.pendingPipelineDraft = null;
+  const pendingPipelineId = state.pendingPipelineId;
+  state.pendingPipelineId = null;
   const viewState = pendingDraft
     ? {
         mode: 'builder',
@@ -3887,7 +4287,13 @@ async function renderPipelinesPage() {
         initialPreviewResult: pendingDraft.previewResult ?? null,
         initialStagedInputs: pendingDraft.stagedInputs ?? null,
       }
-    : {};
+    : pendingPipelineId
+      ? {
+          mode: 'builder',
+          pipelineId: pendingPipelineId,
+          createNew: false,
+        }
+      : {};
   await renderPipelines(container, {
     element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, handleAuthExpired,
     openObjects: (objectType) => {
@@ -3947,17 +4353,155 @@ const pages = {
   pipelines: renderPipelinesPage,
   governanceBundles: renderGovernanceBundlesPage,
 };
+const prefetchedPages = new Map();
+function prefetchServiceSilent(name, input = {}) {
+  if (!perfCache || !state.token) return Promise.resolve(false);
+  const path = '/ontology/services/' + name;
+  const payload = servicePayload(input);
+  return perfCache.prefetch(currentCacheScope(), path, payload, (signal) =>
+    rawFetchJson(path, payload, { signal }),
+  );
+}
+
+function prefetchPage(page) {
+  if (!state.token || !perfCache) return;
+  if (state.membership?.role === 'member' && !['published', 'solutionViews'].includes(page)) return;
+  const now = Date.now();
+  const key = `${currentCacheScope().releaseDigest}:${currentCacheScope().organization}:${page}`;
+  if (now - (prefetchedPages.get(key) ?? 0) < 5000) return;
+  prefetchedPages.set(key, now);
+
+  if (page === 'pipelines') {
+    void loadModule(() => import('./pipelines.js')).catch(() => {});
+    if (state.model?.dataSources?.length) {
+      void prefetchServiceSilent('list_pipelines');
+      void prefetchServiceSilent('list_data_connections');
+      void prefetchServiceSilent('list_input_snapshots');
+      void prefetchServiceSilent('list_pipeline_builds', { limit: 30 });
+      void prefetchServiceSilent('list_pipeline_sync_schedules');
+    }
+  } else if (page === 'model') {
+    void loadModule(() => import('./graph-canvas.js')).catch(() => {});
+    void prefetchServiceSilent('raw_definition');
+  } else if (page === 'processes') {
+    void loadModule(() => import('./machinery.js')).catch(() => {});
+    void prefetchServiceSilent('tasks');
+    void prefetchServiceSilent('workflow_runs');
+    void prefetchServiceSilent('pending_scenario_reviews', { page: 1 });
+    void prefetchServiceSilent('machinery_processes');
+  } else if (page === 'solutionViews') {
+    void loadModule(() => import('./solution-views.js')).catch(() => {});
+    void prefetchServiceSilent('installed_solution_views');
+  } else if (page === 'published') {
+    void prefetchServiceSilent('published_workflows');
+  } else if (page === 'sqlStudio') {
+    void loadModule(() => import('./sql-studio.js')).catch(() => {});
+  } else if (page === 'graph') {
+    void loadModule(() => import('./graph-canvas.js')).catch(() => {});
+  } else if (page === 'governanceBundles') {
+    void loadModule(() => import('./governance-bundles.js')).catch(() => {});
+    void prefetchServiceSilent('list_candidate_bundles');
+    void prefetchServiceSilent('list_solution_installations');
+  } else if (page === 'objects' && state.model?.objectTypes?.length) {
+    const t = state.type || state.model.objectTypes[0]?.apiName;
+    if (t) {
+      const payload = {
+        ontology: state.ontology,
+        query: { type: t, limit: 100 },
+        ...(state.scenario ? { scenarioId: state.scenario } : {}),
+        ...(state.organization ? { organization: state.organization } : {}),
+      };
+      void perfCache.prefetch(currentCacheScope(), '/ontology/query', payload, (signal) =>
+        rawFetchJson('/ontology/query', payload, { signal }),
+      );
+      void prefetchServiceSilent('object_view', { type: t });
+    }
+  }
+}
+
+function cancelIdlePrefetch() {
+  if (idlePrefetchTimer !== null) {
+    clearTimeout(idlePrefetchTimer);
+    idlePrefetchTimer = null;
+  }
+  if (idlePrefetchIdleId !== null && typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(idlePrefetchIdleId);
+    idlePrefetchIdleId = null;
+  }
+}
+
+function scheduleIdlePrefetch() {
+  cancelIdlePrefetch();
+  const run = () => {
+    idlePrefetchTimer = null;
+    idlePrefetchIdleId = null;
+    if (!state.token || !perfCache) return;
+    const isMember = state.membership?.role === 'member';
+    void prefetchServiceSilent('installed_solution_views');
+    if (!isMember) {
+      void prefetchServiceSilent('raw_definition');
+      if (state.model?.dataSources?.length) {
+        void prefetchServiceSilent('list_pipelines');
+      }
+      void prefetchServiceSilent('machinery_processes');
+    }
+  };
+  if (typeof requestIdleCallback === 'function') {
+    idlePrefetchIdleId = requestIdleCallback(run, { timeout: 1500 });
+  } else {
+    idlePrefetchTimer = setTimeout(run, 650);
+  }
+}
+
+function isPageWarm(page) {
+  if (!perfCache) return false;
+  const scope = currentCacheScope();
+  if (page === 'model') {
+    return perfCache.getSync(scope, '/ontology/services/raw_definition', servicePayload()).hit;
+  }
+  if (page === 'pipelines') {
+    return perfCache.getSync(scope, '/ontology/services/list_pipelines', servicePayload()).hit;
+  }
+  if (page === 'processes') {
+    return (
+      perfCache.getSync(scope, '/ontology/services/tasks', servicePayload()).hit &&
+      perfCache.getSync(scope, '/ontology/services/workflow_runs', servicePayload()).hit
+    );
+  }
+  if (page === 'solutionViews') {
+    return perfCache.getSync(scope, '/ontology/services/installed_solution_views', servicePayload()).hit;
+  }
+  if (page === 'objects') {
+    const t = state.type || state.model?.objectTypes?.[0]?.apiName;
+    if (!t) return true;
+    const payload = {
+      ontology: state.ontology,
+      query: { type: t, limit: 100 },
+      ...(state.scenario ? { scenarioId: state.scenario } : {}),
+      ...(state.organization ? { organization: state.organization } : {}),
+    };
+    return perfCache.getSync(scope, '/ontology/query', payload).hit;
+  }
+  return false;
+}
+
 let renderGeneration = 0;
 async function render() {
   const generation = ++renderGeneration;
+  if (activePageAbort) {
+    activePageAbort.abort();
+  }
+  activePageAbort = new AbortController();
   cleanup();
   cleanup = () => {};
   if (!state.token || (!state.model && !['published', 'solutionViews'].includes(state.page))) return;
-  $('#main').replaceChildren(element('div', { class: 'spinner' }, '正在读取…'));
+  if (!isPageWarm(state.page)) {
+    $('#main').replaceChildren(renderPageSkeleton(state.page));
+  }
   try {
     await pages[state.page]();
   } catch (error) {
-    if (generation !== renderGeneration) return;
+    if (generation !== renderGeneration || error?.name === 'AbortError') return;
     if (error?.staleBuild || isStaleModuleImportError(error)) {
       showUpgradeReloadNotice();
       $('#main').replaceChildren(
@@ -4000,9 +4544,17 @@ function startWorkbench(options = {}) {
       await render();
     };
   }
-  document
-    .querySelectorAll('[data-page]')
-    .forEach((button) => (button.onclick = () => navigate(button.dataset.page)));
+  document.querySelectorAll('[data-page]').forEach((btn) => {
+    btn.onclick = () => navigate(btn.dataset.page);
+    let hoverTimer = 0;
+    const scheduleHoverPrefetch = () => {
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => prefetchPage(btn.dataset.page), 60);
+    };
+    btn.addEventListener('pointerenter', scheduleHoverPrefetch, { passive: true });
+    btn.addEventListener('focus', scheduleHoverPrefetch, { passive: true });
+    btn.addEventListener('pointerleave', () => clearTimeout(hoverTimer), { passive: true });
+  });
   $('#connect').onclick = () => login().catch((error) => notice(error.message, true));
   $('#welcome-connect').onclick = $('#connect').onclick;
   $('#account').onclick = () => {
@@ -4019,15 +4571,25 @@ function startWorkbench(options = {}) {
     ));
   };
   $('#logout').onclick = async () => {
+    cancelIdlePrefetch();
+    if (activePageAbort) {
+      activePageAbort.abort();
+      activePageAbort = null;
+    }
     if (state.session) await service('close_scenario_session', { sessionId: state.session }).catch(() => {});
     sessionStorage.removeItem(solution.tokenKey);
     sessionStorage.removeItem('foundry_workbench_org');
     state.token = null;
     state.organization = null;
+    perfCache?.invalidateAll();
+    commandPalette?.onDisconnected?.();
+    aiFdeDrawer?.onDisconnected?.();
     location.reload();
   };
   $('#reload').onclick = async () => {
+    cancelIdlePrefetch();
     state.ontology = $('#ontology-name').value;
+    perfCache?.invalidateAll();
     try {
       await connected();
     } catch (error) {
@@ -4035,6 +4597,12 @@ function startWorkbench(options = {}) {
     }
   };
   window.addEventListener('pagehide', () => {
+    cancelIdlePrefetch();
+    if (activePageAbort) {
+      activePageAbort.abort();
+      activePageAbort = null;
+    }
+    perfCache?.invalidateAll();
     if (state.session && state.token)
       fetch('/ontology/services/close_scenario_session', {
         method: 'POST',
