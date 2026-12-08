@@ -15,7 +15,7 @@ export interface Account {
   owner: string; status: 'active' | 'suspended'; activated_at: Date; approved_at: Date | null; revoked_at: Date | null;
   suspended_at: Date | null; suspended_reason: string | null; email_hash: string | null; has_agent_token: boolean;
 }
-type VerifiedSession = { owner: string; email_hash: string };
+export type VerifiedSession = { owner: string; email_hash: string; subject?: string };
 export interface AccountApplication { owner: string; email: string; purpose: string; applied_at: Date; invited_until: Date | null }
 export type ProvisionRefusal = 'signup_closed' | 'invite_required';
 export type Denial = ProvisionRefusal | 'account_suspended' | 'client_not_allowed' | 'client_not_authorized' | 'insufficient_scope';
@@ -60,6 +60,7 @@ export async function initializeAccounts(db: Database) {
     CREATE TABLE IF NOT EXISTS ${s}.member_sessions (
       token_hash text PRIMARY KEY, owner text NOT NULL, email_hash text NOT NULL,
       expires_at timestamptz NOT NULL);
+    ALTER TABLE ${s}.member_sessions ADD COLUMN IF NOT EXISTS subject text;
     CREATE INDEX IF NOT EXISTS member_sessions_expiry ON ${s}.member_sessions(expires_at);
     INSERT INTO ${s}.resource_grants(subject,resource,permission)
       SELECT 'group:${accountGroup}',resource,permission FROM ${s}.resource_grants WHERE subject='group:${legacyMemberGroup}'
@@ -160,7 +161,7 @@ export class Accounts {
       if (!application.rowCount || await this.isOperator(owner, client)) return false;
       const existing = await this.account(owner, client);
       if (existing) return existing.status === 'active' && existing.email_hash === hash;
-      await this.db.query(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2)`, [owner, hash], client);
+      await this.db.query(`INSERT INTO ${s}.accounts(owner,email_hash,approved_at) VALUES($1,$2,now())`, [owner, hash], client);
       notifySecurityCacheInvalidated(this.db);
       const approved = await this.db.query(`INSERT INTO ${table}(code_hash,email_hash,expires_at,automatic,applicant_owner,redeemed_by)
         VALUES($1,$2,now(),true,$3,$3)
@@ -175,21 +176,26 @@ export class Accounts {
     await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('account-application', owner)], client);
   }
 
-  async startSession(owner: string, email: string, previousToken: string) {
+  async startSession(owner: string, email: string, previousToken: string, subject?: string) {
     const token = newAccountSecret();
+    const cleanSubject = subject?.trim() || null;
     await this.db.transaction(async client => {
       await this.db.query(`DELETE FROM ${this.db.schema}.member_sessions
         WHERE expires_at<=now() OR token_hash=$1`, [digest(previousToken)], client);
-      await this.db.query(`INSERT INTO ${this.db.schema}.member_sessions(token_hash,owner,email_hash,expires_at)
-        VALUES($1,$2,$3,now()+interval '8 hours')`, [digest(token), owner, emailDigest(email)], client);
+      await this.db.query(`INSERT INTO ${this.db.schema}.member_sessions(token_hash,owner,email_hash,subject,expires_at)
+        VALUES($1,$2,$3,$4,now()+interval '8 hours')`, [digest(token), owner, emailDigest(email), cleanSubject], client);
     });
     return token;
   }
 
   async session(token: string): Promise<VerifiedSession | undefined> {
     if (!token) return;
-    return (await this.db.query<{ owner: string; email_hash: string }>(`SELECT owner,email_hash
+    const row = (await this.db.query<{ owner: string; email_hash: string; subject: string | null }>(`SELECT owner,email_hash,subject
       FROM ${this.db.schema}.member_sessions WHERE token_hash=$1 AND expires_at>now()`, [digest(token)])).rows[0];
+    if (!row) return;
+    return row.subject !== null
+      ? { owner: row.owner, email_hash: row.email_hash, subject: row.subject }
+      : { owner: row.owner, email_hash: row.email_hash };
   }
 
   async endSession(token: string) {
@@ -218,7 +224,12 @@ export class Accounts {
   }
 
   /** Returns the existing account in any status, or opens one when the sign-up mode allows it. */
-  async provision(owner: string, emailHash?: string, client?: Sql): Promise<Account | ProvisionRefusal> {
+  async provision(
+    owner: string,
+    emailHash?: string,
+    client?: Sql,
+    options?: { approvedAt?: Date },
+  ): Promise<Account | ProvisionRefusal> {
     const s = this.db.schema, existing = await this.account(owner, client);
     if (existing) {
       if ((!emailHash || emailHash === existing.email_hash) && this.signup !== 'open') return existing;
@@ -228,15 +239,17 @@ export class Accounts {
         WHERE owner=$1
         RETURNING ${accountColumns}`, [owner, emailHash ?? null, this.signup], client)).rows[0] ?? existing;
     }
-    if (this.signup === 'closed') return 'signup_closed';
     const operator = await this.isOperator(owner, client);
+    if (this.signup === 'closed' && !operator) return 'signup_closed';
     if (this.signup === 'invite' && !operator) return 'invite_required';
+    const approvedAt = options?.approvedAt ?? null;
     // A concurrent first login or first request for the same owner converges on the same row.
-    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash,signup_mode) VALUES($1,$2,$3)
+    const account = (await this.db.query<Account>(`INSERT INTO ${s}.accounts(owner,email_hash,signup_mode,approved_at) VALUES($1,$2,$3,$4)
       ON CONFLICT(owner) DO UPDATE SET
         email_hash=COALESCE(excluded.email_hash,accounts.email_hash),
-        signup_mode=COALESCE(accounts.signup_mode,excluded.signup_mode)
-      RETURNING ${accountColumns}`, [owner, emailHash ?? null, operator ? 'operator' : 'open'], client)).rows[0]!;
+        signup_mode=COALESCE(accounts.signup_mode,excluded.signup_mode),
+        approved_at=CASE WHEN accounts.revoked_at IS NULL THEN COALESCE(accounts.approved_at,excluded.approved_at) ELSE accounts.approved_at END
+      RETURNING ${accountColumns}`, [owner, emailHash ?? null, operator ? 'operator' : 'open', approvedAt], client)).rows[0]!;
     notifySecurityCacheInvalidated(this.db);
     return account;
   }
@@ -255,7 +268,7 @@ export class Accounts {
             SELECT 1 FROM ${s}.account_applications a WHERE a.owner=$3 AND a.email_hash=$2))) FOR UPDATE`,
       [digest(code), email_hash, owner], client)).rows[0];
       if (!invite || invite.redeemed_by && invite.redeemed_by !== owner) return 'invalid' as const;
-      const inserted = await this.db.query(`INSERT INTO ${s}.accounts(owner,email_hash) VALUES($1,$2) ON CONFLICT DO NOTHING`, [owner, email_hash], client);
+      const inserted = await this.db.query(`INSERT INTO ${s}.accounts(owner,email_hash,approved_at) VALUES($1,$2,now()) ON CONFLICT DO NOTHING`, [owner, email_hash], client);
       if (!inserted.rowCount) return 'activated' as const;
       notifySecurityCacheInvalidated(this.db);
       await this.db.query(`UPDATE ${s}.member_invitations SET redeemed_by=$2 WHERE code_hash=$1`, [digest(code), owner], client);
@@ -272,12 +285,12 @@ export class Accounts {
     return approved;
   }
 
-  /** Creates or replaces the private Agent credential after the account holder consents in the portal. */
+  /** Creates or replaces the private Agent credential for an active, non-revoked account; revoked accounts must explicitly call approve() first. */
   async issueAgentToken(owner: string) {
     const token = 'eigos_agent_' + newAccountSecret();
     const issued = await this.db.query(`UPDATE ${this.db.schema}.accounts
-      SET agent_token_hash=$2, approved_at=CASE WHEN approved_at IS NOT NULL AND revoked_at IS NULL THEN approved_at ELSE now() END,
-        revoked_at=NULL WHERE owner=$1 AND status='active'`, [owner, digest(token)]);
+      SET agent_token_hash=$2, approved_at=COALESCE(approved_at,now())
+      WHERE owner=$1 AND status='active' AND revoked_at IS NULL`, [owner, digest(token)]);
     if (issued.rowCount) notifySecurityCacheInvalidated(this.db);
     return issued.rowCount ? token : undefined;
   }
@@ -320,7 +333,15 @@ export class Accounts {
     const forAccounts = Boolean(principal.memberAudience) && principal.clientId === clientId;
     let account = await this.account(principal.owner);
     if (!account && forAccounts) {
-      const provisioned = await this.provision(principal.owner);
+      const approvedAt = this.signup === 'open' && principal.issuedAt !== undefined
+        ? new Date(Math.min(Date.now(), principal.issuedAt * 1000))
+        : undefined;
+      const provisioned = await this.provision(
+        principal.owner,
+        undefined,
+        undefined,
+        approvedAt ? { approvedAt } : undefined,
+      );
       if (typeof provisioned === 'string') return denied(provisioned);
       account = provisioned;
     }

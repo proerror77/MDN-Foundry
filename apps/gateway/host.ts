@@ -248,7 +248,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const memberClient = business && config.OAUTH_MEMBER_MCP_CLIENT_ID;
   const members = memberClient ? new Accounts(db, config.EIGOS_SIGNUP) : undefined;
   const existingClients = config.OAUTH_EXISTING_CLIENT_IDS?.split(',') ?? [];
-  const publicHostname = new URL(config.PUBLIC_URL).hostname;
+  const publicUrl = new URL(config.PUBLIC_URL);
+  const publicHostname = publicUrl.hostname;
+  const isHttps = publicUrl.protocol === 'https:';
   const mcpResource = config.PUBLIC_URL + '/mcp';
   const mcpMetadataPath = '/.well-known/oauth-protected-resource/mcp';
   const challenge = members
@@ -256,6 +258,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     : `Bearer resource_metadata="${config.PUBLIC_URL}/.well-known/oauth-protected-resource"`;
   const insufficientScope = `Bearer error="insufficient_scope", scope="${accountTaskScopes.join(' ')}", resource_metadata="${config.PUBLIC_URL + mcpMetadataPath}"`;
   app.disable('x-powered-by');
+  if (isHttps) {
+    app.use((_req, res, next) => {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      next();
+    });
+  }
   // Behind a reverse proxy, `req.ip` (the per-address rate limits) is the forwarded client only if the proxy is trusted.
   if (config.EIGOS_TRUST_PROXY) app.set('trust proxy', /^\d+$/.test(config.EIGOS_TRUST_PROXY) ? Number(config.EIGOS_TRUST_PROXY) : config.EIGOS_TRUST_PROXY);
   app.post('/mcp', (req, res, next) => {
@@ -313,6 +321,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   }
   if (business) business.mountWorkbench(app);
   else mountOntologyWorkbench(app, config, verify, ontologyId);
+  app.use('/.well-known', (_req, res) => {
+    res.status(404).json({ error: 'Not found' });
+  });
   app.use(async (req, res, next) => {
     const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     let verified: Principal | undefined;

@@ -526,13 +526,20 @@ export class Access {
     }
     cache.misses++;
     recordOperationEvent('access_cache_miss', {}, { log: false });
-    const grantSubject = this.principal.memberAccess
+    const isMemberAccess = Boolean(this.principal.memberAccess);
+    const grantSubject = isMemberAccess
       ? `subject IN ($2,$3,$4) AND EXISTS (SELECT 1 FROM ${this.db.schema}.accounts WHERE owner=$1 AND status='active' AND approved_at IS NOT NULL AND revoked_at IS NULL)`
       : `(subject=$1 OR subject IN (SELECT 'group:'||name FROM ${this.db.schema}.security_memberships WHERE subject=$1 AND kind='group'))`;
     const defaultGroup = 'group:' + accountGroup;
-    const subjects: unknown[] = this.principal.memberAccess
+    const subjects: unknown[] = isMemberAccess
       ? [this.actorOwner, defaultGroup, 'group:' + accountActionsGroup, 'account-actions:' + this.actorOwner] : [this.actorOwner];
-    const orgSubquery = `${this.db.schema}.active_organizations_for($1) AS organizations`;
+    // Consumer account tokens (memberAccess) must never inherit operator markings, groups, or organization memberships.
+    const membershipsSubquery = isMemberAccess
+      ? `'[]'::jsonb AS memberships`
+      : `(SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships`;
+    const orgSubquery = isMemberAccess
+      ? `'[]'::jsonb AS organizations`
+      : `${this.db.schema}.active_organizations_for($1) AS organizations`;
     let queryText: string;
     if (explicitScope) {
       subjects.push(explicitScope);
@@ -544,7 +551,7 @@ export class Access {
           FROM ${this.db.schema}.resource_grants WHERE ${grantSubject}) AS grants,
         (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology=ANY(${scopeParam}::text[])) AS properties,
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology=ANY(${scopeParam}::text[])) AS policies,
-        (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
+        ${membershipsSubquery},
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology=ANY(${scopeParam}::text[])) AS projects,
         ${orgSubquery}`;
     } else {
@@ -562,14 +569,14 @@ export class Access {
           (SELECT coalesce(jsonb_agg(jsonb_build_object('resource',resource,'permission',permission,'subject',subject)),'[]') FROM subject_grants) AS grants,
           (SELECT coalesce(jsonb_agg(ontology||'/property/'||type||'/'||property),'[]') FROM ${this.db.schema}.property_security WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS properties,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS policies,
-          (SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'name',name)),'[]') FROM ${this.db.schema}.security_memberships WHERE subject=$1) AS memberships,
+          ${membershipsSubquery},
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects,
           ${orgSubquery}`;
     }
     const result = await this.db.query(queryText, subjects, client);
     const row = result.rows[0]!;
     const grants = row.grants as (Grant & { subject: string })[];
-    const grantSet = new Set(grants.filter(grant => !this.principal.memberAccess || (grant.subject === defaultGroup
+    const grantSet = new Set(grants.filter(grant => !isMemberAccess || (grant.subject === defaultGroup
       ? accountGrantKeys.has(grantKey(grant))
       : grant.resource.startsWith(businessOntology + '/') && accountActionPermissions.has(grant.permission))).map(grantKey));
     for (const assignment of row.projects as {ontology:string;resource:string;project:string}[]) {
@@ -579,13 +586,13 @@ export class Access {
     }
     const propertySet = new Set(row.properties as string[]);
     const policyMap = new Map<string, ObjectPolicy>(row.policies.map((p: {ontology:string;type:string;policy:ObjectPolicy}) => [p.ontology+'/'+p.type,p.policy]));
-    const memberships = row.memberships as {kind:string;name:string}[];
+    const memberships = isMemberAccess ? [] : (row.memberships as {kind:string;name:string}[]);
     const groups = Object.freeze(memberships.filter(m=>m.kind==='group').map(m=>m.name).sort()) as string[];
     const markings = Object.freeze(memberships.filter(m=>m.kind==='marking').map(m=>m.name).sort()) as string[];
     const security: SecurityContext = Object.freeze({ subject: this.actorOwner, groups, markings });
-    const orgEntries = ((row.organizations ?? []) as { id: string; role: OrganizationRole }[]).map(entry => [entry.id, entry.role] as const);
+    const orgEntries = isMemberAccess ? [] : ((row.organizations ?? []) as { id: string; role: OrganizationRole }[]).map(entry => [entry.id, entry.role] as const);
     const orgMap = new Map<string, OrganizationRole>(orgEntries);
-    const canWriteSharedCatalog = !this.principal.memberAccess && [...grantSet].some(
+    const canWriteSharedCatalog = !isMemberAccess && [...grantSet].some(
       key => key.startsWith('edit_definition:') || key.startsWith('manage_definition:') || key.startsWith('ingest_source:'),
     );
     const snapshot: AccessSnapshot = {
