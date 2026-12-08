@@ -16,6 +16,8 @@ const state = {
   session: null,
   activeType: null,
   lastError: null,
+  pendingPipelineDraft: null,
+  pendingSqlDraft: null,
 };
 let cleanup = () => {};
 let formatModulePromise = null;
@@ -41,6 +43,19 @@ function ensureAiFdeDrawer() {
         currentType,
         titleOf,
         navigate,
+        loadDraftIntoPipelineBuilder: async (draftSpec, previewResult = null, stagedUpload = null) => {
+          const primaryAlias = draftSpec?.definition?.primaryInput || draftSpec?.primaryInput || 'raw';
+          state.pendingPipelineDraft = {
+            draftSpec,
+            previewResult,
+            stagedInputs: stagedUpload ? { [primaryAlias]: stagedUpload } : null,
+          };
+          await navigate('pipelines');
+        },
+        loadQueryIntoSqlStudio: async (sqlText) => {
+          state.pendingSqlDraft = typeof sqlText === 'string' ? sqlText.trim() : '';
+          await navigate('sqlStudio');
+        },
         openImportWizardWithUpload: async (stagedUpload) => {
           const { openFdeImportWizard } = await loadModule(() => import('./import-wizard.js'));
           const safeList = async (name) => {
@@ -3851,6 +3866,17 @@ async function renderPipelinesPage() {
   $('#main').replaceChildren(container);
   const { renderPipelines } = await loadModule(() => import('./pipelines.js'));
   if (!container.isConnected) return;
+  const pendingDraft = state.pendingPipelineDraft;
+  state.pendingPipelineDraft = null;
+  const viewState = pendingDraft
+    ? {
+        mode: 'builder',
+        createNew: true,
+        initialDraft: pendingDraft.draftSpec,
+        initialPreviewResult: pendingDraft.previewResult ?? null,
+        initialStagedInputs: pendingDraft.stagedInputs ?? null,
+      }
+    : {};
   await renderPipelines(container, {
     element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, handleAuthExpired,
     openObjects: (objectType) => {
@@ -3860,7 +3886,7 @@ async function renderPipelinesPage() {
       }
       navigate('objects');
     },
-  });
+  }, viewState);
 }
 async function renderGovernanceBundlesPage() {
   const { renderGovernanceBundles } = await loadModule(() => import('./governance-bundles.js'));
@@ -3871,9 +3897,15 @@ async function renderGovernanceBundlesPage() {
 }
 async function renderSqlStudioPage() {
   const { renderSqlStudio } = await loadModule(() => import('./sql-studio.js'));
-  await renderSqlStudio($('#main'), {
-    element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, stringify, download,
-  });
+  const pendingSql = state.pendingSqlDraft;
+  state.pendingSqlDraft = null;
+  await renderSqlStudio(
+    $('#main'),
+    {
+      element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, stringify, download,
+    },
+    pendingSql ? { initialQuery: pendingSql } : {},
+  );
 }
 let solution;
 const pages = {
@@ -3931,13 +3963,13 @@ async function render() {
   }
 }
 function navigate(page) {
-  if (state.membership?.role==='member' && !['published', 'solutionViews'].includes(page)) return;
+  if (state.membership?.role==='member' && !['published', 'solutionViews'].includes(page)) return Promise.resolve();
   state.page = page;
   document
     .querySelectorAll('[data-page]')
     .forEach((button) => button.classList.toggle('active', button.dataset.page === page));
   syncAiFdeContext();
-  render();
+  return render();
 }
 function startWorkbench(options = {}) {
   solution = { tokenKey: 'foundry_workbench_token', actionKey: 'foundry_workbench_action', ...options };

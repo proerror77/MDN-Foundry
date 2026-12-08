@@ -1,13 +1,62 @@
 import { autoMatchColumns } from './import-wizard.js';
+import { cleanDefinitionForSubmission, STEP_KINDS } from './pipeline-builder.js';
 
 export const MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024;
+export const MAX_AUTONOMOUS_LOOP_ITERATIONS = 3;
+
 const DRAWER_WIDTH_STORAGE_KEY = 'foundry_workbench_aifde_width';
-const DRAWER_DEFAULT_WIDTH = 408;
-const DRAWER_MIN_WIDTH = 320;
+const DRAWER_DEFAULT_WIDTH = 432;
+const DRAWER_MIN_WIDTH = 340;
 const DRAWER_MAX_WIDTH = 640;
 
 const STRUCTURED_EXTENSIONS = new Set(['csv', 'tsv', 'jsonl', 'ndjson']);
 const TEXT_EXTENSIONS = new Set(['md', 'markdown', 'txt', 'yaml', 'yml', 'sql']);
+
+export const DEFAULT_AIFDE_MODES = [
+  {
+    id: 'data_integration',
+    label: '数据集成',
+    enLabel: 'Data Integration',
+    scopePill: '隔离草稿 · 仅干跑',
+    description: 'CSV/JSON 探查、Pipeline Builder DAG 生成、干跑自修与画布载入',
+    isolation: 'draft_dry_run_only',
+    readOnly: false,
+    placeholder: '描述管道变换/清洗要求，或直接点击上方「AI FDE 生成管道并干跑自修」…',
+  },
+  {
+    id: 'ontology_editing',
+    label: '本体建模',
+    enLabel: 'Ontology Editing',
+    scopePill: '隔离分支 · 不直写主干',
+    description: '自然语言 Schema 补丁、隔离 Branch 校验自修、结构化 Diff 与四眼提案',
+    isolation: 'isolated_branch_only',
+    readOnly: false,
+    placeholder: '描述要修改的对象类型、字段或关系（仅在隔离分支校验，绝不直写 main）…',
+  },
+  {
+    id: 'governance_triage',
+    label: '治理排查',
+    enLabel: 'Governance Triage',
+    scopePill: '只读分析 · 根因定位',
+    description: 'Machinery 流程 SLA 违规、隔离行根因定位与下游依赖影响分析',
+    isolation: 'read_only',
+    readOnly: true,
+    placeholder: '询问构建失败、隔离行根因、SLA 瓶颈或变更影响面…',
+  },
+  {
+    id: 'exploration',
+    label: '只读探索',
+    enLabel: 'Exploration',
+    scopePill: '只读探索 · 问答/SQL',
+    description: '只读问答、本体结构/关系解释与 Ontology SQL 草案生成（一键载入 SQL Studio）',
+    isolation: 'read_only',
+    readOnly: true,
+    placeholder: '询问本体结构、业务含义，或要求生成只读 Ontology SQL 查询…',
+  },
+];
+
+const MODE_BY_ID = new Map(DEFAULT_AIFDE_MODES.map((m) => [m.id, m]));
+const VALID_STEP_KINDS = new Set(STEP_KINDS);
 
 const PAGE_LABELS = {
   solutionViews: '业务应用',
@@ -79,6 +128,385 @@ export function formatBytes(bytes) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Extract the last valid JSON object block from an assistant reply.
+ * Prefers fenced ```json ... ``` blocks, falling back to balanced `{ ... }` scanning.
+ */
+export function extractStructuredJsonFromReply(rawText) {
+  const text = String(rawText ?? '').trim();
+  if (!text) return { ok: false, error: 'AI FDE 回复为空，未返回 JSON 结构。' };
+
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  const fencedCandidates = [];
+  let match;
+  while ((match = fenceRegex.exec(text)) !== null) {
+    if (match[1]?.trim()) fencedCandidates.push(match[1].trim());
+  }
+  for (let i = fencedCandidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(fencedCandidates[i]);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, value: parsed };
+      }
+    } catch {
+      // keep searching earlier blocks
+    }
+  }
+
+  // Fallback: direct JSON parse if whole reply is JSON
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, value: parsed };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Fallback: scan outermost balanced JSON object
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, value: parsed };
+      }
+    } catch (err) {
+      return { ok: false, error: `无法解析 JSON 结构：${err.message}` };
+    }
+  }
+  return { ok: false, error: '回复中未找到有效的 JSON 代码块（```json ... ```）。' };
+}
+
+/**
+ * Extract a SQL query from an exploration reply (```sql ... ``` or standalone SELECT statement).
+ */
+export function extractSqlBlockFromReply(rawText) {
+  const text = String(rawText ?? '');
+  const sqlFence = /```sql\s*([\s\S]*?)```/i.exec(text);
+  if (sqlFence?.[1]?.trim()) return sqlFence[1].trim();
+  const selectMatch = /\b(SELECT\s+[\s\S]+?FROM\s+[\s\S]+?(?:;|$))/i.exec(text);
+  if (selectMatch?.[1]?.trim()) return selectMatch[1].trim();
+  return null;
+}
+
+/**
+ * Validate and normalize an AI-generated Pipeline Builder draft spec.
+ */
+export function normalizeAiPipelineDraft(rawSpec, context = {}) {
+  if (!rawSpec || typeof rawSpec !== 'object' || Array.isArray(rawSpec)) {
+    return { ok: false, errors: ['管道草案必须是 JSON 对象。'] };
+  }
+  const errors = [];
+  const dataSources = Array.isArray(context.dataSources) ? context.dataSources : [];
+  const defaultDs = context.defaultTargetDatasource || dataSources[0]?.apiName || '';
+  const defaultConn = context.defaultConnectionName || 'staged_upload_source';
+
+  const defSource =
+    rawSpec.definition && typeof rawSpec.definition === 'object' && !Array.isArray(rawSpec.definition)
+      ? rawSpec.definition
+      : rawSpec;
+
+  const targetDatasource = String(
+    rawSpec.targetDatasource ??
+      rawSpec.target_datasource ??
+      rawSpec.target?.datasource ??
+      (typeof rawSpec.target === 'string' ? rawSpec.target : '') ??
+      defaultDs,
+  ).trim();
+
+  if (!targetDatasource) {
+    errors.push('缺少 targetDatasource 目标数据源。');
+  } else if (dataSources.length && !dataSources.some((ds) => ds.apiName === targetDatasource)) {
+    errors.push(`未知目标数据源「${targetDatasource}」，可选：${dataSources.map((d) => d.apiName).join(', ')}`);
+  }
+
+  const rawInputs = Array.isArray(defSource.inputs) && defSource.inputs.length
+    ? defSource.inputs
+    : [{ alias: String(defSource.primaryInput || 'raw'), connectionName: defaultConn }];
+  const inputs = rawInputs
+    .map((inp, idx) => ({
+      alias: String(inp?.alias || (idx === 0 ? 'raw' : `src_${idx}`)).trim(),
+      connectionName: String(inp?.connectionName || defaultConn).trim(),
+    }))
+    .filter((inp) => inp.alias && inp.connectionName);
+
+  if (!inputs.length) {
+    errors.push('inputs 不能为空。');
+  }
+
+  const primaryInput = String(defSource.primaryInput || inputs[0]?.alias || 'raw').trim();
+  if (inputs.length && !inputs.some((i) => i.alias === primaryInput)) {
+    errors.push(`primaryInput「${primaryInput}」必须在 inputs 别名列表中声明。`);
+  }
+
+  const rawSteps = Array.isArray(defSource.steps) ? defSource.steps : [];
+  const steps = [];
+  const seenStepIds = new Set();
+  for (let i = 0; i < rawSteps.length; i++) {
+    const s = rawSteps[i];
+    if (!s || typeof s !== 'object') {
+      errors.push(`steps[${i}] 必须是对象。`);
+      continue;
+    }
+    const kind = String(s.kind || '').trim();
+    if (!VALID_STEP_KINDS.has(kind)) {
+      errors.push(`steps[${i}] 包含不支持的变换类型「${kind}」。`);
+      continue;
+    }
+    let id = String(s.id || `${kind}_${i + 1}`).trim();
+    while (seenStepIds.has(id)) id = `${id}_${i + 1}`;
+    seenStepIds.add(id);
+    steps.push({ ...s, id, kind });
+  }
+
+  const expectations = Array.isArray(defSource.expectations) ? defSource.expectations : [];
+
+  if (errors.length) {
+    return { ok: false, errors };
+  }
+
+  const cleanedDef = cleanDefinitionForSubmission({
+    fullSyncBehavior: defSource.fullSyncBehavior || 'upsert',
+    primaryInput,
+    inputs,
+    steps,
+    expectations,
+  });
+
+  return {
+    ok: true,
+    draft: {
+      name: String(rawSpec.name || context.defaultName || 'aifde-pipeline').trim() || 'aifde-pipeline',
+      version: String(rawSpec.version || '1.0.0').trim() || '1.0.0',
+      targetDatasource,
+      summary: typeof rawSpec.summary === 'string' ? rawSpec.summary.trim() : '',
+      definition: cleanedDef,
+    },
+  };
+}
+
+/**
+ * Apply a structured Ontology Branch patch (or full body draft) onto a cloned base OntologyDocument.
+ * Never mutates the base document or live main identity.
+ */
+export function applyOntologyBranchPatch(baseDocument, patch) {
+  if (!baseDocument || typeof baseDocument !== 'object') {
+    throw new Error('缺少基础本体定义（raw_definition）。');
+  }
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('本体补丁必须是 JSON 对象。');
+  }
+
+  if (patch.body && typeof patch.body === 'object' && !Array.isArray(patch.body)) {
+    const full = structuredClone(patch.body);
+    full.id = baseDocument.id;
+    return full;
+  }
+  if (Array.isArray(patch.objectTypes) && typeof patch.version === 'string' && !patch.addObjectTypes && !patch.updateObjectTypes) {
+    const full = structuredClone(patch);
+    full.id = baseDocument.id;
+    return full;
+  }
+
+  const next = structuredClone(baseDocument);
+  next.objectTypes = Array.isArray(next.objectTypes) ? next.objectTypes : [];
+  next.linkTypes = Array.isArray(next.linkTypes) ? next.linkTypes : [];
+  next.actionTypes = Array.isArray(next.actionTypes) ? next.actionTypes : [];
+  next.interfaceTypes = Array.isArray(next.interfaceTypes) ? next.interfaceTypes : [];
+  next.functionTypes = Array.isArray(next.functionTypes) ? next.functionTypes : [];
+  next.dataSources = Array.isArray(next.dataSources) ? next.dataSources : [];
+
+  const upsertByApiName = (arr, item) => {
+    if (!item || typeof item !== 'object') return;
+    const idx = arr.findIndex((x) => x.apiName === item.apiName);
+    if (idx >= 0) arr[idx] = structuredClone(item);
+    else arr.push(structuredClone(item));
+  };
+
+  if (Array.isArray(patch.removeObjectTypes)) {
+    const toRemove = new Set(patch.removeObjectTypes);
+    next.objectTypes = next.objectTypes.filter((ot) => !toRemove.has(ot.apiName));
+  }
+  if (Array.isArray(patch.addObjectTypes)) {
+    for (const ot of patch.addObjectTypes) {
+      const normalized = structuredClone(ot);
+      if (normalized && typeof normalized === 'object' && normalized.interfaces === undefined) {
+        normalized.interfaces = {};
+      }
+      upsertByApiName(next.objectTypes, normalized);
+    }
+  }
+  if (Array.isArray(patch.updateObjectTypes)) {
+    for (const upd of patch.updateObjectTypes) {
+      if (!upd || typeof upd !== 'object' || !upd.apiName) continue;
+      const target = next.objectTypes.find((ot) => ot.apiName === upd.apiName);
+      if (!target) {
+        throw new Error(`要更新的对象类型「${upd.apiName}」不存在于当前本体中。`);
+      }
+      if (typeof upd.displayName === 'string') target.displayName = upd.displayName;
+      if (typeof upd.description === 'string') target.description = upd.description;
+      if (typeof upd.titleProperty === 'string') target.titleProperty = upd.titleProperty;
+      if (typeof upd.primaryKey === 'string') target.primaryKey = upd.primaryKey;
+      target.properties = target.properties && typeof target.properties === 'object' ? target.properties : {};
+      if (upd.addProperties && typeof upd.addProperties === 'object') {
+        for (const [propName, propDef] of Object.entries(upd.addProperties)) {
+          target.properties[propName] = structuredClone(propDef);
+        }
+      }
+      if (upd.updateProperties && typeof upd.updateProperties === 'object') {
+        for (const [propName, propDef] of Object.entries(upd.updateProperties)) {
+          target.properties[propName] = structuredClone(propDef);
+        }
+      }
+      if (Array.isArray(upd.removeProperties)) {
+        for (const propName of upd.removeProperties) {
+          delete target.properties[propName];
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(patch.removeLinkTypes)) {
+    const toRemove = new Set(patch.removeLinkTypes);
+    next.linkTypes = next.linkTypes.filter((lt) => !toRemove.has(lt.apiName));
+  }
+  if (Array.isArray(patch.addLinkTypes)) {
+    for (const lt of patch.addLinkTypes) upsertByApiName(next.linkTypes, lt);
+  }
+  if (Array.isArray(patch.removeActionTypes)) {
+    const toRemove = new Set(patch.removeActionTypes);
+    next.actionTypes = next.actionTypes.filter((at) => !toRemove.has(at.apiName));
+  }
+  if (Array.isArray(patch.addActionTypes)) {
+    for (const at of patch.addActionTypes) upsertByApiName(next.actionTypes, at);
+  }
+  if (Array.isArray(patch.addFunctionTypes)) {
+    for (const ft of patch.addFunctionTypes) upsertByApiName(next.functionTypes, ft);
+  }
+  if (Array.isArray(patch.addDataSources)) {
+    for (const ds of patch.addDataSources) upsertByApiName(next.dataSources, ds);
+  }
+  if (typeof patch.version === 'string' && patch.version.trim()) {
+    next.version = patch.version.trim();
+  }
+
+  return next;
+}
+
+/**
+ * Compute a crisp, structured diff summary comparing baseDoc and candidateDoc (enriched with Foundry proposal_diff).
+ */
+export function computeOntologyDiffSummary(baseDoc, candidateDoc, foundryChanges = []) {
+  const baseObjects = new Map((baseDoc?.objectTypes ?? []).map((o) => [o.apiName, o]));
+  const nextObjects = new Map((candidateDoc?.objectTypes ?? []).map((o) => [o.apiName, o]));
+  const baseLinks = new Map((baseDoc?.linkTypes ?? []).map((l) => [l.apiName, l]));
+  const nextLinks = new Map((candidateDoc?.linkTypes ?? []).map((l) => [l.apiName, l]));
+  const baseActions = new Map((baseDoc?.actionTypes ?? []).map((a) => [a.apiName, a]));
+  const nextActions = new Map((candidateDoc?.actionTypes ?? []).map((a) => [a.apiName, a]));
+
+  const addedObjectTypes = [];
+  const modifiedObjectTypes = [];
+  const addedProperties = [];
+  const addedLinkTypes = [];
+  const addedActionTypes = [];
+  const items = [];
+
+  for (const [apiName, obj] of nextObjects.entries()) {
+    const prev = baseObjects.get(apiName);
+    if (!prev) {
+      addedObjectTypes.push(apiName);
+      const propNames = Object.keys(obj.properties ?? {});
+      items.push({
+        op: 'add',
+        kind: 'objectType',
+        name: apiName,
+        detail: `新增对象类型（主键 ${obj.primaryKey}，${propNames.length} 个属性）`,
+      });
+    } else if (JSON.stringify(prev) !== JSON.stringify(obj)) {
+      modifiedObjectTypes.push(apiName);
+      const prevProps = prev.properties ?? {};
+      const nextProps = obj.properties ?? {};
+      const newPropLabels = [];
+      for (const [propName, propDef] of Object.entries(nextProps)) {
+        if (!(propName in prevProps)) {
+          const schemaType = propDef?.schema?.type ?? 'any';
+          addedProperties.push({ object_type: apiName, property: propName, type: String(schemaType) });
+          newPropLabels.push(`+${propName}:${schemaType}`);
+        } else if (JSON.stringify(prevProps[propName]) !== JSON.stringify(propDef)) {
+          newPropLabels.push(`~${propName}`);
+        }
+      }
+      for (const propName of Object.keys(prevProps)) {
+        if (!(propName in nextProps)) {
+          newPropLabels.push(`-${propName}`);
+        }
+      }
+      items.push({
+        op: 'modify',
+        kind: 'objectType',
+        name: apiName,
+        detail: newPropLabels.length ? `更新属性：${newPropLabels.join(', ')}` : '更新对象元数据',
+      });
+    }
+  }
+
+  for (const [apiName, lt] of nextLinks.entries()) {
+    if (!baseLinks.has(apiName)) {
+      addedLinkTypes.push(apiName);
+      items.push({
+        op: 'add',
+        kind: 'linkType',
+        name: apiName,
+        detail: `新增关系 ${lt.from?.type ?? '?'} → ${lt.to?.type ?? '?'}`,
+      });
+    }
+  }
+
+  for (const [apiName] of nextActions.entries()) {
+    if (!baseActions.has(apiName)) {
+      addedActionTypes.push(apiName);
+      items.push({
+        op: 'add',
+        kind: 'actionType',
+        name: apiName,
+        detail: '新增操作定义',
+      });
+    }
+  }
+
+  const totalChanges = Math.max(items.length, Array.isArray(foundryChanges) ? foundryChanges.length : 0);
+  const summaryParts = [];
+  if (addedObjectTypes.length) summaryParts.push(`新增对象类型 ${addedObjectTypes.join(', ')}`);
+  if (addedProperties.length) {
+    summaryParts.push(
+      `新增属性 ${addedProperties.map((p) => `${p.object_type}.${p.property}`).join(', ')}`,
+    );
+  } else if (modifiedObjectTypes.length) {
+    summaryParts.push(`更新对象类型 ${modifiedObjectTypes.join(', ')}`);
+  }
+  if (addedLinkTypes.length) summaryParts.push(`新增关系 ${addedLinkTypes.join(', ')}`);
+  if (addedActionTypes.length) summaryParts.push(`新增操作 ${addedActionTypes.join(', ')}`);
+
+  return {
+    kind: 'ontology_branch',
+    added_object_types: addedObjectTypes,
+    modified_object_types: modifiedObjectTypes,
+    added_properties: addedProperties,
+    added_link_types: addedLinkTypes,
+    added_action_types: addedActionTypes,
+    total_changes: totalChanges,
+    summary: summaryParts.join('；') || `共 ${totalChanges} 处本体定义变更`,
+    items,
+    foundry_changes: Array.isArray(foundryChanges)
+      ? foundryChanges.map((c) => ({ kind: c.kind, name: c.name, op: c.before === null ? 'add' : c.after === null ? 'remove' : 'modify' }))
+      : [],
+  };
 }
 
 export function buildLiveContextSnapshot(state, resolveCurrentType, resolveTitleOf) {
@@ -226,8 +654,17 @@ function summarizeGeneratedChanges(generatedChanges) {
     .join(' · ');
 }
 
-function extractAssistantReplyFromEvents(events, afterSeq = -1) {
-  if (!Array.isArray(events)) return null;
+function normalizeEventsList(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object') {
+    if (Array.isArray(raw.events)) return raw.events;
+    if (Array.isArray(raw.items)) return raw.items;
+  }
+  return [];
+}
+
+function extractAssistantReplyFromEvents(eventsRaw, afterSeq = -1) {
+  const events = normalizeEventsList(eventsRaw);
   const relevant = events.filter((e) => (e?.seq ?? 0) > afterSeq);
   for (let i = relevant.length - 1; i >= 0; i--) {
     const ev = relevant[i];
@@ -248,6 +685,10 @@ function extractAssistantReplyFromEvents(events, afterSeq = -1) {
   return null;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export function createAiFdeDrawer(ctx) {
   const {
     element,
@@ -264,11 +705,16 @@ export function createAiFdeDrawer(ctx) {
     titleOf,
     navigate,
     openImportWizardWithUpload,
+    loadDraftIntoPipelineBuilder,
+    loadQueryIntoSqlStudio,
   } = ctx;
 
   const drawerState = {
     open: false,
     tab: 'chat', // 'chat' | 'proposals' | 'actions'
+    activeMode: 'data_integration', // 'data_integration' | 'ontology_editing' | 'governance_triage' | 'exploration'
+    modes: DEFAULT_AIFDE_MODES.map((m) => ({ ...m })),
+    modesSource: 'foundry_builtin',
     width: Math.max(
       DRAWER_MIN_WIDTH,
       Math.min(DRAWER_MAX_WIDTH, Number(sessionStorage.getItem(DRAWER_WIDTH_STORAGE_KEY)) || DRAWER_DEFAULT_WIDTH),
@@ -278,20 +724,62 @@ export function createAiFdeDrawer(ctx) {
       healthy: false,
       mode: 'local_foundry_only',
       providersCount: undefined,
-      capabilities: ['local_impact_analysis', 'local_pipeline_preview', 'local_upload_staging', 'local_context_assist'],
+      capabilities: [
+        'local_impact_analysis',
+        'local_pipeline_preview',
+        'local_upload_staging',
+        'local_context_assist',
+        'multi_mode_builder',
+        'autonomous_pipeline_loop',
+        'autonomous_branch_loop',
+      ],
       defaults: { mcpServerId: null, projectId: null, agentId: null },
     },
     statusLoading: false,
     dismissedContextIds: new Set(),
-    attachments: [], // [{ id, kind: 'structured'|'text', filename, size, stagedUpload?, columns?, rowCount?, sampleRows?, text?, lineCount? }]
+    attachments: [],
     uploading: false,
     dragDepth: 0,
-    // Chat state
+    // Chat state (per-mode session isolation)
     sessionId: null,
     lastEventSeq: -1,
+    sessionByMode: new Map(), // mode -> { sessionId, lastEventSeq }
     messages: [],
     sending: false,
     composerText: '',
+    // Data Integration autonomous loop state
+    diSelectedAttachmentId: '',
+    diTargetDatasource: '',
+    diInstruction: '',
+    diLoop: {
+      running: false,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [], // [{ iteration, status: 'running'|'repaired'|'passed'|'failed', message, detail? }]
+      draft: null,
+      previewResult: null,
+      attachment: null,
+      verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    },
+    // Ontology Editing isolated-branch autonomous loop state
+    oeInstruction: '',
+    oeBranchName: '',
+    oeLoop: {
+      running: false,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      branch: null, // { id, name, revision, base_release, candidate, state }
+      diffSummary: null,
+      candidateDoc: null,
+      verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    },
     // Proposals state
     proposals: [],
     proposalsLoading: false,
@@ -317,6 +805,8 @@ export function createAiFdeDrawer(ctx) {
   let dropOverlay = null;
   let fileInput = null;
   let headerStatusEl = null;
+  let modeButtons = {};
+  let modeScopeEl = null;
   let contextChipsEl = null;
   let tabButtons = {};
   let bodyEl = null;
@@ -327,6 +817,20 @@ export function createAiFdeDrawer(ctx) {
   const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? navigator.userAgent ?? '');
 
   const getLiveContext = () => buildLiveContextSnapshot(state, currentType, titleOf);
+
+  const getActiveModeMeta = () =>
+    drawerState.modes.find((m) => m.id === drawerState.activeMode) ??
+    MODE_BY_ID.get(drawerState.activeMode) ??
+    DEFAULT_AIFDE_MODES[0];
+
+  const getSessionSlot = (mode) => {
+    let slot = drawerState.sessionByMode.get(mode);
+    if (!slot) {
+      slot = { sessionId: null, lastEventSeq: -1 };
+      drawerState.sessionByMode.set(mode, slot);
+    }
+    return slot;
+  };
 
   const applyWidth = (px) => {
     const clamped = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.round(px)));
@@ -384,6 +888,48 @@ export function createAiFdeDrawer(ctx) {
     syncToggleVisual();
   };
 
+  const renderModeBar = () => {
+    const active = getActiveModeMeta();
+    for (const [id, btn] of Object.entries(modeButtons)) {
+      const isActive = id === drawerState.activeMode;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+    }
+    if (modeScopeEl) {
+      const toneClass =
+        active.isolation === 'draft_dry_run_only'
+          ? 'draft'
+          : active.isolation === 'isolated_branch_only'
+            ? 'branch'
+            : 'readonly';
+      modeScopeEl.replaceChildren(
+        element('span', { class: 'aifde-mode-active-badge', 'data-testid': 'aifde-mode-badge' }, active.label),
+        element(
+          'span',
+          {
+            class: `aifde-mode-scope-pill ${toneClass}`,
+            'data-testid': 'aifde-mode-scope-pill',
+          },
+          active.scopePill,
+        ),
+        element('span', { class: 'aifde-mode-desc', title: active.description }, active.description),
+      );
+    }
+    if (composerEl) {
+      composerEl.placeholder = active.placeholder || '向 AI FDE 提问、粘贴文档，或将 CSV/JSON/MD 拖入抽屉…';
+    }
+  };
+
+  const setActiveMode = (modeId) => {
+    if (!MODE_BY_ID.has(modeId)) return;
+    drawerState.activeMode = modeId;
+    const slot = getSessionSlot(modeId);
+    drawerState.sessionId = slot.sessionId;
+    drawerState.lastEventSeq = slot.lastEventSeq;
+    renderModeBar();
+    renderBody();
+  };
+
   const renderContextBar = () => {
     if (!contextChipsEl) return;
     const live = getLiveContext();
@@ -421,7 +967,7 @@ export function createAiFdeDrawer(ctx) {
   const pushMessage = (msg) => {
     drawerState.messages.push({
       id: msg.id ?? `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      role: msg.role, // 'user' | 'assistant' | 'system'
+      role: msg.role,
       text: msg.text ?? '',
       meta: msg.meta ?? null,
       details: msg.details ?? null,
@@ -434,6 +980,25 @@ export function createAiFdeDrawer(ctx) {
         if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
       });
     }
+  };
+
+  const suggestBestDatasourceForAttachment = (att) => {
+    const dataSources = state.model?.dataSources ?? [];
+    if (!dataSources.length) return '';
+    if (!att) return dataSources[0].apiName;
+    const objectTypesByName = new Map((state.model?.objectTypes ?? []).map((t) => [t.apiName, t]));
+    let bestDs = dataSources[0].apiName;
+    let bestScore = -1;
+    for (const ds of dataSources) {
+      const ot = objectTypesByName.get(ds.objectType);
+      const mappings = autoMatchColumns(att.columns ?? [], ds, ot);
+      const matchedCount = Object.values(mappings).filter((m) => m.sourceField).length;
+      if (matchedCount > bestScore) {
+        bestScore = matchedCount;
+        bestDs = ds.apiName;
+      }
+    }
+    return bestDs;
   };
 
   const renderAttachments = () => {
@@ -472,7 +1037,14 @@ export function createAiFdeDrawer(ctx) {
                   'aria-label': `移除 ${att.filename}`,
                   onclick: () => {
                     drawerState.attachments = drawerState.attachments.filter((x) => x.id !== att.id);
+                    if (drawerState.diSelectedAttachmentId === att.id) {
+                      const nextStructured = drawerState.attachments.find((x) => x.kind === 'structured');
+                      drawerState.diSelectedAttachmentId = nextStructured?.id ?? '';
+                    }
                     renderAttachments();
+                    if (drawerState.tab === 'chat' && drawerState.activeMode === 'data_integration') {
+                      renderBody();
+                    }
                   },
                 },
                 '×',
@@ -483,9 +1055,22 @@ export function createAiFdeDrawer(ctx) {
               'div',
               { class: 'aifde-file-actions' },
               button(
+                'AI FDE 生成管道并干跑自修',
+                () => {
+                  drawerState.diSelectedAttachmentId = att.id;
+                  if (!drawerState.diTargetDatasource) {
+                    drawerState.diTargetDatasource = suggestBestDatasourceForAttachment(att);
+                  }
+                  setActiveMode('data_integration');
+                  setTab('chat');
+                  runDataIntegrationAutonomousLoop(att);
+                },
+                'primary aifde-btn-sm',
+              ),
+              button(
                 '让 AI FDE 分析并起草导入/变更方案',
                 () => draftPlanFromAttachment(att),
-                'primary aifde-btn-sm',
+                'aifde-btn-sm',
               ),
               button(
                 '一键带入数据导入向导',
@@ -607,7 +1192,7 @@ export function createAiFdeDrawer(ctx) {
         if (kind === 'structured' || kind === 'json') {
           try {
             const staged = await stageStructuredUpload(file);
-            drawerState.attachments.push({
+            const att = {
               id: `att-${staged.uploadId ?? Date.now()}`,
               kind: 'structured',
               filename: staged.filename ?? file.name,
@@ -617,10 +1202,12 @@ export function createAiFdeDrawer(ctx) {
               columns: staged.schema?.columns ?? [],
               sampleRows: staged.sampleRows ?? [],
               stagedUpload: staged,
-            });
+            };
+            drawerState.attachments.push(att);
+            drawerState.diSelectedAttachmentId = att.id;
+            drawerState.diTargetDatasource = suggestBestDatasourceForAttachment(att);
             notice(`已暂存数据文件「${file.name}」（${staged.rowCount ?? 0} 行）。`);
           } catch (uploadError) {
-            // If a .json file is a schema/spec document rather than tabular rows, gracefully attach as bounded UTF-8 text.
             if (kind === 'json' && file.size <= MAX_TEXT_ATTACHMENT_BYTES) {
               const docAtt = await readBoundedTextFile(file);
               drawerState.attachments.push(docAtt);
@@ -640,6 +1227,38 @@ export function createAiFdeDrawer(ctx) {
     } finally {
       drawerState.uploading = false;
       renderAttachments();
+      if (drawerState.tab === 'chat' && drawerState.activeMode === 'data_integration') {
+        renderBody();
+      }
+    }
+  };
+
+  const refreshModes = async () => {
+    if (!state.token) return;
+    try {
+      const data = await request('/workbench/aifde/modes');
+      const incoming = Array.isArray(data) ? data : Array.isArray(data?.modes) ? data.modes : null;
+      if (incoming?.length) {
+        const merged = DEFAULT_AIFDE_MODES.map((fallback) => {
+          const remote = incoming.find((m) => m?.id === fallback.id);
+          return remote
+            ? {
+                ...fallback,
+                label: remote.label || fallback.label,
+                enLabel: remote.enLabel || fallback.enLabel,
+                scopePill: remote.scopePill || fallback.scopePill,
+                description: remote.description || fallback.description,
+                isolation: remote.isolation || fallback.isolation,
+                readOnly: typeof remote.readOnly === 'boolean' ? remote.readOnly : fallback.readOnly,
+              }
+            : { ...fallback };
+        });
+        drawerState.modes = merged;
+        drawerState.modesSource = data?.source ?? 'mdn_agents';
+        renderModeBar();
+      }
+    } catch {
+      // Keep canonical built-in 4 modes gracefully
     }
   };
 
@@ -676,6 +1295,71 @@ export function createAiFdeDrawer(ctx) {
         renderBody();
       }
     }
+  };
+
+  /**
+   * Send one turn to MDN-Agents governed session under an explicit mode, reading inline reply or polling /events cleanly.
+   */
+  const requestAiFdeTurn = async ({ mode, message, title, context = {}, attachments = [], resetSession = false }) => {
+    const slot = getSessionSlot(mode);
+    if (resetSession) {
+      slot.sessionId = null;
+      slot.lastEventSeq = -1;
+    }
+
+    let response;
+    if (!slot.sessionId) {
+      response = await request('/workbench/aifde/sessions', {
+        title: title || `Foundry Workbench · ${state.ontology ?? 'Ontology'} (${mode})`,
+        mode,
+        ...(drawerState.status.defaults?.agentId ? { agent_id: drawerState.status.defaults.agentId } : {}),
+        message,
+      });
+      slot.sessionId = response?.id ?? response?.session_id ?? null;
+      slot.lastEventSeq = -1;
+    } else {
+      response = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/messages`, {
+        mode,
+        message,
+        context,
+        attachments,
+      });
+    }
+
+    if (mode === drawerState.activeMode) {
+      drawerState.sessionId = slot.sessionId;
+      drawerState.lastEventSeq = slot.lastEventSeq;
+    }
+
+    const inlineReply =
+      (typeof response?.reply === 'string' && response.reply.trim()) ||
+      (typeof response?.assistant_message === 'string' && response.assistant_message.trim()) ||
+      (typeof response?.message_reply === 'string' && response.message_reply.trim()) ||
+      null;
+
+    if (inlineReply) {
+      return { sessionId: slot.sessionId, replyText: inlineReply };
+    }
+
+    if (slot.sessionId) {
+      const delays = [0, 120, 220, 350, 500];
+      for (const delayMs of delays) {
+        if (delayMs > 0) await sleep(delayMs);
+        try {
+          const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/events`);
+          const found = extractAssistantReplyFromEvents(events, slot.lastEventSeq);
+          if (found) {
+            slot.lastEventSeq = found.seq;
+            if (mode === drawerState.activeMode) drawerState.lastEventSeq = slot.lastEventSeq;
+            return { sessionId: slot.sessionId, replyText: found.text };
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+
+    return { sessionId: slot.sessionId, replyText: null };
   };
 
   const refreshProposals = async () => {
@@ -759,7 +1443,17 @@ export function createAiFdeDrawer(ctx) {
     }
   };
 
-  const submitDraftProposal = async ({ title, goal, mcpServerId, attachments = drawerState.attachments } = {}) => {
+  const submitDraftProposal = async ({
+    title,
+    goal,
+    mcpServerId,
+    attachments = drawerState.attachments,
+    mode = drawerState.activeMode,
+    artifact,
+    diffSummary,
+    verificationReceipt,
+    generatedChangesSummary,
+  } = {}) => {
     const live = getLiveContext();
     const finalTitle = (title ?? drawerState.draftTitle).trim() || `${live.ontology ?? 'Ontology'} 变更与导入提案`;
     const finalGoal = (goal ?? drawerState.draftGoal).trim() || '基于当前工作台上下文与附加样本生成只读 FDE 变更方案。';
@@ -812,14 +1506,20 @@ export function createAiFdeDrawer(ctx) {
     const payload = {
       title: finalTitle,
       goal: finalGoal,
+      ...(mode && MODE_BY_ID.has(mode) ? { mode } : {}),
       ...(finalMcpServerId ? { mcp_server_id: finalMcpServerId } : {}),
       ...(drawerState.status.defaults?.projectId ? { project_id: drawerState.status.defaults.projectId } : {}),
       ...(live.release ? { ontology_release: live.release } : {}),
+      ...(artifact && typeof artifact === 'object' ? { artifact } : {}),
+      ...(diffSummary && typeof diffSummary === 'object' ? { diff_summary: diffSummary } : {}),
+      ...(verificationReceipt && typeof verificationReceipt === 'object' ? { verification_receipt: verificationReceipt } : {}),
       changed_properties: changedProperties,
       source_fields: sourceFields,
       input_samples: inputSamples,
       generated_changes: {
-        summary: `围绕 ${live.objectType ?? live.ontology ?? '当前本体'} 与 ${attachments.length} 份附件生成的只读草案`,
+        summary:
+          generatedChangesSummary ||
+          `围绕 ${live.objectType ?? live.ontology ?? '当前本体'} 与 ${attachments.length} 份附件生成的只读草案`,
       },
     };
 
@@ -832,7 +1532,7 @@ export function createAiFdeDrawer(ctx) {
       drawerState.draftGoal = '';
       drawerState.selectedProposalId = created?.id ?? created?.proposal_id ?? null;
       drawerState.selectedProposalDetail = created;
-      notice(`已生成只读 FDE 提案「${created?.title ?? finalTitle}」。`);
+      notice(`已提交结构化 FDE 提案「${created?.title ?? finalTitle}」。`);
       await refreshProposals();
       return created;
     } catch (error) {
@@ -844,6 +1544,673 @@ export function createAiFdeDrawer(ctx) {
     }
   };
 
+  // =========================================================================
+  // Autonomous Loop #1: Data Integration (CSV/JSON -> Draft DAG -> preview_pipeline -> Self-Repair <= 3)
+  // =========================================================================
+  const buildLocalFallbackPipelineSpec = (att, targetDsName) => {
+    const dataSources = state.model?.dataSources ?? [];
+    const ds = dataSources.find((d) => d.apiName === targetDsName) ?? dataSources[0];
+    const ot = (state.model?.objectTypes ?? []).find((t) => t.apiName === ds?.objectType);
+    const mappings = ds ? autoMatchColumns(att.columns ?? [], ds, ot) : {};
+    const fieldMappings = Object.values(mappings)
+      .filter((m) => m.sourceField)
+      .map((m) => {
+        const propSchemaType = ot?.properties?.[m.propName]?.schema?.type;
+        const cast =
+          propSchemaType === 'number'
+            ? 'number'
+            : propSchemaType === 'integer'
+              ? 'integer'
+              : propSchemaType === 'boolean'
+                ? 'boolean'
+                : undefined;
+        return {
+          targetField: m.propName,
+          sourceField: m.sourceField,
+          trim: true,
+          ...(cast ? { cast } : {}),
+        };
+      });
+    const baseName = String(att.filename || 'upload')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .toLowerCase();
+    return {
+      name: `aifde-${baseName || 'import'}`,
+      version: '1.0.0',
+      targetDatasource: ds?.apiName || targetDsName,
+      definition: {
+        fullSyncBehavior: 'upsert',
+        primaryInput: 'raw',
+        inputs: [{ alias: 'raw', connectionName: 'staged_upload_source' }],
+        steps: [
+          {
+            id: 'map_fields_1',
+            kind: 'map_fields',
+            dropUnmapped: true,
+            mappings: fieldMappings,
+          },
+        ],
+        expectations: ot?.primaryKey
+          ? [{ name: 'primary-key-1', kind: 'primary_key', field: ot.primaryKey, onFailure: 'quarantine_row' }]
+          : [],
+      },
+    };
+  };
+
+  const runDataIntegrationAutonomousLoop = async (specificAttachment = null) => {
+    if (drawerState.diLoop.running) return;
+    if (!state.token) {
+      notice('请先连接账户后再运行管道生成自修循环。', true);
+      return;
+    }
+    const structuredAttachments = drawerState.attachments.filter((a) => a.kind === 'structured');
+    const att =
+      specificAttachment ??
+      structuredAttachments.find((a) => a.id === drawerState.diSelectedAttachmentId) ??
+      structuredAttachments[structuredAttachments.length - 1];
+
+    if (!att) {
+      notice('请先拖入或选择 CSV / TSV / JSON / JSONL 文件，再运行管道生成与干跑自修。', true);
+      fileInput?.click();
+      return;
+    }
+
+    const dataSources = state.model?.dataSources ?? [];
+    const targetDsName =
+      drawerState.diTargetDatasource ||
+      suggestBestDatasourceForAttachment(att) ||
+      dataSources[0]?.apiName ||
+      '';
+    if (!targetDsName) {
+      notice('当前本体尚未注册任何 DataSource，无法执行 Pipeline 干跑预览。', true);
+      return;
+    }
+    drawerState.diSelectedAttachmentId = att.id;
+    drawerState.diTargetDatasource = targetDsName;
+
+    const targetDs = dataSources.find((d) => d.apiName === targetDsName);
+    const targetOt = (state.model?.objectTypes ?? []).find((t) => t.apiName === targetDs?.objectType);
+    const stagedOpts = uploadOptionsForFile(att.filename);
+
+    const loop = {
+      running: true,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      draft: null,
+      previewResult: null,
+      attachment: att,
+      verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    };
+    drawerState.diLoop = loop;
+    renderBody();
+
+    const schemaBrief = {
+      ontology: state.ontology,
+      targetDatasource: targetDsName,
+      targetObjectType: targetOt
+        ? {
+            apiName: targetOt.apiName,
+            primaryKey: targetOt.primaryKey,
+            properties: Object.fromEntries(
+              Object.entries(targetOt.properties ?? {}).map(([k, v]) => [
+                k,
+                { type: v?.schema?.type ?? 'string', required: Boolean(v?.required) },
+              ]),
+            ),
+          }
+        : null,
+      stagedFile: {
+        filename: att.filename,
+        rowCount: att.rowCount,
+        columns: att.columns ?? [],
+        sampleRows: (att.sampleRows ?? []).slice(0, 5),
+      },
+    };
+
+    const userIntent = drawerState.diInstruction.trim();
+    let lastDiagnostic = null;
+
+    try {
+      for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
+        loop.iterations = iter;
+        const traceEntry = {
+          iteration: iter,
+          status: 'running',
+          message: iter === 1 ? `第 1 轮：正在向 AI FDE 起草 Pipeline Builder DAG…` : `第 ${iter} 轮：正在根据干跑诊断自动修正管道草案…`,
+          detail: '',
+        };
+        loop.trace.push(traceEntry);
+        renderBody();
+
+        let rawSpec = null;
+        if (drawerState.status.configured && drawerState.status.healthy) {
+          const prompt =
+            iter === 1
+              ? [
+                  '[AI FDE 模式: data_integration · 隔离草稿干跑循环]',
+                  `请基于以下暂存文件与目标本体 DataSource 生成一个合法的 MDN-Foundry Pipeline Builder DAG JSON（仅输出 \`\`\`json ... \`\`\` 代码块，字段包含 name, version, targetDatasource, definition: { fullSyncBehavior, primaryInput, inputs, steps, expectations }）。`,
+                  `可用 step.kind：${STEP_KINDS.join(', ')}。`,
+                  userIntent ? `用户补充要求：${userIntent}` : '',
+                  `上下文：${JSON.stringify(schemaBrief)}`,
+                ]
+                  .filter(Boolean)
+                  .join('\n')
+              : [
+                  `[第 ${iter - 1} 轮干跑自修反馈]`,
+                  `上一轮 preview_pipeline 干跑未通过，具体诊断如下：`,
+                  lastDiagnostic,
+                  `请修正上述问题，返回完整修复后的 Pipeline Builder DAG JSON（\`\`\`json ... \`\`\` 代码块），确保 0 隔离行且所有质量门禁通过。`,
+                ].join('\n');
+
+          const turn = await requestAiFdeTurn({
+            mode: 'data_integration',
+            title: `数据集成自修 · ${att.filename} → ${targetDsName}`,
+            message: prompt,
+            context: {
+              ontology: state.ontology,
+              targetDatasource: targetDsName,
+              iteration: iter,
+            },
+            attachments: [
+              {
+                kind: 'structured',
+                filename: att.filename,
+                uploadPath: att.stagedUpload?.path,
+                rowCount: att.rowCount,
+              },
+            ],
+            resetSession: iter === 1,
+          });
+
+          if (!turn.replyText) {
+            traceEntry.status = 'failed';
+            traceEntry.message = `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
+            lastDiagnostic = 'AI FDE returned empty response';
+            continue;
+          }
+          const extracted = extractStructuredJsonFromReply(turn.replyText);
+          if (!extracted.ok) {
+            traceEntry.status = 'repaired';
+            traceEntry.message = `第 ${iter} 轮：JSON 解析失败 → 自动反馈 AI FDE 修正`;
+            traceEntry.detail = extracted.error;
+            lastDiagnostic = `JSON parse error: ${extracted.error}`;
+            continue;
+          }
+          rawSpec = extracted.value;
+        } else {
+          rawSpec = buildLocalFallbackPipelineSpec(att, targetDsName);
+        }
+
+        const normalized = normalizeAiPipelineDraft(rawSpec, {
+          dataSources,
+          defaultTargetDatasource: targetDsName,
+          defaultConnectionName: 'staged_upload_source',
+          defaultName: `aifde-${targetDsName.toLowerCase()}`,
+        });
+
+        if (!normalized.ok) {
+          const errMsg = normalized.errors.join('；');
+          traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+          traceEntry.message =
+            iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
+              ? `第 ${iter} 轮：草案结构校验失败 → 自动反馈 AI FDE 修正`
+              : `第 ${iter} 轮：草案结构校验失败`;
+          traceEntry.detail = errMsg;
+          lastDiagnostic = `Pipeline spec schema validation failed: ${errMsg}`;
+          renderBody();
+          continue;
+        }
+
+        loop.draft = normalized.draft;
+        const primaryAlias = normalized.draft.definition.primaryInput || normalized.draft.definition.inputs[0]?.alias || 'raw';
+        const draftInputs = {};
+        for (const inp of normalized.draft.definition.inputs) {
+          if (inp.alias === primaryAlias) {
+            draftInputs[inp.alias] = {
+              kind: 'staged_upload',
+              path: att.stagedUpload.path,
+              delimiter: stagedOpts.delimiter ?? ',',
+              hasHeader: stagedOpts.hasHeader !== false,
+            };
+          } else {
+            draftInputs[inp.alias] = { kind: 'connection', connectionName: inp.connectionName };
+          }
+        }
+
+        try {
+          // Real Foundry dry-run preview_pipeline (STRICTLY read-only, never calls register_pipeline / run_pipeline!)
+          const previewRes = await service('preview_pipeline', {
+            mode: 'full',
+            targetDatasource: normalized.draft.targetDatasource,
+            definition: normalized.draft.definition,
+            draftInputs,
+            sampleLimit: 50,
+          });
+          loop.previewResult = previewRes;
+
+          const failedExpectations = (previewRes.expectationReport ?? []).filter((e) => !e.passed);
+          const hasQuarantine = (previewRes.quarantinedRows ?? 0) > 0;
+          const isAborted = Boolean(previewRes.aborted);
+
+          if (!isAborted && !hasQuarantine && failedExpectations.length === 0) {
+            traceEntry.status = 'passed';
+            traceEntry.message = `第 ${iter} 轮：干跑通过 · 输入 ${previewRes.inputRows} 行 → 输出 ${previewRes.emittedRows} 行 · 隔离 0 行`;
+            traceEntry.detail = `质量门禁全部通过 (${(previewRes.expectationReport ?? []).length} 项)`;
+            loop.verified = true;
+            renderBody();
+            break;
+          }
+
+          const qSamples = (previewRes.sampleQuarantined ?? []).slice(0, 4);
+          const reasonSummary = qSamples
+            .map((q) => `${q.reasonCode}: ${q.reasonDetail} (row=${JSON.stringify(q.rawRow)})`)
+            .join('; ');
+          const expSummary = failedExpectations
+            .map((e) => `${e.name}[${e.kind}] failedCount=${e.failedCount}`)
+            .join('; ');
+          const diagText = [
+            `inputRows=${previewRes.inputRows}, emittedRows=${previewRes.emittedRows}, quarantinedRows=${previewRes.quarantinedRows}, aborted=${isAborted}`,
+            expSummary ? `failedExpectations: ${expSummary}` : '',
+            reasonSummary ? `quarantineSamples: ${reasonSummary}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+          traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+          traceEntry.message =
+            iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
+              ? `第 ${iter} 轮：干跑检出 ${previewRes.quarantinedRows} 条隔离行${failedExpectations.length ? ` / ${failedExpectations.length} 项门禁未过` : ''} → 自动反馈 AI FDE 修正`
+              : `第 ${iter} 轮：仍存在 ${previewRes.quarantinedRows} 条隔离行（已达最大自修轮次）`;
+          traceEntry.detail = qSamples[0]
+            ? `${qSamples[0].reasonCode} — ${qSamples[0].reasonDetail}`
+            : expSummary || '干跑未通过质量校验';
+          lastDiagnostic = diagText;
+          renderBody();
+        } catch (previewErr) {
+          const errMsg = previewErr?.message || String(previewErr);
+          traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+          traceEntry.message =
+            iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
+              ? `第 ${iter} 轮：preview_pipeline 校验报错 → 自动反馈 AI FDE 修正`
+              : `第 ${iter} 轮：preview_pipeline 校验报错`;
+          traceEntry.detail = errMsg;
+          lastDiagnostic = `preview_pipeline execution error: ${errMsg}`;
+          renderBody();
+        }
+      }
+
+      if (loop.verified) {
+        notice(`AI FDE 数据集成自修通过（共 ${loop.iterations} 轮，输出 ${loop.previewResult.emittedRows} 行，隔离 0 行）。`);
+      } else {
+        notice(`已完成 ${loop.iterations} 轮干跑自修尝试，请查看诊断并可载入画布进一步调整。`, true);
+      }
+    } catch (error) {
+      loop.error = error?.message || String(error);
+      notice(`管道生成自修循环失败：${loop.error}`, true);
+    } finally {
+      loop.running = false;
+      renderBody();
+    }
+  };
+
+  const hydrateDraftIntoPipelineBuilder = async () => {
+    const loop = drawerState.diLoop;
+    if (!loop.draft) {
+      notice('尚未生成可载入的管道草案。', true);
+      return;
+    }
+    if (!loadDraftIntoPipelineBuilder) {
+      notice('当前工作台未启用 Pipeline Builder 桥接。', true);
+      return;
+    }
+    await loadDraftIntoPipelineBuilder(
+      {
+        ...loop.draft,
+        stagedUpload: loop.attachment?.stagedUpload ?? null,
+        aiFdeMeta: {
+          iterations: loop.iterations,
+          verified: loop.verified,
+          filename: loop.attachment?.filename ?? '',
+        },
+      },
+      loop.previewResult,
+      loop.attachment?.stagedUpload ?? null,
+    );
+    notice(`已将 AI FDE 草案「${loop.draft.name}」载入 Pipeline Builder 画布（草稿未保存）。`);
+  };
+
+  const submitDataIntegrationProposal = async () => {
+    const loop = drawerState.diLoop;
+    if (!loop.draft) {
+      notice('请先运行 AI FDE 生成管道并干跑自修。', true);
+      return;
+    }
+    if (!drawerState.status.configured || !drawerState.status.healthy) {
+      notice('提交结构化 FDE 提案需要已连接的 MDN-Agents 服务。', true);
+      return;
+    }
+    const pr = loop.previewResult;
+    const expReport = Array.isArray(pr?.expectationReport) ? pr.expectationReport : [];
+    const expPassed = expReport.filter((e) => e.passed).length;
+
+    const artifact = {
+      kind: 'pipeline_draft',
+      name: loop.draft.name,
+      version: loop.draft.version,
+      target_datasource: loop.draft.targetDatasource,
+      definition: loop.draft.definition,
+      staged_upload: loop.attachment
+        ? {
+            filename: loop.attachment.filename,
+            path: loop.attachment.stagedUpload?.path ?? null,
+            row_count: loop.attachment.rowCount ?? 0,
+          }
+        : null,
+    };
+    const diffSummary = {
+      kind: 'pipeline_draft',
+      target_datasource: loop.draft.targetDatasource,
+      inputs_count: loop.draft.definition.inputs.length,
+      steps_count: loop.draft.definition.steps.length,
+      expectations_count: loop.draft.definition.expectations.length,
+      step_kinds: loop.draft.definition.steps.map((s) => s.kind),
+      summary: `Pipeline Draft ${loop.draft.name}@${loop.draft.version} → ${loop.draft.targetDatasource}（${loop.draft.definition.steps.length} 变换步骤，${loop.draft.definition.expectations.length} 质量门禁）`,
+    };
+    const verificationReceipt = {
+      verified: Boolean(loop.verified),
+      iterations: loop.iterations,
+      max_iterations: loop.maxIterations,
+      input_rows: pr?.inputRows ?? 0,
+      emitted_rows: pr?.emittedRows ?? 0,
+      merged_rows: pr?.mergedRows ?? 0,
+      dropped_rows: pr?.droppedRows ?? 0,
+      quarantined_rows: pr?.quarantinedRows ?? 0,
+      aborted: Boolean(pr?.aborted),
+      expectations_passed: expPassed,
+      expectations_total: expReport.length,
+      expectation_report: expReport,
+      trace: loop.trace.map((t) => ({ iteration: t.iteration, status: t.status, message: t.message })),
+    };
+
+    loop.proposalSubmitting = true;
+    renderBody();
+    try {
+      const created = await submitDraftProposal({
+        mode: 'data_integration',
+        title: `Pipeline Draft: ${loop.draft.name} → ${loop.draft.targetDatasource}`,
+        goal:
+          drawerState.diInstruction.trim() ||
+          `基于 ${loop.attachment?.filename ?? '暂存样本'} 经 ${loop.iterations} 轮干跑自修验证生成的 Pipeline Builder 草案（隔离 ${pr?.quarantinedRows ?? 0} 行）。`,
+        attachments: loop.attachment ? [loop.attachment] : drawerState.attachments,
+        artifact,
+        diffSummary,
+        verificationReceipt,
+        generatedChangesSummary: diffSummary.summary,
+      });
+      loop.submittedProposalId = created?.id ?? created?.proposal_id ?? null;
+    } finally {
+      loop.proposalSubmitting = false;
+      renderBody();
+    }
+  };
+
+  // =========================================================================
+  // Autonomous Loop #2: Ontology Editing (NL -> Patch -> Isolated Branch create/update/prepare -> Self-Repair <= 3)
+  // NEVER touches live `main` (NEVER calls `merge_branch`)!
+  // =========================================================================
+  const runOntologyBranchAutonomousLoop = async () => {
+    if (drawerState.oeLoop.running) return;
+    if (!state.token) {
+      notice('请先连接账户后再在隔离分支起草本体变更。', true);
+      return;
+    }
+    const instruction = drawerState.oeInstruction.trim();
+    if (!instruction) {
+      notice('请输入自然语言本体变更需求（例如：为 CustomerDeal 新增 riskScore 字段）。', true);
+      return;
+    }
+
+    const branchName =
+      drawerState.oeBranchName.trim() ||
+      `aifde-draft-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}`;
+
+    const loop = {
+      running: true,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      branch: null,
+      diffSummary: null,
+      candidateDoc: null,
+      verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    };
+    drawerState.oeLoop = loop;
+    renderBody();
+
+    try {
+      // 1. Read authoritative base definition & create an isolated Foundry Branch (NEVER touching main!)
+      const baseDoc = await service('raw_definition');
+      const createdBranch = await service('create_branch', {
+        ontology: state.ontology,
+        name: branchName,
+        body: baseDoc,
+      });
+      loop.branch = {
+        id: createdBranch.id,
+        name: createdBranch.name ?? branchName,
+        revision: createdBranch.revision,
+        base_release: createdBranch.base_release,
+        candidate: createdBranch.candidate ?? null,
+        state: createdBranch.state ?? 'draft',
+      };
+
+      const ontologySummary = {
+        id: baseDoc.id,
+        version: baseDoc.version,
+        objectTypes: (baseDoc.objectTypes ?? []).map((ot) => ({
+          apiName: ot.apiName,
+          displayName: ot.displayName,
+          primaryKey: ot.primaryKey,
+          titleProperty: ot.titleProperty,
+          properties: Object.fromEntries(
+            Object.entries(ot.properties ?? {}).map(([k, v]) => [k, v?.schema?.type ?? 'string']),
+          ),
+        })),
+        linkTypes: (baseDoc.linkTypes ?? []).map((lt) => ({
+          apiName: lt.apiName,
+          from: lt.from,
+          to: lt.to,
+        })),
+        actionTypes: (baseDoc.actionTypes ?? []).map((at) => at.apiName),
+      };
+
+      let lastValidationError = null;
+
+      for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
+        loop.iterations = iter;
+        const traceEntry = {
+          iteration: iter,
+          status: 'running',
+          message:
+            iter === 1
+              ? `第 1 轮：正在向 AI FDE 起草隔离分支 Schema 补丁（分支 ${loop.branch.id.slice(0, 8)}）…`
+              : `第 ${iter} 轮：正在根据 Foundry 分支校验错误自动修正补丁…`,
+          detail: '',
+        };
+        loop.trace.push(traceEntry);
+        renderBody();
+
+        let patchObj = null;
+        if (drawerState.status.configured && drawerState.status.healthy) {
+          const prompt =
+            iter === 1
+              ? [
+                  '[AI FDE 模式: ontology_editing · 隔离分支起草与校验]',
+                  `请基于当前本体定义与用户意图，返回一个合法的本体分支补丁 JSON（仅输出 \`\`\`json ... \`\`\` 代码块）。`,
+                  `补丁格式支持：addObjectTypes, updateObjectTypes([{ apiName, addProperties, updateProperties, removeProperties }]), addLinkTypes, addActionTypes。`,
+                  `注意：所有 apiName / 属性名必须匹配 /^[A-Za-z][A-Za-z0-9]*$/，对象类型必须声明合法的 primaryKey、titleProperty 与 properties。`,
+                  `用户意图：${instruction}`,
+                  `当前本体摘要：${JSON.stringify(ontologySummary)}`,
+                ].join('\n')
+              : [
+                  `[第 ${iter - 1} 轮隔离分支校验失败反馈]`,
+                  `Foundry 隔离分支（branch=${loop.branch.id}）校验拒绝了上一轮补丁，真实错误信息如下：`,
+                  lastValidationError,
+                  `请修复上述 Schema / 引用错误，返回完整修复后的本体补丁 JSON（\`\`\`json ... \`\`\` 代码块）。`,
+                ].join('\n');
+
+          const turn = await requestAiFdeTurn({
+            mode: 'ontology_editing',
+            title: `本体隔离分支 · ${state.ontology}`,
+            message: prompt,
+            context: {
+              ontology: state.ontology,
+              branchId: loop.branch.id,
+              iteration: iter,
+            },
+            resetSession: iter === 1,
+          });
+
+          if (!turn.replyText) {
+            traceEntry.status = 'failed';
+            traceEntry.message = `第 ${iter} 轮：AI FDE 未返回有效内容`;
+            lastValidationError = 'AI FDE returned empty response';
+            renderBody();
+            continue;
+          }
+          const extracted = extractStructuredJsonFromReply(turn.replyText);
+          if (!extracted.ok) {
+            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+            traceEntry.message = `第 ${iter} 轮：补丁 JSON 解析失败 → 自动反馈 AI FDE 修正`;
+            traceEntry.detail = extracted.error;
+            lastValidationError = extracted.error;
+            renderBody();
+            continue;
+          }
+          patchObj = extracted.value;
+        } else {
+          throw new Error('本体建模自治起草需要已连接的 MDN-Agents 上游服务。');
+        }
+
+        try {
+          const candidateDoc = applyOntologyBranchPatch(baseDoc, patchObj);
+          // Validate & persist strictly on the isolated Branch (NEVER merge_branch!)
+          const updated = await service('update_branch', {
+            id: loop.branch.id,
+            revision: loop.branch.revision,
+            body: candidateDoc,
+          });
+          loop.branch.revision = updated.revision;
+          loop.branch.state = updated.state ?? 'draft';
+
+          const prepared = await service('prepare_branch', {
+            id: loop.branch.id,
+            revision: loop.branch.revision,
+          });
+          loop.branch.revision = prepared.revision;
+          loop.branch.candidate = prepared.release ?? null;
+          loop.branch.state = prepared.state ?? 'submitted';
+          loop.candidateDoc = candidateDoc;
+
+          // Authoritative Foundry branch diff
+          const diffRes = await service('proposal_diff', { id: loop.branch.id });
+          loop.diffSummary = computeOntologyDiffSummary(baseDoc, candidateDoc, diffRes?.changes ?? []);
+          loop.verified = true;
+
+          traceEntry.status = 'passed';
+          traceEntry.message = `第 ${iter} 轮：隔离分支校验通过 · 候选修订 v${loop.branch.revision}（主干 main 未变更）`;
+          traceEntry.detail = loop.diffSummary.summary;
+          renderBody();
+          break;
+        } catch (branchErr) {
+          const errMsg = branchErr?.message || String(branchErr);
+          traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+          traceEntry.message =
+            iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
+              ? `第 ${iter} 轮：隔离分支校验失败 → 自动反馈 AI FDE 修正`
+              : `第 ${iter} 轮：隔离分支校验失败（已达最大自修轮次）`;
+          traceEntry.detail = errMsg;
+          lastValidationError = errMsg;
+          renderBody();
+        }
+      }
+
+      if (loop.verified) {
+        notice(`隔离分支 ${loop.branch.id.slice(0, 8)} 校验通过（共 ${loop.iterations} 轮），主干 main 未受影响。`);
+      } else {
+        notice(`隔离分支自修达到上限，请查看校验错误详情。`, true);
+      }
+    } catch (error) {
+      loop.error = error?.message || String(error);
+      notice(`隔离分支起草失败：${loop.error}`, true);
+    } finally {
+      loop.running = false;
+      renderBody();
+    }
+  };
+
+  const submitOntologyBranchProposal = async () => {
+    const loop = drawerState.oeLoop;
+    if (!loop.branch || !loop.verified || !loop.diffSummary) {
+      notice('请先在隔离分支完成起草并通过校验。', true);
+      return;
+    }
+    if (!drawerState.status.configured || !drawerState.status.healthy) {
+      notice('提交四眼 FDE 提案需要已连接的 MDN-Agents 服务。', true);
+      return;
+    }
+
+    const artifact = {
+      kind: 'ontology_branch',
+      ontology: state.ontology,
+      branch_id: loop.branch.id,
+      branch_name: loop.branch.name,
+      revision: loop.branch.revision,
+      base_release: loop.branch.base_release,
+      candidate_release: loop.branch.candidate,
+      state: loop.branch.state,
+    };
+    const verificationReceipt = {
+      verified: true,
+      iterations: loop.iterations,
+      max_iterations: loop.maxIterations,
+      branch_id: loop.branch.id,
+      revision: loop.branch.revision,
+      candidate_release: loop.branch.candidate,
+      main_untouched: true,
+      trace: loop.trace.map((t) => ({ iteration: t.iteration, status: t.status, message: t.message })),
+    };
+
+    loop.proposalSubmitting = true;
+    renderBody();
+    try {
+      const created = await submitDraftProposal({
+        mode: 'ontology_editing',
+        title: `Ontology Branch: ${loop.branch.name} (${loop.diffSummary.total_changes} 项变更)`,
+        goal: drawerState.oeInstruction.trim(),
+        artifact,
+        diffSummary: loop.diffSummary,
+        verificationReceipt,
+        generatedChangesSummary: loop.diffSummary.summary,
+      });
+      loop.submittedProposalId = created?.id ?? created?.proposal_id ?? null;
+    } finally {
+      loop.proposalSubmitting = false;
+      renderBody();
+    }
+  };
+
+  // =========================================================================
+  // Local Read-Only Tools (Impact Analysis, Alerts/Quarantine Triage, Machinery SLA, Exploration SQL)
+  // =========================================================================
   const runLocalImpactAnalysis = async (targetObjectType) => {
     const live = getLiveContext();
     const typeName = targetObjectType || live.objectType || state.model?.objectTypes?.[0]?.apiName;
@@ -925,7 +2292,6 @@ export function createAiFdeDrawer(ctx) {
       });
       return;
     }
-    // Score every data source by auto-matched column coverage
     let best = null;
     for (const ds of dataSources) {
       const ot = objectTypesByName.get(ds.objectType);
@@ -947,29 +2313,21 @@ export function createAiFdeDrawer(ctx) {
       details: mappingLines,
       actions: [
         {
-          label: '一键带入数据导入向导',
+          label: 'AI FDE 生成管道并干跑自修',
           primary: true,
+          onClick: () => {
+            setActiveMode('data_integration');
+            runDataIntegrationAutonomousLoop(structured);
+          },
+        },
+        {
+          label: '一键带入数据导入向导',
           onClick: async () => {
             if (openImportWizardWithUpload) {
               await openImportWizardWithUpload(structured.stagedUpload);
             }
           },
         },
-        ...(drawerState.status.configured && drawerState.status.healthy
-          ? [
-              {
-                label: '提交 AI FDE 导入提案',
-                onClick: async () => {
-                  setTab('proposals');
-                  await submitDraftProposal({
-                    title: `导入 ${structured.filename} 至 ${best.ds.apiName}`,
-                    goal: `将暂存数据文件 ${structured.filename}（${structured.rowCount} 行）映射为 ${best.ds.apiName} / ${best.ds.objectType} 的 D1 管道草案。`,
-                    attachments: [structured],
-                  });
-                },
-              },
-            ]
-          : []),
       ],
     });
   };
@@ -978,7 +2336,7 @@ export function createAiFdeDrawer(ctx) {
     const safeList = async (name, input = {}) => {
       try {
         const res = await service(name, input);
-        return Array.isArray(res?.items) ? res.items : [];
+        return Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
       } catch {
         return [];
       }
@@ -988,14 +2346,14 @@ export function createAiFdeDrawer(ctx) {
       safeList('list_pipelines'),
       safeList('list_pipeline_builds', { limit: 20 }),
     ]);
-    const failedBuilds = builds.filter((b) => b.status === 'failed' || (b.quarantinedCount ?? 0) > 0);
+    const failedBuilds = builds.filter((b) => b.status === 'failed' || b.state === 'failed' || (b.quarantinedRows ?? b.quarantinedCount ?? 0) > 0);
     let pendingProposalsCount = 0;
     if (drawerState.status.configured && drawerState.status.healthy) {
       try {
         const props = await request('/workbench/aifde/proposals?status=awaiting_human_approval');
         pendingProposalsCount = Array.isArray(props) ? props.length : 0;
       } catch {
-        // ignore best-effort proposal count
+        // ignore best-effort count
       }
     }
     const summaryParts = [
@@ -1007,17 +2365,95 @@ export function createAiFdeDrawer(ctx) {
       summaryParts.push(`待人工四眼审批 FDE 提案 ${pendingProposalsCount} 条`);
     }
     const detail = failedBuilds.length
-      ? `需关注构建：${failedBuilds.slice(0, 3).map((b) => `${b.pipelineName ?? b.pipelineId} (${b.status}, 隔离 ${b.quarantinedCount ?? 0} 行)`).join('；')}`
+      ? `需关注构建：${failedBuilds.slice(0, 3).map((b) => `${b.pipelineName ?? b.pipelineId} (${b.state ?? b.status}, 隔离 ${b.quarantinedRows ?? b.quarantinedCount ?? 0} 行)`).join('；')}`
       : '当前数据管道构建状态健康，未发现阻塞性告警。';
     pushMessage({
       role: 'assistant',
-      meta: `告警巡检 · ${state.ontology}`,
+      meta: `治理排查 · ${state.ontology}`,
       text: `已完成当前本体只读巡检：${summaryParts.join(' · ')}。`,
       details: detail,
       actions: [
         ...(failedBuilds.length ? [{ label: '前往数据管道排查', onClick: () => navigate?.('pipelines') }] : []),
         ...(pendingProposalsCount > 0 ? [{ label: '查看待审批提案', primary: true, onClick: () => setTab('proposals') }] : []),
       ],
+    });
+  };
+
+  const runMachinerySlaTriage = async () => {
+    try {
+      const res = await service('machinery_processes', {});
+      const processes = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+      if (!processes.length) {
+        pushMessage({
+          role: 'assistant',
+          meta: '治理排查 · Machinery SLA',
+          text: `当前本体「${state.ontology}」尚未定义 Machinery 流程状态机，暂无 SLA 违规记录。`,
+        });
+        return;
+      }
+      const lines = processes.slice(0, 6).map((p) => {
+        const name = p.objectType ?? p.process ?? p.apiName ?? 'Process';
+        const stateCount = Array.isArray(p.states) ? p.states.length : p.stateCount ?? 0;
+        return `${name}（${stateCount} 个状态节点）`;
+      });
+      pushMessage({
+        role: 'assistant',
+        meta: '治理排查 · Machinery SLA',
+        text: `已扫描 ${processes.length} 个受监测 Machinery 流程：`,
+        details: lines.join(' · '),
+        actions: [{ label: '前往流程运行画布', onClick: () => navigate?.('processes') }],
+      });
+    } catch (error) {
+      pushMessage({
+        role: 'assistant',
+        meta: '治理排查 · Machinery SLA',
+        text: `读取 Machinery 流程信息受限或未启用：${error?.message || '未知错误'}`,
+      });
+    }
+  };
+
+  const runExplorationSqlDraft = async () => {
+    const live = getLiveContext();
+    const ot =
+      state.model?.objectTypes?.find((t) => t.apiName === live.objectType) ??
+      state.model?.objectTypes?.[0];
+    if (!ot) {
+      pushMessage({
+        role: 'assistant',
+        meta: '只读探索 · SQL 草案',
+        text: '当前本体尚未定义对象类型，无法生成 SQL 探索草案。',
+      });
+      return;
+    }
+    const cols = Object.keys(ot.properties ?? {}).slice(0, 6);
+    const selectList = cols.length ? cols.map((c) => `"${c}"`).join(', ') : '*';
+    const sqlText = `SELECT ${selectList}\nFROM "${ot.apiName}"\nLIMIT 50;`;
+
+    if (drawerState.status.configured && drawerState.status.healthy) {
+      await sendChatMessage(
+        `请针对对象类型「${ot.apiName}」（字段：${cols.join(', ')}）生成一条只读 Ontology SQL 查询（使用 \`\`\`sql 代码块返回），用于快速排查近期记录。`,
+      );
+      return;
+    }
+
+    pushMessage({
+      role: 'assistant',
+      meta: `只读探索 · SQL 草案 (${ot.apiName})`,
+      text: `已为对象类型「${ot.displayName ?? ot.apiName}」生成只读 Ontology SQL 草案：`,
+      details: sqlText,
+      actions: loadQueryIntoSqlStudio
+        ? [
+            {
+              label: '载入 SQL Studio',
+              primary: true,
+              testId: 'aifde-load-sql-btn',
+              onClick: async () => {
+                await loadQueryIntoSqlStudio(sqlText);
+                notice('已将 SQL 草案载入 SQL Studio。');
+              },
+            },
+          ]
+        : [],
     });
   };
 
@@ -1053,8 +2489,12 @@ export function createAiFdeDrawer(ctx) {
     }
     const activeAttachments = attachmentsOverride ?? drawerState.attachments;
     const live = getLiveContext();
+    const activeModeMeta = getActiveModeMeta();
     const contextPrefix = formatContextPromptPrefix(live, drawerState.dismissedContextIds, activeAttachments);
-    const composedMessage = contextPrefix ? `${contextPrefix}\n\n[用户指令]\n${text}` : text;
+    const modeHeader = `[AI FDE 模式: ${activeModeMeta.id} (${activeModeMeta.label} · ${activeModeMeta.scopePill})]`;
+    const composedMessage = contextPrefix
+      ? `${modeHeader}\n${contextPrefix}\n\n[用户指令]\n${text}`
+      : `${modeHeader}\n\n[用户指令]\n${text}`;
 
     drawerState.composerText = '';
     if (composerEl) composerEl.value = '';
@@ -1064,99 +2504,68 @@ export function createAiFdeDrawer(ctx) {
 
     try {
       if (drawerState.status.configured && drawerState.status.healthy) {
-        if (!drawerState.sessionId) {
-          const createdSession = await request('/workbench/aifde/sessions', {
-            title: `Foundry Workbench · ${live.ontology ?? 'Ontology'}`,
-            ...(drawerState.status.defaults?.agentId ? { agent_id: drawerState.status.defaults.agentId } : {}),
-            message: composedMessage,
-          });
-          drawerState.sessionId = createdSession?.id ?? createdSession?.session_id ?? null;
-          const inlineReply =
-            createdSession?.reply ??
-            createdSession?.assistant_message ??
-            createdSession?.message_reply;
-          if (typeof inlineReply === 'string' && inlineReply.trim()) {
-            pushMessage({
-              role: 'assistant',
-              meta: `MDN-Agents 会话 · ${String(drawerState.sessionId ?? '').slice(0, 8)}`,
-              text: inlineReply.trim(),
-            });
-          } else if (drawerState.sessionId) {
-            // Try reading events once immediately for synchronous/fast worker replies
-            let replyText = null;
-            try {
-              const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(drawerState.sessionId)}/events`);
-              const found = extractAssistantReplyFromEvents(events, drawerState.lastEventSeq);
-              if (found) {
-                drawerState.lastEventSeq = found.seq;
-                replyText = found.text;
-              }
-            } catch {
-              // ignore event poll failure
-            }
-            pushMessage({
-              role: 'assistant',
-              meta: `MDN-Agents 受治理会话 · ${String(drawerState.sessionId).slice(0, 8)}`,
-              text: replyText ?? '已通过 MDN-Agents 创建受治理会话并提交上下文。如需生成可审计的四眼变更方案，可点击下方「生成只读提案」。',
-              actions: [
-                {
-                  label: '生成只读 FDE 提案',
-                  primary: true,
-                  onClick: async () => {
-                    setTab('proposals');
-                    await submitDraftProposal({ title: text.slice(0, 64), goal: text, attachments: activeAttachments });
-                  },
-                },
-              ],
-            });
-          }
-        } else {
-          const msgRes = await request(
-            `/workbench/aifde/sessions/${encodeURIComponent(drawerState.sessionId)}/messages`,
-            {
-              message: composedMessage,
-              context: {
-                ontology: live.ontology,
-                page: live.page,
-                objectType: live.objectType,
-                selectedObjectRef: live.selectedObjectRef,
-              },
-              attachments: activeAttachments.map((a) => ({
-                kind: a.kind,
-                filename: a.filename,
-                uploadPath: a.stagedUpload?.path,
-                rowCount: a.rowCount,
-              })),
+        const turn = await requestAiFdeTurn({
+          mode: drawerState.activeMode,
+          title: `Foundry Workbench · ${live.ontology ?? 'Ontology'} (${activeModeMeta.label})`,
+          message: composedMessage,
+          context: {
+            ontology: live.ontology,
+            page: live.page,
+            objectType: live.objectType,
+            selectedObjectRef: live.selectedObjectRef,
+            mode: drawerState.activeMode,
+          },
+          attachments: activeAttachments.map((a) => ({
+            kind: a.kind,
+            filename: a.filename,
+            uploadPath: a.stagedUpload?.path,
+            rowCount: a.rowCount,
+          })),
+        });
+        const replyText =
+          turn.replyText ??
+          '已通过 MDN-Agents 受治理会话提交上下文。如需生成可审计的四眼变更方案，可点击下方「生成只读 FDE 提案」。';
+        const extractedSql = drawerState.activeMode === 'exploration' ? extractSqlBlockFromReply(replyText) : null;
+        const msgActions = [];
+        if (extractedSql && loadQueryIntoSqlStudio) {
+          msgActions.push({
+            label: '载入 SQL Studio',
+            primary: true,
+            testId: 'aifde-load-sql-btn',
+            onClick: async () => {
+              await loadQueryIntoSqlStudio(extractedSql);
+              notice('已将 SQL 草案载入 SQL Studio。');
             },
-          );
-          let replyText =
-            (typeof msgRes?.reply === 'string' && msgRes.reply.trim()) ||
-            (typeof msgRes?.assistant_message === 'string' && msgRes.assistant_message.trim()) ||
-            null;
-          if (!replyText) {
-            try {
-              const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(drawerState.sessionId)}/events`);
-              const found = extractAssistantReplyFromEvents(events, drawerState.lastEventSeq);
-              if (found) {
-                drawerState.lastEventSeq = found.seq;
-                replyText = found.text;
-              }
-            } catch {
-              // best-effort poll
-            }
-          }
-          pushMessage({
-            role: 'assistant',
-            meta: `MDN-Agents 受治理会话 · ${String(drawerState.sessionId).slice(0, 8)}`,
-            text: replyText ?? '消息已提交至 MDN-Agents 受治理会话。',
           });
         }
+        if (!turn.replyText) {
+          msgActions.push({
+            label: '生成只读 FDE 提案',
+            primary: !extractedSql,
+            onClick: async () => {
+              setTab('proposals');
+              await submitDraftProposal({ title: text.slice(0, 64), goal: text, attachments: activeAttachments });
+            },
+          });
+        }
+        pushMessage({
+          role: 'assistant',
+          meta: `MDN-Agents · ${activeModeMeta.label} · ${String(turn.sessionId ?? '').slice(0, 8)}`,
+          text: replyText,
+          actions: msgActions,
+        });
       } else {
-        // Deterministic local Foundry read-only assistant (strictly zero embedded LLM!)
         const lowered = text.toLowerCase();
-        if (lowered.includes('影响') || lowered.includes('impact')) {
+        if (drawerState.activeMode === 'exploration' && (lowered.includes('sql') || lowered.includes('查询'))) {
+          await runExplorationSqlDraft();
+        } else if (lowered.includes('影响') || lowered.includes('impact')) {
           await runLocalImpactAnalysis();
-        } else if (lowered.includes('导入') || lowered.includes('映射') || lowered.includes('管道') || activeAttachments.some((a) => a.kind === 'structured')) {
+        } else if (
+          lowered.includes('导入') ||
+          lowered.includes('映射') ||
+          lowered.includes('管道') ||
+          activeAttachments.some((a) => a.kind === 'structured')
+        ) {
           await runLocalPipelineMappingAssist();
         } else if (lowered.includes('告警') || lowered.includes('排查') || lowered.includes('错误') || lowered.includes('隔离')) {
           await runLocalAlertsTriage();
@@ -1166,11 +2575,11 @@ export function createAiFdeDrawer(ctx) {
           const dsCount = state.model?.dataSources?.length ?? 0;
           pushMessage({
             role: 'assistant',
-            meta: '本地 Foundry 只读辅助（未配置 MDN-Agents）',
-            text: `当前处于本地 Foundry 辅助模式（遵循单一 AIP 治理，未内嵌直连大模型）。本体「${live.ontology ?? '未加载'}」包含 ${objectTypesCount} 个对象类型、${linkTypesCount} 个关系类型与 ${dsCount} 个数据源；当前位于「${live.pageLabel}」${live.objectType ? `（类型：${live.objectType}）` : ''}。`,
+            meta: `本地 Foundry 只读辅助 · ${activeModeMeta.label}`,
+            text: `当前处于本地 Foundry 辅助模式（${activeModeMeta.scopePill}）。本体「${live.ontology ?? '未加载'}」包含 ${objectTypesCount} 个对象类型、${linkTypesCount} 个关系类型与 ${dsCount} 个数据源；当前位于「${live.pageLabel}」${live.objectType ? `（类型：${live.objectType}）` : ''}。`,
             details: activeAttachments.length
-              ? `已捕获 ${activeAttachments.length} 份附件上下文，可直接执行本地只读分析或一键导入。`
-              : '可点击下方快速动作执行真实只读影响分析、管道映射草案或告警巡检。',
+              ? `已捕获 ${activeAttachments.length} 份附件上下文，可直接执行干跑自修或本地只读分析。`
+              : '可点击下方快速动作执行真实只读影响分析、SQL 探索或告警巡检。',
             actions: [
               { label: '分析当前类型影响', primary: true, onClick: () => runLocalImpactAnalysis() },
               { label: '排查待处理告警', onClick: () => runLocalAlertsTriage() },
@@ -1196,8 +2605,313 @@ export function createAiFdeDrawer(ctx) {
     if (sendBtn) sendBtn.disabled = drawerState.sending;
   };
 
+  // =========================================================================
+  // Mode-Specific Autonomous Builder Workspace Cards (rendered in Chat tab)
+  // =========================================================================
+  const renderTraceList = (trace, testId) => {
+    if (!trace.length) return null;
+    return element(
+      'div',
+      { class: 'aifde-loop-trace', 'data-testid': testId },
+      ...trace.map((step) =>
+        element(
+          'div',
+          { class: `aifde-loop-step ${step.status}`, 'data-loop-iter': String(step.iteration) },
+          element('span', { class: `aifde-loop-dot ${step.status}`, 'aria-hidden': 'true' }),
+          element(
+            'div',
+            { class: 'aifde-loop-step-body' },
+            element('div', { class: 'aifde-loop-step-msg' }, step.message),
+            step.detail && element('div', { class: 'aifde-loop-step-detail' }, step.detail),
+          ),
+        ),
+      ),
+    );
+  };
+
+  const renderDataIntegrationWorkspace = () => {
+    const structured = drawerState.attachments.filter((a) => a.kind === 'structured');
+    const dataSources = state.model?.dataSources ?? [];
+    if (structured.length && !structured.some((a) => a.id === drawerState.diSelectedAttachmentId)) {
+      drawerState.diSelectedAttachmentId = structured[structured.length - 1].id;
+    }
+    const activeAtt = structured.find((a) => a.id === drawerState.diSelectedAttachmentId) ?? null;
+    if (!drawerState.diTargetDatasource && dataSources.length) {
+      drawerState.diTargetDatasource = activeAtt
+        ? suggestBestDatasourceForAttachment(activeAtt)
+        : dataSources[0].apiName;
+    }
+
+    const dsSelect = dataSources.length
+      ? select(
+          dataSources.map((d) => [d.apiName, `${d.apiName} → ${d.objectType}`]),
+          drawerState.diTargetDatasource || dataSources[0].apiName,
+          (val) => {
+            drawerState.diTargetDatasource = val;
+          },
+        )
+      : null;
+    if (dsSelect) dsSelect.setAttribute('aria-label', '目标数据源');
+
+    const instructionInput = element('input', {
+      type: 'text',
+      class: 'aifde-loop-input',
+      'data-testid': 'aifde-di-instruction',
+      placeholder: '可选：补充清洗/标准化/门禁要求（例如：标准化 status 并确保 0 隔离行）',
+      value: drawerState.diInstruction,
+    });
+    instructionInput.addEventListener('input', () => {
+      drawerState.diInstruction = instructionInput.value;
+    });
+
+    const loop = drawerState.diLoop;
+    const runBtn = element(
+      'button',
+      {
+        type: 'button',
+        class: 'primary aifde-btn-sm',
+        'data-testid': 'aifde-di-run-btn',
+        disabled: loop.running,
+        onclick: () => runDataIntegrationAutonomousLoop(activeAtt),
+      },
+      loop.running ? `干跑自修中（第 ${loop.iterations}/${loop.maxIterations} 轮）…` : 'AI FDE 生成管道并干跑自修',
+    );
+
+    let receiptCard = null;
+    if (!loop.running && loop.draft && loop.previewResult) {
+      const pr = loop.previewResult;
+      const expReport = Array.isArray(pr.expectationReport) ? pr.expectationReport : [];
+      const expPassed = expReport.filter((e) => e.passed).length;
+      const loadPbBtn = element(
+        'button',
+        {
+          type: 'button',
+          class: 'primary aifde-btn-sm',
+          'data-testid': 'aifde-load-pb-btn',
+          onclick: () => hydrateDraftIntoPipelineBuilder(),
+        },
+        '一键载入 Pipeline Builder 画布',
+      );
+      const proposeBtn = element(
+        'button',
+        {
+          type: 'button',
+          class: 'aifde-btn-sm',
+          'data-testid': 'aifde-di-propose-btn',
+          disabled: loop.proposalSubmitting || !drawerState.status.configured || !drawerState.status.healthy,
+          onclick: () => submitDataIntegrationProposal(),
+        },
+        loop.proposalSubmitting
+          ? '提交提案中…'
+          : loop.submittedProposalId
+            ? `已提交提案 (${loop.submittedProposalId})`
+            : '提交为结构化 FDE 提案',
+      );
+      receiptCard = element(
+        'div',
+        { class: `aifde-receipt-card ${loop.verified ? 'verified' : 'warning'}`, 'data-testid': 'aifde-di-receipt' },
+        element(
+          'div',
+          { class: 'aifde-receipt-head' },
+          element('strong', {}, `干跑校验回执 · ${loop.draft.name}`),
+          element(
+            'span',
+            { class: `aifde-badge ${loop.verified ? 'success' : 'warning'}` },
+            loop.verified ? '校验通过 · 0 隔离' : '已达自修上限',
+          ),
+        ),
+        element(
+          'div',
+          { class: 'aifde-receipt-metrics' },
+          element('span', { class: 'aifde-metric-pill' }, `迭代 ${loop.iterations}/${loop.maxIterations} 轮`),
+          element('span', { class: 'aifde-metric-pill' }, `输入 ${pr.inputRows} → 输出 ${pr.emittedRows}`),
+          element('span', { class: `aifde-metric-pill ${pr.quarantinedRows === 0 ? 'ok' : 'warn'}` }, `隔离 ${pr.quarantinedRows} 行`),
+          element('span', { class: 'aifde-metric-pill' }, `门禁 ${expPassed}/${expReport.length}`),
+        ),
+        element('div', { class: 'aifde-receipt-actions' }, loadPbBtn, proposeBtn),
+      );
+    }
+
+    return element(
+      'section',
+      { class: 'aifde-loop-card', 'data-testid': 'aifde-di-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, '数据集成自治闭环（干跑自修）'),
+        element('span', { class: 'aifde-badge info' }, '最多 3 轮'),
+      ),
+      activeAtt
+        ? element(
+            'div',
+            { class: 'aifde-loop-meta-row' },
+            element('span', { class: 'subtle' }, `暂存源：${activeAtt.filename}（${activeAtt.rowCount} 行）`),
+            dsSelect,
+          )
+        : element(
+            'div',
+            { class: 'aifde-loop-empty' },
+            element('span', { class: 'subtle' }, '拖入或选择 CSV/JSON 样本后，可一键生成 Pipeline DAG 并自动干跑自修。'),
+            button('选择 CSV/JSON 文件', () => fileInput?.click(), 'aifde-btn-sm'),
+          ),
+      activeAtt && instructionInput,
+      activeAtt && element('div', { class: 'aifde-loop-actions' }, runBtn),
+      loop.error && element('div', { class: 'error' }, loop.error),
+      renderTraceList(loop.trace, 'aifde-di-trace'),
+      receiptCard,
+    );
+  };
+
+  const renderOntologyEditingWorkspace = () => {
+    const loop = drawerState.oeLoop;
+    const instructionArea = element('textarea', {
+      class: 'aifde-loop-textarea',
+      rows: '2',
+      'data-testid': 'aifde-oe-instruction',
+      placeholder: '例如：为 CustomerDeal 新增 riskScore (number) 字段，并新建 RiskAlert 对象类型与关联关系',
+    });
+    instructionArea.value = drawerState.oeInstruction;
+    instructionArea.addEventListener('input', () => {
+      drawerState.oeInstruction = instructionArea.value;
+    });
+
+    const runBtn = element(
+      'button',
+      {
+        type: 'button',
+        class: 'primary aifde-btn-sm',
+        'data-testid': 'aifde-oe-run-btn',
+        disabled: loop.running,
+        onclick: () => runOntologyBranchAutonomousLoop(),
+      },
+      loop.running ? `隔离分支校验中（第 ${loop.iterations}/${loop.maxIterations} 轮）…` : '在隔离分支起草并校验',
+    );
+
+    let diffCard = null;
+    if (!loop.running && loop.branch && loop.verified && loop.diffSummary) {
+      const proposeBtn = element(
+        'button',
+        {
+          type: 'button',
+          class: 'primary aifde-btn-sm',
+          'data-testid': 'aifde-oe-propose-btn',
+          disabled: loop.proposalSubmitting || !drawerState.status.configured || !drawerState.status.healthy,
+          onclick: () => submitOntologyBranchProposal(),
+        },
+        loop.proposalSubmitting
+          ? '提交提案中…'
+          : loop.submittedProposalId
+            ? `已提交四眼提案 (${loop.submittedProposalId})`
+            : '提交为四眼 FDE 提案',
+      );
+
+      diffCard = element(
+        'div',
+        { class: 'aifde-diff-card', 'data-testid': 'aifde-oe-diff' },
+        element(
+          'div',
+          { class: 'aifde-receipt-head' },
+          element('strong', {}, `隔离分支校验通过 · ${loop.branch.name}`),
+          element('span', { class: 'aifde-badge success' }, '主干 main 未变更'),
+        ),
+        element(
+          'div',
+          { class: 'aifde-receipt-metrics' },
+          element('span', { class: 'aifde-metric-pill', title: loop.branch.id }, `Branch ${loop.branch.id.slice(0, 8)}`),
+          element('span', { class: 'aifde-metric-pill' }, `修订 v${loop.branch.revision}`),
+          element('span', { class: 'aifde-metric-pill ok' }, `迭代 ${loop.iterations}/${loop.maxIterations} 轮`),
+          loop.branch.candidate &&
+            element('span', { class: 'aifde-metric-pill', title: loop.branch.candidate }, `候选 ${loop.branch.candidate.slice(0, 8)}`),
+        ),
+        element(
+          'div',
+          { class: 'aifde-diff-list' },
+          ...(loop.diffSummary.items.length
+            ? loop.diffSummary.items.map((item) =>
+                element(
+                  'div',
+                  { class: `aifde-diff-row ${item.op}` },
+                  element('span', { class: `aifde-diff-op ${item.op}` }, item.op === 'add' ? '+ 新增' : '~ 修改'),
+                  element('strong', { class: 'aifde-diff-name' }, `${item.kind}:${item.name}`),
+                  element('span', { class: 'aifde-diff-detail' }, item.detail),
+                ),
+              )
+            : [element('div', { class: 'subtle' }, loop.diffSummary.summary)]),
+        ),
+        element('div', { class: 'aifde-receipt-actions' }, proposeBtn),
+      );
+    }
+
+    return element(
+      'section',
+      { class: 'aifde-loop-card branch', 'data-testid': 'aifde-oe-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, '本体建模自治闭环（隔离分支校验）'),
+        element('span', { class: 'aifde-badge warning' }, '绝不直写 main'),
+      ),
+      instructionArea,
+      element('div', { class: 'aifde-loop-actions' }, runBtn),
+      loop.error && element('div', { class: 'error' }, loop.error),
+      renderTraceList(loop.trace, 'aifde-oe-trace'),
+      diffCard,
+    );
+  };
+
+  const renderGovernanceTriageWorkspace = () =>
+    element(
+      'section',
+      { class: 'aifde-loop-card readonly', 'data-testid': 'aifde-gt-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, '治理排查与只读影响分析'),
+        element('span', { class: 'aifde-badge neutral' }, '只读'),
+      ),
+      element(
+        'div',
+        { class: 'aifde-inline-chips' },
+        button('排查隔离行与失败构建', () => runLocalAlertsTriage(), 'primary aifde-btn-sm'),
+        button('分析当前类型下游影响', () => runLocalImpactAnalysis(), 'aifde-btn-sm'),
+        button('检查 Machinery 流程 SLA', () => runMachinerySlaTriage(), 'aifde-btn-sm'),
+      ),
+    );
+
+  const renderExplorationWorkspace = () =>
+    element(
+      'section',
+      { class: 'aifde-loop-card readonly', 'data-testid': 'aifde-ex-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, '只读探索 · 问答与 SQL 草案'),
+        element('span', { class: 'aifde-badge neutral' }, '只读'),
+      ),
+      element(
+        'div',
+        { class: 'aifde-inline-chips' },
+        button('生成只读 SQL 并载入 Studio', () => runExplorationSqlDraft(), 'primary aifde-btn-sm'),
+        button(
+          '解释当前本体 Schema 与关系',
+          () => sendChatMessage(`请只读解读当前本体「${state.ontology}」的核心对象类型、关系与数据流向。`),
+          'aifde-btn-sm',
+        ),
+      ),
+    );
+
   const renderChatTab = () => {
     const items = [];
+    if (drawerState.activeMode === 'data_integration') {
+      items.push(renderDataIntegrationWorkspace());
+    } else if (drawerState.activeMode === 'ontology_editing') {
+      items.push(renderOntologyEditingWorkspace());
+    } else if (drawerState.activeMode === 'governance_triage') {
+      items.push(renderGovernanceTriageWorkspace());
+    } else {
+      items.push(renderExplorationWorkspace());
+    }
+
     if (!drawerState.messages.length) {
       items.push(
         element(
@@ -1208,8 +2922,8 @@ export function createAiFdeDrawer(ctx) {
             'p',
             {},
             drawerState.status.configured && drawerState.status.healthy
-              ? '已通过同源网关联通 MDN-Agents。可直接对话分析当前画布、拖入 CSV/JSON/文档，或一键生成受四眼审批保护的 FDE 变更提案。'
-              : '当前运行在本地 Foundry 辅助模式（未配置 FOUNDRY_AIFDE_URL）。支持拖入文件自动暂存探查、执行只读变更影响分析、生成 D1 导入映射并一键进入导入向导。',
+              ? '已通过同源网关联通 MDN-Agents。上方可切换 4 种专用工程模式，支持隔离干跑自修、隔离分支校验与四眼审批提案。'
+              : '当前运行在本地 Foundry 辅助模式（未配置 FOUNDRY_AIFDE_URL）。支持拖入文件暂存探查、干跑预览、影响分析与 SQL 草案。',
           ),
           element(
             'div',
@@ -1239,9 +2953,11 @@ export function createAiFdeDrawer(ctx) {
               element(
                 'div',
                 { class: 'aifde-msg-actions' },
-                msg.actions.map((act) =>
-                  button(act.label, () => act.onClick(), act.primary ? 'primary aifde-btn-sm' : 'aifde-btn-sm'),
-                ),
+                msg.actions.map((act) => {
+                  const btn = button(act.label, () => act.onClick(), act.primary ? 'primary aifde-btn-sm' : 'aifde-btn-sm');
+                  if (act.testId) btn.setAttribute('data-testid', act.testId);
+                  return btn;
+                }),
               ),
           ),
         );
@@ -1370,6 +3086,8 @@ export function createAiFdeDrawer(ctx) {
         const commentVal = drawerState.reviewCommentByProposal.get(pid) ?? '';
         const isSelected = drawerState.selectedProposalId === pid;
         const detail = isSelected ? drawerState.selectedProposalDetail : null;
+        const modeLabel = p.mode ? MODE_BY_ID.get(p.mode)?.label ?? p.mode : null;
+        const artifactKind = p.artifact?.kind ?? null;
 
         const reviewerInput = element('input', {
           type: 'password',
@@ -1397,7 +3115,6 @@ export function createAiFdeDrawer(ctx) {
           () => submitProposalAction(pid, 'approve'),
           'primary aifde-btn-sm',
         );
-        // Disable approve if viewer_can_approve is explicitly false and no independent reviewer token was supplied yet.
         const syncApproveDisabled = () => {
           const hasExplicitReviewer = Boolean((drawerState.reviewerTokenByProposal.get(pid) ?? '').trim());
           approveBtn.disabled =
@@ -1418,6 +3135,15 @@ export function createAiFdeDrawer(ctx) {
               element('strong', { class: 'aifde-proposal-title' }, p.title || pid),
               element('span', { class: `aifde-badge ${st.tone}` }, st.label),
             ),
+            (modeLabel || artifactKind) &&
+              element(
+                'div',
+                { class: 'aifde-target-chips' },
+                modeLabel && element('span', { class: 'aifde-badge info' }, modeLabel),
+                artifactKind && element('span', { class: 'aifde-target-chip' }, `artifact:${artifactKind}`),
+                p.verification_receipt?.verified === true &&
+                  element('span', { class: 'aifde-badge success' }, `已校验 (${p.verification_receipt.iterations ?? 1} 轮)`),
+              ),
             element(
               'div',
               { class: 'aifde-proposal-meta subtle' },
@@ -1503,7 +3229,54 @@ export function createAiFdeDrawer(ctx) {
 
   const renderActionsTab = () => {
     const live = getLiveContext();
-    const cards = [
+    const modeSpecific = [];
+    if (drawerState.activeMode === 'data_integration') {
+      modeSpecific.push({
+        title: 'AI FDE 生成管道并干跑自修',
+        desc: '围绕暂存 CSV/JSON 生成 Pipeline Builder DAG，自动执行 preview_pipeline 自修（最多 3 轮）并可一键载入画布。',
+        badge: '数据集成',
+        run: async () => {
+          setTab('chat');
+          await runDataIntegrationAutonomousLoop();
+        },
+      });
+    } else if (drawerState.activeMode === 'ontology_editing') {
+      modeSpecific.push({
+        title: '在隔离分支起草并校验本体变更',
+        desc: '在独立 Foundry Branch 上应用并校验 Schema 补丁，绝不直接变更 main，校验通过后展示 Diff 并提交四眼提案。',
+        badge: '本体建模',
+        run: async () => {
+          setTab('chat');
+          if (drawerState.oeInstruction.trim()) {
+            await runOntologyBranchAutonomousLoop();
+          } else {
+            bodyEl?.querySelector('[data-testid="aifde-oe-instruction"]')?.focus();
+          }
+        },
+      });
+    } else if (drawerState.activeMode === 'governance_triage') {
+      modeSpecific.push({
+        title: '检查 Machinery 流程 SLA 与瓶颈',
+        desc: '只读扫描当前本体已注册 Machinery 流程与状态节点，协助排查 SLA 违规。',
+        badge: '治理排查',
+        run: async () => {
+          setTab('chat');
+          await runMachinerySlaTriage();
+        },
+      });
+    } else if (drawerState.activeMode === 'exploration') {
+      modeSpecific.push({
+        title: '生成只读 Ontology SQL 并载入 SQL Studio',
+        desc: '基于当前对象类型生成只读 SQL 查询草案，支持一键载入 SQL Studio 编辑器。',
+        badge: '只读探索',
+        run: async () => {
+          setTab('chat');
+          await runExplorationSqlDraft();
+        },
+      });
+    }
+
+    const coreCards = [
       {
         title: '检查当前对象变更影响',
         desc: `调用 Foundry 只读 analyze_change_impact，分析「${live.objectType ?? state.model?.objectTypes?.[0]?.apiName ?? '当前对象类型'}」的下游接口、函数、管道与 RID 影响面。`,
@@ -1550,6 +3323,8 @@ export function createAiFdeDrawer(ctx) {
         },
       },
     ];
+
+    const cards = [...modeSpecific, ...coreCards];
 
     return element(
       'div',
@@ -1604,10 +3379,12 @@ export function createAiFdeDrawer(ctx) {
     drawerState.open = Boolean(nextOpen);
     syncOpenClass();
     if (drawerState.open) {
+      renderModeBar();
       renderContextBar();
       renderAttachments();
       renderBody();
       refreshStatus();
+      refreshModes();
       if (drawerState.tab === 'proposals') {
         refreshProposals();
       }
@@ -1651,7 +3428,7 @@ export function createAiFdeDrawer(ctx) {
       }
     }
 
-    // 2. Hidden file input for file picker button
+    // 2. Hidden file input
     fileInput = element('input', {
       type: 'file',
       class: 'aifde-file-input',
@@ -1712,7 +3489,10 @@ export function createAiFdeDrawer(ctx) {
             class: 'aifde-icon-btn',
             title: '刷新连接状态',
             'aria-label': '刷新连接状态',
-            onclick: () => refreshStatus(),
+            onclick: () => {
+              refreshStatus();
+              refreshModes();
+            },
           },
           '↻',
         ),
@@ -1729,6 +3509,30 @@ export function createAiFdeDrawer(ctx) {
         ),
       ),
     );
+
+    // 4.5 Palantir-style 4-Mode Switcher Bar directly under header
+    modeScopeEl = element('div', { class: 'aifde-mode-scope' });
+    const modeTabsRow = element(
+      'div',
+      { class: 'aifde-mode-tabs', role: 'tablist', 'aria-label': 'AI FDE 工作模式切换' },
+      ...DEFAULT_AIFDE_MODES.map((m) => {
+        const btn = element(
+          'button',
+          {
+            type: 'button',
+            role: 'tab',
+            class: `aifde-mode-tab${drawerState.activeMode === m.id ? ' active' : ''}`,
+            'data-aifde-mode': m.id,
+            'aria-selected': String(drawerState.activeMode === m.id),
+            onclick: () => setActiveMode(m.id),
+          },
+          m.label,
+        );
+        modeButtons[m.id] = btn;
+        return btn;
+      }),
+    );
+    const modeBar = element('div', { class: 'aifde-mode-bar', 'data-testid': 'aifde-mode-bar' }, modeTabsRow, modeScopeEl);
 
     // 5. Context bar
     contextChipsEl = element('div', { class: 'aifde-context-chips' });
@@ -1788,7 +3592,7 @@ export function createAiFdeDrawer(ctx) {
     composerEl = element('textarea', {
       class: 'aifde-composer-input',
       rows: '2',
-      placeholder: '向 AI FDE 提问、粘贴文档，或将 CSV/JSON/MD 拖入抽屉…',
+      placeholder: getActiveModeMeta().placeholder,
       'aria-label': 'AI FDE 对话输入',
     });
     composerEl.addEventListener('input', () => {
@@ -1889,6 +3693,7 @@ export function createAiFdeDrawer(ctx) {
       },
       resizer,
       header,
+      modeBar,
       contextBar,
       tabsBar,
       attachmentsEl,
@@ -1938,7 +3743,7 @@ export function createAiFdeDrawer(ctx) {
       workspace.append(drawerEl);
     }
 
-    // Global keyboard shortcuts: Cmd+K / Ctrl+K toggles drawer; Esc collapses drawer when no dialog is open
+    // Global keyboard shortcuts
     window.addEventListener('keydown', (e) => {
       if (!state.token) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
@@ -1953,6 +3758,7 @@ export function createAiFdeDrawer(ctx) {
     });
 
     renderHeaderStatus();
+    renderModeBar();
     renderContextBar();
     renderBody();
     syncOpenClass();
@@ -1965,7 +3771,10 @@ export function createAiFdeDrawer(ctx) {
     close: () => setOpen(false),
     toggle,
     isOpen: () => drawerState.open,
+    setMode: setActiveMode,
+    getMode: () => drawerState.activeMode,
     refreshStatus,
+    refreshModes,
     notifyContextChange: () => {
       syncOpenClass();
       if (drawerState.open) {
@@ -1976,12 +3785,14 @@ export function createAiFdeDrawer(ctx) {
     onConnected: () => {
       syncToggleVisual();
       refreshStatus();
+      refreshModes();
       renderContextBar();
     },
     onDisconnected: () => {
       drawerState.open = false;
       drawerState.sessionId = null;
       drawerState.lastEventSeq = -1;
+      drawerState.sessionByMode.clear();
       drawerState.attachments = [];
       drawerState.proposals = [];
       drawerState.selectedProposalId = null;

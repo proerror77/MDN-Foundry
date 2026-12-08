@@ -268,6 +268,37 @@ export function createDraftFromPipeline(pipeline, allPipelines = []) {
   };
 }
 
+export function createDraftFromAiFdeSpec(draftSpec, context = {}) {
+  const firstConn = context.connections?.[0]?.name || 'staged_upload_source';
+  const firstDs = context.dataSources?.[0]?.apiName || '';
+  const rawDef = draftSpec?.definition && typeof draftSpec.definition === 'object'
+    ? structuredClone(draftSpec.definition)
+    : {
+        fullSyncBehavior: draftSpec?.fullSyncBehavior || 'upsert',
+        primaryInput: draftSpec?.primaryInput || draftSpec?.inputs?.[0]?.alias || 'raw',
+        inputs: Array.isArray(draftSpec?.inputs) ? structuredClone(draftSpec.inputs) : [],
+        steps: Array.isArray(draftSpec?.steps) ? structuredClone(draftSpec.steps) : [],
+        expectations: Array.isArray(draftSpec?.expectations) ? structuredClone(draftSpec.expectations) : [],
+      };
+  if (!Array.isArray(rawDef.inputs) || !rawDef.inputs.length) {
+    rawDef.inputs = [{ alias: rawDef.primaryInput || 'raw', connectionName: firstConn }];
+  }
+  if (!rawDef.primaryInput) rawDef.primaryInput = rawDef.inputs[0].alias;
+  if (!Array.isArray(rawDef.steps)) rawDef.steps = [];
+  if (!Array.isArray(rawDef.expectations)) rawDef.expectations = [];
+  if (!rawDef.fullSyncBehavior) rawDef.fullSyncBehavior = 'upsert';
+  return {
+    sourcePipelineId: null,
+    name: String(draftSpec?.name || 'aifde-pipeline-draft').trim() || 'aifde-pipeline-draft',
+    version: String(draftSpec?.version || '1.0.0').trim() || '1.0.0',
+    targetDatasource: String(draftSpec?.targetDatasource || draftSpec?.target || firstDs).trim() || firstDs,
+    dirty: true,
+    aiFdeDraft: true,
+    aiFdeMeta: draftSpec?.aiFdeMeta ?? null,
+    definition: rawDef,
+  };
+}
+
 function cleanPredicate(pred) {
   const op = pred?.op || 'not_null';
   const field = String(pred?.field || '').trim() || 'id';
@@ -865,12 +896,28 @@ export async function renderPipelineBuilder(container, ctx, options = {}) {
   const stagedInputs = new Map();
   const previewInputOverrides = new Map(); // alias -> { mode: 'latest_snapshot' | 'connection' | 'snapshot', snapshotId?: string }
 
-  const initialPipeline = options.initialPipeline
-    ?? (options.createNew ? null : pipelines[0] ?? null);
+  const initialPipeline = options.initialDraft
+    ? null
+    : (options.initialPipeline ?? (options.createNew ? null : pipelines[0] ?? null));
 
-  let draft = initialPipeline
-    ? createDraftFromPipeline(initialPipeline, pipelines)
-    : createEmptyDraft({ connections, dataSources });
+  let draft = options.initialDraft
+    ? createDraftFromAiFdeSpec(options.initialDraft, { connections, dataSources })
+    : initialPipeline
+      ? createDraftFromPipeline(initialPipeline, pipelines)
+      : createEmptyDraft({ connections, dataSources });
+
+  if (options.initialStagedInputs instanceof Map) {
+    for (const [alias, staged] of options.initialStagedInputs.entries()) {
+      if (alias && staged) stagedInputs.set(alias, staged);
+    }
+  } else if (options.initialStagedInputs && typeof options.initialStagedInputs === 'object') {
+    for (const [alias, staged] of Object.entries(options.initialStagedInputs)) {
+      if (alias && staged) stagedInputs.set(alias, staged);
+    }
+  }
+  if (options.initialDraft?.stagedUpload && draft.definition.primaryInput) {
+    stagedInputs.set(draft.definition.primaryInput, options.initialDraft.stagedUpload);
+  }
 
   let selectedNodeId = draft.definition.steps.length
     ? `step:${draft.definition.steps[0].id}`
@@ -879,11 +926,11 @@ export async function renderPipelineBuilder(container, ctx, options = {}) {
       : 'target';
 
   let layoutMode = 'dag';
-  let previewResult = null;
+  let previewResult = options.initialPreviewResult ?? null;
   let previewError = null;
   let previewRunning = false;
   let previewTrayCollapsed = false;
-  let previewTab = 'output'; // 'output' | 'quarantine' | 'expectations'
+  let previewTab = options.initialPreviewResult?.quarantinedRows > 0 ? 'quarantine' : 'output'; // 'output' | 'quarantine' | 'expectations'
   let openMenu = null; // 'step' | 'expectation' | null
   let activeLineage = null; // { property, objectType, edges, inputFields, staticChain, highlightedNodeIds }
   let graphApi = null;
@@ -1461,6 +1508,13 @@ export async function renderPipelineBuilder(container, ctx, options = {}) {
             nameInput,
             element('span', { class: 'pb-meta-sep' }, 'v'),
             verInput,
+            draft.aiFdeDraft &&
+              draft.dirty &&
+              element(
+                'span',
+                { class: 'pb-aifde-draft-pill', 'data-testid': 'pb-aifde-draft-badge' },
+                'AI FDE 草稿',
+              ),
             draft.dirty
               ? renderStatusPill(element, '草稿未保存', 'warning')
               : renderStatusPill(element, '已注册版本', 'success'),
@@ -2822,6 +2876,34 @@ export async function renderPipelineBuilder(container, ctx, options = {}) {
       destroyGraph();
     },
     getDraft: () => draft,
+    loadDraft(draftSpec, nextPreview = null, stagedMap = null) {
+      draft = createDraftFromAiFdeSpec(draftSpec, { connections, dataSources });
+      stagedInputs.clear();
+      if (stagedMap instanceof Map) {
+        for (const [alias, staged] of stagedMap.entries()) {
+          if (alias && staged) stagedInputs.set(alias, staged);
+        }
+      } else if (stagedMap && typeof stagedMap === 'object') {
+        for (const [alias, staged] of Object.entries(stagedMap)) {
+          if (alias && staged) stagedInputs.set(alias, staged);
+        }
+      }
+      if (draftSpec?.stagedUpload && draft.definition.primaryInput) {
+        stagedInputs.set(draft.definition.primaryInput, draftSpec.stagedUpload);
+      }
+      previewResult = nextPreview ?? null;
+      previewError = null;
+      previewTrayCollapsed = false;
+      selectedNodeId = draft.definition.steps.length
+        ? `step:${draft.definition.steps[0].id}`
+        : draft.definition.inputs.length
+          ? `input:${draft.definition.inputs[0].alias}`
+          : 'target';
+      renderTopBar();
+      syncGraph({ fit: true });
+      renderInspector();
+      renderPreviewTray();
+    },
     selectNode(nodeId) {
       selectedNodeId = nodeId;
       graphApi?.setSelection({ nodeId });
