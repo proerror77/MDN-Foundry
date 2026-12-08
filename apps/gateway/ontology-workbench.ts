@@ -7,6 +7,7 @@ import type { Config } from '../../packages/core/config.js';
 import type { VerifyToken } from './auth.js';
 import { z } from 'zod';
 import { implementationDigest } from '../../packages/runtime/implementation.js';
+import { isWorkbenchAiFdeConfigured } from './workbench-aifde-proxy.js';
 
 const scopes = 'openid ontology:read ontology:write tasks:read tasks:write';
 const deviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -17,6 +18,7 @@ export const WORKBENCH_MODULES = [
   'graph-canvas.js',
   'pipelines.js',
   'pipeline-builder.js',
+  'ai-fde-drawer.js',
 ] as const;
 
 type WorkbenchOptions = {
@@ -86,6 +88,7 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       development: config.EIGOS_AUTH_MODE === 'development',
       deviceLogin: Boolean(clientId && issuer),
       scopes,
+      aiFdeConfigured: isWorkbenchAiFdeConfigured(),
     }),
   );
   app.use('/workbench/login', (_req, res, next) => {

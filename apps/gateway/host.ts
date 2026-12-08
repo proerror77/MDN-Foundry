@@ -1,4 +1,5 @@
 import { mountOntologyWorkbench } from './ontology-workbench.js';
+import { mountWorkbenchAiFdeProxy, type WorkbenchAiFdeProxyOptions } from './workbench-aifde-proxy.js';
 import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
@@ -190,6 +191,8 @@ export interface HostAppOptions {
   maxCachedOntologies?: number;
   /** Optional D1/D2 DataConnections & Pipelines runtime options (allowedInputRoots, snapshotStorageRoot, secrets). */
   dataConnections?: DataConnectionOptions;
+  /** Optional governed AI FDE same-origin proxy configuration (defaults to FOUNDRY_AIFDE_* env vars). */
+  aiFde?: WorkbenchAiFdeProxyOptions;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
@@ -256,8 +259,8 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     mcpTiming.set(req, startMcpTiming(res));
     next();
   });
-  // Published domain definitions and Stream Proxy batches can exceed the ordinary task/query body bound.
-  app.use(['/mcp','/ontology/services','/ingest/streams'],express.json({limit:'2mb'}));
+  // Published domain definitions, Stream Proxy batches, and AI FDE drawer context payloads can exceed the ordinary 256kb body bound.
+  app.use(['/mcp','/ontology/services','/ingest/streams','/workbench/aifde'],express.json({limit:'2mb'}));
   const jsonBody = express.json({ limit: '256kb' });
   app.use((req, res, next) => {
     if (req.path.startsWith('/ingest/listeners/') || req.path === '/ontology/pipeline-uploads') return next();
@@ -350,6 +353,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         throw new PermissionDenied('This EIGOS account is suspended or its client authorization was revoked');
     };
   if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
+  mountWorkbenchAiFdeProxy(app, principal, options?.aiFde);
   const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
     ?? configuredDataConnectionOptions({
       FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
