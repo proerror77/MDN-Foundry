@@ -749,6 +749,7 @@ export class Access {
   /** Authorizes type-level metadata reads (schema views, lineage, unbound lookups) with policy context evidence. */
   readMetadata(model: Ontology, type: string) {
     this.read(model, type);
+    this.useModelData(model.objects.get(type)?.classification);
     this.trackSecurity(model, type);
   }
   property(model: Ontology, type: string, property: string): boolean {

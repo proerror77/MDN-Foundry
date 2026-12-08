@@ -98,6 +98,7 @@ export async function scenarioMetadataRead(graph: Objects, ref: ObjectRef): Prom
 
 export async function scenarioMetadataQuery(graph: Objects, input: Query, among?: readonly string[]) {
   graph.access.read(graph.model, scenarioMetadataType);
+  graph.access.rowRule(graph.model, scenarioMetadataType);
   const limit = z
     .number()
     .int()

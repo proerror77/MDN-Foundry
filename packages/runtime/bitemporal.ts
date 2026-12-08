@@ -403,6 +403,7 @@ export async function followLinksAsOf(
   await readObjectAsOf(graph, ref, asOf);
   assertBitemporalTypeAllowed(graph, nav.target, asOf);
   graph.access.read(graph.model, nav.target);
+  graph.access.rowRule(graph.model, nav.target);
   graph.access.definition(graph.model, 'link', nav.link);
   const label = graph.model.links.get(nav.link)?.classification;
   if (!graph.access.canSeeModelData(label)) return [];
@@ -591,7 +592,10 @@ export async function queryObjectsAsOf(
     .concreteTypes(query.type)
     .filter(t => t !== documentChunkType && !processLogTarget(model, t) && (asOf.validAt === undefined || Boolean(model.object(t).bitemporal)));
   if (!types.length) return { items: [] };
-  for (const type of types) access.read(model, type);
+  for (const type of types) {
+    access.read(model, type);
+    access.rowRule(model, type);
+  }
 
   let candidates: ObjectData[];
   if (query.from) {
