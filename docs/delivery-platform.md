@@ -1,17 +1,18 @@
-# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.10.0`）
+# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.17.1`）
 
-本文档记录 MDN Foundry 自 `0.9.0` 与 `0.10.0` 起新增的共享组织图谱、D1 数据集成与管道、D2 跨层变更治理门禁、D4a 参数化 Solution 封装及配套 SDK / 工作台 / 维护留存契约。
+本文档记录 MDN Foundry 自 `0.9.0` 至 `0.17.1` 持续演进的共享组织图谱与多租户 RLS、D1 数据集成与 FDE 自助导入管道、D2 跨层变更治理门禁、D4a 参数化 Solution 封装及 Operate 模式工作台 / 维护留存契约。
 
 ---
 
-## 1. Organizations 与共享对象图谱（`0.9.0`）
+## 1. Organizations 与共享对象图谱（`0.9.0` / `0.17.1` 加固）
 
 - **数据模型**：`organizations`（`id`, `display_name`, `status: active | suspended`）与 `organization_members`（`viewer | editor | admin`），对象与业务表通过 `owner = 'org:<id>'` 共享分区，公共目录使用 `owner = 'shared:public'`。
 - **PostgreSQL 严格 RLS（`packages/runtime/owner-isolation.ts`）**：
-  - 38 张租户数据表启用 `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` + 严格（`AS RESTRICTIVE`）策略 `eigos_owner_isolation`。
+  - 44 张租户数据表（42 张核心租户表含 `object_views`、`object_sets`，外加 `materialized_objects`、`materialized_links`）启用 `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` + 严格（`AS RESTRICTIVE`）策略 `eigos_owner_isolation`（其中 `object_sets` 额外结合 `readers` 实施私有读授权）。
   - 辅助函数 `rls_can_read_scope` / `rls_can_write_scope` 在数据库层校验 `current_setting('eigos.owner')` 及其活跃组织成员角色，阻断跨租户读取与越权写入。
+  - 在线扩展迁移 `ASYNC_ACTOR_OWNER_MIGRATION` 为 `action_effects`、`object_rules`、`workflow_runs` 增加可空 `actor_owner` 列，异步执行器（`effects.ts`、`automation.ts`、`machinery-reviews.ts`、`pipeline-sync.ts`）均在 `db.withOwner(actorOwner, ...)` 内恢复调用方身份与组织上下文。
 - **Gateway 与 SDK 作用域切换**：
-  - 所有 `/ontology/services/:operation` 与 MCP `ontology_*` 工具支持可选参数 `_organization`。
+  - 所有 `/ontology/services/:operation` 与 MCP `ontology_*` 工具支持可选参数 `_organization`；MCP `query_ontology`、`apply_ontology_action`、`evaluate_ontology`、`stream_ontology_function` 同步支持可选 `organization` 参数并在模型解析前切换作用域。
   - `@mdn-foundry/sdk` 提供 `new OntologyClient({ ..., organization })` 与 `client.withOrganization(orgId)`。
   - 工作台 `apps/ontology-workbench/organizations.js` 提供侧边栏作用域切换器与成员管理面板。
 
@@ -27,8 +28,9 @@
 
 ### 2.2 不可变快照与管道执行（`packages/runtime/pipelines.ts`）
 - `InputSnapshots.capture` 将抓取结果内容寻址落盘（SHA-256 摘要，不可变），记录 schema 探测与水位区间（`watermark_from` / `watermark_to`）。
-- `Pipelines` 支持版本化不可变管道定义（`pipeline_definitions`）、变换步骤、实体解析（`EntityResolution`）与数据质量期望（`Data Expectations`）。
+- `Pipelines` 支持版本化不可变管道定义（`pipeline_definitions`）、声明式变换步骤（含 `map_fields` 与受 `AbortSignal.timeout` 保护的 `wasm_row_transform`，默认单步超时 `30s`，可配范围 `10ms`–`300s`）、实体解析（`EntityResolution`）与数据质量期望（`Data Expectations`）。
 - 每条输入行在 `pipeline_row_outcomes` 中可守恒追踪（`emitted` / `merged` / `dropped` / `quarantined`）；失败行进入 `quarantined_rows`，支持按行 JSON 修补后选择性重放（`replay_quarantined_rows`），同时在 `lineage_edges` 写入完整属性与对象血缘。
+- **策略绑定对象的血缘鉴权**：`trace_object_lineage` 通过 `Objects.readStored(ref)` 执行行级 `object_policies` / `markingsProperty` 鉴权（避免无关派生属性触发误报 `403`），并对 `processLogTarget` 与 `hasObjectPolicy` 缺失对象坚持 fail-closed；`trace_property_lineage` 同步校验 `property_security`（`view_property`）与模型数据出口密级。
 
 **全量覆盖。** 管道定义可选 `"fullSyncBehavior": "replace_datasource"`。该管道的完整快照代表当前 owner 下整个目标 datasource 的对象集合。共用一个 datasource 的多个独立供数方应各自使用独立 datasource；同一对象由多个 datasource 提供时，仅撤回本次来源的贡献。省略此配置或使用 `"upsert"` 会保留旧记录，适用于历史管道和追加源。
 
@@ -37,8 +39,19 @@
 HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数，例如 `itemsPath: "items", completeExport: { completePath: "export.complete", totalRowsPath: "export.totalRows" }`。只有 HTTP 200、无分段或下一页响应头、导出标记严格为 `true` 且总行数等于实际记录数时，采集回执才可用于权威覆盖。字段含义由上游数据接口约定，末页标记和单页大小不能作为全集证明。普通 HTTP 列表仍可作为追加更新输入。
 
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
-- `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态。
-- `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(actor)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。可作为可选调度器注入 `apps/worker/worker.ts`。
+- `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态（对 `intervalSeconds > 3600` 的长周期排程同样应用正确指数退避）。
+- `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，支持 `SHARED_PUBLIC_SCOPE`（经 `baseAccess.forSharedCatalog()`），实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(claimed.createdBy, ...)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。在 `apps/worker/worker.ts` 中运行于独立调度通道，避免慢速同步阻塞 `scheduled_actions`。
+
+### 2.4 FDE 自助数据导入向导与安全上传暂存（`0.17.1`）
+- **受 RBAC 保护的上传暂存接口（`POST /ontology/pipeline-uploads` / `DataConnections.stageUpload`）**：
+  - 强制校验 Bearer 身份、`ontology:write` scope、`edit_definition` 权限、组织写作用域及可选目标数据源 `ingest_source` 权限（fail-closed）。
+  - 严格限制单文件字节上限（默认 10 MiB，可通过 `maxUploadBytes` 配置），拒绝 NUL 字节 / 非法 UTF-8 / 控制字符、空表头、重复表头、空数据集与畸形 CSV / JSON / NDJSON，自动剥离 UTF-8 BOM 并拦截文件名与 `upload:` 引用的路径穿越。
+  - 服务端使用随机 UUID 将文件落盘至 `<snapshotStorageRoot>/_uploads/<ownerHash>/<ontologyHash>/`（绝不信任或回显服务端路径，即使 `allowedInputRoots` 包含 `snapshotStorageRoot` 也阻断跨租户访问），并将 `.json` 数组与 `.ndjson` 流规范化为 UTF-8 CSV，复用标准 `file_csv` 连接 → 不可变 `InputSnapshot` → `Pipeline` → `Indexing` → `Lineage` 链路。
+- **样本探测与声明式 `map_fields`**：
+  - `probe_data_connection` 对全部 4 类连接返回最多 10 行 `sampleRows`、推断 Schema 与总行数。
+  - 新增向后兼容的 `map_fields` 变换步骤，支持 `dropUnmapped`、步骤前同步读取（避免字段交换冲突）、`trim`、`unicodeNfc`、`lowercase`、`uppercase`、`defaultValue`、`omitEmpty`、`cast`（`string|number|integer|boolean|json`）、嵌套目标路径及列级血缘；在 `fieldNameSchema`、`validatePipelineDefinition`、`setNestedSourcePath`、`getNestedField` 与 `resolveSourcePath` 中全面拒绝 `__proto__`、`constructor`、`prototype` 路径段，彻底阻断原型链污染。
+  - `preview_pipeline` 扩展支持对 `staged_upload` 或 `connection` 输入进行无副作用草稿预览，无需在最终确认前创建临时数据库记录。
+- **工作台 4 步向导（`apps/ontology-workbench/import-wizard.js`）**：在「数据管道」提供「一键导入数据」4 步向导（上传/选连接并探测 Schema → 选择目标 `DataSource` 并智能自动匹配字段、设置默认值与主键去重 → 实时 `preview_pipeline` 预览产出/去重/隔离行 → 一键注册连接、采集快照、注册版本化管道、运行构建并可选配置周期同步，实时查看索引回执与隔离行入口）及结构化「新建数据连接」弹窗。
 
 ---
 
@@ -111,7 +124,7 @@ node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install 
 2. 每个数据连接的最新快照、运行中构建的输入、含未解决隔离行的构建输入，以及隔离行的来源快照，始终保留；
 3. 采集复用已有载荷时刷新文件修改时间。清理先把文件改为暂存名；修改时间仍在保留期内则恢复。采集发现文件已移走时重新写入；
 4. 删除后在快照记录上写入 `payload_expired_at`。读取这类快照时返回冲突错误，提示重新采集；
-5. 只处理快照根目录内的文件，并删除一天前遗留的 `.tmp` / `.expiring` 临时文件。快照根目录只能由一个安装使用。
+5. 只处理快照根目录内的文件，并删除一天前遗留的 `.tmp` / `.expiring` 临时文件；同时按 `uploadTtlMs`（默认 24 小时）自动清理 `_uploads/` 下未被任何活跃 `data_connections` 引用的孤儿暂存上传文件。快照根目录只能由一个安装使用。
 
 日常维护命令，建议每天运行一次：
 
@@ -119,14 +132,21 @@ node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install 
 node node_modules/@mdn-foundry/engine/apps/engine.js prune-delivery-artifacts [--dry-run] [--days=30] [--payload-days=7] [--owner=OWNER]
 ```
 
-默认构建、行结果和字段血缘保留 30 天，每个对象的最新血缘长期保留；快照载荷保留 7 天。输出中 `artifacts` 为构建清理计数，`payloads` 为载荷清理计数；未配置 `EIGOS_PIPELINE_SNAPSHOT_DIR` 时 `payloads` 为 `null`。命令读取所有 owner 的数据：启用 owner 隔离时，经 `ADMIN_DATABASE_URL` 使用 schema 所有者连接。升级到此版本后，先运行 `upgrade` 或在线升级以添加 `payload_expired_at` 与 `skip_unchanged` 列；所有进程都运行新版本后再启用此命令。可先加 `--dry-run` 查看计数。
+默认构建、行结果和字段血缘保留 30 天，每个对象的最新血缘长期保留；快照载荷保留 7 天；孤儿暂存上传保留 24 小时。输出中 `artifacts` 为构建清理计数，`payloads` 为载荷清理计数（含 `orphanedUploads`）；未配置 `FOUNDRY_PIPELINE_SNAPSHOT_DIR`（兼容 `EIGOS_PIPELINE_SNAPSHOT_DIR`）时 `payloads` 为 `null`。命令读取所有 owner 的数据：启用 owner 隔离时，经 `ADMIN_DATABASE_URL` 使用 schema 所有者连接。升级到此版本后，先运行 `upgrade` 或在线升级以添加最新迁移列（含 `payload_expired_at`、`skip_unchanged` 及 `ASYNC_ACTOR_OWNER_MIGRATION` 的 `actor_owner`）；所有进程都运行新版本后再启用此命令。可先加 `--dry-run` 查看计数。
 
 ### 6.2 输入未变时跳过构建
 
 `configure_pipeline_sync_schedule` 可设置 `skipUnchanged: true`。排程到期时照常采集快照。满足以下条件时不运行构建，只推进下次运行时间，`last_build_id` 仍指向上次构建：上次构建成功，使用当前发布版本和同一管道定义，没有失败或取消的索引事务，且各输入的内容摘要、解析选项、完整性和数据分级都与上次相同。重新配置时省略该字段会保留原设置。此选项默认关闭，因为跳过的全量构建不会再用同一快照覆盖其他写入方在此期间对对象的修改。
 
-## 已安装方案的业务视图
+## 7. Operate 模式工作台与已安装方案的业务视图（`0.17.1`）
 
-在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案。服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。
+工作台采用高精度浅色 **Operate** 模式壳层（`apps/ontology-workbench/`）：
+- 左侧 3 组图标侧边栏将 13 个页面归类为 **业务工作区**（业务应用 / 已发布流程 / 对象探索）、**分析与推演**（SQL Studio / 关系与模拟 / 方案比较 / 函数调用）与 **建模与治理**（数据管道 / 本体建模 / 规则与监测 / 流程运行 / 变更与门禁 / 组织与协作）；
+- 顶部 52px 紧凑状态栏动态显示当前本体/作用域上下文徽标（`#topbar-context`）与实时连接状态；数据管道页顶部展示连接、管道、活跃调度与隔离行 4 卡概览条；共享 `format.js` 统一提供人类可读主标题、等宽对象 ID、语义状态胶囊与 `YYYY-MM-DD HH:mm` 时间格式化。
 
-`SolutionPackage.views` 支持列表、详情、动作表单、审批队列和对象数量指标。可选的 `where` 按属性值筛选，例如待跟进队列可声明 `{"status":"open"}`。同类型列表可打开详情和已声明的 Action；提交成功后显示请求回执并刷新对象。模型定义、客户连接参数和安装凭据不属于业务视图响应。每次读写均通过当前作用域内的 Gateway 对象与 Action 接口重新鉴权。
+在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案（以结构化应用卡片展示方案版本、视图分布与主工作列表入口）；服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。
+
+`SolutionPackage.views`（`apps/ontology-workbench/solution-views.js`）声明式支持列表（`list`）、详情（`detail`）、动作表单（`action_form`）、审批队列（`approval_queue`）与对象数量指标（`metric`）：
+- **顶部 KPI 指标条与工作列表优先落地**：自动并行拉取全部 `metric` 视图并在页面顶部聚合成可点击横向 KPI 网格，点击指标可直接跳转到对应 `list` / `approval_queue` 工作列表；存在工作列表时不会停留在单一指标页。
+- **主从分栏检视器与 `expectedRevision` 自动预填**：宽屏（`>= 1100px`）自动以左右分栏呈现行内筛选工作列表与右侧固定 **对象检视面板**，展示主标题、等宽 ID、实时 `修订 N` 徽标与紧凑两列属性卡片；面向对象 Action 表单在参数 Schema（含 `oneOf` / `anyOf`）声明了 `expectedRevision` 时自动预填当前 `object.revision`（未声明时不注入，完整兼容 `additionalProperties: false`），并全面支持键盘无障碍导航（`tabindex="0"`、Enter/Space、`aria-selected`）。
+- 可选的 `where` 按属性值筛选，例如待跟进队列可声明 `{"status":"open"}`。模型定义、客户连接参数和安装凭据不属于业务视图响应；每次读写均通过当前作用域内的 Gateway 对象与 Action 接口重新鉴权。

@@ -8,10 +8,14 @@
 
 Foundry 的原生回归使用两个安装无关的合成类型比较成员、差集方向、中途超限、分级和部分页回退。EIGOS Nightly 继续用其业务数据分布评估 1、100 和 10,000 个起点的遍历及回退频率。[Object Set 与 Search Around](https://www.palantir.com/docs/foundry/functions/api-object-sets/)
 
-## 内核架构与资源治理
+## 内核架构、Ontology SQL 与资源治理
 
-Rust Query Kernel（`kernel/src/`，按职责拆分为 `types`、`arrow_util`、`pg`、`store`、`funnel`、`checkpoint`、`overlay`、`predicate`、`derived`、`query`、`server`、`tests` 模块，并保留 `eigos-archive`）采用按 owner 分区的 Arrow 内存表结构：
+Rust Query Kernel（`eigos-kernel`，位于 `kernel/src/`，按职责拆分为 `types`、`arrow_util`、`pg`、`store`、`funnel`、`checkpoint`、`overlay`、`predicate`、`derived`、`query`、`sql`、`server`、`tests` 模块，并保留 `eigos-archive`）采用按 owner 分区的 Arrow 内存表结构：
 
 - **租户隔离与增量追赶**：`TypeStore` / `LinkStore` 按 `owner` 分桶，`base()`、`edges()`、`catch_up()` 与压缩仅触达目标 owner，实现零跨租户扫描与干扰隔离；Parquet 检查点升级为按 owner 分组的 `FORMAT = 2`（遇到旧 `FORMAT = 1` 自动回退 PG 全量加载）。
 - **直接列读取与单次物化**：移除 `ArrayWriter` + `serde_json` 双重编解码，直接读取 Arrow `RecordBatch` 列；`Output::Page` / `Output::Query` 单次物化并一遍完成总数、去重类型、FNV-1a 成员摘要与部分排序，`read_stats()` 单次流式扫描。
-- **连接池、内存预算与往返压缩**：内置有界异步 PostgreSQL 连接池（`EIGOS_KERNEL_PG_POOL_MAX`，默认 `8`）支持断线透明重连；支持 `EIGOS_KERNEL_MAX_BYTES` 内存预算保护（`/load` 与恢复超限返回 `507`、`catch_up` 超限压缩后仍超返回 `409 stale`、`overlay` 超限淘汰后仍超返回 `422 fallback`），并在 `/health` 暴露 `owners`、`bytes`、`overlayBytes`、`maxBytes`、`overBudget`、`queries`、`fallbacks`、`stale`、`overlays`、`poolIdle`。TS 侧在 Scenario 路径合并版本检查 SQL，并在 `packages/runtime/kernel/routing.ts` 中通过 `recordOperationEvent('kernel_fallback', ...)` 将内核回退汇聚到 `packages/core/metrics.ts`。
+- **Apache DataFusion 56 Ontology SQL 引擎（`kernel/src/sql.rs` + `packages/runtime/ontology-sql.ts`）**：
+  - 每次 `POST /sql/query` 请求构造隔离的 `SessionContext`，禁用 DDL / DML / `information_schema` 与本地文件系统对象存储，支持行级安全谓词、Scenario 叠层、派生列以及预查询属性/单元格 Marking 脱敏（`CAST(NULL AS <type>)` / `CASE WHEN`），防止隐藏字段经 `WHERE` 或行数侧信道泄露。
+  - **严格租户作用域隔离（`v0.17.1` 加固）**：`SqlSecurityCompiler.registerTypeScopes` 与 `Access.readScopesForType()` 对齐，当 `scope: "owner"` 过滤结果为空时不再回退至 `[actorOwner]`，确保 owner / Organization / shared 作用域零越权泄露。
+  - **并发与双层内存护栏（`v0.17.1` 加固）**：通过进程级 `tokio::sync::Semaphore`（`FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY` / `EIGOS_KERNEL_SQL_MAX_CONCURRENCY`，默认 `8`，上限 `64`）限制在途 SQL 并发，并通过 `LayeredMemoryPool` 同时强制单查询上限（`FOUNDRY_KERNEL_SQL_MAX_BYTES`，默认 `128 MiB`）与进程级共享 SQL 内存上限（`FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES`，默认 `512 MiB`），辅以查询超时（默认 `5s`，范围 `100ms`–`30s`）与硬行数上限（默认 `1,000`，硬上限 `10,000`）。
+- **连接池、内存预算与往返压缩**：内置有界异步 PostgreSQL 连接池（`FOUNDRY_KERNEL_PG_POOL_MAX` / `EIGOS_KERNEL_PG_POOL_MAX`，默认 `8`）支持断线透明重连；支持 `FOUNDRY_KERNEL_MAX_BYTES` / `EIGOS_KERNEL_MAX_BYTES` 内存预算保护（`/load` 与恢复超限返回 `507`、`catch_up` 超限压缩后仍超返回 `409 stale`、`overlay` 超限淘汰后仍超返回 `422 fallback`），并在 `/health` 暴露 `owners`、`bytes`、`overlayBytes`、`maxBytes`、`overBudget`、`queries`、`fallbacks`、`stale`、`overlays`、`poolIdle`。TS 侧在 Scenario 路径合并版本检查 SQL，并在 `packages/runtime/kernel/routing.ts` 中通过 `recordOperationEvent('kernel_fallback', ...)` 将内核回退汇聚到 `packages/core/metrics.ts`。
