@@ -14,9 +14,90 @@ const state = {
   rows: [],
   cursor: undefined,
   session: null,
+  activeType: null,
+  lastError: null,
 };
 let cleanup = () => {};
 let formatModulePromise = null;
+let aiFdeDrawer = null;
+let aiFdeDrawerPromise = null;
+function ensureAiFdeDrawer() {
+  if (aiFdeDrawer) return Promise.resolve(aiFdeDrawer);
+  aiFdeDrawerPromise ??= loadModule(() => import('./ai-fde-drawer.js'))
+    .then(({ createAiFdeDrawer }) => {
+      aiFdeDrawer = createAiFdeDrawer({
+        element,
+        field,
+        button,
+        select,
+        surface,
+        empty,
+        notice,
+        modal,
+        request,
+        service,
+        state,
+        handleAuthExpired,
+        currentType,
+        titleOf,
+        navigate,
+        openImportWizardWithUpload: async (stagedUpload) => {
+          const { openFdeImportWizard } = await loadModule(() => import('./import-wizard.js'));
+          const safeList = async (name) => {
+            try {
+              const res = await service(name);
+              return Array.isArray(res?.items) ? res.items : [];
+            } catch {
+              return [];
+            }
+          };
+          const [connections, pipelines] = await Promise.all([
+            safeList('list_data_connections'),
+            safeList('list_pipelines'),
+          ]);
+          openFdeImportWizard(
+            {
+              element,
+              field,
+              button,
+              surface,
+              table,
+              empty,
+              notice,
+              modal,
+              select,
+              service,
+              state,
+              handleAuthExpired,
+              openObjects: (objectType) => {
+                if (objectType) {
+                  state.group = '';
+                  state.type = objectType;
+                }
+                navigate('objects');
+              },
+            },
+            {
+              connections,
+              pipelines,
+              initialStagedUpload: stagedUpload,
+              onCompleted: () => navigate('pipelines'),
+            },
+          );
+        },
+      });
+      return aiFdeDrawer;
+    })
+    .catch((error) => {
+      aiFdeDrawerPromise = null;
+      if (!error?.staleBuild) console.warn('AI FDE drawer failed to initialize:', error);
+      return null;
+    });
+  return aiFdeDrawerPromise;
+}
+function syncAiFdeContext() {
+  aiFdeDrawer?.notifyContextChange?.();
+}
 function isStaleModuleImportError(error) {
   const message = String(error?.message ?? error ?? '');
   return (
@@ -83,6 +164,7 @@ function updateTopbarContext() {
     ontLabel && element('span', { class: 'context-pill accent', title: state.membership?.release ?? '' }, ontLabel),
     element('span', { class: 'context-pill' }, scopeLabel),
   );
+  syncAiFdeContext();
 }
 
 function updateNavGroupVisibility() {
@@ -109,6 +191,10 @@ function element(tag, attributes = {}, ...children) {
   return node;
 }
 function notice(message, error = false) {
+  if (error && message) {
+    state.lastError = { message: String(message), at: Date.now(), page: state.page };
+    syncAiFdeContext();
+  }
   $('#notice').textContent = message;
   $('#notice').hidden = false;
   $('#notice').style.background = error ? '#853c31' : '#20342e';
@@ -272,19 +358,21 @@ function handleAuthExpired(token) {
   $('#logout').hidden = true;
   $('#definition-status').textContent = '连接后加载已授权的定义';
   updateTopbarContext();
+  aiFdeDrawer?.onDisconnected?.();
   $('#main').replaceChildren(empty('请重新连接账户。'));
 }
 async function request(path, input, options = {}) {
   const token = state.token;
+  const { headers: extraHeaders, ...fetchOptions } = options;
   const response = await fetch(path, {
     method: input === undefined ? 'GET' : 'POST',
+    ...fetchOptions,
     headers: {
       ...(token ? { Authorization: 'Bearer ' + token } : {}),
       ...(input === undefined ? {} : { 'Content-Type': 'application/json' }),
-      ...options.headers,
+      ...extraHeaders,
     },
     body: input === undefined ? undefined : JSON.stringify(input),
-    ...options,
   });
   const body = await response.json().catch(() => ({ error: '服务返回了无法读取的结果' }));
   if (!response.ok) {
@@ -383,6 +471,7 @@ async function connected() {
   $('#logout').hidden = false;
   displayPublication(membership);
   updateTopbarContext();
+  ensureAiFdeDrawer().then((drawer) => drawer?.onConnected?.());
   state.raw = null;
   await render();
   return identity;
@@ -896,6 +985,8 @@ let showObjectGeneration = 0;
 async function showObject(object, target, fmtArg) {
   const generation = ++showObjectGeneration;
   state.selected = object;
+  state.activeType = object?.ref?.type ?? state.activeType;
+  syncAiFdeContext();
   const fmt = fmtArg ?? (await loadFormat());
   if (generation !== showObjectGeneration) return;
   const type = state.model.objectTypes.find((type) => type.apiName === object.ref.type);
@@ -1514,6 +1605,10 @@ async function renderModel() {
     selected.group = group.value;
     selected.index = index;
     const value = draft[group.value]?.[index];
+    if (group.value === 'objectTypes' && value?.apiName) {
+      state.activeType = value.apiName;
+      syncAiFdeContext();
+    }
     editor.replaceChildren();
     if (!value) {
       editor.append(empty('选择或添加一个定义。'));
@@ -3841,6 +3936,7 @@ function navigate(page) {
   document
     .querySelectorAll('[data-page]')
     .forEach((button) => button.classList.toggle('active', button.dataset.page === page));
+  syncAiFdeContext();
   render();
 }
 function startWorkbench(options = {}) {

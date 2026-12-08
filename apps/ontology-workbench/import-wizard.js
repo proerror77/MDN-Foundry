@@ -468,13 +468,14 @@ export function openFdeImportWizard(ctx, hooks = {}) {
   const dataSources = state.model?.dataSources ?? [];
   const objectTypesByName = new Map((state.model?.objectTypes ?? []).map((t) => [t.apiName, t]));
 
+  const initialUpload = hooks.initialStagedUpload ?? null;
   const wizard = {
-    step: 1,
+    step: initialUpload && dataSources.length ? 2 : 1,
     sourceMode: 'upload', // 'upload' | 'connection'
     // Upload state
-    uploadDelimiter: ',',
-    uploadHasHeader: true,
-    stagedUpload: null, // StagedUploadResult
+    uploadDelimiter: initialUpload?.delimiter ?? ',',
+    uploadHasHeader: initialUpload?.hasHeader ?? true,
+    stagedUpload: initialUpload, // StagedUploadResult
     uploadError: null,
     uploading: false,
     // Existing connection state
@@ -1586,6 +1587,9 @@ export function openFdeImportWizard(ctx, hooks = {}) {
     root.replaceChildren(stepper, body);
   };
 
+  if (initialUpload && wizard.step === 2) {
+    ensureMappingsInitialized();
+  }
   renderWizard();
   modal('一键导入数据（FDE 向导）', root, { wide: true });
 }
