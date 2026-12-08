@@ -163,6 +163,87 @@ function distToSegmentSq(px, py, ax, ay, bx, by) {
   return (px - projX) ** 2 + (py - projY) ** 2;
 }
 
+/**
+ * O(1) world-space Spatial Hash Grid for instant hover/click hit-testing
+ * and local neighbor queries on 1,000+ node graphs.
+ */
+export function createSpatialHashGrid(cellSize = 240) {
+  const invCell = 1 / Math.max(16, cellSize);
+  const cells = new Map();
+
+  function cellKey(cx, cy) {
+    // Pack signed integer grid coords into safe integer key (avoids string allocation per lookup).
+    return (cx + 131072) * 262144 + (cy + 131072);
+  }
+
+  return {
+    cellSize,
+    clear() {
+      cells.clear();
+    },
+    insert(item, minX, minY, maxX, maxY) {
+      const cMinX = Math.floor(minX * invCell);
+      const cMaxX = Math.floor(maxX * invCell);
+      const cMinY = Math.floor(minY * invCell);
+      const cMaxY = Math.floor(maxY * invCell);
+      // Cap extreme spanning boxes so a degenerate huge edge doesn't blow up grid memory.
+      const spanX = cMaxX - cMinX;
+      const spanY = cMaxY - cMinY;
+      if (spanX > 64 || spanY > 64) {
+        const midX = Math.floor(((minX + maxX) * 0.5) * invCell);
+        const midY = Math.floor(((minY + maxY) * 0.5) * invCell);
+        const key = cellKey(midX, midY);
+        let bucket = cells.get(key);
+        if (!bucket) {
+          bucket = [];
+          cells.set(key, bucket);
+        }
+        bucket.push(item);
+        return;
+      }
+      for (let cx = cMinX; cx <= cMaxX; cx++) {
+        for (let cy = cMinY; cy <= cMaxY; cy++) {
+          const key = cellKey(cx, cy);
+          let bucket = cells.get(key);
+          if (!bucket) {
+            bucket = [];
+            cells.set(key, bucket);
+          }
+          bucket.push(item);
+        }
+      }
+    },
+    queryPoint(wx, wy) {
+      const cx = Math.floor(wx * invCell);
+      const cy = Math.floor(wy * invCell);
+      return cells.get(cellKey(cx, cy)) ?? null;
+    },
+    queryNeighborhood(wx, wy, radiusCells = 1) {
+      const cx = Math.floor(wx * invCell);
+      const cy = Math.floor(wy * invCell);
+      const out = [];
+      const seen = new Set();
+      for (let dx = -radiusCells; dx <= radiusCells; dx++) {
+        for (let dy = -radiusCells; dy <= radiusCells; dy++) {
+          const bucket = cells.get(cellKey(cx + dx, cy + dy));
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const item = bucket[i];
+            if (!seen.has(item)) {
+              seen.add(item);
+              out.push(item);
+            }
+          }
+        }
+      }
+      return out;
+    },
+    cellCount() {
+      return cells.size;
+    },
+  };
+}
+
 function dom(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -215,7 +296,23 @@ export function createGraphCanvas(container, options = {}) {
     rafId: 0,
     destroyed: false,
     reducedMotion: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false,
+    geomsDirty: true,
+    spatialDirty: true,
+    lastFrameStats: {
+      frameMs: 0,
+      totalNodes: 0,
+      drawnNodes: 0,
+      culledNodes: 0,
+      totalEdges: 0,
+      drawnEdges: 0,
+      culledEdges: 0,
+      lodSimplified: false,
+      spatialCells: 0,
+    },
   };
+
+  const nodeGrid = createSpatialHashGrid(240);
+  const edgeGrid = createSpatialHashGrid(260);
 
   // Build pure HTML wrapper (ZERO SVG anywhere inside viewport!)
   const viewport = dom('div', { class: 'graph-viewport', 'data-graph-engine': 'canvas2d' });
@@ -397,7 +494,7 @@ export function createGraphCanvas(container, options = {}) {
       return String(a.id).localeCompare(String(b.id));
     });
     const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    const spread = Math.max(150, Math.sqrt(count) * 110);
+    const spread = Math.max(150, Math.sqrt(count) * (count > 120 ? 185 : 110));
     ordered.forEach((n, idx) => {
       if (preserveExisting && Number.isFinite(n.x) && Number.isFinite(n.y)) return;
       if (idx === 0) {
@@ -779,49 +876,107 @@ export function createGraphCanvas(container, options = {}) {
     const padY = 32;
 
     // 1. Coulomb repulsion + bounding-box separation
-    for (let i = 0; i < nLen; i++) {
-      const a = nodes[i];
-      for (let j = i + 1; j < nLen; j++) {
-        const b = nodes[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let distSq = dx * dx + dy * dy;
-        if (distSq < 1) {
-          const angle = ((i * 73 + j * 37) % 360) * (Math.PI / 180);
-          dx = Math.cos(angle) * 2;
-          dy = Math.sin(angle) * 2;
-          distSq = 4;
+    // For large graphs (> 120 nodes), accelerate pairwise repulsion using a local spatial hash grid -> O(N).
+    if (nLen > 120) {
+      const physGrid = createSpatialHashGrid(320);
+      for (let i = 0; i < nLen; i++) {
+        const n = nodes[i];
+        physGrid.insert(i, n.x - n.w / 2, n.y - n.h / 2, n.x + n.w / 2, n.y + n.h / 2);
+      }
+      for (let i = 0; i < nLen; i++) {
+        const a = nodes[i];
+        const neighbors = physGrid.queryNeighborhood(a.x, a.y, 1);
+        for (let k = 0; k < neighbors.length; k++) {
+          const j = neighbors[k];
+          if (j <= i) continue;
+          const b = nodes[j];
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let distSq = dx * dx + dy * dy;
+          if (distSq < 1) {
+            const angle = ((i * 73 + j * 37) % 360) * (Math.PI / 180);
+            dx = Math.cos(angle) * 2;
+            dy = Math.sin(angle) * 2;
+            distSq = 4;
+          }
+          if (distSq > 260000) continue;
+          const dist = Math.sqrt(distSq);
+          const f = (repulsion * alpha) / Math.max(distSq, 1200);
+          const fx = (dx / dist) * f;
+          const fy = (dy / dist) * f;
+          if (!a.pinned && a !== state.draggingNode) {
+            a.vx -= fx;
+            a.vy -= fy;
+          }
+          if (!b.pinned && b !== state.draggingNode) {
+            b.vx += fx;
+            b.vy += fy;
+          }
+          const minX = (a.w + b.w) / 2 + padX;
+          const minY = (a.h + b.h) / 2 + padY;
+          const overlapX = minX - Math.abs(dx);
+          const overlapY = minY - Math.abs(dy);
+          if (overlapX > 0 && overlapY > 0) {
+            const pushStrength = 0.42;
+            if (overlapX < overlapY) {
+              const sign = dx >= 0 ? 1 : -1;
+              const shift = overlapX * pushStrength * sign;
+              if (!a.pinned && a !== state.draggingNode) a.x -= shift * 0.5;
+              if (!b.pinned && b !== state.draggingNode) b.x += shift * 0.5;
+            } else {
+              const sign = dy >= 0 ? 1 : -1;
+              const shift = overlapY * pushStrength * sign;
+              if (!a.pinned && a !== state.draggingNode) a.y -= shift * 0.5;
+              if (!b.pinned && b !== state.draggingNode) b.y += shift * 0.5;
+            }
+          }
         }
-        const dist = Math.sqrt(distSq);
-        const f = (repulsion * alpha) / Math.max(distSq, 1200);
-        const fx = (dx / dist) * f;
-        const fy = (dy / dist) * f;
-        if (!a.pinned && a !== state.draggingNode) {
-          a.vx -= fx;
-          a.vy -= fy;
-        }
-        if (!b.pinned && b !== state.draggingNode) {
-          b.vx += fx;
-          b.vy += fy;
-        }
+      }
+    } else {
+      for (let i = 0; i < nLen; i++) {
+        const a = nodes[i];
+        for (let j = i + 1; j < nLen; j++) {
+          const b = nodes[j];
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let distSq = dx * dx + dy * dy;
+          if (distSq < 1) {
+            const angle = ((i * 73 + j * 37) % 360) * (Math.PI / 180);
+            dx = Math.cos(angle) * 2;
+            dy = Math.sin(angle) * 2;
+            distSq = 4;
+          }
+          const dist = Math.sqrt(distSq);
+          const f = (repulsion * alpha) / Math.max(distSq, 1200);
+          const fx = (dx / dist) * f;
+          const fy = (dy / dist) * f;
+          if (!a.pinned && a !== state.draggingNode) {
+            a.vx -= fx;
+            a.vy -= fy;
+          }
+          if (!b.pinned && b !== state.draggingNode) {
+            b.vx += fx;
+            b.vy += fy;
+          }
 
-        // Exact AABB collision push with generous card clearance
-        const minX = (a.w + b.w) / 2 + padX;
-        const minY = (a.h + b.h) / 2 + padY;
-        const overlapX = minX - Math.abs(dx);
-        const overlapY = minY - Math.abs(dy);
-        if (overlapX > 0 && overlapY > 0) {
-          const pushStrength = 0.42;
-          if (overlapX < overlapY) {
-            const sign = dx >= 0 ? 1 : -1;
-            const shift = overlapX * pushStrength * sign;
-            if (!a.pinned && a !== state.draggingNode) a.x -= shift * 0.5;
-            if (!b.pinned && b !== state.draggingNode) b.x += shift * 0.5;
-          } else {
-            const sign = dy >= 0 ? 1 : -1;
-            const shift = overlapY * pushStrength * sign;
-            if (!a.pinned && a !== state.draggingNode) a.y -= shift * 0.5;
-            if (!b.pinned && b !== state.draggingNode) b.y += shift * 0.5;
+          // Exact AABB collision push with generous card clearance
+          const minX = (a.w + b.w) / 2 + padX;
+          const minY = (a.h + b.h) / 2 + padY;
+          const overlapX = minX - Math.abs(dx);
+          const overlapY = minY - Math.abs(dy);
+          if (overlapX > 0 && overlapY > 0) {
+            const pushStrength = 0.42;
+            if (overlapX < overlapY) {
+              const sign = dx >= 0 ? 1 : -1;
+              const shift = overlapX * pushStrength * sign;
+              if (!a.pinned && a !== state.draggingNode) a.x -= shift * 0.5;
+              if (!b.pinned && b !== state.draggingNode) b.x += shift * 0.5;
+            } else {
+              const sign = dy >= 0 ? 1 : -1;
+              const shift = overlapY * pushStrength * sign;
+              if (!a.pinned && a !== state.draggingNode) a.y -= shift * 0.5;
+              if (!b.pinned && b !== state.draggingNode) b.y += shift * 0.5;
+            }
           }
         }
       }
@@ -879,6 +1034,8 @@ export function createGraphCanvas(container, options = {}) {
       if (speed > maxSpeed) maxSpeed = speed;
     }
 
+    state.geomsDirty = true;
+    state.spatialDirty = true;
     state.alpha *= 0.965;
     if (state.alpha < 0.008 && maxSpeed < 0.16 && !state.draggingNode) {
       state.alpha = 0;
@@ -906,6 +1063,8 @@ export function createGraphCanvas(container, options = {}) {
         moving = true;
       }
     }
+    state.geomsDirty = true;
+    state.spatialDirty = true;
     if (!moving) state.layoutTargets = null;
     return moving;
   }
@@ -1173,7 +1332,50 @@ export function createGraphCanvas(container, options = {}) {
         pill: null,
       });
     }
+    for (let i = 0; i < geoms.length; i++) {
+      const g = geoms[i];
+      let minX = Math.min(g.p0.x, g.c.x, g.p2.x);
+      let maxX = Math.max(g.p0.x, g.c.x, g.p2.x);
+      let minY = Math.min(g.p0.y, g.c.y, g.p2.y);
+      let maxY = Math.max(g.p0.y, g.c.y, g.p2.y);
+      if (g.waypoints) {
+        for (let k = 0; k < g.waypoints.length; k++) {
+          const wp = g.waypoints[k];
+          if (wp.x < minX) minX = wp.x;
+          if (wp.x > maxX) maxX = wp.x;
+          if (wp.y < minY) minY = wp.y;
+          if (wp.y > maxY) maxY = wp.y;
+        }
+      }
+      g.aabb = { minX: minX - 16, minY: minY - 16, maxX: maxX + 16, maxY: maxY + 16 };
+    }
     state.edgeGeoms = geoms;
+    state.geomsDirty = false;
+  }
+
+  function rebuildSpatialIndex() {
+    nodeGrid.clear();
+    edgeGrid.clear();
+    for (let i = 0; i < state.nodes.length; i++) {
+      const n = state.nodes[i];
+      n._order = i;
+      const hw = n.w * 0.5;
+      const hh = n.h * 0.5;
+      nodeGrid.insert(n, n.x - hw, n.y - hh, n.x + hw, n.y + hh);
+    }
+    for (let i = 0; i < state.edgeGeoms.length; i++) {
+      const g = state.edgeGeoms[i];
+      const b = g.aabb;
+      if (b) {
+        edgeGrid.insert(g, b.minX, b.minY, b.maxX, b.maxY);
+      }
+    }
+    state.spatialDirty = false;
+  }
+
+  function ensureSpatialReady() {
+    if (state.geomsDirty) computeEdgeGeometries();
+    if (state.spatialDirty) rebuildSpatialIndex();
   }
 
   // --- Rendering ---
@@ -1183,7 +1385,7 @@ export function createGraphCanvas(container, options = {}) {
 
     // Subtle crisp world-space dot grid (Palantir Operate canvas look)
     const zoom = state.cam.zoom;
-    const baseStep = zoom < 0.45 ? 48 : 24;
+    const baseStep = zoom < 0.35 ? 96 : zoom < 0.5 ? 48 : 24;
     const dotAlpha = clamp((zoom - 0.25) * 0.9, 0.18, 0.65);
     const tl = screenToWorld(0, 0);
     const br = screenToWorld(state.width, state.height);
@@ -1225,6 +1427,21 @@ export function createGraphCanvas(container, options = {}) {
     const hiStroke = e.highlightColor || '#0f6258';
     const incidentStroke = e.strokeColor || e.accent || '#187569';
     const baseWidth = Number.isFinite(e.width) ? e.width : e.accent ? 1.65 : 1.35;
+
+    // LOD simplification when zoomed out below 0.35x: skip arrowheads, dashes, and pill labels for non-focused edges
+    if (zoom < 0.35 && !highlighted) {
+      geom.pill = null;
+      ctx.globalAlpha = opacity * 0.72;
+      ctx.beginPath();
+      ctx.moveTo(geom.p0.x, geom.p0.y);
+      ctx.quadraticCurveTo(geom.c.x, geom.c.y, geom.p2.x, geom.p2.y);
+      ctx.strokeStyle = baseStroke;
+      ctx.lineWidth = Math.max(1.2, baseWidth / 0.7);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      return;
+    }
+
     const dashPattern = Array.isArray(e.dash) && e.dash.length ? e.dash : e.dashed ? [6, 4] : null;
 
     ctx.save();
@@ -1322,7 +1539,7 @@ export function createGraphCanvas(container, options = {}) {
     ctx.restore();
   }
 
-  function drawNode(n, focus, zoom) {
+  function drawNode(n, focus, zoom, lodSimplified = false) {
     const opacity = n._opacity ?? 1;
     const isSelected = n.id === state.selectedNodeId;
     const isHovered = n.id === state.hoveredNodeId;
@@ -1330,6 +1547,20 @@ export function createGraphCanvas(container, options = {}) {
     const accent = n.accent || categoryColor(n.category || n.id);
     const x = n.x - n.w / 2;
     const y = n.y - n.h / 2;
+
+    // LOD simplification when zoomed out below 0.35x: skip shadows, clip masks, and dense typography
+    if (lodSimplified && !isSelected && !isHovered && !isSearchMatch) {
+      ctx.globalAlpha = opacity;
+      ctx.fillStyle = n.fill || (n.status === 'deprecated' ? '#f8fafc' : '#ffffff');
+      ctx.fillRect(x, y, n.w, n.h);
+      ctx.fillStyle = accent;
+      ctx.fillRect(x, y, 6, n.h);
+      ctx.strokeStyle = n.borderColor || (n.isRoot ? '#0f6258' : '#cbd5e1');
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(x, y, n.w, n.h);
+      ctx.globalAlpha = 1;
+      return;
+    }
 
     ctx.save();
     ctx.globalAlpha = opacity;
@@ -1481,7 +1712,8 @@ export function createGraphCanvas(container, options = {}) {
 
   function renderFrame() {
     state.rafId = 0;
-    if (state.destroyed) return;
+    if (state.destroyed) return state.lastFrameStats;
+    const frameStart = performance.now();
 
     const physicsActive = state.layout === 'force' && state.alpha > 0 ? stepForcePhysics() : false;
     const layoutActive = stepLayoutTransition();
@@ -1489,22 +1721,42 @@ export function createGraphCanvas(container, options = {}) {
     const focus = getFocusSet();
     const alphaActive = stepSpotlightAlphas(focus);
 
-    computeEdgeGeometries();
+    ensureSpatialReady();
 
     ctx.save();
     ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
     drawBackground();
 
+    const zoom = state.cam.zoom;
+    const lodSimplified = zoom < 0.35;
+    let drawnNodes = 0;
+    let drawnEdges = 0;
+
     if (state.nodes.length > 0) {
+      // Viewport frustum bounds in world coordinates (with generous card/curve margin)
+      const halfW = state.width / (2 * zoom);
+      const halfH = state.height / (2 * zoom);
+      const margin = 120 / Math.max(0.25, zoom);
+      const viewMinX = state.cam.x - halfW - margin;
+      const viewMaxX = state.cam.x + halfW + margin;
+      const viewMinY = state.cam.y - halfH - margin;
+      const viewMaxY = state.cam.y + halfH + margin;
+
       ctx.save();
       ctx.translate(state.width / 2, state.height / 2);
-      ctx.scale(state.cam.zoom, state.cam.zoom);
+      ctx.scale(zoom, zoom);
       ctx.translate(-state.cam.x, -state.cam.y);
 
-      // Draw dim edges first, then highlighted edges on top
+      // Draw viewport-culled dim edges first, then highlighted edges on top
       const dimEdges = [];
       const hiEdges = [];
-      for (const geom of state.edgeGeoms) {
+      for (let i = 0; i < state.edgeGeoms.length; i++) {
+        const geom = state.edgeGeoms[i];
+        const b = geom.aabb;
+        if (b && (b.maxX < viewMinX || b.minX > viewMaxX || b.maxY < viewMinY || b.minY > viewMaxY)) {
+          geom.pill = null;
+          continue;
+        }
         const e = geom.edge;
         const isHi =
           e.id === state.selectedEdgeId ||
@@ -1513,13 +1765,20 @@ export function createGraphCanvas(container, options = {}) {
         if (isHi) hiEdges.push(geom);
         else dimEdges.push(geom);
       }
-      for (const g of dimEdges) drawEdge(g, focus, state.cam.zoom);
-      for (const g of hiEdges) drawEdge(g, focus, state.cam.zoom);
+      drawnEdges = dimEdges.length + hiEdges.length;
+      for (let i = 0; i < dimEdges.length; i++) drawEdge(dimEdges[i], focus, zoom);
+      for (let i = 0; i < hiEdges.length; i++) drawEdge(hiEdges[i], focus, zoom);
 
-      // Draw dim nodes first, then focused/hovered/selected nodes on top
+      // Draw viewport-culled dim nodes first, then focused/hovered/selected nodes on top
       const dimNodes = [];
       const hiNodes = [];
-      for (const n of state.nodes) {
+      for (let i = 0; i < state.nodes.length; i++) {
+        const n = state.nodes[i];
+        const hw = n.w * 0.5;
+        const hh = n.h * 0.5;
+        if (n.x + hw < viewMinX || n.x - hw > viewMaxX || n.y + hh < viewMinY || n.y - hh > viewMaxY) {
+          continue;
+        }
         const isHi =
           n.id === state.selectedNodeId ||
           n.id === state.hoveredNodeId ||
@@ -1527,17 +1786,32 @@ export function createGraphCanvas(container, options = {}) {
         if (isHi) hiNodes.push(n);
         else dimNodes.push(n);
       }
-      for (const n of dimNodes) drawNode(n, focus, state.cam.zoom);
-      for (const n of hiNodes) drawNode(n, focus, state.cam.zoom);
+      drawnNodes = dimNodes.length + hiNodes.length;
+      for (let i = 0; i < dimNodes.length; i++) drawNode(dimNodes[i], focus, zoom, lodSimplified);
+      for (let i = 0; i < hiNodes.length; i++) drawNode(hiNodes[i], focus, zoom, lodSimplified);
 
       ctx.restore();
     }
 
     ctx.restore();
 
+    const frameMs = performance.now() - frameStart;
+    state.lastFrameStats = {
+      frameMs,
+      totalNodes: state.nodes.length,
+      drawnNodes,
+      culledNodes: state.nodes.length - drawnNodes,
+      totalEdges: state.edgeGeoms.length,
+      drawnEdges,
+      culledEdges: state.edgeGeoms.length - drawnEdges,
+      lodSimplified,
+      spatialCells: nodeGrid.cellCount(),
+    };
+
     if (physicsActive || layoutActive || camActive || alphaActive || state.draggingNode) {
       scheduleFrame();
     }
+    return state.lastFrameStats;
   }
 
   function scheduleFrame() {
@@ -1545,8 +1819,9 @@ export function createGraphCanvas(container, options = {}) {
     state.rafId = requestAnimationFrame(renderFrame);
   }
 
-  // --- Hit-testing in world coordinates ---
+  // --- O(1) Spatial Hash Hit-Testing in world coordinates ---
   function hitTestNode(wx, wy) {
+    ensureSpatialReady();
     // Check selected/hovered nodes first (they are drawn on top)
     for (const id of [state.hoveredNodeId, state.selectedNodeId]) {
       if (!id) continue;
@@ -1555,8 +1830,10 @@ export function createGraphCanvas(container, options = {}) {
         return n;
       }
     }
-    for (let i = state.nodes.length - 1; i >= 0; i--) {
-      const n = state.nodes[i];
+    const candidates = nodeGrid.queryPoint(wx, wy);
+    if (!candidates || !candidates.length) return null;
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const n = candidates[i];
       if (wx >= n.x - n.w / 2 && wx <= n.x + n.w / 2 && wy >= n.y - n.h / 2 && wy <= n.y + n.h / 2) {
         return n;
       }
@@ -1565,19 +1842,26 @@ export function createGraphCanvas(container, options = {}) {
   }
 
   function hitTestEdge(wx, wy) {
+    ensureSpatialReady();
+    const candidates = edgeGrid.queryPoint(wx, wy);
+    if (!candidates || !candidates.length) return null;
     const tol = Math.max(7, 9 / state.cam.zoom);
     const tolSq = tol * tol;
     let best = null;
     let bestDistSq = tolSq;
 
-    for (let i = state.edgeGeoms.length - 1; i >= 0; i--) {
-      const g = state.edgeGeoms[i];
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const g = candidates[i];
       // 1. Direct hit on edge label pill if drawn
       if (g.pill) {
         const p = g.pill;
         if (wx >= p.x - 2 && wx <= p.x + p.w + 2 && wy >= p.y - 2 && wy <= p.y + p.h + 2) {
           return g.edge;
         }
+      }
+      const b = g.aabb;
+      if (b && (wx < b.minX - tol || wx > b.maxX + tol || wy < b.minY - tol || wy > b.maxY + tol)) {
+        continue;
       }
       // 2. Sample quadratic Bezier polyline (12 segments -> fast & exact)
       let prev = g.p0;
@@ -1674,6 +1958,8 @@ export function createGraphCanvas(container, options = {}) {
         state.draggingNode.vy = 0;
         state.draggingNode.pinned = true;
         state.layoutTargets = null;
+        state.geomsDirty = true;
+        state.spatialDirty = true;
         if (state.layout === 'force') state.alpha = Math.max(state.alpha, 0.28);
         scheduleFrame();
       }
@@ -1868,17 +2154,21 @@ export function createGraphCanvas(container, options = {}) {
 
   function applyCurrentLayout(preservePositions = false) {
     for (const n of state.nodes) n.pinned = false;
+    state.geomsDirty = true;
+    state.spatialDirty = true;
     if (state.layout === 'force') {
       state.layoutTargets = null;
       seedForcePositions(preservePositions);
       state.alpha = 1;
       // Warm-start physics synchronously so first painted frame is immediately clean & non-overlapping
-      const warmTicks = preservePositions ? 25 : 95;
+      const nLen = state.nodes.length;
+      const warmTicks =
+        nLen > 250 ? 8 : nLen > 120 ? 24 : preservePositions ? 25 : 95;
       for (let i = 0; i < warmTicks; i++) {
         if (!stepForcePhysics()) break;
       }
-      // Leave slight energy for smooth settling polish
-      state.alpha = Math.min(state.alpha, 0.25);
+      // Leave slight energy for smooth settling polish (settle large graphs immediately for 60fps interaction)
+      state.alpha = nLen > 250 ? 0 : Math.min(state.alpha, 0.25);
     } else if (state.layout === 'radial') {
       state.alpha = 0;
       const targets = computeRadialTargets();
@@ -1955,6 +2245,8 @@ export function createGraphCanvas(container, options = {}) {
       if (state.selectedEdgeId && !state.edgeById.has(state.selectedEdgeId)) state.selectedEdgeId = null;
 
       rebuildTopology();
+      state.geomsDirty = true;
+      state.spatialDirty = true;
       emptyOverlay.hidden = state.nodes.length > 0;
       resize();
 
@@ -1963,6 +2255,7 @@ export function createGraphCanvas(container, options = {}) {
         if (hasNewNodes) {
           applyCurrentLayout(preservePositions);
         }
+        ensureSpatialReady();
         if (opts.fit !== false) {
           fitToView(Boolean(opts.animateFit));
         }
@@ -2018,7 +2311,7 @@ export function createGraphCanvas(container, options = {}) {
     focusEdge(edgeId, opts = {}) {
       const edge = state.edgeById.get(edgeId);
       if (!edge) return false;
-      computeEdgeGeometries();
+      ensureSpatialReady();
       const geom = state.edgeGeoms.find((g) => g.edge.id === edgeId);
       if (!geom) return false;
       if (opts.select) {
@@ -2062,7 +2355,41 @@ export function createGraphCanvas(container, options = {}) {
         zoom: state.cam.zoom,
         layout: state.layout,
         settled: state.alpha === 0 && !state.layoutTargets && !state.camTarget,
+        ...state.lastFrameStats,
       };
+    },
+
+    getPerfStats() {
+      return { ...state.lastFrameStats };
+    },
+
+    hitTestWorld(wx, wy) {
+      const node = hitTestNode(wx, wy);
+      const edge = node ? null : hitTestEdge(wx, wy);
+      return { node, edge };
+    },
+
+    renderNow() {
+      return renderFrame();
+    },
+
+    getCamera() {
+      return { x: state.cam.x, y: state.cam.y, zoom: state.cam.zoom };
+    },
+
+    setCamera({ x, y, zoom } = {}) {
+      state.camTarget = null;
+      state.hasUserMovedCamera = true;
+      if (Number.isFinite(x)) state.cam.x = x;
+      if (Number.isFinite(y)) state.cam.y = y;
+      if (Number.isFinite(zoom)) state.cam.zoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+      updateZoomReadout();
+      scheduleFrame();
+    },
+
+    getNodeWorldPosition(nodeId) {
+      const n = state.nodeById.get(nodeId);
+      return n ? { x: n.x, y: n.y, w: n.w, h: n.h } : null;
     },
 
     getNodeScreenRect(nodeId) {
@@ -2075,7 +2402,7 @@ export function createGraphCanvas(container, options = {}) {
     },
 
     getEdgeScreenPoint(edgeId) {
-      computeEdgeGeometries();
+      ensureSpatialReady();
       const g = state.edgeGeoms.find((item) => item.edge.id === edgeId);
       if (!g) return null;
       return worldToScreen(g.mid.x, g.mid.y);

@@ -16,6 +16,8 @@ const deviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
 export const WORKBENCH_MODULES = [
   'core.js',
   'app.js',
+  'perf-cache.js',
+  'command-palette.js',
   'graph-canvas.js',
   'pipelines.js',
   'pipeline-builder.js',
