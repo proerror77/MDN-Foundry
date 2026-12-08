@@ -5070,3 +5070,429 @@ tbody tr.machinery-canvas-row-match td:first-child {
   border: 1px solid var(--accent-border);
   color: var(--accent);
 }
+
+/* ============================================================================
+ * AI FDE P1: Structured Diff Review & Anti-TOCTOU Governed Apply (.aifde-p1-*, .aifde-apply-*)
+ * ============================================================================ */
+
+.aifde-p1-applied-card {
+  border-color: var(--success-border, #86efac);
+  background: linear-gradient(180deg, rgba(240, 253, 244, 0.55) 0%, var(--surface) 44%);
+}
+
+.aifde-p1-badges-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.aifde-p1-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 640;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+}
+
+.aifde-p1-kind-pill.info {
+  background: #eef6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+.aifde-p1-kind-pill.warning {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #b45309;
+}
+
+.aifde-p1-digest-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aifde-p1-digest-pill:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.aifde-p1-receipt-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.aifde-p1-receipt-strip.ok {
+  border-color: var(--success-border, #86efac);
+  background: var(--success-bg, #f0fdf4);
+}
+
+.aifde-p1-receipt-strip.warn {
+  border-color: var(--warning-border, #fed7aa);
+  background: var(--warning-bg, #fff7ed);
+}
+
+.aifde-p1-receipt-headline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.aifde-p1-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+
+.aifde-p1-dot.ok {
+  background: #15803d;
+}
+
+.aifde-p1-dot.warn {
+  background: #d97706;
+}
+
+.aifde-p1-receipt-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.aifde-p1-four-eyes-verified {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--success-border, #86efac);
+  background: rgba(240, 253, 244, 0.7);
+  font-size: 11px;
+}
+
+.aifde-p1-diff-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.aifde-p1-diff-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 0;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 630;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aifde-p1-diff-toggle:hover {
+  background: var(--surface-hover);
+}
+
+.aifde-p1-diff-toggle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.aifde-p1-diff-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.aifde-p1-count {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+}
+
+.aifde-p1-count.add {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.aifde-p1-count.modify {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.aifde-p1-count.remove {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.aifde-p1-diff-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.aifde-p1-diff-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aifde-p1-diff-sec-title {
+  font-size: 10.5px;
+  font-weight: 680;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.aifde-p1-diff-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  font-size: 11px;
+  line-height: 1.38;
+}
+
+.aifde-p1-diff-row.add {
+  border-left: 3px solid #16a34a;
+  background: rgba(240, 253, 244, 0.72);
+}
+
+.aifde-p1-diff-row.modify {
+  border-left: 3px solid #d97706;
+  background: rgba(255, 251, 235, 0.8);
+}
+
+.aifde-p1-diff-row.remove {
+  border-left: 3px solid #dc2626;
+  background: rgba(254, 242, 242, 0.8);
+}
+
+.aifde-p1-diff-op {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.aifde-p1-diff-op.add {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.aifde-p1-diff-op.modify {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.aifde-p1-diff-op.remove {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.aifde-p1-diff-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.aifde-p1-diff-name {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.aifde-p1-diff-detail {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.aifde-apply-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.aifde-apply-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.aifde-apply-trigger-btn {
+  background: #0f766e;
+  border-color: #0d9488;
+  color: #ffffff;
+  font-weight: 630;
+}
+
+.aifde-apply-trigger-btn:hover:not(:disabled) {
+  background: #115e59;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+
+.aifde-apply-trigger-btn:disabled,
+.aifde-apply-trigger-btn.disabled {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.aifde-apply-hint {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.aifde-apply-confirm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #99f6e4;
+  background: #f0fdfa;
+}
+
+.aifde-apply-confirm-title {
+  font-size: 12px;
+  font-weight: 680;
+  color: #115e59;
+}
+
+.aifde-apply-confirm-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.aifde-apply-confirm-row code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.aifde-apply-digest-full {
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #ccfbf1;
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.aifde-apply-error {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text, #991b1b);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.aifde-apply-receipt {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--success-border, #86efac);
+  background: var(--success-bg, #f0fdf4);
+}
+
+.aifde-apply-receipt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aifde-apply-ts {
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.aifde-apply-receipt-line {
+  font-size: 11.5px;
+  font-weight: 620;
+  color: #14532d;
+  word-break: break-word;
+}
+
+.aifde-apply-receipt-audit {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.aifde-apply-receipt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}

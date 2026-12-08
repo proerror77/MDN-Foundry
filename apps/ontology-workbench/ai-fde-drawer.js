@@ -78,13 +78,342 @@ const PROPOSAL_STATUS_META = {
   draft: { label: '草稿', tone: 'neutral' },
   awaiting_human_approval: { label: '待人工审批', tone: 'warning' },
   approved: { label: '已批准', tone: 'success' },
+  applied: { label: '已受控落地', tone: 'success' },
   rejected: { label: '已驳回', tone: 'danger' },
   continued: { label: '已继续执行', tone: 'info' },
   completed: { label: '已完成', tone: 'success' },
   cancelled: { label: '已取消', tone: 'neutral' },
   blocked: { label: '门禁阻塞', tone: 'danger' },
+  gate_blocked: { label: '门禁阻塞', tone: 'danger' },
   failed: { label: '执行失败', tone: 'danger' },
+  execution_failed: { label: '落地失败', tone: 'danger' },
 };
+
+const ARTIFACT_KIND_META = {
+  pipeline_draft: { label: '管道草案', tone: 'info', targetOp: 'register_pipeline', applyable: true },
+  ontology_branch: { label: '本体分支', tone: 'warning', targetOp: 'merge_branch', applyable: true },
+  read_only_analysis: { label: '只读分析', tone: 'neutral', targetOp: null, applyable: false },
+};
+
+export function formatArtifactKind(kind) {
+  if (!kind) return null;
+  return ARTIFACT_KIND_META[kind] ?? { label: String(kind), tone: 'neutral', targetOp: null, applyable: false };
+}
+
+/**
+ * Deterministic canonical JSON serialization with sorted object keys
+ * (mirrors backend canonicalizeArtifactJson for Anti-TOCTOU SHA-256 verification).
+ */
+export function canonicalizeArtifactJson(value) {
+  const normalize = (item) => {
+    if (Array.isArray(item)) return item.map(normalize);
+    if (item && typeof item === 'object') {
+      const sorted = {};
+      for (const key of Object.keys(item).sort()) {
+        if (item[key] !== undefined) {
+          sorted[key] = normalize(item[key]);
+        }
+      }
+      return sorted;
+    }
+    return item;
+  };
+  return JSON.stringify(normalize(value));
+}
+
+export async function computeArtifactDigestHex(artifact) {
+  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) return null;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  const bytes = new TextEncoder().encode(canonicalizeArtifactJson(artifact));
+  const hashBuf = await subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hashBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function formatShortDigest(digest) {
+  const raw = String(digest ?? '').trim();
+  if (!raw) return '—';
+  if (raw.length <= 16) return raw;
+  return `${raw.slice(0, 8)}…${raw.slice(-6)}`;
+}
+
+function summarizePipelineStepDetail(step) {
+  if (!step || typeof step !== 'object') return '';
+  if (step.kind === 'map_fields' && Array.isArray(step.mappings)) {
+    const fields = step.mappings.map((m) => m.targetField).filter(Boolean);
+    return `映射 ${fields.length} 字段${fields.length ? ` (${fields.slice(0, 4).join(', ')}${fields.length > 4 ? '…' : ''})` : ''}`;
+  }
+  if (step.kind === 'normalize' && Array.isArray(step.rules)) {
+    const fields = step.rules.map((r) => r.field).filter(Boolean);
+    return `标准化 ${fields.join(', ')}`;
+  }
+  if (step.kind === 'deduplicate' && Array.isArray(step.keys)) {
+    return `按 [${step.keys.join(', ')}] 去重 (${step.onDuplicate ?? 'keep_first'})`;
+  }
+  if (step.kind === 'filter') {
+    return step.predicate?.field ? `过滤字段 ${step.predicate.field}` : '条件过滤';
+  }
+  if (step.kind === 'derive') {
+    return step.targetField ? `派生字段 ${step.targetField}` : '字段派生';
+  }
+  return step.description || '';
+}
+
+function normalizeDiffOp(rawOp) {
+  const op = String(rawOp ?? '').toLowerCase();
+  if (op === 'remove' || op === 'removed' || op === 'delete' || op === 'deleted' || op === '-') return 'remove';
+  if (op === 'modify' || op === 'modified' || op === 'update' || op === 'updated' || op === 'change' || op === '~') return 'modify';
+  return 'add';
+}
+
+/**
+ * Build a deterministic, structured, color-coded diff model for a proposal card
+ * covering pipeline_draft (inputs, steps, expectations, target) and
+ * ontology_branch (objectTypes, properties, linkTypes, actions).
+ */
+export function buildStructuredProposalDiff(proposal) {
+  if (!proposal || typeof proposal !== 'object') return null;
+  const artifact = proposal.artifact && typeof proposal.artifact === 'object' ? proposal.artifact : null;
+  const diffSummary = proposal.diff_summary && typeof proposal.diff_summary === 'object' ? proposal.diff_summary : null;
+  const kind = artifact?.kind ?? diffSummary?.kind ?? null;
+  if (!artifact && !diffSummary) return null;
+
+  const sections = [];
+  const counts = { add: 0, modify: 0, remove: 0 };
+  const pushSection = (title, rows) => {
+    if (!rows.length) return;
+    for (const row of rows) {
+      if (row.op === 'add') counts.add += 1;
+      else if (row.op === 'modify') counts.modify += 1;
+      else if (row.op === 'remove') counts.remove += 1;
+    }
+    sections.push({ title, rows });
+  };
+
+  if (kind === 'pipeline_draft') {
+    const spec = artifact?.spec && typeof artifact.spec === 'object' ? artifact.spec : artifact ?? {};
+    const def = spec.definition && typeof spec.definition === 'object' ? spec.definition : {};
+    const name = spec.name ?? diffSummary?.name ?? 'pipeline';
+    const version = spec.version ?? diffSummary?.version ?? '1.0.0';
+    const targetDatasource = spec.targetDatasource ?? spec.target_datasource ?? diffSummary?.target_datasource ?? '—';
+
+    const targetRows = [
+      {
+        op: 'add',
+        tag: '注册管道',
+        name: `${name}@${version}`,
+        detail: `目标数据源 → ${targetDatasource}`,
+      },
+    ];
+    for (const inp of Array.isArray(def.inputs) ? def.inputs : []) {
+      targetRows.push({
+        op: 'add',
+        tag: '输入源',
+        name: String(inp.alias ?? 'raw'),
+        detail: `连接 ${inp.connectionName ?? '—'}`,
+      });
+    }
+    pushSection('管道目标与输入', targetRows);
+
+    const modifiedStepIds = new Set(Array.isArray(diffSummary?.modified_steps) ? diffSummary.modified_steps : []);
+    const stepRows = [];
+    for (const step of Array.isArray(def.steps) ? def.steps : []) {
+      stepRows.push({
+        op: modifiedStepIds.has(step.id) ? 'modify' : 'add',
+        tag: String(step.kind ?? 'step'),
+        name: String(step.id ?? step.kind ?? 'step'),
+        detail: summarizePipelineStepDetail(step),
+      });
+    }
+    for (const removedId of Array.isArray(diffSummary?.removed_steps) ? diffSummary.removed_steps : []) {
+      stepRows.push({
+        op: 'remove',
+        tag: '移除步骤',
+        name: String(removedId),
+        detail: '从管道 DAG 移除',
+      });
+    }
+    pushSection(`变换步骤 (${stepRows.length})`, stepRows);
+
+    const expRows = [];
+    for (const exp of Array.isArray(def.expectations) ? def.expectations : []) {
+      expRows.push({
+        op: 'add',
+        tag: String(exp.kind ?? 'expectation'),
+        name: String(exp.name ?? exp.field ?? 'check'),
+        detail: `字段 ${exp.field ?? '—'} · 失败动作 ${exp.onFailure ?? 'quarantine_row'}`,
+      });
+    }
+    for (const removedExp of Array.isArray(diffSummary?.removed_expectations) ? diffSummary.removed_expectations : []) {
+      expRows.push({
+        op: 'remove',
+        tag: '移除门禁',
+        name: String(removedExp),
+        detail: '已移除的质量门禁',
+      });
+    }
+    pushSection(`数据质量门禁 (${expRows.length})`, expRows);
+
+    if (Array.isArray(diffSummary?.changes) && diffSummary.changes.length) {
+      const changeRows = diffSummary.changes.map((c) => ({
+        op: normalizeDiffOp(c.op ?? c.action),
+        tag: String(c.kind ?? c.section ?? '变更'),
+        name: String(c.name ?? c.path ?? ''),
+        detail: String(c.detail ?? c.description ?? ''),
+      }));
+      pushSection('附加差异项', changeRows);
+    }
+  } else if (kind === 'ontology_branch' || diffSummary?.entries || diffSummary?.added_object_types || diffSummary?.objectTypes) {
+    const objectRows = [];
+    const linkRows = [];
+    const actionRows = [];
+    const seen = new Set();
+    const pushUnique = (targetList, row) => {
+      const key = `${row.op}|${row.tag}|${row.name}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targetList.push(row);
+    };
+
+    const routeEntry = (entry) => {
+      const op = normalizeDiffOp(entry.op ?? entry.action);
+      const rawKind = String(entry.kind ?? 'objectType');
+      const name = String(entry.name ?? entry.apiName ?? '');
+      const detail = String(entry.detail ?? entry.description ?? '');
+      if (/link/i.test(rawKind)) {
+        pushUnique(linkRows, { op, tag: '关系类型', name, detail });
+      } else if (/action/i.test(rawKind)) {
+        pushUnique(actionRows, { op, tag: '操作', name, detail });
+      } else if (/prop/i.test(rawKind)) {
+        pushUnique(objectRows, { op, tag: '属性', name, detail });
+      } else {
+        pushUnique(objectRows, { op, tag: '对象类型', name, detail });
+      }
+    };
+
+    if (Array.isArray(diffSummary?.entries)) {
+      for (const entry of diffSummary.entries) routeEntry(entry);
+    }
+    for (const name of Array.isArray(diffSummary?.added_object_types) ? diffSummary.added_object_types : []) {
+      pushUnique(objectRows, { op: 'add', tag: '对象类型', name: String(name), detail: '新增对象类型定义' });
+    }
+    for (const name of Array.isArray(diffSummary?.updated_object_types) ? diffSummary.updated_object_types : []) {
+      const typeName = String(name);
+      const hasDetailAlready = objectRows.some(
+        (r) => r.name === typeName || r.name.startsWith(`${typeName}.`),
+      );
+      if (!hasDetailAlready) {
+        pushUnique(objectRows, { op: 'modify', tag: '对象类型', name: typeName, detail: '更新属性或元数据' });
+      }
+    }
+    for (const name of Array.isArray(diffSummary?.removed_object_types) ? diffSummary.removed_object_types : []) {
+      pushUnique(objectRows, { op: 'remove', tag: '对象类型', name: String(name), detail: '删除对象类型' });
+    }
+    for (const name of Array.isArray(diffSummary?.added_link_types) ? diffSummary.added_link_types : []) {
+      pushUnique(linkRows, { op: 'add', tag: '关系类型', name: String(name), detail: '新增本体关系' });
+    }
+    for (const name of Array.isArray(diffSummary?.updated_link_types) ? diffSummary.updated_link_types : []) {
+      pushUnique(linkRows, { op: 'modify', tag: '关系类型', name: String(name), detail: '更新关系配置' });
+    }
+    for (const name of Array.isArray(diffSummary?.removed_link_types) ? diffSummary.removed_link_types : []) {
+      pushUnique(linkRows, { op: 'remove', tag: '关系类型', name: String(name), detail: '删除关系类型' });
+    }
+    for (const name of Array.isArray(diffSummary?.added_action_types) ? diffSummary.added_action_types : []) {
+      pushUnique(actionRows, { op: 'add', tag: '操作', name: String(name), detail: '新增受控操作' });
+    }
+    for (const name of Array.isArray(diffSummary?.removed_action_types) ? diffSummary.removed_action_types : []) {
+      pushUnique(actionRows, { op: 'remove', tag: '操作', name: String(name), detail: '删除操作定义' });
+    }
+
+    // Support structured objectTypes / properties / linkTypes / actions lists if supplied directly
+    for (const ot of Array.isArray(diffSummary?.objectTypes) ? diffSummary.objectTypes : []) {
+      routeEntry(typeof ot === 'string' ? { op: 'add', kind: 'objectType', name: ot } : { kind: 'objectType', ...ot });
+    }
+    for (const pr of Array.isArray(diffSummary?.properties) ? diffSummary.properties : []) {
+      routeEntry(typeof pr === 'string' ? { op: 'add', kind: 'property', name: pr } : { kind: 'property', ...pr });
+    }
+    for (const lt of Array.isArray(diffSummary?.linkTypes) ? diffSummary.linkTypes : []) {
+      routeEntry(typeof lt === 'string' ? { op: 'add', kind: 'linkType', name: lt } : { kind: 'linkType', ...lt });
+    }
+    for (const act of Array.isArray(diffSummary?.actions) ? diffSummary.actions : []) {
+      routeEntry(typeof act === 'string' ? { op: 'add', kind: 'action', name: act } : { kind: 'action', ...act });
+    }
+
+    pushSection(`对象类型与属性 (${objectRows.length})`, objectRows);
+    pushSection(`关系类型 (${linkRows.length})`, linkRows);
+    pushSection(`受控操作 (${actionRows.length})`, actionRows);
+  } else if (diffSummary && typeof diffSummary === 'object') {
+    const genericRows = [];
+    for (const [k, v] of Object.entries(diffSummary)) {
+      if (k === 'summary' || k === 'kind') continue;
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        genericRows.push({ op: 'modify', tag: k, name: String(v), detail: '' });
+      }
+    }
+    pushSection('变更概要', genericRows);
+  }
+
+  return {
+    kind,
+    summary: diffSummary?.summary || proposal.generated_changes?.summary || '',
+    counts,
+    sections,
+  };
+}
+
+export function formatVerificationReceiptSummary(proposal) {
+  const rec = proposal?.verification_receipt;
+  if (!rec || typeof rec !== 'object') return null;
+  const kind = proposal?.artifact?.kind ?? proposal?.diff_summary?.kind ?? null;
+  const verified = rec.verified === true;
+  const iterations = Number(rec.iterations ?? 1);
+  const pills = [];
+
+  if (kind === 'pipeline_draft') {
+    const quarantined = Number(rec.quarantined_rows ?? 0);
+    const emitted = rec.emitted_rows;
+    const inputRows = rec.input_rows;
+    const expPassed = rec.expectations_passed;
+    const expTotal = rec.expectations_total;
+    if (inputRows !== undefined) pills.push({ text: `输入 ${inputRows} 行`, tone: 'neutral' });
+    if (emitted !== undefined) pills.push({ text: `输出 ${emitted} 行`, tone: 'ok' });
+    if (expTotal !== undefined) pills.push({ text: `门禁 ${expPassed ?? 0}/${expTotal}`, tone: expPassed === expTotal ? 'ok' : 'warn' });
+    pills.push({ text: `隔离 ${quarantined} 行`, tone: quarantined === 0 ? 'ok' : 'warn' });
+    return {
+      verified,
+      tone: verified ? 'ok' : 'warn',
+      headline: verified
+        ? `干跑校验通过 · ${iterations} 轮自修 · ${quarantined} 隔离`
+        : `干跑校验未通过 · ${iterations} 轮 · ${quarantined} 隔离`,
+      pills,
+    };
+  }
+
+  if (kind === 'ontology_branch') {
+    const candidate = rec.candidate_release ?? rec.candidate_digest ?? proposal?.artifact?.candidate_digest ?? proposal?.artifact?.candidate_release;
+    const branchName = proposal?.artifact?.branch_name;
+    const rev = rec.revision ?? proposal?.artifact?.revision;
+    if (branchName) pills.push({ text: `分支 ${branchName}`, tone: 'neutral' });
+    if (rev !== undefined) pills.push({ text: `r${rev}`, tone: 'neutral' });
+    if (candidate) pills.push({ text: `候选 ${formatShortDigest(candidate)}`, tone: 'ok' });
+    if (rec.main_untouched !== false) pills.push({ text: '主干未修改', tone: 'ok' });
+    return {
+      verified,
+      tone: verified ? 'ok' : 'warn',
+      headline: verified
+        ? `隔离分支校验通过 · ${iterations} 轮自修${candidate ? ` · 候选 ${formatShortDigest(candidate)}` : ''}`
+        : `隔离分支校验未通过 · ${iterations} 轮`,
+      pills,
+    };
+  }
+
+  return {
+    verified,
+    tone: verified ? 'ok' : 'warn',
+    headline: verified ? `校验通过 · ${iterations} 轮` : `校验未通过 · ${iterations} 轮`,
+    pills,
+  };
+}
 
 export function fileExtension(filename) {
   const name = String(filename ?? '').trim().toLowerCase();
@@ -796,6 +1125,13 @@ export function createAiFdeDrawer(ctx) {
     reviewerTokenByProposal: new Map(),
     reviewCommentByProposal: new Map(),
     actionBusyId: null,
+    // P1 Structured Diff Review & Governed Apply state
+    diffCollapsedByProposal: new Map(),
+    applyConfirmProposalId: null,
+    applyNoteByProposal: new Map(),
+    applyErrorByProposal: new Map(),
+    appliedReceiptsByProposal: new Map(),
+    artifactDigestByProposal: new Map(),
   };
 
   let mounted = false;
@@ -1379,6 +1715,18 @@ export function createAiFdeDrawer(ctx) {
         : '';
       const list = await request(`/workbench/aifde/proposals${qs}`);
       drawerState.proposals = Array.isArray(list) ? list : Array.isArray(list?.items) ? list.items : [];
+      // Pre-warm canonical artifact digests for proposals that omit upstream artifact_digest
+      for (const item of drawerState.proposals) {
+        const pid = item?.id ?? item?.proposal_id;
+        if (pid && item.artifact && typeof item.artifact === 'object' && !item.artifact_digest && !drawerState.artifactDigestByProposal.has(pid)) {
+          void computeArtifactDigestHex(item.artifact).then((hex) => {
+            if (hex) {
+              drawerState.artifactDigestByProposal.set(pid, hex);
+              if (drawerState.open && drawerState.tab === 'proposals') renderBody();
+            }
+          });
+        }
+      }
     } catch (error) {
       drawerState.proposalsError = error.message || '读取 FDE 提案失败';
     } finally {
@@ -1437,6 +1785,112 @@ export function createAiFdeDrawer(ctx) {
       await refreshProposals();
     } catch (error) {
       notice(error.message || `提案操作失败（${action}）`, true);
+    } finally {
+      drawerState.actionBusyId = null;
+      renderBody();
+    }
+  };
+
+  const refreshFoundryAfterGovernedApply = async (artifactKind) => {
+    try {
+      if (artifactKind === 'ontology_branch') {
+        const membership = await service('workbench_access', { _organization: undefined });
+        state.membership = membership;
+        const statusEl = document.querySelector('#definition-status');
+        if (statusEl && membership) {
+          statusEl.textContent = `${membership.ontology} · 版本 ${membership.version}`;
+          statusEl.title = membership.release ?? '';
+          statusEl.dataset.release = membership.release ?? '';
+        }
+        state.model = await request('/ontology?ontology=' + encodeURIComponent(state.ontology));
+        state.raw = null;
+        await navigate(state.page);
+      } else if (artifactKind === 'pipeline_draft') {
+        if (state.page === 'pipelines') {
+          await navigate('pipelines');
+        }
+      }
+    } catch {
+      // Best-effort live UI refresh; the governed apply already succeeded on Foundry.
+    }
+  };
+
+  const executeGovernedApply = async (proposal) => {
+    const pid = proposal?.id ?? proposal?.proposal_id;
+    if (!pid || drawerState.actionBusyId !== null) return;
+    let expectedDigest =
+      typeof proposal.artifact_digest === 'string' && proposal.artifact_digest.trim()
+        ? proposal.artifact_digest.trim().toLowerCase()
+        : drawerState.artifactDigestByProposal.get(pid);
+    if (!expectedDigest && proposal.artifact && typeof proposal.artifact === 'object') {
+      expectedDigest = await computeArtifactDigestHex(proposal.artifact);
+    }
+    if (!expectedDigest) {
+      drawerState.applyErrorByProposal.set(pid, {
+        code: 'artifact_digest_missing',
+        error: '缺少合法的 SHA-256 产物摘要，无法执行防篡改受控落地。',
+      });
+      renderBody();
+      return;
+    }
+
+    const expectedBaseReleaseDigest =
+      proposal.artifact?.base_release_digest ??
+      proposal.artifact?.base_release ??
+      proposal.base_release_digest ??
+      proposal.ontology_release ??
+      undefined;
+    const note = (drawerState.applyNoteByProposal.get(pid) ?? '').trim();
+
+    drawerState.applyErrorByProposal.delete(pid);
+    drawerState.actionBusyId = `${pid}:apply`;
+    renderBody();
+    try {
+      const token = state.token;
+      const response = await fetch(`/workbench/aifde/proposals/${encodeURIComponent(pid)}/apply`, {
+        method: 'POST',
+        headers: {
+          ...(token ? { Authorization: 'Bearer ' + token } : {}),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          expectedArtifactDigest: expectedDigest,
+          ...(typeof expectedBaseReleaseDigest === 'string' && /^[0-9a-f]{64}$/i.test(expectedBaseReleaseDigest)
+            ? { expectedBaseReleaseDigest: expectedBaseReleaseDigest.toLowerCase() }
+            : {}),
+          ...(note ? { note } : {}),
+        }),
+      });
+      const body = await response.json().catch(() => ({ error: '受控落地响应解析失败' }));
+      if (response.status === 401) {
+        handleAuthExpired(token);
+      }
+      if (!response.ok || body?.ok === false) {
+        const errCode = body?.code || `http_${response.status}`;
+        const errMsg = body?.error || `受控落地被安全门禁拦截（HTTP ${response.status}）`;
+        drawerState.applyErrorByProposal.set(pid, {
+          code: errCode,
+          status: response.status,
+          error: errMsg,
+        });
+        notice(errMsg, true);
+        return;
+      }
+
+      drawerState.applyConfirmProposalId = null;
+      drawerState.appliedReceiptsByProposal.set(pid, body);
+      const artifactKind = body?.artifactKind ?? proposal.artifact?.kind;
+      const successDesc =
+        artifactKind === 'pipeline_draft'
+          ? `管道 ${body?.result?.name ?? ''}@${body?.result?.version ?? ''} 已受控注册到 Foundry`
+          : `本体分支已受控合并并激活发布 ${formatShortDigest(body?.result?.release_digest ?? body?.result?.releaseDigest)}`;
+      notice(`受控落地完成：${successDesc}。`);
+      await refreshFoundryAfterGovernedApply(artifactKind);
+      await refreshProposals();
+    } catch (error) {
+      const errMsg = error?.message || '受控落地请求失败';
+      drawerState.applyErrorByProposal.set(pid, { code: 'network_error', error: errMsg });
+      notice(errMsg, true);
     } finally {
       drawerState.actionBusyId = null;
       renderBody();
@@ -1900,10 +2354,18 @@ export function createAiFdeDrawer(ctx) {
 
     const artifact = {
       kind: 'pipeline_draft',
+      ontology: state.ontology ?? undefined,
+      ...(state.membership?.release ? { base_release_digest: state.membership.release } : {}),
       name: loop.draft.name,
       version: loop.draft.version,
       target_datasource: loop.draft.targetDatasource,
       definition: loop.draft.definition,
+      spec: {
+        name: loop.draft.name,
+        version: loop.draft.version,
+        targetDatasource: loop.draft.targetDatasource,
+        definition: loop.draft.definition,
+      },
       staged_upload: loop.attachment
         ? {
             filename: loop.attachment.filename,
@@ -2175,7 +2637,9 @@ export function createAiFdeDrawer(ctx) {
       branch_name: loop.branch.name,
       revision: loop.branch.revision,
       base_release: loop.branch.base_release,
+      base_release_digest: loop.branch.base_release,
       candidate_release: loop.branch.candidate,
+      candidate_digest: loop.branch.candidate,
       state: loop.branch.state,
     };
     const verificationReceipt = {
@@ -2990,6 +3454,7 @@ export function createAiFdeDrawer(ctx) {
         ['', '全部状态'],
         ['awaiting_human_approval', '待人工审批'],
         ['approved', '已批准'],
+        ['applied', '已受控落地'],
         ['rejected', '已驳回'],
         ['continued', '已继续执行'],
         ['cancelled', '已取消'],
@@ -3077,7 +3542,17 @@ export function createAiFdeDrawer(ctx) {
     } else {
       for (const p of drawerState.proposals) {
         const pid = p.id ?? p.proposal_id;
-        const st = formatProposalStatus(p.status);
+        const localReceipt = drawerState.appliedReceiptsByProposal.get(pid) ?? null;
+        const upstreamReceipt = p.apply_receipt && typeof p.apply_receipt === 'object' ? p.apply_receipt : null;
+        const appliedReceipt =
+          upstreamReceipt?.outcome === 'applied'
+            ? upstreamReceipt
+            : localReceipt?.outcome === 'applied'
+              ? localReceipt.receipt ?? localReceipt
+              : null;
+        const isAlreadyApplied = Boolean(appliedReceipt) || p.status === 'applied' || p.status === 'completed';
+        const effectiveStatus = isAlreadyApplied && p.status === 'approved' ? 'applied' : p.status;
+        const st = formatProposalStatus(effectiveStatus);
         const targets = extractMatchedTargets(p);
         const blockers = Array.isArray(p.blocking_reasons) ? p.blocking_reasons : [];
         const canApprove = p.viewer_can_approve === true;
@@ -3086,8 +3561,42 @@ export function createAiFdeDrawer(ctx) {
         const commentVal = drawerState.reviewCommentByProposal.get(pid) ?? '';
         const isSelected = drawerState.selectedProposalId === pid;
         const detail = isSelected ? drawerState.selectedProposalDetail : null;
-        const modeLabel = p.mode ? MODE_BY_ID.get(p.mode)?.label ?? p.mode : null;
+        const modeMeta = p.mode ? MODE_BY_ID.get(p.mode) : null;
+        const modeLabel = modeMeta?.label ?? (p.mode || null);
         const artifactKind = p.artifact?.kind ?? null;
+        const artifactKindMeta = formatArtifactKind(artifactKind);
+        const isApplyable = Boolean(artifactKindMeta?.applyable);
+        const fullDigest =
+          (typeof p.artifact_digest === 'string' && p.artifact_digest.trim()) ||
+          drawerState.artifactDigestByProposal.get(pid) ||
+          null;
+        const baseReleaseDigest =
+          p.artifact?.base_release_digest ??
+          p.artifact?.base_release ??
+          p.base_release_digest ??
+          p.ontology_release ??
+          null;
+        const structuredDiff = buildStructuredProposalDiff(p);
+        const receiptSummary = formatVerificationReceiptSummary(p);
+        const defaultExpanded = isSelected || p.status === 'approved' || isAlreadyApplied || drawerState.proposals.length <= 2;
+        const isDiffCollapsed = drawerState.diffCollapsedByProposal.has(pid)
+          ? drawerState.diffCollapsedByProposal.get(pid)
+          : !defaultExpanded;
+        const applyError = drawerState.applyErrorByProposal.get(pid) ?? null;
+        const isConfirmingApply = drawerState.applyConfirmProposalId === pid;
+        const isApplyBusy = drawerState.actionBusyId === `${pid}:apply`;
+
+        const copyDigest = async () => {
+          if (!fullDigest) return;
+          try {
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(fullDigest);
+            }
+            notice(`已复制 SHA-256 摘要：${formatShortDigest(fullDigest)}`);
+          } catch {
+            notice(`SHA-256 摘要：${fullDigest}`);
+          }
+        };
 
         const reviewerInput = element('input', {
           type: 'password',
@@ -3125,33 +3634,250 @@ export function createAiFdeDrawer(ctx) {
         reviewerInput.addEventListener('input', syncApproveDisabled);
         syncApproveDisabled();
 
+        // Build structured diff collapsible panel using pure DOM nodes only
+        let structuredDiffPanel = null;
+        if (structuredDiff && (structuredDiff.sections.length > 0 || structuredDiff.summary)) {
+          const diffBody = !isDiffCollapsed
+            ? element(
+                'div',
+                { class: 'aifde-p1-diff-body', 'data-testid': `aifde-diff-body-${pid}` },
+                ...structuredDiff.sections.map((sec) =>
+                  element(
+                    'div',
+                    { class: 'aifde-p1-diff-section' },
+                    element('div', { class: 'aifde-p1-diff-sec-title' }, sec.title),
+                    ...sec.rows.map((row) => {
+                      const opLabel = row.op === 'add' ? '+ 新增' : row.op === 'remove' ? '- 删除' : '~ 修改';
+                      return element(
+                        'div',
+                        { class: `aifde-p1-diff-row ${row.op}` },
+                        element('span', { class: `aifde-p1-diff-op ${row.op}` }, opLabel),
+                        row.tag && element('span', { class: 'aifde-p1-diff-tag' }, row.tag),
+                        element('code', { class: 'aifde-p1-diff-name' }, row.name),
+                        row.detail && element('span', { class: 'aifde-p1-diff-detail' }, row.detail),
+                      );
+                    }),
+                  ),
+                ),
+              )
+            : null;
+
+          structuredDiffPanel = element(
+            'div',
+            { class: 'aifde-p1-diff-panel', 'data-testid': `aifde-diff-panel-${pid}` },
+            element(
+              'button',
+              {
+                type: 'button',
+                class: 'aifde-p1-diff-toggle',
+                'aria-expanded': String(!isDiffCollapsed),
+                onclick: () => {
+                  drawerState.diffCollapsedByProposal.set(pid, !isDiffCollapsed);
+                  renderBody();
+                },
+              },
+              element('span', { class: 'aifde-p1-diff-toggle-title' }, `${isDiffCollapsed ? '▸' : '▾'} 结构化变更 Diff`),
+              element(
+                'span',
+                { class: 'aifde-p1-diff-counts' },
+                element('span', { class: 'aifde-p1-count add' }, `+${structuredDiff.counts.add}`),
+                element('span', { class: 'aifde-p1-count modify' }, `~${structuredDiff.counts.modify}`),
+                element('span', { class: 'aifde-p1-count remove' }, `-${structuredDiff.counts.remove}`),
+              ),
+            ),
+            diffBody,
+          );
+        }
+
+        // Build Governed Apply confirmation box & immutable receipt box
+        let applySection = null;
+        if (isAlreadyApplied && appliedReceipt) {
+          const resObj = appliedReceipt.result ?? localReceipt?.result ?? {};
+          const pipelineId = resObj.pipeline_id ?? resObj.pipelineId;
+          const releaseDigest = resObj.release_digest ?? resObj.releaseDigest;
+          const resultLine =
+            artifactKind === 'pipeline_draft' || pipelineId
+              ? `已注册管道 ${resObj.name ?? p.artifact?.spec?.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.spec?.version ?? p.artifact?.version ?? ''} · Pipeline ID: ${formatShortDigest(pipelineId)}`
+              : `已合并本体分支 · 新发布摘要: ${formatShortDigest(releaseDigest)}`;
+          applySection = element(
+            'div',
+            { class: 'aifde-apply-receipt', 'data-testid': `aifde-apply-receipt-${pid}` },
+            element(
+              'div',
+              { class: 'aifde-apply-receipt-head' },
+              element('span', { class: 'aifde-badge success' }, '已受控落地'),
+              appliedReceipt.applied_at &&
+                element('span', { class: 'subtle aifde-apply-ts' }, String(appliedReceipt.applied_at).replace('T', ' ').slice(0, 19)),
+            ),
+            element('div', { class: 'aifde-apply-receipt-line' }, resultLine),
+            element(
+              'div',
+              { class: 'aifde-apply-receipt-audit subtle' },
+              `SHA-256 ${formatShortDigest(appliedReceipt.artifact_digest ?? fullDigest)} · 审阅人: ${appliedReceipt.approved_by ?? p.approved_by ?? '—'} · 执行人: ${appliedReceipt.applied_by ?? '—'}`,
+            ),
+            element(
+              'div',
+              { class: 'aifde-apply-receipt-actions' },
+              artifactKind === 'pipeline_draft' &&
+                button('前往数据管道查看', () => navigate('pipelines'), 'aifde-btn-sm'),
+              artifactKind === 'ontology_branch' &&
+                button('查看最新本体模型', () => navigate('model'), 'aifde-btn-sm'),
+            ),
+          );
+        } else if (isApplyable) {
+          const targetOpLabel =
+            artifactKind === 'pipeline_draft'
+              ? `register_pipeline (${p.artifact?.spec?.name ?? p.artifact?.name ?? 'pipeline'}@${p.artifact?.spec?.version ?? p.artifact?.version ?? '1.0.0'} → ${p.artifact?.spec?.targetDatasource ?? p.artifact?.target_datasource ?? '—'})`
+              : `merge_branch (分支 ${p.artifact?.branch_name ?? p.artifact?.branch_id ?? '—'})`;
+
+          const applyBtn = button(
+            isApplyBusy ? '正在校验并受控落地…' : p.status === 'approved' ? '执行受控落地 (防篡改校验)' : '执行受控落地',
+            () => {
+              drawerState.applyConfirmProposalId = isConfirmingApply ? null : pid;
+              drawerState.applyErrorByProposal.delete(pid);
+              renderBody();
+            },
+            p.status === 'approved' ? 'aifde-apply-trigger-btn aifde-btn-sm' : 'aifde-apply-trigger-btn disabled aifde-btn-sm',
+          );
+          applyBtn.dataset.testid = `aifde-apply-btn-${pid}`;
+          applyBtn.disabled = p.status !== 'approved' || drawerState.actionBusyId !== null;
+
+          let confirmPanel = null;
+          if (p.status === 'approved' && isConfirmingApply) {
+            const noteInput = element('input', {
+              type: 'text',
+              class: 'aifde-comment-input',
+              placeholder: '可选：执行受控落地备注（将写入不可变审计回执）…',
+              value: drawerState.applyNoteByProposal.get(pid) ?? '',
+            });
+            noteInput.addEventListener('input', () => {
+              drawerState.applyNoteByProposal.set(pid, noteInput.value);
+            });
+            const confirmExecBtn = button(
+              isApplyBusy ? '执行中…' : '确认执行受控落地',
+              () => executeGovernedApply(p),
+              'primary aifde-btn-sm',
+            );
+            confirmExecBtn.dataset.testid = `aifde-apply-confirm-btn-${pid}`;
+            confirmExecBtn.disabled = drawerState.actionBusyId !== null;
+
+            confirmPanel = element(
+              'div',
+              { class: 'aifde-apply-confirm-panel', 'data-testid': `aifde-apply-confirm-${pid}` },
+              element('div', { class: 'aifde-apply-confirm-title' }, '防篡改受控落地确认 (Anti-TOCTOU)'),
+              element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, '目标操作：'), element('code', {}, targetOpLabel)),
+              element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, 'SHA-256：'), element('code', { class: 'aifde-apply-digest-full' }, fullDigest ?? '计算中…')),
+              baseReleaseDigest &&
+                element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, '基线版本：'), element('code', {}, formatShortDigest(baseReleaseDigest))),
+              element(
+                'div',
+                { class: 'aifde-apply-confirm-row' },
+                element('span', { class: 'subtle' }, '四眼校验：'),
+                element('span', {}, `发起人 ${p.created_by ?? '—'} ≠ 审阅人 ${p.approved_by ?? '—'}`),
+              ),
+              noteInput,
+              element(
+                'div',
+                { class: 'aifde-review-actions' },
+                confirmExecBtn,
+                button(
+                  '取消',
+                  () => {
+                    drawerState.applyConfirmProposalId = null;
+                    renderBody();
+                  },
+                  'aifde-btn-sm',
+                ),
+              ),
+            );
+          }
+
+          applySection = element(
+            'div',
+            { class: 'aifde-apply-box' },
+            element(
+              'div',
+              { class: 'aifde-apply-bar' },
+              applyBtn,
+              p.status !== 'approved' &&
+                element('span', { class: 'aifde-apply-hint subtle' }, '需独立审阅人四眼批准后方可受控落地'),
+            ),
+            confirmPanel,
+            applyError &&
+              element(
+                'div',
+                { class: 'aifde-apply-error', 'data-testid': `aifde-apply-error-${pid}` },
+                element('span', { class: 'aifde-badge danger' }, applyError.code || 'apply_blocked'),
+                element('span', {}, applyError.error),
+              ),
+          );
+        }
+
         listNodes.push(
           element(
             'article',
-            { class: `aifde-proposal-card ${isSelected ? 'selected' : ''}`, 'data-proposal-id': pid },
+            { class: `aifde-proposal-card ${isSelected ? 'selected' : ''} ${isAlreadyApplied ? 'aifde-p1-applied-card' : ''}`, 'data-proposal-id': pid },
             element(
               'div',
               { class: 'aifde-proposal-head' },
               element('strong', { class: 'aifde-proposal-title' }, p.title || pid),
               element('span', { class: `aifde-badge ${st.tone}` }, st.label),
             ),
-            (modeLabel || artifactKind) &&
+            (modeLabel || artifactKindMeta || fullDigest) &&
               element(
                 'div',
-                { class: 'aifde-target-chips' },
+                { class: 'aifde-p1-badges-row' },
                 modeLabel && element('span', { class: 'aifde-badge info' }, modeLabel),
-                artifactKind && element('span', { class: 'aifde-target-chip' }, `artifact:${artifactKind}`),
-                p.verification_receipt?.verified === true &&
-                  element('span', { class: 'aifde-badge success' }, `已校验 (${p.verification_receipt.iterations ?? 1} 轮)`),
+                artifactKindMeta && element('span', { class: `aifde-p1-kind-pill ${artifactKindMeta.tone}` }, artifactKindMeta.label),
+                fullDigest &&
+                  element(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'aifde-p1-digest-pill',
+                      title: `点击复制完整 SHA-256 摘要：${fullDigest}`,
+                      'data-testid': `aifde-digest-pill-${pid}`,
+                      onclick: copyDigest,
+                    },
+                    `SHA-256 · ${formatShortDigest(fullDigest)}`,
+                  ),
+              ),
+            receiptSummary &&
+              element(
+                'div',
+                { class: `aifde-p1-receipt-strip ${receiptSummary.tone}`, 'data-testid': `aifde-receipt-strip-${pid}` },
+                element(
+                  'div',
+                  { class: 'aifde-p1-receipt-headline' },
+                  element('span', { class: `aifde-p1-dot ${receiptSummary.tone}` }),
+                  element('strong', {}, receiptSummary.headline),
+                ),
+                receiptSummary.pills.length > 0 &&
+                  element(
+                    'div',
+                    { class: 'aifde-p1-receipt-pills' },
+                    ...receiptSummary.pills.map((pill) =>
+                      element('span', { class: `aifde-metric-pill ${pill.tone}` }, pill.text),
+                    ),
+                  ),
               ),
             element(
               'div',
               { class: 'aifde-proposal-meta subtle' },
               `发起人: ${p.created_by ?? '—'}`,
-              p.viewer_subject_id ? ` · 当前视角: ${p.viewer_subject_id}` : '',
+              p.approved_by ? ` · 审阅人: ${p.approved_by}` : '',
+              !p.approved_by && p.viewer_subject_id ? ` · 当前视角: ${p.viewer_subject_id}` : '',
               blockers.length ? ` · 阻塞项 ${blockers.length}` : '',
             ),
+            p.approved_by &&
+              element(
+                'div',
+                { class: 'aifde-p1-four-eyes-verified', 'data-testid': `aifde-four-eyes-badge-${pid}` },
+                element('span', { class: 'aifde-badge success' }, '四眼已批'),
+                element('span', { class: 'subtle' }, `独立审阅人 ${p.approved_by} 已完成批准`),
+              ),
             p.goal && element('div', { class: 'aifde-proposal-goal' }, p.goal),
+            structuredDiffPanel,
             targets.length > 0 &&
               element(
                 'div',
@@ -3164,7 +3890,8 @@ export function createAiFdeDrawer(ctx) {
                   ),
                 ),
               ),
-            element('div', { class: 'aifde-proposal-changes subtle' }, `变更摘要：${summarizeGeneratedChanges(p.generated_changes)}`),
+            !structuredDiffPanel &&
+              element('div', { class: 'aifde-proposal-changes subtle' }, `变更摘要：${summarizeGeneratedChanges(p.generated_changes)}`),
             p.status === 'awaiting_human_approval' &&
               element(
                 'div',
@@ -3172,7 +3899,8 @@ export function createAiFdeDrawer(ctx) {
                 element('strong', {}, canApprove ? '四眼校验通过：当前身份可审阅' : '四眼审批保护：禁止发起人自审'),
                 blockReason && element('span', {}, blockReason),
               ),
-            (p.status === 'awaiting_human_approval' || p.status === 'approved') &&
+            applySection,
+            (p.status === 'awaiting_human_approval' || (p.status === 'approved' && !isAlreadyApplied)) &&
               element(
                 'div',
                 { class: 'aifde-review-controls' },
@@ -3185,13 +3913,13 @@ export function createAiFdeDrawer(ctx) {
                   p.status === 'awaiting_human_approval' &&
                     button('驳回', () => submitProposalAction(pid, 'reject'), 'danger aifde-btn-sm'),
                   p.status === 'approved' &&
+                    !isApplyable &&
                     button('继续执行', () => submitProposalAction(pid, 'continue'), 'primary aifde-btn-sm'),
                   button('取消提案', () => submitProposalAction(pid, 'cancel'), 'aifde-btn-sm'),
                   button('审计详情', () => inspectProposalDetail(pid), 'ghost aifde-btn-sm'),
                 ),
               ),
-            p.status !== 'awaiting_human_approval' &&
-              p.status !== 'approved' &&
+            (p.status !== 'awaiting_human_approval' && (p.status !== 'approved' || isAlreadyApplied)) &&
               element(
                 'div',
                 { class: 'aifde-review-actions' },
@@ -3797,6 +4525,12 @@ export function createAiFdeDrawer(ctx) {
       drawerState.proposals = [];
       drawerState.selectedProposalId = null;
       drawerState.selectedProposalDetail = null;
+      drawerState.diffCollapsedByProposal.clear();
+      drawerState.applyConfirmProposalId = null;
+      drawerState.applyNoteByProposal.clear();
+      drawerState.applyErrorByProposal.clear();
+      drawerState.appliedReceiptsByProposal.clear();
+      drawerState.artifactDigestByProposal.clear();
       syncOpenClass();
     },
   };
