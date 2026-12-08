@@ -305,15 +305,16 @@ test('upload endpoint enforces auth, RBAC, organization write scope, size limits
 
 test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unmap, dedup), quarantine, lineage, and idempotent re-run', async t => {
   const lab = await setupImportLab(t);
+  const org = 'acme-fde';
 
-  // Upload JSON array (works even with allowedInputRoots: [])
+  // Upload JSON array into organization scope (works even with allowedInputRoots: [])
   const jsonPayload = JSON.stringify([
     { ext_id: ' D-101 ', company_name: ' 星河制造 ', amount_str: '9800.5', rank: '1', vip_flag: 'true', note: '', extra_leak: 'should_not_appear' },
     { ext_id: 'D-101', company_name: '星河制造重复', amount_str: '9800.5', rank: '1', vip_flag: 'true', note: '' },
     { ext_id: 'D-102', company_name: '深蓝物流', amount_str: 'not-a-number', rank: '2', vip_flag: 'false', note: 'bad amount' },
     { ext_id: 'D-103', company_name: '晨光能源', amount_str: '4500', rank: '', vip_flag: 'false', note: '' },
   ]);
-  const uploaded = await uploadRaw(lab.origin, lab.adminToken, jsonPayload, { 'x-upload-filename': 'deals.json' });
+  const uploaded = await uploadRaw(lab.origin, lab.adminToken, jsonPayload, { 'x-upload-filename': 'deals.json' }, `?organization=${org}`);
   assert.equal(uploaded.status, 200);
   assert.equal(uploaded.data.detectedFormat, 'json');
   assert.equal(uploaded.data.rowCount, 4);
@@ -352,6 +353,7 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
   };
 
   const preview = await callService(lab.origin, lab.adminToken, 'preview_pipeline', {
+    _organization: org,
     targetDatasource: 'CustomerDealFeed',
     definition,
     draftInputs: { raw: { kind: 'staged_upload', path: uploaded.data.path } },
@@ -374,10 +376,11 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
   assert.equal(preview.data.sampleQuarantined[0].reasonCode, 'ontology_mapping_error');
 
   // Verify zero pipelines/connections were persisted by draft preview
-  assert.equal((await callService(lab.origin, lab.adminToken, 'list_pipelines', {})).data.items.length, 0);
+  assert.equal((await callService(lab.origin, lab.adminToken, 'list_pipelines', { _organization: org })).data.items.length, 0);
 
   // Full governed execution: register connection -> capture snapshot -> register pipeline -> run pipeline -> index
   const conn = await callService(lab.origin, lab.adminToken, 'register_data_connection', {
+    _organization: org,
     name: 'deals-json-conn',
     kind: 'file_csv',
     datasource: 'CustomerDealFeed',
@@ -385,15 +388,22 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
   });
   assert.equal(conn.status, 200);
 
-  const probe = await callService(lab.origin, lab.adminToken, 'probe_data_connection', { connectionName: 'deals-json-conn' });
+  const probe = await callService(lab.origin, lab.adminToken, 'probe_data_connection', {
+    _organization: org,
+    connectionName: 'deals-json-conn',
+  });
   assert.equal(probe.status, 200);
   assert.equal(probe.data.sampleRows.length, 4);
 
-  const snap = await callService(lab.origin, lab.adminToken, 'capture_input_snapshot', { connectionName: 'deals-json-conn' });
+  const snap = await callService(lab.origin, lab.adminToken, 'capture_input_snapshot', {
+    _organization: org,
+    connectionName: 'deals-json-conn',
+  });
   assert.equal(snap.status, 200);
   assert.equal(snap.data.rowCount, 4);
 
   const pipe = await callService(lab.origin, lab.adminToken, 'register_pipeline', {
+    _organization: org,
     name: 'import-deals-json',
     version: '1.0.0',
     targetDatasource: 'CustomerDealFeed',
@@ -402,6 +412,7 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
   assert.equal(pipe.status, 200);
 
   const run1 = await callService(lab.origin, lab.adminToken, 'run_pipeline', {
+    _organization: org,
     pipelineId: pipe.data.id,
     inputSnapshots: { raw: snap.data.id },
     mode: 'full',
@@ -416,6 +427,7 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
 
   // Verify Lineage traces Ontology property back to uploaded source column
   const lineage = await callService(lab.origin, lab.adminToken, 'trace_property_lineage', {
+    _organization: org,
     objectType: 'CustomerDeal',
     property: 'customerName',
   });
@@ -424,6 +436,7 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
 
   // Verify idempotent re-run produces identical objects without duplicates
   const run2 = await callService(lab.origin, lab.adminToken, 'run_pipeline', {
+    _organization: org,
     pipelineId: pipe.data.id,
     inputSnapshots: { raw: snap.data.id },
     mode: 'full',
@@ -431,7 +444,7 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
   assert.equal(run2.status, 200);
   while (await indexer.runOne()) { /* drain */ }
 
-  const adminAccess = await Access.load(lab.f.db, lab.publisher);
+  const adminAccess = (await Access.load(lab.f.db, lab.publisher)).forOrganization(org);
   const objects = new Objects(lab.f.db, lab.published, adminAccess);
   const queried = await objects.query({ type: 'CustomerDeal' });
   assert.equal(queried.items.length, 2);
@@ -442,12 +455,41 @@ test('JSON/NDJSON uploads, declarative map_fields (coercion, defaults, swap, unm
   assert.equal(d101?.properties.priorityRank, 1);
   assert.equal(d101?.properties.isVip, true);
 
-  // Also test NDJSON upload + column swap (dealId <-> customerName) in map_fields
-  const ndjson = '{"a":"N-1","b":"天穹智能"}\n{"a":"N-2","b":"极光数据"}\n';
-  const ndUp = await uploadRaw(lab.origin, lab.adminToken, ndjson, { 'x-upload-filename': 'swap.ndjson' });
+  // Also test NDJSON upload + simultaneous column swap (dealId <-> customerName) in map_fields without collision
+  const ndjson = '{"dealId":"天穹智能","customerName":"N-1","dealAmount":"500"}\n{"dealId":"极光数据","customerName":"N-2","dealAmount":"600"}\n';
+  const ndUp = await uploadRaw(lab.origin, lab.adminToken, ndjson, { 'x-upload-filename': 'swap.ndjson' }, `?organization=${org}`);
   assert.equal(ndUp.status, 200);
   assert.equal(ndUp.data.detectedFormat, 'ndjson');
   assert.equal(ndUp.data.rowCount, 2);
+
+  const swapPreview = await callService(lab.origin, lab.adminToken, 'preview_pipeline', {
+    _organization: org,
+    targetDatasource: 'CustomerDealFeed',
+    definition: {
+      primaryInput: 'raw',
+      inputs: [{ alias: 'raw', connectionName: 'swap-ndjson' }],
+      steps: [
+        {
+          id: 'swap_map',
+          kind: 'map_fields',
+          dropUnmapped: true,
+          mappings: [
+            { targetField: 'dealId', sourceField: 'customerName', trim: true, cast: 'string', omitEmpty: false },
+            { targetField: 'customerName', sourceField: 'dealId', trim: true, cast: 'string', omitEmpty: false },
+            { targetField: 'status', defaultValue: 'open', cast: 'string', omitEmpty: false },
+            { targetField: 'dealAmount', sourceField: 'dealAmount', trim: true, cast: 'number', omitEmpty: false },
+          ],
+        },
+      ],
+      expectations: [],
+    },
+    draftInputs: { raw: { kind: 'staged_upload', path: ndUp.data.path } },
+    sampleLimit: 10,
+  });
+  assert.equal(swapPreview.status, 200);
+  assert.equal(swapPreview.data.emittedRows, 2);
+  assert.equal(swapPreview.data.sampleEmitted[0].dealId, 'N-1');
+  assert.equal(swapPreview.data.sampleEmitted[0].customerName, '天穹智能');
 });
 
 test('import-wizard pure helpers auto-match columns, suggest SemVer bumps, and build valid map_fields definitions', async () => {
