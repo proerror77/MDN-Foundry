@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest } from '../core/identity.js';
+import { foundryEnv, foundryHeader } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import { Access, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
@@ -152,10 +153,10 @@ export async function initializeInboundListeners(db: Database) {
 }
 
 function listenerSealKey(): Buffer | undefined {
-  const configured = process.env.EIGOS_LISTENER_SECRET_KEY;
+  const configured = foundryEnv('LISTENER_SECRET_KEY');
   if (!configured) return undefined;
   const decoded = /^[0-9a-f]{64}$/i.test(configured) ? Buffer.from(configured, 'hex') : Buffer.from(configured, 'base64');
-  if (decoded.length !== 32) throw new Error('EIGOS_LISTENER_SECRET_KEY must decode to 32 bytes');
+  if (decoded.length !== 32) throw new Error('FOUNDRY_LISTENER_SECRET_KEY must decode to 32 bytes');
   return decoded;
 }
 
@@ -430,8 +431,8 @@ export class InboundListeners {
     if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) throw new Unauthorized('Inbound listener has expired');
     const creds = await this.resolveSecret(listener);
     if (listener.auth_kind === 'hmac_sha256') {
-      const rawTs = headerString(headers, 'x-eigos-timestamp');
-      const sigHeader = headerString(headers, 'x-eigos-signature');
+      const rawTs = foundryHeader(headers, 'timestamp');
+      const sigHeader = foundryHeader(headers, 'signature');
       if (!rawTs || !sigHeader) throw new Unauthorized('Webhook signature and timestamp headers are required');
       const tsMs = parseWebhookTimestamp(rawTs);
       if (Math.abs(Date.now() - tsMs) > replayWindowMs) {
@@ -476,8 +477,8 @@ export class InboundListeners {
     await this.verifyAuth(listener, headers, rawBody);
     await takeListenerToken(this.db, listener.id, listener.rate_limit);
 
-    const deliveryId = headerString(headers, 'x-eigos-delivery-id')?.trim();
-    if (!deliveryId || deliveryId.length > 200) throw new InvalidInput('x-eigos-delivery-id header is required');
+    const deliveryId = foundryHeader(headers, 'delivery-id')?.trim();
+    if (!deliveryId || deliveryId.length > 200) throw new InvalidInput('x-foundry-delivery-id (or x-eigos-delivery-id) header is required');
     const payloadDigest = sha256Hex(rawBody);
 
     return this.db.withOwner(listener.owner, async () => {

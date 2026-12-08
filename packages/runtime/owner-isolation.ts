@@ -16,7 +16,7 @@ const protectedTables = [
   'objects', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'change_commits',
   'scenario_objects', 'scenario_links', 'scenario_actions', 'scenario_approvals',
   'actions', 'action_changes', 'action_undo_requests', 'execution_trace',
-  'materializations', 'semantic_vectors', 'geometry_blobs', 'entity_bindings', 'entity_binding_history',
+  'materializations', 'semantic_vectors', 'geometry_blobs', 'object_views', 'object_sets', 'entity_bindings', 'entity_binding_history',
   'machinery_history', 'scenario_evaluation_suites', 'scenario_evaluation_runs',
   'inbound_deliveries', 'inbound_stream_batches', 'time_series_points',
   'data_connections', 'input_snapshots',
@@ -185,6 +185,10 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       readExpr = `${s}.rls_can_read_scope(owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
       writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id,owner,reviewer)`;
       deleteExpr = `${s}.rls_can_write_scope(owner)`;
+    } else if (table === 'object_sets') {
+      readExpr = `${s}.rls_can_read_scope(owner) OR (readers ? ${currentOwner} AND owner NOT LIKE 'org:%')`;
+      writeExpr = `${s}.rls_can_write_scope(owner)`;
+      deleteExpr = writeExpr;
     } else {
       readExpr = `${s}.rls_can_read_scope(owner)`;
       writeExpr = `${s}.rls_can_write_scope(owner)`;

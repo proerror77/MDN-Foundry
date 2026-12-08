@@ -462,7 +462,7 @@ export function openNewConnectionModal(ctx, { onCreated } = {}) {
 }
 
 export function openFdeImportWizard(ctx, hooks = {}) {
-  const { element, field, button, surface, table, empty, notice, modal, select, service, state, openObjects } = ctx;
+  const { element, field, button, surface, table, empty, notice, modal, select, service, state, openObjects, handleAuthExpired } = ctx;
   const existingConnections = [...(hooks.connections ?? [])];
   const existingPipelines = [...(hooks.pipelines ?? [])];
   const dataSources = state.model?.dataSources ?? [];
@@ -495,6 +495,7 @@ export function openFdeImportWizard(ctx, hooks = {}) {
     previewError: null,
     // Step 4 import state
     connectionNameInput: '',
+    createdConnection: null, // { name, datasource, uploadPath, record }
     pipelineNameInput: '',
     pipelineVersionInput: '1.0.0',
     enableSchedule: false,
@@ -507,11 +508,13 @@ export function openFdeImportWizard(ctx, hooks = {}) {
   };
 
   let pollTimer = null;
+  let pollInFlight = false;
   const stopPolling = () => {
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    pollInFlight = false;
   };
   const editorDialog = document.querySelector('#editor');
   const onDialogClose = () => {
@@ -591,10 +594,11 @@ export function openFdeImportWizard(ctx, hooks = {}) {
       const bytes = await file.arrayBuffer();
       const params = new URLSearchParams({ ontology: state.ontology });
       if (state.organization) params.set('organization', state.organization);
+      const token = state.token;
       const response = await fetch(`/ontology/pipeline-uploads?${params.toString()}`, {
         method: 'POST',
         headers: {
-          ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
+          ...(token ? { Authorization: 'Bearer ' + token } : {}),
           'Content-Type': 'application/octet-stream',
           'x-upload-filename': encodeURIComponent(file.name),
           'x-upload-format': 'auto',
@@ -605,11 +609,15 @@ export function openFdeImportWizard(ctx, hooks = {}) {
       });
       const body = await response.json().catch(() => ({ error: '上传响应无法解析' }));
       if (!response.ok) {
+        if (response.status === 401) {
+          handleAuthExpired?.(token);
+        }
         throw new Error(body.error || `上传失败（HTTP ${response.status}）`);
       }
       wizard.stagedUpload = body;
       wizard.uploadError = null;
       wizard.connectionNameInput = '';
+      wizard.createdConnection = null;
       wizard.mappingAutoInitializedFor = null;
       wizard.previewResult = null;
     } catch (error) {
@@ -700,6 +708,7 @@ export function openFdeImportWizard(ctx, hooks = {}) {
   const startReceiptPolling = (buildId) => {
     stopPolling();
     pollTimer = setInterval(async () => {
+      if (pollInFlight) return;
       if (!editorDialog?.open || !wizard.receipt || wizard.receipt.build.id !== buildId) {
         stopPolling();
         return;
@@ -708,8 +717,13 @@ export function openFdeImportWizard(ctx, hooks = {}) {
         stopPolling();
         return;
       }
+      pollInFlight = true;
       try {
         const refreshed = await service('get_pipeline_build', { buildId });
+        if (!wizard.receipt || wizard.receipt.build.id !== buildId) {
+          stopPolling();
+          return;
+        }
         const prev = wizard.receipt.build;
         const changed =
           prev.visibility?.state !== refreshed.visibility?.state ||
@@ -722,6 +736,8 @@ export function openFdeImportWizard(ctx, hooks = {}) {
         }
       } catch {
         stopPolling();
+      } finally {
+        pollInFlight = false;
       }
     }, 500);
   };
@@ -758,18 +774,32 @@ export function openFdeImportWizard(ctx, hooks = {}) {
       let connection;
       stepLog('1. 注册 / 确认数据连接', '进行中…');
       if (wizard.sourceMode === 'upload') {
-        connection = await service('register_data_connection', {
-          name: connName,
-          kind: 'file_csv',
-          datasource: ds.apiName,
-          syncMode: 'snapshot',
-          config: {
-            path: wizard.stagedUpload.path,
-            delimiter: wizard.stagedUpload.delimiter ?? ',',
-            hasHeader: wizard.stagedUpload.hasHeader ?? true,
-            encoding: 'utf8',
-          },
-        });
+        const reusable = wizard.createdConnection
+          && wizard.createdConnection.name === connName
+          && wizard.createdConnection.datasource === ds.apiName
+          && wizard.createdConnection.uploadPath === wizard.stagedUpload.path;
+        if (reusable) {
+          connection = wizard.createdConnection.record;
+        } else {
+          connection = await service('register_data_connection', {
+            name: connName,
+            kind: 'file_csv',
+            datasource: ds.apiName,
+            syncMode: 'snapshot',
+            config: {
+              path: wizard.stagedUpload.path,
+              delimiter: wizard.stagedUpload.delimiter ?? ',',
+              hasHeader: wizard.stagedUpload.hasHeader ?? true,
+              encoding: 'utf8',
+            },
+          });
+          wizard.createdConnection = {
+            name: connName,
+            datasource: ds.apiName,
+            uploadPath: wizard.stagedUpload.path,
+            record: connection,
+          };
+        }
       } else {
         connection = wizard.probedConnection.connection;
       }

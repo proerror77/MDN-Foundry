@@ -394,7 +394,9 @@ export async function renderSolutionViews(container, ctx) {
 
       function highlightSelectedRow() {
         for (const [key, tr] of rowElements) {
-          tr.classList.toggle('selected', key === selectedRefKey);
+          const selected = key === selectedRefKey;
+          tr.classList.toggle('selected', selected);
+          tr.setAttribute('aria-selected', String(selected));
         }
       }
 
@@ -521,11 +523,21 @@ export async function renderSolutionViews(container, ctx) {
           {},
           visibleItems.map((object) => {
             const key = `${object.ref.type}:${object.ref.id}`;
+            const selected = key === selectedRefKey;
+            const activate = () => void inspect(object.ref).catch((error) => notice(error.message, true));
             const tr = element(
               'tr',
               {
-                class: `selectable${key === selectedRefKey ? ' selected' : ''}`,
-                onclick: () => inspect(object.ref),
+                class: `selectable${selected ? ' selected' : ''}`,
+                tabindex: '0',
+                'aria-selected': String(selected),
+                onclick: activate,
+                onkeydown: (event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    activate();
+                  }
+                },
               },
               element('td', {}, renderObjectIdentity(element, button, object, inspect, { preferredKey: sampleTitleKey })),
               extraColumns.map((column) =>
@@ -606,7 +618,7 @@ export async function renderSolutionViews(container, ctx) {
         if (!keepForm) {
           actions.replaceChildren();
           if (autoSelectAllowed && currentItems.length > 0 && isSplitView) {
-            void inspect(currentItems[0].ref);
+            void inspect(currentItems[0].ref).catch((error) => notice(error.message, true));
           } else {
             renderInspectorPrompt();
           }

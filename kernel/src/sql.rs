@@ -8,7 +8,8 @@
 //! values can never leak via `WHERE` / row-count side channels.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -19,13 +20,16 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::catalog::{MemorySchemaProvider, SchemaProvider};
 use datafusion::common::metadata::ScalarAndMetadata;
-use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
-use datafusion::execution::memory_pool::GreedyMemoryPool;
+use datafusion::common::{DataFusionError, ParamValues, Result as DfResult, ScalarValue};
+use datafusion::execution::memory_pool::{
+  GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{cast, lit, when, Expr, JoinType};
 use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
 use serde::Deserialize;
 use serde_json::{json, Map, Number, Value};
+use tokio::sync::Semaphore;
 
 use crate::arrow_util::{array_value_to_json, empty_table};
 use crate::overlay::Overlay;
@@ -37,20 +41,135 @@ use crate::types::{
   Failure, Kind, MemberSpec, ParentFilter, Predicate, ScenarioRequest,
 };
 
-/// Default per-query SQL memory budget (128 MiB), overridable via `EIGOS_KERNEL_SQL_MAX_BYTES`.
+/// Default per-query SQL memory budget (128 MiB), overridable via `FOUNDRY_KERNEL_SQL_MAX_BYTES` / `EIGOS_KERNEL_SQL_MAX_BYTES`.
 const DEFAULT_SQL_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Default shared global SQL memory budget (512 MiB), overridable via `FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES` / `EIGOS_KERNEL_SQL_GLOBAL_MAX_BYTES`.
+const DEFAULT_SQL_GLOBAL_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Default concurrent SQL queries allowed in flight, overridable via `FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY` / `EIGOS_KERNEL_SQL_MAX_CONCURRENCY`.
+const DEFAULT_SQL_MAX_CONCURRENCY: usize = 8;
+const MAX_SQL_CONCURRENCY: usize = 64;
 const DEFAULT_MAX_ROWS: usize = 1_000;
 const HARD_MAX_ROWS: usize = 10_000;
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 30_000;
 
-pub fn sql_max_bytes() -> usize {
-  std::env::var("EIGOS_KERNEL_SQL_MAX_BYTES")
+fn env_usize(primary: &str, legacy: &str) -> Option<usize> {
+  std::env::var(primary)
     .ok()
+    .or_else(|| std::env::var(legacy).ok())
     .and_then(|v| v.parse::<usize>().ok())
     .filter(|&v| v > 0)
+}
+
+pub fn sql_max_bytes() -> usize {
+  env_usize("FOUNDRY_KERNEL_SQL_MAX_BYTES", "EIGOS_KERNEL_SQL_MAX_BYTES")
     .unwrap_or(DEFAULT_SQL_MAX_BYTES)
+}
+
+pub fn sql_global_max_bytes() -> usize {
+  env_usize(
+    "FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES",
+    "EIGOS_KERNEL_SQL_GLOBAL_MAX_BYTES",
+  )
+  .unwrap_or(DEFAULT_SQL_GLOBAL_MAX_BYTES)
+  .max(sql_max_bytes())
+}
+
+pub fn sql_max_concurrency() -> usize {
+  env_usize(
+    "FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY",
+    "EIGOS_KERNEL_SQL_MAX_CONCURRENCY",
+  )
+  .unwrap_or(DEFAULT_SQL_MAX_CONCURRENCY)
+  .clamp(1, MAX_SQL_CONCURRENCY)
+}
+
+/// Shared concurrency semaphore and memory ceilings for `/sql/query`.
+pub struct SqlLimits {
+  pub semaphore: Arc<Semaphore>,
+  pub global_pool: Arc<GreedyMemoryPool>,
+  pub per_query_bytes: usize,
+}
+
+impl SqlLimits {
+  pub fn new(max_concurrency: usize, global_bytes: usize, per_query_bytes: usize) -> Self {
+    Self {
+      semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+      global_pool: Arc::new(GreedyMemoryPool::new(global_bytes.max(1))),
+      per_query_bytes: per_query_bytes.max(1),
+    }
+  }
+}
+
+fn global_sql_limits() -> &'static SqlLimits {
+  static LIMITS: OnceLock<SqlLimits> = OnceLock::new();
+  LIMITS.get_or_init(|| {
+    SqlLimits::new(
+      sql_max_concurrency(),
+      sql_global_max_bytes(),
+      sql_max_bytes(),
+    )
+  })
+}
+
+/// Enforces both a per-query `GreedyMemoryPool` and a process-wide shared `GreedyMemoryPool`.
+#[derive(Debug)]
+struct LayeredMemoryPool {
+  local: GreedyMemoryPool,
+  global: Arc<GreedyMemoryPool>,
+}
+
+impl LayeredMemoryPool {
+  fn new(per_query_bytes: usize, global: Arc<GreedyMemoryPool>) -> Self {
+    Self {
+      local: GreedyMemoryPool::new(per_query_bytes),
+      global,
+    }
+  }
+}
+
+impl fmt::Display for LayeredMemoryPool {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "LayeredMemoryPool(local={}, global={})",
+      self.local, self.global
+    )
+  }
+}
+
+impl MemoryPool for LayeredMemoryPool {
+  fn name(&self) -> &str {
+    "LayeredMemoryPool"
+  }
+
+  fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+    self.local.grow(reservation, additional);
+    self.global.grow(reservation, additional);
+  }
+
+  fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+    self.local.shrink(reservation, shrink);
+    self.global.shrink(reservation, shrink);
+  }
+
+  fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
+    self.local.try_grow(reservation, additional)?;
+    if let Err(err) = self.global.try_grow(reservation, additional) {
+      self.local.shrink(reservation, additional);
+      return Err(err);
+    }
+    Ok(())
+  }
+
+  fn reserved(&self) -> usize {
+    self.local.reserved()
+  }
+
+  fn memory_limit(&self) -> MemoryLimit {
+    self.local.memory_limit()
+  }
 }
 
 #[derive(Deserialize, Debug)]
@@ -413,7 +532,34 @@ pub async fn execute_sql_query(
   request: SqlQueryRequest,
   overlay: Option<Arc<Overlay>>,
 ) -> Result<Value, Failure> {
+  execute_sql_query_with_limits(snapshot, request, overlay, global_sql_limits()).await
+}
+
+pub async fn execute_sql_query_with_limits(
+  snapshot: &Snapshot,
+  request: SqlQueryRequest,
+  overlay: Option<Arc<Overlay>>,
+  limits: &SqlLimits,
+) -> Result<Value, Failure> {
   let started = Instant::now();
+  let timeout_ms = request
+    .timeout_ms
+    .unwrap_or(DEFAULT_TIMEOUT_MS)
+    .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+
+  let _permit = tokio::time::timeout(
+    Duration::from_millis(timeout_ms),
+    limits.semaphore.clone().acquire_owned(),
+  )
+  .await
+  .map_err(|_| {
+    failure(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "Ontology SQL concurrency limit reached; retry shortly",
+    )
+  })?
+  .map_err(|_| internal("SQL concurrency semaphore closed"))?;
+
   let effective_scopes = if request.scopes.is_empty() {
     vec![request.owner.clone()]
   } else {
@@ -440,10 +586,14 @@ pub async fn execute_sql_query(
     scenario,
   };
 
-  // Create an isolated per-request SessionContext with bounded GreedyMemoryPool,
+  // Create an isolated per-request SessionContext with layered per-query + shared global memory pool,
   // zero local filesystem ObjectStore, and information_schema disabled.
+  let pool: Arc<dyn MemoryPool> = Arc::new(LayeredMemoryPool::new(
+    limits.per_query_bytes,
+    limits.global_pool.clone(),
+  ));
   let runtime_env = RuntimeEnvBuilder::new()
-    .with_memory_pool(Arc::new(GreedyMemoryPool::new(sql_max_bytes())))
+    .with_memory_pool(pool)
     .build_arc()
     .map_err(internal)?;
   let config = SessionConfig::new()
@@ -467,10 +617,7 @@ pub async fn execute_sql_query(
     .max_rows
     .unwrap_or(DEFAULT_MAX_ROWS)
     .clamp(1, HARD_MAX_ROWS);
-  let timeout_ms = request
-    .timeout_ms
-    .unwrap_or(DEFAULT_TIMEOUT_MS)
-    .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+  let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64).max(1);
 
   let object_types = request.object_types;
   let interfaces = request.interfaces;
@@ -599,7 +746,7 @@ pub async fn execute_sql_query(
     Ok::<Value, Failure>(out)
   };
 
-  match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+  match tokio::time::timeout(Duration::from_millis(remaining_ms), fut).await {
     Ok(result) => result,
     Err(_) => Err(failure(
       StatusCode::GATEWAY_TIMEOUT,
@@ -913,5 +1060,100 @@ mod tests {
       explain: false,
     };
     assert!(execute_sql_query(&snapshot, info_req, None).await.is_err());
+  }
+
+  #[tokio::test]
+  async fn sql_concurrency_semaphore_and_global_memory_pool_enforce_bounds() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    // 1. LayeredMemoryPool enforces both per-query and shared global ceilings and rolls back local on global failure.
+    let global = Arc::new(GreedyMemoryPool::new(100));
+    let pool_a: Arc<dyn MemoryPool> = Arc::new(LayeredMemoryPool::new(80, global.clone()));
+    let pool_b: Arc<dyn MemoryPool> = Arc::new(LayeredMemoryPool::new(80, global.clone()));
+    let res_a = MemoryConsumer::new("query_a").register(&pool_a);
+    let res_b = MemoryConsumer::new("query_b").register(&pool_b);
+
+    res_a.try_grow(70).unwrap();
+    assert_eq!(pool_a.reserved(), 70);
+    assert_eq!(global.reserved(), 70);
+
+    // Per-query cap rejects +20 on query_a (70 + 20 > 80)
+    assert!(res_a.try_grow(20).is_err());
+    assert_eq!(pool_a.reserved(), 70);
+    assert_eq!(global.reserved(), 70);
+
+    // Shared global cap rejects +40 on query_b (70 + 40 > 100) and rolls back pool_b's local reservation
+    assert!(res_b.try_grow(40).is_err());
+    assert_eq!(pool_b.reserved(), 0);
+    assert_eq!(global.reserved(), 70);
+
+    // Within remaining global cap (30) succeeds
+    res_b.try_grow(30).unwrap();
+    assert_eq!(pool_b.reserved(), 30);
+    assert_eq!(global.reserved(), 100);
+
+    drop(res_a);
+    drop(res_b);
+    assert_eq!(global.reserved(), 0);
+
+    // 2. Bounded concurrency semaphore returns 503 when all permits are held past timeout.
+    let snapshot = make_snapshot();
+    let limits = SqlLimits::new(1, 1024 * 1024, 512 * 1024);
+    let held = limits.semaphore.clone().acquire_owned().await.unwrap();
+    let req = SqlQueryRequest {
+      owner: "alice".to_string(),
+      scopes: vec!["alice".to_string()],
+      type_scopes: HashMap::new(),
+      sql: "SELECT 1 AS n".to_string(),
+      parameters: HashMap::new(),
+      object_types: vec![],
+      interfaces: vec![],
+      link_types: vec![],
+      members: vec![],
+      rows: HashMap::new(),
+      derived: HashMap::new(),
+      parent_filters: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      max_rows: None,
+      timeout_ms: Some(100),
+      explain: false,
+    };
+    let err = execute_sql_query_with_limits(&snapshot, req, None, &limits)
+      .await
+      .unwrap_err();
+    assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+
+    // Once permit is released, query succeeds cleanly.
+    let req_ok = SqlQueryRequest {
+      owner: "alice".to_string(),
+      scopes: vec!["alice".to_string()],
+      type_scopes: HashMap::new(),
+      sql: "SELECT 1 AS n".to_string(),
+      parameters: HashMap::new(),
+      object_types: vec![],
+      interfaces: vec![],
+      link_types: vec![],
+      members: vec![],
+      rows: HashMap::new(),
+      derived: HashMap::new(),
+      parent_filters: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      max_rows: None,
+      timeout_ms: Some(1000),
+      explain: false,
+    };
+    let ok = execute_sql_query_with_limits(&snapshot, req_ok, None, &limits)
+      .await
+      .unwrap();
+    assert_eq!(ok["rowCount"], json!(1));
   }
 }

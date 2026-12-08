@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure, digest, requireScope, type Principal } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import type { Sql } from './database.js';
 import { Database } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -93,8 +94,8 @@ export class Tasks {
    * EIGOS_TASK_OWNER_SLOTS, 2 by default.
    */
   constructor(readonly db: Database, private readonly metadata: Metadata,
-    private readonly ownerSlots = Math.max(1, Number(process.env.EIGOS_TASK_OWNER_SLOTS ?? 2) || 2),
-    private readonly deadLetterReapIntervalMs = Math.max(100, Number(process.env.EIGOS_TASK_REAP_INTERVAL_MS ?? 5000) || 5000)) {}
+    private readonly ownerSlots = Math.max(1, Number(foundryEnv('TASK_OWNER_SLOTS') ?? 2) || 2),
+    private readonly deadLetterReapIntervalMs = Math.max(100, Number(foundryEnv('TASK_REAP_INTERVAL_MS') ?? 5000) || 5000)) {}
   /** Marks an active background dead-letter reaper (e.g. Worker.run()) so claim() skips fallback reaping. */
   registerBackgroundReaper(): () => void {
     this.backgroundReapers++;

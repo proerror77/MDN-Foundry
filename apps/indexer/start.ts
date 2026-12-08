@@ -36,9 +36,26 @@ export async function startIndexer(installation: Installation) {
   process.on('SIGTERM', () => controller.abort());
   process.on('SIGINT', () => controller.abort());
   const idle = () => delay(1000, undefined, { signal: controller.signal }).catch(() => {});
+  const backoff = (errors: number) => Math.min(30_000, 250 * (2 ** Math.min(Math.max(0, errors - 1), 7)));
   async function deliverEffects() {
+    let consecutiveErrors = 0;
     while (!controller.signal.aborted) {
-      if (!await effects.runOne(controller.signal)) await idle();
+      try {
+        const ran = await effects.runOne(controller.signal);
+        consecutiveErrors = 0;
+        if (!ran) await idle();
+      } catch (error) {
+        if (controller.signal.aborted) break;
+        consecutiveErrors++;
+        const waitMs = backoff(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'indexer_effects_error',
+          consecutiveErrors,
+          backoffMs: waitMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown effects error',
+        }));
+        await delay(waitMs, undefined, { signal: controller.signal }).catch(() => {});
+      }
     }
   }
   const dispatch = () => dispatchAutomation({
@@ -57,9 +74,25 @@ export async function startIndexer(installation: Installation) {
     pool: db.pool,
   }, controller.signal);
   async function reviewProcesses() {
+    let consecutiveErrors = 0;
     while (!controller.signal.aborted) {
-      if (!await machinery.scanOne()) {
-        await delay(60000, undefined, { signal: controller.signal }).catch(() => {});
+      try {
+        const ran = await machinery.scanOne();
+        consecutiveErrors = 0;
+        if (!ran) {
+          await delay(60000, undefined, { signal: controller.signal }).catch(() => {});
+        }
+      } catch (error) {
+        if (controller.signal.aborted) break;
+        consecutiveErrors++;
+        const waitMs = backoff(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'indexer_machinery_review_error',
+          consecutiveErrors,
+          backoffMs: waitMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown machinery review error',
+        }));
+        await delay(waitMs, undefined, { signal: controller.signal }).catch(() => {});
       }
     }
   }

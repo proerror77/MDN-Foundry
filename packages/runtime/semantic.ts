@@ -3,6 +3,7 @@ import { isProtected } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { z } from 'zod';
 import { Conflict, digest, NotFound, PermissionDenied } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
 import { latestCommit } from './change-feed.js';
@@ -191,8 +192,9 @@ export class SemanticSearch {
     private readonly functions: Functions,
     options?: SemanticSearchOptions,
   ) {
-    const envConcurrency = process.env.EIGOS_SEMANTIC_INDEX_CONCURRENCY
-      ? Number(process.env.EIGOS_SEMANTIC_INDEX_CONCURRENCY)
+    const rawConcurrency = foundryEnv('SEMANTIC_INDEX_CONCURRENCY');
+    const envConcurrency = rawConcurrency
+      ? Number(rawConcurrency)
       : undefined;
     this.defaultEmbedConcurrency = normalizeConcurrency(options?.embedConcurrency ?? envConcurrency);
   }

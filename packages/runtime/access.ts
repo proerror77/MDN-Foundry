@@ -746,6 +746,11 @@ export class Access {
     this.definition(model, 'object', type);
     this.require(model.document.id, 'view_objects', resource(model.document.id, 'object', type), true);
   }
+  /** Authorizes type-level metadata reads (schema views, lineage, unbound lookups) with policy context evidence. */
+  readMetadata(model: Ontology, type: string) {
+    this.read(model, type);
+    this.trackSecurity(model, type);
+  }
   property(model: Ontology, type: string, property: string): boolean {
     const target = resource(model.document.id, 'property', `${type}/${property}`);
     if (!this.allows({ ontology: model.document.id, permission: 'view_property', resource: target })) return false;

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { digest, InvalidInput, type Principal } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import type { Database, Sql } from './database.js';
 import { attachSecurityEpochTrigger, notifySecurityCacheInvalidated } from './security.js';
 
@@ -70,7 +71,7 @@ export async function initializeAccounts(db: Database) {
 
 /** Default supplier reads are available to verified, currently authorized invite or open-signup accounts. */
 export async function hasBetaReadAccess(db: Database, owner: string, signup?: SignupMode) {
-  const openMode = (signup ?? process.env.EIGOS_SIGNUP) === 'open';
+  const openMode = (signup ?? foundryEnv('SIGNUP')) === 'open';
   const result = await db.query(`SELECT 1 FROM ${db.schema}.accounts a
     WHERE a.owner=$1 AND a.status='active' AND a.email_hash IS NOT NULL
       AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL

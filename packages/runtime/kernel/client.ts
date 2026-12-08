@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable } from '../../core/identity.js';
+import { foundryEnv } from '../../core/env-compat.js';
 import { combineClassification, marksClassification, sensitivityRank, type Classification } from '../../ontology/classification.js';
 import { documentChunkType } from '../../ontology/documents.js';
 import { validator } from '../../ontology/model.js';
@@ -139,7 +140,7 @@ export class KernelClient {
   private constructor(readonly url: string, private readonly child?: ChildProcess, readonly authToken?: string) {}
   /** Starts the kernel binary on a free loopback port, with extra environment settings and loopback bearer auth. */
   static async start(binary: string, env: Record<string, string> = {}): Promise<KernelClient> {
-    const authToken = env.EIGOS_KERNEL_AUTH_TOKEN ?? process.env.EIGOS_KERNEL_AUTH_TOKEN ?? randomBytes(32).toString('hex');
+    const authToken = foundryEnv('KERNEL_AUTH_TOKEN', env) ?? foundryEnv('KERNEL_AUTH_TOKEN') ?? randomBytes(32).toString('hex');
     const child = spawn(binary, [], {
       env: { ...process.env, ...env, EIGOS_KERNEL_PORT: '0', EIGOS_KERNEL_AUTH_TOKEN: authToken },
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -177,7 +178,7 @@ export class KernelClient {
     return new KernelClient(`http://127.0.0.1:${port}`, child, authToken);
   }
   /** A client for a kernel service already running at `url`. */
-  static connect(url: string, authToken = process.env.EIGOS_KERNEL_AUTH_TOKEN) {
+  static connect(url: string, authToken = foundryEnv('KERNEL_AUTH_TOKEN')) {
     return new KernelClient(url.replace(/\/$/, ''), undefined, authToken);
   }
   private protocol?: Promise<number>;

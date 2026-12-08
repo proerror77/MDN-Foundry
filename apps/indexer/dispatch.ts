@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type pg from 'pg';
+import { foundryEnv } from '../../packages/core/env-compat.js';
 
 /** The Indexer's automation work: Scenario cleanup, rule scans and durable workflow runs. */
 export interface AutomationDispatch {
@@ -23,8 +24,9 @@ export interface AutomationDispatchOptions {
 }
 
 function configuredConcurrency(explicit?: number): number {
-  const raw = explicit ?? (process.env.EIGOS_AUTOMATION_CONCURRENCY
-    ? Number.parseInt(process.env.EIGOS_AUTOMATION_CONCURRENCY, 10) : 1);
+  const envVal = foundryEnv('AUTOMATION_CONCURRENCY');
+  const raw = explicit ?? (envVal
+    ? Number.parseInt(envVal, 10) : 1);
   if (!Number.isFinite(raw) || raw < 1) return 1;
   return Math.min(32, Math.floor(raw));
 }
@@ -34,7 +36,8 @@ function configuredConcurrency(explicit?: number): number {
  * discovery and a slow consumer does not delay the others. Runs stay durable rows claimed with leases; a productive
  * scan or a PostgreSQL `LISTEN eigos_automation` notification wakes idle runners, and `LISTEN eigos_changes` wakes
  * idle change consumers immediately after committed edits while polling remains as a fallback.
- * If any loop fails, the others stop after their current step and the first error is reported.
+ * Each loop isolates transient errors with bounded exponential backoff so a temporary DB failure does not crash
+ * the Indexer.
  */
 export async function dispatchAutomation(
   parts: AutomationDispatch,
@@ -105,35 +108,94 @@ export async function dispatchAutomation(
       .catch(() => { listenerError = true; })
       .finally(() => { reconnecting = undefined; });
   };
-  if (parts.pool) await connectListener();
-  async function cleanup() {
-    while (!stopped.aborted) {
-      ensureListener();
-      const cleaned = await parts.cleanup();
-      await pause(cleaned.more ? Math.min(1000, idleMs) : 60000);
+  const backoffMs = (errors: number) => Math.min(30_000, 250 * (2 ** Math.min(Math.max(0, errors - 1), 7)));
+  if (parts.pool) {
+    try {
+      await connectListener();
+    } catch (error) {
+      listenerError = true;
+      console.error(JSON.stringify({
+        event: 'automation_listener_error',
+        message: error instanceof Error ? error.message.slice(0, 240) : 'Initial LISTEN connection failed',
+      }));
     }
   }
-  async function scan(scanOne: (notifiedAt?: string) => Promise<boolean>) {
+  async function cleanup() {
+    let consecutiveErrors = 0;
+    while (!stopped.aborted) {
+      ensureListener();
+      try {
+        const cleaned = await parts.cleanup();
+        consecutiveErrors = 0;
+        await pause(cleaned.more ? Math.min(1000, idleMs) : 60000);
+      } catch (error) {
+        if (stopped.aborted) break;
+        consecutiveErrors++;
+        const waitMs = backoffMs(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'automation_cleanup_error',
+          consecutiveErrors,
+          backoffMs: waitMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown cleanup error',
+        }));
+        await pause(waitMs);
+      }
+    }
+  }
+  async function scan(scanOne: (notifiedAt?: string) => Promise<boolean>, index: number) {
+    let consecutiveErrors = 0;
     while (!stopped.aborted) {
       ensureListener();
       const seen = changeSeq;
-      if (await scanOne(lastChangeAt)) { wakeAll(); continue; }
-      if (seen === changeSeq) await scanIdle();
+      try {
+        const foundWork = await scanOne(lastChangeAt);
+        consecutiveErrors = 0;
+        if (foundWork) { wakeAll(); continue; }
+        if (seen === changeSeq) await scanIdle();
+      } catch (error) {
+        if (stopped.aborted) break;
+        consecutiveErrors++;
+        const waitMs = backoffMs(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'automation_scan_error',
+          scanIndex: index,
+          consecutiveErrors,
+          backoffMs: waitMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown scan error',
+        }));
+        await pause(waitMs);
+      }
     }
   }
   async function run() {
+    let consecutiveErrors = 0;
     while (!stopped.aborted) {
       const seen = found;
-      // The process signal, not a sibling failure, interrupts a run already in progress.
-      if (await parts.run(signal)) continue;
-      if (seen === found) await runnerIdle();
+      try {
+        // The process signal, not a sibling failure, interrupts a run already in progress.
+        const ran = await parts.run(signal);
+        consecutiveErrors = 0;
+        if (ran) continue;
+        if (seen === found) await runnerIdle();
+      } catch (error) {
+        if (stopped.aborted) break;
+        consecutiveErrors++;
+        const waitMs = backoffMs(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'automation_run_error',
+          consecutiveErrors,
+          backoffMs: waitMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown workflow runner error',
+        }));
+        await pause(waitMs);
+      }
     }
   }
   let failure: { error: unknown } | undefined;
   const settle = (loop: Promise<void>) => loop.catch(error => { failure ??= { error }; stop.abort(); });
   try {
     const runners = Array.from({ length: concurrency }, () => settle(run()));
-    await Promise.all([settle(cleanup()), ...parts.scans.map(scanOne => settle(scan(scanOne))), ...runners]);
+    await Promise.all([settle(cleanup()), ...parts.scans.map((scanOne, index) => settle(scan(scanOne, index))), ...runners]);
   } finally {
     if (listener) {
       await listener.query(`UNLISTEN ${channel}`).catch(() => {});

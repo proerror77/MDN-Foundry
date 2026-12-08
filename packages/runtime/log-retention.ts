@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
+import { foundryEnv } from '../core/env-compat.js';
 import { dirname, join } from 'node:path';
 import { Ontology } from '../ontology/model.js';
 import { processLogTarget } from '../ontology/process-definition.js';
@@ -97,7 +98,7 @@ export class ArchiveCodec {
 
 /** The archive this process reads, from EIGOS_LOG_ARCHIVE_DIR and EIGOS_ARCHIVE_BIN, if both are set. */
 export function configuredArchive(): { dir: string; codec: ArchiveCodec } | undefined {
-  const dir = process.env.EIGOS_LOG_ARCHIVE_DIR, binary = process.env.EIGOS_ARCHIVE_BIN;
+  const dir = foundryEnv('LOG_ARCHIVE_DIR'), binary = foundryEnv('ARCHIVE_BIN');
   return dir && binary ? { dir, codec: new ArchiveCodec(binary) } : undefined;
 }
 

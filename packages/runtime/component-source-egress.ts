@@ -4,6 +4,7 @@ import { request as httpRequest } from 'node:http';
 import { request } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
 import { InvalidInput, PermissionDenied, SourceReadFailure, digest } from '../core/identity.js';
 import { ontologyName, webhookMethod, webhookPath } from '../ontology/schema.js';
 import { allowsClassification, classificationSchema, type Classification } from '../ontology/classification.js';
@@ -469,9 +470,9 @@ export type ConfiguredComponentSources = {
 };
 
 export function configuredComponentSources(db: Database, env = process.env): ConfiguredComponentSources | undefined {
-  const file = env.EIGOS_COMPONENT_SOURCES_FILE;
+  const file = foundryEnv('COMPONENT_SOURCES_FILE', env);
   if (!file) return undefined;
-  const bundle = env.EIGOS_COMPONENT_SOURCE_SECRETS_FILE, key = env.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE;
+  const bundle = foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env), key = foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env);
   if (Boolean(bundle) !== Boolean(key)) throw new Error('Configure both component Source secrets files');
   const secrets = bundle && key ? new ComponentSourceSecrets(bundle, key) : undefined;
   return {

@@ -1,3 +1,4 @@
+import { foundryEnv } from '../../core/env-compat.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { KernelClient } from './client.js';
@@ -8,8 +9,8 @@ import { KernelClient } from './client.js';
  */
 export type KernelMode = 'off' | 'route' | 'shadow';
 export function kernelMode(): KernelMode {
-  const mode = process.env.EIGOS_KERNEL ?? 'off';
-  if (mode !== 'off' && mode !== 'route' && mode !== 'shadow') throw new Error('EIGOS_KERNEL must be off, route or shadow');
+  const mode = foundryEnv('KERNEL') ?? 'off';
+  if (mode !== 'off' && mode !== 'route' && mode !== 'shadow') throw new Error('FOUNDRY_KERNEL (or EIGOS_KERNEL) must be off, route or shadow');
   return mode;
 }
 
@@ -26,8 +27,8 @@ type Instance = { client?: KernelClient; ready: Promise<void>; state: 'loading' 
 export class KernelRegistry {
   private readonly instances = new Map<string, Instance>();
   /** `retryAfterMs` is how long a projection whose kernel failed to load it, or was lost, stays on the reference path. */
-  constructor(private readonly url = process.env.EIGOS_KERNEL_URL, private readonly binary = process.env.EIGOS_KERNEL_BIN,
-    private readonly limit = Number(process.env.EIGOS_KERNEL_INSTANCES ?? 2), private readonly database = process.env.EIGOS_KERNEL_DATABASE_URL,
+  constructor(private readonly url = foundryEnv('KERNEL_URL'), private readonly binary = foundryEnv('KERNEL_BIN'),
+    private readonly limit = Number(foundryEnv('KERNEL_INSTANCES') ?? 2), private readonly database = foundryEnv('KERNEL_DATABASE_URL'),
     private readonly retryAfterMs = 60_000) {}
 
   /**

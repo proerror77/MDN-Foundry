@@ -42,7 +42,7 @@ function authorize(access: Access, model: PublishedOntology, source: string, wri
   const provider = model.functions.get(definition.function)?.source;
   if (provider) access.source(model, provider);
   if (write) access.require(model.document.id, 'ingest_source', `${model.document.id}/datasource/${source}`);
-  access.read(model, definition.objectType);
+  access.readMetadata(model, definition.objectType);
   return definition;
 }
 

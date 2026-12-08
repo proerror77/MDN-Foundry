@@ -5,6 +5,7 @@ import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
 import {
+  ASYNC_ACTOR_OWNER_MIGRATION,
   applySchemaMigrations,
   createIndexConcurrently,
   ensureCheckConstraintOnline,
@@ -334,6 +335,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }, opts);
     },
   },
+  ASYNC_ACTOR_OWNER_MIGRATION,
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {

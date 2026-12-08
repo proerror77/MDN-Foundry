@@ -58,7 +58,11 @@ function authorize(access: Access, model: PublishedOntology, name: string) {
   return source;
 }
 export function resolveSourcePath(row: Record<string, unknown>, path: string): unknown {
-  return path.split('.').reduce<unknown>((value, key) => (value && typeof value === 'object' ? Reflect.get(value, key) : undefined), row);
+  return path.split('.').reduce<unknown>((value, key) => {
+    if (!value || typeof value !== 'object') return undefined;
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return undefined;
+    return Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined;
+  }, row);
 }
 
 function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputSchema>) {
@@ -369,10 +373,26 @@ export class Indexing {
     signal.addEventListener('abort', abort);
     try {
       await ensureListener();
+      let consecutiveErrors = 0;
       while (!signal.aborted) {
-        await ensureListener();
-        if (await this.runOne()) continue;
-        await Promise.race([new Promise<void>(resolve => { wake = resolve; }), delay(1000)]);
+        try {
+          await ensureListener();
+          const ran = await this.runOne();
+          consecutiveErrors = 0;
+          if (ran) continue;
+          await Promise.race([new Promise<void>(resolve => { wake = resolve; }), delay(1000, undefined, { signal }).catch(() => {})]);
+        } catch (error) {
+          if (signal.aborted) break;
+          consecutiveErrors++;
+          const backoffMs = Math.min(30_000, 250 * (2 ** Math.min(consecutiveErrors - 1, 7)));
+          console.error(JSON.stringify({
+            event: 'indexing_loop_error',
+            consecutiveErrors,
+            backoffMs,
+            message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown indexing loop error',
+          }));
+          await delay(backoffMs, undefined, { signal }).catch(() => {});
+        }
       }
     } finally {
       signal.removeEventListener('abort', abort);

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, requireScope } from '../core/identity.js';
 import { ontologyName } from '../ontology/schema.js';
-import { Access } from './access.js';
+import { Access, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
@@ -27,7 +27,7 @@ const checkpointSchema = z.strictObject({
 });
 type Checkpoint = z.output<typeof checkpointSchema>;
 type RuleRow = {
-  id: string; owner: string; ontology: string; revision: number; enabled: boolean;
+  id: string; owner: string; actor_owner?: string | null; ontology: string; revision: number; enabled: boolean;
   body: { machineryReview: unknown; checkpoint?: unknown; attemptedRelease?: string }; scopes: unknown;
   last_scan: Date | null; error: string | null;
 };
@@ -59,12 +59,12 @@ export class MachineryReviews {
       const scopes = JSON.stringify(access.principal.scopes);
       const result = id
         ? await this.db.query<Saved>(`UPDATE ${this.db.schema}.object_rules
-            SET name=$4,body=$5,enabled=$6,scopes=$7,revision=revision+1,error=NULL,last_scan=NULL
+            SET name=$4,body=$5,enabled=$6,scopes=$7,actor_owner=$9,revision=revision+1,error=NULL,last_scan=NULL
             WHERE id=$1 AND owner=$2 AND ontology=$3 AND revision=$8 AND body ? 'machineryReview'
-            RETURNING id,revision`, [id, owner, model.document.id, input.name, body, enabled, scopes, revision], client)
-        : await this.db.query<Saved>(`INSERT INTO ${this.db.schema}.object_rules(id,owner,ontology,name,body,revision,enabled,scopes)
-            VALUES($1,$2,$3,$4,$5,1,$6,$7) RETURNING id,revision`,
-          [randomUUID(), owner, model.document.id, input.name, body, enabled, scopes], client);
+            RETURNING id,revision`, [id, owner, model.document.id, input.name, body, enabled, scopes, revision, access.actorOwner], client)
+        : await this.db.query<Saved>(`INSERT INTO ${this.db.schema}.object_rules(id,owner,actor_owner,ontology,name,body,revision,enabled,scopes)
+            VALUES($1,$2,$3,$4,$5,$6,1,$7,$8) RETURNING id,revision`,
+          [randomUUID(), owner, access.actorOwner, model.document.id, input.name, body, enabled, scopes], client);
       if (!result.rowCount) throw new Conflict('Machinery review changed or is unavailable');
       return { ...definition, ...result.rows[0]!, enabled };
     });
@@ -86,7 +86,7 @@ export class MachineryReviews {
   private async report(access: Access, model: PublishedOntology, row: RuleRow, checkpoint: Checkpoint) {
     const definition = this.definition(access, model, row);
     if (checkpoint.release !== model.release) throw new Conflict('The publication changed. Run the review again.');
-    return this.db.withOwner(access.principal.owner, () => analyzeMachinery(this.db, access, model,
+    return this.db.withOwner(access.actorOwner, () => analyzeMachinery(this.db, access, model,
       machineryAnalysisSchema.parse({
         type: definition.type, from: checkpoint.from, to: checkpoint.to,
         mining: { minCases: definition.minCases }, includeIdle: false, durationClock: definition.durationClock,
@@ -104,7 +104,7 @@ export class MachineryReviews {
     const checkpoint: Checkpoint = { release: model.release, to: previous?.to ?? to.toISOString(),
       from: previous?.from ?? new Date(to.getTime() - definition.periodDays * day).toISOString() };
     const report = await this.report(access, model, row, checkpoint);
-    await this.db.withOwner(access.principal.owner, async () => {
+    await this.db.withOwner(access.actorOwner, async () => {
       if (!await access.canReturn(access.dataRequirements()))
         throw new Conflict('Machinery review permissions changed');
     });
@@ -153,7 +153,12 @@ export class MachineryReviews {
       if (!row) return false;
       await this.db.query('SAVEPOINT run_periodic_review', [], client);
       try {
-        const principal = { owner: row.owner, scopes: z.array(z.string()).parse(row.scopes) };
+        const actorOwner = row.actor_owner ?? row.owner;
+        const principal: ScopedPrincipal = {
+          owner: row.owner,
+          ...(actorOwner !== row.owner ? { actorOwner } : {}),
+          scopes: z.array(z.string()).parse(row.scopes),
+        };
         requireScope(principal, 'ontology:read');
         const model = await this.metadata.active(row.ontology);
         const access = await Access.load(this.db, principal);

@@ -46,6 +46,7 @@ export function startMcpTiming(res: Response) {
     if (!parsed.success) return;
     const entry: Call = { mcpRequestId: randomUUID(), tool: parsed.data.params.name, clientId };
     call = entry;
+    res.setHeader('X-Foundry-MCP-Request-Id', entry.mcpRequestId);
     res.setHeader('X-EIGOS-MCP-Request-Id', entry.mcpRequestId);
     return {
       start() { entry.toolStartedAt = new Date().toISOString(); },

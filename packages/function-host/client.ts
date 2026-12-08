@@ -4,6 +4,7 @@ import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { foundryEnv } from '../core/env-compat.js';
 
 /**
  * Client of the function host (`function-host/`, F1). The host runs Functions compiled to WebAssembly components of
@@ -234,10 +235,10 @@ export function defaultFunctionHostDataDir(): string {
 }
 
 export function defaultFunctionHost(): Promise<FunctionHostClient> | undefined {
-  const url = process.env.EIGOS_FUNCTION_HOST_URL, binary = process.env.EIGOS_FUNCTION_HOST_BIN;
+  const url = foundryEnv('FUNCTION_HOST_URL'), binary = foundryEnv('FUNCTION_HOST_BIN');
   if (url) return shared ??= Promise.resolve(FunctionHostClient.connect(url));
   if (!binary) return undefined;
-  const dataDir = process.env.EIGOS_FUNCTION_HOST_DATA || defaultFunctionHostDataDir();
+  const dataDir = foundryEnv('FUNCTION_HOST_DATA') || defaultFunctionHostDataDir();
   const started = shared ??= FunctionHostClient.start(binary, { EIGOS_FUNCTION_HOST_DATA: dataDir }).catch(error => {
     if (shared === started) shared = undefined;
     throw error;
@@ -246,6 +247,6 @@ export function defaultFunctionHost(): Promise<FunctionHostClient> | undefined {
 }
 /** Forgets a local host that could not be reached, so the next use starts another. */
 export function lostFunctionHost(host: FunctionHostClient) {
-  if (process.env.EIGOS_FUNCTION_HOST_URL) return;
+  if (foundryEnv('FUNCTION_HOST_URL')) return;
   void shared?.then(current => { if (current === host) { shared = undefined; void host.stop(); } }, () => undefined);
 }

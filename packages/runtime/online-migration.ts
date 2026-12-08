@@ -355,6 +355,23 @@ export interface AppliedSchemaMigration {
   appliedAt: string;
 }
 
+/**
+ * Additive expand-only migration persisting `actor_owner` on async execution tables so
+ * organization-scoped action effects, object rules, and workflow runs reconstruct their
+ * verified member actor identity cleanly.
+ */
+export const ASYNC_ACTOR_OWNER_MIGRATION: SchemaMigrationStep = {
+  id: 'async-runtime-actor-owner',
+  phase: 'expand',
+  description: 'Add nullable actor_owner column to action_effects, object_rules, and workflow_runs',
+  onlineSafe: true,
+  async apply(db, options) {
+    await ensureColumnOnline(db, { table: 'action_effects', column: 'actor_owner', definition: 'text' }, options);
+    await ensureColumnOnline(db, { table: 'object_rules', column: 'actor_owner', definition: 'text' }, options);
+    await ensureColumnOnline(db, { table: 'workflow_runs', column: 'actor_owner', definition: 'text' }, options);
+  },
+};
+
 export async function initializeSchemaMigrations(db: Database, client?: Sql): Promise<void> {
   const s = db.schema;
   const exists = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.schema_migrations`], client)).rows[0]?.reg;

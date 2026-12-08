@@ -71,7 +71,7 @@ export class Applications {
   constructor(private readonly db: Database) {}
   async saveView(access: Access, model: PublishedOntology, raw: unknown) {
     const input = objectViewSchema.parse(raw);
-    access.read(model, input.type);
+    access.readMetadata(model, input.type);
     for (const field of input.properties) model.propertyName(input.type, input.type, field);
     for (const link of input.links) model.navigation(input.type, link);
     for (const action of input.actions) {
@@ -101,7 +101,7 @@ export class Applications {
     });
   }
   async view(access: Access, model: PublishedOntology, type: string) {
-    access.read(model, type);
+    access.readMetadata(model, type);
     const row = (
       await this.db.query(
         `SELECT body,revision FROM ${this.db.schema}.object_views WHERE owner=$1 AND ontology=$2 AND type=$3`,

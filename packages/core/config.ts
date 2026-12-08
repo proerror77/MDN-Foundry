@@ -1,5 +1,8 @@
 import { isIP } from 'node:net';
 import { z } from 'zod';
+import { foundryEnv, foundryHeader, normalizeFoundryEnv } from './env-compat.js';
+
+export { foundryEnv, foundryHeader, normalizeFoundryEnv };
 
 // A bare lowercase DNS hostname of at least two labels: no scheme, port, path or trailing dot.
 const hostname = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -88,7 +91,8 @@ export const configSchema = z.object({
 });
 export type Config = z.infer<typeof configSchema>;
 export function readConfig(env = process.env): Config {
-  const config = configSchema.parse(env);
+  const normalizedEnv = normalizeFoundryEnv(env);
+  const config = configSchema.parse(normalizedEnv);
   if (config.EIGOS_DIDI_PA_ORDERS_ENABLED === 'true' && config.EIGOS_DIDI_PA_READS_ENABLED !== 'true')
     throw new Error('DiDi PA ordering requires DiDi PA reads');
   if (config.EIGOS_AUTH_MODE === 'development') {

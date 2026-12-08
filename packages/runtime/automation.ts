@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest, requireScope, type Principal } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { ontologyName, objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
-import { Access, PermissionDenied, type Requirement } from './access.js';
+import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
 import { Database, type Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import type { Actions } from './actions.js';
@@ -32,9 +32,13 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const storedPrincipalSchema = z.object({ scopes: z.array(z.string()), memberAccess: z.literal(true).optional() });
 const encodePrincipalScopes = (principal: Principal) =>
   JSON.stringify(principal.memberAccess ? { scopes: principal.scopes, memberAccess: true } : principal.scopes);
-const decodePrincipal = (owner: string, raw: unknown): Principal => {
+const decodePrincipal = (owner: string, raw: unknown, actorOwner?: string | null): ScopedPrincipal => {
   const identity = storedPrincipalSchema.parse(Array.isArray(raw) ? { scopes: raw } : raw);
-  return { owner, ...identity };
+  return {
+    owner,
+    ...(actorOwner && actorOwner !== owner ? { actorOwner } : {}),
+    ...identity,
+  };
 };
 
 const binding = z.union([
@@ -216,6 +220,7 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_visibility text;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_reconciled_at timestamptz;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0;
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS actor_owner text;
     UPDATE ${db.schema}.object_rules SET enabled=false,error='Re-save the rule to record its original authorization scopes' WHERE scopes IS NULL AND enabled;
     CREATE TABLE IF NOT EXISTS ${db.schema}.rule_matches(rule_id uuid NOT NULL REFERENCES ${db.schema}.object_rules(id),type text NOT NULL,id text NOT NULL,matched boolean NOT NULL,revision bigint NOT NULL,PRIMARY KEY(rule_id,type,id));
     ALTER TABLE ${db.schema}.rule_matches ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 0;
@@ -230,6 +235,7 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS trigger_depth integer NOT NULL DEFAULT 0;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS actor_owner text;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_context jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_evidence jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_tool_calls integer NOT NULL DEFAULT 0;
@@ -395,7 +401,7 @@ export class Automation {
       }
       const result = input.id
         ? await this.db.query(
-            `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,revision=revision+1,error=NULL,consecutive_failures=0,scopes=$8,last_scan=NULL,process_cursor=NULL,process_commit=0,
+            `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,revision=revision+1,error=NULL,consecutive_failures=0,scopes=$8,actor_owner=$9,last_scan=NULL,process_cursor=NULL,process_commit=0,
               match_commit=NULL,match_release=NULL,match_visibility=NULL,match_reconciled_at=NULL WHERE id=$1 AND owner=$2 AND revision=$6 AND ontology=$7 AND NOT (body ? 'machineryReview') RETURNING revision`,
             [
               id,
@@ -406,14 +412,16 @@ export class Automation {
               input.revision,
               model.document.id,
               encodePrincipalScopes(access.principal),
+              access.actorOwner,
             ],
             client,
           )
         : await this.db.query(
-            `INSERT INTO ${this.db.schema}.object_rules(id,owner,ontology,name,body,revision,enabled,scopes) VALUES($1,$2,$3,$4,$5,1,$6,$7) RETURNING revision`,
+            `INSERT INTO ${this.db.schema}.object_rules(id,owner,actor_owner,ontology,name,body,revision,enabled,scopes) VALUES($1,$2,$3,$4,$5,$6,1,$7,$8) RETURNING revision`,
             [
               id,
               access.principal.owner,
+              access.actorOwner,
               model.document.id,
               input.name,
               input,
@@ -428,7 +436,7 @@ export class Automation {
       if ('effect' in input) await this.db.query(`UPDATE ${this.db.schema}.object_rules SET effect_release=$2 WHERE id=$1`,
         [id,model.release],client);
       if (target) {
-        await this.db.setOwner(client, graph.owner);
+        await this.db.setOwner(client, access.actorOwner);
         // Commit numbers follow visibility, so the start needs no write lock: a transition that commits later is after it.
         const start = await processStart(this.db, graph.owner, target, client, 'replayFrom' in input ? input.replayFrom : undefined);
         await this.db.query(`UPDATE ${this.db.schema}.object_rules SET process_commit=$2,process_cursor=$3 WHERE id=$1`,
@@ -450,7 +458,7 @@ export class Automation {
     const {type,cursor} = processBindingsSchema.parse(raw);
     requireScope(access.principal,'ontology:read');
     access.require(model.document.id,'view_definition',model.document.id);
-    return this.db.withOwner(access.principal.owner,()=>this.db.transaction(async client=>{
+    return this.db.withOwner(access.actorOwner,()=>this.db.transaction(async client=>{
       await this.active(model,client);
       await access.refresh(client);
       const graph = new Objects(this.db,model,access,client);
@@ -813,10 +821,11 @@ export class Automation {
         release: model.release,
       });
       const inserted = await this.db.query(
-        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
         [
           randomUUID(),
           access.principal.owner,
+          access.actorOwner,
           model.document.id,
           model.release,
           input.requestId,
@@ -897,7 +906,8 @@ export class Automation {
         )
       ).rows[0];
       if (!rule) return false;
-      await this.db.setOwner(client, String(rule.owner));
+      const actorOwner = String(rule.actor_owner ?? rule.owner);
+      await this.db.setOwner(client, actorOwner);
       await this.db.query(
         `UPDATE ${this.db.schema}.object_rules SET last_scan=now() WHERE id=$1`,
         [rule.id],
@@ -905,7 +915,7 @@ export class Automation {
       );
       await this.db.query('SAVEPOINT rule_scan', [], client);
       try {
-        const principal = decodePrincipal(String(rule.owner), rule.scopes);
+        const principal = decodePrincipal(String(rule.owner), rule.scopes, actorOwner);
         requireScope(principal, 'ontology:write');
         const model = await this.metadata.active(rule.ontology, client, true),
           access = await Access.load(this.db, principal, client);
@@ -1050,10 +1060,11 @@ export class Automation {
           const fingerprint = digest([ruleId, revision, item.ref, generation]);
           const requestId = 'rule:' + fingerprint;
           const inserted = await this.db.query(
-            `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,trigger_depth) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+            `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,trigger_depth) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
             [
               randomUUID(),
               owner,
+              access.actorOwner,
               model.document.id,
               model.release,
               requestId,
@@ -1093,10 +1104,11 @@ export class Automation {
           const fingerprint = digest([ruleId, revision, ref, generation, 'removed']);
           const requestId = 'rule:' + fingerprint;
           const inserted = await this.db.query(
-            `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,trigger_depth) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+            `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,trigger_depth) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
             [
               randomUUID(),
               owner,
+              access.actorOwner,
               model.document.id,
               model.release,
               requestId,
@@ -1200,9 +1212,9 @@ export class Automation {
           }],
         } : body;
         const inserted = await this.db.query(
-          `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
-          [randomUUID(), owner, model.document.id, model.release, 'process-rule:' + fingerprint, fingerprint, 'workflow' in input ? input.workflow : null,
+          `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+          [randomUUID(), owner, access.actorOwner, model.document.id, model.release, 'process-rule:' + fingerprint, fingerprint, 'workflow' in input ? input.workflow : null,
             bound, object, encodePrincipalScopes(access.principal), availableAt, trigger, depth], client);
         if (inserted.rowCount) enqueued = true;
       }
@@ -1214,7 +1226,7 @@ export class Automation {
   }
   private async verifyProcessTrigger(graph: Objects, object: ObjectRef, trigger: ProcessTrigger, firstStep: boolean) {
     const { access, client, model, owner } = graph;
-    await this.db.setOwner(client, owner);
+    await this.db.setOwner(client, access.actorOwner);
     const current = await this.db.query(
       `SELECT 1 FROM ${this.db.schema}.object_rules WHERE id=$1 AND owner=$2 AND ontology=$3 AND revision=$4 AND enabled FOR SHARE`,
       [trigger.ruleId, owner, model.document.id, trigger.revision], client);
@@ -1313,7 +1325,8 @@ export class Automation {
     const started = performance.now();
     let profile: DatabaseProfile | undefined;
     try {
-      await this.db.withOwner(String(row.owner), () => withOperationTiming(correlation,
+      const actorOwner = String(row.actor_owner ?? row.owner);
+      await this.db.withOwner(actorOwner, () => withOperationTiming(correlation,
         () => profileDatabase(measured => { profile = measured; return this.executeRun(row, token, signal); })));
     } finally {
       console.info(JSON.stringify({
@@ -1342,8 +1355,9 @@ export class Automation {
       if (Number(row.trigger_depth ?? 0) > MAX_TRIGGER_DEPTH) {
         throw new Conflict(`Workflow recursion limit exceeded (depth ${Number(row.trigger_depth)} > ${MAX_TRIGGER_DEPTH})`);
       }
+      const actorOwner = String(row.actor_owner ?? row.owner);
       const model = await this.metadata.get(row.release),
-        access = await Access.load(this.db, decodePrincipal(String(row.owner), row.scopes));
+        access = await Access.load(this.db, decodePrincipal(String(row.owner), row.scopes, actorOwner));
       requireScope(access.principal, 'ontology:write');
       const { steps, proposal } = workflowSchema.parse(row.body);
       const trigger = row.process_trigger ? processTriggerSchema.parse(row.process_trigger) : undefined;
