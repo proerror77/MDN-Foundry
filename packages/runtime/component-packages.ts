@@ -314,6 +314,144 @@ export async function listAppliedComponentPackages(
   return (await db.query(sql, params, client)).rows.map(mapAppliedComponentRow);
 }
 
+const functionTestCaseSchema = z.strictObject({
+  name: z.string().min(1).max(120),
+  input: z.unknown(),
+  expectedOutput: z.unknown(),
+});
+
+export const registerFunctionComponentSchema = z.strictObject({
+  name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,79}$/),
+  functionKind: z.enum(['row_transform', 'query_function']).default('row_transform'),
+  language: z.enum(['typescript', 'javascript']).default('javascript'),
+  version: semverSchema.default('1.0.0'),
+  description: z.string().min(1).max(1000).default('AI FDE verified Foundry function'),
+  source: z.string().min(1).max(32_768),
+  sourceDigest: sha256Schema,
+  testCases: z.array(functionTestCaseSchema).min(1).max(20),
+  targetObjectType: ontologyName.optional(),
+  proposalId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+});
+
+export type RegisterFunctionComponentInput = z.infer<typeof registerFunctionComponentSchema>;
+
+/**
+ * Registers a sandbox-verified Foundry Function component (e.g. Row Transform or Query Function)
+ * into Foundry's governed `applied_component_packages` and append-only `applied_component_history`
+ * ledger without mutating active Ontology projections.
+ */
+export async function registerFunctionComponent(
+  db: Database,
+  access: Access,
+  model: PublishedOntology,
+  raw: unknown,
+): Promise<AppliedComponentPackageRecord & {
+  name: string;
+  functionKind: 'row_transform' | 'query_function';
+  language: 'typescript' | 'javascript';
+  sourceDigest: string;
+  testCount: number;
+}> {
+  const input = registerFunctionComponentSchema.parse(raw);
+  access.require(model.document.id, 'edit_definition', model.document.id);
+  const actualSourceDigest = createHash('sha256').update(input.source, 'utf8').digest('hex');
+  if (actualSourceDigest !== input.sourceDigest.toLowerCase()) {
+    throw new Conflict('Function sourceDigest does not match source bytes');
+  }
+  if (input.targetObjectType && !model.objects.has(input.targetObjectType)) {
+    throw new InvalidInput(`Unknown targetObjectType "${input.targetObjectType}"`);
+  }
+  const slugBase = input.name
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .toLowerCase()
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56) || 'function';
+  const product = `fn-${slugBase}`;
+  const manifest: Record<string, unknown> = {
+    format: 'mdn-function-source-v1',
+    kind: 'function',
+    product,
+    name: input.name,
+    functionKind: input.functionKind,
+    language: input.language,
+    version: input.version,
+    description: input.description,
+    ontology: model.document.id,
+    source: input.source,
+    sourceDigest: actualSourceDigest,
+    testCases: input.testCases,
+    ...(input.targetObjectType ? { targetObjectType: input.targetObjectType } : {}),
+    ...(input.proposalId ? { proposalId: input.proposalId } : {}),
+  };
+  const packageDigest = digest(manifest);
+
+  const saved = await db.transaction(async client => {
+    await initializeComponentPackages(db, client);
+    const existing = (
+      await db.query<{ active_release: string }>(
+        `SELECT active_release FROM ${db.schema}.applied_component_packages WHERE ontology=$1 AND kind='function' AND product=$2`,
+        [model.document.id, product],
+        client,
+      )
+    ).rows[0];
+    const previousRelease = existing?.active_release ?? model.release;
+    const { rows } = await db.query(
+      `INSERT INTO ${db.schema}.applied_component_packages
+        (ontology, kind, product, version, package_digest, archive_digest, active_release, previous_release, manifest, applied_by)
+       VALUES ($1, 'function', $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+       ON CONFLICT (ontology, kind, product) DO UPDATE SET
+         version = EXCLUDED.version,
+         package_digest = EXCLUDED.package_digest,
+         archive_digest = EXCLUDED.archive_digest,
+         active_release = EXCLUDED.active_release,
+         previous_release = EXCLUDED.previous_release,
+         manifest = EXCLUDED.manifest,
+         applied_by = EXCLUDED.applied_by,
+         applied_at = now()
+       RETURNING *`,
+      [
+        model.document.id,
+        product,
+        input.version,
+        packageDigest,
+        actualSourceDigest,
+        model.release,
+        previousRelease,
+        JSON.stringify(manifest),
+        access.actorOwner,
+      ],
+      client,
+    );
+    await db.query(
+      `INSERT INTO ${db.schema}.applied_component_history
+        (ontology, kind, product, action, version, package_digest, archive_digest, active_release, previous_release, applied_by)
+       VALUES ($1, 'function', $2, 'apply', $3, $4, $5, $6, $7, $8)`,
+      [
+        model.document.id,
+        product,
+        input.version,
+        packageDigest,
+        actualSourceDigest,
+        model.release,
+        previousRelease,
+        access.actorOwner,
+      ],
+      client,
+    );
+    return mapAppliedComponentRow(rows[0]!);
+  });
+
+  return {
+    ...saved,
+    name: input.name,
+    functionKind: input.functionKind,
+    language: input.language,
+    sourceDigest: actualSourceDigest,
+    testCount: input.testCases.length,
+  };
+}
+
 export type FunctionRollbackState = {
   kind: 'function';
   previousFunctions: Record<string, OntologyDocument['functionTypes'][number] | null>;

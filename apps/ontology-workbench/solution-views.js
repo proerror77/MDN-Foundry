@@ -104,6 +104,38 @@ function summarizeSolution(views = []) {
   return { metrics: metrics.length, lists, approvals, actions, worklists };
 }
 
+export function buildPreviewInstallation(previewSpec) {
+  if (!previewSpec || typeof previewSpec !== 'object') return null;
+  const previewActions = previewSpec.previewActions ?? {};
+  const views = (Array.isArray(previewSpec.views) ? previewSpec.views : []).map((v) => ({
+    id: v.id,
+    title: v.title,
+    kind: v.kind,
+    objectType: v.objectType,
+    columns: Array.isArray(v.columns) ? v.columns : Array.isArray(previewSpec.columns) ? previewSpec.columns : [],
+    where: v.where ?? {},
+    action:
+      v.action && previewActions[v.action]
+        ? {
+            name: previewActions[v.action].name,
+            parameters: previewActions[v.action].parameters ?? { type: 'object', properties: {} },
+            objectInputs: Array.isArray(previewActions[v.action].objectInputs) ? previewActions[v.action].objectInputs : [],
+          }
+        : v.action
+          ? { name: v.action, parameters: { type: 'object', properties: {} }, objectInputs: [] }
+          : undefined,
+  }));
+  return {
+    id: `aifde-preview:${previewSpec.id || 'draft'}`,
+    solution: previewSpec.id || 'workshop-preview',
+    title: previewSpec.title || previewSpec.id || 'Workshop 视图预览',
+    version: `${previewSpec.version || '1.0.0'}-preview`,
+    views,
+    filters: Array.isArray(previewSpec.filters) ? previewSpec.filters : [],
+    isAiFdePreview: true,
+  };
+}
+
 // Installed applications always operate on the selected live owner/organization.
 export async function renderSolutionViews(container, ctx) {
   const {
@@ -112,15 +144,18 @@ export async function renderSolutionViews(container, ctx) {
     heading,
     surface,
     empty,
+    notice,
     service,
     request,
     jsonSchemaForm,
     ontology,
     organization,
     installationId,
+    previewSpec,
+    onExitPreview,
   } = ctx;
 
-  const { items } = await service('installed_solution_views');
+  const items = previewSpec ? [] : (await service('installed_solution_views')).items;
 
   const home = () => {
     container.replaceChildren(
@@ -138,7 +173,7 @@ export async function renderSolutionViews(container, ctx) {
                 element(
                   'div',
                   { class: 'app-card-head' },
-                  element('h2', { class: 'app-card-title' }, item.solution),
+                  element('h2', { class: 'app-card-title' }, item.title || item.solution),
                   element('span', { class: 'badge' }, `v${item.version}`),
                 ),
                 element(
@@ -168,7 +203,43 @@ export async function renderSolutionViews(container, ctx) {
   const liveQuery = (query) => request('/ontology/query', { ...scope, query });
 
   async function open(installation) {
+    const readOnlyPreview = Boolean(installation.isAiFdePreview);
     const classified = classifySolutionViews(installation.views);
+    const previewBanner = readOnlyPreview
+      ? element(
+          'div',
+          {
+            class: 'aifde-workshop-preview-banner',
+            'data-testid': 'aifde-workshop-preview-banner',
+            role: 'status',
+          },
+          element(
+            'div',
+            { class: 'aifde-workshop-preview-banner-left' },
+            element('span', { class: 'aifde-workshop-preview-pill' }, 'AI FDE 只读预览 · 未安装'),
+            element(
+              'span',
+              { class: 'aifde-workshop-preview-text' },
+              '正在使用真实本体记录实时只读渲染此 Workshop 视图，未写入已安装业务应用（installed_solution_views 零变更）。',
+            ),
+          ),
+          (() => {
+            const exitBtn = button(
+              '退出预览',
+              () => {
+                if (typeof onExitPreview === 'function') {
+                  void onExitPreview();
+                } else {
+                  home();
+                }
+              },
+              'aifde-btn-sm',
+            );
+            exitBtn.dataset.testid = 'aifde-workshop-exit-preview-btn';
+            return exitBtn;
+          })(),
+        )
+      : null;
     const kpiStrip = classified.metrics.length
       ? element('section', { class: 'kpi-strip', 'aria-label': '关键指标' })
       : null;
@@ -178,10 +249,13 @@ export async function renderSolutionViews(container, ctx) {
 
     container.replaceChildren(
       ...[
+        previewBanner,
         heading(
-          installation.solution,
-          `版本 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`,
-          button('应用列表', home),
+          installation.title || installation.solution,
+          readOnlyPreview
+            ? `只读预览 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`
+            : `版本 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`,
+          readOnlyPreview ? null : button('应用列表', home),
         ),
         kpiStrip,
         nav,
@@ -268,8 +342,12 @@ export async function renderSolutionViews(container, ctx) {
       let requestId = crypto.randomUUID();
       let previousInput;
       const submit = button(
-        '提交操作',
+        readOnlyPreview ? '只读预览中已禁用提交' : '提交操作',
         async () => {
+          if (readOnlyPreview) {
+            notice?.('当前为 AI FDE 只读预览模式，请通过四眼提案审批落地后再执行操作。');
+            return;
+          }
           if (!target.isConnected) return;
           const input = form.read();
           const fingerprint = JSON.stringify(input);
@@ -288,6 +366,9 @@ export async function renderSolutionViews(container, ctx) {
         },
         'primary',
       );
+      if (readOnlyPreview) {
+        submit.disabled = true;
+      }
       const closeBtn = button('收起', () => target.replaceChildren(), 'ghost');
       closeBtn.type = 'button';
       target.replaceChildren(
@@ -353,8 +434,17 @@ export async function renderSolutionViews(container, ctx) {
       const actions = element('div');
       const inspectorPane = element('aside', { class: 'workshop-inspector', 'aria-label': '对象检视器' }, detail, actions);
 
+      const activeFilterValues = new Map();
+      const previewFilters =
+        readOnlyPreview && Array.isArray(installation.filters) && installation.filters.length && isSplitView
+          ? installation.filters
+          : [];
+      const filterChipsBar = previewFilters.length
+        ? element('div', { class: 'aifde-workshop-filter-bar', 'data-testid': 'aifde-workshop-filters' })
+        : null;
+
       if (isSplitView) {
-        section.append(viewBar, element('div', { class: 'workshop-split' }, results, inspectorPane));
+        section.append(...[viewBar, filterChipsBar, element('div', { class: 'workshop-split' }, results, inspectorPane)].filter(Boolean));
       } else {
         section.append(viewBar, results, detail, actions);
       }
@@ -447,13 +537,24 @@ export async function renderSolutionViews(container, ctx) {
                   element(
                     'div',
                     { class: 'inspector-actions' },
-                    commands.map((candidate, idx) =>
-                      button(
-                        candidate.title,
-                        () => actionForm(candidate, object, actions, refresh),
+                    commands.map((candidate, idx) => {
+                      const actBtn = button(
+                        readOnlyPreview ? `${candidate.title}（预览只读）` : candidate.title,
+                        () => {
+                          if (readOnlyPreview) {
+                            notice?.('AI FDE 只读预览模式下不执行写操作，请审批落地后使用。');
+                            return;
+                          }
+                          actionForm(candidate, object, actions, refresh);
+                        },
                         idx === 0 ? 'primary' : '',
-                      ),
-                    ),
+                      );
+                      if (readOnlyPreview) {
+                        actBtn.disabled = true;
+                        actBtn.title = 'AI FDE 只读预览模式已禁用写操作';
+                      }
+                      return actBtn;
+                    }),
                   ),
               ),
               element(
@@ -479,19 +580,63 @@ export async function renderSolutionViews(container, ctx) {
         }
       }
 
+      function renderPreviewFilterChips() {
+        if (!filterChipsBar) return;
+        const nodes = [];
+        for (const flt of previewFilters) {
+          const vals = Array.isArray(flt.values) && flt.values.length
+            ? flt.values
+            : [...new Set(currentItems.map((obj) => obj.properties?.[flt.property]).filter((v) => v != null))].slice(0, 6);
+          if (!vals.length) continue;
+          const selected = activeFilterValues.get(flt.property);
+          const group = element(
+            'div',
+            { class: 'aifde-workshop-filter-group' },
+            element('span', { class: 'aifde-workshop-filter-label' }, `${flt.label || flt.property}：`),
+            (() => {
+              const allBtn = button(
+                '全部',
+                () => {
+                  activeFilterValues.delete(flt.property);
+                  renderPreviewFilterChips();
+                  renderFilteredTable(currentCursor, pageToken);
+                },
+                `aifde-btn-sm${selected === undefined ? ' primary' : ''}`,
+              );
+              return allBtn;
+            })(),
+            ...vals.map((val) =>
+              button(
+                String(val),
+                () => {
+                  activeFilterValues.set(flt.property, val);
+                  renderPreviewFilterChips();
+                  renderFilteredTable(currentCursor, pageToken);
+                },
+                `aifde-btn-sm${selected === val ? ' primary' : ''}`,
+              ),
+            ),
+          );
+          nodes.push(group);
+        }
+        filterChipsBar.replaceChildren(...nodes);
+      }
+
       function renderFilteredTable(cursor, pageToken) {
         const needle = searchInput.value.trim().toLowerCase();
-        const visibleItems = needle
-          ? currentItems.filter((obj) => {
-              if (obj.ref.id.toLowerCase().includes(needle)) return true;
-              const titleInfo = extractObjectTitle(obj);
-              if (titleInfo && titleInfo.text.toLowerCase().includes(needle)) return true;
-              return (view.columns ?? []).some((col) => {
-                const v = obj.properties[col];
-                return v != null && String(v).toLowerCase().includes(needle);
-              });
-            })
-          : currentItems;
+        const visibleItems = currentItems.filter((obj) => {
+          for (const [prop, expected] of activeFilterValues.entries()) {
+            if (obj.properties?.[prop] !== expected) return false;
+          }
+          if (!needle) return true;
+          if (obj.ref.id.toLowerCase().includes(needle)) return true;
+          const titleInfo = extractObjectTitle(obj);
+          if (titleInfo && titleInfo.text.toLowerCase().includes(needle)) return true;
+          return (view.columns ?? []).some((col) => {
+            const v = obj.properties[col];
+            return v != null && String(v).toLowerCase().includes(needle);
+          });
+        });
 
         rowElements = new Map();
 
@@ -613,6 +758,7 @@ export async function renderSolutionViews(container, ctx) {
         countBadge.hidden = false;
         countBadge.textContent = `${currentItems.length} 条记录${pageToken ? '+' : ''}`;
 
+        renderPreviewFilterChips();
         renderFilteredTable(cursor, pageToken);
 
         if (!keepForm) {
@@ -638,6 +784,11 @@ export async function renderSolutionViews(container, ctx) {
 
       async function updateFreshness(force = false) {
         if (!section.isConnected) return;
+        if (readOnlyPreview) {
+          freshness.replaceChildren(renderSyncPill(element, 'fresh', '只读预览 · 实时查询'));
+          await refresh(undefined, false);
+          return;
+        }
         if (pending) {
           if (force) queuedForce = true;
           return;
@@ -733,6 +884,13 @@ export async function renderSolutionViews(container, ctx) {
     }
   }
 
+  if (previewSpec) {
+    const previewInstallation = buildPreviewInstallation(previewSpec);
+    if (previewInstallation) {
+      await open(previewInstallation);
+      return;
+    }
+  }
   const selected = items.find((item) => item.id === installationId);
   if (selected) await open(selected);
   else home();

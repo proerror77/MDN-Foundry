@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { stripTypeScriptTypes } from 'node:module';
+import vm from 'node:vm';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
 import { foundryEnv } from '../../packages/core/env-compat.js';
@@ -10,7 +12,11 @@ export type GovernedOntologyServiceOperation =
   | 'get_branch'
   | 'review_branch'
   | 'merge_branch'
-  | 'register_pipeline';
+  | 'register_pipeline'
+  | 'register_function_component'
+  | 'save_workshop_view'
+  | 'object_view'
+  | 'save_object_view';
 
 export interface OntologyServiceInvocationResult {
   status: number;
@@ -42,6 +48,11 @@ export interface WorkbenchAiFdeProxyOptions {
     operation: GovernedOntologyServiceOperation,
     body: Record<string, unknown>,
   ) => Promise<OntologyServiceInvocationResult>;
+  /** Optional internal Foundry ontology document reader override (defaults to loopback GET /ontology). */
+  fetchOntologyDocument?: (
+    req: Request,
+    ontology?: string,
+  ) => Promise<OntologyServiceInvocationResult>;
 }
 
 export interface ResolvedAiFdeConfig {
@@ -61,6 +72,8 @@ export interface ResolvedAiFdeConfig {
 export type AiFdeModeId =
   | 'data_integration'
   | 'ontology_editing'
+  | 'functions_editing'
+  | 'workshop_builder'
   | 'governance_triage'
   | 'exploration';
 
@@ -70,7 +83,7 @@ export interface AiFdeModeDefinition {
   enLabel: string;
   scopePill: string;
   description: string;
-  isolation: 'draft_dry_run_only' | 'isolated_branch_only' | 'read_only';
+  isolation: 'draft_dry_run_only' | 'isolated_branch_only' | 'sandbox_only' | 'preview_only' | 'read_only';
   readOnly: boolean;
   allowedTools: readonly string[];
   blockedTools: readonly string[];
@@ -98,6 +111,28 @@ export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
     readOnly: false,
     allowedTools: ['raw_definition', 'create_branch', 'update_branch', 'prepare_branch', 'get_branch', 'proposal_diff', 'analyze_change_impact'],
     blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline'],
+  },
+  {
+    id: 'functions_editing',
+    label: '函数编写',
+    enLabel: 'Functions Editing',
+    scopePill: '隔离沙箱 · 仅单测',
+    description: '对话式起草 Foundry 行变换或查询函数与单元测试用例，在零副作用隔离沙箱编译验证并自动自修，通过后提交四眼提案。',
+    isolation: 'sandbox_only',
+    readOnly: false,
+    allowedTools: ['raw_definition', 'function_versions', 'list_applied_components', 'sandbox_test_function'],
+    blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline', 'register_function_component'],
+  },
+  {
+    id: 'workshop_builder',
+    label: '应用构建',
+    enLabel: 'Workshop Builder',
+    scopePill: '只读预览 · 不落库',
+    description: '对话式起草声明式 Workshop SolutionView（KPI、列表、筛选、检视器与绑定操作），对照真实本体校验自修并支持一键实时只读预览。',
+    isolation: 'preview_only',
+    readOnly: false,
+    allowedTools: ['raw_definition', 'installed_solution_views', 'object_view', 'aggregate_set', 'validate_workshop_view'],
+    blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline', 'save_object_view', 'save_workshop_view', 'install_solution_package'],
   },
   {
     id: 'governance_triage',
@@ -160,6 +195,11 @@ const LOCAL_CAPABILITIES = [
   'multi_mode_builder',
   'autonomous_pipeline_loop',
   'autonomous_branch_loop',
+  'autonomous_functions_loop',
+  'autonomous_workshop_loop',
+  'functions_sandbox_test',
+  'workshop_view_validation',
+  'workshop_readonly_preview',
 ] as const;
 const GOVERNED_CAPABILITIES = [
   ...LOCAL_CAPABILITIES,
@@ -522,6 +562,8 @@ const jsonObjectSchema = z.record(z.string(), z.unknown());
 const aifdeModeSchema = z.enum([
   'data_integration',
   'ontology_editing',
+  'functions_editing',
+  'workshop_builder',
   'governance_triage',
   'exploration',
 ]);
@@ -563,6 +605,953 @@ const applyProposalBodySchema = z.strictObject({
   note: z.string().max(1000).optional(),
 });
 
+const SAFE_FUNCTION_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,79}$/;
+const SAFE_VIEW_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/;
+const SANDBOX_TIMEOUT_MS = 250;
+const MAX_FUNCTION_SOURCE_BYTES = 32_768;
+
+export const functionSandboxTestCaseSchema = z.strictObject({
+  name: z.string().min(1).max(120),
+  input: z.unknown(),
+  expectedOutput: z.unknown(),
+});
+
+export const functionSandboxTestSchema = z.strictObject({
+  name: z.string().regex(SAFE_FUNCTION_NAME_RE, '函数名必须以字母开头，仅含字母、数字或下划线（≤ 80 字符）。'),
+  kind: z.enum(['row_transform', 'query_function']).default('row_transform'),
+  language: z.enum(['typescript', 'javascript']).default('javascript'),
+  source: z
+    .string()
+    .min(1, '函数源码不能为空。')
+    .refine((val) => Buffer.byteLength(val, 'utf8') <= MAX_FUNCTION_SOURCE_BYTES, '函数源码不能超过 32KB。'),
+  testCases: z.array(functionSandboxTestCaseSchema).min(1, '至少需要提供 1 条单元测试用例。').max(20, '单次最多支持 20 条单元测试用例。'),
+});
+
+export interface FunctionSandboxDiagnostic {
+  stage: 'security' | 'compile' | 'runtime' | 'assertion';
+  testName?: string;
+  error: string;
+  actual?: unknown;
+  expected?: unknown;
+}
+
+export interface FunctionSandboxResult {
+  ok: boolean;
+  compiled: boolean;
+  securityRejected?: boolean;
+  passedCount: number;
+  failedCount: number;
+  totalCount: number;
+  diagnostics: FunctionSandboxDiagnostic[];
+  sourceDigest: string;
+}
+
+const DISALLOWED_SANDBOX_PATTERNS: readonly { pattern: RegExp; label: string }[] = [
+  { pattern: /\bprocess\b/, label: 'process' },
+  { pattern: /\brequire\b/, label: 'require' },
+  { pattern: /\bimport\s*(?:\(|[\w*{'"`])/, label: 'import' },
+  { pattern: /['"`]node:/, label: 'node:* import' },
+  { pattern: /\b(?:fs|child_process|worker_threads|vm|os|net|http|https|dgram|tls|dns|cluster|module)\b/, label: 'Node built-in module identifier' },
+  { pattern: /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/, label: 'network global' },
+  { pattern: /\b(?:globalThis|global|self|window)\b/, label: 'global scope access' },
+  { pattern: /\b(?:Function|eval|AsyncFunction|GeneratorFunction)\b/, label: 'dynamic code evaluation (Function/eval)' },
+  { pattern: /\b(?:constructor|__proto__|prototype|Reflect|Proxy)\b/, label: 'prototype/metaprogramming escape' },
+  { pattern: /\b(?:setTimeout|setInterval|setImmediate|queueMicrotask|Buffer|WebAssembly|SharedArrayBuffer|Atomics|Deno|Bun|Worker)\b/, label: 'host runtime primitive' },
+];
+
+function stripCommentsPreserveLines(source: string): string {
+  // Remove block and line comments outside of simple scanning; also check raw source for node: / child_process.
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1 ');
+}
+
+export function checkFunctionSourceSafety(source: string): string[] {
+  const violations: string[] = [];
+  const stripped = stripCommentsPreserveLines(source);
+  for (const rule of DISALLOWED_SANDBOX_PATTERNS) {
+    if (rule.pattern.test(stripped)) {
+      violations.push(`禁止在沙箱函数中使用受限标识符或全局能力：${rule.label}`);
+    }
+  }
+  return violations;
+}
+
+function normalizeSandboxEntrySource(rawSource: string, language: 'typescript' | 'javascript'): string {
+  let code = rawSource;
+  if (language === 'typescript') {
+    code = stripTypeScriptTypes(code, { mode: 'strip' });
+  }
+  code = code
+    .replace(/^\s*export\s+default\s+function\b/gm, 'function')
+    .replace(/^\s*export\s+function\b/gm, 'function')
+    .replace(/^\s*export\s+(?:const|let|var)\b/gm, 'const');
+  return code;
+}
+
+/**
+ * Strictly isolated pure-function compilation and unit test harness executed inside
+ * a clean null-prototype `node:vm` context with `codeGeneration: { strings: false, wasm: false }`
+ * and a hard 250ms per-test CPU timeout. Zero host I/O, zero network, zero production writes.
+ */
+export function runIsolatedFunctionSandbox(rawInput: z.output<typeof functionSandboxTestSchema>): FunctionSandboxResult {
+  const { name, language, source, testCases } = rawInput;
+  const sourceDigest = createHash('sha256').update(source, 'utf8').digest('hex');
+  const totalCount = testCases.length;
+
+  const violations = checkFunctionSourceSafety(source);
+  if (violations.length > 0) {
+    return {
+      ok: false,
+      compiled: false,
+      securityRejected: true,
+      passedCount: 0,
+      failedCount: totalCount,
+      totalCount,
+      diagnostics: violations.map((error) => ({ stage: 'security', error })),
+      sourceDigest,
+    };
+  }
+
+  let runnableSource: string;
+  try {
+    runnableSource = normalizeSandboxEntrySource(source, language);
+  } catch (error) {
+    return {
+      ok: false,
+      compiled: false,
+      passedCount: 0,
+      failedCount: totalCount,
+      totalCount,
+      diagnostics: [
+        {
+          stage: 'compile',
+          error: `TypeScript/JavaScript 语法转译失败：${error instanceof Error ? error.message : String(error)}`,
+        },
+      ],
+      sourceDigest,
+    };
+  }
+
+  const sandbox = Object.create(null) as Record<string, unknown>;
+  const context = vm.createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  try {
+    vm.runInContext(
+      `'use strict';
+       Object.freeze(Object.prototype);
+       Object.freeze(Array.prototype);
+       Object.freeze(Function.prototype);
+       Object.freeze(String.prototype);
+       Object.freeze(Number.prototype);`,
+      context,
+      { timeout: 100, breakOnSigint: true },
+    );
+  } catch {
+    // Best-effort prototype freeze inside fresh VM realm
+  }
+
+  const entryWrapper = `
+    (function () {
+      'use strict';
+      ${runnableSource}
+      if (typeof ${name} === 'function') return ${name};
+      if (typeof transform === 'function') return transform;
+      if (typeof run === 'function') return run;
+      if (typeof handler === 'function') return handler;
+      if (typeof main === 'function') return main;
+      return null;
+    })();
+  `;
+
+  try {
+    const script = new vm.Script(entryWrapper, { filename: `${name}.sandbox.js` });
+    const entry = script.runInContext(context, { timeout: SANDBOX_TIMEOUT_MS, breakOnSigint: true });
+    if (typeof entry !== 'function') {
+      return {
+        ok: false,
+        compiled: false,
+        passedCount: 0,
+        failedCount: totalCount,
+        totalCount,
+        diagnostics: [
+          {
+            stage: 'compile',
+            error: `未找到可调用入口函数：请定义 function ${name}(input) 或 function transform(row)。`,
+          },
+        ],
+        sourceDigest,
+      };
+    }
+    sandbox.__aifde_entry__ = entry;
+  } catch (error) {
+    return {
+      ok: false,
+      compiled: false,
+      passedCount: 0,
+      failedCount: totalCount,
+      totalCount,
+      diagnostics: [
+        {
+          stage: 'compile',
+          error: error instanceof Error ? error.message : String(error),
+        },
+      ],
+      sourceDigest,
+    };
+  }
+
+  const diagnostics: FunctionSandboxDiagnostic[] = [];
+  let passedCount = 0;
+  let failedCount = 0;
+  const invokeScript = new vm.Script(
+    `JSON.stringify(__aifde_entry__(JSON.parse(__aifde_input_json__)))`,
+    { filename: `${name}.test.js` },
+  );
+
+  for (const tc of testCases) {
+    let serializedInput: string;
+    try {
+      serializedInput = JSON.stringify(tc.input === undefined ? null : tc.input);
+    } catch (error) {
+      failedCount += 1;
+      diagnostics.push({
+        stage: 'runtime',
+        testName: tc.name,
+        error: `测试用例输入无法序列化为 JSON：${error instanceof Error ? error.message : String(error)}`,
+        expected: tc.expectedOutput,
+      });
+      continue;
+    }
+
+    sandbox.__aifde_input_json__ = serializedInput;
+    try {
+      const outputJson = invokeScript.runInContext(context, {
+        timeout: SANDBOX_TIMEOUT_MS,
+        breakOnSigint: true,
+      });
+      if (typeof outputJson !== 'string') {
+        failedCount += 1;
+        diagnostics.push({
+          stage: 'assertion',
+          testName: tc.name,
+          error: `用例「${tc.name}」返回了 undefined 或非 JSON 值。`,
+          actual: null,
+          expected: tc.expectedOutput,
+        });
+        continue;
+      }
+      const actual = JSON.parse(outputJson) as unknown;
+      const expectedCanonical = canonicalizeArtifactJson(tc.expectedOutput === undefined ? null : tc.expectedOutput);
+      const actualCanonical = canonicalizeArtifactJson(actual);
+      if (actualCanonical === expectedCanonical) {
+        passedCount += 1;
+      } else {
+        failedCount += 1;
+        diagnostics.push({
+          stage: 'assertion',
+          testName: tc.name,
+          error: `用例「${tc.name}」输出不匹配：期望 ${expectedCanonical}，实际 ${actualCanonical}`,
+          actual,
+          expected: tc.expectedOutput,
+        });
+      }
+    } catch (error) {
+      failedCount += 1;
+      diagnostics.push({
+        stage: 'runtime',
+        testName: tc.name,
+        error: error instanceof Error ? error.message : String(error),
+        expected: tc.expectedOutput,
+      });
+    }
+  }
+
+  return {
+    ok: failedCount === 0,
+    compiled: true,
+    passedCount,
+    failedCount,
+    totalCount,
+    diagnostics,
+    sourceDigest,
+  };
+}
+
+export interface WorkshopValidationError {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export interface NormalizedWorkshopSolutionView {
+  id: string;
+  title: string;
+  kind: 'list' | 'detail' | 'action_form' | 'approval_queue' | 'metric';
+  objectType: string;
+  columns?: string[];
+  where?: Record<string, string | number | boolean | null>;
+  action?: string;
+}
+
+export interface NormalizedWorkshopViewSpec {
+  id: string;
+  title: string;
+  version: string;
+  description?: string;
+  objectType: string;
+  columns: string[];
+  inspectorFields: string[];
+  filters: Array<{ property: string; label: string; op: 'eq' | 'in' | 'contains'; values?: Array<string | number | boolean | null> }>;
+  where: Record<string, string | number | boolean | null>;
+  kpis: Array<{
+    id: string;
+    title: string;
+    objectType: string;
+    metric: 'count' | 'sum' | 'avg';
+    property?: string;
+    where: Record<string, string | number | boolean | null>;
+  }>;
+  actions: string[];
+  views: NormalizedWorkshopSolutionView[];
+  previewActions: Record<string, { name: string; description?: string; parameters: Record<string, unknown>; objectInputs: string[] }>;
+}
+
+export interface WorkshopValidationResult {
+  ok: boolean;
+  errors: WorkshopValidationError[];
+  warnings: string[];
+  diffSummary: Record<string, unknown> | null;
+  normalizedViewSpec: NormalizedWorkshopViewSpec | null;
+}
+
+const ALLOWED_SOLUTION_VIEW_KINDS = new Set(['list', 'detail', 'action_form', 'approval_queue', 'metric']);
+
+function isValidScalar(v: unknown): v is string | number | boolean | null {
+  return v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+}
+
+function slugifyId(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  if (cleaned && SAFE_VIEW_SLUG_RE.test(cleaned)) return cleaned;
+  return fallback;
+}
+
+/**
+ * Pure read-only validation and normalization of a declarative Foundry Workshop `SolutionView`
+ * specification against the live Ontology's real `objectTypes`, `properties`, and `actionTypes`.
+ */
+export function validateWorkshopViewAgainstOntology(
+  rawViewSpec: unknown,
+  ontologyDoc: unknown,
+): WorkshopValidationResult {
+  const errors: WorkshopValidationError[] = [];
+  const warnings: string[] = [];
+
+  if (!isPlainObject(rawViewSpec)) {
+    return {
+      ok: false,
+      errors: [{ path: 'viewSpec', code: 'invalid_schema', message: 'viewSpec 必须是 JSON 对象。' }],
+      warnings,
+      diffSummary: null,
+      normalizedViewSpec: null,
+    };
+  }
+  if (!isPlainObject(ontologyDoc)) {
+    return {
+      ok: false,
+      errors: [{ path: 'ontology', code: 'ontology_unavailable', message: '无法读取当前实时本体 Schema。' }],
+      warnings,
+      diffSummary: null,
+      normalizedViewSpec: null,
+    };
+  }
+
+  const rawObjectTypes = Array.isArray(ontologyDoc.objectTypes) ? ontologyDoc.objectTypes : [];
+  const rawActionTypes = Array.isArray(ontologyDoc.actionTypes) ? ontologyDoc.actionTypes : [];
+  const objectTypesByName = new Map<string, { apiName: string; displayName?: string; properties: Record<string, unknown> }>();
+  for (const ot of rawObjectTypes) {
+    if (isPlainObject(ot) && typeof ot.apiName === 'string') {
+      objectTypesByName.set(ot.apiName, {
+        apiName: ot.apiName,
+        displayName: typeof ot.displayName === 'string' ? ot.displayName : undefined,
+        properties: isPlainObject(ot.properties) ? ot.properties : {},
+      });
+    }
+  }
+  const actionTypesByName = new Map<
+    string,
+    { apiName: string; description?: string; parameters: Record<string, unknown>; objectParameters: Record<string, string> }
+  >();
+  for (const act of rawActionTypes) {
+    if (isPlainObject(act) && typeof act.apiName === 'string') {
+      actionTypesByName.set(act.apiName, {
+        apiName: act.apiName,
+        description: typeof act.description === 'string' ? act.description : undefined,
+        parameters: isPlainObject(act.parameters) ? act.parameters : { type: 'object', properties: {} },
+        objectParameters: isPlainObject(act.objectParameters)
+          ? Object.fromEntries(
+              Object.entries(act.objectParameters).filter(([, v]) => typeof v === 'string') as Array<[string, string]>,
+            )
+          : {},
+      });
+    }
+  }
+
+  const rawId = typeof rawViewSpec.id === 'string' ? rawViewSpec.id.trim() : '';
+  if (!rawId || !SAFE_VIEW_SLUG_RE.test(rawId)) {
+    errors.push({
+      path: 'id',
+      code: 'invalid_view_id',
+      message: `视图标识 id「${rawId || ''}」无效，必须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$。`,
+    });
+  }
+  const title = typeof rawViewSpec.title === 'string' ? rawViewSpec.title.trim() : '';
+  if (!title || title.length > 120) {
+    errors.push({
+      path: 'title',
+      code: 'invalid_title',
+      message: '视图标题 title 不能为空且不超过 120 字符。',
+    });
+  }
+  const version = typeof rawViewSpec.version === 'string' && rawViewSpec.version.trim() ? rawViewSpec.version.trim() : '1.0.0';
+  if (!SEMVER_RE.test(version)) {
+    errors.push({
+      path: 'version',
+      code: 'invalid_version',
+      message: `版本号「${version}」必须是合法 SemVer（如 1.0.0）。`,
+    });
+  }
+  const description = typeof rawViewSpec.description === 'string' ? rawViewSpec.description.trim().slice(0, 1000) : undefined;
+
+  const rawViews = Array.isArray(rawViewSpec.views) ? rawViewSpec.views : [];
+  const primaryObjectTypeRaw =
+    typeof rawViewSpec.objectType === 'string' && rawViewSpec.objectType.trim()
+      ? rawViewSpec.objectType.trim()
+      : isPlainObject(rawViews[0]) && typeof rawViews[0].objectType === 'string'
+        ? rawViews[0].objectType.trim()
+        : '';
+
+  if (!primaryObjectTypeRaw) {
+    errors.push({
+      path: 'objectType',
+      code: 'missing_object_type',
+      message: '缺少主对象类型 objectType。',
+    });
+  }
+  const primaryOt = primaryObjectTypeRaw ? objectTypesByName.get(primaryObjectTypeRaw) : undefined;
+  if (primaryObjectTypeRaw && !primaryOt) {
+    errors.push({
+      path: 'objectType',
+      code: 'unknown_object_type',
+      message: `Unknown ObjectType ${primaryObjectTypeRaw}（当前本体可用：${[...objectTypesByName.keys()].join(', ') || '无'}）`,
+    });
+  }
+
+  const checkProperty = (otName: string, propName: string, path: string): boolean => {
+    const ot = objectTypesByName.get(otName);
+    if (!ot) return false;
+    if (!Object.hasOwn(ot.properties, propName)) {
+      errors.push({
+        path,
+        code: 'unknown_property',
+        message: `Unknown property ${otName}.${propName}（可用字段：${Object.keys(ot.properties).join(', ') || '无'}）`,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const checkWhere = (otName: string, rawWhere: unknown, path: string): Record<string, string | number | boolean | null> => {
+    const out: Record<string, string | number | boolean | null> = {};
+    if (rawWhere === undefined || rawWhere === null) return out;
+    if (!isPlainObject(rawWhere)) {
+      errors.push({ path, code: 'invalid_where', message: `${path} 必须是键值过滤对象。` });
+      return out;
+    }
+    for (const [k, v] of Object.entries(rawWhere)) {
+      checkProperty(otName, k, `${path}.${k}`);
+      if (!isValidScalar(v)) {
+        errors.push({
+          path: `${path}.${k}`,
+          code: 'invalid_where_value',
+          message: `过滤条件 ${path}.${k} 必须是标量值（string / number / boolean / null）。`,
+        });
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  // Validate shorthand columns
+  const columns: string[] = [];
+  if (rawViewSpec.columns !== undefined) {
+    if (!Array.isArray(rawViewSpec.columns)) {
+      errors.push({ path: 'columns', code: 'invalid_columns', message: 'columns 必须是字段名数组。' });
+    } else {
+      if (rawViewSpec.columns.length > 32) {
+        errors.push({ path: 'columns', code: 'too_many_columns', message: 'columns 最多支持 32 个字段。' });
+      }
+      rawViewSpec.columns.forEach((col, i) => {
+        if (typeof col !== 'string' || !col.trim()) {
+          errors.push({ path: `columns[${i}]`, code: 'invalid_column', message: '列名必须为非空字符串。' });
+          return;
+        }
+        const trimmed = col.trim();
+        if (primaryOt) checkProperty(primaryOt.apiName, trimmed, `columns[${i}]`);
+        if (!columns.includes(trimmed)) columns.push(trimmed);
+      });
+    }
+  }
+
+  // Validate inspectorFields
+  const inspectorFields: string[] = [];
+  if (rawViewSpec.inspectorFields !== undefined) {
+    if (!Array.isArray(rawViewSpec.inspectorFields)) {
+      errors.push({ path: 'inspectorFields', code: 'invalid_inspector_fields', message: 'inspectorFields 必须是字段名数组。' });
+    } else {
+      rawViewSpec.inspectorFields.forEach((fld, i) => {
+        if (typeof fld !== 'string' || !fld.trim()) {
+          errors.push({ path: `inspectorFields[${i}]`, code: 'invalid_inspector_field', message: '检视字段名必须为非空字符串。' });
+          return;
+        }
+        const trimmed = fld.trim();
+        if (primaryOt) checkProperty(primaryOt.apiName, trimmed, `inspectorFields[${i}]`);
+        if (!inspectorFields.includes(trimmed)) inspectorFields.push(trimmed);
+      });
+    }
+  }
+
+  // Validate top-level where
+  const topWhere = primaryOt ? checkWhere(primaryOt.apiName, rawViewSpec.where, 'where') : {};
+
+  // Validate filters
+  const filters: NormalizedWorkshopViewSpec['filters'] = [];
+  if (rawViewSpec.filters !== undefined) {
+    if (!Array.isArray(rawViewSpec.filters)) {
+      errors.push({ path: 'filters', code: 'invalid_filters', message: 'filters 必须是数组。' });
+    } else {
+      rawViewSpec.filters.forEach((f, i) => {
+        if (!isPlainObject(f) || typeof f.property !== 'string' || !f.property.trim()) {
+          errors.push({ path: `filters[${i}].property`, code: 'invalid_filter', message: '筛选器缺少有效的 property 字段。' });
+          return;
+        }
+        const prop = f.property.trim();
+        if (primaryOt) checkProperty(primaryOt.apiName, prop, `filters[${i}].property`);
+        const rawOp = typeof f.op === 'string' ? f.op.trim() : 'eq';
+        const op = rawOp === 'in' || rawOp === 'contains' ? rawOp : 'eq';
+        const values = Array.isArray(f.values) ? f.values.filter(isValidScalar) : undefined;
+        filters.push({
+          property: prop,
+          label: typeof f.label === 'string' && f.label.trim() ? f.label.trim() : prop,
+          op,
+          ...(values?.length ? { values } : {}),
+        });
+      });
+    }
+  }
+
+  // Validate kpis
+  const kpis: NormalizedWorkshopViewSpec['kpis'] = [];
+  if (rawViewSpec.kpis !== undefined) {
+    if (!Array.isArray(rawViewSpec.kpis)) {
+      errors.push({ path: 'kpis', code: 'invalid_kpis', message: 'kpis 必须是数组。' });
+    } else {
+      rawViewSpec.kpis.forEach((kpi, i) => {
+        if (!isPlainObject(kpi)) {
+          errors.push({ path: `kpis[${i}]`, code: 'invalid_kpi', message: 'KPI 项必须是对象。' });
+          return;
+        }
+        const kpiTitle = typeof kpi.title === 'string' ? kpi.title.trim() : '';
+        if (!kpiTitle) {
+          errors.push({ path: `kpis[${i}].title`, code: 'invalid_kpi_title', message: 'KPI 缺少 title。' });
+        }
+        const kpiOtName =
+          typeof kpi.objectType === 'string' && kpi.objectType.trim() ? kpi.objectType.trim() : primaryObjectTypeRaw;
+        if (!kpiOtName || !objectTypesByName.has(kpiOtName)) {
+          errors.push({
+            path: `kpis[${i}].objectType`,
+            code: 'unknown_object_type',
+            message: `Unknown ObjectType ${kpiOtName || '(empty)'}`,
+          });
+        }
+        const kpiProp = typeof kpi.property === 'string' && kpi.property.trim() ? kpi.property.trim() : undefined;
+        if (kpiProp && objectTypesByName.has(kpiOtName)) {
+          checkProperty(kpiOtName, kpiProp, `kpis[${i}].property`);
+        }
+        const kpiWhere = objectTypesByName.has(kpiOtName) ? checkWhere(kpiOtName, kpi.where, `kpis[${i}].where`) : {};
+        const metricRaw = typeof kpi.metric === 'string' ? kpi.metric.trim() : 'count';
+        const metric = metricRaw === 'sum' || metricRaw === 'avg' ? metricRaw : 'count';
+        kpis.push({
+          id: slugifyId(typeof kpi.id === 'string' ? kpi.id : `kpi-${i + 1}`, `kpi-${i + 1}`),
+          title: kpiTitle || `指标 ${i + 1}`,
+          objectType: kpiOtName,
+          metric,
+          ...(kpiProp ? { property: kpiProp } : {}),
+          where: kpiWhere,
+        });
+      });
+    }
+  }
+
+  // Validate top-level actions
+  const boundActions: string[] = [];
+  if (rawViewSpec.actions !== undefined) {
+    if (!Array.isArray(rawViewSpec.actions)) {
+      errors.push({ path: 'actions', code: 'invalid_actions', message: 'actions 必须是操作名称数组。' });
+    } else {
+      rawViewSpec.actions.forEach((actName, i) => {
+        if (typeof actName !== 'string' || !actName.trim()) {
+          errors.push({ path: `actions[${i}]`, code: 'invalid_action', message: '操作名必须为非空字符串。' });
+          return;
+        }
+        const trimmed = actName.trim();
+        if (!actionTypesByName.has(trimmed)) {
+          errors.push({
+            path: `actions[${i}]`,
+            code: 'unknown_action',
+            message: `Unknown Action ${trimmed}（当前本体可用：${[...actionTypesByName.keys()].join(', ') || '无'}）`,
+          });
+        } else if (!boundActions.includes(trimmed)) {
+          boundActions.push(trimmed);
+        }
+      });
+    }
+  }
+
+  // Validate explicit Foundry SolutionView[] if provided
+  const canonicalViews: NormalizedWorkshopSolutionView[] = [];
+  const seenViewIds = new Set<string>();
+  rawViews.forEach((v, i) => {
+    if (!isPlainObject(v)) {
+      errors.push({ path: `views[${i}]`, code: 'invalid_view', message: 'views 元素必须是对象。' });
+      return;
+    }
+    const vid = typeof v.id === 'string' ? v.id.trim() : '';
+    if (!vid || !SAFE_VIEW_SLUG_RE.test(vid)) {
+      errors.push({ path: `views[${i}].id`, code: 'invalid_view_id', message: `子视图 id「${vid}」格式无效。` });
+    } else if (seenViewIds.has(vid)) {
+      errors.push({ path: `views[${i}].id`, code: 'duplicate_view_id', message: `重复的子视图 id「${vid}」。` });
+    }
+    const vTitle = typeof v.title === 'string' ? v.title.trim() : '';
+    if (!vTitle || vTitle.length > 120) {
+      errors.push({ path: `views[${i}].title`, code: 'invalid_view_title', message: '子视图 title 不能为空且 ≤ 120 字符。' });
+    }
+    const vKind = typeof v.kind === 'string' ? v.kind.trim() : '';
+    if (!ALLOWED_SOLUTION_VIEW_KINDS.has(vKind)) {
+      errors.push({
+        path: `views[${i}].kind`,
+        code: 'invalid_view_kind',
+        message: `不支持的视图类型「${vKind}」，仅允许 list / detail / action_form / approval_queue / metric。`,
+      });
+    }
+    const vOtName = typeof v.objectType === 'string' && v.objectType.trim() ? v.objectType.trim() : primaryObjectTypeRaw;
+    if (!vOtName || !objectTypesByName.has(vOtName)) {
+      errors.push({
+        path: `views[${i}].objectType`,
+        code: 'unknown_object_type',
+        message: `Unknown ObjectType ${vOtName || '(empty)'}`,
+      });
+    }
+    const vCols: string[] = [];
+    if (Array.isArray(v.columns)) {
+      v.columns.forEach((c, ci) => {
+        if (typeof c === 'string' && c.trim()) {
+          const trimmed = c.trim();
+          if (objectTypesByName.has(vOtName)) checkProperty(vOtName, trimmed, `views[${i}].columns[${ci}]`);
+          if (!vCols.includes(trimmed)) vCols.push(trimmed);
+        }
+      });
+    }
+    const vWhere = objectTypesByName.has(vOtName) ? checkWhere(vOtName, v.where, `views[${i}].where`) : {};
+    const vAction = typeof v.action === 'string' && v.action.trim() ? v.action.trim() : undefined;
+    if (vKind === 'action_form' && !vAction) {
+      errors.push({ path: `views[${i}].action`, code: 'missing_action', message: `action_form 视图「${vid || i}」必须绑定 action。` });
+    }
+    if (vAction) {
+      if (!actionTypesByName.has(vAction)) {
+        errors.push({
+          path: `views[${i}].action`,
+          code: 'unknown_action',
+          message: `Unknown Action ${vAction}（当前本体可用：${[...actionTypesByName.keys()].join(', ') || '无'}）`,
+        });
+      } else if (!boundActions.includes(vAction)) {
+        boundActions.push(vAction);
+      }
+    }
+    if (vid && SAFE_VIEW_SLUG_RE.test(vid) && !seenViewIds.has(vid) && ALLOWED_SOLUTION_VIEW_KINDS.has(vKind) && vOtName) {
+      seenViewIds.add(vid);
+      canonicalViews.push({
+        id: vid,
+        title: vTitle || vid,
+        kind: vKind as NormalizedWorkshopSolutionView['kind'],
+        objectType: vOtName,
+        ...(vCols.length ? { columns: vCols } : {}),
+        ...(Object.keys(vWhere).length ? { where: vWhere } : {}),
+        ...(vAction ? { action: vAction } : {}),
+      });
+    }
+  });
+
+  if (errors.length > 0 || !primaryOt) {
+    return {
+      ok: false,
+      errors,
+      warnings,
+      diffSummary: null,
+      normalizedViewSpec: null,
+    };
+  }
+
+  const allPrimaryProps = Object.keys(primaryOt.properties);
+  const resolvedColumns = columns.length
+    ? columns
+    : canonicalViews.find((v) => v.kind === 'list' || v.kind === 'approval_queue')?.columns ?? allPrimaryProps.slice(0, 6);
+  const resolvedInspectorFields = inspectorFields.length
+    ? inspectorFields
+    : canonicalViews.find((v) => v.kind === 'detail')?.columns ?? allPrimaryProps.slice(0, 12);
+
+  // Synthesize canonical Foundry SolutionView[] from shorthand KPIs / table / inspector / actions when not already declared
+  const addUniqueView = (view: NormalizedWorkshopSolutionView) => {
+    let vid = view.id;
+    let suffix = 2;
+    while (seenViewIds.has(vid)) {
+      vid = `${view.id.slice(0, 56)}-${suffix++}`;
+    }
+    seenViewIds.add(vid);
+    canonicalViews.push({ ...view, id: vid });
+  };
+
+  for (const kpi of kpis) {
+    const alreadyMetric = canonicalViews.some(
+      (v) => v.kind === 'metric' && v.title === kpi.title && v.objectType === kpi.objectType,
+    );
+    if (!alreadyMetric) {
+      addUniqueView({
+        id: kpi.id,
+        title: kpi.title,
+        kind: 'metric',
+        objectType: kpi.objectType,
+        ...(Object.keys(kpi.where).length ? { where: kpi.where } : {}),
+      });
+    }
+  }
+  if (!canonicalViews.some((v) => v.kind === 'list' || v.kind === 'approval_queue')) {
+    addUniqueView({
+      id: slugifyId(`${rawId}-list`, 'primary-list'),
+      title: `${title} · 列表`,
+      kind: 'list',
+      objectType: primaryOt.apiName,
+      columns: resolvedColumns,
+      ...(Object.keys(topWhere).length ? { where: topWhere } : {}),
+    });
+  }
+  if (!canonicalViews.some((v) => v.kind === 'detail') && resolvedInspectorFields.length > 0) {
+    addUniqueView({
+      id: slugifyId(`${rawId}-detail`, 'primary-detail'),
+      title: `${primaryOt.displayName || primaryOt.apiName}详情`,
+      kind: 'detail',
+      objectType: primaryOt.apiName,
+      columns: resolvedInspectorFields,
+    });
+  }
+  for (const actName of boundActions) {
+    if (!canonicalViews.some((v) => v.kind === 'action_form' && v.action === actName)) {
+      const actDef = actionTypesByName.get(actName);
+      addUniqueView({
+        id: slugifyId(`act-${actName}`, 'action-form'),
+        title: actDef?.description ? `${actName} · ${actDef.description.slice(0, 24)}` : actName,
+        kind: 'action_form',
+        objectType: primaryOt.apiName,
+        action: actName,
+      });
+    }
+  }
+
+  if (canonicalViews.length === 0) {
+    warnings.push('未声明子视图，已自动生成默认对象列表视图。');
+  }
+
+  const previewActions: NormalizedWorkshopViewSpec['previewActions'] = {};
+  for (const actName of boundActions) {
+    const actDef = actionTypesByName.get(actName);
+    if (!actDef) continue;
+    previewActions[actName] = {
+      name: actDef.apiName,
+      ...(actDef.description ? { description: actDef.description } : {}),
+      parameters: actDef.parameters,
+      objectInputs: Object.entries(actDef.objectParameters)
+        .filter(([, targetType]) => targetType === primaryOt.apiName)
+        .map(([paramName]) => paramName),
+    };
+  }
+
+  const normalizedViewSpec: NormalizedWorkshopViewSpec = {
+    id: rawId,
+    title,
+    version,
+    ...(description ? { description } : {}),
+    objectType: primaryOt.apiName,
+    columns: resolvedColumns,
+    inspectorFields: resolvedInspectorFields,
+    filters,
+    where: topWhere,
+    kpis,
+    actions: boundActions,
+    views: canonicalViews,
+    previewActions,
+  };
+
+  const metricViews = canonicalViews.filter((v) => v.kind === 'metric');
+  const diffEntries: Array<{ op: 'add'; kind: string; name: string; detail: string }> = [
+    ...metricViews.map((m) => ({
+      op: 'add' as const,
+      kind: 'kpi',
+      name: m.title,
+      detail: `${m.objectType}${m.where && Object.keys(m.where).length ? ` (${JSON.stringify(m.where)})` : ''}`,
+    })),
+    ...canonicalViews
+      .filter((v) => v.kind !== 'metric' && v.kind !== 'action_form')
+      .map((v) => ({
+        op: 'add' as const,
+        kind: v.kind,
+        name: `${v.title} (${v.id})`,
+        detail: `${v.objectType} · 列 [${(v.columns ?? []).join(', ')}]`,
+      })),
+    ...boundActions.map((act) => ({
+      op: 'add' as const,
+      kind: 'action',
+      name: act,
+      detail: `绑定到 ${primaryOt.apiName}`,
+    })),
+  ];
+
+  const diffSummary = {
+    kind: 'workshop_view',
+    id: rawId,
+    title,
+    version,
+    object_type: primaryOt.apiName,
+    views_count: canonicalViews.length,
+    kpi_count: metricViews.length,
+    columns_count: resolvedColumns.length,
+    filters_count: filters.length,
+    actions_count: boundActions.length,
+    summary: `Workshop 视图「${title}」(${rawId}@${version}) → ${primaryOt.apiName}（${metricViews.length} 项 KPI，${canonicalViews.length} 个视图，${boundActions.length} 项绑定操作）`,
+    entries: diffEntries,
+  };
+
+  return {
+    ok: true,
+    errors: [],
+    warnings,
+    diffSummary,
+    normalizedViewSpec,
+  };
+}
+
+function fetchLocalFoundryOntology(
+  req: Request,
+  ontology: string | undefined,
+  timeoutMs: number,
+): Promise<OntologyServiceInvocationResult> {
+  const localPort = req.socket?.localPort;
+  if (!localPort || !Number.isInteger(localPort) || localPort <= 0) {
+    return Promise.resolve({
+      status: 500,
+      data: { error: '无法定位本地 Foundry 服务端口。', code: 'local_foundry_unavailable' },
+    });
+  }
+  const rawLocalAddr = req.socket?.localAddress ?? '';
+  let connectHost = '127.0.0.1';
+  if (rawLocalAddr === '::1') {
+    connectHost = '::1';
+  } else if (rawLocalAddr.startsWith('::ffff:')) {
+    connectHost = rawLocalAddr.slice('::ffff:'.length);
+  } else if (rawLocalAddr && rawLocalAddr !== '0.0.0.0' && rawLocalAddr !== '::') {
+    connectHost = rawLocalAddr;
+  }
+
+  const queryPath = ontology ? `/ontology?ontology=${encodeURIComponent(ontology)}` : '/ontology';
+  const authHeader = readSingleHeader(req, 'authorization');
+  const hostHeader = readSingleHeader(req, 'host') ?? `127.0.0.1:${localPort}`;
+  const headers: Record<string, string> = {
+    Host: hostHeader,
+    Accept: 'application/json',
+  };
+  if (authHeader) {
+    headers.Authorization = authHeader;
+  }
+
+  return new Promise<OntologyServiceInvocationResult>((resolve) => {
+    let settled = false;
+    const finish = (result: OntologyServiceInvocationResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const localReq = http.request(
+      {
+        host: connectHost,
+        port: localPort,
+        path: queryPath,
+        method: 'GET',
+        headers,
+        timeout: timeoutMs,
+      },
+      (localRes) => {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        localRes.on('data', (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_LOCAL_SERVICE_RESPONSE_BYTES) {
+            localReq.destroy(new Error('Foundry ontology response exceeded size bound'));
+            return;
+          }
+          chunks.push(buf);
+        });
+        localRes.on('end', () => {
+          const status = localRes.statusCode ?? 500;
+          const rawText = Buffer.concat(chunks).toString('utf8');
+          if (!rawText) {
+            finish({ status, data: {} });
+            return;
+          }
+          try {
+            finish({ status, data: JSON.parse(rawText) });
+          } catch {
+            finish({ status, data: { error: rawText.slice(0, 500) } });
+          }
+        });
+      },
+    );
+    localReq.on('timeout', () => {
+      localReq.destroy();
+      finish({ status: 504, data: { error: '读取本地 Foundry 本体 Schema 超时。' } });
+    });
+    localReq.on('error', (error) => {
+      finish({ status: 502, data: { error: `读取本地 Foundry 本体 Schema 失败：${error.message}` } });
+    });
+    localReq.end();
+  });
+}
+
+const workshopValidateBodySchema = z.strictObject({
+  viewSpec: z.unknown(),
+  ontology: z.string().regex(SAFE_ONTOLOGY_NAME_RE, '本体名称格式无效。').optional(),
+  organization: z.string().regex(SAFE_RESOURCE_ID, '组织标识格式无效。').optional(),
+});
+
 export function mountWorkbenchAiFdeProxy(
   app: express.Express,
   principal: (req: Request) => Principal,
@@ -599,6 +1588,17 @@ export function mountWorkbenchAiFdeProxy(
       return options.invokeOntologyService(req, operation, body);
     }
     return invokeLocalFoundryOntologyService(req, operation, body, timeoutMs);
+  };
+
+  const readFoundryOntology = (
+    req: Request,
+    ontology: string | undefined,
+    timeoutMs: number,
+  ): Promise<OntologyServiceInvocationResult> => {
+    if (options?.fetchOntologyDocument) {
+      return options.fetchOntologyDocument(req, ontology);
+    }
+    return fetchLocalFoundryOntology(req, ontology, timeoutMs);
   };
 
   const getConfig = () => resolveAiFdeConfig(options);
@@ -946,6 +1946,91 @@ export function mountWorkbenchAiFdeProxy(
         source: 'foundry_fallback',
       });
     }
+  });
+
+  /**
+   * Isolated pure-function compilation & unit test sandbox (zero host I/O, zero production write).
+   */
+  router.post('/functions/sandbox-test', (req, res) => {
+    const parsed = functionSandboxTestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        compiled: false,
+        code: 'invalid_sandbox_request',
+        error: parsed.error.issues[0]?.message ?? '沙箱测试请求参数无效。',
+        issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      });
+      return;
+    }
+    const result = runIsolatedFunctionSandbox(parsed.data);
+    if (result.securityRejected) {
+      res.status(400).json({
+        ok: false,
+        compiled: false,
+        code: 'unsafe_function_source',
+        error: result.diagnostics[0]?.error ?? '函数源码包含受限全局对象或危险导入，已拒绝在沙箱执行。',
+        passedCount: result.passedCount,
+        failedCount: result.failedCount,
+        totalCount: result.totalCount,
+        diagnostics: result.diagnostics,
+        sourceDigest: result.sourceDigest,
+      });
+      return;
+    }
+    res.status(200).json({
+      ok: result.ok,
+      compiled: result.compiled,
+      passedCount: result.passedCount,
+      failedCount: result.failedCount,
+      totalCount: result.totalCount,
+      diagnostics: result.diagnostics,
+      sourceDigest: result.sourceDigest,
+    });
+  });
+
+  /**
+   * Strictly read-only Workshop SolutionView validator against the live Ontology's real
+   * objectTypes, properties, and actionTypes (ZERO persistence / ZERO mutations).
+   */
+  router.post('/workshop/validate-view', async (req, res) => {
+    const config = getConfig();
+    const parsed = workshopValidateBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        code: 'invalid_validate_view_request',
+        error: parsed.error.issues[0]?.message ?? '视图校验请求参数无效。',
+        errors: parsed.error.issues.map((i) => ({
+          path: i.path.join('.') || 'body',
+          code: 'invalid_request',
+          message: i.message,
+        })),
+        warnings: [],
+        diffSummary: null,
+        normalizedViewSpec: null,
+      });
+      return;
+    }
+    const ontologyRes = await readFoundryOntology(req, parsed.data.ontology, config.timeoutMs);
+    if (ontologyRes.status < 200 || ontologyRes.status >= 300 || !isPlainObject(ontologyRes.data)) {
+      const errMsg =
+        isPlainObject(ontologyRes.data) && typeof ontologyRes.data.error === 'string'
+          ? ontologyRes.data.error
+          : '无法读取当前实时本体定义以校验 Workshop 视图。';
+      res.status(ontologyRes.status >= 400 && ontologyRes.status < 500 ? ontologyRes.status : 502).json({
+        ok: false,
+        code: 'foundry_ontology_unavailable',
+        error: errMsg,
+        errors: [{ path: 'ontology', code: 'foundry_ontology_unavailable', message: errMsg }],
+        warnings: [],
+        diffSummary: null,
+        normalizedViewSpec: null,
+      });
+      return;
+    }
+    const result = validateWorkshopViewAgainstOntology(parsed.data.viewSpec, ontologyRes.data);
+    res.status(200).json(result);
   });
 
   router.get('/proposals', async (req, res) => {
@@ -1421,9 +2506,14 @@ export function mountWorkbenchAiFdeProxy(
 
       // Pre-Flight 6: Strict Artifact Kind Allowlist & Deterministic Governed Foundry Execution.
       const artifactKind = typeof artifact.kind === 'string' ? artifact.kind.trim() : '';
-      if (artifactKind !== 'pipeline_draft' && artifactKind !== 'ontology_branch') {
+      if (
+        artifactKind !== 'pipeline_draft' &&
+        artifactKind !== 'ontology_branch' &&
+        artifactKind !== 'wasm_function' &&
+        artifactKind !== 'workshop_view'
+      ) {
         res.status(400).json({
-          error: `不支持的受控落地产物类型「${artifactKind || '未指定'}」，仅允许 pipeline_draft 或 ontology_branch。`,
+          error: `不支持的受控落地产物类型「${artifactKind || '未指定'}」，仅允许 pipeline_draft、ontology_branch、wasm_function 或 workshop_view。`,
           code: 'unsupported_apply_artifact_kind',
           artifactKind: artifactKind || null,
         });
@@ -1431,6 +2521,321 @@ export function mountWorkbenchAiFdeProxy(
       }
 
       const appliedAt = new Date().toISOString();
+
+      if (artifactKind === 'wasm_function') {
+        const specObj = isPlainObject(artifact.spec) ? artifact.spec : artifact;
+        const fnName = typeof specObj.name === 'string' ? specObj.name.trim() : '';
+        const fnKindRaw = specObj.functionKind ?? specObj.function_kind ?? specObj.kind;
+        const fnKind = fnKindRaw === 'query_function' ? 'query_function' : 'row_transform';
+        const fnLang = specObj.language === 'typescript' ? 'typescript' : 'javascript';
+        const fnVersion = typeof specObj.version === 'string' && SEMVER_RE.test(specObj.version.trim()) ? specObj.version.trim() : '1.0.0';
+        const fnDesc = typeof specObj.description === 'string' && specObj.description.trim()
+          ? specObj.description.trim().slice(0, 1000)
+          : `AI FDE 沙箱校验通过的函数 ${fnName}`;
+        const fnSource = typeof specObj.source === 'string' ? specObj.source : '';
+        const rawTestCases = Array.isArray(specObj.testCases)
+          ? specObj.testCases
+          : Array.isArray(specObj.test_cases)
+            ? specObj.test_cases
+            : [];
+        const targetObjectTypeRaw = specObj.targetObjectType ?? specObj.target_object_type;
+        const targetObjectType =
+          typeof targetObjectTypeRaw === 'string' && SAFE_ONTOLOGY_NAME_RE.test(targetObjectTypeRaw.trim())
+            ? targetObjectTypeRaw.trim()
+            : undefined;
+
+        const sandboxParsed = functionSandboxTestSchema.safeParse({
+          name: fnName,
+          kind: fnKind,
+          language: fnLang,
+          source: fnSource,
+          testCases: rawTestCases,
+        });
+        if (!sandboxParsed.success) {
+          res.status(400).json({
+            error: `函数产物缺少合法字段：${sandboxParsed.error.issues[0]?.message ?? '无效函数定义'}`,
+            code: 'invalid_function_artifact',
+          });
+          return;
+        }
+
+        // Fail-closed re-verification: re-run static safety check + isolated sandbox unit tests prior to applying!
+        const sandboxVerification = runIsolatedFunctionSandbox(sandboxParsed.data);
+        if (!sandboxVerification.ok) {
+          res.status(409).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'blocked',
+            code: sandboxVerification.securityRejected ? 'unsafe_function_source' : 'function_sandbox_verification_failed',
+            error:
+              sandboxVerification.diagnostics[0]?.error ??
+              `函数沙箱复检未通过（${sandboxVerification.passedCount}/${sandboxVerification.totalCount}），已中止落地。`,
+            diagnostics: sandboxVerification.diagnostics,
+          });
+          return;
+        }
+
+        const expectedSourceDigest = extractOptionalSha256(specObj.sourceDigest ?? specObj.source_digest);
+        if (expectedSourceDigest && !constantTimeEqualStrings(expectedSourceDigest, sandboxVerification.sourceDigest)) {
+          res.status(409).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'blocked',
+            code: 'artifact_digest_mismatch',
+            error: '函数源码摘要（source_digest）与源码内容不一致，已中止落地。',
+          });
+          return;
+        }
+
+        const regFnRes = await callFoundryService(
+          req,
+          'register_function_component',
+          {
+            ...(targetOntology ? { _ontology: targetOntology } : {}),
+            ...(targetOrganization ? { _organization: targetOrganization } : {}),
+            name: sandboxParsed.data.name,
+            functionKind: sandboxParsed.data.kind,
+            language: sandboxParsed.data.language,
+            version: fnVersion,
+            description: fnDesc,
+            source: sandboxParsed.data.source,
+            sourceDigest: sandboxVerification.sourceDigest,
+            testCases: sandboxParsed.data.testCases,
+            ...(targetObjectType ? { targetObjectType } : {}),
+            proposalId: id,
+          },
+          config.timeoutMs,
+        );
+        if (regFnRes.status < 200 || regFnRes.status >= 300 || !isPlainObject(regFnRes.data)) {
+          const errMsg =
+            isPlainObject(regFnRes.data) && typeof regFnRes.data.error === 'string'
+              ? regFnRes.data.error
+              : `Foundry register_function_component 执行失败（HTTP ${regFnRes.status}）。`;
+          const failedReceipt = {
+            outcome: 'execution_failed' as const,
+            artifact_digest: recomputedDigest,
+            base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
+            applied_by: actor.owner,
+            approved_by: approvedBy,
+            applied_at: appliedAt,
+            ...(parsed.data.note ? { note: parsed.data.note } : {}),
+            result: { name: sandboxParsed.data.name },
+            error: errMsg,
+          };
+          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          res.status(regFnRes.status >= 400 && regFnRes.status < 600 ? regFnRes.status : 502).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'execution_failed',
+            code: 'foundry_register_function_failed',
+            error: errMsg,
+            artifactDigest: recomputedDigest,
+            receiptRecorded: rec.recorded,
+          });
+          return;
+        }
+
+        const resultObj = {
+          name: sandboxParsed.data.name,
+          product: typeof regFnRes.data.product === 'string' ? regFnRes.data.product : `fn-${sandboxParsed.data.name.toLowerCase()}`,
+          version: typeof regFnRes.data.version === 'string' ? regFnRes.data.version : fnVersion,
+          function_kind: sandboxParsed.data.kind,
+          language: sandboxParsed.data.language,
+          source_digest: sandboxVerification.sourceDigest,
+          package_digest: typeof regFnRes.data.packageDigest === 'string' ? regFnRes.data.packageDigest : undefined,
+          tests_passed: sandboxVerification.passedCount,
+          tests_total: sandboxVerification.totalCount,
+        };
+        const successReceipt = {
+          outcome: 'applied' as const,
+          artifact_digest: recomputedDigest,
+          base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
+          applied_by: actor.owner,
+          approved_by: approvedBy,
+          applied_at: appliedAt,
+          ...(parsed.data.note ? { note: parsed.data.note } : {}),
+          result: resultObj,
+        };
+        recordLocalAppliedReceipt(id, successReceipt);
+        const rec = await recordApplyReceiptUpstream(config, id, successReceipt, operatorAuth, actor);
+        res.status(200).json({
+          ok: true,
+          proposalId: id,
+          outcome: 'applied',
+          artifactKind: 'wasm_function',
+          artifactDigest: recomputedDigest,
+          baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
+          appliedBy: actor.owner,
+          approvedBy,
+          appliedAt,
+          result: resultObj,
+          receipt: successReceipt,
+          receiptRecorded: rec.recorded,
+          receiptEndpoint: rec.endpoint,
+        });
+        return;
+      }
+
+      if (artifactKind === 'workshop_view') {
+        const rawSpec = isPlainObject(artifact.view_spec)
+          ? artifact.view_spec
+          : isPlainObject(artifact.viewSpec)
+            ? artifact.viewSpec
+            : isPlainObject(artifact.spec)
+              ? artifact.spec
+              : artifact;
+
+        const ontologyRes = await readFoundryOntology(req, targetOntology, config.timeoutMs);
+        if (ontologyRes.status < 200 || ontologyRes.status >= 300 || !isPlainObject(ontologyRes.data)) {
+          res.status(502).json({
+            ok: false,
+            proposalId: id,
+            code: 'foundry_ontology_unavailable',
+            error: '无法读取实时本体 Schema 以复核 Workshop 视图。',
+          });
+          return;
+        }
+        const validation = validateWorkshopViewAgainstOntology(rawSpec, ontologyRes.data);
+        if (!validation.ok || !validation.normalizedViewSpec) {
+          res.status(409).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'blocked',
+            code: 'workshop_view_validation_failed',
+            error:
+              validation.errors[0]?.message ??
+              'Workshop 视图对照实时本体 Schema 复核未通过，已中止落地。',
+            errors: validation.errors,
+          });
+          return;
+        }
+
+        const norm = validation.normalizedViewSpec;
+        const saveRes = await callFoundryService(
+          req,
+          'save_workshop_view',
+          {
+            ...(targetOntology ? { _ontology: targetOntology } : {}),
+            ...(targetOrganization ? { _organization: targetOrganization } : {}),
+            id: norm.id,
+            title: norm.title,
+            version: norm.version,
+            ...(norm.description ? { description: norm.description } : {}),
+            views: norm.views,
+          },
+          config.timeoutMs,
+        );
+        if (saveRes.status < 200 || saveRes.status >= 300 || !isPlainObject(saveRes.data)) {
+          const errMsg =
+            isPlainObject(saveRes.data) && typeof saveRes.data.error === 'string'
+              ? saveRes.data.error
+              : `Foundry save_workshop_view 执行失败（HTTP ${saveRes.status}）。`;
+          const failedReceipt = {
+            outcome: 'execution_failed' as const,
+            artifact_digest: recomputedDigest,
+            base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
+            applied_by: actor.owner,
+            approved_by: approvedBy,
+            applied_at: appliedAt,
+            ...(parsed.data.note ? { note: parsed.data.note } : {}),
+            result: { solution_id: norm.id },
+            error: errMsg,
+          };
+          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          res.status(saveRes.status >= 400 && saveRes.status < 600 ? saveRes.status : 502).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'execution_failed',
+            code: 'foundry_save_workshop_view_failed',
+            error: errMsg,
+            artifactDigest: recomputedDigest,
+            receiptRecorded: rec.recorded,
+          });
+          return;
+        }
+
+        // Best-effort sync of primary ObjectType's Object View via Foundry's real save_object_view contract
+        let objectViewRevision: number | undefined;
+        try {
+          const currentOv = await callFoundryService(
+            req,
+            'object_view',
+            {
+              ...(targetOntology ? { _ontology: targetOntology } : {}),
+              ...(targetOrganization ? { _organization: targetOrganization } : {}),
+              type: norm.objectType,
+            },
+            config.timeoutMs,
+          );
+          if (currentOv.status >= 200 && currentOv.status < 300 && isPlainObject(currentOv.data)) {
+            const existingLinks = Array.isArray(currentOv.data.links)
+              ? currentOv.data.links.filter((l): l is string => typeof l === 'string')
+              : [];
+            const currentRev = typeof currentOv.data.revision === 'number' ? currentOv.data.revision : 0;
+            const savedOv = await callFoundryService(
+              req,
+              'save_object_view',
+              {
+                ...(targetOntology ? { _ontology: targetOntology } : {}),
+                ...(targetOrganization ? { _organization: targetOrganization } : {}),
+                type: norm.objectType,
+                title: norm.title,
+                properties: norm.inspectorFields.slice(0, 30),
+                links: existingLinks.slice(0, 20),
+                actions: norm.actions.slice(0, 20),
+                revision: currentRev,
+              },
+              config.timeoutMs,
+            );
+            if (savedOv.status >= 200 && savedOv.status < 300 && isPlainObject(savedOv.data) && typeof savedOv.data.revision === 'number') {
+              objectViewRevision = savedOv.data.revision;
+            }
+          }
+        } catch {
+          // Workshop SolutionView is already durably installed; object_view sync is best-effort.
+        }
+
+        const installationId = typeof saveRes.data.installationId === 'string' ? saveRes.data.installationId : undefined;
+        const resultObj = {
+          installation_id: installationId,
+          installationId,
+          solution_id: norm.id,
+          title: norm.title,
+          version: norm.version,
+          object_type: norm.objectType,
+          view_count: norm.views.length,
+          ...(objectViewRevision !== undefined ? { object_view_revision: objectViewRevision } : {}),
+          ...(typeof saveRes.data.packageDigest === 'string' ? { package_digest: saveRes.data.packageDigest } : {}),
+        };
+        const successReceipt = {
+          outcome: 'applied' as const,
+          artifact_digest: recomputedDigest,
+          base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
+          applied_by: actor.owner,
+          approved_by: approvedBy,
+          applied_at: appliedAt,
+          ...(parsed.data.note ? { note: parsed.data.note } : {}),
+          result: resultObj,
+        };
+        recordLocalAppliedReceipt(id, successReceipt);
+        const rec = await recordApplyReceiptUpstream(config, id, successReceipt, operatorAuth, actor);
+        res.status(200).json({
+          ok: true,
+          proposalId: id,
+          outcome: 'applied',
+          artifactKind: 'workshop_view',
+          artifactDigest: recomputedDigest,
+          baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
+          appliedBy: actor.owner,
+          approvedBy,
+          appliedAt,
+          result: resultObj,
+          receipt: successReceipt,
+          receiptRecorded: rec.recorded,
+          receiptEndpoint: rec.endpoint,
+        });
+        return;
+      }
 
       if (artifactKind === 'pipeline_draft') {
         const specObj = isPlainObject(artifact.spec) ? artifact.spec : artifact;
