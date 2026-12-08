@@ -169,15 +169,34 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       session.next = Date.now() + session.interval * 1000;
     }
   });
-  app.get(['/workbench/', '/workbench/index.html'], (_req, res) => res.type('html').send(html));
+  app.get(['/workbench/', '/workbench/index.html'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(html);
+  });
   const assets = express();
   assets.disable('x-powered-by');
   options.mountAssets?.(assets);
-  assets.use('/workbench', express.static(directory, {dotfiles: 'deny', index: false}));
+  assets.use(
+    '/workbench',
+    express.static(directory, {
+      dotfiles: 'deny',
+      index: false,
+      setHeaders: (res) => {
+        if (res.locals.immutableAsset) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    }),
+  );
   app.use(assetRoot, (req, res, next) => {
+    res.locals.immutableAsset = true;
     const original = req.url;
     req.url = '/workbench' + original;
-    assets(req, res, (error?: unknown) => { req.url = original; next(error); });
+    assets(req, res, (error?: unknown) => {
+      req.url = original;
+      delete res.locals.immutableAsset;
+      next(error);
+    });
   });
   app.use(assets);
 }
