@@ -18,6 +18,7 @@ const state = {
   lastError: null,
   pendingPipelineDraft: null,
   pendingSqlDraft: null,
+  pendingWorkshopPreview: null,
 };
 let cleanup = () => {};
 let formatModulePromise = null;
@@ -55,6 +56,16 @@ function ensureAiFdeDrawer() {
         loadQueryIntoSqlStudio: async (sqlText) => {
           state.pendingSqlDraft = typeof sqlText === 'string' ? sqlText.trim() : '';
           await navigate('sqlStudio');
+        },
+        openWorkshopReadOnlyPreview: async (normalizedViewSpec) => {
+          state.pendingWorkshopPreview = normalizedViewSpec ?? null;
+          await navigate('solutionViews');
+        },
+        exitWorkshopReadOnlyPreview: async () => {
+          state.pendingWorkshopPreview = null;
+          if (state.page === 'solutionViews') {
+            await navigate('solutionViews');
+          }
         },
         openImportWizardWithUpload: async (stagedUpload) => {
           const { openFdeImportWizard } = await loadModule(() => import('./import-wizard.js'));
@@ -3915,8 +3926,13 @@ const pages = {
     $('#main').replaceChildren(container);
     const { renderSolutionViews } = await loadModule(() => import('./solution-views.js'));
     await renderSolutionViews(container, {
-      element, field, button, heading, surface, table, empty, service, request, jsonSchemaForm, stringify,
+      element, field, button, heading, surface, table, empty, notice, service, request, jsonSchemaForm, stringify,
       ontology: state.ontology, organization: state.organization, installationId: state.solutionInstallation,
+      previewSpec: state.pendingWorkshopPreview,
+      onExitPreview: async () => {
+        state.pendingWorkshopPreview = null;
+        await navigate('solutionViews');
+      },
     });
   },
   objects: renderObjects,

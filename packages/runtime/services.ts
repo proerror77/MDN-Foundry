@@ -1,4 +1,4 @@
-import { installedSolutionViews, objectSyncStatus } from './solution-views.js';
+import { installedSolutionViews, objectSyncStatus, saveWorkshopView, saveWorkshopViewSchema } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
@@ -127,7 +127,11 @@ import {
   listSolutionInstallations,
   resolveSolutionForCustomer,
 } from './solution-packages.js';
-import { listAppliedComponentPackages } from './component-packages.js';
+import {
+  listAppliedComponentPackages,
+  registerFunctionComponent,
+  registerFunctionComponentSchema,
+} from './component-packages.js';
 import { listAppliedSchemaMigrations } from './online-migration.js';
 import {
   ResourceCatalog,
@@ -485,6 +489,8 @@ export function ontologyServices(
     });
   register('installed_solution_views', 'List callable business views from active Solution installations in this scope.',
     emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
+  register('save_workshop_view', 'Install or update a validated Workshop SolutionView bundle in the active scope.',
+    saveWorkshopViewSchema, true, async (a, input) => saveWorkshopView(db, a, await active(), input));
   register('get_object_sync_status', 'Read captured and business-visible observation times for pipelines supplying an installed object view.',
     z.strictObject({ installationId: z.uuid(), objectType: z.string().min(1).max(120) }), false,
     async (a, input) => objectSyncStatus(db, a, await active(), input));
@@ -1710,6 +1716,13 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return { items: await listAppliedComponentPackages(db, ontologyId, input) };
     },
+  );
+  register(
+    'register_function_component',
+    'Register a sandbox-verified Foundry Function component in the active Ontology component ledger.',
+    registerFunctionComponentSchema,
+    true,
+    async (a, input) => registerFunctionComponent(db, a, await active(), input),
   );
   register(
     'list_schema_migrations',

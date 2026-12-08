@@ -34,6 +34,26 @@ export const DEFAULT_AIFDE_MODES = [
     placeholder: '描述要修改的对象类型、字段或关系（仅在隔离分支校验，绝不直写 main）…',
   },
   {
+    id: 'functions_editing',
+    label: '函数编写',
+    enLabel: 'Functions Editing',
+    scopePill: '隔离沙箱 · 仅单测',
+    description: '对话式起草 Foundry 行变换/查询函数与单元测试，隔离沙箱自修后提交四眼提案',
+    isolation: 'sandbox_only',
+    readOnly: false,
+    placeholder: '描述要编写的行变换或查询函数逻辑与单测断言（仅在隔离沙箱验证）…',
+  },
+  {
+    id: 'workshop_builder',
+    label: '应用构建',
+    enLabel: 'Workshop Builder',
+    scopePill: '只读预览 · 不落库',
+    description: '声明式 Workshop 视图生成、本体绑定校验自修、工作台一键只读预览与四眼提案',
+    isolation: 'preview_only',
+    readOnly: false,
+    placeholder: '描述要构建的 Workshop 业务视图（KPI、列表、筛选器、检视字段与绑定操作）…',
+  },
+  {
     id: 'governance_triage',
     label: '治理排查',
     enLabel: 'Governance Triage',
@@ -92,6 +112,8 @@ const PROPOSAL_STATUS_META = {
 const ARTIFACT_KIND_META = {
   pipeline_draft: { label: '管道草案', tone: 'info', targetOp: 'register_pipeline', applyable: true },
   ontology_branch: { label: '本体分支', tone: 'warning', targetOp: 'merge_branch', applyable: true },
+  wasm_function: { label: '函数代码', tone: 'info', targetOp: 'register_function_component', applyable: true },
+  workshop_view: { label: 'Workshop 视图', tone: 'info', targetOp: 'save_workshop_view', applyable: true },
   read_only_analysis: { label: '只读分析', tone: 'neutral', targetOp: null, applyable: false },
 };
 
@@ -342,6 +364,84 @@ export function buildStructuredProposalDiff(proposal) {
     pushSection(`对象类型与属性 (${objectRows.length})`, objectRows);
     pushSection(`关系类型 (${linkRows.length})`, linkRows);
     pushSection(`受控操作 (${actionRows.length})`, actionRows);
+  } else if (kind === 'wasm_function') {
+    const spec = artifact?.spec && typeof artifact.spec === 'object' ? artifact.spec : artifact ?? {};
+    const fnName = spec.name ?? diffSummary?.name ?? 'function';
+    const fnVersion = spec.version ?? diffSummary?.version ?? '1.0.0';
+    const fnKind = spec.functionKind ?? spec.function_kind ?? diffSummary?.function_kind ?? 'row_transform';
+    const fnLang = spec.language ?? diffSummary?.language ?? 'javascript';
+    const sourceText = typeof spec.source === 'string' ? spec.source : '';
+    const lineCount = sourceText ? sourceText.split(/\r?\n/).length : Number(diffSummary?.source_lines ?? 0);
+    const tests = Array.isArray(spec.testCases)
+      ? spec.testCases
+      : Array.isArray(spec.test_cases)
+        ? spec.test_cases
+        : [];
+    pushSection('函数组件定义', [
+      {
+        op: 'add',
+        tag: fnKind === 'query_function' ? '查询函数' : '行变换函数',
+        name: `${fnName}@${fnVersion}`,
+        detail: `${fnLang.toUpperCase()} · ${lineCount} 行 · SHA-256 ${formatShortDigest(spec.sourceDigest ?? spec.source_digest)}`,
+      },
+    ]);
+    if (tests.length) {
+      pushSection(
+        `沙箱单元测试 (${tests.length})`,
+        tests.map((tc) => ({
+          op: 'add',
+          tag: '单测',
+          name: String(tc.name ?? 'case'),
+          detail: `期望输出 ${JSON.stringify(tc.expectedOutput).slice(0, 80)}`,
+        })),
+      );
+    }
+  } else if (kind === 'workshop_view') {
+    const spec =
+      (artifact?.view_spec && typeof artifact.view_spec === 'object' && artifact.view_spec) ||
+      (artifact?.viewSpec && typeof artifact.viewSpec === 'object' && artifact.viewSpec) ||
+      (artifact?.spec && typeof artifact.spec === 'object' && artifact.spec) ||
+      artifact ||
+      {};
+    const appId = spec.id ?? diffSummary?.id ?? 'workshop-view';
+    const appTitle = spec.title ?? diffSummary?.title ?? appId;
+    const appVersion = spec.version ?? diffSummary?.version ?? '1.0.0';
+    const objectType = spec.objectType ?? diffSummary?.object_type ?? '—';
+    pushSection('Workshop 应用定义', [
+      {
+        op: 'add',
+        tag: 'SolutionView',
+        name: `${appTitle} (${appId}@${appVersion})`,
+        detail: `主对象类型 → ${objectType}`,
+      },
+    ]);
+    const views = Array.isArray(spec.views) ? spec.views : [];
+    const kpiRows = views
+      .filter((v) => v.kind === 'metric')
+      .map((v) => ({
+        op: 'add',
+        tag: 'KPI',
+        name: String(v.title ?? v.id),
+        detail: `${v.objectType}${v.where && Object.keys(v.where).length ? ` · ${JSON.stringify(v.where)}` : ''}`,
+      }));
+    const listRows = views
+      .filter((v) => v.kind !== 'metric' && v.kind !== 'action_form')
+      .map((v) => ({
+        op: 'add',
+        tag: String(v.kind),
+        name: String(v.title ?? v.id),
+        detail: `${v.objectType} · 列 [${(v.columns ?? []).join(', ')}]`,
+      }));
+    const actionRows = (Array.isArray(spec.actions) ? spec.actions : [])
+      .map((act) => ({
+        op: 'add',
+        tag: '绑定操作',
+        name: String(act),
+        detail: `绑定对象 ${objectType}`,
+      }));
+    pushSection(`实时指标 KPI (${kpiRows.length})`, kpiRows);
+    pushSection(`列表与检视视图 (${listRows.length})`, listRows);
+    pushSection(`绑定本体操作 (${actionRows.length})`, actionRows);
   } else if (diffSummary && typeof diffSummary === 'object') {
     const genericRows = [];
     for (const [k, v] of Object.entries(diffSummary)) {
@@ -403,6 +503,41 @@ export function formatVerificationReceiptSummary(proposal) {
       headline: verified
         ? `隔离分支校验通过 · ${iterations} 轮自修${candidate ? ` · 候选 ${formatShortDigest(candidate)}` : ''}`
         : `隔离分支校验未通过 · ${iterations} 轮`,
+      pills,
+    };
+  }
+
+  if (kind === 'wasm_function') {
+    const passed = Number(rec.passed_count ?? rec.passedCount ?? 0);
+    const total = Number(rec.total_count ?? rec.totalCount ?? 0);
+    const srcDigest = rec.source_digest ?? rec.sourceDigest ?? proposal?.artifact?.source_digest ?? proposal?.artifact?.sourceDigest;
+    pills.push({ text: `单测 ${passed}/${total}`, tone: passed === total && total > 0 ? 'ok' : 'warn' });
+    if (srcDigest) pills.push({ text: `源码 ${formatShortDigest(srcDigest)}`, tone: 'neutral' });
+    pills.push({ text: '零副作用沙箱', tone: 'ok' });
+    return {
+      verified,
+      tone: verified ? 'ok' : 'warn',
+      headline: verified
+        ? `沙箱编译与单测通过 · ${iterations} 轮自修 · ${passed}/${total} 通过`
+        : `沙箱单测未通过 · ${iterations} 轮 · ${passed}/${total} 通过`,
+      pills,
+    };
+  }
+
+  if (kind === 'workshop_view') {
+    const viewCount = Number(rec.view_count ?? rec.views_count ?? proposal?.artifact?.view_spec?.views?.length ?? 0);
+    const kpiCount = Number(rec.kpi_count ?? proposal?.artifact?.view_spec?.kpis?.length ?? 0);
+    const actionCount = Number(rec.action_count ?? proposal?.artifact?.view_spec?.actions?.length ?? 0);
+    pills.push({ text: `${viewCount} 个视图`, tone: 'ok' });
+    if (kpiCount > 0) pills.push({ text: `${kpiCount} 项 KPI`, tone: 'ok' });
+    if (actionCount > 0) pills.push({ text: `${actionCount} 个操作`, tone: 'neutral' });
+    pills.push({ text: '本体绑定校验通过', tone: verified ? 'ok' : 'warn' });
+    return {
+      verified,
+      tone: verified ? 'ok' : 'warn',
+      headline: verified
+        ? `Workshop 视图 Schema 校验通过 · ${iterations} 轮自修 · ${viewCount} 个视图`
+        : `Workshop 视图校验未通过 · ${iterations} 轮`,
       pills,
     };
   }
@@ -1036,12 +1171,14 @@ export function createAiFdeDrawer(ctx) {
     openImportWizardWithUpload,
     loadDraftIntoPipelineBuilder,
     loadQueryIntoSqlStudio,
+    openWorkshopReadOnlyPreview,
+    exitWorkshopReadOnlyPreview,
   } = ctx;
 
   const drawerState = {
     open: false,
     tab: 'chat', // 'chat' | 'proposals' | 'actions'
-    activeMode: 'data_integration', // 'data_integration' | 'ontology_editing' | 'governance_triage' | 'exploration'
+    activeMode: 'data_integration', // 'data_integration' | 'ontology_editing' | 'functions_editing' | 'workshop_builder' | 'governance_triage' | 'exploration'
     modes: DEFAULT_AIFDE_MODES.map((m) => ({ ...m })),
     modesSource: 'foundry_builtin',
     width: Math.max(
@@ -1061,6 +1198,8 @@ export function createAiFdeDrawer(ctx) {
         'multi_mode_builder',
         'autonomous_pipeline_loop',
         'autonomous_branch_loop',
+        'autonomous_functions_loop',
+        'autonomous_workshop_loop',
       ],
       defaults: { mcpServerId: null, projectId: null, agentId: null },
     },
@@ -1105,6 +1244,36 @@ export function createAiFdeDrawer(ctx) {
       diffSummary: null,
       candidateDoc: null,
       verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    },
+    // Functions Editing isolated-sandbox autonomous loop state
+    fnInstruction: '',
+    fnKind: 'row_transform',
+    fnLoop: {
+      running: false,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      draft: null, // { name, kind, language, version, description, source, testCases, targetObjectType? }
+      sandboxResult: null,
+      verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    },
+    // Workshop Builder validation & read-only preview autonomous loop state
+    wsInstruction: '',
+    wsLoop: {
+      running: false,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      draft: null,
+      validationResult: null, // { ok, errors, warnings, diffSummary, normalizedViewSpec }
+      verified: false,
+      previewActive: false,
       error: null,
       proposalSubmitting: false,
       submittedProposalId: null,
@@ -1237,7 +1406,11 @@ export function createAiFdeDrawer(ctx) {
           ? 'draft'
           : active.isolation === 'isolated_branch_only'
             ? 'branch'
-            : 'readonly';
+            : active.isolation === 'sandbox_only'
+              ? 'sandbox'
+              : active.isolation === 'preview_only'
+                ? 'preview'
+                : 'readonly';
       modeScopeEl.replaceChildren(
         element('span', { class: 'aifde-mode-active-badge', 'data-testid': 'aifde-mode-badge' }, active.label),
         element(
@@ -1809,6 +1982,18 @@ export function createAiFdeDrawer(ctx) {
         if (state.page === 'pipelines') {
           await navigate('pipelines');
         }
+      } else if (artifactKind === 'workshop_view') {
+        drawerState.wsLoop.previewActive = false;
+        if (state.pendingWorkshopPreview) {
+          state.pendingWorkshopPreview = null;
+        }
+        if (state.page === 'solutionViews') {
+          await navigate('solutionViews');
+        }
+      } else if (artifactKind === 'wasm_function') {
+        if (state.page === 'functionInvocations') {
+          await navigate('functionInvocations');
+        }
       }
     } catch {
       // Best-effort live UI refresh; the governed apply already succeeded on Foundry.
@@ -1883,7 +2068,11 @@ export function createAiFdeDrawer(ctx) {
       const successDesc =
         artifactKind === 'pipeline_draft'
           ? `管道 ${body?.result?.name ?? ''}@${body?.result?.version ?? ''} 已受控注册到 Foundry`
-          : `本体分支已受控合并并激活发布 ${formatShortDigest(body?.result?.release_digest ?? body?.result?.releaseDigest)}`;
+          : artifactKind === 'wasm_function'
+            ? `函数组件 ${body?.result?.name ?? ''}@${body?.result?.version ?? ''} 已通过沙箱复检并受控注册`
+            : artifactKind === 'workshop_view'
+              ? `Workshop 视图「${body?.result?.title ?? body?.result?.solution_id ?? ''}」已受控安装到业务应用`
+              : `本体分支已受控合并并激活发布 ${formatShortDigest(body?.result?.release_digest ?? body?.result?.releaseDigest)}`;
       notice(`受控落地完成：${successDesc}。`);
       await refreshFoundryAfterGovernedApply(artifactKind);
       await refreshProposals();
@@ -2673,6 +2862,582 @@ export function createAiFdeDrawer(ctx) {
   };
 
   // =========================================================================
+  // Autonomous Loop #3: Functions Editing (NL -> Draft Function + Tests -> Sandbox Test -> Self-Repair <= 3)
+  // NEVER touches production registry before Four-Eyes approval!
+  // =========================================================================
+  const buildLocalFallbackFunctionDraft = (instruction, kind) => {
+    const firstOt = state.model?.objectTypes?.[0];
+    const fnName = kind === 'query_function' ? 'summarizeMetric' : 'normalizeDealRow';
+    return {
+      name: fnName,
+      kind,
+      language: 'javascript',
+      version: '1.0.0',
+      description: instruction.slice(0, 120) || 'AI FDE 本地草案函数',
+      targetObjectType: firstOt?.apiName,
+      source:
+        kind === 'query_function'
+          ? `function ${fnName}(input) {\n  const items = Array.isArray(input?.items) ? input.items : [];\n  return { count: items.length };\n}`
+          : `function ${fnName}(row) {\n  const amount = Number(row.dealAmount ?? 0);\n  const tier = amount >= 100000 ? 'enterprise' : 'standard';\n  return { ...row, tier };\n}`,
+      testCases:
+        kind === 'query_function'
+          ? [
+              { name: '统计两条记录', input: { items: [{ id: '1' }, { id: '2' }] }, expectedOutput: { count: 2 } },
+              { name: '空数组归零', input: { items: [] }, expectedOutput: { count: 0 } },
+            ]
+          : [
+              { name: '大额商机标记 enterprise', input: { dealId: 'D1', dealAmount: 150000 }, expectedOutput: { dealId: 'D1', dealAmount: 150000, tier: 'enterprise' } },
+              { name: '普通商机标记 standard', input: { dealId: 'D2', dealAmount: 25000 }, expectedOutput: { dealId: 'D2', dealAmount: 25000, tier: 'standard' } },
+            ],
+    };
+  };
+
+  const runFunctionsEditingAutonomousLoop = async () => {
+    if (drawerState.fnLoop.running) return;
+    if (!state.token) {
+      notice('请先连接账户后再起草函数并运行沙箱单测。', true);
+      return;
+    }
+    const instruction = drawerState.fnInstruction.trim();
+    if (!instruction) {
+      notice('请输入函数业务需求与单测要求（例如：编写行变换函数按 dealAmount 划分客户分级）。', true);
+      return;
+    }
+
+    const fnKind = drawerState.fnKind === 'query_function' ? 'query_function' : 'row_transform';
+    const loop = {
+      running: true,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      draft: null,
+      sandboxResult: null,
+      verified: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    };
+    drawerState.fnLoop = loop;
+    renderBody();
+
+    const schemaBrief = {
+      ontology: state.ontology,
+      functionKind: fnKind,
+      objectTypes: (state.model?.objectTypes ?? []).map((ot) => ({
+        apiName: ot.apiName,
+        displayName: ot.displayName,
+        primaryKey: ot.primaryKey,
+        properties: Object.keys(ot.properties ?? {}),
+      })),
+    };
+
+    let lastDiagnostic = null;
+
+    try {
+      for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
+        loop.iterations = iter;
+        const traceEntry = {
+          iteration: iter,
+          status: 'running',
+          message:
+            iter === 1
+              ? '第 1 轮：正在向 AI FDE 起草函数代码与单元测试…'
+              : `第 ${iter} 轮：正在根据沙箱诊断自动修正函数代码…`,
+          detail: '',
+        };
+        loop.trace.push(traceEntry);
+        renderBody();
+
+        let rawDraft = null;
+        if (drawerState.status.configured && drawerState.status.healthy) {
+          const prompt =
+            iter === 1
+              ? [
+                  '[AI FDE 模式: functions_editing · 隔离沙箱编译与单测闭环]',
+                  '请根据用户需求起草一个纯函数及单元测试用例，严格输出 ```json ... ``` 代码块，字段为：{ "name": "CamelCase函数名", "kind": "row_transform|query_function", "language": "javascript|typescript", "version": "1.0.0", "description": "...", "targetObjectType": "可选", "source": "纯函数源码（禁止 process/require/fs/fetch/eval/Function）", "testCases": [{ "name": "...", "input": {...}, "expectedOutput": {...} }] }。',
+                  `用户需求：${instruction}`,
+                  `当前本体摘要：${JSON.stringify(schemaBrief)}`,
+                ].join('\n')
+              : [
+                  `[第 ${iter - 1} 轮沙箱单测自修反馈]`,
+                  '上一轮 /workbench/aifde/functions/sandbox-test 校验未通过，具体诊断如下：',
+                  lastDiagnostic,
+                  '请修复代码或边界逻辑，返回完整修正后的 JSON（```json ... ``` 代码块），确保所有单元测试全部通过且不含危险全局调用。',
+                ].join('\n');
+
+          const turn = await requestAiFdeTurn({
+            mode: 'functions_editing',
+            title: `函数编写自修 · ${state.ontology ?? 'Ontology'}`,
+            message: prompt,
+            context: {
+              ontology: state.ontology,
+              functionKind: fnKind,
+              iteration: iter,
+            },
+            resetSession: iter === 1,
+          });
+
+          if (!turn.replyText) {
+            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+            traceEntry.message = `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
+            lastDiagnostic = 'AI FDE returned empty response';
+            renderBody();
+            continue;
+          }
+          const extracted = extractStructuredJsonFromReply(turn.replyText);
+          if (!extracted.ok) {
+            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+            traceEntry.message = `第 ${iter} 轮：JSON 解析失败 → 自动反馈 AI FDE 修正`;
+            traceEntry.detail = extracted.error;
+            lastDiagnostic = `JSON parse error: ${extracted.error}`;
+            renderBody();
+            continue;
+          }
+          rawDraft = extracted.value;
+        } else {
+          rawDraft = buildLocalFallbackFunctionDraft(instruction, fnKind);
+        }
+
+        const draft = {
+          name: String(rawDraft.name || 'customTransform').trim(),
+          kind: rawDraft.kind === 'query_function' ? 'query_function' : fnKind,
+          language: rawDraft.language === 'typescript' ? 'typescript' : 'javascript',
+          version: typeof rawDraft.version === 'string' && rawDraft.version.trim() ? rawDraft.version.trim() : '1.0.0',
+          description: typeof rawDraft.description === 'string' ? rawDraft.description.trim() : instruction.slice(0, 140),
+          source: typeof rawDraft.source === 'string' ? rawDraft.source : '',
+          testCases: Array.isArray(rawDraft.testCases)
+            ? rawDraft.testCases
+            : Array.isArray(rawDraft.test_cases)
+              ? rawDraft.test_cases
+              : [],
+          ...(typeof rawDraft.targetObjectType === 'string' && rawDraft.targetObjectType.trim()
+            ? { targetObjectType: rawDraft.targetObjectType.trim() }
+            : {}),
+        };
+        loop.draft = draft;
+
+        // Strictly isolated sandbox compilation & unit test harness (zero side effects)
+        const token = state.token;
+        const response = await fetch('/workbench/aifde/functions/sandbox-test', {
+          method: 'POST',
+          headers: {
+            ...(token ? { Authorization: 'Bearer ' + token } : {}),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name: draft.name,
+            kind: draft.kind,
+            language: draft.language,
+            source: draft.source,
+            testCases: draft.testCases,
+          }),
+        });
+        if (response.status === 401) {
+          handleAuthExpired(token);
+        }
+        const sandboxRes = await response.json().catch(() => ({
+          ok: false,
+          compiled: false,
+          passedCount: 0,
+          failedCount: draft.testCases.length,
+          totalCount: draft.testCases.length,
+          diagnostics: [{ stage: 'runtime', error: `沙箱服务返回无效响应（HTTP ${response.status}）` }],
+        }));
+        loop.sandboxResult = sandboxRes;
+
+        if (response.ok && sandboxRes.ok === true) {
+          traceEntry.status = 'passed';
+          traceEntry.message = `第 ${iter} 轮：编译与单测全部通过 (${sandboxRes.passedCount}/${sandboxRes.totalCount})`;
+          traceEntry.detail = `SHA-256 ${formatShortDigest(sandboxRes.sourceDigest)} · 隔离沙箱零副作用`;
+          loop.verified = true;
+          renderBody();
+          break;
+        }
+
+        const diags = Array.isArray(sandboxRes.diagnostics) ? sandboxRes.diagnostics : [];
+        const firstDiag = diags[0]?.error || sandboxRes.error || '沙箱校验失败';
+        const failCount = Number(sandboxRes.failedCount ?? diags.length ?? 1);
+        const totalCount = Number(sandboxRes.totalCount ?? draft.testCases.length ?? 1);
+        traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+        traceEntry.message =
+          iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
+            ? `第 ${iter} 轮：沙箱单测失败 (${failCount}/${totalCount} 未通过) → 自动反馈 AI FDE 修正`
+            : `第 ${iter} 轮：沙箱单测失败 (${failCount}/${totalCount} 未通过，已达最大自修轮次)`;
+        traceEntry.detail = firstDiag;
+        lastDiagnostic = JSON.stringify(
+          diags.length ? diags : [{ stage: 'runtime', error: firstDiag }],
+          null,
+          2,
+        );
+        renderBody();
+      }
+
+      if (loop.verified) {
+        notice(
+          `AI FDE 函数沙箱校验通过（${loop.draft.name}，共 ${loop.iterations} 轮，单测 ${loop.sandboxResult.passedCount}/${loop.sandboxResult.totalCount} 通过）。`,
+        );
+      } else {
+        notice(`函数沙箱自修达到上限，请查看诊断并调整需求。`, true);
+      }
+    } catch (error) {
+      loop.error = error?.message || String(error);
+      notice(`函数编写自修循环失败：${loop.error}`, true);
+    } finally {
+      loop.running = false;
+      renderBody();
+    }
+  };
+
+  const submitFunctionsEditingProposal = async () => {
+    const loop = drawerState.fnLoop;
+    if (!loop.draft || !loop.verified || !loop.sandboxResult) {
+      notice('请先运行函数起草并通过隔离沙箱全部单元测试。', true);
+      return;
+    }
+    if (!drawerState.status.configured || !drawerState.status.healthy) {
+      notice('提交四眼 FDE 提案需要已连接的 MDN-Agents 服务。', true);
+      return;
+    }
+
+    const sr = loop.sandboxResult;
+    const artifact = {
+      kind: 'wasm_function',
+      ontology: state.ontology ?? undefined,
+      ...(state.organization ? { organization: state.organization } : {}),
+      ...(state.membership?.release ? { base_release_digest: state.membership.release } : {}),
+      name: loop.draft.name,
+      function_kind: loop.draft.kind,
+      language: loop.draft.language,
+      version: loop.draft.version,
+      description: loop.draft.description,
+      source: loop.draft.source,
+      source_digest: sr.sourceDigest,
+      test_cases: loop.draft.testCases,
+      ...(loop.draft.targetObjectType ? { target_object_type: loop.draft.targetObjectType } : {}),
+    };
+    const sourceLines = loop.draft.source ? loop.draft.source.split(/\r?\n/).length : 0;
+    const diffSummary = {
+      kind: 'wasm_function',
+      name: loop.draft.name,
+      version: loop.draft.version,
+      function_kind: loop.draft.kind,
+      language: loop.draft.language,
+      source_lines: sourceLines,
+      source_digest: sr.sourceDigest,
+      tests_count: loop.draft.testCases.length,
+      summary: `Function ${loop.draft.name}@${loop.draft.version} (${loop.draft.kind}, ${loop.draft.language}, ${sourceLines} 行, ${sr.passedCount}/${sr.totalCount} 单测通过)`,
+    };
+    const verificationReceipt = {
+      verified: true,
+      iterations: loop.iterations,
+      max_iterations: loop.maxIterations,
+      compiled: true,
+      passed_count: sr.passedCount,
+      failed_count: sr.failedCount,
+      total_count: sr.totalCount,
+      source_digest: sr.sourceDigest,
+      trace: loop.trace.map((t) => ({ iteration: t.iteration, status: t.status, message: t.message })),
+    };
+
+    loop.proposalSubmitting = true;
+    renderBody();
+    try {
+      const created = await submitDraftProposal({
+        mode: 'functions_editing',
+        title: `Function: ${loop.draft.name}@${loop.draft.version} (${loop.draft.kind})`,
+        goal: drawerState.fnInstruction.trim() || loop.draft.description,
+        artifact,
+        diffSummary,
+        verificationReceipt,
+        generatedChangesSummary: diffSummary.summary,
+      });
+      loop.submittedProposalId = created?.id ?? created?.proposal_id ?? null;
+    } finally {
+      loop.proposalSubmitting = false;
+      renderBody();
+    }
+  };
+
+  // =========================================================================
+  // Autonomous Loop #4: Workshop App Builder (NL -> SolutionView JSON -> validate-view -> Self-Repair <= 3 -> Live Read-Only Preview)
+  // NEVER mutates installed_solution_views until Four-Eyes approved & governed apply!
+  // =========================================================================
+  const buildLocalFallbackWorkshopViewSpec = (instruction) => {
+    const firstOt = state.model?.objectTypes?.[0];
+    const otName = firstOt?.apiName ?? 'Object';
+    const propNames = Object.keys(firstOt?.properties ?? {});
+    const firstAction = (state.model?.actionTypes ?? []).find((a) =>
+      Object.values(a.objectParameters ?? {}).includes(otName),
+    );
+    const slug = `aifde-${otName.toLowerCase()}-hub`;
+    return {
+      id: slug,
+      title: `${firstOt?.displayName || otName} 业务工作台`,
+      version: '1.0.0',
+      description: instruction.slice(0, 160) || 'AI FDE 生成的 Workshop 视图',
+      objectType: otName,
+      kpis: [
+        { id: 'total-count', title: `${firstOt?.displayName || otName} 总数`, objectType: otName, metric: 'count', where: {} },
+      ],
+      columns: propNames.slice(0, 5),
+      filters: propNames.includes('status') ? [{ property: 'status', label: '状态', op: 'eq' }] : [],
+      inspectorFields: propNames.slice(0, 8),
+      actions: firstAction ? [firstAction.apiName] : [],
+    };
+  };
+
+  const runWorkshopBuilderAutonomousLoop = async () => {
+    if (drawerState.wsLoop.running) return;
+    if (!state.token) {
+      notice('请先连接账户后再构建 Workshop 视图。', true);
+      return;
+    }
+    const instruction = drawerState.wsInstruction.trim();
+    if (!instruction) {
+      notice('请输入 Workshop 业务视图需求（例如：围绕 CustomerDeal 构建含 KPI、状态筛选和详情面板的商机工作台）。', true);
+      return;
+    }
+
+    const loop = {
+      running: true,
+      iterations: 0,
+      maxIterations: MAX_AUTONOMOUS_LOOP_ITERATIONS,
+      trace: [],
+      draft: null,
+      validationResult: null,
+      verified: false,
+      previewActive: false,
+      error: null,
+      proposalSubmitting: false,
+      submittedProposalId: null,
+    };
+    drawerState.wsLoop = loop;
+    renderBody();
+
+    const ontologyBrief = {
+      ontology: state.ontology,
+      objectTypes: (state.model?.objectTypes ?? []).map((ot) => ({
+        apiName: ot.apiName,
+        displayName: ot.displayName,
+        primaryKey: ot.primaryKey,
+        titleProperty: ot.titleProperty,
+        properties: Object.keys(ot.properties ?? {}),
+      })),
+      actionTypes: (state.model?.actionTypes ?? []).map((act) => ({
+        apiName: act.apiName,
+        description: act.description,
+        objectParameters: act.objectParameters ?? {},
+      })),
+    };
+
+    let lastDiagnostic = null;
+
+    try {
+      for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
+        loop.iterations = iter;
+        const traceEntry = {
+          iteration: iter,
+          status: 'running',
+          message:
+            iter === 1
+              ? '第 1 轮：正在向 AI FDE 生成 Workshop SolutionView JSON…'
+              : `第 ${iter} 轮：正在根据本体 Schema 校验错误自动修正视图…`,
+          detail: '',
+        };
+        loop.trace.push(traceEntry);
+        renderBody();
+
+        let rawViewSpec = null;
+        if (drawerState.status.configured && drawerState.status.healthy) {
+          const prompt =
+            iter === 1
+              ? [
+                  '[AI FDE 模式: workshop_builder · Workshop 视图声明式构建与只读校验]',
+                  '请基于真实本体 Schema 生成声明式 Workshop SolutionView JSON（仅输出 ```json ... ``` 代码块），字段包含：{ "id": "slug-id", "title": "中文视图标题", "version": "1.0.0", "description": "...", "objectType": "真实ObjectType", "kpis": [{ "id": "...", "title": "...", "objectType": "...", "metric": "count", "where": {} }], "columns": ["真实字段"], "filters": [{ "property": "真实字段", "label": "...", "op": "eq", "values": [...] }], "inspectorFields": ["真实字段"], "actions": ["真实Action名称"] }。',
+                  `用户需求：${instruction}`,
+                  `当前本体真实 Schema：${JSON.stringify(ontologyBrief)}`,
+                ].join('\n')
+              : [
+                  `[第 ${iter - 1} 轮 Workshop 视图校验自修反馈]`,
+                  '上一轮 /workbench/aifde/workshop/validate-view 校验发现以下 Schema / 绑定错误：',
+                  lastDiagnostic,
+                  '请严格参照真实本体 objectTypes / properties / actionTypes 修正上述错误，返回完整修复后的 JSON（```json ... ``` 代码块）。',
+                ].join('\n');
+
+          const turn = await requestAiFdeTurn({
+            mode: 'workshop_builder',
+            title: `应用构建自修 · ${state.ontology ?? 'Ontology'}`,
+            message: prompt,
+            context: {
+              ontology: state.ontology,
+              iteration: iter,
+            },
+            resetSession: iter === 1,
+          });
+
+          if (!turn.replyText) {
+            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+            traceEntry.message = `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
+            lastDiagnostic = 'AI FDE returned empty response';
+            renderBody();
+            continue;
+          }
+          const extracted = extractStructuredJsonFromReply(turn.replyText);
+          if (!extracted.ok) {
+            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+            traceEntry.message = `第 ${iter} 轮：JSON 解析失败 → 自动反馈 AI FDE 修正`;
+            traceEntry.detail = extracted.error;
+            lastDiagnostic = `JSON parse error: ${extracted.error}`;
+            renderBody();
+            continue;
+          }
+          rawViewSpec = extracted.value?.viewSpec && typeof extracted.value.viewSpec === 'object'
+            ? extracted.value.viewSpec
+            : extracted.value;
+        } else {
+          rawViewSpec = buildLocalFallbackWorkshopViewSpec(instruction);
+        }
+
+        loop.draft = rawViewSpec;
+        const token = state.token;
+        const response = await fetch('/workbench/aifde/workshop/validate-view', {
+          method: 'POST',
+          headers: {
+            ...(token ? { Authorization: 'Bearer ' + token } : {}),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            viewSpec: rawViewSpec,
+            ...(state.ontology ? { ontology: state.ontology } : {}),
+            ...(state.organization ? { organization: state.organization } : {}),
+          }),
+        });
+        if (response.status === 401) {
+          handleAuthExpired(token);
+        }
+        const valRes = await response.json().catch(() => ({
+          ok: false,
+          errors: [{ path: 'viewSpec', code: 'invalid_response', message: `校验服务返回无效响应（HTTP ${response.status}）` }],
+          warnings: [],
+          diffSummary: null,
+          normalizedViewSpec: null,
+        }));
+        loop.validationResult = valRes;
+
+        if (response.ok && valRes.ok === true && valRes.normalizedViewSpec) {
+          const norm = valRes.normalizedViewSpec;
+          traceEntry.status = 'passed';
+          traceEntry.message = `第 ${iter} 轮：Schema 与本体绑定校验通过`;
+          traceEntry.detail = `${norm.objectType} · ${norm.views.length} 个子视图 · ${norm.columns.length} 列 · ${norm.actions.length} 个绑定操作`;
+          loop.verified = true;
+          renderBody();
+          break;
+        }
+
+        const errs = Array.isArray(valRes.errors) ? valRes.errors : [];
+        const firstErr = errs[0]?.message || valRes.error || '视图 Schema 校验失败';
+        traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+        traceEntry.message =
+          iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
+            ? `第 ${iter} 轮：字段校验失败 (${firstErr.slice(0, 72)}) → 自动反馈 AI FDE 修正`
+            : `第 ${iter} 轮：字段校验失败（已达最大自修轮次）`;
+        traceEntry.detail = errs.map((e) => `${e.path}: ${e.message}`).join('；') || firstErr;
+        lastDiagnostic = JSON.stringify(errs.length ? errs : [{ path: 'viewSpec', message: firstErr }], null, 2);
+        renderBody();
+      }
+
+      if (loop.verified) {
+        notice(`Workshop 视图校验通过（共 ${loop.iterations} 轮），可点击「一键在工作台即时只读预览」或提交四眼提案。`);
+      } else {
+        notice('Workshop 视图自修达到上限，请查看校验错误详情。', true);
+      }
+    } catch (error) {
+      loop.error = error?.message || String(error);
+      notice(`Workshop 视图构建失败：${loop.error}`, true);
+    } finally {
+      loop.running = false;
+      renderBody();
+    }
+  };
+
+  const launchWorkshopReadOnlyPreview = async () => {
+    const norm = drawerState.wsLoop.validationResult?.normalizedViewSpec;
+    if (!norm) {
+      notice('请先生成并通过 Workshop 视图校验。', true);
+      return;
+    }
+    if (!openWorkshopReadOnlyPreview) {
+      notice('当前工作台未启用 Workshop 只读预览桥接。', true);
+      return;
+    }
+    drawerState.wsLoop.previewActive = true;
+    renderBody();
+    await openWorkshopReadOnlyPreview(norm);
+    notice(`已在左侧工作台打开「${norm.title}」实时只读预览（未安装，零写操作）。`);
+  };
+
+  const submitWorkshopBuilderProposal = async () => {
+    const loop = drawerState.wsLoop;
+    const norm = loop.validationResult?.normalizedViewSpec;
+    if (!norm || !loop.verified) {
+      notice('请先生成并通过 Workshop 视图校验。', true);
+      return;
+    }
+    if (!drawerState.status.configured || !drawerState.status.healthy) {
+      notice('提交四眼 FDE 提案需要已连接的 MDN-Agents 服务。', true);
+      return;
+    }
+
+    const artifact = {
+      kind: 'workshop_view',
+      ontology: state.ontology ?? undefined,
+      ...(state.organization ? { organization: state.organization } : {}),
+      ...(state.membership?.release ? { base_release_digest: state.membership.release } : {}),
+      view_spec: norm,
+    };
+    const diffSummary = loop.validationResult.diffSummary ?? {
+      kind: 'workshop_view',
+      id: norm.id,
+      title: norm.title,
+      version: norm.version,
+      object_type: norm.objectType,
+      views_count: norm.views.length,
+      kpi_count: norm.kpis.length,
+      actions_count: norm.actions.length,
+      summary: `Workshop 视图「${norm.title}」(${norm.id}@${norm.version}) → ${norm.objectType}`,
+    };
+    const verificationReceipt = {
+      verified: true,
+      iterations: loop.iterations,
+      max_iterations: loop.maxIterations,
+      object_type: norm.objectType,
+      view_count: norm.views.length,
+      kpi_count: norm.views.filter((v) => v.kind === 'metric').length,
+      action_count: norm.actions.length,
+      zero_installed_mutation: true,
+      trace: loop.trace.map((t) => ({ iteration: t.iteration, status: t.status, message: t.message })),
+    };
+
+    loop.proposalSubmitting = true;
+    renderBody();
+    try {
+      const created = await submitDraftProposal({
+        mode: 'workshop_builder',
+        title: `Workshop View: ${norm.title} (${norm.objectType})`,
+        goal: drawerState.wsInstruction.trim() || `围绕 ${norm.objectType} 构建并校验 Workshop 业务视图「${norm.title}」。`,
+        artifact,
+        diffSummary,
+        verificationReceipt,
+        generatedChangesSummary: diffSummary.summary,
+      });
+      loop.submittedProposalId = created?.id ?? created?.proposal_id ?? null;
+    } finally {
+      loop.proposalSubmitting = false;
+      renderBody();
+    }
+  };
+
+  // =========================================================================
   // Local Read-Only Tools (Impact Analysis, Alerts/Quarantine Triage, Machinery SLA, Exploration SQL)
   // =========================================================================
   const runLocalImpactAnalysis = async (targetObjectType) => {
@@ -3323,6 +4088,284 @@ export function createAiFdeDrawer(ctx) {
     );
   };
 
+  const renderFunctionsEditingWorkspace = () => {
+    const loop = drawerState.fnLoop;
+    const kindSelect = select(
+      [
+        ['row_transform', '行变换函数 (row_transform)'],
+        ['query_function', '查询函数 (query_function)'],
+      ],
+      drawerState.fnKind,
+      (val) => {
+        drawerState.fnKind = val;
+      },
+    );
+    kindSelect.dataset.testid = 'aifde-fn-kind-select';
+
+    const instructionArea = element('textarea', {
+      class: 'aifde-loop-textarea',
+      rows: '2',
+      'data-testid': 'aifde-fn-instruction',
+      placeholder: '例如：编写 classifyDealRisk 行变换函数，按 dealAmount 与 status 计算 riskTier 并附带 2 条边界单测',
+    });
+    instructionArea.value = drawerState.fnInstruction;
+    instructionArea.addEventListener('input', () => {
+      drawerState.fnInstruction = instructionArea.value;
+    });
+
+    const runBtn = element(
+      'button',
+      {
+        type: 'button',
+        class: 'primary aifde-btn-sm',
+        'data-testid': 'aifde-fn-run-btn',
+        disabled: loop.running,
+        onclick: () => runFunctionsEditingAutonomousLoop(),
+      },
+      loop.running ? `沙箱自测中（第 ${loop.iterations}/${loop.maxIterations} 轮）…` : 'AI FDE 起草函数并沙箱自测',
+    );
+
+    let receiptCard = null;
+    if (!loop.running && loop.draft && loop.sandboxResult) {
+      const sr = loop.sandboxResult;
+      const failedNames = new Set((sr.diagnostics ?? []).map((d) => d.testName).filter(Boolean));
+      const proposeBtn = element(
+        'button',
+        {
+          type: 'button',
+          class: 'primary aifde-btn-sm',
+          'data-testid': 'aifde-fn-propose-btn',
+          disabled: !loop.verified || loop.proposalSubmitting || !drawerState.status.configured || !drawerState.status.healthy,
+          onclick: () => submitFunctionsEditingProposal(),
+        },
+        loop.proposalSubmitting
+          ? '提交提案中…'
+          : loop.submittedProposalId
+            ? `已提交四眼提案 (${loop.submittedProposalId})`
+            : '提交为四眼 FDE 提案',
+      );
+
+      const testTable = loop.draft.testCases?.length
+        ? element(
+            'div',
+            { class: 'aifde-fn-tests-wrap', 'data-testid': 'aifde-fn-tests-table' },
+            element(
+              'table',
+              { class: 'aifde-fn-tests-table' },
+              element(
+                'thead',
+                {},
+                element(
+                  'tr',
+                  {},
+                  element('th', {}, '测试用例'),
+                  element('th', {}, '状态'),
+                  element('th', {}, '期望输出'),
+                ),
+              ),
+              element(
+                'tbody',
+                {},
+                ...loop.draft.testCases.map((tc) => {
+                  const passed = loop.verified || (!failedNames.has(tc.name) && sr.compiled);
+                  return element(
+                    'tr',
+                    {},
+                    element('td', {}, String(tc.name ?? 'case')),
+                    element(
+                      'td',
+                      {},
+                      element('span', { class: `aifde-badge ${passed ? 'success' : 'danger'}` }, passed ? '通过' : '失败'),
+                    ),
+                    element('td', { class: 'aifde-fn-expected' }, JSON.stringify(tc.expectedOutput)),
+                  );
+                }),
+              ),
+            ),
+          )
+        : null;
+
+      receiptCard = element(
+        'div',
+        {
+          class: `aifde-receipt-card ${loop.verified ? 'verified' : 'warning'}`,
+          'data-testid': 'aifde-fn-receipt',
+        },
+        element(
+          'div',
+          { class: 'aifde-receipt-head' },
+          element('strong', {}, `${loop.draft.name}@${loop.draft.version}`),
+          element(
+            'span',
+            { class: `aifde-badge ${loop.verified ? 'success' : 'warning'}` },
+            loop.verified ? `单测全通过 (${sr.passedCount}/${sr.totalCount})` : `未通过 (${sr.passedCount}/${sr.totalCount})`,
+          ),
+        ),
+        element(
+          'div',
+          { class: 'aifde-receipt-metrics' },
+          element('span', { class: 'aifde-metric-pill' }, `迭代 ${loop.iterations}/${loop.maxIterations} 轮`),
+          element('span', { class: 'aifde-metric-pill' }, loop.draft.language.toUpperCase()),
+          element('span', { class: `aifde-metric-pill ${loop.verified ? 'ok' : 'warn'}` }, `单测 ${sr.passedCount}/${sr.totalCount}`),
+          sr.sourceDigest && element('span', { class: 'aifde-metric-pill', title: sr.sourceDigest }, `SHA ${formatShortDigest(sr.sourceDigest)}`),
+        ),
+        element(
+          'pre',
+          { class: 'aifde-code-preview', 'data-testid': 'aifde-fn-code-preview' },
+          element('code', {}, loop.draft.source || ''),
+        ),
+        testTable,
+        element('div', { class: 'aifde-receipt-actions' }, proposeBtn),
+      );
+    }
+
+    return element(
+      'section',
+      { class: 'aifde-loop-card sandbox', 'data-testid': 'aifde-fn-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, '函数编写自治闭环（沙箱单测自修）'),
+        element('span', { class: 'aifde-badge info' }, '隔离 VM · 250ms'),
+      ),
+      element('div', { class: 'aifde-loop-meta-row' }, element('span', { class: 'subtle' }, '函数类型'), kindSelect),
+      instructionArea,
+      element('div', { class: 'aifde-loop-actions' }, runBtn),
+      loop.error && element('div', { class: 'error' }, loop.error),
+      renderTraceList(loop.trace, 'aifde-fn-trace'),
+      receiptCard,
+    );
+  };
+
+  const renderWorkshopBuilderWorkspace = () => {
+    const loop = drawerState.wsLoop;
+    const instructionArea = element('textarea', {
+      class: 'aifde-loop-textarea',
+      rows: '2',
+      'data-testid': 'aifde-ws-instruction',
+      placeholder: '例如：围绕 CustomerDeal 生成商机指挥台，含 KPI 指标条、状态筛选器、商机列表与审批操作',
+    });
+    instructionArea.value = drawerState.wsInstruction;
+    instructionArea.addEventListener('input', () => {
+      drawerState.wsInstruction = instructionArea.value;
+    });
+
+    const runBtn = element(
+      'button',
+      {
+        type: 'button',
+        class: 'primary aifde-btn-sm',
+        'data-testid': 'aifde-ws-run-btn',
+        disabled: loop.running,
+        onclick: () => runWorkshopBuilderAutonomousLoop(),
+      },
+      loop.running ? `Schema 校验自修中（第 ${loop.iterations}/${loop.maxIterations} 轮）…` : 'AI FDE 生成视图并校验自修',
+    );
+
+    let receiptCard = null;
+    const norm = loop.validationResult?.normalizedViewSpec;
+    if (!loop.running && loop.verified && norm) {
+      const previewBtn = element(
+        'button',
+        {
+          type: 'button',
+          class: 'primary aifde-btn-sm',
+          'data-testid': 'aifde-ws-preview-btn',
+          onclick: () => launchWorkshopReadOnlyPreview(),
+        },
+        loop.previewActive ? '刷新工作台只读预览' : '一键在工作台即时只读预览',
+      );
+      const exitPreviewBtn =
+        loop.previewActive && exitWorkshopReadOnlyPreview
+          ? element(
+              'button',
+              {
+                type: 'button',
+                class: 'aifde-btn-sm',
+                onclick: async () => {
+                  loop.previewActive = false;
+                  await exitWorkshopReadOnlyPreview();
+                  renderBody();
+                },
+              },
+              '退出预览',
+            )
+          : null;
+      const proposeBtn = element(
+        'button',
+        {
+          type: 'button',
+          class: 'aifde-btn-sm',
+          'data-testid': 'aifde-ws-propose-btn',
+          disabled: loop.proposalSubmitting || !drawerState.status.configured || !drawerState.status.healthy,
+          onclick: () => submitWorkshopBuilderProposal(),
+        },
+        loop.proposalSubmitting
+          ? '提交提案中…'
+          : loop.submittedProposalId
+            ? `已提交四眼提案 (${loop.submittedProposalId})`
+            : '提交为四眼 FDE 提案',
+      );
+
+      const metricCount = norm.views.filter((v) => v.kind === 'metric').length;
+      receiptCard = element(
+        'div',
+        { class: 'aifde-receipt-card verified', 'data-testid': 'aifde-ws-receipt' },
+        element(
+          'div',
+          { class: 'aifde-receipt-head' },
+          element('strong', {}, `${norm.title} (${norm.id})`),
+          element('span', { class: 'aifde-badge success' }, '本体绑定校验通过'),
+        ),
+        element(
+          'div',
+          { class: 'aifde-receipt-metrics' },
+          element('span', { class: 'aifde-metric-pill' }, `对象 ${norm.objectType}`),
+          element('span', { class: 'aifde-metric-pill ok' }, `迭代 ${loop.iterations}/${loop.maxIterations} 轮`),
+          element('span', { class: 'aifde-metric-pill' }, `${metricCount} 项 KPI`),
+          element('span', { class: 'aifde-metric-pill' }, `${norm.views.length} 个视图`),
+          element('span', { class: 'aifde-metric-pill' }, `${norm.actions.length} 个操作`),
+        ),
+        element(
+          'div',
+          { class: 'aifde-ws-summary-list' },
+          element('div', { class: 'aifde-ws-summary-row' }, element('span', { class: 'subtle' }, '表格列：'), element('code', {}, norm.columns.join(', '))),
+          norm.filters.length > 0 &&
+            element(
+              'div',
+              { class: 'aifde-ws-summary-row' },
+              element('span', { class: 'subtle' }, '筛选器：'),
+              element('code', {}, norm.filters.map((f) => `${f.label}(${f.property})`).join(', ')),
+            ),
+          norm.actions.length > 0 &&
+            element(
+              'div',
+              { class: 'aifde-ws-summary-row' },
+              element('span', { class: 'subtle' }, '绑定操作：'),
+              element('code', {}, norm.actions.join(', ')),
+            ),
+        ),
+        element('div', { class: 'aifde-receipt-actions' }, previewBtn, exitPreviewBtn, proposeBtn),
+      );
+    }
+
+    return element(
+      'section',
+      { class: 'aifde-loop-card preview', 'data-testid': 'aifde-ws-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, 'Workshop 应用构建闭环（只读预览）'),
+        element('span', { class: 'aifde-badge success' }, '不落库预览'),
+      ),
+      instructionArea,
+      element('div', { class: 'aifde-loop-actions' }, runBtn),
+      loop.error && element('div', { class: 'error' }, loop.error),
+      renderTraceList(loop.trace, 'aifde-ws-trace'),
+      receiptCard,
+    );
+  };
+
   const renderGovernanceTriageWorkspace = () =>
     element(
       'section',
@@ -3370,13 +4413,23 @@ export function createAiFdeDrawer(ctx) {
       items.push(renderDataIntegrationWorkspace());
     } else if (drawerState.activeMode === 'ontology_editing') {
       items.push(renderOntologyEditingWorkspace());
+    } else if (drawerState.activeMode === 'functions_editing') {
+      items.push(renderFunctionsEditingWorkspace());
+    } else if (drawerState.activeMode === 'workshop_builder') {
+      items.push(renderWorkshopBuilderWorkspace());
     } else if (drawerState.activeMode === 'governance_triage') {
       items.push(renderGovernanceTriageWorkspace());
     } else {
       items.push(renderExplorationWorkspace());
     }
 
-    if (!drawerState.messages.length) {
+    const activeLoopHasTrace =
+      (drawerState.activeMode === 'data_integration' && drawerState.diLoop.trace.length > 0) ||
+      (drawerState.activeMode === 'ontology_editing' && drawerState.oeLoop.trace.length > 0) ||
+      (drawerState.activeMode === 'functions_editing' && drawerState.fnLoop.trace.length > 0) ||
+      (drawerState.activeMode === 'workshop_builder' && drawerState.wsLoop.trace.length > 0);
+
+    if (!drawerState.messages.length && !activeLoopHasTrace) {
       items.push(
         element(
           'div',
@@ -3386,8 +4439,8 @@ export function createAiFdeDrawer(ctx) {
             'p',
             {},
             drawerState.status.configured && drawerState.status.healthy
-              ? '已通过同源网关联通 MDN-Agents。上方可切换 4 种专用工程模式，支持隔离干跑自修、隔离分支校验与四眼审批提案。'
-              : '当前运行在本地 Foundry 辅助模式（未配置 FOUNDRY_AIFDE_URL）。支持拖入文件暂存探查、干跑预览、影响分析与 SQL 草案。',
+              ? '已通过同源网关联通 MDN-Agents。上方可切换 6 种专用工程模式，支持隔离干跑自修、分支校验、函数沙箱单测、Workshop 只读预览与四眼受控落地。'
+              : '当前运行在本地 Foundry 辅助模式（未配置 FOUNDRY_AIFDE_URL）。支持拖入文件暂存探查、干跑预览、沙箱函数自测、Workshop 只读预览与 SQL 草案。',
           ),
           element(
             'div',
@@ -3695,10 +4748,15 @@ export function createAiFdeDrawer(ctx) {
           const resObj = appliedReceipt.result ?? localReceipt?.result ?? {};
           const pipelineId = resObj.pipeline_id ?? resObj.pipelineId;
           const releaseDigest = resObj.release_digest ?? resObj.releaseDigest;
+          const installationId = resObj.installation_id ?? resObj.installationId;
           const resultLine =
             artifactKind === 'pipeline_draft' || pipelineId
               ? `已注册管道 ${resObj.name ?? p.artifact?.spec?.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.spec?.version ?? p.artifact?.version ?? ''} · Pipeline ID: ${formatShortDigest(pipelineId)}`
-              : `已合并本体分支 · 新发布摘要: ${formatShortDigest(releaseDigest)}`;
+              : artifactKind === 'wasm_function'
+                ? `已注册函数组件 ${resObj.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.version ?? '1.0.0'} · 产品 ${resObj.product ?? '—'} · 单测 ${resObj.tests_passed ?? '—'}/${resObj.tests_total ?? '—'}`
+                : artifactKind === 'workshop_view' || installationId
+                  ? `已安装 Workshop 视图「${resObj.title ?? p.artifact?.view_spec?.title ?? resObj.solution_id ?? ''}」· Installation ID: ${formatShortDigest(installationId)}`
+                  : `已合并本体分支 · 新发布摘要: ${formatShortDigest(releaseDigest)}`;
           applySection = element(
             'div',
             { class: 'aifde-apply-receipt', 'data-testid': `aifde-apply-receipt-${pid}` },
@@ -3722,13 +4780,28 @@ export function createAiFdeDrawer(ctx) {
                 button('前往数据管道查看', () => navigate('pipelines'), 'aifde-btn-sm'),
               artifactKind === 'ontology_branch' &&
                 button('查看最新本体模型', () => navigate('model'), 'aifde-btn-sm'),
+              artifactKind === 'wasm_function' &&
+                button('前往函数调用查看', () => navigate('functionInvocations'), 'aifde-btn-sm'),
+              artifactKind === 'workshop_view' &&
+                button(
+                  '前往业务应用查看',
+                  async () => {
+                    if (state.pendingWorkshopPreview) state.pendingWorkshopPreview = null;
+                    await navigate('solutionViews');
+                  },
+                  'aifde-btn-sm',
+                ),
             ),
           );
         } else if (isApplyable) {
           const targetOpLabel =
             artifactKind === 'pipeline_draft'
               ? `register_pipeline (${p.artifact?.spec?.name ?? p.artifact?.name ?? 'pipeline'}@${p.artifact?.spec?.version ?? p.artifact?.version ?? '1.0.0'} → ${p.artifact?.spec?.targetDatasource ?? p.artifact?.target_datasource ?? '—'})`
-              : `merge_branch (分支 ${p.artifact?.branch_name ?? p.artifact?.branch_id ?? '—'})`;
+              : artifactKind === 'wasm_function'
+                ? `register_function_component (${p.artifact?.name ?? p.artifact?.spec?.name ?? 'function'}@${p.artifact?.version ?? '1.0.0'} · 沙箱复检)`
+                : artifactKind === 'workshop_view'
+                  ? `save_workshop_view (${p.artifact?.view_spec?.title ?? p.artifact?.viewSpec?.title ?? 'Workshop 视图'} → ${p.artifact?.view_spec?.objectType ?? p.artifact?.viewSpec?.objectType ?? '—'})`
+                  : `merge_branch (分支 ${p.artifact?.branch_name ?? p.artifact?.branch_id ?? '—'})`;
 
           const applyBtn = button(
             isApplyBusy ? '正在校验并受控落地…' : p.status === 'approved' ? '执行受控落地 (防篡改校验)' : '执行受控落地',
