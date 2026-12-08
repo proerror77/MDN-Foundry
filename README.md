@@ -1,6 +1,6 @@
 # MDN Foundry
 
-MDN Foundry（当前稳定版本 **`v0.18.0`**）是 **MDN 平台**的数据面 Ontology 引擎、Operate 模式浏览器工作台、原生 Rust 执行器与 TypeScript SDK（`@mdn-foundry/engine` / `@mdn-foundry/sdk`）。每个客户安装独立管理身份、PostgreSQL Schema、队列、投影、模型与权限边界，无需维护仓库外引擎补丁即可直接承接业务 Solution。
+MDN Foundry（当前稳定版本 **`v0.19.0`**）是 **MDN 平台**的数据面 Ontology 引擎、Operate 模式浏览器工作台、原生 Rust 执行器与 TypeScript SDK（`@mdn-foundry/engine` / `@mdn-foundry/sdk`）。每个客户安装独立管理身份、PostgreSQL Schema、队列、投影、模型与权限边界，无需维护仓库外引擎补丁即可直接承接业务 Solution。
 
 ## MDN 平台三仓定位与 Solution 生态
 
@@ -11,21 +11,22 @@ MDN Foundry（当前稳定版本 **`v0.18.0`**）是 **MDN 平台**的数据面 
 | **AIP 与受治理智能体** | **[MDN-Agents](https://github.com/proerror77/MDN-Agents)** | 受权限与数据密级约束的 Agent 运行时、变更订阅会话桥接与 Evolve 评测闭环，经 MCP / HTTP / A2A 调用 Foundry |
 | **独立业务 Solution 仓库** | `Forge` · [monday-foundry-solution](https://github.com/proerror77/monday-foundry-solution) · [EIGOS](https://github.com/proerror77/eigos) | 锁定已验证的 Foundry / Apollo / Agents 发行版与内容摘要，独立维护各自领域 Ontology、连接器、Workshop 业务视图与验收测试 |
 
-## 核心能力（`v0.18.0` 现网基线）
+## 核心能力（`v0.19.0` 现网基线）
 
-- **Operate 模式 Ontology 工作台与零 SVG Canvas 可视化套件（`/workbench/`）**：
-  - 高精度浅色运营界面，配备 3 组图标侧边栏（**业务工作区** / **分析与推演** / **建模与治理**，共 13 个功能视图）、52px 紧凑顶栏与 `/workbench/` HTML `Cache-Control: no-store` + 版本化静态资源 `immutable` 缓存；内置声明式 Workshop「业务应用」（`SolutionPackage.views`），提供应用卡片首页、并行可点击顶部 KPI 条、主从分栏对象检视器、`修订 N` 展示与 `expectedRevision` 自动预填。
-  - **零 SVG 60fps HiDPI Canvas 本体关系图谱（`graph-canvas.js`）**：全面驱动「本体建模」Schema 网络图与「关系与模拟」对象关系图（力导向 / 环形 / 分层布局、缩放拖拽、1 跳聚光高亮、搜索飞入），配合服务端有界 `explore_graph`（`truncate=true`）优雅处理大规模邻域。
-  - **可视化管道编排器（Visual Pipeline Builder，`pipeline-builder.js`）**：在「数据管道」提供 `管道总览` 与 `可视化编排器` 双模式，以左至右零 SVG Canvas DAG 可视化多源输入（含 `join` 多入边）、全部 7 类原生变换（`map_fields` / `normalize` / `filter` / `join` / `deduplicate` / `split` / `wasm_row_transform`）、全部 7 类 Data Expectations 质量门禁与目标输出；支持右侧节点结构化配置、连接 Schema 探测、字段血缘高亮（`trace_property_lineage`），以及无副作用 `preview_pipeline` 实时行数叠加与底部「输出预览行 / 被隔离行 / 期望校验汇总」可折叠抽屉。
-  - **零 SVG Canvas Machinery 流程分析图（`machinery.js`）**：以 HiDPI Canvas 替代静态 SVG 渲染实际运行态 vs 参考流程模型对比，直观标注 SLA 滞留超时告警、1 跳路径聚光与右侧下一步动作（Next-Action）检视器。
-  - **受治理右侧 AI FDE 协同抽屉与同源代理（`ai-fde-drawer.js` / `/workbench/aifde/*`）**：内置可折叠 AI FDE 协同抽屉与同源 Gateway 代理（`apps/gateway/workbench-aifde-proxy.ts`，支持 `FOUNDRY_AIFDE_URL` / `FOUNDRY_AIFDE_TOKEN` / `FOUNDRY_AIFDE_REVIEWER_TOKEN`），支持受双身份审批治理的提案起草/审阅、会话协作以及 CSV / JSON / 文档拖拽导入与上下文附加。
-- **FDE 自助数据导入向导**：在「数据管道」提供 4 步「一键导入数据」向导与结构化「新建数据连接」表单，配合受 RBAC 与字节上限（默认 10 MiB）保护的 `POST /ontology/pipeline-uploads` 暂存接口、声明式 `map_fields` 字段映射（防原型链污染、自动去重、类型转换与列级血缘）以及无副作用草稿态 `preview_pipeline`，一键完成 CSV / JSON / NDJSON 上传或外部连接探测、预览、隔离行排查与受治理入湖。
-- **DataFusion Rust Query Kernel（`eigos-kernel`）**：基于 Apache DataFusion 56 为 Ontology SQL（`POST /sql/query`、Gateway/MCP/SDK、声明式 `ontology_sql` Functions 与 Workbench SQL Studio）提供每请求隔离执行、预查询行列 Marking 脱敏、有界 SQL 并发信号量（`FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY`，默认 `8`）、全局与单查询双层内存池（`LayeredMemoryPool`）及严格的 owner / Organization / shared 作用域隔离。
-- **零补丁 `env-compat` 与原生 Schema 支持**：一等支持 `FOUNDRY_*` / `MDN_FOUNDRY_*` / `EIGOS_*` 环境变量（严格优先级 `FOUNDRY_* > MDN_FOUNDRY_* > EIGOS_*`）及双前缀 HTTP/MCP 请求头（`X-Foundry-MCP-Request-Id` / `X-EIGOS-MCP-Request-Id`），并在数据库层原生放行 `foundry*` 与 `eigos*` 命名规范的 PostgreSQL Schema，消除下游 Solution 的仓库外补丁。
-- **多租户安全与运行时韧性（Wave 1–2 加固）**：
-  - 全链路异步 `actor_owner` 传播（在线扩展迁移 `ASYNC_ACTOR_OWNER_MIGRATION` 覆盖 `action_effects`、`object_rules`、`workflow_runs`）与 44 张租户受保护表的 PostgreSQL 严格 RLS（含 `object_views` / `object_sets`）；
-  - 策略绑定对象（`object_policies` / `markingsProperty`）的元数据与血缘鉴权加固（`Access.readMetadata`、`trace_object_lineage`、`trace_property_lineage` 及只读服务族）；
-  - `_uploads/` 孤儿暂存文件 TTL 自动清理（默认 24 小时）、`wasm_row_transform` 超时熔断（默认 30 秒）、以及 Worker / Indexer 独立循环指数退避与 `pipelineSync` 专用调度通道。
+- **Operate 模式 Ontology 工作台、200× 前端交互体验与零 SVG Canvas 套件（`/workbench/`）**：
+  - 高精度浅色运营界面，配备 3 组图标侧边栏（**业务工作区** / **分析与推演** / **建模与治理**，共 13 个功能视图）、52px 紧凑顶栏与 `/workbench/` HTML `Cache-Control: no-store` + 版本化静态资源 `immutable` 预压缩（`br`/`gzip` + `<link rel="modulepreload">`）；内置声明式 Workshop「业务应用」（`SolutionPackage.views`），提供应用卡片首页、并行可点击顶部 KPI 条、主从分栏对象检视器、`修订 N` 展示与 `expectedRevision` 自动预填。
+  - **200× 前端性能与导航重构（`perf-cache.js`、`command-palette.js`、`core.js`）**：按发布版本隔离的 SWR（Stale-While-Revalidate）瞬切缓存 + 悬停/空闲预取 + 切换竞态 `AbortController`；全局 `⌘P` / `Ctrl+P` 跨视图/类型/对象快速跳转命令面板（保留 `⌘K` 专供 AI FDE）；60fps 虚拟滚动表格、100ms 防抖本地即时筛选与骨架屏占位，全程零 `<svg>`、零 `innerHTML`。
+  - **零 SVG 60fps 空间索引 Canvas 图谱与可视化套件（`graph-canvas.js`、`pipeline-builder.js`、`machinery.js`）**：`graph-canvas.js` 升级 O(1) 空间哈希网格命中测试、视口视锥裁剪与多级细节（LOD），驱动「本体建模」Schema 网络图与「关系与模拟」对象关系图（配合服务端有界 `explore_graph`）；「数据管道」内置 `管道总览` / `可视化编排器 (Pipeline Builder)` Canvas DAG（7 类变换、7 类 Data Expectations、实时预览行数、隔离行抽屉与字段血缘高亮）；「流程运行 / 规则与监测」采用零 SVG Canvas Machinery 流程分析图（SLA 滞留超时告警与下一步动作检视）。
+  - **Palantir 对齐 6 模式 AI FDE 与四眼受治理执行闭环（`ai-fde-drawer.js` / `workbench-aifde-proxy.ts`）**：内置 6 大专业模式——`data_integration`（自动纠错循环 + 一键移交 Pipeline Builder）、`ontology_editing`（隔离分支提案循环）、`governance_triage`、`exploration`、`functions_editing`（隔离 `node:vm` 沙盒实测闭环）、`workshop_builder`（实时视图预览与契约校验）——配合结构化 Diff 审阅视图与 6 点 fail-closed 防 TOCTOU 双身份四眼审批执行，服务端通过同源 `/workbench/aifde/*` 代理注入令牌，零客户端凭据泄露。
+- **后端 200× 性能引擎（`objects.ts`、`applications.ts`、`http-compression.ts`、`services.ts`）**：
+  - 批量图遍历 `Objects.followBatch` 与 `Applications.graph` 搭配 `links_type_from` / `links_type_to` 复合索引消除 N+1 逐跳往返；
+  - 零依赖原生 `node:zlib` `br` / `gzip` HTTP 响应压缩与 Workbench 构建时静态资产预压缩；
+  - 权限与上下文绑定的 `/ontology` 与 `raw_definition` 预压缩 `ETag` / `304` 响应缓存、提交水位标记 + 5 秒跨进程 TTL 热点读缓存，以及非阻塞 `eigos-kernel` 启动预热。
+- **商业封装、离线授权与三层制品保护（Layers 1–3）**：
+  - `npm run pack:commercial` 支持单文件打包、V8 字节码与 Node SEA 单可执行体交付、Workbench 资源压缩、distroless `deploy/Dockerfile.commercial` 与去符号 / thin-LTO 原生 Rust 二进制；
+  - 可选 fail-closed 离线 Ed25519 商业许可证门禁（`apps/gateway/license-gate.ts`，由 `FOUNDRY_LICENSE_*` 控制）与内存态 WASM 优先封装 Solution 加载器（`apps/gateway/sealed-bundle.ts`），详见 [商业封装、离线授权与制品保护](docs/commercial-packaging.md)。
+- **认证、会话与运行时安全加固**：强化会话隔离、组织 `memberAccess` 权限边界、工作台登录防 DoS 限流、提交监听器 `ref/unref` 生命周期收口、HSTS 响应头与规范 `.well-known` 404 处理；延续全链路异步 `actor_owner` 传播与 44 张租户受保护表的 PostgreSQL 严格 RLS、策略绑定对象元数据/血缘鉴权加固、`_uploads/` 24h TTL 自动清理、`wasm_row_transform` 超时熔断及 Worker / Indexer 独立通道退避守护。
+- **DataFusion Rust Query Kernel（`eigos-kernel`）与 FDE 自助数据集成**：基于 Apache DataFusion 56 为 Ontology SQL 提供每请求隔离执行、预查询行列 Marking 脱敏、并发信号量与双层内存池（`LayeredMemoryPool`）；「数据管道」提供 4 步一键导入向导与受 RBAC 保护的 `POST /ontology/pipeline-uploads` 暂存接口；一等支持 `FOUNDRY_* > MDN_FOUNDRY_* > EIGOS_*` 环境变量与 `foundry*` / `eigos*` PostgreSQL Schema，消除下游 Solution 仓库外补丁。
 
 ## 构建与本地验证
 
@@ -48,6 +49,7 @@ npm test
 - [数据集成（D1）、变更门禁（D2）、Solution 交付（D4a）与自助导入](docs/delivery-platform.md)
 - [Query Kernel、DataFusion SQL 与有界前沿](docs/query-frontiers.md)
 - [Foundry 制品分发与 MDN Apollo 控制面](docs/deployment.md)
+- [商业封装、离线授权与制品保护](docs/commercial-packaging.md)
 - [并发编辑、资源预留与压测预算](docs/platform-concurrency.md)
 - [模型出口与流式组件验收](docs/component-functions.md)
 - [已发布 Scenarios 与推演](docs/scenarios.md)

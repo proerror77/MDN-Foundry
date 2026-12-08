@@ -1,6 +1,6 @@
-# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.18.0`）
+# 数据集成、跨层发布治理与多客户 Solution 交付（`0.9.0`–`0.19.0`）
 
-本文档记录 MDN Foundry 自 `0.9.0` 至 `0.18.0` 持续演进的共享组织图谱与多租户 RLS、D1 数据集成、可视化 Pipeline Builder DAG 与 FDE 自助导入、D2 跨层变更治理门禁、D4a 参数化 Solution 封装及 Operate 模式零 SVG Canvas 工作台 / AI FDE 协同抽屉契约。
+本文档记录 MDN Foundry 自 `0.9.0` 至 `0.19.0` 持续演进的共享组织图谱与多租户 RLS、D1 数据集成、可视化 Pipeline Builder DAG 与 FDE 自助导入、D2 跨层变更治理门禁、D4a 参数化 Solution 封装与商业交付保护（Layers 1–3），以及 200× 性能 Operate 模式零 SVG Canvas 工作台与 Palantir 对齐 6 模式 AI FDE 四眼治理契约。
 
 ---
 
@@ -138,16 +138,20 @@ node node_modules/@mdn-foundry/engine/apps/engine.js prune-delivery-artifacts [-
 
 `configure_pipeline_sync_schedule` 可设置 `skipUnchanged: true`。排程到期时照常采集快照。满足以下条件时不运行构建，只推进下次运行时间，`last_build_id` 仍指向上次构建：上次构建成功，使用当前发布版本和同一管道定义，没有失败或取消的索引事务，且各输入的内容摘要、解析选项、完整性和数据分级都与上次相同。重新配置时省略该字段会保留原设置。此选项默认关闭，因为跳过的全量构建不会再用同一快照覆盖其他写入方在此期间对对象的修改。
 
-## 7. Operate 模式工作台、零 SVG Canvas 套件与已安装方案业务视图（`0.18.0`）
+## 7. Operate 模式工作台、200× 前后端体验升级、6 模式 AI FDE 与商业交付（`0.19.0`）
 
-工作台采用高精度浅色 **Operate** 模式壳层（`apps/ontology-workbench/`），`/workbench/` HTML 响应固定 `Cache-Control: no-store`，版本化构建目录 `/workbench/build/<digest>/*` 固定 `public, max-age=31536000, immutable`：
+工作台采用高精度浅色 **Operate** 模式壳层（`apps/ontology-workbench/`），`/workbench/` HTML 响应固定 `Cache-Control: no-store` 并内联关键脚本 `<link rel="modulepreload">`，版本化构建目录 `/workbench/build/<digest>/*` 固定 `public, max-age=31536000, immutable` 且在构建期完成 `br` / `gzip` 预压缩：
 - 左侧 3 组图标侧边栏将 13 个页面归类为 **业务工作区**（业务应用 / 已发布流程 / 对象探索）、**分析与推演**（SQL Studio / 关系与模拟 / 方案比较 / 函数调用）与 **建模与治理**（数据管道 / 本体建模 / 规则与监测 / 流程运行 / 变更与门禁 / 组织与协作）；
+- **200× 前端交互体验与后端支撑（`perf-cache.js`、`command-palette.js`、`http-compression.ts`）**：
+  - 按发布版本隔离的 SWR 视图缓存、悬停/空闲预取与切换竞态 `AbortController` 消除标签页切换白屏；全局 `⌘P` / `Ctrl+P` 快速跳转命令面板直达任意视图、类型或对象（保留 `⌘K` 专供 AI FDE）；大列表启用 60fps 虚拟滚动表格、100ms 防抖本地筛选与骨架屏占位，全程零 `<svg>`、零 `innerHTML`；
+  - 服务端通过批量 `Objects.followBatch` / `Applications.graph`（搭配 `links_type_from` / `links_type_to` 复合索引）、零依赖 `node:zlib` `br`/`gzip` 压缩、安全绑定 `/ontology` 与 `raw_definition` `ETag`/`304` 预压缩缓存、提交水位标记 + 5 秒跨进程 TTL 热点读缓存及非阻塞 `eigos-kernel` 预热提供端到端毫秒级响应；
 - 顶部 52px 紧凑状态栏动态显示当前本体/作用域上下文徽标（`#topbar-context`）、AI FDE 抽屉开关与实时连接状态；共享 `format.js` 统一提供人类可读主标题、等宽对象 ID、语义状态胶囊与 `YYYY-MM-DD HH:mm` 时间格式化；
-- **零 SVG 60fps HiDPI Canvas 图谱与编排套件（`graph-canvas.js`、`pipeline-builder.js`、`machinery.js`）**：
-  - 「本体建模」与「关系与模拟」采用零 SVG Canvas 交互网络图（力导向 / 环形 / 分层布局、拖拽缩放、1 跳聚光），搭配有界 `explore_graph`（`truncate=true`）；
+- **零 SVG 60fps 空间索引 HiDPI Canvas 图谱与编排套件（`graph-canvas.js`、`pipeline-builder.js`、`machinery.js`）**：
+  - 「本体建模」与「关系与模拟」采用升级 O(1) 空间哈希网格、视口视锥裁剪与 LOD 的零 SVG Canvas 交互网络图（力导向 / 环形 / 分层布局、拖拽缩放、1 跳聚光），搭配服务端批量有界 `explore_graph`（`truncate=true`）；
   - 「数据管道」内置 `管道总览` / `可视化编排器 (Pipeline Builder)` 模式切换，以左至右分层 Canvas DAG 可视化多源输入（含 `join` 多入边）、全部 7 类原生变换步骤、全部 7 类 Data Expectations 门禁与目标输出，提供节点配置抽屉、`preview_pipeline` 实时行数叠加、底部「输出预览行 / 被隔离行 / 期望校验汇总」面板与 `trace_property_lineage` 上游血缘高亮；
   - 「流程运行 / 规则与监测」采用零 SVG Canvas Machinery 流程分析图，支持实际运行态与参考模型对比、SLA 滞留超时告警高亮、1 跳聚光及下一步动作检视；
-- **受治理右侧 AI FDE 协同抽屉（`ai-fde-drawer.js` + `apps/gateway/workbench-aifde-proxy.ts`）**：通过同源 `/workbench/aifde/*` 代理衔接上游 MDN-Agents，提供受双身份审批约束的提案起草/审阅/执行协作与 CSV / JSON / 文档拖拽导入处理，严格遵守 CSP 且零客户端凭据泄露。
+- **Palantir 对齐 6 模式 AI FDE 与四眼治理闭环（`ai-fde-drawer.js` + `apps/gateway/workbench-aifde-proxy.ts`）**：通过同源 `/workbench/aifde/*` 代理衔接上游 MDN-Agents，支持 `data_integration`（自主纠错与 Pipeline Builder 移交）、`ontology_editing`（隔离分支提案循环）、`governance_triage`、`exploration`、`functions_editing`（隔离 `node:vm` 沙盒测试）与 `workshop_builder`（实时视图预览与校验）6 大模式，内置结构化 Diff 审阅视图与 6 点 fail-closed 防 TOCTOU 双身份四眼审批执行，严格遵守 CSP 且零客户端凭据泄露；
+- **商业交付保护（Layers 1–3）与认证加固**：通过 `npm run pack:commercial`（单文件 / V8 字节码 / Node SEA、压缩 Workbench、distroless `deploy/Dockerfile.commercial`、去符号 thin-LTO 原生二进制）、可选 fail-closed 离线 Ed25519 License Gate 与内存态 WASM 优先封装 Solution 加载器保护客户侧交付制品，同时强化会话隔离、`memberAccess` 边界、工作台登录 DoS 限流、HSTS 与 `.well-known` 404 防护（详见 [商业封装、离线授权与制品保护](commercial-packaging.md)）。
 
 在 Workbench 切换至安装所在的个人或组织作用域，打开「业务应用」，选择对应的方案（以结构化应用卡片展示方案版本、视图分布与主工作列表入口）；服务团队也可以从「变更与门禁」的已安装记录进入。业务人员使用自己的账户即可操作已获授权的对象，无需定义编辑权限。
 
