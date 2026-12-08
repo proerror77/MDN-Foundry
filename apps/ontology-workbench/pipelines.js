@@ -1,4 +1,5 @@
 import { syncStateLabel, syncTime } from './sync-status.js';
+import { openFdeImportWizard, openNewConnectionModal } from './import-wizard.js';
 
 export async function renderPipelines(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, service, state } = ctx;
@@ -210,6 +211,23 @@ export async function renderPipelines(container, ctx) {
     heading(
       'D1 数据连接、管道与隔离行',
       scopeBanner,
+      button(
+        '一键导入数据',
+        () =>
+          openFdeImportWizard(ctx, {
+            connections: connRes.items,
+            pipelines: pipeRes.items,
+            onComplete: () => renderPipelines(container, ctx),
+            openQuarantineModal,
+            retryFailedIndex,
+          }),
+        'primary',
+      ),
+      button('新建数据连接', () =>
+        openNewConnectionModal(ctx, {
+          onCreated: () => renderPipelines(container, ctx),
+        }),
+      ),
       button('属性血缘追溯', openLineageModal),
       button('刷新', () => renderPipelines(container, ctx)),
     ),
@@ -233,12 +251,35 @@ export async function renderPipelines(container, ctx) {
                   { class: 'actions-row' },
                   button('探测 Schema', async () => {
                     const probed = await service('probe_data_connection', { connectionName: c.name });
+                    const cols = probed.schema?.columns ?? [];
+                    const sampleRows = (probed.sampleRows ?? []).slice(0, 10);
                     modal(
                       `Schema 探测 · ${c.name}`,
-                      table(
-                        ['列名', '推断类型', '可空'],
-                        (probed.schema?.columns ?? []).map((col) => [col.name, col.type, col.nullable ? '是' : '否']),
+                      element(
+                        'div',
+                        {},
+                        element('p', { class: 'subtle' }, `格式：${probed.schema?.format ?? '-'} · 总行数：${probed.rowCount ?? 0}`),
+                        table(
+                          ['列名', '推断类型', '可空'],
+                          cols.map((col) => [col.name, col.type, col.nullable ? '是' : '否']),
+                        ),
+                        sampleRows.length > 0 &&
+                          element(
+                            'div',
+                            { class: 'section' },
+                            element('h3', {}, `样本预览（前 ${sampleRows.length} 行）`),
+                            table(
+                              cols.map((col) => col.name),
+                              sampleRows.map((row) =>
+                                cols.map((col) => {
+                                  const v = row[col.name];
+                                  return v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+                                }),
+                              ),
+                            ),
+                          ),
                       ),
+                      { wide: sampleRows.length > 0 },
                     );
                   }),
                   button('抓取快照', async () => {

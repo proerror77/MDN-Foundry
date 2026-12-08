@@ -390,6 +390,8 @@ export function ontologyServices(
   const connOpts = serviceOptions?.dataConnections;
   const dataConnections = new DataConnections(db, {
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
+    snapshotStorageRoot: connOpts?.snapshotStorageRoot,
+    maxUploadBytes: connOpts?.maxUploadBytes,
     secrets: connOpts?.secrets,
     allowLocalHttp: connOpts?.allowLocalHttp,
     httpFetch: connOpts?.httpFetch,

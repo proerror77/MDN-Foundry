@@ -135,10 +135,12 @@ function table(headers, rows, click) {
     ),
   );
 }
-function modal(title, contents) {
+function modal(title, contents, options = {}) {
+  const dialog = $('#editor');
+  dialog.classList.toggle('modal-wide', Boolean(options?.wide));
   $('#editor-title').textContent = title;
   $('#editor-content').replaceChildren(contents);
-  $('#editor').showModal();
+  if (!dialog.open) dialog.showModal();
 }
 function jsonInput(value) {
   const input = element('textarea', { spellcheck: false });
@@ -2573,7 +2575,14 @@ async function renderPipelinesPage() {
   const { renderPipelines } = await import('./pipelines.js');
   if (!container.isConnected) return;
   await renderPipelines(container, {
-    element, field, button, heading, surface, table, empty, notice, modal, select, service, state,
+    element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state,
+    openObjects: (objectType) => {
+      if (objectType) {
+        state.group = '';
+        state.type = objectType;
+      }
+      navigate('objects');
+    },
   });
 }
 async function renderGovernanceBundlesPage() {

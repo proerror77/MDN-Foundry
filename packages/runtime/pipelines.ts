@@ -14,7 +14,7 @@ import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access, resource } from './access.js';
 import type { ComponentFunctions } from './component-functions.js';
 import type { Database, Sql } from './database.js';
-import { InputSnapshots, type DataConnectionOptions, type InputSnapshotRecord } from './data-connections.js';
+import { DataConnections, InputSnapshots, type DataConnectionOptions, type InputSnapshotRecord } from './data-connections.js';
 import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import type { Functions } from './functions.js';
 import { Indexing, resolveSourcePath } from './indexing.js';
@@ -71,7 +71,20 @@ const normalizeRuleSchema = z.strictObject({
   unicodeNfc: z.boolean().optional(),
   parseNumber: z.boolean().optional(),
   parseBoolean: z.boolean().optional(),
+  defaultValue: scalarValueSchema.optional(),
   mapValues: z.record(z.string(), scalarValueSchema).optional(),
+});
+
+const fieldMappingRuleSchema = z.strictObject({
+  targetField: fieldNameSchema,
+  sourceField: fieldNameSchema.optional(),
+  defaultValue: scalarValueSchema.optional(),
+  trim: z.boolean().optional(),
+  unicodeNfc: z.boolean().optional(),
+  lowercase: z.boolean().optional(),
+  uppercase: z.boolean().optional(),
+  cast: z.enum(['string', 'number', 'integer', 'boolean', 'json']).optional(),
+  omitEmpty: z.boolean().optional(),
 });
 
 export const pipelineStepSchema = z.discriminatedUnion('kind', [
@@ -85,6 +98,12 @@ export const pipelineStepSchema = z.discriminatedUnion('kind', [
     id: stepIdSchema,
     kind: z.literal('normalize'),
     rules: z.array(normalizeRuleSchema).min(1).max(100),
+  }),
+  z.strictObject({
+    id: stepIdSchema,
+    kind: z.literal('map_fields'),
+    dropUnmapped: z.boolean().default(true),
+    mappings: z.array(fieldMappingRuleSchema).min(1).max(128),
   }),
   z.strictObject({
     id: stepIdSchema,
@@ -211,10 +230,26 @@ export const runPipelineSchema = z.strictObject({
   stream: z.string().min(1).max(128).optional(),
 });
 
+const draftPreviewInputSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('staged_upload'),
+    path: z.string().min(1).max(1024),
+    delimiter: z.string().length(1).default(','),
+    hasHeader: z.boolean().default(true),
+  }),
+  z.strictObject({
+    kind: z.literal('connection'),
+    connectionName: z.string().min(1).max(80),
+  }),
+]);
+
 export const previewPipelineSchema = z.strictObject({
   mode: z.enum(['full', 'incremental']).default('full'),
-  pipelineId: z.uuid(),
-  inputSnapshots: z.record(aliasSchema, z.uuid()),
+  pipelineId: z.uuid().optional(),
+  targetDatasource: z.string().min(1).max(80).optional(),
+  definition: pipelineDefinitionBodySchema.optional(),
+  inputSnapshots: z.record(aliasSchema, z.uuid()).optional(),
+  draftInputs: z.record(aliasSchema, draftPreviewInputSchema).optional(),
   sampleLimit: z.number().int().min(1).max(200).default(20),
 });
 
@@ -631,6 +666,25 @@ function buildLineageGraph(
         const target = rule.targetField ?? rule.field;
         fieldProducer.set(target, { kind: 'pipeline_step', ref: stepRef });
       }
+    } else if (step.kind === 'map_fields') {
+      const preStepProducers = new Map(fieldProducer);
+      if (step.dropUnmapped) fieldProducer.clear();
+      for (const mapping of step.mappings) {
+        if (mapping.sourceField) {
+          const rootSource = mapping.sourceField.split('.')[0]!;
+          const upstream = preStepProducers.get(mapping.sourceField)
+            ?? preStepProducers.get(rootSource)
+            ?? (primarySnap ? { kind: 'input_field' as const, ref: `snapshot:${primarySnap.id}:col:${mapping.sourceField}` } : undefined);
+          if (upstream) {
+            add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'pipeline_step', targetRef: stepRef });
+          }
+        }
+        fieldProducer.set(mapping.targetField, { kind: 'pipeline_step', ref: stepRef });
+        const rootTarget = mapping.targetField.split('.')[0]!;
+        if (rootTarget !== mapping.targetField) {
+          fieldProducer.set(rootTarget, { kind: 'pipeline_step', ref: stepRef });
+        }
+      }
     } else if (step.kind === 'join') {
       const rightSnap = snapshotsByAlias.get(step.rightInput);
       const leftUpstream = fieldProducer.get(step.leftKey);
@@ -676,9 +730,9 @@ function buildLineageGraph(
     for (const [propName, sourcePath] of Object.entries(sourceDef.properties)) {
       const rootField = sourcePath.split('.')[0]!;
       const outputRef = `pipeline:${pipeline.name}@${pipeline.version}:out:${sourcePath}`;
-      const upstream = fieldProducer.get(rootField) ?? (
-        primarySnap ? { kind: 'input_field' as const, ref: `snapshot:${primarySnap.id}:col:${rootField}` } : undefined
-      );
+      const upstream = fieldProducer.get(sourcePath)
+        ?? fieldProducer.get(rootField)
+        ?? (primarySnap ? { kind: 'input_field' as const, ref: `snapshot:${primarySnap.id}:col:${rootField}` } : undefined);
       if (upstream) {
         add({ sourceKind: upstream.kind, sourceRef: upstream.ref, targetKind: 'output_field', targetRef: outputRef });
       }
@@ -712,13 +766,36 @@ function replacementExpectation(
   };
 }
 
+function validatePipelineDefinition(model: PublishedOntology, definition: PipelineDefinitionBody): void {
+  const aliases = new Set(definition.inputs.map(i => i.alias));
+  if (aliases.size !== definition.inputs.length) {
+    throw new InvalidInput('Pipeline input aliases must be unique');
+  }
+  if (!aliases.has(definition.primaryInput)) {
+    throw new InvalidInput('primaryInput must reference a declared input alias');
+  }
+  const stepIds = new Set<string>();
+  for (const step of definition.steps) {
+    if (stepIds.has(step.id)) throw new InvalidInput(`Duplicate pipeline step id: ${step.id}`);
+    stepIds.add(step.id);
+    if (step.kind === 'join' && !aliases.has(step.rightInput)) {
+      throw new InvalidInput(`Join step references undeclared input alias: ${step.rightInput}`);
+    }
+    if (step.kind === 'wasm_row_transform' && !model.functions.has(step.functionName)) {
+      throw new InvalidInput(`Transform references unknown published Function: ${step.functionName}`);
+    }
+  }
+}
+
 export class Pipelines {
+  private readonly connections: DataConnections;
   private readonly snapshots: InputSnapshots;
   private readonly indexing: Indexing;
   private readonly functions?: Functions;
   private readonly componentFunctions?: ComponentFunctions;
 
   constructor(private readonly db: Database, options: PipelinesOptions) {
+    this.connections = new DataConnections(db, options);
     this.snapshots = new InputSnapshots(db, options);
     this.indexing = new Indexing(db);
     this.functions = options.functions;
@@ -731,25 +808,7 @@ export class Pipelines {
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
     authorizeDatasource(access, model, input.targetDatasource, true);
-
-    const aliases = new Set(input.definition.inputs.map(i => i.alias));
-    if (aliases.size !== input.definition.inputs.length) {
-      throw new InvalidInput('Pipeline input aliases must be unique');
-    }
-    if (!aliases.has(input.definition.primaryInput)) {
-      throw new InvalidInput('primaryInput must reference a declared input alias');
-    }
-    const stepIds = new Set<string>();
-    for (const step of input.definition.steps) {
-      if (stepIds.has(step.id)) throw new InvalidInput(`Duplicate pipeline step id: ${step.id}`);
-      stepIds.add(step.id);
-      if (step.kind === 'join' && !aliases.has(step.rightInput)) {
-        throw new InvalidInput(`Join step references undeclared input alias: ${step.rightInput}`);
-      }
-      if (step.kind === 'wasm_row_transform' && !model.functions.has(step.functionName)) {
-        throw new InvalidInput(`Transform references unknown published Function: ${step.functionName}`);
-      }
-    }
+    validatePipelineDefinition(model, input.definition);
 
     const defDigest = digest({ targetDatasource: input.targetDatasource, definition: input.definition });
     const id = randomUUID();
@@ -999,8 +1058,72 @@ export class Pipelines {
                 val = text;
               }
             }
+            if ((val === null || val === undefined || val === '') && rule.defaultValue !== undefined) {
+              val = rule.defaultValue;
+            }
             row.data[rule.targetField ?? rule.field] = val;
           }
+        }
+      } else if (step.kind === 'map_fields') {
+        for (const row of active) {
+          const sourceData = row.data;
+          const nextData: Record<string, unknown> = step.dropUnmapped ? {} : structuredClone(sourceData);
+          for (const mapping of step.mappings) {
+            let val: unknown = mapping.sourceField !== undefined
+              ? getNestedField(sourceData, mapping.sourceField)
+              : undefined;
+            if (typeof val === 'string') {
+              let text = val;
+              if (mapping.unicodeNfc) text = text.normalize('NFC');
+              if (mapping.trim) text = text.trim();
+              if (mapping.lowercase) text = text.toLowerCase();
+              if (mapping.uppercase) text = text.toUpperCase();
+              val = text;
+            }
+            const isEmpty = val === undefined || val === null || val === '';
+            if (isEmpty && mapping.defaultValue !== undefined) {
+              val = mapping.defaultValue;
+            } else if (isEmpty && mapping.omitEmpty) {
+              val = undefined;
+            } else if (isEmpty) {
+              val = null;
+            }
+            if (val !== undefined && val !== null && mapping.cast) {
+              if (mapping.cast === 'string') {
+                if (typeof val !== 'string') val = typeof val === 'object' ? JSON.stringify(val) : String(val);
+              } else if (mapping.cast === 'number') {
+                if (typeof val === 'string') {
+                  const num = Number(val);
+                  if (val !== '' && Number.isFinite(num)) val = num;
+                }
+              } else if (mapping.cast === 'integer') {
+                if (typeof val === 'string') {
+                  const num = Number(val);
+                  if (val !== '' && Number.isSafeInteger(num)) val = num;
+                }
+              } else if (mapping.cast === 'boolean') {
+                if (typeof val === 'string') {
+                  const lower = val.toLowerCase();
+                  if (lower === 'true' || lower === '1' || lower === 'yes') val = true;
+                  else if (lower === 'false' || lower === '0' || lower === 'no') val = false;
+                }
+              } else if (mapping.cast === 'json') {
+                if (typeof val === 'string') {
+                  try { val = JSON.parse(val); } catch { /* preserve invalid string so validation quarantines */ }
+                }
+              }
+            }
+            if (val === undefined) {
+              if (!step.dropUnmapped && !mapping.targetField.includes('.')) {
+                delete nextData[mapping.targetField];
+              }
+            } else if (mapping.targetField.includes('.')) {
+              setNestedSourcePath(nextData, mapping.targetField, val);
+            } else {
+              nextData[mapping.targetField] = val;
+            }
+          }
+          row.data = nextData;
         }
       } else if (step.kind === 'join') {
         const rightRows = rightRowsByAlias.get(step.rightInput) ?? [];
@@ -1033,7 +1156,7 @@ export class Pipelines {
         const groups = new Map<string, WorkingRow[]>();
         const unkeyed: WorkingRow[] = [];
         for (const row of active) {
-          const keyParts = step.keys.map(k => row.data[k]);
+          const keyParts = step.keys.map(k => getNestedField(row.data, k));
           if (keyParts.some(p => p === null || p === undefined || p === '')) {
             unkeyed.push(row);
             continue;
@@ -1653,19 +1776,148 @@ export class Pipelines {
     sampleQuarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
   }> {
     const input = previewPipelineSchema.parse(raw);
-    const result = await this.evaluateDryRun(access, model, input.pipelineId, input.inputSnapshots, client, input.mode);
+    if (input.pipelineId) {
+      if (input.targetDatasource !== undefined || input.definition !== undefined) {
+        throw new InvalidInput('Specify either pipelineId or inline targetDatasource + definition, not both');
+      }
+      if (!input.draftInputs) {
+        if (!input.inputSnapshots) {
+          throw new InvalidInput('preview_pipeline requires inputSnapshots or draftInputs');
+        }
+        const result = await this.evaluateDryRun(access, model, input.pipelineId, input.inputSnapshots, client, input.mode);
+        return {
+          pipeline: result.pipeline,
+          inputRows: result.inputRows,
+          emittedRows: result.emittedRows,
+          mergedRows: result.mergedRows,
+          droppedRows: result.droppedRows,
+          quarantinedRows: result.quarantinedRows,
+          aborted: result.aborted,
+          outputClassification: result.outputClassification,
+          expectationReport: result.expectationReport,
+          sampleEmitted: result.emitted.slice(0, input.sampleLimit).map(o => o.data),
+          sampleQuarantined: result.quarantined.slice(0, input.sampleLimit),
+        };
+      }
+    }
+
+    let pipeline: PipelineDefinitionRecord;
+    if (input.pipelineId) {
+      pipeline = await this.get(access, model, input.pipelineId, client);
+    } else {
+      if (!input.targetDatasource || !input.definition) {
+        throw new InvalidInput('Specify pipelineId, or both targetDatasource and definition');
+      }
+      const scopeOwner = access.principal.owner;
+      access.requireReadScope(scopeOwner);
+      authorizeDatasource(access, model, input.targetDatasource, false);
+      validatePipelineDefinition(model, input.definition);
+      pipeline = {
+        id: '00000000-0000-0000-0000-000000000000',
+        owner: scopeOwner,
+        ontology: model.document.id,
+        name: 'draft-preview',
+        version: '0.0.0',
+        definitionDigest: digest({ targetDatasource: input.targetDatasource, definition: input.definition }),
+        definition: input.definition,
+        targetDatasource: input.targetDatasource,
+        createdBy: access.actorOwner,
+        createdAt: new Date().toISOString(),
+      };
+    }
+
+    const snapshotsByAlias = new Map<string, InputSnapshotRecord>();
+    const rightRowsByAlias = new Map<string, Record<string, unknown>[]>();
+    let primaryRows: WorkingRow[] = [];
+    const classifications: (Classification | undefined)[] = [model.document.classification];
+
+    for (const inputDecl of pipeline.definition.inputs) {
+      const snapId = input.inputSnapshots?.[inputDecl.alias];
+      const draftInput = input.draftInputs?.[inputDecl.alias];
+      if (snapId) {
+        const { snapshot, rows } = await this.snapshots.readAllRows(access, model, snapId, client);
+        if (snapshot.connectionName !== inputDecl.connectionName) {
+          throw new Conflict(
+            `Snapshot ${snapId} belongs to connection "${snapshot.connectionName}", expected "${inputDecl.connectionName}"`,
+          );
+        }
+        if (rows.length !== snapshot.rowCount) throw new Conflict('Input snapshot row count differs from its capture receipt');
+        snapshotsByAlias.set(inputDecl.alias, snapshot);
+        classifications.push(snapshot.classification);
+        if (inputDecl.alias === pipeline.definition.primaryInput) {
+          primaryRows = rows.map(r => ({
+            inputSnapshotId: snapshot.id,
+            rowLocator: r.rowLocator,
+            rawRow: structuredClone(r.data),
+            data: r.data,
+          }));
+        } else {
+          rightRowsByAlias.set(inputDecl.alias, rows.map(r => r.data));
+        }
+      } else if (draftInput) {
+        if (draftInput.kind === 'connection' && draftInput.connectionName !== inputDecl.connectionName) {
+          throw new InvalidInput(
+            `Draft input connection "${draftInput.connectionName}" does not match declared input "${inputDecl.connectionName}"`,
+          );
+        }
+        const loaded = draftInput.kind === 'staged_upload'
+          ? await this.connections.readStagedUploadRows(access, model, {
+              path: draftInput.path,
+              delimiter: draftInput.delimiter,
+              hasHeader: draftInput.hasHeader,
+            })
+          : await this.connections.readConnectionRows(access, model, draftInput.connectionName, undefined, client);
+        classifications.push(loaded.classification);
+        if (inputDecl.alias === pipeline.definition.primaryInput) {
+          primaryRows = loaded.rows.map(r => ({
+            inputSnapshotId: '00000000-0000-0000-0000-000000000000',
+            rowLocator: r.rowLocator,
+            rawRow: structuredClone(r.data),
+            data: r.data,
+          }));
+        } else {
+          rightRowsByAlias.set(inputDecl.alias, loaded.rows.map(r => r.data));
+        }
+      } else {
+        throw new InvalidInput(`Missing input snapshot or draftInput for alias "${inputDecl.alias}"`);
+      }
+    }
+
+    const outputClassification = combineClassification(...classifications);
+    access.requireDataClassification(outputClassification);
+    const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
+      access,
+      model,
+      pipeline,
+      primaryRows,
+      rightRowsByAlias,
+      { outputClassification, client },
+    );
+    const replacementFailure = snapshotsByAlias.size === pipeline.definition.inputs.length
+      ? replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, outcomes)
+      : undefined;
+    if (replacementFailure) expectationReport.push(replacementFailure);
+    const emitted = outcomes.filter(o => o.outcome === 'emitted');
+    const merged = outcomes.filter(o => o.outcome === 'merged');
+    const dropped = outcomes.filter(o => o.outcome === 'dropped');
+    const quarantined = outcomes.filter(o => o.outcome === 'quarantined');
     return {
-      pipeline: result.pipeline,
-      inputRows: result.inputRows,
-      emittedRows: result.emittedRows,
-      mergedRows: result.mergedRows,
-      droppedRows: result.droppedRows,
-      quarantinedRows: result.quarantinedRows,
-      aborted: result.aborted,
-      outputClassification: result.outputClassification,
-      expectationReport: result.expectationReport,
-      sampleEmitted: result.emitted.slice(0, input.sampleLimit).map(o => o.data),
-      sampleQuarantined: result.quarantined.slice(0, input.sampleLimit),
+      pipeline,
+      inputRows: primaryRows.length,
+      emittedRows: emitted.length,
+      mergedRows: merged.length,
+      droppedRows: dropped.length,
+      quarantinedRows: quarantined.length,
+      aborted: aborted || Boolean(replacementFailure),
+      outputClassification,
+      expectationReport,
+      sampleEmitted: emitted.slice(0, input.sampleLimit).map(o => o.emittedData!),
+      sampleQuarantined: quarantined.slice(0, input.sampleLimit).map(o => ({
+        rowLocator: o.rowLocator,
+        reasonCode: o.reasonCode ?? 'quarantined',
+        reasonDetail: o.reasonDetail ?? '',
+        rawRow: o.rawRow,
+      })),
     };
   }
 
