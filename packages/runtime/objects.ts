@@ -462,7 +462,10 @@ export class Objects {
     }
     if (regular.length) {
       const types = [...new Set(regular.map(ref => ref.type))];
-      for (const type of types) this.access.read(this.model, type);
+      for (const type of types) {
+        this.access.read(this.model, type);
+        this.access.rowRule(this.model, type);
+      }
       const scopes = this.scopesForTypes(types);
       if (!scopes.length) return accessible;
       await this.lockObjectsAcrossScopes(regular, scopes, 'shared');
@@ -590,6 +593,7 @@ export class Objects {
     this.access.definition(this.model, 'object', target);
     if (as) this.access.definition(this.model, 'interface', as);
     this.access.read(this.model, target);
+    this.access.rowRule(this.model, target);
     this.access.definition(this.model, 'link', nav.link);
     const key = (id: string) => digest({ type: sourceType, id });
     const targets = new Map(sources.map(source => [key(source.id), [] as ObjectData[]]));
@@ -663,6 +667,7 @@ export class Objects {
     for (const [type, ids] of byType) {
       if (processLogTarget(this.model, type)) this.requireExclusive('process log read');
       this.access.read(this.model, type);
+      this.access.rowRule(this.model, type);
       const scopes = this.scopesForType(type);
       if (!scopes.length) continue;
       await this.lockObjectsAcrossScopes(ids.map(id => ({ type, id })), scopes, 'shared');

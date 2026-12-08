@@ -10,6 +10,7 @@ import {
   type Classification,
 } from '../ontology/classification.js';
 import { validator } from '../ontology/model.js';
+import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access, resource } from './access.js';
 import type { ComponentFunctions } from './component-functions.js';
@@ -2540,11 +2541,11 @@ export class Lineage {
     access.read(model, ref.type);
     model.object(ref.type);
     try {
-      await this.db.withOwner(access.actorOwner, () => new Objects(this.db, model, access, client).read(ref));
+      await this.db.withOwner(access.actorOwner, () => new Objects(this.db, model, access, client).readStored(ref));
     } catch (error) {
       if (!(error instanceof NotFound)) throw error;
       access.readMetadata(model, ref.type);
-      if (access.hasObjectPolicy(model, ref.type)) {
+      if (access.hasObjectPolicy(model, ref.type) || processLogTarget(model, ref.type)) {
         return { ref, records: [], edges: [] };
       }
     }
@@ -2630,6 +2631,10 @@ export class Lineage {
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
     access.readMetadata(model, objectType);
+    if (!access.property(model, objectType, property)) {
+      throw new PermissionDenied('Permission required: view_property');
+    }
+    access.useModelData(model.objects.get(objectType)?.properties[property]?.classification);
     const targetRef = `object:${objectType}:prop:${property}`;
 
     const allEdges = await this.db.withOwner(access.actorOwner, async () => {

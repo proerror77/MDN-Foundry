@@ -501,6 +501,8 @@ export class EditHistory {
           throw new PermissionDenied('Object policy denied access');
         }
         graph.access.maskHistoricalSnapshot(graph.model, ref.type, lastProperties);
+      } else if (graph.access.hasObjectPolicy(graph.model, ref.type)) {
+        throw new PermissionDenied('Object policy denied access');
       }
       deleted = true;
     }

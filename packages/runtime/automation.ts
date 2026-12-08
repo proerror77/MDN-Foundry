@@ -8,6 +8,7 @@ import { Conflict, InvalidInput, NotFound, digest, requireScope, type Principal 
 import { validator } from '../ontology/model.js';
 import { ontologyName, objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
+import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import type { Actions } from './actions.js';
@@ -745,7 +746,7 @@ export class Automation {
     const definition=workflowSchema.parse(row.published_body);
     const ontology=model.document.id;
     access.require(ontology,'view_definition',ontology);
-    access.read(model,row.published_target);
+    access.readMetadata(model,row.published_target);
     this.authorize(access,model,definition.steps);
     if (definition.proposal) authorizeCognitive(access,model,definition.proposal);
     if (row.published_release !== model.release) {
@@ -775,7 +776,7 @@ export class Automation {
         access.adoptReads(candidate);
         items.push({id:row.id,name:body.name,description:body.description,revision:Number(row.published_revision),targetType:row.published_target});
       } catch (error) {
-        if (!(error instanceof NotFound || error instanceof PermissionDenied || error instanceof Conflict)) throw error;
+        if (!(error instanceof NotFound || error instanceof PermissionDenied || error instanceof Conflict || error instanceof ModelEgressDenied)) throw error;
       }
     }
     await access.refresh();

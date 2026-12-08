@@ -98,8 +98,8 @@ export function listMachineryProcesses(access: Access, model: PublishedOntology)
         || !access.canSeeModelData(model.object(target.objectType).classification)
         || !access.property(model, target.objectType, target.property)
         || !access.canSeeModelData(model.object(target.objectType).properties[target.property]?.classification)) return [];
-    access.read(model, target.type);
-    access.read(model, target.objectType);
+    access.readMetadata(model, target.type);
+    access.readMetadata(model, target.objectType);
     return [{ type: target.type, objectType: target.objectType, property: target.property,
       name: model.object(target.objectType).displayName, states:model.object(target.objectType).properties[target.property]!.schema.enum,
       reference: readableModel(access, model, target, definition.machinery) }];
@@ -924,7 +924,7 @@ export async function analyzeMachinery(db: Database, access: Access, model: Publ
       if (input.focus.parent.type !== parent.objectType || !model.object(parent.type).machinery?.subprocesses?.some(child =>
         child.process === input.type && child.link === input.focus!.link))
         throw new Conflict('Select a subprocess configured on the parent process');
-      access.read(model, parent.type);
+      access.readMetadata(model, parent.type);
       const objects = await graph.follow(input.focus.parent, input.focus.link);
       ids = objects.filter(object => object.ref.type === target.objectType).map(object => object.ref.id);
     }
