@@ -9,7 +9,7 @@ use datafusion::prelude::DataFrame;
 use futures_util::future::BoxFuture;
 
 use crate::predicate::predicate;
-use crate::query::{base, edges, Ctx};
+use crate::query::{base, edges, read_source_to_ids, Ctx, ReadSource};
 use crate::store::Snapshot;
 use crate::types::{
   column, data_type, fallback, internal, invalid, Derived, DerivedSpec, Failure, Kind, LinkStep, DERIVED_REACH,
@@ -274,15 +274,16 @@ async fn linked_frame(
 /// Records what evaluating the derived properties of every row the reference enriches reads, and fails over to the
 /// reference when it would fail to evaluate one of them.
 pub async fn enrich(snapshot: &Snapshot, owner: &Ctx) -> Result<(), Failure> {
-  let enriched: Vec<(String, DataFrame)> = owner
+  let enriched: Vec<(String, ReadSource)> = owner
     .reads
     .lock()
     .unwrap()
     .iter()
     .filter(|read| read.enrich && owner.derived.contains_key(&read.kind))
-    .map(|read| (read.kind.clone(), read.ids.clone()))
+    .map(|read| (read.kind.clone(), read.source.clone()))
     .collect();
-  for (kind, ids) in enriched {
+  for (kind, src) in enriched {
+    let ids = read_source_to_ids(snapshot, owner, &kind, src).await?;
     let stored_kinds = snapshot.kinds.get(&kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
     for spec in owner.derived.get(&kind).into_iter().flatten() {
       if spec.hidden { continue; }

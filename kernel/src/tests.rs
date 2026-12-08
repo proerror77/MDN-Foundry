@@ -89,15 +89,10 @@ fn build_snapshot(
     objects += n;
     bytes += b;
     if n > 0 {
-      owner_stores.insert(owner.to_string(), OwnerTypeStore {
-        base: table_of(schema.clone(), vec![batch]).unwrap(),
-        base_rows: n,
-        base_bytes: b,
-        changed: Arc::default(),
-        overlay: None,
-        overlay_bytes: 0,
-        spatial: HashMap::new(),
-      });
+      owner_stores.insert(
+        owner.to_string(),
+        OwnerTypeStore::from_base_batches(&def, schema.clone(), vec![batch]).unwrap(),
+      );
     }
   }
 
@@ -779,10 +774,10 @@ fn spatial_large_radius_and_polygon_boundary_candidates() {
   use crate::spatial::{GeoPolygon, SpatialPoint, SpatialTree};
 
   let index = SpatialTree::build(vec![
-    SpatialPoint { id: "tokyo".into(), lng: 139.6917, lat: 35.6895, crs: "WGS84".into() },
-    SpatialPoint { id: "ny".into(), lng: -74.006, lat: 40.7128, crs: "WGS84".into() },
-    SpatialPoint { id: "sydney".into(), lng: 151.2093, lat: -33.8688, crs: "WGS84".into() },
-    SpatialPoint { id: "corner".into(), lng: 10.0, lat: 20.0, crs: "WGS84".into() },
+    SpatialPoint::new("tokyo".into(), 35.6895, 139.6917, "WGS84".into()),
+    SpatialPoint::new("ny".into(), 40.7128, -74.006, "WGS84".into()),
+    SpatialPoint::new("sydney".into(), -33.8688, 151.2093, "WGS84".into()),
+    SpatialPoint::new("corner".into(), 20.0, 10.0, "WGS84".into()),
   ]);
 
   // Large radius >= quarter circumference (~10_007_543 m): must include distant points across globe!
@@ -1161,4 +1156,342 @@ async fn hydrated_query_returns_full_properties_derived_and_falls_back_on_legacy
   assert!(res_leg.get("hydrated").is_none(), "legacy checkpoint rows must omit hydrated so client falls back cleanly");
 
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn spatial_rtree_direct_take_parity_across_base_delta_overlay_and_crs_edge_cases() {
+  use crate::spatial::{check_bbox, check_distance, check_polygon, GeoPolygon};
+
+  let asset_def = TypeDef {
+    name: "Asset".into(),
+    columns: vec![
+      ColumnDef { name: "id".into(), kind: Kind::String },
+      ColumnDef { name: "status".into(), kind: Kind::String },
+      ColumnDef { name: "location".into(), kind: Kind::Geopoint },
+    ],
+    classification: Some("classification".into()),
+    classified_fields: vec![],
+  };
+  let ranks = HashMap::from([("PUBLIC".into(), 1), ("SECRET".into(), 3)]);
+  let schema = object_schema(&asset_def);
+
+  let mut b0 = ObjectBuilder::new(&asset_def);
+  let mut b1 = ObjectBuilder::new(&asset_def);
+  type AssetMeta<'a> = (String, Option<(&'a str, f64, f64)>, i64);
+  let mut all_rows: HashMap<String, AssetMeta<'_>> = HashMap::new();
+  for i in 0..40usize {
+    let id = format!("a-{i:02}");
+    let status = if i % 2 == 0 { "ACTIVE" } else { "IDLE" }.to_string();
+    let lat = 35.0 + ((i / 8) as f64) * 0.25;
+    let lng = 125.0 + ((i % 8) as f64) * 0.25;
+    let rank = if i % 5 == 0 { 3 } else { 1 };
+    let sens = if rank == 3 { "SECRET" } else { "PUBLIC" };
+    let props = if i == 39 {
+      all_rows.insert(id.clone(), (status.clone(), None, rank));
+      json!({"id": id, "status": status, "location": null, "classification": {"sensitivity": sens, "compartments": ["C1"]}})
+    } else if i == 38 {
+      all_rows.insert(id.clone(), (status.clone(), None, rank));
+      json!({"id": id, "status": status, "location": {"lat": 35.1, "crs": "WGS84"}, "classification": {"sensitivity": sens, "compartments": ["C1"]}})
+    } else {
+      all_rows.insert(id.clone(), (status.clone(), Some(("WGS84", lat, lng)), rank));
+      json!({"id": id, "status": status, "location": {"lat": lat, "lng": lng, "crs": "WGS84"}, "classification": {"sensitivity": sens, "compartments": ["C1"]}})
+    };
+    if i < 20 {
+      b0.push(&asset_def, &id, &props, &ranks);
+    } else {
+      b1.push(&asset_def, &id, &props, &ranks);
+    }
+  }
+  let batches = vec![b0.finish(schema.clone()).unwrap(), b1.finish(schema.clone()).unwrap()];
+  let alice_store = OwnerTypeStore::from_base_batches(&asset_def, schema.clone(), batches).unwrap();
+
+  let mut bob_store = OwnerTypeStore::empty(empty_table(schema.clone()).unwrap());
+  Arc::make_mut(&mut bob_store.changed).insert(
+    "b-01".into(),
+    Some(ChangedRow::new(
+      1,
+      json!({"id": "b-01", "status": "ACTIVE", "location": {"lat": 35.05, "lng": 125.05, "crs": "WGS84"}, "classification": {"sensitivity": "PUBLIC", "compartments": ["B"]}}),
+      None,
+    )),
+  );
+  bob_store.refresh(&asset_def, &schema, &ranks).unwrap();
+
+  let mut owners = HashMap::new();
+  owners.insert("alice".into(), alice_store);
+  owners.insert("bob".into(), bob_store);
+
+  let mut snap = Snapshot {
+    ctx: SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2)),
+    request: Arc::new(LoadRequest {
+      database: "postgres://unused".into(),
+      schema: "public".into(),
+      projection: "p-geo".into(),
+      types: vec![asset_def.clone()],
+      links: vec![],
+      ranks: ranks.clone(),
+      process_logs: vec![],
+    }),
+    kinds: HashMap::from([(
+      "Asset".into(),
+      asset_def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect(),
+    )]),
+    classified: HashSet::from(["Asset".into()]),
+    classified_fields: HashSet::new(),
+    links: vec![],
+    process_logs: vec![],
+    types: HashMap::from([(
+      "Asset".into(),
+      Arc::new(TypeStore {
+        def: Arc::new(asset_def.clone()),
+        empty: empty_table(schema.clone()).unwrap(),
+        schema: schema.clone(),
+        owners,
+      }),
+    )]),
+    edges: HashMap::new(),
+    applied: HashMap::from([("alice".into(), 1), ("bob".into(), 1)]),
+    storage_identity: None,
+    rls_restricted: false,
+    loaded_scopes: HashSet::from(["alice".into(), "bob".into()]),
+    objects: 41,
+    edge_count: 0,
+    bytes: 4096,
+  };
+
+  let run_spatial = |s: &Snapshot, who: &str, pred: Predicate| {
+    let s = s.clone();
+    let who = who.to_string();
+    async move {
+      query(
+        &s,
+        QueryRequest {
+          owner: who.clone(),
+          scopes: vec![who],
+          type_scopes: HashMap::new(),
+          set: SetNode::Scan { r#type: "Asset".into(), filter: Some(pred), candidates: false },
+          output: Output::Page { offset: 0, limit: 100 },
+          members: vec![MemberSpec { r#type: "Asset".into(), track: true, markings: None, classified_fields: vec![] }],
+          rows: HashMap::new(),
+          parent_filters: HashMap::new(),
+          derived: HashMap::new(),
+          projection: None,
+          min_commit: None,
+          min_commits: HashMap::new(),
+          wait_ms: None,
+          scenario: None,
+          hydrate: true,
+        },
+        None,
+      )
+      .await
+    }
+  };
+
+  let poly = GeoPolygon::Polygon {
+    coordinates: vec![vec![[125.0, 35.0], [125.8, 35.0], [125.8, 35.6], [125.0, 35.6], [125.0, 35.0]]],
+  };
+
+  let verify_parity = |res: &Value, expected_ids: &mut Vec<String>, expected_rank: Option<i64>| {
+    expected_ids.sort();
+    let mut got_ids: Vec<String> = res["refs"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|r| r["id"].as_str().unwrap().to_string())
+      .collect();
+    got_ids.sort();
+    assert_eq!(got_ids, *expected_ids);
+    assert_eq!(res["total"], json!(expected_ids.len()));
+    assert_eq!(res["hydrated"].as_array().unwrap().len(), expected_ids.len());
+    if expected_ids.is_empty() {
+      assert_eq!(res["reads"].as_array().unwrap().len(), 0);
+    } else {
+      assert_eq!(res["reads"][0]["count"], json!(expected_ids.len()));
+      assert_eq!(res["reads"][0]["rank"], match expected_rank { Some(r) => json!(r), None => Value::Null });
+    }
+  };
+
+  // 1. Base-only parity: Distance, BBox, Polygon
+  let mut exp_dist: Vec<String> = all_rows
+    .iter()
+    .filter(|(_, (_, geo, _))| geo.is_some_and(|(c, la, ln)| check_distance(c, la, ln, "WGS84", 35.25, 125.25, 45_000.0).unwrap()))
+    .map(|(id, _)| id.clone())
+    .collect();
+  let exp_dist_rank = all_rows.iter().filter(|(id, _)| exp_dist.contains(id)).map(|(_, (_, _, r))| *r).max();
+  let r_dist = run_spatial(&snap, "alice", Predicate::WithinDistanceMeters {
+    column: "location".into(), crs: "WGS84".into(), lat: 35.25, lng: 125.25, meters: 45_000.0,
+  }).await.unwrap();
+  verify_parity(&r_dist, &mut exp_dist, exp_dist_rank);
+
+  let mut exp_bbox: Vec<String> = all_rows
+    .iter()
+    .filter(|(_, (_, geo, _))| geo.is_some_and(|(c, la, ln)| check_bbox(c, la, ln, "WGS84", 35.0, 125.0, 35.5, 125.75).unwrap()))
+    .map(|(id, _)| id.clone())
+    .collect();
+  let exp_bbox_rank = all_rows.iter().filter(|(id, _)| exp_bbox.contains(id)).map(|(_, (_, _, r))| *r).max();
+  let r_bbox = run_spatial(&snap, "alice", Predicate::WithinBBox {
+    column: "location".into(), crs: "WGS84".into(), min_lat: 35.0, min_lng: 125.0, max_lat: 35.5, max_lng: 125.75,
+  }).await.unwrap();
+  verify_parity(&r_bbox, &mut exp_bbox, exp_bbox_rank);
+
+  let mut exp_poly: Vec<String> = all_rows
+    .iter()
+    .filter(|(_, (_, geo, _))| geo.is_some_and(|(c, la, ln)| check_polygon(c, la, ln, "WGS84", &poly).unwrap()))
+    .map(|(id, _)| id.clone())
+    .collect();
+  let exp_poly_rank = all_rows.iter().filter(|(id, _)| exp_poly.contains(id)).map(|(_, (_, _, r))| *r).max();
+  let r_poly = run_spatial(&snap, "alice", Predicate::WithinPolygon {
+    column: "location".into(), crs: "WGS84".into(), polygon: poly.clone(),
+  }).await.unwrap();
+  verify_parity(&r_poly, &mut exp_poly, exp_poly_rank);
+
+  // Overlay-only owner ("bob", base_rows == 0)
+  let r_bob = run_spatial(&snap, "bob", Predicate::WithinDistanceMeters {
+    column: "location".into(), crs: "WGS84".into(), lat: 35.0, lng: 125.0, meters: 20_000.0,
+  }).await.unwrap();
+  verify_parity(&r_bob, &mut vec!["b-01".into()], Some(1));
+
+  // 2. Base + delta mutations: insert inside, insert outside, move inside->outside, move outside->inside, delete inside!
+  {
+    let store = Arc::make_mut(snap.types.get_mut("Asset").unwrap());
+    let alice = store.owners.get_mut("alice").unwrap();
+    let changed = Arc::make_mut(&mut alice.changed);
+    changed.insert("d-in".into(), Some(ChangedRow::new(2, json!({
+      "id": "d-in", "status": "ACTIVE", "location": {"lat": 35.25, "lng": 125.25, "crs": "WGS84"},
+      "classification": {"sensitivity": "SECRET", "compartments": ["C1"]}
+    }), None)));
+    all_rows.insert("d-in".into(), ("ACTIVE".into(), Some(("WGS84", 35.25, 125.25)), 3));
+    changed.insert("d-out".into(), Some(ChangedRow::new(2, json!({
+      "id": "d-out", "status": "ACTIVE", "location": {"lat": 10.0, "lng": 10.0, "crs": "WGS84"},
+      "classification": {"sensitivity": "PUBLIC", "compartments": ["C1"]}
+    }), None)));
+    all_rows.insert("d-out".into(), ("ACTIVE".into(), Some(("WGS84", 10.0, 10.0)), 1));
+    changed.insert("a-09".into(), Some(ChangedRow::new(2, json!({
+      "id": "a-09", "status": "IDLE", "location": {"lat": 1.0, "lng": 1.0, "crs": "WGS84"},
+      "classification": {"sensitivity": "PUBLIC", "compartments": ["C1"]}
+    }), None)));
+    all_rows.insert("a-09".into(), ("IDLE".into(), Some(("WGS84", 1.0, 1.0)), 1));
+    changed.insert("a-35".into(), Some(ChangedRow::new(2, json!({
+      "id": "a-35", "status": "ACTIVE", "location": {"lat": 35.26, "lng": 125.26, "crs": "WGS84"},
+      "classification": {"sensitivity": "PUBLIC", "compartments": ["C1"]}
+    }), None)));
+    all_rows.insert("a-35".into(), ("ACTIVE".into(), Some(("WGS84", 35.26, 125.26)), 1));
+    changed.insert("a-01".into(), None);
+    all_rows.remove("a-01");
+    alice.refresh(&asset_def, &schema, &ranks).unwrap();
+  }
+
+  let mut exp_delta_dist: Vec<String> = all_rows
+    .iter()
+    .filter(|(_, (_, geo, _))| geo.is_some_and(|(c, la, ln)| check_distance(c, la, ln, "WGS84", 35.25, 125.25, 45_000.0).unwrap()))
+    .map(|(id, _)| id.clone())
+    .collect();
+  let exp_delta_rank = all_rows.iter().filter(|(id, _)| exp_delta_dist.contains(id)).map(|(_, (_, _, r))| *r).max();
+  let r_delta = run_spatial(&snap, "alice", Predicate::WithinDistanceMeters {
+    column: "location".into(), crs: "WGS84".into(), lat: 35.25, lng: 125.25, meters: 45_000.0,
+  }).await.unwrap();
+  verify_parity(&r_delta, &mut exp_delta_dist, exp_delta_rank);
+
+  // Combined non-spatial + spatial on base + delta
+  let mut exp_combo: Vec<String> = all_rows
+    .iter()
+    .filter(|(_, (st, geo, _))| st == "ACTIVE" && geo.is_some_and(|(c, la, ln)| check_distance(c, la, ln, "WGS84", 35.25, 125.25, 45_000.0).unwrap()))
+    .map(|(id, _)| id.clone())
+    .collect();
+  let exp_combo_rank = all_rows.iter().filter(|(id, _)| exp_combo.contains(id)).map(|(_, (_, _, r))| *r).max();
+  let r_combo = run_spatial(&snap, "alice", Predicate::All {
+    predicates: vec![
+      Predicate::Eq { column: "status".into(), value: json!("ACTIVE") },
+      Predicate::WithinDistanceMeters {
+        column: "location".into(), crs: "WGS84".into(), lat: 35.25, lng: 125.25, meters: 45_000.0,
+      },
+    ],
+  }).await.unwrap();
+  verify_parity(&r_combo, &mut exp_combo, exp_combo_rank);
+
+  // 3. CRS edge case: GCJ-02 delta row with status="EXCLUDED":
+  //    - Pure spatial WGS84 query MUST return 409 CONFLICT (CROSS_CRS)
+  //    - Combined `status = "ACTIVE" AND WithinDistanceMeters(WGS84)` MUST short-circuit and SUCCEED!
+  {
+    let store = Arc::make_mut(snap.types.get_mut("Asset").unwrap());
+    let alice = store.owners.get_mut("alice").unwrap();
+    Arc::make_mut(&mut alice.changed).insert("d-gcj".into(), Some(ChangedRow::new(3, json!({
+      "id": "d-gcj", "status": "EXCLUDED", "location": {"lat": 35.25, "lng": 125.25, "crs": "GCJ-02"},
+      "classification": {"sensitivity": "PUBLIC", "compartments": ["C1"]}
+    }), None)));
+    alice.refresh(&asset_def, &schema, &ranks).unwrap();
+  }
+  let crs_err = run_spatial(&snap, "alice", Predicate::WithinDistanceMeters {
+    column: "location".into(), crs: "WGS84".into(), lat: 35.25, lng: 125.25, meters: 45_000.0,
+  }).await.unwrap_err();
+  assert_eq!(crs_err.0, axum::http::StatusCode::CONFLICT);
+
+  let short_circuit_ok = run_spatial(&snap, "alice", Predicate::All {
+    predicates: vec![
+      Predicate::Eq { column: "status".into(), value: json!("ACTIVE") },
+      Predicate::WithinDistanceMeters {
+        column: "location".into(), crs: "WGS84".into(), lat: 35.25, lng: 125.25, meters: 45_000.0,
+      },
+    ],
+  }).await.unwrap();
+  verify_parity(&short_circuit_ok, &mut exp_combo, exp_combo_rank);
+}
+
+#[tokio::test]
+async fn single_pass_query_tie_break_prefix_ids_and_nulls_last_desc() {
+  let snap = build_snapshot(
+    HashMap::from([(
+      "alice",
+      vec![
+        ("a", json!({"name": "same", "score": 10})),
+        ("a ", json!({"name": "same", "score": 10})),
+        ("a!", json!({"name": "same", "score": 10})),
+        ("a0", json!({"name": "same", "score": 10})),
+        ("a\"", json!({"name": "same", "score": 10})),
+        ("null-row", json!({"name": "same"})),
+      ],
+    )]),
+    HashMap::new(),
+  );
+
+  let res = query(
+    &snap,
+    QueryRequest {
+      owner: "alice".into(),
+      scopes: vec!["alice".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      output: Output::Query {
+        offset: 0,
+        limit: 10,
+        parts: vec![Part {
+          r#type: "Item".into(),
+          fields: vec![PartField { name: "score".into(), column: Some("score".into()), hidden: false, policy: None }],
+        }],
+        kinds: HashMap::from([("score".into(), Kind::Integer)]),
+        order: vec![OrderKey { name: "score".into(), desc: true }],
+      },
+      members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: true,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+
+  let mut expected_ties = vec!["a", "a ", "a!", "a0", "a\""];
+  expected_ties.sort_by_key(|x| serde_json::to_string(x).unwrap());
+  expected_ties.push("null-row");
+  let got: Vec<&str> = res["refs"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+  assert_eq!(got, expected_ties);
+  assert_eq!(res["hydrated"].as_array().unwrap().len(), 6);
+  assert_eq!(res["reads"][0]["count"], json!(6));
 }
