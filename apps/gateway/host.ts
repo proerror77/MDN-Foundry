@@ -4,7 +4,15 @@ import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import {Applications} from '../../packages/runtime/applications.js';
-import { ontologyServices, OntologyServiceCache } from '../../packages/runtime/services.js';
+import { ontologyServices, OntologyServiceCache, principalScopeFingerprint } from '../../packages/runtime/services.js';
+import { unprofiled } from '../../packages/core/database-profile.js';
+import {
+  BoundedLruCache,
+  httpCompressionMiddleware,
+  precompressBuffer,
+  sendPrecompressed,
+  type PrecompressedPayload,
+} from './http-compression.js';
 import {
   configuredDataConnectionOptions,
   DataConnections,
@@ -196,6 +204,8 @@ export interface HostAppOptions {
   aiFde?: WorkbenchAiFdeProxyOptions;
   /** Optional offline Ed25519 commercial license gate (defaults to FOUNDRY_LICENSE_* env vars; pass false to disable). */
   licenseGate?: LicenseGate | false;
+  /** Optional background eigos-kernel warm-up when EIGOS_KERNEL=route is active (default: true). */
+  warmKernel?: boolean;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
@@ -264,6 +274,8 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       next();
     });
   }
+  app.use(httpCompressionMiddleware());
+  const metadataResponseCache = new BoundedLruCache<string, PrecompressedPayload>(128);
   // Behind a reverse proxy, `req.ip` (the per-address rate limits) is the forwarded client only if the proxy is trusted.
   if (config.EIGOS_TRUST_PROXY) app.set('trust proxy', /^\d+$/.test(config.EIGOS_TRUST_PROXY) ? Number(config.EIGOS_TRUST_PROXY) : config.EIGOS_TRUST_PROXY);
   app.post('/mcp', (req, res, next) => {
@@ -433,8 +445,41 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     const {_ontology,_organization,...input}=serviceRequestBody.parse(req.body);
     const name=_ontology===undefined?ontologyId:ontologyName.parse(_ontology);
     const org=_organization===undefined?undefined:organizationIdSchema.parse(_organization);
-    const service=serviceCache.get(name).get(String(req.params.operation));
+    const operation=String(req.params.operation);
+    const service=serviceCache.get(name).get(operation);
     if(!service)throw new NotFound('Ontology service is unavailable');
+    if (operation === 'raw_definition') {
+      service.schema.parse(input);
+      const p = principal(req);
+      requireScope(p, 'ontology:read');
+      const [loadedAccess, model] = await Promise.all([
+        Access.load(db, p, undefined, [name]),
+        metadata.active(name),
+      ]);
+      const access = org !== undefined ? loadedAccess.forOrganization(org) : loadedAccess;
+      if (org !== undefined) access.requireReadScope(access.principal.owner);
+      access.require(model.document.id, 'view_definition', model.document.id);
+      if (access.workbenchRole(model.document.id) === 'member') {
+        throw new PermissionDenied('Ontology management requires service team access');
+      }
+      const cacheKey = digest({
+        kind: 'raw_definition',
+        ontology: model.document.id,
+        releaseDigest: model.release,
+        definitionDigest: model.digest,
+        organization: org ?? null,
+        principalScopeFingerprint: principalScopeFingerprint(access, model.document.id, db.sandboxEnabled),
+      });
+      let entry = metadataResponseCache.get(cacheKey);
+      if (!entry) {
+        entry = precompressBuffer(Buffer.from(JSON.stringify(model.document), 'utf8'), { brotliQuality: 4, gzipLevel: 6 });
+        metadataResponseCache.set(cacheKey, entry);
+      }
+      sendPrecompressed(req, res, entry, 'application/json; charset=utf-8', {
+        cacheControl: 'private, no-cache',
+      });
+      return;
+    }
     res.json(await service.invoke(principal(req),input,org));
   });
   // Authenticated Stream Proxy: pushes batches without caller-managed monotonic offsets, idempotent by batchId.
@@ -685,7 +730,33 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.get('/tasks/:id', async (req, res) => res.json(publicTask(await tasks.get(principal(req), String(req.params.id)))));
   app.post('/tasks/:id/cancel', async (req, res) => res.json(publicTask(await tasks.cancel(principal(req), String(req.params.id)))));
   business?.mountTasks(app, tasks, metadata, principal, publicTask);
-  app.get('/ontology',async(req,res)=>{const p=principal(req);requireScope(p,'ontology:read');const ontology=typeof req.query.ontology==='string'?req.query.ontology:ontologyId;res.json((await Access.load(db,p)).describe(await metadata.active(ontology)));});
+  app.get('/ontology',async(req,res)=>{
+    const p=principal(req);requireScope(p,'ontology:read');
+    const ontology=typeof req.query.ontology==='string'?req.query.ontology:ontologyId;
+    const org=typeof req.query.organization==='string'&&req.query.organization?organizationIdSchema.parse(req.query.organization):undefined;
+    const [loadedAccess, model] = await Promise.all([
+      Access.load(db, p, undefined, [ontology]),
+      metadata.active(ontology),
+    ]);
+    const access = org !== undefined ? loadedAccess.forOrganization(org) : loadedAccess;
+    if (org !== undefined) access.requireReadScope(access.principal.owner);
+    const cacheKey = digest({
+      kind: 'describe',
+      ontology: model.document.id,
+      releaseDigest: model.release,
+      definitionDigest: model.digest,
+      organization: org ?? null,
+      principalScopeFingerprint: principalScopeFingerprint(access, model.document.id, db.sandboxEnabled),
+    });
+    let entry = metadataResponseCache.get(cacheKey);
+    if (!entry) {
+      entry = precompressBuffer(Buffer.from(JSON.stringify(access.describe(model)), 'utf8'), { brotliQuality: 4, gzipLevel: 6 });
+      metadataResponseCache.set(cacheKey, entry);
+    }
+    sendPrecompressed(req, res, entry, 'application/json; charset=utf-8', {
+      cacheControl: 'private, no-cache',
+    });
+  });
   app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body, req)));
   app.post('/api/v2/ontologies/:ontology/sql/query', async (req, res) => {
     const ontology = ontologyName.parse(String(req.params.ontology));
@@ -918,5 +989,32 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     }
     res.status(status).json({ error: message, ...(requestId ? { requestId } : {}), ...(retryAfter ? { retryAfter } : {}) });
   });
-  return { app, tasks, metadata, capabilities };
+  // Non-blocking background pre-warm of the native DataFusion Query Kernel when EIGOS_KERNEL=route is active.
+  let kernelWarmUp: Promise<void> | undefined;
+  const activeKernels = Objects.kernels();
+  if (options?.warmKernel !== false && activeKernels.mode === 'route') {
+    kernelWarmUp = unprofiled(async () => {
+      const model = await metadata.active(ontologyId);
+      const kernel = await activeKernels.registry.kernelFor(db, model, true);
+      if (!kernel) return;
+      if (await kernel.supportsSql()) {
+        await kernel.sqlQuery({
+          owner: '__warmup__',
+          sql: 'SELECT 1 AS ready',
+          parameters: {},
+          objectTypes: [],
+          interfaces: [],
+          linkTypes: [],
+          members: [],
+          rows: {},
+          derived: {},
+          projection: model.projection,
+          minCommit: 0,
+          maxRows: 1,
+          timeoutMs: 5_000,
+        });
+      }
+    }).catch(() => {});
+  }
+  return { app, tasks, metadata, capabilities, kernelWarmUp, metadataCacheStats: () => metadataResponseCache.stats() };
 }
