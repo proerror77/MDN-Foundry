@@ -1,4 +1,4 @@
-import { Conflict } from '../core/identity.js';
+import { Conflict, InvalidInput } from '../core/identity.js';
 import type { Database } from './database.js';
 
 export interface OwnerIsolationOptions {
@@ -6,6 +6,13 @@ export interface OwnerIsolationOptions {
   mode?: 'maintenance' | 'online';
   lockTimeoutMs?: number;
   maxLockAttempts?: number;
+  /** Additional solution-defined tables to protect with strict `owner = current_owner` RLS policies. */
+  extraStrictPrivateTables?: readonly string[];
+}
+
+export interface AssertOwnerIsolationOptions {
+  /** Additional solution-defined tables expected to have strict owner-isolation RLS enabled. */
+  extraStrictPrivateTables?: readonly string[];
 }
 
 // Dispatch and administration use separate tables and permissions. The business
@@ -26,8 +33,42 @@ const protectedTables = [
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stream_batches']);
+const registeredStrictPrivateTables = new Set<string>();
 const tables = [...protectedTables, ...capturedTables];
 const policy = 'eigos_owner_isolation';
+const tableIdentifierPattern = /^[a-z_][a-z0-9_]{0,62}$/;
+
+function validateStrictPrivateTableName(table: string): string {
+  if (!tableIdentifierPattern.test(table)) {
+    throw new InvalidInput(`Invalid table name for strict private owner isolation: ${table}`);
+  }
+  return table;
+}
+
+/** Registers a solution-defined table to receive strict `owner = current_owner` RLS during install & startup verification. */
+export function registerStrictPrivateTable(table: string): void {
+  registeredStrictPrivateTables.add(validateStrictPrivateTableName(table));
+}
+
+/** Removes a previously registered solution-defined strict private table (primarily for tests). */
+export function unregisterStrictPrivateTable(table: string): void {
+  registeredStrictPrivateTables.delete(table);
+}
+
+function resolveIsolationTables(extra?: readonly string[]) {
+  const strict = new Set<string>(strictPrivateTables);
+  const all = new Set<string>(tables);
+  for (const name of registeredStrictPrivateTables) {
+    strict.add(name);
+    all.add(name);
+  }
+  for (const raw of extra ?? []) {
+    const name = validateStrictPrivateTableName(raw);
+    strict.add(name);
+    all.add(name);
+  }
+  return { allTables: [...all], strictTables: strict };
+}
 
 export async function installOwnerIsolation(db: Database, options: OwnerIsolationOptions = {}) {
   const s = db.schema;
@@ -35,6 +76,7 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
   const lockTimeoutMs = options.lockTimeoutMs ?? 2000;
   const maxLockAttempts = options.maxLockAttempts ?? 5;
   const schemaName = s.replace(/^"|"$/g, '').replaceAll('""', '"');
+  const { allTables, strictTables } = resolveIsolationTables(options.extraStrictPrivateTables);
   const updatedTables: string[] = [];
 
   const installFunctionsSql = `
@@ -177,7 +219,7 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
       writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_scope(snapshot.owner))`;
       deleteExpr = writeExpr;
-    } else if (strictPrivateTables.has(table)) {
+    } else if (strictTables.has(table)) {
       readExpr = `owner=${currentOwner}`;
       writeExpr = readExpr;
       deleteExpr = readExpr;
@@ -204,20 +246,20 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       `SELECT c.relname, c.relrowsecurity
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = ANY($2::text[])`,
-      [schemaName, tables],
+      [schemaName, allTables],
     )).rows;
     for (const r of relRows) existingState.set(r.relname, { rls: r.relrowsecurity, policies: new Set() });
     const polRows = (await db.query<{ tablename: string; policyname: string; permissive: string }>(
       `SELECT tablename, policyname, permissive
          FROM pg_policies
         WHERE schemaname = $1 AND tablename = ANY($2::text[])`,
-      [schemaName, tables],
+      [schemaName, allTables],
     )).rows;
     for (const p of polRows) {
       existingState.get(p.tablename)?.policies.add(`${p.policyname}:${p.permissive}`);
     }
 
-    for (const table of tables) {
+    for (const table of allTables) {
       const { readExpr, writeExpr, deleteExpr } = policyForTable(table);
       const expected = new Set<string>([`${policy}:RESTRICTIVE`, `${policy}_access:PERMISSIVE`]);
       if (writeExpr !== readExpr) expected.add(`${policy}_write:RESTRICTIVE`);
@@ -265,12 +307,12 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       }
       if (!applied) throw new Conflict(`Failed to install online RLS on ${table}`);
     }
-    return { tables, updatedTables };
+    return { tables: allTables, updatedTables };
   }
 
   await db.transaction(async client => {
     await db.query(installFunctionsSql, [], client);
-    for (const table of tables) {
+    for (const table of allTables) {
       const relation = `${s}.${table}`;
       const { readExpr, writeExpr, deleteExpr } = policyForTable(table);
       await db.query(`DROP POLICY IF EXISTS ${policy} ON ${relation}`, [], client);
@@ -294,11 +336,12 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       updatedTables.push(table);
     }
   });
-  return { tables, updatedTables };
+  return { tables: allTables, updatedTables };
 }
 
-export async function assertOwnerIsolation(db: Database) {
+export async function assertOwnerIsolation(db: Database, options: AssertOwnerIsolationOptions = {}) {
   if (!db.ownerIsolation) return;
+  const { allTables } = resolveIsolationTables(options.extraStrictPrivateTables);
   const schema = db.schema.slice(1, -1);
   for (const pool of [db.pool, db.queryPool]) {
     if (!pool) continue;
@@ -309,7 +352,7 @@ export async function assertOwnerIsolation(db: Database) {
       WHERE ns.nspname=$1 AND relation.relname=ANY($2::text[]) AND relation.relrowsecurity
         AND NOT pg_has_role(current_user,relation.relowner,'MEMBER')
         AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=relation.oid AND p.polname=$3 AND NOT p.polpermissive)
-    )=$4::int AS safe`, [schema, tables, policy, tables.length]);
+    )=$4::int AS safe`, [schema, allTables, policy, allTables.length]);
     if (!result.rows[0]?.safe) throw new Error('Owner isolation requires installed policies and a non-owner database role without BYPASSRLS');
   }
 }

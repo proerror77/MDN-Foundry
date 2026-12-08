@@ -548,7 +548,6 @@ export class Database {
       });
       try {
         await client.connect();
-        (client as unknown as { connection?: { stream?: { unref?: () => void } } }).connection?.stream?.unref?.();
         if (this.closed) {
           await client.end().catch(() => {});
           return false;
@@ -568,6 +567,7 @@ export class Database {
           await client.end().catch(() => {});
           return false;
         }
+        (client as unknown as { connection?: { stream?: { unref?: () => void } } }).connection?.stream?.unref?.();
         this.commitListener = client;
         this.commitListenerReady = true;
         return true;
@@ -595,22 +595,27 @@ export class Database {
         }
         const client = this.commitListener;
         if (!this.commitListenerReady || !client || this.closed) return false;
-        const active = client
-          .query('SELECT 1')
-          .then(() => true)
-          .catch(() => {
+        const stream = (client as unknown as { connection?: { stream?: { ref?: () => void; unref?: () => void } } }).connection?.stream;
+        let active!: Promise<boolean>;
+        active = (async () => {
+          stream?.ref?.();
+          try {
+            await client.query('SELECT 1');
+            return true;
+          } catch {
             if (this.commitListener === client) {
               this.commitListener = undefined;
               this.commitListenerReady = false;
               this.seededCommitScopes.clear();
             }
             return false;
-          })
-          .finally(() => {
+          } finally {
+            stream?.unref?.();
             if (this.commitListenerSyncInFlight === active) {
               this.commitListenerSyncInFlight = undefined;
             }
-          });
+          }
+        })();
         this.commitListenerSyncInFlight = active;
         return active;
       })();

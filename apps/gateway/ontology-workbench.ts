@@ -21,6 +21,7 @@ export const WORKBENCH_MODULES = [
   'ai-fde-drawer.js',
 ] as const;
 
+type LoginRateLimit = { max: number; windowMs: number };
 type WorkbenchOptions = {
   brand?: string;
   pages?: ReadonlyArray<{ id: string; label: string }>;
@@ -28,8 +29,44 @@ type WorkbenchOptions = {
   geolocation?: boolean;
   stylesheet?: string;
   mountAssets?(app: express.Express): void;
+  loginLimits?: {
+    startRateLimit?: LoginRateLimit;
+    pollRateLimit?: LoginRateLimit;
+    maxPendingTotal?: number;
+    maxPendingPerIp?: number;
+  };
 };
 const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function createIpRateLimiter(limit: LoginRateLimit, maxEntries = 10_000) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (ip: string, now = Date.now()): { allowed: true } | { allowed: false; retryAfterSeconds: number } => {
+    const existing = buckets.get(ip);
+    if (existing && existing.resetAt > now) {
+      if (existing.count >= limit.max) {
+        return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)) };
+      }
+      existing.count++;
+      buckets.delete(ip);
+      buckets.set(ip, existing);
+      return { allowed: true };
+    }
+    if (buckets.size >= maxEntries) {
+      for (const [key, bucket] of buckets) {
+        if (bucket.resetAt <= now) buckets.delete(key);
+        if (buckets.size < maxEntries) break;
+      }
+      while (buckets.size >= maxEntries) {
+        const oldest = buckets.keys().next().value;
+        if (oldest === undefined) break;
+        buckets.delete(oldest);
+      }
+    }
+    buckets.delete(ip);
+    buckets.set(ip, { count: 1, resetAt: now + limit.windowMs });
+    return { allowed: true };
+  };
+}
 
 function resolveWorkbenchDirectory(): string {
   const envDir = process.env.FOUNDRY_WORKBENCH_DIR?.trim();
@@ -83,10 +120,16 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
     httpOnly: true, secure: new URL(config.PUBLIC_URL).protocol === 'https:',
     sameSite: 'strict', path: '/workbench/login',
   } as const;
+  const maxPendingTotal = Math.max(1, options.loginLimits?.maxPendingTotal ?? 100);
+  const maxPendingPerIp = Math.max(1, Math.min(maxPendingTotal, options.loginLimits?.maxPendingPerIp ?? 5));
+  const startLimiter = createIpRateLimiter(options.loginLimits?.startRateLimit ?? { max: 10, windowMs: 60_000 });
+  const pollLimiter = createIpRateLimiter(options.loginLimits?.pollRateLimit ?? { max: 60, windowMs: 60_000 });
+  const clientIp = (req: express.Request) => req.ip || req.socket?.remoteAddress || 'unknown';
   let starting = 0;
+  const startingByIp = new Map<string, number>();
   const logins = new Map<
     string,
-    { device: string; expires: number; interval: number; next: number; cookie: string; polling?: boolean }
+    { device: string; expires: number; interval: number; next: number; cookie: string; ip: string; polling?: boolean }
   >();
   const cookie = (req: express.Request) =>
     req.headers.cookie
@@ -137,14 +180,38 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       res.status(503).json({ error: '请先配置工作台登录。' });
       return;
     }
-    const now = Date.now(), previous = cookie(req);
-    for (const [id, session] of logins)
-      if (session.expires <= now || session.cookie === previous) logins.delete(id);
-    if (logins.size + starting >= 100) {
+    const now = Date.now(), ip = clientIp(req);
+    const startCheck = startLimiter(ip, now);
+    if (!startCheck.allowed) {
+      res.setHeader('Retry-After', String(startCheck.retryAfterSeconds));
+      res.status(429).json({ error: '当前登录请求过多，请稍后重试。' });
+      return;
+    }
+    const previous = cookie(req);
+    const ipSessionIds: string[] = [];
+    for (const [id, session] of logins) {
+      if (session.expires <= now || (previous && session.cookie === previous)) {
+        logins.delete(id);
+      } else if (session.ip === ip) {
+        ipSessionIds.push(id);
+      }
+    }
+    const ipStarting = startingByIp.get(ip) ?? 0;
+    if (ipStarting >= maxPendingPerIp) {
+      res.setHeader('Retry-After', '5');
+      res.status(429).json({ error: '当前登录请求过多，请稍后重试。' });
+      return;
+    }
+    while (ipSessionIds.length + ipStarting >= maxPendingPerIp && ipSessionIds.length > 0) {
+      logins.delete(ipSessionIds.shift()!);
+    }
+    if (logins.size + starting >= maxPendingTotal) {
+      res.setHeader('Retry-After', '15');
       res.status(429).json({ error: '当前登录请求过多，请稍后重试。' });
       return;
     }
     starting++;
+    startingByIp.set(ip, ipStarting + 1);
     try {
       const response = await providerRequest('oauth/device/code', {
         client_id: clientId, audience: config.OAUTH_AUDIENCE!, scope: scopes,
@@ -156,8 +223,16 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       const id = randomUUID(), secret = randomUUID();
       const interval = Math.max(5, data.interval ?? 5), expiresIn = Math.min(data.expires_in, 900);
       const issued = Date.now();
+      const activeForIp: string[] = [];
+      for (const [existingId, existingSession] of logins) {
+        if (existingSession.expires <= issued) logins.delete(existingId);
+        else if (existingSession.ip === ip) activeForIp.push(existingId);
+      }
+      while (activeForIp.length >= maxPendingPerIp) {
+        logins.delete(activeForIp.shift()!);
+      }
       logins.set(id, {
-        device: data.device_code, cookie: secret, interval,
+        device: data.device_code, cookie: secret, interval, ip,
         expires: issued + expiresIn * 1000, next: issued + interval * 1000,
       });
       res.cookie('eigos_login', secret, { ...cookieOptions, maxAge: expiresIn * 1000 });
@@ -166,10 +241,19 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       res.status(502).json({ error: '账户服务无法开始登录，请稍后重试。' });
     } finally {
       starting--;
+      const remaining = (startingByIp.get(ip) ?? 1) - 1;
+      if (remaining > 0) startingByIp.set(ip, remaining);
+      else startingByIp.delete(ip);
     }
   });
   app.post('/workbench/login/poll', async (req, res) => {
-    const id = z.uuid().parse(req.body.id), session = logins.get(id);
+    const pollCheck = pollLimiter(clientIp(req));
+    if (!pollCheck.allowed) {
+      res.setHeader('Retry-After', String(pollCheck.retryAfterSeconds));
+      res.status(429).json({ error: '登录轮询请求过多，请稍后重试。' });
+      return;
+    }
+    const id = z.uuid().parse(req.body?.id), session = logins.get(id);
     if (!clientId || !session || session.expires <= Date.now() || session.cookie !== cookie(req)) {
       res.status(403).json({ error: '登录会话已失效，请重新开始。' });
       return;
