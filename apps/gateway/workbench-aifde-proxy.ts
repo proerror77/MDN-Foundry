@@ -39,6 +39,81 @@ export interface ResolvedAiFdeConfig {
   statusTimeoutMs: number;
 }
 
+export type AiFdeModeId =
+  | 'data_integration'
+  | 'ontology_editing'
+  | 'governance_triage'
+  | 'exploration';
+
+export interface AiFdeModeDefinition {
+  id: AiFdeModeId;
+  label: string;
+  enLabel: string;
+  scopePill: string;
+  description: string;
+  isolation: 'draft_dry_run_only' | 'isolated_branch_only' | 'read_only';
+  readOnly: boolean;
+  allowedTools: readonly string[];
+  blockedTools: readonly string[];
+}
+
+export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
+  {
+    id: 'data_integration',
+    label: '数据集成',
+    enLabel: 'Data Integration',
+    scopePill: '隔离草稿 · 仅干跑',
+    description: '围绕暂存 CSV/JSON 样本生成 Pipeline Builder DAG 草案，自动执行干跑校验与隔离行自修，再一键载入画布或提交四眼提案。',
+    isolation: 'draft_dry_run_only',
+    readOnly: false,
+    allowedTools: ['preview_pipeline', 'list_pipelines', 'list_data_connections', 'list_input_snapshots'],
+    blockedTools: ['register_pipeline', 'run_pipeline', 'merge_branch'],
+  },
+  {
+    id: 'ontology_editing',
+    label: '本体建模',
+    enLabel: 'Ontology Editing',
+    scopePill: '隔离分支 · 不直写主干',
+    description: '根据自然语言意图起草本体 Schema 补丁，仅在隔离 Branch 上创建、校验与自修，绝不直写主干 main，校验通过后提交四眼提案。',
+    isolation: 'isolated_branch_only',
+    readOnly: false,
+    allowedTools: ['raw_definition', 'create_branch', 'update_branch', 'prepare_branch', 'get_branch', 'proposal_diff', 'analyze_change_impact'],
+    blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline'],
+  },
+  {
+    id: 'governance_triage',
+    label: '治理排查',
+    enLabel: 'Governance Triage',
+    scopePill: '只读分析 · 根因定位',
+    description: '只读排查 Machinery 流程 SLA 违规、数据管道隔离行根因与下游依赖影响分析，定位问题并生成可审计治理提案。',
+    isolation: 'read_only',
+    readOnly: true,
+    allowedTools: [
+      'analyze_change_impact',
+      'list_pipelines',
+      'list_pipeline_builds',
+      'list_quarantined_rows',
+      'list_data_connections',
+      'machinery_processes',
+      'machinery_analysis',
+    ],
+    blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline'],
+  },
+  {
+    id: 'exploration',
+    label: '只读探索',
+    enLabel: 'Exploration',
+    scopePill: '只读探索 · 问答/SQL',
+    description: '只读问答、本体对象与关系结构解读，并支持生成只读 Ontology SQL 草案且一键载入 SQL Studio。',
+    isolation: 'read_only',
+    readOnly: true,
+    allowedTools: ['analyze_change_impact', 'raw_definition', 'list_pipelines'],
+    blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline'],
+  },
+] as const;
+
+export const AIFDE_MODE_ALLOWLIST = new Set<string>(AIFDE_MODES.map((m) => m.id));
+
 const SAFE_RESOURCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const ALLOWED_PROPOSAL_ACTIONS = new Set(['approve', 'reject', 'continue', 'cancel']);
 const ALLOWED_STATUS_FILTERS = new Set([
@@ -57,6 +132,9 @@ const LOCAL_CAPABILITIES = [
   'local_pipeline_preview',
   'local_upload_staging',
   'local_context_assist',
+  'multi_mode_builder',
+  'autonomous_pipeline_loop',
+  'autonomous_branch_loop',
 ] as const;
 const GOVERNED_CAPABILITIES = [
   ...LOCAL_CAPABILITIES,
@@ -275,18 +353,36 @@ function readSingleHeader(req: Request, name: string): string | undefined {
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 
+const aifdeModeSchema = z.enum([
+  'data_integration',
+  'ontology_editing',
+  'governance_triage',
+  'exploration',
+]);
+
 const createSessionBodySchema = z
   .object({
     agent_id: z.string().min(1).max(128).optional(),
     environment_id: z.string().min(1).max(128).optional(),
     title: z.string().min(1).max(200).optional(),
     message: z.string().max(64_000).optional(),
+    mode: aifdeModeSchema.optional(),
   })
   .passthrough();
 
 const addMessageBodySchema = z
   .object({
     message: z.string().min(1).max(64_000),
+    mode: aifdeModeSchema.optional(),
+  })
+  .passthrough();
+
+const createProposalBodySchema = z
+  .object({
+    mode: aifdeModeSchema.optional(),
+    artifact: jsonObjectSchema.optional(),
+    diff_summary: jsonObjectSchema.optional(),
+    verification_receipt: jsonObjectSchema.optional(),
   })
   .passthrough();
 
@@ -579,6 +675,80 @@ export function mountWorkbenchAiFdeProxy(
     });
   });
 
+  router.get('/modes', async (req, res) => {
+    const config = getConfig();
+    if (!config.configured || !config.baseUrl) {
+      res.json({
+        modes: [...AIFDE_MODES],
+        source: 'foundry_builtin',
+      });
+      return;
+    }
+
+    let upstreamUrl: URL;
+    try {
+      upstreamUrl = buildSafeUpstreamUrl(config, '/api/fde/modes');
+    } catch (error) {
+      res.status(400).json({ error: (error as Error).message });
+      return;
+    }
+
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-Foundry-Actor': actor.owner,
+          ...(authHeader ? { Authorization: authHeader } : {}),
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(config.statusTimeoutMs),
+      });
+      if (upstream.status === 404 || upstream.status === 501) {
+        res.json({
+          modes: [...AIFDE_MODES],
+          source: 'foundry_fallback',
+        });
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') ?? '';
+      const rawText = await upstream.text();
+      if (upstream.ok && contentType.includes('application/json')) {
+        try {
+          const parsed = rawText ? (JSON.parse(rawText) as unknown) : {};
+          if (Array.isArray(parsed)) {
+            res.json({ modes: parsed, source: 'mdn_agents' });
+            return;
+          }
+          if (parsed && typeof parsed === 'object') {
+            res.json({ ...(parsed as Record<string, unknown>), source: 'mdn_agents' });
+            return;
+          }
+        } catch {
+          // Fall back cleanly if upstream returned malformed JSON on /api/fde/modes
+        }
+      }
+      if (!upstream.ok) {
+        res.json({
+          modes: [...AIFDE_MODES],
+          source: 'foundry_fallback',
+        });
+        return;
+      }
+      res.json({
+        modes: [...AIFDE_MODES],
+        source: 'foundry_fallback',
+      });
+    } catch {
+      res.json({
+        modes: [...AIFDE_MODES],
+        source: 'foundry_fallback',
+      });
+    }
+  });
+
   router.get('/proposals', async (req, res) => {
     const config = getConfig();
     const search = new URLSearchParams();
@@ -648,9 +818,9 @@ export function mountWorkbenchAiFdeProxy(
 
   router.post('/proposals', async (req, res) => {
     const config = getConfig();
-    const parsed = jsonObjectSchema.safeParse(req.body);
+    const parsed = createProposalBodySchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: '提案请求体必须是 JSON 对象。' });
+      res.status(400).json({ error: '提案请求体无效（需为 JSON 对象，且 mode/artifact/diff_summary/verification_receipt 格式需符合规范）。' });
       return;
     }
     const payload: Record<string, unknown> = { ...parsed.data };

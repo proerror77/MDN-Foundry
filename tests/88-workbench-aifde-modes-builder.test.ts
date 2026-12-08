@@ -1,0 +1,959 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { test } from 'node:test';
+import { chromium } from 'playwright-core';
+import { createHostApp } from '../apps/gateway/host.js';
+import { AIFDE_MODES, type WorkbenchAiFdeProxyOptions } from '../apps/gateway/workbench-aifde-proxy.js';
+import { readConfig } from '../packages/core/config.js';
+import { Ontology } from '../packages/ontology/model.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { fixture } from './platform-fixture.js';
+
+function modesLabOntology(): OntologyDocument {
+  return {
+    id: 'AiFdeModesLab',
+    version: '1',
+    interfaceTypes: [],
+    actionTypes: [],
+    functionTypes: [
+      {
+        apiName: 'ReadCustomerDeals',
+        description: 'Synthetic deal feed',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+        source: 'DealSource',
+      },
+    ],
+    typeGroups: [
+      {
+        apiName: 'Commercial',
+        displayName: '商业与客户',
+        description: '客户与商机对象',
+        objectTypes: ['Account', 'CustomerDeal'],
+      },
+      {
+        apiName: 'Governance',
+        displayName: '治理与风控',
+        description: '风险审阅与告警',
+        objectTypes: ['RiskReview'],
+      },
+    ],
+    objectTypes: [
+      {
+        apiName: 'Account',
+        displayName: '客户企业',
+        description: '企业客户主数据',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        interfaces: {},
+        properties: {
+          id: { description: '客户编号', required: true, schema: { type: 'string' } },
+          name: { description: '客户名称', required: true, schema: { type: 'string' } },
+          tier: { description: '等级', required: false, schema: { type: 'string' } },
+        },
+      },
+      {
+        apiName: 'CustomerDeal',
+        displayName: '客户商机',
+        description: '企业销售商机对象',
+        primaryKey: 'dealId',
+        titleProperty: 'customerName',
+        interfaces: {},
+        properties: {
+          dealId: { description: '商机编号', required: true, schema: { type: 'string' } },
+          customerName: { description: '客户名称', required: true, schema: { type: 'string' } },
+          status: { description: '商机阶段', required: true, schema: { type: 'string' } },
+          dealAmount: { description: '商机金额', required: true, schema: { type: 'number' } },
+        },
+      },
+      {
+        apiName: 'RiskReview',
+        displayName: '治理审阅',
+        description: '四眼审批与风险核查记录',
+        primaryKey: 'id',
+        titleProperty: 'summary',
+        interfaces: {},
+        properties: {
+          id: { description: '审阅编号', required: true, schema: { type: 'string' } },
+          summary: { description: '审阅结论', required: true, schema: { type: 'string' } },
+        },
+      },
+    ],
+    linkTypes: [
+      {
+        apiName: 'AccountHasDeal',
+        description: '客户关联商机',
+        from: { type: 'Account', name: 'deals', cardinality: 'many' },
+        to: { type: 'CustomerDeal', name: 'account', cardinality: 'one' },
+      },
+      {
+        apiName: 'DealHasRiskReview',
+        description: '商机关联治理审阅',
+        from: { type: 'CustomerDeal', name: 'reviews', cardinality: 'many' },
+        to: { type: 'RiskReview', name: 'deal', cardinality: 'one' },
+      },
+    ],
+    dataSources: [
+      {
+        apiName: 'CustomerDealFeed',
+        objectType: 'CustomerDeal',
+        function: 'ReadCustomerDeals',
+        properties: {
+          dealId: 'dealId',
+          customerName: 'customerName',
+          status: 'status',
+          dealAmount: 'dealAmount',
+        },
+      },
+    ],
+  };
+}
+
+interface RecordedUpstreamCall {
+  method: string;
+  url: string;
+  authorization?: string;
+  body?: Record<string, unknown>;
+}
+
+async function startAutonomousMockMdnAgents(
+  t: import('node:test').TestContext,
+  opts: { supportModesEndpoint?: boolean } = {},
+) {
+  const supportModes = opts.supportModesEndpoint !== false;
+  const recorded: RecordedUpstreamCall[] = [];
+  const proposals: Array<Record<string, unknown>> = [];
+  const sessions = new Map<
+    string,
+    {
+      id: string;
+      mode: string;
+      turnCount: number;
+      events: Array<Record<string, unknown>>;
+    }
+  >();
+  let sessionSeq = 1;
+  let proposalSeq = 2001;
+
+  const buggyPipelineSpec = {
+    name: 'deals-q4-etl',
+    version: '1.0.0',
+    targetDatasource: 'CustomerDealFeed',
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'raw',
+      inputs: [{ alias: 'raw', connectionName: 'staged_upload_source' }],
+      steps: [
+        {
+          id: 'map_deals_raw',
+          kind: 'map_fields',
+          dropUnmapped: true,
+          mappings: [
+            { targetField: 'dealId', sourceField: 'dealId', trim: true },
+            { targetField: 'customerName', sourceField: 'customerName', trim: true },
+            { targetField: 'status', sourceField: 'status', trim: true },
+            { targetField: 'dealAmount', sourceField: 'dealAmount', trim: true, cast: 'number' },
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'deal-pk', kind: 'primary_key', field: 'dealId', onFailure: 'quarantine_row' },
+        {
+          name: 'status-enum-lower',
+          kind: 'enum_in',
+          field: 'status',
+          values: ['open', 'proposal', 'negotiation', 'won'],
+          onFailure: 'quarantine_row',
+        },
+      ],
+    },
+  };
+
+  const repairedPipelineSpec = {
+    name: 'deals-q4-etl',
+    version: '1.0.0',
+    targetDatasource: 'CustomerDealFeed',
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'raw',
+      inputs: [{ alias: 'raw', connectionName: 'staged_upload_source' }],
+      steps: [
+        {
+          id: 'normalize_status',
+          kind: 'normalize',
+          rules: [
+            { field: 'status', trim: true, lowercase: true },
+            { field: 'customerName', trim: true, unicodeNfc: true },
+          ],
+        },
+        {
+          id: 'map_deals_clean',
+          kind: 'map_fields',
+          dropUnmapped: true,
+          mappings: [
+            { targetField: 'dealId', sourceField: 'dealId', trim: true },
+            { targetField: 'customerName', sourceField: 'customerName', trim: true },
+            { targetField: 'status', sourceField: 'status', trim: true },
+            { targetField: 'dealAmount', sourceField: 'dealAmount', trim: true, cast: 'number' },
+          ],
+        },
+        {
+          id: 'dedup_deals',
+          kind: 'deduplicate',
+          keys: ['dealId'],
+          onDuplicate: 'merge_into_winner',
+          reason: 'batch_deduplicated',
+        },
+      ],
+      expectations: [
+        { name: 'deal-pk', kind: 'primary_key', field: 'dealId', onFailure: 'quarantine_row' },
+        {
+          name: 'status-enum-lower',
+          kind: 'enum_in',
+          field: 'status',
+          values: ['open', 'proposal', 'negotiation', 'won'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'amount-positive', kind: 'range', field: 'dealAmount', min: 1, onFailure: 'quarantine_row' },
+      ],
+    },
+  };
+
+  // Turn 1 ontology patch intentionally references an unknown link target so real Foundry Branch validation rejects it
+  const buggyOntologyPatch = {
+    updateObjectTypes: [
+      {
+        apiName: 'CustomerDeal',
+        addProperties: {
+          riskScore: { description: 'AI 风险评分', required: false, schema: { type: 'number' } },
+        },
+      },
+    ],
+    addLinkTypes: [
+      {
+        apiName: 'DealHasRiskAlert',
+        description: '商机关联风险告警（故意缺失目标类型以触发自修）',
+        from: { type: 'CustomerDeal', name: 'alerts', cardinality: 'many' },
+        to: { type: 'MissingRiskAlertType', name: 'deal', cardinality: 'one' },
+      },
+    ],
+  };
+
+  // Turn 2 ontology patch repairs the missing RiskAlert object type and fixes the link target
+  const repairedOntologyPatch = {
+    updateObjectTypes: [
+      {
+        apiName: 'CustomerDeal',
+        addProperties: {
+          riskScore: { description: 'AI 风险评分 (0-100)', required: false, schema: { type: 'number' } },
+        },
+      },
+    ],
+    addObjectTypes: [
+      {
+        apiName: 'RiskAlert',
+        displayName: '风险告警',
+        description: '商机风险预警实体',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        interfaces: {},
+        properties: {
+          id: { description: '告警编号', required: true, schema: { type: 'string' } },
+          title: { description: '告警标题', required: true, schema: { type: 'string' } },
+          severity: { description: '严重级别', required: true, schema: { type: 'string' } },
+        },
+      },
+    ],
+    addLinkTypes: [
+      {
+        apiName: 'DealHasRiskAlert',
+        description: '商机关联风险告警',
+        from: { type: 'CustomerDeal', name: 'alerts', cardinality: 'many' },
+        to: { type: 'RiskAlert', name: 'deal', cardinality: 'one' },
+      },
+    ],
+  };
+
+  const readJson = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const raw = Buffer.concat(chunks).toString('utf8');
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  };
+
+  const makeReplyForTurn = (mode: string, turn: number, prompt: string): string => {
+    if (mode === 'data_integration') {
+      if (turn === 1) {
+        return `已基于样本列结构起草首版 Pipeline Builder DAG：\n\`\`\`json\n${JSON.stringify(buggyPipelineSpec, null, 2)}\n\`\`\``;
+      }
+      // Verify Turn 2 received real Foundry quarantine diagnostics
+      assert.ok(
+        prompt.includes('quarantinedRows') || prompt.includes('status-enum-lower'),
+        `Expected real quarantine diagnostic in turn 2 prompt, got: ${prompt}`,
+      );
+      return `已根据干跑隔离行诊断补充 normalize (lowercase + trim) 与 deduplicate 步骤：\n\`\`\`json\n${JSON.stringify(repairedPipelineSpec, null, 2)}\n\`\`\``;
+    }
+
+    if (mode === 'ontology_editing') {
+      if (turn === 1) {
+        return `已起草首版隔离分支补丁：\n\`\`\`json\n${JSON.stringify(buggyOntologyPatch, null, 2)}\n\`\`\``;
+      }
+      // Verify Turn 2 received the real Foundry validation error
+      assert.ok(
+        prompt.includes('MissingRiskAlertType') || prompt.includes('unknown') || prompt.includes('校验失败'),
+        `Expected real Foundry branch validation error in turn 2 prompt, got: ${prompt}`,
+      );
+      return `已修复缺失的目标对象类型 RiskAlert 并更新关系目标：\n\`\`\`json\n${JSON.stringify(repairedOntologyPatch, null, 2)}\n\`\`\``;
+    }
+
+    if (mode === 'exploration') {
+      return `已为 CustomerDeal 生成只读 Ontology SQL 查询：\n\`\`\`sql\nSELECT "dealId", "customerName", "status", "dealAmount"\nFROM "CustomerDeal"\nORDER BY "dealAmount" DESC\nLIMIT 20;\n\`\`\``;
+    }
+
+    return `已收到模式 ${mode} 指令（第 ${turn} 轮），完成只读分析。`;
+  };
+
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const url = req.url ?? '/';
+    const parsedUrl = new URL(url, 'http://127.0.0.1');
+    const body = req.method === 'POST' ? await readJson(req) : undefined;
+    recorded.push({
+      method: req.method ?? 'GET',
+      url,
+      authorization: req.headers.authorization,
+      body,
+    });
+
+    const json = (status: number, data: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/healthz') {
+      return json(200, { status: 'ok', service: 'mdn-agents-modes-mock' });
+    }
+    if (req.method === 'GET' && parsedUrl.pathname === '/api/providers') {
+      return json(200, [{ id: 'prov-1', name: 'claude-fde', status: 'active' }]);
+    }
+    if (req.method === 'GET' && parsedUrl.pathname === '/api/fde/modes') {
+      if (!supportModes) return json(404, { error: 'Not found' });
+      return json(200, { modes: [...AIFDE_MODES] });
+    }
+    if (req.method === 'GET' && parsedUrl.pathname === '/api/fde/proposals') {
+      return json(200, proposals);
+    }
+    if (req.method === 'POST' && parsedUrl.pathname === '/api/fde/proposals') {
+      const input = body ?? {};
+      const id = `prop-${proposalSeq++}`;
+      const created: Record<string, unknown> = {
+        id,
+        proposal_id: id,
+        title: String(input.title ?? 'Structured FDE Proposal'),
+        goal: String(input.goal ?? ''),
+        mode: input.mode ?? null,
+        artifact: input.artifact ?? null,
+        diff_summary: input.diff_summary ?? null,
+        verification_receipt: input.verification_receipt ?? null,
+        generated_changes: input.generated_changes ?? { summary: '结构化提案已生成' },
+        status: 'awaiting_human_approval',
+        created_by: 'operator@mdn.local',
+        viewer_subject_id: 'operator@mdn.local',
+        viewer_can_approve: false,
+        viewer_approval_block_reason: 'four-eyes policy: proposal creator cannot self-approve',
+        audit_history: [{ id: `aud-${id}`, action: 'fde.proposal_created', actor_type: 'user' }],
+      };
+      proposals.unshift(created);
+      return json(200, created);
+    }
+
+    if (req.method === 'POST' && parsedUrl.pathname === '/api/sessions') {
+      const input = body ?? {};
+      const sid = `sess-mode-${sessionSeq++}`;
+      const mode = String(input.mode ?? 'exploration');
+      const prompt = String(input.message ?? '');
+      const reply = makeReplyForTurn(mode, 1, prompt);
+      sessions.set(sid, {
+        id: sid,
+        mode,
+        turnCount: 1,
+        events: [{ seq: 1, event_type: 'assistant.message', payload: { message: reply } }],
+      });
+      // Return via /events polling for turn 1 to exercise the real polling path too
+      return json(200, { id: sid, session_id: sid, mode });
+    }
+
+    const msgMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(parsedUrl.pathname);
+    if (req.method === 'POST' && msgMatch?.[1]) {
+      const sess = sessions.get(msgMatch[1]);
+      if (!sess) return json(404, { error: 'Session not found' });
+      const input = body ?? {};
+      const mode = String(input.mode ?? sess.mode);
+      sess.turnCount += 1;
+      const prompt = String(input.message ?? '');
+      const reply = makeReplyForTurn(mode, sess.turnCount, prompt);
+      const nextSeq = sess.events.length + 1;
+      sess.events.push({ seq: nextSeq, event_type: 'assistant.message', payload: { message: reply } });
+      return json(200, { session_id: sess.id, mode, reply });
+    }
+
+    const eventsMatch = /^\/api\/sessions\/([^/]+)\/events$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && eventsMatch?.[1]) {
+      const sess = sessions.get(eventsMatch[1]);
+      if (!sess) return json(404, { error: 'Session not found' });
+      return json(200, sess.events);
+    }
+
+    return json(404, { error: `Unhandled mock route: ${req.method} ${url}` });
+  });
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { baseUrl, recorded, proposals };
+}
+
+async function setupModesLabHost(
+  t: import('node:test').TestContext,
+  aiFdeProxy?: WorkbenchAiFdeProxyOptions,
+) {
+  const f = await fixture();
+  t.after(f.close);
+  const doc = modesLabOntology();
+  const modelDef = new Ontology(doc);
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map([['ReadCustomerDeals', async () => ({})]]),
+    new Map([['CustomerDealFeed', { async assertCurrent() {}, async apply() { throw new Error('Unexpected direct source write'); } }]]),
+  );
+  const meta = new Metadata(f.db, doc.id);
+  const adminPrincipal = { owner: 'user:modes-admin', scopes: ['ontology:read', 'ontology:write'] };
+
+  await setGrants(f.db, adminPrincipal.owner, [
+    ...businessGrants(modelDef),
+    { resource: resource(doc.id, 'datasource', 'CustomerDealFeed'), permission: 'ingest_source' as const },
+    { resource: doc.id, permission: 'edit_definition' as const },
+    { resource: doc.id, permission: 'manage_definition' as const },
+  ]);
+
+  const adminAccess = await Access.load(f.db, adminPrincipal);
+  const published = await meta.publish(doc, capabilities, adminAccess);
+  const objects = new Objects(f.db, published, adminAccess);
+  await objects.create({ type: 'Account', id: 'acct-01' }, { id: 'acct-01', name: '星云智能', tier: 'enterprise' });
+  await objects.create(
+    { type: 'CustomerDeal', id: 'deal-100' },
+    {
+      dealId: 'deal-100',
+      customerName: '星云智能',
+      status: 'proposal',
+      dealAmount: 480000,
+    },
+  );
+  await objects.link({
+    type: 'AccountHasDeal',
+    from: { type: 'Account', id: 'acct-01' },
+    to: { type: 'CustomerDeal', id: 'deal-100' },
+  });
+
+  const root = await mkdtemp(join(tmpdir(), 'mdn-aifde-modes-uploads-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const snapshotDir = join(root, 'snapshots');
+
+  const adminToken = 'dev-modes-admin-token-'.repeat(2);
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    PUBLIC_URL: origin,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: adminToken,
+  });
+
+  const host = createHostApp(
+    config,
+    f.db,
+    { ...capabilities, projectTaskResult: (value) => value },
+    doc.id,
+    async (supplied) => {
+      if (supplied === adminToken) return adminPrincipal;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    {
+      dataConnections: { snapshotStorageRoot: snapshotDir, allowedInputRoots: [] },
+      aiFde: aiFdeProxy ?? { env: {} },
+    },
+  );
+  server.on('request', host.app);
+
+  return { origin, adminToken, doc };
+}
+
+test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/document.write across modified Workbench files + pure helpers', async () => {
+  const filesToAudit = [
+    'apps/ontology-workbench/ai-fde-drawer.js',
+    'apps/ontology-workbench/pipeline-builder.js',
+    'apps/ontology-workbench/pipelines.js',
+    'apps/ontology-workbench/sql-studio.js',
+    'apps/ontology-workbench/core.js',
+  ];
+
+  for (const rel of filesToAudit) {
+    const abs = join(process.cwd(), rel);
+    const src = readFileSync(abs, 'utf8');
+    assert.equal(src.includes('<svg'), false, `${rel} must contain ZERO <svg>`);
+    assert.equal(/\binnerHTML\b/.test(src), false, `${rel} must contain ZERO innerHTML`);
+    assert.equal(/\bouterHTML\b/.test(src), false, `${rel} must contain ZERO outerHTML`);
+    assert.equal(/\binsertAdjacentHTML\b/.test(src), false, `${rel} must contain ZERO insertAdjacentHTML`);
+    assert.equal(/\bdocument\.write\b/.test(src), false, `${rel} must contain ZERO document.write`);
+  }
+
+  // Verify pure helpers exported from ai-fde-drawer.js & pipeline-builder.js
+  const drawerMod = (await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/ai-fde-drawer.js')).href)) as {
+    DEFAULT_AIFDE_MODES: Array<{ id: string }>;
+    extractStructuredJsonFromReply: (t: string) => { ok: boolean; value?: Record<string, unknown> };
+    extractSqlBlockFromReply: (t: string) => string | null;
+    normalizeAiPipelineDraft: (spec: unknown, ctx?: unknown) => { ok: boolean; draft?: { name: string; definition: { steps: unknown[] } } };
+    applyOntologyBranchPatch: (base: OntologyDocument, patch: unknown) => OntologyDocument;
+    computeOntologyDiffSummary: (base: OntologyDocument, next: OntologyDocument) => { added_object_types: string[]; added_properties: Array<{ property: string }>; added_link_types: string[] };
+  };
+
+  assert.deepEqual(
+    drawerMod.DEFAULT_AIFDE_MODES.map((m) => m.id),
+    ['data_integration', 'ontology_editing', 'governance_triage', 'exploration'],
+  );
+
+  const jsonRes = drawerMod.extractStructuredJsonFromReply('解释文本\n```json\n{"name":"p1","steps":[]}\n```');
+  assert.equal(jsonRes.ok, true);
+  assert.equal(jsonRes.value?.name, 'p1');
+
+  const sql = drawerMod.extractSqlBlockFromReply('建议 SQL:\n```sql\nSELECT "id" FROM "Account" LIMIT 5;\n```');
+  assert.equal(sql, 'SELECT "id" FROM "Account" LIMIT 5;');
+
+  const norm = drawerMod.normalizeAiPipelineDraft(
+    {
+      name: 'unit-pipe',
+      targetDatasource: 'CustomerDealFeed',
+      inputs: [{ alias: 'raw', connectionName: 'src' }],
+      steps: [{ id: 'norm_1', kind: 'normalize', rules: [{ field: 'status', lowercase: true }] }],
+      expectations: [],
+    },
+    { dataSources: modesLabOntology().dataSources },
+  );
+  assert.equal(norm.ok, true);
+  assert.equal(norm.draft?.definition.steps.length, 1);
+
+  const baseDoc = modesLabOntology();
+  const patched = drawerMod.applyOntologyBranchPatch(baseDoc, {
+    updateObjectTypes: [
+      { apiName: 'CustomerDeal', addProperties: { riskScore: { description: 'Score', required: false, schema: { type: 'number' } } } },
+    ],
+    addObjectTypes: [
+      {
+        apiName: 'RiskAlert',
+        displayName: '风险告警',
+        description: 'Alert',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        interfaces: {},
+        properties: {
+          id: { description: 'ID', required: true, schema: { type: 'string' } },
+          title: { description: 'Title', required: true, schema: { type: 'string' } },
+        },
+      },
+    ],
+    addLinkTypes: [
+      {
+        apiName: 'DealHasRiskAlert',
+        description: 'Link',
+        from: { type: 'CustomerDeal', name: 'alerts', cardinality: 'many' },
+        to: { type: 'RiskAlert', name: 'deal', cardinality: 'one' },
+      },
+    ],
+  });
+  const diff = drawerMod.computeOntologyDiffSummary(baseDoc, patched);
+  assert.deepEqual(diff.added_object_types, ['RiskAlert']);
+  assert.deepEqual(diff.added_link_types, ['DealHasRiskAlert']);
+  assert.equal(diff.added_properties[0]?.property, 'riskScore');
+});
+
+test('Gateway /workbench/aifde/modes fallback, mode allowlist validation, and structured proposal passthrough', async (t) => {
+  // 1. Upstream returning 404 for /api/fde/modes -> graceful Foundry fallback 200
+  const fallbackMock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: false });
+  const fallbackHost = await setupModesLabHost(t, {
+    baseUrl: fallbackMock.baseUrl,
+    token: 'operator-tok-1',
+    defaultMcpServerId: 'mcp-1',
+  });
+
+  // Unauthenticated /modes -> 401
+  const unauthModes = await fetch(`${fallbackHost.origin}/workbench/aifde/modes`);
+  assert.equal(unauthModes.status, 401);
+
+  const fbModesRes = await fetch(`${fallbackHost.origin}/workbench/aifde/modes`, {
+    headers: { Authorization: `Bearer ${fallbackHost.adminToken}` },
+  });
+  assert.equal(fbModesRes.status, 200);
+  const fbModes = (await fbModesRes.json()) as { modes: Array<{ id: string }>; source: string };
+  assert.equal(fbModes.source, 'foundry_fallback');
+  assert.equal(fbModes.modes.length, 4);
+
+  // Invalid mode rejected 400 on /sessions, /messages, and /proposals
+  const badSess = await fetch(`${fallbackHost.origin}/workbench/aifde/sessions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fallbackHost.adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'bad', mode: 'unsafe_prod_write' }),
+  });
+  assert.equal(badSess.status, 400);
+
+  const badPropMode = await fetch(`${fallbackHost.origin}/workbench/aifde/proposals`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fallbackHost.adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'bad', mode: 'evil_mode' }),
+  });
+  assert.equal(badPropMode.status, 400);
+
+  const badPropArtifact = await fetch(`${fallbackHost.origin}/workbench/aifde/proposals`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fallbackHost.adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'bad', artifact: 'not-an-object' }),
+  });
+  assert.equal(badPropArtifact.status, 400);
+
+  // Fail-closed: proxy does NOT expose production write shortcuts
+  const blockedWrite = await fetch(`${fallbackHost.origin}/workbench/aifde/merge_branch`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fallbackHost.adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(blockedWrite.status, 404);
+
+  // Valid structured proposal fields pass through cleanly
+  const okProp = await fetch(`${fallbackHost.origin}/workbench/aifde/proposals`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fallbackHost.adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Structured Pipeline Proposal',
+      goal: 'Test structured fields',
+      mode: 'data_integration',
+      artifact: { kind: 'pipeline_draft', name: 'deals-etl' },
+      diff_summary: { steps_count: 3 },
+      verification_receipt: { verified: true, iterations: 2 },
+    }),
+  });
+  assert.equal(okProp.status, 200);
+  const createdProp = (await okProp.json()) as { mode: string; artifact: { kind: string }; verification_receipt: { verified: boolean } };
+  assert.equal(createdProp.mode, 'data_integration');
+  assert.equal(createdProp.artifact.kind, 'pipeline_draft');
+  assert.equal(createdProp.verification_receipt.verified, true);
+});
+
+test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair + Pipeline Builder hydration, Ontology Branch 2-iteration self-repair + main untouched + 1440x900 screenshots', async (t) => {
+  const mock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: true });
+  const lab = await setupModesLabHost(t, {
+    baseUrl: mock.baseUrl,
+    token: 'mdn-agents-modes-operator-token',
+    defaultMcpServerId: 'mcp-modes-lab',
+    defaultProjectId: 'proj-modes-lab',
+  });
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: process.env.WORKBENCH_CHROME || undefined,
+      headless: true,
+    });
+  } catch (err) {
+    if (!process.env.WORKBENCH_CHROME) {
+      t.skip(`Chromium unavailable without WORKBENCH_CHROME: ${(err as Error).message}`);
+      return;
+    }
+    throw err;
+  }
+  t.after(() => browser?.close());
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const unexpectedHttpErrors: string[] = [];
+  let intentionalUpdateBranch400Count = 0;
+
+  page.on('pageerror', (e) => pageErrors.push(e.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      const locUrl = msg.location()?.url ?? '';
+      if (locUrl.endsWith('/favicon.ico')) return;
+      // Ignore the single expected browser network log for our intentional Turn-1 invalid branch update
+      if (locUrl.includes('/ontology/services/update_branch')) return;
+      consoleErrors.push(`${text} (${locUrl})`);
+    }
+  });
+  page.on('response', (res) => {
+    if (res.status() >= 400 && !res.url().endsWith('/favicon.ico')) {
+      if (res.status() >= 400 && res.status() < 500 && res.url().includes('/ontology/services/update_branch')) {
+        intentionalUpdateBranch400Count += 1;
+        return;
+      }
+      unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+    }
+  });
+
+  // 1. Connect to Workbench
+  await page.goto(`${lab.origin}/workbench/`);
+  await page.locator('#welcome-connect').click();
+  await page.locator('#login input[type="password"]').fill(lab.adminToken);
+  await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#definition-status[data-release]').waitFor();
+
+  // Open AI FDE Drawer
+  await page.locator('#ai-fde-toggle .aifde-dot.connected').waitFor({ state: 'visible' });
+  await page.locator('#ai-fde-toggle').click();
+  const drawer = page.locator('#ai-fde-drawer');
+  await drawer.waitFor({ state: 'visible' });
+
+  // 2. Verify Mode Switching across all 4 Palantir modes updates scope pills & workspaces
+  const scopePill = page.locator('[data-testid="aifde-mode-scope-pill"]');
+  assert.equal((await scopePill.textContent())?.trim(), '隔离草稿 · 仅干跑');
+
+  await page.locator('[data-aifde-mode="ontology_editing"]').click();
+  assert.equal((await scopePill.textContent())?.trim(), '隔离分支 · 不直写主干');
+  await page.locator('[data-testid="aifde-oe-workspace"]').waitFor({ state: 'visible' });
+
+  await page.locator('[data-aifde-mode="governance_triage"]').click();
+  assert.equal((await scopePill.textContent())?.trim(), '只读分析 · 根因定位');
+  await page.locator('[data-testid="aifde-gt-workspace"]').waitFor({ state: 'visible' });
+
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  assert.equal((await scopePill.textContent())?.trim(), '只读探索 · 问答/SQL');
+  await page.locator('[data-testid="aifde-ex-workspace"]').waitFor({ state: 'visible' });
+
+  // 2b. In Exploration mode, generate SQL via AI FDE and click "载入 SQL Studio"
+  await page.locator('.aifde-composer-input').fill('请帮我写一条查询高金额 CustomerDeal 的只读 SQL');
+  await page.locator('.aifde-send-btn').click();
+  const loadSqlBtn = page.locator('[data-testid="aifde-load-sql-btn"]');
+  await loadSqlBtn.waitFor({ state: 'visible' });
+  const expSessionReq = mock.recorded.find((r) => r.url === '/api/sessions' && r.body?.mode === 'exploration');
+  assert.ok(expSessionReq, 'Exploration mode must forward mode="exploration" on POST /api/sessions');
+  await loadSqlBtn.click();
+  await page.locator('#sql-studio-editor').waitFor({ state: 'visible' });
+  const hydratedSql = await page.locator('#sql-studio-editor').inputValue();
+  assert.ok(hydratedSql.includes('FROM "CustomerDeal"'), `Expected hydrated SQL in SQL Studio, got: ${hydratedSql}`);
+
+  // 3. DATA INTEGRATION AUTONOMOUS 2-ITERATION SELF-REPAIR LOOP
+  await page.locator('[data-aifde-mode="data_integration"]').click();
+  await page.locator('[data-testid="aifde-di-workspace"]').waitFor({ state: 'visible' });
+
+  // Stage CSV with uppercase status values (triggers Turn 1 real Foundry quarantine -> Turn 2 self-repair!)
+  const csvContent = [
+    'dealId,customerName,status,dealAmount',
+    'deal-301, 启明智造 ,PROPOSAL,620000',
+    'deal-302, 蓝海能源 ,NEGOTIATION,950000',
+    'deal-303, 云桥物流 ,OPEN,310000',
+    'deal-304, 极光数据 ,WON,1280000',
+  ].join('\n');
+
+  await page.evaluate((csv) => {
+    const target = document.querySelector('#ai-fde-drawer');
+    if (!target) throw new Error('Drawer missing');
+    const file = new File([csv], 'customer_deals_q4.csv', { type: 'text/csv' });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  }, csvContent);
+
+  await page.locator('.aifde-file-card.structured').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="aifde-di-instruction"]').fill('标准化 status 小写并按 dealId 去重，确保 0 隔离行');
+  await page.locator('[data-testid="aifde-di-run-btn"]').click();
+
+  // Wait for verification receipt (after 2 autonomous iterations)
+  const diReceipt = page.locator('[data-testid="aifde-di-receipt"]');
+  await diReceipt.waitFor({ state: 'visible' });
+
+  const diTraceText = await page.locator('[data-testid="aifde-di-trace"]').textContent();
+  assert.ok(diTraceText?.includes('第 1 轮') && diTraceText?.includes('隔离行'), `Expected Turn 1 quarantine trace: ${diTraceText}`);
+  assert.ok(diTraceText?.includes('第 2 轮') && diTraceText?.includes('隔离 0 行'), `Expected Turn 2 pass trace: ${diTraceText}`);
+  assert.equal(await page.locator('[data-testid="aifde-di-trace"] .aifde-loop-step').count(), 2);
+
+  const diReceiptText = await diReceipt.textContent();
+  assert.ok(diReceiptText?.includes('迭代 2/3 轮'), `Expected 2/3 iterations in receipt: ${diReceiptText}`);
+  assert.ok(diReceiptText?.includes('输入 4 → 输出 4'), `Expected 4->4 row conservation in receipt: ${diReceiptText}`);
+  assert.ok(diReceiptText?.includes('隔离 0 行'), `Expected 0 quarantined rows in receipt: ${diReceiptText}`);
+
+  // Verify mode='data_integration' was forwarded on both Turn 1 (/api/sessions) and Turn 2 (/api/sessions/:id/messages)
+  assert.ok(
+    mock.recorded.some((r) => r.url === '/api/sessions' && r.body?.mode === 'data_integration'),
+    'Turn 1 must send mode=data_integration on /api/sessions',
+  );
+  assert.ok(
+    mock.recorded.some((r) => /\/api\/sessions\/[^/]+\/messages$/.test(r.url) && r.body?.mode === 'data_integration'),
+    'Turn 2 repair must send mode=data_integration on /api/sessions/:id/messages',
+  );
+
+  // Click "一键载入 Pipeline Builder 画布" -> verify Pipeline Builder zero-SVG Canvas hydrates AI-generated DAG
+  await page.locator('[data-testid="aifde-load-pb-btn"]').click();
+  await page.locator('[data-testid="pipeline-builder-root"]').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="pb-dag-canvas-host"] canvas.graph-canvas').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="pb-aifde-draft-badge"]').waitFor({ state: 'visible' });
+  await page.waitForTimeout(300);
+
+  // Verify exact AI-generated step nodes exist on Pipeline Builder DAG strip
+  assert.equal(await page.locator('[data-pb-node-id="step:normalize_status"]').count(), 1);
+  assert.equal(await page.locator('[data-pb-node-id="step:map_deals_clean"]').count(), 1);
+  assert.equal(await page.locator('[data-pb-node-id="step:dedup_deals"]').count(), 1);
+  assert.equal(await page.locator('[data-pb-node-id="expectations"]').count(), 1);
+  assert.equal(await page.locator('[data-pb-node-id="target"]').count(), 1);
+
+  // Assert ZERO <svg> elements inside Pipeline Builder & AI FDE Drawer!
+  assert.equal(await page.locator('[data-testid="pipeline-builder-root"] svg').count(), 0, 'Pipeline Builder DOM must contain ZERO <svg> elements');
+  assert.equal(await page.locator('#ai-fde-drawer svg').count(), 0, 'AI FDE Drawer DOM must contain ZERO <svg> elements');
+
+  // Scroll drawer trace cleanly into view so both iteration steps + receipt are visible in the 1440x900 screenshot
+  await page.locator('[data-testid="aifde-di-trace"]').scrollIntoViewIfNeeded();
+  await page.evaluate(() => {
+    const body = document.querySelector('#ai-fde-drawer .aifde-body');
+    const trace = document.querySelector('[data-testid="aifde-di-trace"]');
+    if (body && trace) {
+      const bodyRect = body.getBoundingClientRect();
+      const traceRect = trace.getBoundingClientRect();
+      body.scrollTop += traceRect.top - bodyRect.top - 8;
+    }
+  });
+  await page.waitForTimeout(150);
+
+  // Capture Screenshot #1 (1440x900): Pipeline Builder Canvas hydrated by AI FDE + right-side AI FDE drawer in 数据集成 mode
+  const screenshotDir = process.env.WORKBENCH_SCREENSHOT_DIR;
+  if (screenshotDir) {
+    mkdirSync(screenshotDir, { recursive: true });
+    await page.screenshot({ path: join(screenshotDir, 'aifde-p0-data-integration-loop.png'), fullPage: false });
+  }
+
+  // Click "提交为结构化 FDE 提案" -> verify POST /api/fde/proposals received structured artifact, diff_summary, verification_receipt
+  await page.locator('[data-testid="aifde-di-propose-btn"]').click();
+  await page.locator('[data-testid="aifde-di-propose-btn"]', { hasText: '已提交提案' }).waitFor({ state: 'visible' });
+
+  const diProposal = mock.proposals.find((p) => p.mode === 'data_integration');
+  assert.ok(diProposal, 'Data Integration structured proposal must be submitted to /api/fde/proposals');
+  assert.equal((diProposal.artifact as Record<string, unknown>)?.kind, 'pipeline_draft');
+  assert.equal((diProposal.diff_summary as Record<string, unknown>)?.steps_count, 3);
+  assert.equal((diProposal.verification_receipt as Record<string, unknown>)?.verified, true);
+  assert.equal((diProposal.verification_receipt as Record<string, unknown>)?.iterations, 2);
+  assert.equal((diProposal.verification_receipt as Record<string, unknown>)?.quarantined_rows, 0);
+
+  // 4. ONTOLOGY EDITING ISOLATED-BRANCH 2-ITERATION SELF-REPAIR LOOP
+  // Navigate left side to Ontology Model Canvas for a crisp visual context
+  await page.locator('nav [data-page="model"]').click();
+  await page.locator('.model-graph-canvas-host canvas.graph-canvas').waitFor({ state: 'visible' });
+  await page.waitForTimeout(250);
+
+  // Remove CSV attachment card so drawer body has full clear room for Ontology Branch trace & diff
+  const removeAttBtn = page.locator('.aifde-file-card .aifde-icon-btn').first();
+  if (await removeAttBtn.isVisible()) {
+    await removeAttBtn.click();
+  }
+
+  await page.locator('[data-aifde-mode="ontology_editing"]').click();
+  await page.locator('[data-testid="aifde-oe-workspace"]').waitFor({ state: 'visible' });
+  await page
+    .locator('[data-testid="aifde-oe-instruction"]')
+    .fill('为 CustomerDeal 新增 riskScore (number) 字段，并新建 RiskAlert 对象类型以及 DealHasRiskAlert 关联关系');
+  await page.locator('[data-testid="aifde-oe-run-btn"]').click();
+
+  // Wait for isolated branch validation pass & diff preview card
+  const oeDiffCard = page.locator('[data-testid="aifde-oe-diff"]');
+  await oeDiffCard.waitFor({ state: 'visible' });
+
+  const oeTraceText = await page.locator('[data-testid="aifde-oe-trace"]').textContent();
+  assert.ok(oeTraceText?.includes('第 1 轮') && oeTraceText?.includes('校验失败'), `Expected Turn 1 branch rejection trace: ${oeTraceText}`);
+  assert.ok(oeTraceText?.includes('第 2 轮') && oeTraceText?.includes('隔离分支校验通过'), `Expected Turn 2 branch pass trace: ${oeTraceText}`);
+  assert.equal(await page.locator('[data-testid="aifde-oe-trace"] .aifde-loop-step').count(), 2);
+  assert.equal(intentionalUpdateBranch400Count, 1, 'Expected exactly 1 real Foundry update_branch validation rejection on Turn 1');
+
+  const oeDiffText = await oeDiffCard.textContent();
+  assert.ok(oeDiffText?.includes('主干 main 未变更'), `Expected main untouched badge: ${oeDiffText}`);
+  assert.ok(oeDiffText?.includes('RiskAlert'), `Expected RiskAlert in diff preview: ${oeDiffText}`);
+  assert.ok(oeDiffText?.includes('riskScore'), `Expected riskScore in diff preview: ${oeDiffText}`);
+  assert.ok(oeDiffText?.includes('DealHasRiskAlert'), `Expected DealHasRiskAlert in diff preview: ${oeDiffText}`);
+
+  // Verify live `main` ontology is 100% UNTOUCHED!
+  const liveMainRes = await fetch(`${lab.origin}/ontology?ontology=AiFdeModesLab`, {
+    headers: { Authorization: `Bearer ${lab.adminToken}` },
+  });
+  assert.equal(liveMainRes.status, 200);
+  const liveMain = (await liveMainRes.json()) as OntologyDocument;
+  assert.equal(
+    liveMain.objectTypes.some((ot) => ot.apiName === 'RiskAlert'),
+    false,
+    'Live main ontology MUST NOT contain RiskAlert before four-eyes merge',
+  );
+  const liveDeal = liveMain.objectTypes.find((ot) => ot.apiName === 'CustomerDeal');
+  assert.equal(
+    'riskScore' in (liveDeal?.properties ?? {}),
+    false,
+    'Live main CustomerDeal MUST NOT contain riskScore before four-eyes merge',
+  );
+
+  // Re-fit Model Canvas so left graph looks crisp next to drawer
+  const fitBtn = page.getByRole('button', { name: '适应画布', exact: true });
+  if (await fitBtn.isVisible()) await fitBtn.click();
+  await page.waitForTimeout(250);
+
+  // Assert ZERO <svg> elements inside Model Canvas & AI FDE Drawer
+  assert.equal(await page.locator('.model-graph-canvas-host svg').count(), 0, 'Model Canvas DOM must contain ZERO <svg> elements');
+  assert.equal(await page.locator('#ai-fde-drawer svg').count(), 0, 'AI FDE Drawer DOM must contain ZERO <svg> elements');
+
+  // Scroll drawer so both iteration steps + entire diff preview + proposal CTA are cleanly visible
+  await page.evaluate(() => {
+    const body = document.querySelector('#ai-fde-drawer .aifde-body');
+    const trace = document.querySelector('[data-testid="aifde-oe-trace"]');
+    if (body && trace) {
+      const bodyRect = body.getBoundingClientRect();
+      const traceRect = trace.getBoundingClientRect();
+      body.scrollTop += traceRect.top - bodyRect.top - 8;
+    }
+  });
+  await page.waitForTimeout(150);
+
+  // Capture Screenshot #2 (1440x900): Model Canvas + right-side AI FDE drawer in 本体建模 mode with isolated branch validation pass & diff
+  if (screenshotDir) {
+    await page.screenshot({ path: join(screenshotDir, 'aifde-p0-ontology-branch-loop.png'), fullPage: false });
+  }
+
+  // Click "提交为四眼 FDE 提案" -> verify POST /api/fde/proposals received ontology_branch artifact + diff_summary + verification_receipt
+  await page.locator('[data-testid="aifde-oe-propose-btn"]').click();
+  await page.locator('[data-testid="aifde-oe-propose-btn"]', { hasText: '已提交四眼提案' }).waitFor({ state: 'visible' });
+
+  const oeProposal = mock.proposals.find((p) => p.mode === 'ontology_editing');
+  assert.ok(oeProposal, 'Ontology Editing structured proposal must be submitted to /api/fde/proposals');
+  assert.equal((oeProposal.artifact as Record<string, unknown>)?.kind, 'ontology_branch');
+  assert.ok(typeof (oeProposal.artifact as Record<string, unknown>)?.branch_id === 'string');
+  assert.deepEqual((oeProposal.diff_summary as Record<string, unknown>)?.added_object_types, ['RiskAlert']);
+  assert.deepEqual((oeProposal.diff_summary as Record<string, unknown>)?.added_link_types, ['DealHasRiskAlert']);
+  assert.equal((oeProposal.verification_receipt as Record<string, unknown>)?.verified, true);
+  assert.equal((oeProposal.verification_receipt as Record<string, unknown>)?.iterations, 2);
+  assert.equal((oeProposal.verification_receipt as Record<string, unknown>)?.main_untouched, true);
+
+  assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+  assert.deepEqual(unexpectedHttpErrors, [], `Unexpected HTTP 4xx/5xx responses: ${unexpectedHttpErrors.join('; ')}`);
+});

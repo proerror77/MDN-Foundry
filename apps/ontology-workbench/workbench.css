@@ -3652,7 +3652,7 @@ dialog.modal-wide {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 11px 14px 10px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
@@ -3744,12 +3744,12 @@ dialog.modal-wide {
 }
 
 .aifde-context-bar {
-  padding: 8px 14px 9px;
+  padding: 5px 12px 6px;
   background: var(--surface-subtle);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -3844,7 +3844,7 @@ dialog.modal-wide {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
-  padding: 8px 12px;
+  padding: 5px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
@@ -3874,13 +3874,13 @@ dialog.modal-wide {
 }
 
 .aifde-attachments {
-  padding: 8px 12px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 220px;
+  gap: 5px;
+  max-height: 132px;
   overflow-y: auto;
   flex-shrink: 0;
 }
@@ -3889,10 +3889,10 @@ dialog.modal-wide {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .aifde-file-card.structured {
@@ -4065,21 +4065,21 @@ dialog.modal-wide {
 }
 
 .aifde-composer {
-  padding: 10px 12px 12px;
+  padding: 6px 12px 8px;
   border-top: 1px solid var(--border);
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .aifde-drop-strip {
   border: 1.5px dashed var(--border-strong);
   border-radius: var(--radius-sm);
-  padding: 6px 10px;
+  padding: 4px 8px;
   text-align: center;
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--muted);
   background: var(--surface-subtle);
   cursor: pointer;
@@ -4093,11 +4093,11 @@ dialog.modal-wide {
 }
 
 .aifde-composer-input {
-  min-height: 60px;
-  max-height: 150px;
+  min-height: 36px;
+  max-height: 120px;
   font-family: inherit;
-  font-size: 12.5px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.4;
   resize: vertical;
 }
 
@@ -4673,4 +4673,400 @@ tbody tr.machinery-canvas-row-match td:first-child {
   .machinery-canvas-inspector {
     max-height: none;
   }
+}
+
+/* =========================================================================
+   AI FDE Multi-Mode Switcher, Autonomous Loop Traces & Diff Cards (P0)
+   ========================================================================= */
+
+.aifde-mode-bar {
+  padding: 7px 12px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.aifde-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  background: var(--surface);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
+
+.aifde-mode-tab {
+  padding: 5px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 5px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.aifde-mode-tab:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  color: var(--ink);
+  border-color: transparent;
+}
+
+.aifde-mode-tab.active,
+.aifde-mode-tab.active:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.aifde-mode-scope {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.aifde-mode-active-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.aifde-mode-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+}
+
+.aifde-mode-scope-pill.draft {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.aifde-mode-scope-pill.branch {
+  background: var(--warning-bg, #fff7ed);
+  border-color: var(--warning-border, #fed7aa);
+  color: var(--warning-text, #b45309);
+}
+
+.aifde-mode-scope-pill.readonly {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
+}
+
+.aifde-mode-desc {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+/* Autonomous Builder Cards & Live Iteration Trace */
+
+.aifde-loop-card {
+  background: var(--surface-subtle);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aifde-loop-card.branch {
+  border-color: var(--warning-border, #f59e0b66);
+}
+
+.aifde-loop-card.readonly {
+  border-color: var(--border);
+}
+
+.aifde-loop-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aifde-loop-card-head strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.aifde-loop-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aifde-loop-meta-row select {
+  max-width: 210px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
+.aifde-loop-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.aifde-loop-input,
+.aifde-loop-textarea {
+  width: 100%;
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.aifde-loop-textarea {
+  min-height: 38px;
+  resize: vertical;
+  line-height: 1.38;
+}
+
+.aifde-loop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aifde-loop-trace {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.aifde-loop-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.aifde-loop-step.passed {
+  border-color: var(--success-border, #86efac);
+  background: var(--success-bg, #f0fdf4);
+}
+
+.aifde-loop-step.repaired {
+  border-color: var(--warning-border, #fed7aa);
+  background: var(--warning-bg, #fff7ed);
+}
+
+.aifde-loop-step.failed {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.aifde-loop-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 4px;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+
+.aifde-loop-dot.running {
+  background: var(--info-dot, #0284c7);
+}
+
+.aifde-loop-dot.repaired {
+  background: #d97706;
+}
+
+.aifde-loop-dot.passed {
+  background: #15803d;
+}
+
+.aifde-loop-dot.failed {
+  background: #dc2626;
+}
+
+.aifde-loop-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.aifde-loop-step-msg {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.aifde-loop-step-detail {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+/* Verification Receipt & Structured Diff Cards */
+
+.aifde-receipt-card,
+.aifde-diff-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.aifde-receipt-card.verified,
+.aifde-diff-card {
+  border-color: var(--success-border, #86efac);
+}
+
+.aifde-receipt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aifde-receipt-head strong {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.aifde-receipt-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.aifde-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--mono);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+}
+
+.aifde-metric-pill.ok {
+  background: var(--success-bg, #f0fdf4);
+  border-color: var(--success-border, #86efac);
+  color: var(--success-text, #166534);
+}
+
+.aifde-metric-pill.warn {
+  background: var(--warning-bg, #fff7ed);
+  border-color: var(--warning-border, #fed7aa);
+  color: var(--warning-text, #b45309);
+}
+
+.aifde-receipt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aifde-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aifde-diff-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.aifde-diff-op {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.aifde-diff-op.add {
+  background: var(--success-bg, #f0fdf4);
+  color: var(--success-text, #166534);
+}
+
+.aifde-diff-op.modify {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+.aifde-diff-name {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.aifde-diff-detail {
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+/* Pipeline Builder AI FDE Draft Badge */
+
+.pb-aifde-draft-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
 }

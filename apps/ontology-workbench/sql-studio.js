@@ -374,7 +374,7 @@ export async function loadScenarios(request, ontology, maxPages = 10) {
   return items;
 }
 
-export async function renderSqlStudio(container, ctx) {
+export async function renderSqlStudio(container, ctx, options = {}) {
   const { element, field, button, heading, surface, empty, notice, modal, select, request, state, download } = ctx;
   const fetchImpl = ctx.fetchImpl ?? globalThis.fetch;
 
@@ -404,7 +404,10 @@ export async function renderSqlStudio(container, ctx) {
     spellcheck: 'false',
     placeholder: '输入只读 Ontology SQL（例如 SELECT "id" FROM "Order" WHERE "status" = $status LIMIT 50;）',
   });
-  editor.value = defaultQuery;
+  editor.value =
+    typeof options?.initialQuery === 'string' && options.initialQuery.trim()
+      ? options.initialQuery.trim()
+      : defaultQuery;
 
   // Parameters JSON input
   const paramsInput = element('textarea', {

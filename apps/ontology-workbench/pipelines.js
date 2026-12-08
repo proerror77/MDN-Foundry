@@ -3,6 +3,16 @@ import { openFdeImportWizard, openNewConnectionModal } from './import-wizard.js'
 import { renderPipelineBuilder } from './pipeline-builder.js';
 import { renderStatusPill, renderSyncPill, renderTime } from './format.js';
 
+export async function loadDraftIntoPipelineBuilder(container, ctx, draftSpec, previewResult = null, stagedInputs = null) {
+  return renderPipelines(container, ctx, {
+    mode: 'builder',
+    createNew: true,
+    initialDraft: draftSpec,
+    initialPreviewResult: previewResult,
+    initialStagedInputs: stagedInputs,
+  });
+}
+
 export async function renderPipelines(container, ctx, viewState = {}) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, service, state } = ctx;
   if (container._pbActiveInstance) {
@@ -288,7 +298,10 @@ export async function renderPipelines(container, ctx, viewState = {}) {
       pipelines: pipeRes.items,
       builds: buildRes.items,
       schedules: schedRes.items,
-      initialPipeline: selectedPipe,
+      initialPipeline: viewState.initialDraft ? null : selectedPipe,
+      initialDraft: viewState.initialDraft ?? null,
+      initialPreviewResult: viewState.initialPreviewResult ?? null,
+      initialStagedInputs: viewState.initialStagedInputs ?? null,
       createNew: Boolean(viewState.createNew),
       onBackToOverview: switchToOverview,
       onDataChanged: async (saved) => {
