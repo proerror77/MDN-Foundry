@@ -6,6 +6,7 @@ import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js'
 import type { Installation } from '../../packages/runtime/installation.js';
 import { checkInstallation, openInstallation } from '../../packages/runtime/open-installation.js';
 import { createHostApp, type HostAppOptions } from './host.js';
+import { createLicenseGateFromEnv } from './license-gate.js';
 
 export function gatewayMetricsOptions(
   config: Pick<Config, 'EIGOS_METRICS_ENABLED' | 'EIGOS_METRICS_REQUIRE_AUTH' | 'EIGOS_METRICS_PATH'>,
@@ -24,10 +25,15 @@ export async function startGateway(
   adapter?: (config: ReturnType<typeof readConfig>, db: Database, capabilities: InstalledRuntime, options?: HostAppOptions) => ReturnType<typeof createHostApp>,
 ) {
   const config = readConfig();
+  const licenseGate = createLicenseGateFromEnv();
+  licenseGate?.assertStartupAllowed();
   const { db } = openInstallation(installation);
   await assertOwnerIsolation(db);
   const capabilities = installation.assemble(db);
-  const options = gatewayMetricsOptions(config);
+  const metricsOpts = gatewayMetricsOptions(config);
+  const options: HostAppOptions | undefined = (metricsOpts || licenseGate)
+    ? { ...metricsOpts, ...(licenseGate ? { licenseGate } : {}) }
+    : undefined;
   const gateway = adapter
     ? adapter(config, db, capabilities, options)
     : createHostApp(config, db, capabilities, installation.model.document.id, undefined, undefined, options);

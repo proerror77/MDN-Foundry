@@ -11,7 +11,8 @@
     "check": "tsc --noEmit",
     "build": "tsc && node scripts/build-engine.mjs && node scripts/build-sdk.mjs",
     "test": "node scripts/test.mjs --all",
-    "pack:release": "node scripts/pack-release.mjs"
+    "pack:release": "node scripts/pack-release.mjs",
+    "pack:commercial": "node scripts/pack-commercial.mjs"
   },
   "dependencies": {
     "@a2a-js/sdk": "1.3.0",

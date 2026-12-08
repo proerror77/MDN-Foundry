@@ -47,6 +47,7 @@ import { attachMcpTasksAndSkills } from './mcp-extensions.js';
 import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
+import { createLicenseGateFromEnv, type LicenseGate } from './license-gate.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
 const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
@@ -193,6 +194,8 @@ export interface HostAppOptions {
   dataConnections?: DataConnectionOptions;
   /** Optional governed AI FDE same-origin proxy configuration (defaults to FOUNDRY_AIFDE_* env vars). */
   aiFde?: WorkbenchAiFdeProxyOptions;
+  /** Optional offline Ed25519 commercial license gate (defaults to FOUNDRY_LICENSE_* env vars; pass false to disable). */
+  licenseGate?: LicenseGate | false;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
@@ -271,9 +274,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (req.hostname !== publicHostname) { res.status(403).json({ error: 'Host is not configured' }); return; }
     next();
   });
+  const licenseGate = options?.licenseGate === false ? undefined : (options?.licenseGate ?? createLicenseGateFromEnv());
   const inboundListeners = new InboundListeners(db, metadata, capabilities.functions);
   // External webhook delivery endpoint: authenticates via listener HMAC-SHA256 (±5m replay window) or listener Bearer token.
-  app.post('/ingest/listeners/:listenerId', express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
+  app.post('/ingest/listeners/:listenerId', ...(licenseGate ? [licenseGate.middleware()] : []), express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
     const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : '');
     const result = await inboundListeners.deliver(
       String(req.params.listenerId),
@@ -353,6 +357,25 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         throw new PermissionDenied('This EIGOS account is suspended or its client authorization was revoked');
     };
   if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
+  app.get('/license/status', (_req, res) => {
+    if (!licenseGate) {
+      res.json({
+        configured: false,
+        enforced: false,
+        status: 'unconfigured',
+        valid: true,
+        readOnly: false,
+        inGracePeriod: false,
+        recommendedAccess: 'full',
+      });
+      return;
+    }
+    res.json(licenseGate.statusSnapshot());
+  });
+  let resolveServiceWrite: ((operation: string) => boolean | undefined) | undefined;
+  if (licenseGate) {
+    app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation)));
+  }
   mountWorkbenchAiFdeProxy(app, principal, options?.aiFde);
   const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
     ?? configuredDataConnectionOptions({
@@ -376,6 +399,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     options?.maxCachedOntologies,
   );
   const services = serviceCache.defaultServices;
+  resolveServiceWrite = operation => services.get(operation)?.write;
   const mcpServiceTools = [...services].map(([name, service]) => ({
     name,
     toolName: 'ontology_' + name,

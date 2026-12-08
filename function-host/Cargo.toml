@@ -18,3 +18,5 @@ wasmtime-wasi = "=50.0.1"
 
 [profile.release]
 strip = true
+lto = "thin"
+panic = "abort"

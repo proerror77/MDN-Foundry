@@ -41,9 +41,25 @@ export function computeImplementationDigest(root: string): string {
 /** Identity of the shipped runtime implementation inputs, identical in source and built execution. */
 export function implementationDigest(): string {
   if (cached) return cached;
-  let root = fileURLToPath(new URL('../../', import.meta.url));
-  const artifact = join(root, 'implementation.json');
-  if (existsSync(artifact)) return cached = JSON.parse(readFileSync(artifact, 'utf8')).digest as string;
+  const envDigest = process.env.FOUNDRY_IMPLEMENTATION_DIGEST?.trim();
+  if (envDigest && /^[a-f0-9]{64}$/i.test(envDigest)) return cached = envDigest.toLowerCase();
+  const candidates: string[] = [];
+  try {
+    if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
+      candidates.push(fileURLToPath(new URL('../../', import.meta.url)));
+    }
+  } catch {
+    // Bundled CJS / Node SEA runtime without file-backed import.meta.url.
+  }
+  if (process.argv[1]) {
+    candidates.push(dirname(process.argv[1]), dirname(dirname(process.argv[1])));
+  }
+  candidates.push(dirname(process.execPath), dirname(dirname(process.execPath)), process.cwd());
+  for (const dir of candidates) {
+    const artifact = join(dir, 'implementation.json');
+    if (existsSync(artifact)) return cached = JSON.parse(readFileSync(artifact, 'utf8')).digest as string;
+  }
+  let root = candidates[0] ?? process.cwd();
   if (!existsSync(join(root, 'package.json'))) root = dirname(root);
   return cached = computeImplementationDigest(root);
 }

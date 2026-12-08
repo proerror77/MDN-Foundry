@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import express from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Config } from '../../packages/core/config.js';
 import type { VerifyToken } from './auth.js';
 import { z } from 'zod';
@@ -31,8 +31,38 @@ type WorkbenchOptions = {
 };
 const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+function resolveWorkbenchDirectory(): string {
+  const envDir = process.env.FOUNDRY_WORKBENCH_DIR?.trim();
+  if (envDir && existsSync(join(envDir, 'index.html'))) return envDir;
+  const candidates: string[] = [];
+  try {
+    if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
+      candidates.push(fileURLToPath(new URL('../ontology-workbench/', import.meta.url)));
+    }
+  } catch {
+    // Bundled CJS / Node SEA runtime without file-backed import.meta.url.
+  }
+  if (process.argv[1]) {
+    candidates.push(
+      join(dirname(process.argv[1]), 'workbench'),
+      join(dirname(dirname(process.argv[1])), 'workbench'),
+      join(dirname(dirname(process.argv[1])), 'apps/ontology-workbench'),
+    );
+  }
+  candidates.push(
+    join(dirname(process.execPath), 'workbench'),
+    join(dirname(dirname(process.execPath)), 'workbench'),
+    join(process.cwd(), 'workbench'),
+    join(process.cwd(), 'apps/ontology-workbench'),
+  );
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, 'index.html'))) return candidate;
+  }
+  return candidates[0] ?? join(process.cwd(), 'apps/ontology-workbench');
+}
+
 export function mountOntologyWorkbench(app: express.Express, config: Config, verify: VerifyToken, ontology: string, options: WorkbenchOptions = {}) {
-  const directory = fileURLToPath(new URL('../ontology-workbench/', import.meta.url));
+  const directory = resolveWorkbenchDirectory();
   // A cached EIGOS app.js can be an older, monolithic application. Keep the shell,
   // solution entry and its relative imports in the same release namespace.
   const assetRoot = '/workbench/build/' + (config.EIGOS_SOURCE_COMMIT ?? implementationDigest());

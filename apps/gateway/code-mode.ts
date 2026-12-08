@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { InvalidInput, ServiceUnavailable } from '../../packages/core/identity.js';
@@ -16,7 +17,14 @@ const defaultMaxWarmWorkers = 4;
 const defaultDeadlineMs = 8_000;
 const maxQueries = 12;
 const maxPageBytes = 128 * 1024, maxReadBytes = 512 * 1024, maxResultBytes = 64 * 1024;
-const workerUrl = new URL(import.meta.url.endsWith('.ts') ? './code-mode-worker.ts' : './code-mode-worker.js', import.meta.url);
+function resolveWorkerUrl(): URL {
+  const envWorker = process.env.FOUNDRY_CODE_MODE_WORKER_PATH?.trim();
+  if (envWorker) return pathToFileURL(envWorker);
+  if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
+    return new URL(import.meta.url.endsWith('.ts') ? './code-mode-worker.ts' : './code-mode-worker.js', import.meta.url);
+  }
+  throw new ServiceUnavailable('Code Mode worker path is not configured (set FOUNDRY_CODE_MODE_WORKER_PATH)');
+}
 
 export interface CodeModeOptions {
   maxRuns?: number;
@@ -75,6 +83,7 @@ export class CodeMode {
       worker.ref();
       return worker;
     }
+    const workerUrl = resolveWorkerUrl();
     return new Worker(workerUrl, {
       env: {},
       execArgv: workerUrl.pathname.endsWith('.ts') ? ['--experimental-strip-types'] : [],
