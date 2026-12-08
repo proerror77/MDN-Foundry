@@ -13,6 +13,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
+import { resolveRuntimeId } from './runtime-id.js';
 import {
   ORG_SCOPE_PREFIX,
   SHARED_PUBLIC_SCOPE,
@@ -382,6 +383,7 @@ export class Access {
     return clauses.join(' AND ') || 'TRUE';
   }
   get runtimeId() { return this.db.runtimeId; }
+  runtimeIdForOntology(ontologyId?: string) { return resolveRuntimeId(this.db, ontologyId); }
   static async load(db: Database, principal: Principal, client?: Sql, ontologies?: readonly string[]) {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
     const access = new Access(db, principal as ScopedPrincipal, undefined, ontologies); await access.refresh(client, ontologies); return access;

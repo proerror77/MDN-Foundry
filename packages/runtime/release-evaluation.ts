@@ -5,6 +5,7 @@ import {
   type RequireBundleEvaluationOptions,
 } from './candidate-bundles.js';
 import type { Database, Sql } from './database.js';
+import { resolveRuntimeId } from './runtime-id.js';
 import type { Bindings, PublishedOntology } from './metadata.js';
 
 export type ReleaseCheck = { name: string; passed: boolean };
@@ -29,13 +30,14 @@ export async function requireReleaseEvaluation(
   base: string | null,
   projectionFingerprint: string,
   expectedBundleDigestOrOptions?: string | RequireBundleEvaluationOptions,
+  expectedRuntimeId = resolveRuntimeId(db, model.document.id),
 ): Promise<CandidateBundleRecord | undefined> {
   const verifiedBundle = await requireBundleEvaluation(db, client, model, projectionFingerprint, expectedBundleDigestOrOptions);
   const { rows: [policy] } = await db.query<{ required_policy: string }>(
     `SELECT required_policy FROM ${db.schema}.release_evaluation_policy WHERE ontology=$1`,
     [model.document.id], client);
   if (!policy) return verifiedBundle;
-  if (model.runtimeId !== db.runtimeId || !bindings.evaluateRelease)
+  if (model.runtimeId !== expectedRuntimeId || !bindings.evaluateRelease)
     throw new Conflict('Release evaluation is required on the candidate runtime');
   const report = bindings.evaluateRelease(model);
   if (report.policy !== policy.required_policy || !report.checks.length ||

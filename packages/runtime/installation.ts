@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { ontologyPackageSchema } from './ontology-packages.js';
 import { assembleRuntime } from './assembly.js';
 import type { Database } from './database.js';
+import { computeOntologyRuntimeId } from './runtime-id.js';
 import type { FunctionHandler } from './functions.js';
 import type { RuntimeExtensions } from './extensions.js';
 import type { AgentDriver, Capabilities } from './agent.js';
@@ -93,7 +93,7 @@ export async function loadInstallation(path: string): Promise<Installation> {
     if (registration.driver && typeof registration.driver !== 'function') throw new Error('Invalid AgentDriver factory');
   }
   return {
-    model, expectedDefinition: manifest.definitionDigest, allowReviewedDefinitions: manifest.allowReviewedDefinitions, runtimeId: core => digest([core, manifest.implementation?.sha256 ?? null]),
+    model, expectedDefinition: manifest.definitionDigest, allowReviewedDefinitions: manifest.allowReviewedDefinitions, runtimeId: core => computeOntologyRuntimeId(core, manifest.implementation?.sha256 ?? null),
     assemble: db => ({ ...assembleRuntime(db, model.resolvedDocument.functionTypes, registration.handlers ?? new Map(),
       undefined, registration), independentDefinitionReview:manifest.allowReviewedDefinitions, publicSkills: manifest.publicSkills, agentInstructions: registration.agentInstructions, projectTaskResult: result => result }),
     driver: registration.driver ?? (() => deterministicDriver),

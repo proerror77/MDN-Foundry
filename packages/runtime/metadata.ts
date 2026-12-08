@@ -29,6 +29,7 @@ import { digest, Conflict, NotFound } from '../core/identity.js';
 import { Ontology, validator } from '../ontology/model.js';
 import type { FunctionDependencies, ObjectRef } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
+import { resolveRuntimeId } from './runtime-id.js';
 import { Access } from './access.js';
 import { machineryStateContract } from './machinery-state.js';
 
@@ -822,18 +823,19 @@ export class Metadata {
       }
 
       const projection = inPlace ? current!.projection! : randomUUID();
+      const runtimeId = targetDb.ontologyRuntimeIds.get(model.document.id) ?? resolveRuntimeId(this.db, model.document.id);
       // Include prepared_from in release digest when sharing `projection` in-place so repeated compatible
       // re-releases of the same definition shape produce distinct immutable release records.
       release = digest(
         inPlace && current
-          ? { definition: model.digest, runtime: targetDb.runtimeId, manifest, projection, preparedFrom: current.digest }
-          : { definition: model.digest, runtime: targetDb.runtimeId, manifest, projection },
+          ? { definition: model.digest, runtime: runtimeId, manifest, projection, preparedFrom: current.digest }
+          : { definition: model.digest, runtime: runtimeId, manifest, projection },
       );
       if (
         (current && release === current.digest) ||
         (await targetDb.query(`SELECT 1 FROM ${targetDb.schema}.releases WHERE digest=$1 LIMIT 1`, [release], client)).rowCount
       ) {
-        release = digest({ definition: model.digest, runtime: targetDb.runtimeId, manifest, projection, nonce: randomUUID() });
+        release = digest({ definition: model.digest, runtime: runtimeId, manifest, projection, nonce: randomUUID() });
       }
 
       if (inPlace && current && baseline) {
@@ -875,7 +877,7 @@ export class Metadata {
             model.document,
             model.digest,
             projection,
-            targetDb.runtimeId,
+            runtimeId,
             manifest,
             current.digest,
             sourceFp,
@@ -905,7 +907,7 @@ export class Metadata {
           model.document,
           model.digest,
           projection,
-          targetDb.runtimeId,
+          runtimeId,
           manifest,
           current?.digest ?? null,
           sourceFp,
@@ -1440,6 +1442,7 @@ export class Metadata {
         }
       }
 
+      const expectedRuntimeId = targetDb.ontologyRuntimeIds.get(model.document.id) ?? resolveRuntimeId(this.db, model.document.id);
       await requireReleaseEvaluation(
         targetDb,
         client,
@@ -1450,6 +1453,7 @@ export class Metadata {
         options?.requiredComponent
           ? { expectedBundleDigest: options.expectedBundleDigest, requiredComponent: options.requiredComponent }
           : options?.expectedBundleDigest,
+        expectedRuntimeId,
       );
 
       if (inPlace && live) {
@@ -2278,7 +2282,7 @@ export class Metadata {
   }
 
   checkBindings(model: PublishedOntology, bindings: Bindings, options?: { allowCompatibleRuntime?: boolean }) {
-    const runtimeMismatch = !options?.allowCompatibleRuntime && model.runtimeId !== this.db.runtimeId;
+    const runtimeMismatch = !options?.allowCompatibleRuntime && model.runtimeId !== resolveRuntimeId(this.db, model.document.id);
     if (runtimeMismatch || !this.isContractCompatible(model, bindings)) {
       throw new Conflict('The publication does not match this runtime implementation');
     }

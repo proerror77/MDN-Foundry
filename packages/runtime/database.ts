@@ -97,6 +97,23 @@ function maxLsn(a: string | undefined, b: string | undefined): string | undefine
 
 export type ReadReplicaConsistency = 'strong' | 'causal';
 
+export {
+  computeOntologyRuntimeId,
+  computeOntologyRuntimeIds,
+  resolveRuntimeId,
+  type OntologyImplementationDigestMapInput,
+  type OntologyRuntimeIdMapInput,
+  type OntologyRuntimeIdOptions,
+  type OntologyRuntimeIdsInput,
+  type RuntimeIdSource,
+} from './runtime-id.js';
+import {
+  computeOntologyRuntimeId,
+  computeOntologyRuntimeIds,
+  isOntologyRuntimeIdOptions,
+  type OntologyRuntimeIdsInput,
+} from './runtime-id.js';
+
 export interface ReadQueryOptions {
   /**
    * Read-replica freshness guarantee:
@@ -158,11 +175,16 @@ export class Database {
   private commitListenerSyncNext?: Promise<boolean>;
   private commitListenerSyncInFlight?: Promise<boolean>;
   private closed = false;
+  private readonly ontologyRuntimeIdMap = new Map<string, string>();
   constructor(connectionString: string, schema = 'eigos', readonly runtimeId = implementationDigest(),
     queryConnectionString?: string, readonly ownerIsolation = foundryEnv('ENFORCE_OWNER_RLS') === 'true',
     readonly sandboxEnabled = developmentSandboxEnabled(),
-    readonly readReplicaConsistency: ReadReplicaConsistency = defaultReadReplicaConsistency()) {
+    readonly readReplicaConsistency: ReadReplicaConsistency = defaultReadReplicaConsistency(),
+    ontologyRuntimeIds?: OntologyRuntimeIdsInput) {
     if (!/^(?:foundry|eigos)(?:_[a-z0-9]+)*$/.test(schema)) throw new Error('Invalid schema');
+    if (ontologyRuntimeIds) {
+      this.registerOntologyRuntimeIds(ontologyRuntimeIds);
+    }
     this.connectionString = connectionString;
     this.rawSchema = schema;
     this.schema = `"${schema}"`;
@@ -180,6 +202,62 @@ export class Database {
       this.queryPool.on('error',()=>{});
     }
     this.pool.on('error', error => process.stderr.write(`PostgreSQL connection error: ${error.name}\n`));
+  }
+  /** Snapshot of configured per-ontology runtimeIds (empty when only the host default `runtimeId` is used). */
+  get ontologyRuntimeIds(): ReadonlyMap<string, string> {
+    return new Map(this.ontologyRuntimeIdMap);
+  }
+  /** Resolves the active runtimeId for `ontologyId`, falling back to the host `runtimeId` when unconfigured. */
+  runtimeIdForOntology(ontologyId?: string): string {
+    if (!ontologyId) return this.runtimeId;
+    return this.ontologyRuntimeIdMap.get(ontologyId) ?? this.runtimeId;
+  }
+  /** Registers an explicit runtimeId for one co-hosted ontology. */
+  setOntologyRuntimeId(ontologyId: string, runtimeId: string): void {
+    const id = ontologyId.trim();
+    const rtid = runtimeId.trim();
+    if (!id) throw new Error('Ontology ID must be a non-empty string');
+    if (!rtid) throw new Error(`Runtime ID for ontology "${id}" must be a non-empty string`);
+    this.ontologyRuntimeIdMap.set(id, rtid);
+  }
+  /** Computes and registers the runtimeId for one co-hosted ontology from its implementation SHA-256 and engine core digest. */
+  setOntologyImplementationDigest(
+    ontologyId: string,
+    implementationSha256: string | null,
+    engineCoreDigest = implementationDigest(),
+  ): string {
+    const rtid = computeOntologyRuntimeId(engineCoreDigest, implementationSha256);
+    this.setOntologyRuntimeId(ontologyId, rtid);
+    return rtid;
+  }
+  /** Registers one or more per-ontology runtimeIds or implementation digests. */
+  registerOntologyRuntimeIds(input: OntologyRuntimeIdsInput, defaultEngineCoreDigest?: string): void {
+    if (input instanceof Map) {
+      for (const [ontologyId, rtid] of input.entries()) {
+        this.setOntologyRuntimeId(ontologyId, rtid);
+      }
+      return;
+    }
+    if (isOntologyRuntimeIdOptions(input)) {
+      if (input.implementationDigests) {
+        const core = input.engineCoreDigest ?? defaultEngineCoreDigest ?? implementationDigest();
+        for (const [ontologyId, rtid] of Object.entries(computeOntologyRuntimeIds(core, input.implementationDigests))) {
+          this.setOntologyRuntimeId(ontologyId, rtid);
+        }
+      }
+      if (input.ontologyRuntimeIds) {
+        const entries = input.ontologyRuntimeIds instanceof Map
+          ? [...input.ontologyRuntimeIds.entries()]
+          : Object.entries(input.ontologyRuntimeIds);
+        for (const [ontologyId, rtid] of entries) {
+          this.setOntologyRuntimeId(ontologyId, rtid);
+        }
+      }
+      return;
+    }
+    for (const [ontologyId, rtid] of Object.entries(input)) {
+      this.setOntologyRuntimeId(ontologyId, rtid);
+    }
   }
   /** Routes statements issued through a wrapped transaction handle onto the underlying connection's turn queue. */
   aliasConnection(wrapper: Sql, underlying: Sql): void {

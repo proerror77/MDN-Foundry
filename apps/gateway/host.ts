@@ -40,6 +40,7 @@ import { extractOntologyContracts } from '../../packages/runtime/network-federat
 import { InboundListeners } from '../../packages/runtime/inbound-listeners.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import { Database, type Sql } from '../../packages/runtime/database.js';
+import { resolveRuntimeId, type OntologyRuntimeIdsInput } from '../../packages/runtime/runtime-id.js';
 import { Metadata, type PublishedOntology } from '../../packages/runtime/metadata.js';
 import { Objects, querySchema } from '../../packages/runtime/objects.js';
 import { executeOntologySql, ontologySqlRequestSchema } from '../../packages/runtime/ontology-sql.js';
@@ -206,6 +207,8 @@ export interface HostAppOptions {
   licenseGate?: LicenseGate | false;
   /** Optional background eigos-kernel warm-up when EIGOS_KERNEL=route is active (default: true). */
   warmKernel?: boolean;
+  /** Optional per-ontology runtimeIds or implementation digests to register on `db` for co-hosted ontologies. */
+  ontologyRuntimeIds?: OntologyRuntimeIdsInput;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
@@ -237,6 +240,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   options?: HostAppOptions) {
   if (db.sandboxEnabled && !developmentSandboxEnabled({ ...config, NODE_ENV: process.env.NODE_ENV }))
     throw new Error('Gateway sandbox requires explicit loopback development configuration');
+  if (options?.ontologyRuntimeIds) {
+    db.registerOntologyRuntimeIds(options.ontologyRuntimeIds);
+  }
   const metricsHandler: express.RequestHandler | undefined = options?.metricsHandler
     ?? (config.EIGOS_METRICS_ENABLED === 'true'
       ? (() => {
@@ -309,7 +315,23 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   });
   app.get('/health', async (_req, res) => {
     const model = await metadata.active(); metadata.checkBindings(model, capabilities);
-    res.json({ status: 'ok', backend: 'postgres', sourceCommit: config.EIGOS_SOURCE_COMMIT, ontologyRelease: model.release, definitionDigest: model.digest, implementationDigest: db.runtimeId });
+    const primaryRuntimeId = resolveRuntimeId(db, model.document.id);
+    const configured = db.ontologyRuntimeIds;
+    const ontologyRuntimeIds = configured.size > 0
+      ? Object.fromEntries(
+          [...new Map<string, string>([[model.document.id, primaryRuntimeId], ...configured.entries()]).entries()]
+            .sort(([a], [b]) => a.localeCompare(b, 'en')),
+        )
+      : undefined;
+    res.json({
+      status: 'ok',
+      backend: 'postgres',
+      sourceCommit: config.EIGOS_SOURCE_COMMIT,
+      ontologyRelease: model.release,
+      definitionDigest: model.digest,
+      implementationDigest: primaryRuntimeId,
+      ...(ontologyRuntimeIds ? { ontologyRuntimeIds } : {}),
+    });
   });
   if (metricsHandler && !metricsRequireAuth) app.get(metricsPath, metricsHandler);
   business?.profile(app);
