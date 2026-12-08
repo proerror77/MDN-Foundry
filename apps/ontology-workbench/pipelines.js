@@ -1,9 +1,14 @@
 import { syncStateLabel, syncTime } from './sync-status.js';
 import { openFdeImportWizard, openNewConnectionModal } from './import-wizard.js';
+import { renderPipelineBuilder } from './pipeline-builder.js';
 import { renderStatusPill, renderSyncPill, renderTime } from './format.js';
 
-export async function renderPipelines(container, ctx) {
+export async function renderPipelines(container, ctx, viewState = {}) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, service, state } = ctx;
+  if (container._pbActiveInstance) {
+    container._pbActiveInstance.destroy();
+    container._pbActiveInstance = null;
+  }
 
   const safeList = async (op, args = {}) => {
     try {
@@ -218,6 +223,81 @@ export async function renderPipelines(container, ctx) {
   const sectionHeader = (title, count) =>
     element('div', { class: 'section-header' }, element('h2', {}, title, element('span', { class: 'badge' }, String(count))));
 
+  const activeMode = viewState.mode === 'builder' ? 'builder' : 'overview';
+  const switchToOverview = () => renderPipelines(container, ctx, { mode: 'overview' });
+  const switchToBuilder = (opts = {}) =>
+    renderPipelines(container, ctx, {
+      mode: 'builder',
+      pipelineId: opts.pipelineId ?? null,
+      createNew: Boolean(opts.createNew),
+    });
+
+  const modeSwitcher = element(
+    'div',
+    { class: 'pb-mode-bar', role: 'tablist', 'aria-label': '数据管道视图模式' },
+    element(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': String(activeMode === 'overview'),
+        class: `pb-mode-tab${activeMode === 'overview' ? ' active' : ''}`,
+        onclick: switchToOverview,
+      },
+      '管道总览',
+    ),
+    element(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': String(activeMode === 'builder'),
+        class: `pb-mode-tab${activeMode === 'builder' ? ' active' : ''}`,
+        onclick: () => switchToBuilder({ pipelineId: pipeRes.items[0]?.id ?? null, createNew: pipeRes.items.length === 0 }),
+      },
+      '可视化编排器 (Pipeline Builder)',
+    ),
+  );
+
+  if (activeMode === 'builder') {
+    const selectedPipe = viewState.createNew
+      ? null
+      : pipeRes.items.find((p) => p.id === viewState.pipelineId) ?? pipeRes.items[0] ?? null;
+    const builderMount = element('div', { class: 'pb-mount' });
+    container.replaceChildren(
+      ...[
+        heading(
+          'D1 数据连接、管道与隔离行',
+          `${scopeBanner} · 可视化管道编排器（Canvas DAG）`,
+          button('新建可视化管道', () => switchToBuilder({ createNew: true })),
+          button('新建数据连接', () =>
+            openNewConnectionModal(ctx, {
+              onCreated: () => switchToBuilder({ pipelineId: selectedPipe?.id ?? null, createNew: viewState.createNew }),
+            }),
+          ),
+          button('返回管道总览', switchToOverview),
+        ),
+        modeSwitcher,
+        unavailableBanner && element('p', { class: 'subtle' }, `提示：部分管道服务尚未启用或无权限（${unavailableBanner}）`),
+        builderMount,
+      ].filter(Boolean),
+    );
+    container._pbActiveInstance = await renderPipelineBuilder(builderMount, ctx, {
+      connections: connRes.items,
+      snapshots: snapRes.items,
+      pipelines: pipeRes.items,
+      builds: buildRes.items,
+      schedules: schedRes.items,
+      initialPipeline: selectedPipe,
+      createNew: Boolean(viewState.createNew),
+      onBackToOverview: switchToOverview,
+      onDataChanged: async (saved) => {
+        await switchToBuilder({ pipelineId: saved?.id ?? selectedPipe?.id ?? null, createNew: false });
+      },
+    });
+    return;
+  }
+
   container.replaceChildren(
     ...[
       heading(
@@ -235,6 +315,7 @@ export async function renderPipelines(container, ctx) {
             }),
           'primary',
         ),
+        button('新建可视化管道', () => switchToBuilder({ createNew: true })),
         button('新建数据连接', () =>
           openNewConnectionModal(ctx, {
             onCreated: () => renderPipelines(container, ctx),
@@ -243,6 +324,7 @@ export async function renderPipelines(container, ctx) {
         button('属性血缘追溯', openLineageModal),
         button('刷新', () => renderPipelines(container, ctx)),
       ),
+      modeSwitcher,
       element(
         'section',
         { class: 'overview-strip', 'aria-label': '数据管道总览' },
@@ -352,7 +434,8 @@ export async function renderPipelines(container, ctx) {
                   element(
                     'div',
                     { class: 'actions-row' },
-                    button('运行', () => openRunModal(p), 'primary'),
+                    button('可视化编辑', () => switchToBuilder({ pipelineId: p.id }), 'primary'),
+                    button('运行', () => openRunModal(p)),
                     button('排程', () => openScheduleModal(p)),
                     s &&
                       button(s.enabled ? '暂停' : '恢复', async () => {
