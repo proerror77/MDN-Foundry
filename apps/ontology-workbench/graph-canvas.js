@@ -20,9 +20,20 @@ const MIN_ZOOM = 0.22;
 const MAX_ZOOM = 2.8;
 const CARD_MIN_W = 152;
 const CARD_MAX_W = 244;
+const CARD_MAX_W_METRIC = 276;
 const CARD_H_FULL = 56;
+const CARD_H_METRIC = 76;
 const CARD_H_COMPACT = 42;
 const CARD_RADIUS = 8;
+
+const TONE_STYLES = {
+  neutral: { bg: '#f1f5f9', border: '#dde4ec', text: '#475569' },
+  accent: { bg: '#e6f3f0', border: '#9fd0c8', text: '#0f6258' },
+  info: { bg: '#e8f2fc', border: '#bad4f0', text: '#164b80' },
+  success: { bg: '#e7f6ee', border: '#b3dfca', text: '#145c38' },
+  warning: { bg: '#fef5e3', border: '#f0cf93', text: '#854a08' },
+  danger: { bg: '#fdecec', border: '#f0baba', text: '#992424' },
+};
 
 function hashString(text) {
   let h = 2166136261;
@@ -264,10 +275,15 @@ export function createGraphCanvas(container, options = {}) {
       ctx.font = `600 10px ${FONT_SANS}`;
       badgeW = ctx.measureText(node.badge).width + 14;
     }
+    let metricW = 0;
+    if (node.metric) {
+      ctx.font = `600 10.5px ${FONT_SANS}`;
+      metricW = ctx.measureText(node.metric).width + 18;
+    }
     ctx.restore();
-    const contentW = Math.max(labelW + (badgeW ? badgeW + 10 : 0), subW) + 28;
-    node.w = clamp(Math.ceil(contentW), CARD_MIN_W, CARD_MAX_W);
-    node.h = node.sublabel ? CARD_H_FULL : CARD_H_COMPACT;
+    const contentW = Math.max(labelW + (badgeW ? badgeW + 10 : 0), subW, metricW) + 28;
+    node.w = clamp(Math.ceil(contentW), CARD_MIN_W, node.metric ? CARD_MAX_W_METRIC : CARD_MAX_W);
+    node.h = node.metric ? CARD_H_METRIC : node.sublabel ? CARD_H_FULL : CARD_H_COMPACT;
     node.badgeW = badgeW;
   }
 
@@ -482,6 +498,111 @@ export function createGraphCanvas(container, options = {}) {
     return targets;
   }
 
+  function computeDagTargets() {
+    const targets = new Map();
+    const count = state.nodes.length;
+    if (!count) return targets;
+
+    // Assign column ranks: honor explicit numeric `node.layer`, otherwise compute longest-path topological rank
+    const rankById = new Map();
+    const incoming = new Map();
+    const outgoing = new Map();
+    for (const n of state.nodes) {
+      incoming.set(n.id, []);
+      outgoing.set(n.id, []);
+      if (Number.isFinite(n.layer)) rankById.set(n.id, Math.max(0, Math.round(n.layer)));
+    }
+    for (const e of state.edges) {
+      if (!e._valid || e.source === e.target) continue;
+      outgoing.get(e.source)?.push(e.target);
+      incoming.get(e.target)?.push(e.source);
+    }
+    if (rankById.size < count) {
+      const inDeg = new Map();
+      const q = [];
+      for (const n of state.nodes) {
+        const d = incoming.get(n.id).length;
+        inDeg.set(n.id, d);
+        if (d === 0) q.push(n.id);
+      }
+      while (q.length) {
+        const cur = q.shift();
+        const curRank = rankById.get(cur) ?? 0;
+        rankById.set(cur, curRank);
+        for (const nxt of outgoing.get(cur) ?? []) {
+          if (!Number.isFinite(state.nodeById.get(nxt)?.layer)) {
+            rankById.set(nxt, Math.max(rankById.get(nxt) ?? 0, curRank + 1));
+          }
+          const nextDeg = (inDeg.get(nxt) ?? 1) - 1;
+          inDeg.set(nxt, nextDeg);
+          if (nextDeg === 0) q.push(nxt);
+        }
+      }
+      for (const n of state.nodes) {
+        if (!rankById.has(n.id)) rankById.set(n.id, 0);
+      }
+    }
+
+    const columns = new Map();
+    for (const n of state.nodes) {
+      const col = rankById.get(n.id) ?? 0;
+      const arr = columns.get(col) ?? [];
+      arr.push(n);
+      columns.set(col, arr);
+    }
+
+    const colKeys = [...columns.keys()].sort((a, b) => a - b);
+    const colGap = 56;
+    const rowGap = 28;
+    const maxColsPerTier = 4;
+    const tierGap = 72;
+
+    // Group columns into left-to-right tiers (max 4 columns per tier) so longer pipelines stay large & readable
+    const tiers = [];
+    for (let i = 0; i < colKeys.length; i += maxColsPerTier) {
+      tiers.push(colKeys.slice(i, i + maxColsPerTier));
+    }
+
+    const tierMeta = tiers.map((tierCols) => {
+      const widths = tierCols.map((k) => Math.max(...columns.get(k).map((n) => n.w)));
+      const heights = tierCols.map((k) => {
+        const grp = columns.get(k);
+        return grp.reduce((s, n) => s + n.h, 0) + Math.max(0, grp.length - 1) * rowGap;
+      });
+      const totalW = widths.reduce((s, w) => s + w, 0) + Math.max(0, tierCols.length - 1) * colGap;
+      const totalH = Math.max(76, ...heights);
+      return { tierCols, widths, totalW, totalH };
+    });
+
+    const maxTierW = Math.max(...tierMeta.map((t) => t.totalW));
+    const allTiersH = tierMeta.reduce((s, t) => s + t.totalH, 0) + Math.max(0, tierMeta.length - 1) * tierGap;
+
+    let cursorY = -allTiersH / 2;
+    for (const tier of tierMeta) {
+      const tierCenterY = cursorY + tier.totalH / 2;
+      // Align tiers cleanly to the same left edge so flow reads naturally like a book (left-to-right, top-to-bottom)
+      let cursorX = -maxTierW / 2;
+      tier.tierCols.forEach((k, cIdx) => {
+        const group = columns.get(k).sort((a, b) => {
+          const oA = Number.isFinite(a.order) ? a.order : 0;
+          const oB = Number.isFinite(b.order) ? b.order : 0;
+          return oA - oB || String(a.id).localeCompare(String(b.id));
+        });
+        const colW = tier.widths[cIdx];
+        const cx = cursorX + colW / 2;
+        const colH = group.reduce((s, n) => s + n.h, 0) + Math.max(0, group.length - 1) * rowGap;
+        let itemY = tierCenterY - colH / 2;
+        for (const n of group) {
+          targets.set(n.id, { x: cx, y: itemY + n.h / 2 });
+          itemY += n.h + rowGap;
+        }
+        cursorX += colW + colGap;
+      });
+      cursorY += tier.totalH + tierGap;
+    }
+    return targets;
+  }
+
   // --- Damped Force-Directed physics tick ---
   function stepForcePhysics() {
     const nodes = state.nodes;
@@ -672,13 +793,17 @@ export function createGraphCanvas(container, options = {}) {
   function stepSpotlightAlphas(focus) {
     let changing = false;
     const rate = state.reducedMotion ? 1 : 0.24;
+    // In DAG mode without search filter, keep entire pipeline flow crisp & legible instead of washing out non-neighbors
+    const dagSoftDim = state.layout === 'dag' && focus?.kind !== 'search';
+    const dimNodeAlpha = dagSoftDim ? 0.92 : 0.18;
+    const dimEdgeAlpha = dagSoftDim ? 0.72 : 0.14;
     for (const n of state.nodes) {
       let target = 1;
       if (focus) {
         if (focus.kind === 'node') {
-          target = n.id === focus.nodeId || focus.neighbors.has(n.id) ? 1 : 0.18;
+          target = n.id === focus.nodeId || focus.neighbors.has(n.id) ? 1 : dimNodeAlpha;
         } else if (focus.kind === 'edge') {
-          target = focus.endpoints.has(n.id) ? 1 : 0.18;
+          target = focus.endpoints.has(n.id) ? 1 : dimNodeAlpha;
         } else if (focus.kind === 'search') {
           target = focus.matches.has(n.id) ? 1 : 0.22;
         }
@@ -697,9 +822,9 @@ export function createGraphCanvas(container, options = {}) {
       let target = 1;
       if (focus) {
         if (focus.kind === 'node') {
-          target = e.source === focus.nodeId || e.target === focus.nodeId ? 1 : 0.14;
+          target = e.source === focus.nodeId || e.target === focus.nodeId ? 1 : dimEdgeAlpha;
         } else if (focus.kind === 'edge') {
-          target = e.id === focus.edgeId ? 1 : 0.14;
+          target = e.id === focus.edgeId ? 1 : dimEdgeAlpha;
         } else if (focus.kind === 'search') {
           target = focus.matches.has(e.source) || focus.matches.has(e.target) ? 0.9 : 0.16;
         }
@@ -749,6 +874,60 @@ export function createGraphCanvas(container, options = {}) {
       const dx = tgt.x - src.x;
       const dy = tgt.y - src.y;
       const dist = Math.max(1, Math.hypot(dx, dy));
+
+      // In left-to-right DAG mode, anchor forward edges cleanly from source right-port to target left-port,
+      // and route tier-wrap edges cleanly through the horizontal gutter between tiers
+      if (state.layout === 'dag') {
+        if (dx > (src.w + tgt.w) * 0.25) {
+          const pairCount = e._pairCount || 1;
+          const pairIdx = e._pairIndex || 0;
+          const offsetSlot = pairIdx - (pairCount - 1) / 2;
+          const portShift = offsetSlot * 14;
+          const p0 = { x: src.x + src.w / 2 + 2, y: src.y + portShift };
+          const p2 = { x: tgt.x - tgt.w / 2 - 4, y: tgt.y + portShift };
+          const bend = Math.abs(p2.y - p0.y) > 8 ? (p2.y > p0.y ? 22 : -22) : offsetSlot * 38;
+          const c = {
+            x: (p0.x + p2.x) / 2,
+            y: (p0.y + p2.y) / 2 + bend * (Math.abs(p2.y - p0.y) > 8 ? 0.45 : 1),
+          };
+          const mid = quadPoint(p0, c, p2, 0.5);
+          const tan = quadTangent(p0, c, p2, 0.96);
+          geoms.push({
+            edge: e,
+            isSelf: false,
+            p0,
+            c,
+            p2,
+            mid,
+            arrowAngle: Math.atan2(tan.y, tan.x),
+            pill: null,
+          });
+          continue;
+        }
+        if (dy > 55 && dx <= 0) {
+          const p0 = { x: src.x, y: src.y + src.h / 2 + 2 };
+          const p2 = { x: tgt.x, y: tgt.y - tgt.h / 2 - 4 };
+          const gutterY = (p0.y + p2.y) / 2;
+          const waypoints = [
+            p0,
+            { x: p0.x, y: gutterY },
+            { x: p2.x, y: gutterY },
+            p2,
+          ];
+          geoms.push({
+            edge: e,
+            isSelf: false,
+            waypoints,
+            p0,
+            c: { x: (p0.x + p2.x) / 2, y: gutterY },
+            p2,
+            mid: { x: (p0.x + p2.x) / 2, y: gutterY },
+            arrowAngle: Math.PI / 2,
+            pill: null,
+          });
+          continue;
+        }
+      }
 
       // Canonical normal vector so A->B and B->A fan out on OPPOSITE sides
       const canonDx = e._canonical * dx;
@@ -835,14 +1014,29 @@ export function createGraphCanvas(container, options = {}) {
     ctx.save();
     ctx.globalAlpha = opacity;
 
-    // Curve stroke
+    // Curve or orthogonal gutter stroke
     ctx.beginPath();
-    ctx.moveTo(geom.p0.x, geom.p0.y);
-    ctx.quadraticCurveTo(geom.c.x, geom.c.y, geom.p2.x, geom.p2.y);
-    ctx.strokeStyle = isSelected || isHovered ? '#0f6258' : isIncident ? '#187569' : '#94a3b8';
-    ctx.lineWidth = (isSelected || isHovered ? 2.4 : isIncident ? 1.9 : 1.35) / Math.max(0.7, Math.min(1.2, zoom));
+    if (geom.waypoints && geom.waypoints.length >= 4) {
+      const [w0, w1, w2, w3] = geom.waypoints;
+      const r = 10;
+      const dirX = w2.x >= w1.x ? 1 : -1;
+      ctx.moveTo(w0.x, w0.y);
+      ctx.lineTo(w1.x, w1.y - r);
+      ctx.quadraticCurveTo(w1.x, w1.y, w1.x + dirX * r, w1.y);
+      ctx.lineTo(w2.x - dirX * r, w2.y);
+      ctx.quadraticCurveTo(w2.x, w2.y, w2.x, w2.y + r);
+      ctx.lineTo(w3.x, w3.y);
+    } else {
+      ctx.moveTo(geom.p0.x, geom.p0.y);
+      ctx.quadraticCurveTo(geom.c.x, geom.c.y, geom.p2.x, geom.p2.y);
+    }
+    const baseStroke = e.accent || '#94a3b8';
+    ctx.strokeStyle = isSelected || isHovered ? '#0f6258' : isIncident ? (e.accent || '#187569') : baseStroke;
+    ctx.lineWidth = (isSelected || isHovered ? 2.4 : isIncident ? 2.0 : e.accent ? 1.65 : 1.35) / Math.max(0.7, Math.min(1.2, zoom));
+    if (e.dashed) ctx.setLineDash([6, 4]);
     ctx.lineCap = 'round';
     ctx.stroke();
+    if (e.dashed) ctx.setLineDash([]);
 
     // Directional arrowhead
     if (e.directed !== false) {
@@ -860,7 +1054,7 @@ export function createGraphCanvas(container, options = {}) {
         geom.p2.y - headLen * Math.sin(ang) + headHalfW * Math.cos(ang),
       );
       ctx.closePath();
-      ctx.fillStyle = isSelected || isHovered ? '#0f6258' : isIncident ? '#187569' : '#64748b';
+      ctx.fillStyle = isSelected || isHovered ? '#0f6258' : isIncident ? (e.accent || '#187569') : (e.accent || '#64748b');
       ctx.fill();
     }
 
@@ -968,8 +1162,9 @@ export function createGraphCanvas(container, options = {}) {
     }
 
     // Zoom-adaptive LOD typography
-    const showBadge = Boolean(n.badge) && zoom >= 0.52;
-    const showSub = Boolean(n.sublabel) && zoom >= 0.56;
+    const showBadge = Boolean(n.badge) && zoom >= 0.42;
+    const showSub = Boolean(n.sublabel) && zoom >= 0.44;
+    const showMetric = Boolean(n.metric) && zoom >= 0.42;
     const innerLeft = x + 13;
     const innerRight = x + n.w - 11;
 
@@ -977,18 +1172,19 @@ export function createGraphCanvas(container, options = {}) {
     let badgeReserved = 0;
     if (showBadge) {
       ctx.font = `600 10px ${FONT_SANS}`;
-      const badgeText = truncateText(ctx, n.badge, 72);
+      const badgeText = truncateText(ctx, n.badge, 84);
       const bw = ctx.measureText(badgeText).width + 12;
       const bh = 18;
       const bx = innerRight - bw;
-      const by = showSub ? y + 9 : y + (n.h - bh) / 2;
+      const by = showSub || showMetric ? y + 9 : y + (n.h - bh) / 2;
+      const badgeStyle = TONE_STYLES[n.badgeTone] || (isSelected ? TONE_STYLES.accent : TONE_STYLES.neutral);
       roundedRectPath(ctx, bx, by, bw, bh, 9);
-      ctx.fillStyle = isSelected ? '#e6f3f0' : '#f1f5f9';
+      ctx.fillStyle = badgeStyle.bg;
       ctx.fill();
-      ctx.strokeStyle = isSelected ? '#9fd0c8' : '#dde4ec';
+      ctx.strokeStyle = badgeStyle.border;
       ctx.lineWidth = 0.85;
       ctx.stroke();
-      ctx.fillStyle = isSelected ? '#0f6258' : '#475569';
+      ctx.fillStyle = badgeStyle.text;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(badgeText, bx + bw / 2, by + bh / 2 + 0.5);
@@ -1002,7 +1198,7 @@ export function createGraphCanvas(container, options = {}) {
     ctx.fillStyle = n.status === 'deprecated' ? '#64748b' : '#0f172a';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const primaryY = showSub ? y + 19 : y + n.h / 2 + 0.5;
+    const primaryY = showSub || showMetric ? y + 19 : y + n.h / 2 + 0.5;
     ctx.fillText(truncateText(ctx, n.label || n.id, maxLabelW), innerLeft, primaryY);
 
     // Secondary muted monospace API name / subtitle
@@ -1010,7 +1206,26 @@ export function createGraphCanvas(container, options = {}) {
       ctx.font = `500 10.5px ${FONT_MONO}`;
       ctx.fillStyle = '#64748b';
       const maxSubW = Math.max(24, innerRight - innerLeft);
-      ctx.fillText(truncateText(ctx, n.sublabel, maxSubW), innerLeft, y + 39);
+      ctx.fillText(truncateText(ctx, n.sublabel, maxSubW), innerLeft, y + 38);
+    }
+
+    // Optional live telemetry / row-count metric strip at card bottom (used by Pipeline Builder DAG)
+    if (showMetric) {
+      const mStyle = TONE_STYLES[n.metricTone] || TONE_STYLES.accent;
+      const my = y + n.h - 23;
+      const mh = 17;
+      const mw = Math.max(40, innerRight - innerLeft);
+      roundedRectPath(ctx, innerLeft, my, mw, mh, 5);
+      ctx.fillStyle = mStyle.bg;
+      ctx.fill();
+      ctx.strokeStyle = mStyle.border;
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+      ctx.font = `600 10px ${FONT_SANS}`;
+      ctx.fillStyle = mStyle.text;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(truncateText(ctx, n.metric, mw - 12), innerLeft + 6, my + mh / 2 + 0.5);
     }
 
     // Experimental / deprecated small dot next to accent
@@ -1389,8 +1604,8 @@ export function createGraphCanvas(container, options = {}) {
   function fitToView(animate = true) {
     const b = computeBounds(true);
     if (!b) return;
-    const padX = 76;
-    const padY = 68;
+    const padX = state.layout === 'dag' ? 36 : 76;
+    const padY = state.layout === 'dag' ? 32 : 68;
     const bw = Math.max(160, b.maxX - b.minX);
     const bh = Math.max(120, b.maxY - b.minY);
     const availW = Math.max(160, state.width - padX * 2);
@@ -1439,9 +1654,9 @@ export function createGraphCanvas(container, options = {}) {
       } else {
         state.layoutTargets = targets;
       }
-    } else if (state.layout === 'hierarchical') {
+    } else if (state.layout === 'hierarchical' || state.layout === 'dag') {
       state.alpha = 0;
-      const targets = computeHierarchicalTargets();
+      const targets = state.layout === 'dag' ? computeDagTargets() : computeHierarchicalTargets();
       if (!preservePositions) {
         for (const n of state.nodes) {
           const t = targets.get(n.id);
@@ -1462,7 +1677,7 @@ export function createGraphCanvas(container, options = {}) {
     viewport.dataset.edgeCount = String(state.edges.length);
     viewport.dataset.layout = state.layout;
     srSummary.textContent = `图谱包含 ${state.nodes.length} 个节点和 ${state.edges.length} 条关系，当前布局为 ${
-      state.layout === 'force' ? '力导向' : state.layout === 'radial' ? '环形' : '分层'
+      state.layout === 'force' ? '力导向' : state.layout === 'radial' ? '环形' : state.layout === 'dag' ? '左至右分层' : '分层'
     }。`;
   }
 
@@ -1517,7 +1732,7 @@ export function createGraphCanvas(container, options = {}) {
     },
 
     setLayout(mode) {
-      if (!['force', 'radial', 'hierarchical'].includes(mode)) return;
+      if (!['force', 'radial', 'hierarchical', 'dag'].includes(mode)) return;
       state.layout = mode;
       applyCurrentLayout(true);
       fitToView(true);

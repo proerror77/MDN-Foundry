@@ -11,6 +11,14 @@ import { implementationDigest } from '../../packages/runtime/implementation.js';
 const scopes = 'openid ontology:read ontology:write tasks:read tasks:write';
 const deviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
 
+export const WORKBENCH_MODULES = [
+  'core.js',
+  'app.js',
+  'graph-canvas.js',
+  'pipelines.js',
+  'pipeline-builder.js',
+] as const;
+
 type WorkbenchOptions = {
   brand?: string;
   pages?: ReadonlyArray<{ id: string; label: string }>;
