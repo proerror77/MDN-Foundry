@@ -147,12 +147,12 @@ class SqlSecurityCompiler {
     const objectScope = this.model.objects.get(type)?.scope;
     if (!objectScope) return;
     if (objectScope === 'owner') {
-      const filtered = this.baseScopes.filter(s => !s.startsWith(ORG_SCOPE_PREFIX) && !isSharedScopeOwner(s));
-      this.typeScopes[type] = filtered.length ? filtered : [this.access.actorOwner];
+      const filtered = this.baseScopes.filter(s => !isSharedScopeOwner(s));
+      this.typeScopes[type] = filtered;
     } else if (objectScope === 'organization') {
       this.typeScopes[type] = this.baseScopes.filter(s => s.startsWith(ORG_SCOPE_PREFIX));
     } else if (objectScope === 'shared') {
-      this.typeScopes[type] = [SHARED_PUBLIC_SCOPE];
+      this.typeScopes[type] = this.baseScopes.filter(s => s === SHARED_PUBLIC_SCOPE);
     }
   }
 

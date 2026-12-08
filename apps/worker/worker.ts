@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { TaskResult,PermissionDenied } from '../../packages/runtime/access.js';
 import { Conflict } from '../../packages/core/identity.js';
+import { foundryEnv } from '../../packages/core/env-compat.js';
 import { withOperationTiming } from '../../packages/core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../../packages/core/database-profile.js';
 import { Clarification } from '../../packages/runtime/agent.js';
@@ -11,6 +12,11 @@ import { ProviderBudgetExceeded } from '../../packages/runtime/provider-budgets.
 import { PermanentDeliveryError, RetryableDeliveryError } from '../../packages/runtime/agents-session-bridge.js';
 
 type TaskLane = 'scheduled' | 'interactive';
+type WorkerLane = TaskLane | 'pipeline-sync';
+
+function workerBackoffMs(consecutiveErrors: number): number {
+  return Math.min(30_000, 250 * (2 ** Math.min(Math.max(0, consecutiveErrors - 1), 7)));
+}
 
 export class Worker {
   private readonly controller = new AbortController();
@@ -22,15 +28,28 @@ export class Worker {
     private readonly agent: { run(task: Task, signal: AbortSignal): Promise<unknown> },
     private readonly schedules?: { promoteOne(): Promise<boolean> },
     private readonly scheduledRunner?: { run(task: Task, signal: AbortSignal): Promise<unknown> },
-    deadLetterReapIntervalMs = Math.max(100, Number(process.env.EIGOS_TASK_REAP_INTERVAL_MS ?? 5000) || 5000),
+    deadLetterReapIntervalMs = Math.max(100, Number(foundryEnv('TASK_REAP_INTERVAL_MS') ?? 5000) || 5000),
     private readonly pipelineSync?: { tickOne(): Promise<unknown> },
   ) {
     this.deadLetterReapIntervalMs = deadLetterReapIntervalMs;
   }
-  async runOne(lane?: TaskLane): Promise<boolean> {
+  async runOne(lane?: WorkerLane): Promise<boolean> {
+    if (lane === 'pipeline-sync') {
+      return this.runPipelineSyncOne();
+    }
+    if (await this.runTaskOne(lane)) return true;
+    if (lane !== 'interactive' && this.pipelineSync) {
+      return this.runPipelineSyncOne();
+    }
+    return false;
+  }
+  private async runPipelineSyncOne(): Promise<boolean> {
+    if (!this.pipelineSync) return false;
+    return Boolean(await this.pipelineSync.tickOne());
+  }
+  private async runTaskOne(lane?: TaskLane): Promise<boolean> {
     if (lane !== 'interactive') {
       await this.schedules?.promoteOne();
-      if (this.pipelineSync && (await this.pipelineSync.tickOne())) return true;
     }
     const task = await this.tasks.claim(lane);
     if (!task) return false;
@@ -131,8 +150,8 @@ export class Worker {
     const releaseReaper = this.tasks.registerBackgroundReaper();
     try {
       await connectListener();
-      // Each Worker runs EIGOS_WORKER_SLOTS tasks at once, 4 by default (runtime budget 06.1).
-      const slots = Math.max(1, Number(process.env.EIGOS_WORKER_SLOTS ?? 4) || 4);
+      // Each Worker runs FOUNDRY_WORKER_SLOTS (or legacy EIGOS_WORKER_SLOTS) tasks at once, 4 by default (runtime budget 06.1).
+      const slots = Math.max(1, Number(foundryEnv('WORKER_SLOTS') ?? 4) || 4);
       if (this.schedules && this.scheduledRunner) {
         // Provider-backed scheduled Actions have a slot even when every interactive slot is busy.
         consumers.push(
@@ -141,6 +160,10 @@ export class Worker {
         );
       } else {
         consumers.push(...Array.from({ length: slots }, () => this.consume(undefined, ensureListener)));
+      }
+      if (this.pipelineSync) {
+        // Pipeline syncs run on their own dedicated loop so slow data syncs never starve scheduled_actions or interactive tasks.
+        consumers.push(this.consumePipelineSync(ensureListener));
       }
       consumers.push(this.reapDeadLettersLoop(ensureListener));
       await Promise.all(consumers);
@@ -177,18 +200,65 @@ export class Worker {
       });
     }
   }
+  private waitOrWake(delayMs: number): Promise<void> {
+    if (this.controller.signal.aborted) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      const wake = () => { clearTimeout(timer); this.waiters.delete(wake); resolve(); };
+      const timer = setTimeout(wake, delayMs);
+      timer.unref();
+      this.waiters.add(wake);
+    });
+  }
   private async consume(lane?: TaskLane, ensureListener?: () => void) {
+    let consecutiveErrors = 0;
     while (!this.controller.signal.aborted) {
       ensureListener?.();
       const seen = this.notifications;
-      if (await this.runOne(lane)) continue;
-      const delay = lane === 'scheduled' ? 1000 : await this.tasks.nextInboxDelay();
-      if (seen !== this.notifications || this.controller.signal.aborted) continue;
-      await new Promise<void>(resolve => {
-        const wake = () => { clearTimeout(timer); this.waiters.delete(wake); resolve(); };
-        const timer = setTimeout(wake, delay);
-        this.waiters.add(wake);
-      });
+      try {
+        if (await this.runTaskOne(lane)) {
+          consecutiveErrors = 0;
+          continue;
+        }
+        consecutiveErrors = 0;
+        const delayMs = lane === 'scheduled' ? 1000 : await this.tasks.nextInboxDelay();
+        if (seen !== this.notifications || this.controller.signal.aborted) continue;
+        await this.waitOrWake(delayMs);
+      } catch (error) {
+        if (this.controller.signal.aborted) break;
+        consecutiveErrors++;
+        const backoffMs = workerBackoffMs(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'worker_consume_error',
+          lane: lane ?? 'default',
+          consecutiveErrors,
+          backoffMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown worker error',
+        }));
+        await this.waitOrWake(backoffMs);
+      }
+    }
+  }
+  private async consumePipelineSync(ensureListener?: () => void) {
+    let consecutiveErrors = 0;
+    while (!this.controller.signal.aborted) {
+      ensureListener?.();
+      try {
+        const ran = await this.runPipelineSyncOne();
+        consecutiveErrors = 0;
+        if (ran) continue;
+        await this.waitOrWake(1000);
+      } catch (error) {
+        if (this.controller.signal.aborted) break;
+        consecutiveErrors++;
+        const backoffMs = workerBackoffMs(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'worker_pipeline_sync_error',
+          consecutiveErrors,
+          backoffMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown pipeline sync error',
+        }));
+        await this.waitOrWake(backoffMs);
+      }
     }
   }
   private wake() {

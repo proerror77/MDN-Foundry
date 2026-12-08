@@ -4,6 +4,7 @@ import type { RequiredComponentBinding } from './candidate-bundles.js';
 import { versionProblem } from '../ontology/function-versions.js';
 import { actionParametersCompatible } from '../ontology/action-compatibility.js';
 import { schemaSubset } from '../ontology/schema-compatibility.js';
+import { foundryEnv } from '../core/env-compat.js';
 import {
   copyEditState,
   resolveObjectState,
@@ -105,7 +106,7 @@ interface CatalogRlsState {
 }
 
 async function inspectCatalogRls(db: Database, client: Sql, catalogRole?: string): Promise<CatalogRlsState> {
-  const role = catalogRole ?? process.env.EIGOS_CATALOG_ROLE;
+  const role = catalogRole ?? foundryEnv('CATALOG_ROLE');
   if (role && /^[A-Za-z_][A-Za-z0-9_]*$/.test(role) && client !== db.pool && client !== db.queryPool) {
     const member = (
       await db.query<{ allowed: boolean }>(`SELECT pg_has_role(current_user, $1, 'MEMBER') AS allowed`, [role], client)
@@ -538,7 +539,7 @@ export class Metadata {
           if (role !== initial.role) await setRole(initial.role);
           const result = await operation();
           // Metadata may have assumed EIGOS_CATALOG_ROLE even on a shared pool.
-          if (role !== initial.role || process.env.EIGOS_CATALOG_ROLE) await setRole(role);
+          if (role !== initial.role || foundryEnv('CATALOG_ROLE')) await setRole(role);
           return result;
         });
       });

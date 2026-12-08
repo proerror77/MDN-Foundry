@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import { bindProviderMetrics, metrics, startSpan, type MetricsRegistry, type ProviderMetrics } from '../core/metrics.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import type { Database, Sql } from './database.js';
@@ -21,12 +22,12 @@ const providerQuotasSchema = z.record(z.string().min(1).max(80),
   z.strictObject({ period: z.enum(['day', 'month']), calls: z.number().int().min(1).max(2147483647) }));
 type ProviderQuotas = z.output<typeof providerQuotasSchema>;
 
-/** The rates of EIGOS_PROVIDER_RATES, a JSON object by source name; providers not named are not limited. */
-export function configuredProviderRates(text = process.env.EIGOS_PROVIDER_RATES): ProviderRates {
+/** The rates of FOUNDRY_PROVIDER_RATES (or legacy EIGOS_PROVIDER_RATES), a JSON object by source name; providers not named are not limited. */
+export function configuredProviderRates(text = foundryEnv('PROVIDER_RATES')): ProviderRates {
   return text ? providerRatesSchema.parse(JSON.parse(text)) : {};
 }
 
-function configuredProviderQuotas(text = process.env.EIGOS_PROVIDER_QUOTAS): ProviderQuotas {
+function configuredProviderQuotas(text = foundryEnv('PROVIDER_QUOTAS')): ProviderQuotas {
   return text ? providerQuotasSchema.parse(JSON.parse(text)) : {};
 }
 
@@ -132,7 +133,7 @@ export function withActionWriteBudget<T>(ontology: string, action: string, run: 
 /** Source reads and external Action writes use independent buckets. */
 export class ActionWriteBudgets {
   private readonly rates: z.output<typeof actionWriteRatesSchema>;
-  constructor(private readonly db: Database, text = process.env.EIGOS_ACTION_WRITE_RATES) {
+  constructor(private readonly db: Database, text = foundryEnv('ACTION_WRITE_RATES')) {
     this.rates = text ? actionWriteRatesSchema.parse(JSON.parse(text)) : {};
   }
 
@@ -198,8 +199,8 @@ export type ProviderResilienceRule = z.output<typeof providerResilienceRuleSchem
 export type ProviderResilienceConfig = z.output<typeof providerResilienceSchema>;
 export type ProviderResilienceInput = z.input<typeof providerResilienceSchema>;
 
-/** Parses EIGOS_PROVIDER_RESILIENCE JSON; unconfigured providers keep default unlimited behavior. */
-export function configuredProviderResilience(text = process.env.EIGOS_PROVIDER_RESILIENCE): ProviderResilienceConfig {
+/** Parses FOUNDRY_PROVIDER_RESILIENCE (or legacy EIGOS_PROVIDER_RESILIENCE) JSON; unconfigured providers keep default unlimited behavior. */
+export function configuredProviderResilience(text = foundryEnv('PROVIDER_RESILIENCE')): ProviderResilienceConfig {
   return text ? providerResilienceSchema.parse(JSON.parse(text)) : {};
 }
 

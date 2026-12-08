@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound } from '../core/identity.js';
 import { Access, resource } from './access.js';
+import { SHARED_PUBLIC_SCOPE } from './organizations.js';
 import {
   DataConnections,
   InputSnapshots,
@@ -294,123 +295,130 @@ export class PipelineSyncScheduler {
 
     const observedAt = now.toISOString();
     try {
-      const model = await metadata.active(claimed.ontology);
-      const baseAccess = await Access.load(this.db, {
-        owner: claimed.createdBy,
-        scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
-      });
-      const access = claimed.owner.startsWith('org:')
-        ? baseAccess.forOrganization(claimed.owner.slice(4))
-        : baseAccess;
-      if (access.principal.owner !== claimed.owner) {
-        throw new Conflict('Schedule actor scope does not match target owner');
-      }
-
-      const pipeline = await this.pipelines.get(access, model, claimed.pipelineId);
-      const inputSnapshots: Record<string, string> = {};
-      const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
-      for (const inputDef of pipeline.definition.inputs) {
-        const conn = await this.connections.get(access, model, inputDef.connectionName);
-        const watermarkFrom =
-          claimed.mode === 'incremental' && conn.syncMode === 'incremental'
-            ? claimed.checkpoints[conn.name]
-            : undefined;
-        const snap = await this.snapshots.capture(access, model, {
-          connectionName: conn.name,
-          observedAt,
-          ...(watermarkFrom ? { watermarkFrom } : {}),
+      return await this.db.withOwner(claimed.createdBy, async () => {
+        const model = await metadata.active(claimed.ontology);
+        const baseAccess = await Access.load(this.db, {
+          owner: claimed.createdBy,
+          scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
         });
-        inputSnapshots[inputDef.alias] = snap.id;
-        if (snap.watermarkTo) {
-          nextCheckpoints[conn.name] = snap.watermarkTo;
+        const access = claimed.owner.startsWith('org:')
+          ? baseAccess.forOrganization(claimed.owner.slice(4))
+          : claimed.owner === SHARED_PUBLIC_SCOPE
+            ? baseAccess.forSharedCatalog()
+            : baseAccess;
+        if (access.principal.owner !== claimed.owner) {
+          throw new Conflict('Schedule actor scope does not match target owner');
         }
-      }
 
-      if (claimed.skipUnchanged && claimed.lastBuildId
-        && await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, Object.values(inputSnapshots))) {
-        const skippedRes = await this.db.query(
+        const pipeline = await this.pipelines.get(access, model, claimed.pipelineId);
+        const inputSnapshots: Record<string, string> = {};
+        const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
+        for (const inputDef of pipeline.definition.inputs) {
+          const conn = await this.connections.get(access, model, inputDef.connectionName);
+          const watermarkFrom =
+            claimed.mode === 'incremental' && conn.syncMode === 'incremental'
+              ? claimed.checkpoints[conn.name]
+              : undefined;
+          const snap = await this.snapshots.capture(access, model, {
+            connectionName: conn.name,
+            observedAt,
+            ...(watermarkFrom ? { watermarkFrom } : {}),
+          });
+          inputSnapshots[inputDef.alias] = snap.id;
+          if (snap.watermarkTo) {
+            nextCheckpoints[conn.name] = snap.watermarkTo;
+          }
+        }
+
+        if (claimed.skipUnchanged && claimed.lastBuildId
+          && await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, Object.values(inputSnapshots))) {
+          const skippedRes = await this.db.query(
+            `UPDATE ${s}.pipeline_sync_schedules
+             SET last_run_at=$3,
+                 last_error=NULL,
+                 consecutive_failures=0,
+                 checkpoints=$4,
+                 next_run_at=$5,
+                 claim_token=NULL,
+                 lease_until=NULL,
+                 updated_at=now()
+             WHERE id=$1 AND claim_token=$2`,
+            [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000)],
+          );
+          const fenced = skippedRes.rowCount !== 1;
+          return {
+            scheduleId: claimed.id,
+            pipelineId: claimed.pipelineId,
+            owner: claimed.owner,
+            ontology: claimed.ontology,
+            ok: !fenced,
+            skipped: true,
+            ...(fenced ? { fenced, error: 'Schedule lease was superseded before completion' } : {}),
+          };
+        }
+
+        const build = await this.pipelines.run(access, model, {
+          pipelineId: pipeline.id,
+          inputSnapshots,
+          mode: claimed.mode,
+          observedAt,
+        });
+
+        const succeeded = build.state === 'succeeded';
+        const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
+        const nextRunAt = new Date(now.getTime() + claimed.intervalSeconds * 1000);
+        const updateRes = await this.db.query(
           `UPDATE ${s}.pipeline_sync_schedules
            SET last_run_at=$3,
-               last_error=NULL,
-               consecutive_failures=0,
-               checkpoints=$4,
-               next_run_at=$5,
+               last_build_id=$4,
+               last_error=$5,
+               consecutive_failures=$6,
+               checkpoints=$7,
+               next_run_at=$8,
                claim_token=NULL,
                lease_until=NULL,
                updated_at=now()
            WHERE id=$1 AND claim_token=$2`,
-          [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000)],
+          [
+            claimed.id,
+            claimToken,
+            now,
+            build.id,
+            succeeded ? null : `Pipeline build ended in state "${build.state}"`,
+            succeeded ? 0 : claimed.consecutiveFailures + 1,
+            JSON.stringify(updatedCheckpoints),
+            nextRunAt,
+          ],
         );
-        const fenced = skippedRes.rowCount !== 1;
+        if (updateRes.rowCount !== 1) {
+          return {
+            scheduleId: claimed.id,
+            pipelineId: claimed.pipelineId,
+            owner: claimed.owner,
+            ontology: claimed.ontology,
+            ok: false,
+            fenced: true,
+            build,
+            error: 'Schedule lease was superseded before completion',
+          };
+        }
         return {
           scheduleId: claimed.id,
           pipelineId: claimed.pipelineId,
           owner: claimed.owner,
           ontology: claimed.ontology,
-          ok: !fenced,
-          skipped: true,
-          ...(fenced ? { fenced, error: 'Schedule lease was superseded before completion' } : {}),
-        };
-      }
-
-      const build = await this.pipelines.run(access, model, {
-        pipelineId: pipeline.id,
-        inputSnapshots,
-        mode: claimed.mode,
-        observedAt,
-      });
-
-      const succeeded = build.state === 'succeeded';
-      const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
-      const nextRunAt = new Date(now.getTime() + claimed.intervalSeconds * 1000);
-      const updateRes = await this.db.query(
-        `UPDATE ${s}.pipeline_sync_schedules
-         SET last_run_at=$3,
-             last_build_id=$4,
-             last_error=$5,
-             consecutive_failures=$6,
-             checkpoints=$7,
-             next_run_at=$8,
-             claim_token=NULL,
-             lease_until=NULL,
-             updated_at=now()
-         WHERE id=$1 AND claim_token=$2`,
-        [
-          claimed.id,
-          claimToken,
-          now,
-          build.id,
-          succeeded ? null : `Pipeline build ended in state "${build.state}"`,
-          succeeded ? 0 : claimed.consecutiveFailures + 1,
-          JSON.stringify(updatedCheckpoints),
-          nextRunAt,
-        ],
-      );
-      if (updateRes.rowCount !== 1) {
-        return {
-          scheduleId: claimed.id,
-          pipelineId: claimed.pipelineId,
-          owner: claimed.owner,
-          ontology: claimed.ontology,
-          ok: false,
-          fenced: true,
+          ok: succeeded,
           build,
-          error: 'Schedule lease was superseded before completion',
+          ...(succeeded ? {} : { error: `Pipeline build ended in state "${build.state}"` }),
         };
-      }
-      return {
-        scheduleId: claimed.id,
-        pipelineId: claimed.pipelineId,
-        owner: claimed.owner,
-        ontology: claimed.ontology,
-        ok: succeeded,
-        build,
-        ...(succeeded ? {} : { error: `Pipeline build ended in state "${build.state}"` }),
-      };
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message.slice(0, 500) : 'Pipeline sync failed';
       const failures = claimed.consecutiveFailures + 1;
-      const backoffSeconds = Math.min(3600, claimed.intervalSeconds * Math.pow(2, Math.min(failures - 1, 4)));
+      const backoffSeconds = Math.min(
+        Math.max(3600, claimed.intervalSeconds),
+        claimed.intervalSeconds * Math.pow(2, Math.min(failures - 1, 4)),
+      );
       const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000);
       // Preserve prior checkpoints untouched on failure so rows are never skipped on retry!
       await this.db.query(

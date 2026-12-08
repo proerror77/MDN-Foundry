@@ -148,18 +148,30 @@ function table(headers, rows, click) {
       element(
         'tbody',
         {},
-        rows.map((row, index) =>
-          element(
+        rows.map((row, index) => {
+          const activate = click
+            ? () => Promise.resolve(click(index)).catch((error) => notice(error.message, true))
+            : undefined;
+          return element(
             'tr',
             {
               class: click ? 'selectable' : '',
-              onclick: click
-                ? () => Promise.resolve(click(index)).catch((error) => notice(error.message, true))
-                : () => {},
+              ...(click ? { tabindex: '0', 'aria-selected': 'false' } : {}),
+              ...(activate
+                ? {
+                    onclick: activate,
+                    onkeydown: (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        activate();
+                      }
+                    },
+                  }
+                : {}),
             },
             row.map((value) => element('td', {}, value ?? '—')),
-          ),
-        ),
+          );
+        }),
       ),
     ),
   );
@@ -194,6 +206,26 @@ function download(name, data, mime = 'application/json') {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function handleAuthExpired(token) {
+  if (!token || token !== state.token) return;
+  state.token = null;
+  state.identity = null;
+  state.model = null;
+  state.raw = null;
+  state.scenario = null;
+  state.session = null;
+  sessionStorage.removeItem(solution.tokenKey);
+  const dialog = $('#editor');
+  if (dialog?.open) dialog.close();
+  $('#connection').textContent = '登录已过期';
+  $('#connection').className = 'connection-pill expired';
+  $('#connect').hidden = false;
+  $('#account').hidden = true;
+  $('#logout').hidden = true;
+  $('#definition-status').textContent = '连接后加载已授权的定义';
+  updateTopbarContext();
+  $('#main').replaceChildren(empty('请重新连接账户。'));
+}
 async function request(path, input, options = {}) {
   const token = state.token;
   const response = await fetch(path, {
@@ -208,22 +240,8 @@ async function request(path, input, options = {}) {
   });
   const body = await response.json().catch(() => ({ error: '服务返回了无法读取的结果' }));
   if (!response.ok) {
-    if (response.status === 401 && token && token === state.token) {
-      state.token = null;
-      state.identity = null;
-      state.model = null;
-      state.raw = null;
-      state.scenario = null;
-      state.session = null;
-      sessionStorage.removeItem(solution.tokenKey);
-      $('#connection').textContent = '登录已过期';
-      $('#connection').className = 'connection-pill expired';
-      $('#connect').hidden = false;
-      $('#account').hidden = true;
-      $('#logout').hidden = true;
-      $('#definition-status').textContent = '连接后加载已授权的定义';
-      updateTopbarContext();
-      $('#main').replaceChildren(empty('请重新连接账户。'));
+    if (response.status === 401) {
+      handleAuthExpired(token);
     }
     throw Object.assign(new Error(body.error || '请求失败'), { status: response.status });
   }
@@ -664,7 +682,11 @@ async function renderObjects() {
     ].slice(0, 5);
     if (mode.value === 'semantic') columns.push('__score');
     const selectRow = (index) => {
-      results.querySelectorAll('tbody tr').forEach((tr, i) => tr.classList.toggle('selected', i === index));
+      results.querySelectorAll('tbody tr').forEach((tr, i) => {
+        const selected = i === index;
+        tr.classList.toggle('selected', selected);
+        tr.setAttribute('aria-selected', String(selected));
+      });
       return showObject(state.rows[index], detail, fmt);
     };
     results.replaceChildren(
@@ -691,7 +713,7 @@ async function renderObjects() {
     }
     $('#result-count').textContent = `${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`;
     if (!append && state.rows.length > 0) {
-      void selectRow(0);
+      void selectRow(0).catch((error) => notice(error.message, true));
     }
   };
   search.onkeydown = (event) => {
@@ -822,11 +844,27 @@ async function renderObjects() {
   );
   await load();
 }
+let showObjectGeneration = 0;
 async function showObject(object, target, fmtArg) {
+  const generation = ++showObjectGeneration;
   state.selected = object;
   const fmt = fmtArg ?? (await loadFormat());
-  const type = state.model.objectTypes.find((type) => type.apiName === object.ref.type),
+  if (generation !== showObjectGeneration) return;
+  const type = state.model.objectTypes.find((type) => type.apiName === object.ref.type);
+  let view;
+  try {
     view = await service('object_view', { type: object.ref.type });
+  } catch {
+    view = {
+      type: object.ref.type,
+      title: type?.displayName ?? object.ref.type,
+      properties: Object.keys(type?.properties ?? object.properties ?? {}),
+      links: [],
+      actions: [],
+      revision: 0,
+    };
+  }
+  if (generation !== showObjectGeneration) return;
   const isWide = (val, key = '') => {
     if (val == null) return false;
     if (typeof val === 'object') return true;
@@ -2662,7 +2700,7 @@ async function renderPipelinesPage() {
   const { renderPipelines } = await import('./pipelines.js');
   if (!container.isConnected) return;
   await renderPipelines(container, {
-    element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state,
+    element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state, handleAuthExpired,
     openObjects: (objectType) => {
       if (objectType) {
         state.group = '';

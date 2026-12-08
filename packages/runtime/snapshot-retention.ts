@@ -10,6 +10,8 @@ export interface SnapshotPayloadRetentionOptions {
   now?: Date;
   owner?: string;
   dryRun?: boolean;
+  /** Milliseconds an unreferenced staged upload under `_uploads/` is kept before pruning (default: 24h). */
+  uploadTtlMs?: number;
 }
 
 export interface SnapshotPayloadRetentionResult {
@@ -28,10 +30,14 @@ export interface SnapshotPayloadRetentionResult {
   outsideRoot: number;
   /** Leftovers of interrupted captures or retention runs, older than a day, that were removed. */
   temporaryFiles: number;
+  /** Orphaned staged upload files under `_uploads/` past `uploadTtlMs` not referenced by any `data_connections` row. */
+  orphanedUploads: number;
 }
 
 const TEMPORARY_FILE = /^\.[0-9a-f]{64}.*\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(tmp|expiring)$/;
 const TEMPORARY_FILE_AGE_MS = 86_400_000;
+const DEFAULT_UPLOAD_TTL_MS = 86_400_000;
+const STAGED_UPLOAD_FILENAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.csv$/i;
 
 /**
  * Removes input snapshot payload files once no snapshot that still needs them was captured within the retention
@@ -64,6 +70,10 @@ export class SnapshotPayloadRetention {
     const cutoff = new Date(now.getTime() - options.days * 86_400_000);
     const owner = options.owner ?? null;
     const dryRun = options.dryRun ?? false;
+    const uploadTtlMs = options.uploadTtlMs ?? DEFAULT_UPLOAD_TTL_MS;
+    if (!Number.isFinite(uploadTtlMs) || uploadTtlMs < 0) {
+      throw new Error('Snapshot payload retention uploadTtlMs must be a non-negative finite number');
+    }
     const result: SnapshotPayloadRetentionResult = {
       dryRun,
       cutoff: cutoff.toISOString(),
@@ -71,6 +81,7 @@ export class SnapshotPayloadRetention {
       reused: 0,
       outsideRoot: 0,
       temporaryFiles: 0,
+      orphanedUploads: 0,
     };
 
     for (const candidate of await this.expirable(owner, cutoff)) {
@@ -104,6 +115,7 @@ export class SnapshotPayloadRetention {
       }
     }
     result.temporaryFiles = await this.sweepTemporaryFiles(owner, now, dryRun);
+    result.orphanedUploads = await this.sweepOrphanedUploads(owner, now, uploadTtlMs, dryRun);
     return result;
   }
 
@@ -214,6 +226,62 @@ export class SnapshotPayloadRetention {
     }
     return removed;
   }
+
+  private async sweepOrphanedUploads(
+    owner: string | null,
+    now: Date,
+    uploadTtlMs: number,
+    dryRun: boolean,
+  ): Promise<number> {
+    const uploadsRoot = join(this.root, '_uploads');
+    const ownerDirs = owner
+      ? [createHash('sha256').update(owner).digest('hex').slice(0, 24)]
+      : (await readdir(uploadsRoot, { withFileTypes: true }).catch(() => []))
+        .filter(entry => entry.isDirectory() && /^[0-9a-f]{24}$/.test(entry.name))
+        .map(entry => entry.name);
+    if (!ownerDirs.length) return 0;
+
+    const { rows } = await this.db.query<{ owner: string; ontology: string; path: string }>(
+      `SELECT owner, ontology, config->>'path' AS path
+       FROM ${this.db.schema}.data_connections
+       WHERE config->>'path' LIKE 'upload:%'
+         AND ($1::text IS NULL OR owner = $1)`,
+      [owner],
+    );
+    const referenced = new Set<string>();
+    for (const row of rows) {
+      if (!row.path?.startsWith('upload:')) continue;
+      const filename = row.path.slice('upload:'.length);
+      if (!STAGED_UPLOAD_FILENAME.test(filename)) continue;
+      const ownerHash = createHash('sha256').update(row.owner).digest('hex').slice(0, 24);
+      const ontologyHash = createHash('sha256').update(row.ontology).digest('hex').slice(0, 24);
+      referenced.add(join(uploadsRoot, ownerHash, ontologyHash, filename));
+    }
+
+    let removed = 0;
+    for (const ownerDir of ownerDirs) {
+      const ownerPath = join(uploadsRoot, ownerDir);
+      const ontologyDirs = (await readdir(ownerPath, { withFileTypes: true }).catch(() => []))
+        .filter(entry => entry.isDirectory() && /^[0-9a-f]{24}$/.test(entry.name))
+        .map(entry => entry.name);
+      for (const ontologyDir of ontologyDirs) {
+        const dir = join(ownerPath, ontologyDir);
+        for (const name of await readdir(dir).catch(() => [] as string[])) {
+          if (!STAGED_UPLOAD_FILENAME.test(name) && !TEMPORARY_FILE.test(name)) continue;
+          const filePath = join(dir, name);
+          if (referenced.has(filePath)) continue;
+          const info = await stat(filePath).catch(() => null);
+          if (!info?.isFile() || now.getTime() - info.mtimeMs < uploadTtlMs) continue;
+          if (!dryRun) {
+            const gone = await unlink(filePath).then(() => true, () => false);
+            if (!gone) continue;
+          }
+          removed += 1;
+        }
+      }
+    }
+    return removed;
+  }
 }
 
 export interface DeliveryRetentionRun {
@@ -221,6 +289,8 @@ export interface DeliveryRetentionRun {
   days: number;
   /** Days snapshot payload files are kept. */
   payloadDays: number;
+  /** Milliseconds an unreferenced staged upload under `_uploads/` is kept before pruning (default: 24h). */
+  uploadTtlMs?: number;
   owner?: string;
   dryRun?: boolean;
   now?: Date;
@@ -244,7 +314,7 @@ export async function pruneDeliveryArtifacts(db: Database, snapshotStorageRoot: 
   });
   const payloads = snapshotStorageRoot
     ? await new SnapshotPayloadRetention(db, snapshotStorageRoot).prune({
-      days: run.payloadDays, now: run.now, owner: run.owner, dryRun: run.dryRun,
+      days: run.payloadDays, now: run.now, owner: run.owner, dryRun: run.dryRun, uploadTtlMs: run.uploadTtlMs,
     })
     : null;
   return { artifacts, payloads };

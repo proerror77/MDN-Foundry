@@ -2,7 +2,7 @@ import { ResourceReservations } from './resource-reservations.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest, type Principal } from '../core/identity.js';
-import { Access, PermissionDenied, type Requirement } from './access.js';
+import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { isWebhookHandler, type ActionSourceWebhooks } from './action-webhooks.js';
@@ -73,6 +73,7 @@ export async function initializeEffects(db: Database) {
     ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS confirms_reservation boolean NOT NULL DEFAULT false;
     ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3;
     ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS last_claimed_at timestamptz;
+    ALTER TABLE ${db.schema}.action_effects ADD COLUMN IF NOT EXISTS actor_owner text;
     CREATE INDEX IF NOT EXISTS action_effects_queue ON ${db.schema}.action_effects(state,available_at);
     CREATE INDEX IF NOT EXISTS action_effects_owner_fairness ON ${db.schema}.action_effects(owner,last_claimed_at DESC) WHERE last_claimed_at IS NOT NULL;
     DO $$ BEGIN
@@ -109,8 +110,8 @@ export class Effects {
     const requirements=await access.finalRequirements(client);
     for (const effect of prepared) {
       const id = digest([access.principal.owner, requestId, effect.name]);
-      await this.db.query(`INSERT INTO ${this.db.schema}.action_effects(id,owner,request_id,release,ontology,action,name,handler,payload,requirements,scopes,confirms_reservation)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [id, access.principal.owner, requestId, model.release, model.document.id, action, effect.name, effect.handler, effect.payload, JSON.stringify(requirements),
+      await this.db.query(`INSERT INTO ${this.db.schema}.action_effects(id,owner,actor_owner,request_id,release,ontology,action,name,handler,payload,requirements,scopes,confirms_reservation)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, [id, access.principal.owner, access.actorOwner, requestId, model.release, model.document.id, action, effect.name, effect.handler, effect.payload, JSON.stringify(requirements),
         JSON.stringify(access.principal.memberAccess ? { scopes: access.principal.scopes, memberAccess: true } : access.principal.scopes), model.action(action).reservation?.confirmationEffect===effect.name], client);
     }
     await this.db.query("SELECT pg_notify('eigos_automation','effect')", [], client);
@@ -166,9 +167,9 @@ export class Effects {
         FOR UPDATE OF e SKIP LOCKED LIMIT 1`, [], client)).rows[0];
       if (!selected) return undefined;
       const updated = (await this.db.query<{
-        id: string; owner: string; ontology: string; action: string; handler: string; attempts: number; max_attempts: number;
+        id: string; owner: string; actor_owner: string | null; ontology: string; action: string; handler: string; attempts: number; max_attempts: number;
       }>(`UPDATE ${this.db.schema}.action_effects SET state='working',token=$3,lease_until=now()+interval '60 seconds',attempts=attempts+1,last_claimed_at=clock_timestamp()
-        WHERE id=$1 AND owner=$2 RETURNING id,owner,ontology,action,handler,attempts,max_attempts`, [selected.id, selected.owner, token], client)).rows[0]!;
+        WHERE id=$1 AND owner=$2 RETURNING id,owner,actor_owner,ontology,action,handler,attempts,max_attempts`, [selected.id, selected.owner, token], client)).rows[0]!;
       return updated;
     });
     if (!claim) return false;
@@ -184,7 +185,8 @@ export class Effects {
     }, 15000);
     timer.unref();
     try {
-      await this.db.withOwner(claim.owner, async () => {
+      const actorOwner = claim.actor_owner ?? claim.owner;
+      await this.db.withOwner(actorOwner, async () => {
         const row = (await this.db.query(`SELECT effect.scopes,effect.requirements,effect.handler,effect.payload,effect.name,effect.action,effect.release,effect.ontology,effect.request_id,effect.confirms_reservation
           FROM ${this.db.schema}.action_effects effect
           JOIN ${this.db.schema}.actions committed
@@ -194,7 +196,11 @@ export class Effects {
         if (!row) throw new Conflict('Effect lease is unavailable');
         const identity = z.object({ scopes: z.array(z.string()), memberAccess: z.literal(true).optional() })
           .parse(Array.isArray(row.scopes) ? { scopes: row.scopes } : row.scopes);
-        const principal = { owner: claim.owner, ...identity };
+        const principal: ScopedPrincipal = {
+          owner: claim.owner,
+          ...(actorOwner !== claim.owner ? { actorOwner } : {}),
+          ...identity,
+        };
         const access = await Access.load(this.db, principal);
         if (!await access.canReturn(row.requirements)) throw new Error('Effect data permissions changed');
         for (const requirement of row.requirements as Requirement[]) access.require(requirement.ontology, requirement.permission, requirement.resource);

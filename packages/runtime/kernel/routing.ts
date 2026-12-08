@@ -1,5 +1,6 @@
 import { unprofiled } from '../../core/database-profile.js';
 import { canonical } from '../../core/identity.js';
+import { foundryEnv } from '../../core/env-compat.js';
 import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
@@ -64,7 +65,7 @@ function shadowMismatch(expected: Recorded, actual: Recorded): string | undefine
 }
 function reportShadow(mismatch: string, input: unknown) {
   const message = `Query kernel shadow mismatch (${mismatch}): ${JSON.stringify(input).slice(0, 2000)}`;
-  if (process.env.EIGOS_KERNEL_SHADOW_STRICT === 'true') throw new Error(message);
+  if (foundryEnv('KERNEL_SHADOW_STRICT') === 'true') throw new Error(message);
   console.warn(message);
 }
 /**
@@ -88,7 +89,7 @@ function countShadow(outcome: keyof typeof shadowCounts, operation: KernelOperat
   const counts = shadowOperations.get(operation) ?? emptyShadowCounts();
   counts[outcome]++;
   shadowOperations.set(operation, counts);
-  if (!shadowReport && process.env.EIGOS_KERNEL_SHADOW_REPORT === 'true') {
+  if (!shadowReport && foundryEnv('KERNEL_SHADOW_REPORT') === 'true') {
     shadowReport = true;
     process.once('exit', () => {
       console.error(JSON.stringify({ event: 'kernel_shadow', ...shadowCounts }));
@@ -148,7 +149,7 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
     countShadow('compared', operation);
     if (mismatch) reportShadow(mismatch, input);
   };
-  if (process.env.EIGOS_KERNEL_SHADOW_STRICT === 'true') {
+  if (foundryEnv('KERNEL_SHADOW_STRICT') === 'true') {
     const counted = db.queries;
     try { await unprofiled(compare); } finally { db.queries = counted; }
     return;

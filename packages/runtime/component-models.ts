@@ -3,6 +3,7 @@ import { sseData } from '../sdk/event-stream.js';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { Conflict, InvalidInput, PermissionDenied, ServiceUnavailable, digest } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { Database } from './database.js';
 import type { ComponentImplementation } from './component-functions.js';
@@ -132,9 +133,9 @@ export class ComponentModelSession {
 }
 
 export function configuredComponentModels(db:Database, env=process.env) {
-  const file=env.EIGOS_FUNCTION_MODELS_FILE;
+  const file=foundryEnv('FUNCTION_MODELS_FILE', env);
   if (!file) return;
-  const bundle=env.EIGOS_COMPONENT_SOURCE_SECRETS_FILE,key=env.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE;
+  const bundle=foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env),key=foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env);
   if (!bundle || !key) throw new Error('Component model aliases require encrypted credentials');
   return new ComponentModels(db,JSON.parse(readFileSync(file,'utf8')),new ComponentSourceSecrets(bundle,key));
 }

@@ -2,6 +2,7 @@ import { catalogHistoryIndexes } from './resource-catalog.js';
 import { initializeResourceReservations } from './resource-reservations.js';
 import {initializeObservationInterests} from './observation-interests.js';
 import { developmentSandboxEnabled } from '../core/sandbox-mode.js';
+import { foundryEnv } from '../core/env-compat.js';
 import { initializeReleaseEvaluation } from './release-evaluation.js';
 import {initializeOntologyDataMigrations} from './ontology-migrations.js';
 import {initializeEntityResolution} from './entity-resolution.js';
@@ -63,9 +64,9 @@ export const objectLockBudget = 128;
 const ontologyData = /\.(?:objects|links|source_values|object_edits|edit_history|scenario_objects|scenario_links)\b/;
 
 /** Connections a process keeps to PostgreSQL. A Worker needs about one per slot and two more. */
-const poolSize = () => Math.min(100, Math.max(2, Number(process.env.EIGOS_DB_POOL_MAX ?? 8) || 8));
+const poolSize = () => Math.min(100, Math.max(2, Number(foundryEnv('DB_POOL_MAX') ?? 8) || 8));
 /** Session default lock_timeout (ms) so write transactions avoid an extra SET LOCAL lock_timeout round trip. */
-const defaultLockTimeoutMs = () => Math.max(100, Number(process.env.EIGOS_DB_LOCK_TIMEOUT_MS ?? 2000) || 2000);
+const defaultLockTimeoutMs = () => Math.max(100, Number(foundryEnv('DB_LOCK_TIMEOUT_MS') ?? 2000) || 2000);
 const DEFAULT_WATERMARK_TTL_MS = 30_000;
 const MAX_WATERMARK_ENTRIES = 4096;
 const REPLICA_IDENTITY_TTL_MS = 60_000;
@@ -108,7 +109,7 @@ export interface ReadQueryOptions {
 }
 
 const defaultReadReplicaConsistency = (): ReadReplicaConsistency =>
-  process.env.EIGOS_READ_REPLICA_CONSISTENCY === 'causal' ? 'causal' : 'strong';
+  foundryEnv('READ_REPLICA_CONSISTENCY') === 'causal' ? 'causal' : 'strong';
 
 export class Database {
   readonly pool: pg.Pool;
@@ -132,7 +133,7 @@ export class Database {
   private readonly connectionTurns = new WeakMap<Sql, Promise<void>>();
   private readonly connectionAliases = new WeakMap<Sql, Sql>();
   private readonly objectAccess = new AsyncLocalStorage<true>();
-  private readonly objectLockReportMs = Number(process.env.EIGOS_OBJECT_LOCK_REPORT_MS ?? 0);
+  private readonly objectLockReportMs = Number(foundryEnv('OBJECT_LOCK_REPORT_MS') ?? 0);
   private readonly connectionString: string;
   private readonly rawSchema: string;
   private storageIdentityId?: string;
@@ -155,10 +156,10 @@ export class Database {
   private commitListenerSyncInFlight?: Promise<boolean>;
   private closed = false;
   constructor(connectionString: string, schema = 'eigos', readonly runtimeId = implementationDigest(),
-    queryConnectionString?: string, readonly ownerIsolation = process.env.EIGOS_ENFORCE_OWNER_RLS === 'true',
+    queryConnectionString?: string, readonly ownerIsolation = foundryEnv('ENFORCE_OWNER_RLS') === 'true',
     readonly sandboxEnabled = developmentSandboxEnabled(),
     readonly readReplicaConsistency: ReadReplicaConsistency = defaultReadReplicaConsistency()) {
-    if (!/^eigos(?:_[a-z0-9]+)*$/.test(schema)) throw new Error('Invalid schema');
+    if (!/^(?:foundry|eigos)(?:_[a-z0-9]+)*$/.test(schema)) throw new Error('Invalid schema');
     this.connectionString = connectionString;
     this.rawSchema = schema;
     this.schema = `"${schema}"`;

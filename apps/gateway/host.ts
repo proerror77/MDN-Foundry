@@ -21,6 +21,7 @@ import { AgentCard } from '@a2a-js/sdk';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
 import { z } from 'zod';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
+import { foundryEnv } from '../../packages/core/env-compat.js';
 import type { Config } from '../../packages/core/config.js';
 import { actionRequestSchema as actionInput, functionRequestSchema as functionInput, completeWithActionRequestSchema, type ActionCall } from '../../packages/ontology/invocation.js';
 import { ontologyName } from '../../packages/ontology/schema.js';
@@ -47,6 +48,9 @@ import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
+const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
+const scopedFunctionInput = functionInput.safeExtend({ organization: organizationIdSchema.optional() });
+const scopedActionInput = actionInput.safeExtend({ organization: organizationIdSchema.optional() });
 const mcpDescription = 'Without arguments it returns a compact index of resource names by kind. Use query to find up to 16 resources by name or description, then names to read exact contracts.';
 const discoverySchema = discoveryOptions.extend({ ontology: z.string().optional() });
 const scenarioCreateInput = createScenarioSchema.safeExtend({ ontology: ontologyName.optional() });
@@ -152,19 +156,19 @@ const discardScenarioToolConfig = {
 };
 const queryOntologyToolConfig = {
   description: 'Query object sets using an Object Type or Interface and its property and link names.',
-  inputSchema: queryInput,
+  inputSchema: scopedQueryInput,
 };
 const streamFunctionToolConfig = {
   description: 'Read an authorized streaming Function; text chunks are sent as MCP progress and the final result is returned.',
-  inputSchema: functionInput,
+  inputSchema: scopedFunctionInput,
 };
 const evaluateOntologyToolConfig = {
   description: 'Invoke a published Function using the declared input.',
-  inputSchema: functionInput,
+  inputSchema: scopedFunctionInput,
 };
 const applyOntologyActionToolConfig = {
   description: 'Submit a published Action through its declared parameters and submission criteria.',
-  inputSchema: actionInput,
+  inputSchema: scopedActionInput,
 };
 const completeWithActionToolConfig = {
   description: 'Execute a published Interface Action and return its result through a published read Function. Bind the committed reference to read.resultParameter. Retry with the same requestId to read the result afresh. Use submit_task for requests that require clarification.',
@@ -348,10 +352,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   if (metricsHandler && metricsRequireAuth) app.get(metricsPath, metricsHandler);
   const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
     ?? configuredDataConnectionOptions({
-      EIGOS_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
-      EIGOS_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
-      EIGOS_COMPONENT_SOURCE_SECRETS_FILE: process.env.EIGOS_COMPONENT_SOURCE_SECRETS_FILE,
-      EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE: process.env.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE,
+      FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+      FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+      FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
+      FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
     });
   const serviceCache = new OntologyServiceCache(
     ontologyId,
@@ -423,7 +427,6 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     await access.refresh(undefined, ontologies.length ? ontologies : undefined);
     if (!await access.checkReturnRequirements(requirements)) throw new PermissionDenied('Result permissions changed');
   };
-  const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
   const query = async (p: Principal, raw: unknown, req?: Request) => {
     requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = scopedQueryInput.parse(raw);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
@@ -467,7 +470,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     return result;
   };
   const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}) => {
-    const input = functionInput.parse(raw);
+    const input = scopedFunctionInput.parse(raw);
     const liveTravelReminder = business?.taskRead(input.function) &&
       !input.taskId && !input.scenarioId && (input.ontology === undefined || input.ontology === 'Eigos');
     // Existing PA clients carry task scopes. These two reads still use the published Function,
@@ -479,19 +482,20 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (direct) {
       model = await metadata.active(input.ontology ?? ontologyId);
       access = await Access.load(db, p, undefined, [model.document.id]);
+      if (input.organization !== undefined) access = access.forOrganization(input.organization);
     } else {
       access = await Access.load(db, p);
+      if (input.organization !== undefined) access = access.forOrganization(input.organization);
       model = await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
     }
     access.function(model,input.function);
     const fnImpl = model.functions.get(input.function)?.implementation;
     if (stream && (fnImpl?.kind !== 'component' || !fnImpl.stream)) throw new InvalidInput('This Function has no published stream');
-    const result = await capabilities.functions.invoke(model, input.function, input.input, { principal: p, objects: new Objects(db, model, access),
+    const result = await capabilities.functions.invoke(model, input.function, input.input, { principal: access.principal, objects: new Objects(db, model, access),
       signal: stream?.signal ?? AbortSignal.timeout(30000), onChunk:stream?.send }, { accessFresh: direct, deferPostRefresh: true });
     await confirmReadAccess(access);
     return result;
   };
-  const scopedActionInput = actionInput.safeExtend({ organization: organizationIdSchema.optional() });
   const apply = async (p: Principal, raw: unknown) => {
     requireScope(p, 'ontology:write');
     const input = scopedActionInput.parse(raw);
@@ -501,12 +505,11 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (direct) {
       model = await metadata.active(input.ontology ?? ontologyId);
       access = await Access.load(db, p, undefined, [model.document.id]);
+      if (input.organization !== undefined) access = access.forOrganization(input.organization);
     } else {
       access = await Access.load(db, p, undefined, [input.ontology ?? ontologyId]);
+      if (input.organization !== undefined) access = access.forOrganization(input.organization);
       model = await modelFor(p, undefined, input.scenarioId, access, input.ontology);
-    }
-    if (input.organization !== undefined) {
-      access = access.forOrganization(input.organization);
     }
     const selected = capabilities.actions.resolve(access, model, input);
     return capabilities.actions.apply(access, model, selected.action, selected.input, input.requestId,

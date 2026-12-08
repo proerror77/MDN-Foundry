@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { foundryEnv } from '../packages/core/env-compat.js';
 import { openInstallation } from '../packages/runtime/open-installation.js';
 import type { Installation } from '../packages/runtime/installation.js';
 import { configuredDataConnectionOptions } from '../packages/runtime/data-connections.js';
@@ -24,14 +25,14 @@ export async function manageInstallation(installation: Installation, [command, a
   } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate', 'prune-projections', 'retire-semantic-index', 'reconcile-solution-install'].includes(command ?? '')) {
     const opened = openInstallation(installation);
     const { db } = opened;
-    const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL;
+    const adminUrl = process.env.ADMIN_DATABASE_URL ?? foundryEnv('ADMIN_DATABASE_URL');
     const catalogDb = adminUrl && adminUrl !== process.env.DATABASE_URL
-      ? new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, db.runtimeId, undefined, false)
+      ? new Database(adminUrl, foundryEnv('PG_SCHEMA'), db.runtimeId, undefined, false)
       : undefined;
     const metadata = catalogDb ? new Metadata(db, installation.model.document.id, catalogDb) : opened.metadata;
     const adminOrPrimary = catalogDb ?? db;
     const { model } = installation;
-    const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
+    const publisher = { owner: foundryEnv('PUBLISHER_SUBJECT') ?? 'deployment', scopes: [] };
     try {
       if (command === 'initialize' || command === 'upgrade') {
         if (command === 'upgrade') { await upgradePublicationStorage(adminOrPrimary); await installation.upgradeData?.(adminOrPrimary, installation.model); }
@@ -96,9 +97,9 @@ export async function manageInstallation(installation: Installation, [command, a
   } else if (command === 'prune-delivery-artifacts') {
     const run = deliveryRetentionRun([argument, ...remaining]);
     const { db } = openInstallation(installation);
-    const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL;
+    const adminUrl = process.env.ADMIN_DATABASE_URL ?? foundryEnv('ADMIN_DATABASE_URL');
     const schemaOwner = adminUrl && adminUrl !== process.env.DATABASE_URL
-      ? new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, db.runtimeId, undefined, false)
+      ? new Database(adminUrl, foundryEnv('PG_SCHEMA'), db.runtimeId, undefined, false)
       : db;
     try {
       const snapshotRoot = configuredDataConnectionOptions()?.snapshotStorageRoot;

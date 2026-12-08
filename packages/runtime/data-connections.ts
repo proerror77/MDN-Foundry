@@ -11,6 +11,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import pg from 'pg';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import {
   classificationSchema,
   combineClassification,
@@ -243,15 +244,16 @@ export interface DataConnectionOptions {
 export function configuredDataConnectionOptions(
   env: NodeJS.ProcessEnv = process.env,
 ): DataConnectionOptions | undefined {
-  const snapshotStorageRoot = env.EIGOS_PIPELINE_SNAPSHOT_DIR?.trim();
+  const snapshotStorageRoot = foundryEnv('PIPELINE_SNAPSHOT_DIR', env)?.trim();
   if (!snapshotStorageRoot) return undefined;
-  const allowedInputRoots = env.EIGOS_PIPELINE_INPUT_ROOTS
-    ? env.EIGOS_PIPELINE_INPUT_ROOTS.split(',').map(s => s.trim()).filter(Boolean)
+  const rawInputRoots = foundryEnv('PIPELINE_INPUT_ROOTS', env);
+  const allowedInputRoots = rawInputRoots
+    ? rawInputRoots.split(',').map(s => s.trim()).filter(Boolean)
     : [];
-  const bundle = env.EIGOS_COMPONENT_SOURCE_SECRETS_FILE?.trim();
-  const key = env.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE?.trim();
+  const bundle = foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env)?.trim();
+  const key = foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env)?.trim();
   if (Boolean(bundle) !== Boolean(key)) {
-    throw new Error('Configure both EIGOS_COMPONENT_SOURCE_SECRETS_FILE and EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE');
+    throw new Error('Configure both FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE and FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE');
   }
   const secrets = bundle && key ? new ComponentSourceSecrets(bundle, key) : undefined;
   return {

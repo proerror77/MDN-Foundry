@@ -40,10 +40,37 @@ import { buildVisibility, captureTimeSql, indexCountsSql, type BuildVisibility }
  * 4. Multi-input joins monotonically combine `Classification` upper bounds (sensitivity + compartments union).
  */
 
+const FORBIDDEN_FIELD_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_FIELD_MESSAGE = 'Field path contains forbidden property segment';
+
+function hasForbiddenFieldSegment(path: string): boolean {
+  return path.split('.').some(segment => FORBIDDEN_FIELD_SEGMENTS.has(segment));
+}
+
+function assertSafeFieldPath(path: string, label = 'field path'): void {
+  const parts = path.split('.');
+  for (const part of parts) {
+    if (!part || FORBIDDEN_FIELD_SEGMENTS.has(part)) {
+      throw new InvalidInput(`${FORBIDDEN_FIELD_MESSAGE} "${part}" in ${label}`);
+    }
+  }
+}
+
+function parsePipelineInput<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  const forbidden = parsed.error.issues.find(issue => issue.message.startsWith(FORBIDDEN_FIELD_MESSAGE));
+  if (forbidden) throw new InvalidInput(forbidden.message);
+  throw parsed.error;
+}
+
 const pipelineNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
 const semverSchema = z.string().regex(/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/);
 const stepIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
-const fieldNameSchema = z.string().min(1).max(128);
+const fieldNameSchema = z.string().min(1).max(128).refine(
+  value => !hasForbiddenFieldSegment(value),
+  { message: FORBIDDEN_FIELD_MESSAGE },
+);
 const aliasSchema = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/);
 
 const scalarValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
@@ -453,11 +480,19 @@ export async function initializePipelines(db: Database): Promise<void> {
 }
 
 function getNestedField(row: Record<string, unknown>, path: string): unknown {
+  if (hasForbiddenFieldSegment(path)) {
+    throw new InvalidInput(`${FORBIDDEN_FIELD_MESSAGE} in field "${path}"`);
+  }
   if (Object.hasOwn(row, path)) return row[path];
-  return path.split('.').reduce<unknown>(
-    (acc, key) => (acc && typeof acc === 'object' ? Reflect.get(acc, key) : undefined),
-    row,
-  );
+  let cursor: unknown = row;
+  for (const key of path.split('.')) {
+    if (FORBIDDEN_FIELD_SEGMENTS.has(key)) {
+      throw new InvalidInput(`${FORBIDDEN_FIELD_MESSAGE} "${key}" in field "${path}"`);
+    }
+    if (!cursor || typeof cursor !== 'object' || !Object.hasOwn(cursor, key)) return undefined;
+    cursor = (cursor as Record<string, unknown>)[key];
+  }
+  return cursor;
 }
 
 function compareValues(a: unknown, b: unknown): number {
@@ -574,12 +609,13 @@ function mapQuarantinedRow(row: Record<string, unknown>): QuarantinedRowRecord {
   };
 }
 
-function setNestedSourcePath(row: Record<string, unknown>, path: string, value: unknown): void {
+export function setNestedSourcePath(row: Record<string, unknown>, path: string, value: unknown): void {
+  assertSafeFieldPath(path, 'targetField');
   const parts = path.split('.');
   let cursor: Record<string, unknown> = row;
   for (let i = 0; i < parts.length - 1; i++) {
     const key = parts[i]!;
-    const existing = cursor[key];
+    const existing = Object.hasOwn(cursor, key) ? cursor[key] : undefined;
     if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
       cursor[key] = {};
     }
@@ -748,10 +784,12 @@ function buildLineageGraph(
 }
 
 const WASM_ROW_TRANSFORM_BATCH_SIZE = 128;
+const DEFAULT_WASM_ROW_TRANSFORM_TIMEOUT_MS = 30_000;
 
 export interface PipelinesOptions extends DataConnectionOptions {
   functions?: Functions;
   componentFunctions?: ComponentFunctions;
+  wasmRowTransformTimeoutMs?: number;
 }
 
 function replacementExpectation(
@@ -778,12 +816,49 @@ function validatePipelineDefinition(model: PublishedOntology, definition: Pipeli
   for (const step of definition.steps) {
     if (stepIds.has(step.id)) throw new InvalidInput(`Duplicate pipeline step id: ${step.id}`);
     stepIds.add(step.id);
-    if (step.kind === 'join' && !aliases.has(step.rightInput)) {
-      throw new InvalidInput(`Join step references undeclared input alias: ${step.rightInput}`);
+    if (step.kind === 'filter' || step.kind === 'split') {
+      assertSafeFieldPath(step.predicate.field, `${step.kind}.predicate.field`);
+    } else if (step.kind === 'normalize') {
+      for (const rule of step.rules) {
+        assertSafeFieldPath(rule.field, 'normalize.field');
+        if (rule.targetField !== undefined) assertSafeFieldPath(rule.targetField, 'normalize.targetField');
+      }
+    } else if (step.kind === 'map_fields') {
+      for (const mapping of step.mappings) {
+        assertSafeFieldPath(mapping.targetField, 'map_fields.targetField');
+        if (mapping.sourceField !== undefined) assertSafeFieldPath(mapping.sourceField, 'map_fields.sourceField');
+      }
+    } else if (step.kind === 'join') {
+      if (!aliases.has(step.rightInput)) {
+        throw new InvalidInput(`Join step references undeclared input alias: ${step.rightInput}`);
+      }
+      assertSafeFieldPath(step.leftKey, 'join.leftKey');
+      assertSafeFieldPath(step.rightKey, 'join.rightKey');
+      for (const [rightCol, outCol] of Object.entries(step.selectRight)) {
+        assertSafeFieldPath(rightCol, 'join.selectRight key');
+        assertSafeFieldPath(outCol, 'join.selectRight value');
+      }
+    } else if (step.kind === 'deduplicate') {
+      for (const key of step.keys) assertSafeFieldPath(key, 'deduplicate.keys');
+      if (step.orderBy) assertSafeFieldPath(step.orderBy.field, 'deduplicate.orderBy.field');
+    } else if (step.kind === 'wasm_row_transform') {
+      if (!model.functions.has(step.functionName)) {
+        throw new InvalidInput(`Transform references unknown published Function: ${step.functionName}`);
+      }
+      for (const f of step.inputFields ?? []) assertSafeFieldPath(f, 'wasm_row_transform.inputFields');
+      for (const f of step.outputFields) assertSafeFieldPath(f, 'wasm_row_transform.outputFields');
     }
-    if (step.kind === 'wasm_row_transform' && !model.functions.has(step.functionName)) {
-      throw new InvalidInput(`Transform references unknown published Function: ${step.functionName}`);
+  }
+  if (definition.entityResolution) {
+    assertSafeFieldPath(definition.entityResolution.externalIdField, 'entityResolution.externalIdField');
+    assertSafeFieldPath(definition.entityResolution.primaryKeyField, 'entityResolution.primaryKeyField');
+    if (definition.entityResolution.quarantineAmbiguousOnField !== undefined) {
+      assertSafeFieldPath(definition.entityResolution.quarantineAmbiguousOnField, 'entityResolution.quarantineAmbiguousOnField');
     }
+  }
+  for (const exp of definition.expectations) {
+    if ('field' in exp) assertSafeFieldPath(exp.field, `expectation.${exp.kind}.field`);
+    if ('predicate' in exp) assertSafeFieldPath(exp.predicate.field, `expectation.${exp.kind}.predicate.field`);
   }
 }
 
@@ -793,6 +868,7 @@ export class Pipelines {
   private readonly indexing: Indexing;
   private readonly functions?: Functions;
   private readonly componentFunctions?: ComponentFunctions;
+  private readonly wasmRowTransformTimeoutMs: number;
 
   constructor(private readonly db: Database, options: PipelinesOptions) {
     this.connections = new DataConnections(db, options);
@@ -800,10 +876,14 @@ export class Pipelines {
     this.indexing = new Indexing(db);
     this.functions = options.functions;
     this.componentFunctions = options.componentFunctions;
+    const timeout = options.wasmRowTransformTimeoutMs ?? DEFAULT_WASM_ROW_TRANSFORM_TIMEOUT_MS;
+    this.wasmRowTransformTimeoutMs = Number.isFinite(timeout) && timeout > 0
+      ? Math.max(10, Math.min(300_000, Math.floor(timeout)))
+      : DEFAULT_WASM_ROW_TRANSFORM_TIMEOUT_MS;
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<PipelineDefinitionRecord> {
-    const input = registerPipelineSchema.parse(raw);
+    const input = parsePipelineInput(registerPipelineSchema, raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
@@ -1113,6 +1193,7 @@ export class Pipelines {
                 }
               }
             }
+            assertSafeFieldPath(mapping.targetField, 'targetField');
             if (val === undefined) {
               if (!step.dropUnmapped && !mapping.targetField.includes('.')) {
                 delete nextData[mapping.targetField];
@@ -1209,7 +1290,7 @@ export class Pipelines {
         }
         if (active.length > 0) {
           const fnGraph = new Objects(this.db, model, access, options.client);
-          const fnSignal = new AbortController().signal;
+          const fnSignal = AbortSignal.timeout(this.wasmRowTransformTimeoutMs);
           const next: WorkingRow[] = [];
           const definition = model.functions.get(step.functionName);
           const componentFunctions = this.componentFunctions
@@ -1775,7 +1856,7 @@ export class Pipelines {
     sampleEmitted: Record<string, unknown>[];
     sampleQuarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
   }> {
-    const input = previewPipelineSchema.parse(raw);
+    const input = parsePipelineInput(previewPipelineSchema, raw);
     if (input.pipelineId) {
       if (input.targetDatasource !== undefined || input.definition !== undefined) {
         throw new InvalidInput('Specify either pipelineId or inline targetDatasource + definition, not both');
@@ -2457,6 +2538,16 @@ export class Lineage {
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
     access.read(model, ref.type);
+    model.object(ref.type);
+    try {
+      await this.db.withOwner(access.actorOwner, () => new Objects(this.db, model, access, client).read(ref));
+    } catch (error) {
+      if (!(error instanceof NotFound)) throw error;
+      access.readMetadata(model, ref.type);
+      if (access.hasObjectPolicy(model, ref.type)) {
+        return { ref, records: [], edges: [] };
+      }
+    }
 
     const outcomeRows = await this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query(
@@ -2538,7 +2629,7 @@ export class Lineage {
   }> {
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
-    access.read(model, objectType);
+    access.readMetadata(model, objectType);
     const targetRef = `object:${objectType}:prop:${property}`;
 
     const allEdges = await this.db.withOwner(access.actorOwner, async () => {
