@@ -1,9 +1,10 @@
 //! Owner-partitioned in-memory storage, initial projection loading, per-owner compaction, and memory budget enforcement.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder, UInt32Array};
+use datafusion::arrow::compute::take_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::JoinType;
@@ -12,10 +13,13 @@ use futures_util::{pin_mut, TryStreamExt};
 use serde_json::Value;
 use tokio_postgres::IsolationLevel;
 
-use crate::arrow_util::{empty_table, req_str_at, str_at, strings_table, table_of, ObjectBuilder, BUILDER_BASE_OVERHEAD};
+use crate::arrow_util::{
+  collect_string_list_cell, empty_table, i64_at, req_str_at, str_at, strings_table, table_of, ObjectBuilder,
+  BUILDER_BASE_OVERHEAD,
+};
 use crate::pg::{PgOpError, PgPool};
 use crate::server::AppState;
-use crate::spatial::{decode_geopoint, encode_geopoint, SpatialPoint, SpatialTree};
+use crate::spatial::{decode_geopoint, IndexedSpatialPoint, RowLoc, SpatialTree};
 use crate::types::{
   column, edge_schema, internal, invalid, object_schema, over_budget, partitions, quote, strings_schema, Failure, Kind,
   LoadRequest, ProcessLogDef, TypeDef, BATCH,
@@ -38,27 +42,105 @@ pub fn max_bytes() -> Option<usize> {
     .filter(|&v| v > 0)
 }
 
-/// Builds per-column pure-Rust STR R-trees from one owner's Arrow batches for any `Kind::Geopoint` column.
+/// Builds per-column pure-Rust STR R-trees from one owner's Arrow batches for any `Kind::Geopoint` column,
+/// storing native `(f64, f64)` coordinates alongside direct `(batch_idx, row_idx)` locations and interned CRS tags.
 pub fn build_spatial_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Result<HashMap<String, Arc<SpatialTree>>, Failure> {
   let geo_cols: Vec<&str> = def.columns.iter().filter(|c| c.kind == Kind::Geopoint).map(|c| c.name.as_str()).collect();
   if geo_cols.is_empty() { return Ok(HashMap::new()); }
-  let mut by_col: HashMap<&str, Vec<SpatialPoint>> = geo_cols.iter().map(|&c| (c, Vec::new())).collect();
-  for batch in batches {
+  let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+  let mut by_col: HashMap<&str, (Vec<String>, Vec<IndexedSpatialPoint>)> = geo_cols
+    .iter()
+    .map(|&c| (c, (Vec::new(), Vec::with_capacity(total_rows))))
+    .collect();
+  for (b_idx, batch) in batches.iter().enumerate() {
     if batch.num_rows() == 0 { continue; }
+    let batch_idx = u32::try_from(b_idx).map_err(internal)?;
     let schema = batch.schema();
     let id_col = batch.column(schema.index_of("$id").map_err(internal)?).as_ref();
     for &col_name in &geo_cols {
       let Ok(col_idx) = schema.index_of(col_name) else { continue };
       let col = batch.column(col_idx).as_ref();
-      let pts = by_col.get_mut(col_name).unwrap();
+      let (crs_values, pts) = by_col.get_mut(col_name).unwrap();
       for row in 0..batch.num_rows() {
         let Some(raw) = str_at(col, row)? else { continue };
         let Some((crs, lat, lng)) = decode_geopoint(raw) else { continue };
-        pts.push(SpatialPoint { id: req_str_at(id_col, row)?.to_owned(), lat, lng, crs: crs.to_owned() });
+        let crs_idx = match crs_values.iter().position(|c| c == crs) {
+          Some(idx) => idx as u16,
+          None => {
+            let idx = crs_values.len() as u16;
+            crs_values.push(crs.to_owned());
+            idx
+          }
+        };
+        pts.push(IndexedSpatialPoint {
+          id: req_str_at(id_col, row)?.to_owned(),
+          lat,
+          lng,
+          batch_idx,
+          row_idx: row as u32,
+          crs_idx,
+        });
       }
     }
   }
-  Ok(by_col.into_iter().map(|(c, pts)| (c.to_owned(), Arc::new(SpatialTree::build(pts)))).collect())
+  Ok(
+    by_col
+      .into_iter()
+      .map(|(c, (crs_values, pts))| (c.to_owned(), Arc::new(SpatialTree::build_indexed(crs_values, pts))))
+      .collect(),
+  )
+}
+
+/// Precomputed base-partition security metadata for O(1) `read_stats` on unfiltered base scans.
+#[derive(Clone, Default, Debug)]
+pub struct BaseReadMeta {
+  pub max_rank: Option<i64>,
+  pub compartments: Arc<Vec<String>>,
+  pub present_classified: Arc<Vec<String>>,
+}
+
+/// Computes `BaseReadMeta` in a single pass over one owner's base batches.
+pub fn compute_base_read_meta(def: &TypeDef, batches: &[RecordBatch]) -> Result<BaseReadMeta, Failure> {
+  if def.classification.is_none() && def.classified_fields.is_empty() {
+    return Ok(BaseReadMeta::default());
+  }
+  let mut max_rank: Option<i64> = None;
+  let mut compartments = BTreeSet::new();
+  let mut present_classified = BTreeSet::new();
+  for batch in batches {
+    let n = batch.num_rows();
+    if n == 0 { continue; }
+    let schema = batch.schema();
+    if def.classification.is_some() {
+      if let Ok(r_idx) = schema.index_of("$rank") {
+        let arr = batch.column(r_idx).as_ref();
+        for row in 0..n {
+          if let Some(v) = i64_at(arr, row)? {
+            max_rank = Some(max_rank.map_or(v, |m| m.max(v)));
+          }
+        }
+      }
+      if let Ok(c_idx) = schema.index_of("$compartments") {
+        let arr = batch.column(c_idx).as_ref();
+        for row in 0..n {
+          collect_string_list_cell(arr, row, &mut compartments)?;
+        }
+      }
+    }
+    if !def.classified_fields.is_empty()
+      && let Ok(pc_idx) = schema.index_of("$present_classified")
+    {
+      let arr = batch.column(pc_idx).as_ref();
+      for row in 0..n {
+        collect_string_list_cell(arr, row, &mut present_classified)?;
+      }
+    }
+  }
+  Ok(BaseReadMeta {
+    max_rank,
+    compartments: Arc::new(compartments.into_iter().collect()),
+    present_classified: Arc::new(present_classified.into_iter().collect()),
+  })
 }
 
 /// One live delta entry in `OwnerTypeStore.changed`: revision, parsed JSON value, and serialized JSON text.
@@ -76,35 +158,24 @@ impl ChangedRow {
   }
 }
 
-fn build_spatial_from_changed(def: &TypeDef, changed: &BTreeMap<String, Option<ChangedRow>>) -> HashMap<String, Arc<SpatialTree>> {
-  let geo_cols: Vec<&str> = def.columns.iter().filter(|c| c.kind == Kind::Geopoint).map(|c| c.name.as_str()).collect();
-  if geo_cols.is_empty() { return HashMap::new(); }
-  let mut by_col: HashMap<&str, Vec<SpatialPoint>> = geo_cols.iter().map(|&c| (c, Vec::new())).collect();
-  for (id, row) in changed {
-    let Some(entry) = row else { continue };
-    for &col_name in &geo_cols {
-      if let Some(raw) = entry.properties.get(col_name).and_then(encode_geopoint)
-        && let Some((crs, lat, lng)) = decode_geopoint(&raw)
-      {
-        by_col.get_mut(col_name).unwrap().push(SpatialPoint { id: id.clone(), lat, lng, crs: crs.to_owned() });
-      }
-    }
-  }
-  by_col.into_iter().map(|(c, pts)| (c.to_owned(), Arc::new(SpatialTree::build(pts)))).collect()
-}
-
 /// One owner's rows of one object type: base batches plus incremental changes since last load/compaction.
 #[derive(Clone)]
 pub struct OwnerTypeStore {
   pub base: Arc<MemTable>,
+  /// Direct zero-copy handles to the exact base batches indexed by `spatial` (`(batch_idx, row_idx)`).
+  pub base_batches: Arc<Vec<RecordBatch>>,
   pub base_rows: usize,
   pub base_bytes: usize,
+  /// Precomputed `$rank`, `$compartments`, and `$present_classified` over `base_batches`.
+  pub base_meta: BaseReadMeta,
   /// Changed rows since last compaction, keyed by object `$id`; `None` represents a deletion.
   pub changed: Arc<BTreeMap<String, Option<ChangedRow>>>,
   /// The changed keys (`$cid`) and the changed rows that currently exist; `None` while `changed` is empty.
   pub overlay: Option<(Arc<MemTable>, Arc<MemTable>)>,
+  /// Direct handle to the single live changed `RecordBatch` (same buffers as `overlay.1`).
+  pub overlay_live: Option<RecordBatch>,
   pub overlay_bytes: usize,
-  /// Pure-Rust STR R-tree spatial index per `Kind::Geopoint` column (exact when `changed` is empty or `base_rows == 0`).
+  /// Pure-Rust STR R-tree spatial index per `Kind::Geopoint` column over `base_batches` (or `overlay_live` when `base_rows == 0`).
   pub spatial: HashMap<String, Arc<SpatialTree>>,
 }
 
@@ -112,24 +183,79 @@ impl OwnerTypeStore {
   pub fn empty(empty_base: Arc<MemTable>) -> Self {
     Self {
       base: empty_base,
+      base_batches: Arc::default(),
       base_rows: 0,
       base_bytes: 0,
+      base_meta: BaseReadMeta::default(),
       changed: Arc::default(),
       overlay: None,
+      overlay_live: None,
       overlay_bytes: 0,
       spatial: HashMap::new(),
     }
   }
 
+  /// Constructs an `OwnerTypeStore` from finalized base Arrow batches, building spatial indexes and `BaseReadMeta`.
+  pub fn from_base_batches(def: &TypeDef, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<Self, Failure> {
+    let base_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let base_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    let spatial = build_spatial_from_batches(def, &batches)?;
+    let base_meta = compute_base_read_meta(def, &batches)?;
+    let base_batches = Arc::new(batches);
+    let base = table_of(schema, base_batches.as_ref().clone())?;
+    Ok(Self {
+      base,
+      base_batches,
+      base_rows,
+      base_bytes,
+      base_meta,
+      changed: Arc::default(),
+      overlay: None,
+      overlay_live: None,
+      overlay_bytes: 0,
+      spatial,
+    })
+  }
+
   pub fn bytes(&self) -> usize { self.base_bytes.saturating_add(self.overlay_bytes) }
 
-  /// Whether `self.spatial` reflects 100% of this owner's current rows (no uncompacted overlay over non-empty base).
-  pub fn spatial_is_complete(&self) -> bool { self.changed.is_empty() || self.base_rows == 0 }
+  /// Takes matching rows directly from `base_batches` (or `overlay_live` when `base_rows == 0`) by `(batch_idx, row_idx)`.
+  pub fn take_indexed_locs(&self, mut locs: Vec<RowLoc>) -> Result<Vec<RecordBatch>, Failure> {
+    if locs.is_empty() {
+      return Ok(Vec::new());
+    }
+    locs.sort_unstable();
+    let source_slice: &[RecordBatch] = if self.base_rows == 0 {
+      match &self.overlay_live {
+        Some(batch) => std::slice::from_ref(batch),
+        None => return Ok(Vec::new()),
+      }
+    } else {
+      self.base_batches.as_slice()
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < locs.len() {
+      let b_idx = locs[i].batch_idx as usize;
+      let mut j = i + 1;
+      while j < locs.len() && locs[j].batch_idx as usize == b_idx {
+        j += 1;
+      }
+      let indices = UInt32Array::from_iter_values(locs[i..j].iter().map(|loc| loc.row_idx));
+      let taken = take_record_batch(&source_slice[b_idx], &indices).map_err(internal)?;
+      if taken.num_rows() > 0 {
+        out.push(taken);
+      }
+      i = j;
+    }
+    Ok(out)
+  }
 
   /// Rebuilds ONLY this owner's overlay tables from its `changed` delta map.
   pub fn refresh(&mut self, def: &TypeDef, schema: &SchemaRef, ranks: &HashMap<String, i64>) -> Result<(), Failure> {
     if self.changed.is_empty() {
       self.overlay = None;
+      self.overlay_live = None;
       self.overlay_bytes = 0;
       if self.base_rows == 0 { self.spatial.clear(); }
       return Ok(());
@@ -148,12 +274,13 @@ impl OwnerTypeStore {
     let live = builder.finish(schema.clone())?;
     let live_bytes = live.get_array_memory_size();
     let (keys_table, keys_bytes) = strings_table(strings_schema(&["$cid"]), vec![ids])?;
-    let live_table = Arc::new(MemTable::try_new(schema.clone(), vec![vec![live]]).map_err(internal)?);
-    self.overlay = Some((keys_table, live_table));
-    self.overlay_bytes = keys_bytes.saturating_add(live_bytes).saturating_add(delta_heap);
+    let live_table = Arc::new(MemTable::try_new(schema.clone(), vec![vec![live.clone()]]).map_err(internal)?);
     if self.base_rows == 0 {
-      self.spatial = build_spatial_from_changed(def, &self.changed);
+      self.spatial = build_spatial_from_batches(def, std::slice::from_ref(&live))?;
     }
+    self.overlay = Some((keys_table, live_table));
+    self.overlay_live = Some(live);
+    self.overlay_bytes = keys_bytes.saturating_add(live_bytes).saturating_add(delta_heap);
     Ok(())
   }
 }
@@ -391,20 +518,13 @@ pub async fn compact_type_owner(snapshot: &mut Snapshot, kind: &str, owner: &str
     .collect();
   let new_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
   let new_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-  let spatial = build_spatial_from_batches(&def, &batches)?;
 
   let store_mut = Arc::make_mut(snapshot.types.get_mut(kind).unwrap());
   if new_rows == 0 {
     store_mut.owners.remove(owner);
   } else {
-    let entry = store_mut.owners.get_mut(owner).unwrap();
-    entry.base = table_of(schema, batches)?;
-    entry.base_rows = new_rows;
-    entry.base_bytes = new_bytes;
-    entry.changed = Arc::default();
-    entry.overlay = None;
-    entry.overlay_bytes = 0;
-    entry.spatial = spatial;
+    let rebuilt = OwnerTypeStore::from_base_batches(&def, schema, batches)?;
+    store_mut.owners.insert(owner.to_string(), rebuilt);
   }
   snapshot.objects = snapshot.objects.saturating_sub(old_rows).saturating_add(new_rows);
   snapshot.bytes = snapshot.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
@@ -553,12 +673,17 @@ impl<'a> ObjectLoadAccumulator<'a> {
       }
       if base_rows > 0 {
         let spatial = build_spatial_from_batches(self.def, &batches)?;
+        let base_meta = compute_base_read_meta(self.def, &batches)?;
+        let base_batches = Arc::new(batches);
         owner_stores.insert(owner, OwnerTypeStore {
-          base: table_of(self.schema.clone(), batches)?,
+          base: table_of(self.schema.clone(), base_batches.as_ref().clone())?,
+          base_batches,
           base_rows,
           base_bytes,
+          base_meta,
           changed: Arc::default(),
           overlay: None,
+          overlay_live: None,
           overlay_bytes: 0,
           spatial,
         });

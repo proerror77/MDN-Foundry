@@ -7,7 +7,7 @@
 //! Marking masks (`CAST(NULL AS <type>)` / `CASE WHEN <pred> THEN col ELSE NULL END`) so hidden
 //! values can never leak via `WHERE` / row-count side channels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -376,7 +376,7 @@ async fn build_object_view(
     return Ok(empty_table(empty_schema_for_columns(&spec.columns))?);
   }
   let frame = objects(snapshot, owner, &spec.name, None).await?;
-  owner.read(&spec.name, frame.clone(), false)?;
+  owner.read_full_base(&spec.name, false);
   let kinds = kinds_of(snapshot, owner, &spec.name)?;
   let mut exprs = Vec::with_capacity(spec.columns.len());
   for col in &spec.columns {
@@ -402,7 +402,7 @@ async fn build_interface_view(
       continue;
     }
     let frame = objects(snapshot, owner, &imp.object_type, None).await?;
-    owner.read(&imp.object_type, frame.clone(), false)?;
+    owner.read_full_base(&imp.object_type, false);
     let kinds = kinds_of(snapshot, owner, &imp.object_type)?;
     let mut exprs = Vec::with_capacity(spec.columns.len() + 1);
     let col_map: HashMap<&str, &SqlColumnSpec> =
@@ -437,7 +437,7 @@ async fn build_link_view(
   let mut frame = edges(snapshot, owner, &spec.name)?;
   if !spec.from_type.is_empty() {
     let from_base = base(snapshot, owner, &spec.from_type).await?;
-    owner.read(&spec.from_type, from_base.clone(), false)?;
+    owner.read_full_base(&spec.from_type, false);
     let from_ids = from_base
       .select(vec![column("$id").alias("$lfrom")])
       .map_err(internal)?;
@@ -447,7 +447,7 @@ async fn build_link_view(
   }
   if !spec.to_type.is_empty() {
     let to_base = base(snapshot, owner, &spec.to_type).await?;
-    owner.read(&spec.to_type, to_base.clone(), false)?;
+    owner.read_full_base(&spec.to_type, false);
     let to_ids = to_base
       .select(vec![column("$id").alias("$lto")])
       .map_err(internal)?;
@@ -628,37 +628,86 @@ pub async fn execute_sql_query_with_limits(
   let want_explain = request.explain;
 
   let fut = async move {
-    // Register authorized ObjectTypes with pre-query property/cell masks baked in.
+    // Parse the SQL statement once and discover ONLY the tables/interfaces/links actually referenced,
+    // so untouched catalog tables are neither registered nor audited in `read_stats`.
+    let initial_state = sql_ctx.state();
+    let dialect = initial_state.config().options().sql_parser.dialect;
+    let statement = initial_state
+      .sql_to_statement(&sql_text, &dialect)
+      .map_err(map_sql_error)?;
+    let table_refs = initial_state
+      .resolve_table_references(&statement)
+      .map_err(map_sql_error)?;
+
+    let mut public_refs: HashSet<String> = HashSet::new();
+    let mut links_refs: HashSet<String> = HashSet::new();
+    for tref in &table_refs {
+      let catalog_ok = matches!(tref.catalog(), None | Some("datafusion"));
+      if !catalog_ok {
+        continue;
+      }
+      match tref.schema() {
+        None | Some("public") => {
+          public_refs.insert(tref.table().to_string());
+        }
+        Some("links") => {
+          links_refs.insert(tref.table().to_string());
+        }
+        _ => {}
+      }
+    }
+
+    // Register ONLY referenced ObjectTypes with pre-query property/cell masks baked in.
     for spec in &object_types {
+      if !public_refs.contains(&spec.name) {
+        continue;
+      }
       let provider = build_object_view(snapshot, &owner_ctx, spec).await?;
       public_schema
         .register_table(spec.name.clone(), provider)
         .map_err(internal)?;
     }
 
-    // Register authorized Interfaces with per-type property masks + "$objectType" UNION ALL.
+    // Register ONLY referenced Interfaces with per-type property masks + "$objectType" UNION ALL.
     for spec in &interfaces {
+      if !public_refs.contains(&spec.name) {
+        continue;
+      }
       let provider = build_interface_view(snapshot, &owner_ctx, spec).await?;
       public_schema
         .register_table(spec.name.clone(), provider)
         .map_err(internal)?;
     }
 
-    // Register authorized LinkTypes in the `"links"` schema, semi-joined against readable endpoint rows.
-    if !link_types.is_empty() {
+    // Register ONLY referenced LinkTypes in the `"links"` schema, semi-joined against readable endpoint rows.
+    if !links_refs.is_empty() && !link_types.is_empty() {
       let links_schema = Arc::new(MemorySchemaProvider::new());
+      let mut any_registered = false;
       for spec in &link_types {
+        if !links_refs.contains(&spec.name) {
+          continue;
+        }
         let provider = build_link_view(snapshot, &owner_ctx, spec).await?;
         links_schema
           .register_table(spec.name.clone(), provider)
           .map_err(internal)?;
+        any_registered = true;
       }
-      catalog
-        .register_schema("links", links_schema)
-        .map_err(internal)?;
+      if any_registered {
+        catalog
+          .register_schema("links", links_schema)
+          .map_err(internal)?;
+      }
     }
+
+    let plan = sql_ctx
+      .state()
+      .statement_to_plan(statement)
+      .await
+      .map_err(map_sql_error)?;
+    sql_options.verify_plan(&plan).map_err(map_sql_error)?;
     let mut df = sql_ctx
-      .sql_with_options(&sql_text, sql_options)
+      .execute_logical_plan(plan)
       .await
       .map_err(map_sql_error)?;
 
@@ -759,7 +808,7 @@ pub async fn execute_sql_query_with_limits(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::arrow_util::{empty_table, strings_table, table_of, ObjectBuilder};
+  use crate::arrow_util::{empty_table, strings_table, ObjectBuilder};
   use crate::store::{LinkStore, OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore};
   use crate::types::{edge_schema, object_schema, LoadRequest, TypeDef};
   use datafusion::arrow::array::StringBuilder;
@@ -795,13 +844,13 @@ mod tests {
     ob.push(&order_def, "o2", &json!({"id":"o2","region":"EU","amount":250,"secretCode":"TOP-500","tier":"basic"}), &ranks);
     let order_schema = object_schema(&order_def);
     let order_batch = ob.finish(order_schema.clone()).unwrap();
-    let order_table = table_of(order_schema.clone(), vec![order_batch]).unwrap();
+    let order_owner = OwnerTypeStore::from_base_batches(&order_def, order_schema.clone(), vec![order_batch]).unwrap();
 
     let mut ib = ObjectBuilder::new(&item_def);
     ib.push(&item_def, "i1", &json!({"id":"i1","title":"Widget","price":19.5}), &ranks);
     let item_schema = object_schema(&item_def);
     let item_batch = ib.finish(item_schema.clone()).unwrap();
-    let item_table = table_of(item_schema.clone(), vec![item_batch]).unwrap();
+    let item_owner = OwnerTypeStore::from_base_batches(&item_def, item_schema.clone(), vec![item_batch]).unwrap();
 
     let mut from_b = StringBuilder::new();
     let mut to_b = StringBuilder::new();
@@ -811,15 +860,7 @@ mod tests {
 
     let mut types = HashMap::new();
     let mut order_owners = HashMap::new();
-    order_owners.insert("alice".to_string(), OwnerTypeStore {
-      base: order_table,
-      base_rows: 2,
-      base_bytes: 1024,
-      changed: Arc::default(),
-      overlay: None,
-      overlay_bytes: 0,
-      spatial: HashMap::new(),
-    });
+    order_owners.insert("alice".to_string(), order_owner);
     types.insert("Order".to_string(), Arc::new(TypeStore {
       def: Arc::new(order_def.clone()),
       empty: empty_table(order_schema.clone()).unwrap(),
@@ -828,15 +869,7 @@ mod tests {
     }));
 
     let mut item_owners = HashMap::new();
-    item_owners.insert("alice".to_string(), OwnerTypeStore {
-      base: item_table,
-      base_rows: 1,
-      base_bytes: 512,
-      changed: Arc::default(),
-      overlay: None,
-      overlay_bytes: 0,
-      spatial: HashMap::new(),
-    });
+    item_owners.insert("alice".to_string(), item_owner);
     types.insert("Item".to_string(), Arc::new(TypeStore {
       def: Arc::new(item_def.clone()),
       empty: empty_table(item_schema.clone()).unwrap(),
@@ -1155,5 +1188,140 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(ok["rowCount"], json!(1));
+  }
+
+  #[tokio::test]
+  async fn sql_plan_driven_read_stats_audits_only_referenced_tables_and_enforces_rls() {
+    let mut snapshot = make_snapshot();
+    // Mark Order as classified with rank & compartments in a fresh classified Order store
+    let order_def = TypeDef {
+      name: "Order".to_string(),
+      columns: vec![
+        ColumnDef { name: "id".to_string(), kind: Kind::String },
+        ColumnDef { name: "region".to_string(), kind: Kind::String },
+        ColumnDef { name: "amount".to_string(), kind: Kind::Integer },
+      ],
+      classification: Some("classification".to_string()),
+      classified_fields: vec![],
+    };
+    let ranks = HashMap::from([("PUBLIC".to_string(), 1), ("SECRET".to_string(), 3)]);
+    let mut ob = ObjectBuilder::new(&order_def);
+    ob.push(&order_def, "o1", &json!({"id":"o1","region":"US","amount":100,"classification":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+    ob.push(&order_def, "o2", &json!({"id":"o2","region":"EU","amount":250,"classification":{"sensitivity":"SECRET","compartments":["B"]}}), &ranks);
+    let order_schema = object_schema(&order_def);
+    let order_batch = ob.finish(order_schema.clone()).unwrap();
+    let order_owner = OwnerTypeStore::from_base_batches(&order_def, order_schema.clone(), vec![order_batch]).unwrap();
+    snapshot.classified.insert("Order".to_string());
+    snapshot.types.insert("Order".to_string(), Arc::new(TypeStore {
+      def: Arc::new(order_def),
+      empty: empty_table(order_schema.clone()).unwrap(),
+      schema: order_schema,
+      owners: HashMap::from([("alice".to_string(), order_owner)]),
+    }));
+
+    let all_objects = || vec![
+      SqlObjectTypeSpec {
+        name: "Order".to_string(),
+        columns: vec![
+          SqlColumnSpec { name: "id".to_string(), kind: Kind::String, source: None, hidden: false, policy: None },
+          SqlColumnSpec { name: "region".to_string(), kind: Kind::String, source: None, hidden: false, policy: None },
+          SqlColumnSpec { name: "amount".to_string(), kind: Kind::Integer, source: None, hidden: false, policy: None },
+        ],
+        denied: false,
+      },
+      SqlObjectTypeSpec {
+        name: "Item".to_string(),
+        columns: vec![
+          SqlColumnSpec { name: "id".to_string(), kind: Kind::String, source: None, hidden: false, policy: None },
+          SqlColumnSpec { name: "title".to_string(), kind: Kind::String, source: None, hidden: false, policy: None },
+        ],
+        denied: false,
+      },
+    ];
+    let all_ifaces = || vec![SqlInterfaceSpec {
+      name: "Entity".to_string(),
+      columns: vec![ColumnDef { name: "id".to_string(), kind: Kind::String }],
+      implementations: vec![
+        SqlInterfaceImplSpec {
+          object_type: "Order".to_string(),
+          columns: vec![SqlColumnSpec { name: "id".to_string(), kind: Kind::String, source: None, hidden: false, policy: None }],
+          denied: false,
+        },
+        SqlInterfaceImplSpec {
+          object_type: "Item".to_string(),
+          columns: vec![SqlColumnSpec { name: "id".to_string(), kind: Kind::String, source: None, hidden: false, policy: None }],
+          denied: false,
+        },
+      ],
+    }];
+    let all_links = || vec![SqlLinkTypeSpec {
+      name: "HasItem".to_string(),
+      denied: false,
+      from_type: "Order".to_string(),
+      to_type: "Item".to_string(),
+      from_denied: false,
+      to_denied: false,
+    }];
+    let all_members = || vec![
+      MemberSpec { r#type: "Order".to_string(), track: false, markings: None, classified_fields: vec![] },
+      MemberSpec { r#type: "Item".to_string(), track: false, markings: None, classified_fields: vec![] },
+    ];
+
+    // 1. Single-table SQL: ONLY Order audited (with exact rank=3, compartments=["A","B"], count=2), NOT untouched Item!
+    let r1 = execute_sql_query(&snapshot, SqlQueryRequest {
+      owner: "alice".into(), scopes: vec!["alice".into()], type_scopes: HashMap::new(),
+      sql: r#"SELECT "id" FROM "Order" WHERE "region" = 'US'"#.into(),
+      parameters: HashMap::new(), object_types: all_objects(), interfaces: all_ifaces(), link_types: all_links(),
+      members: all_members(), rows: HashMap::new(), derived: HashMap::new(), parent_filters: HashMap::new(),
+      projection: None, min_commit: None, min_commits: HashMap::new(), wait_ms: None, scenario: None,
+      max_rows: Some(100), timeout_ms: Some(5000), explain: false,
+    }, None).await.unwrap();
+    let reads1 = r1["reads"].as_array().unwrap();
+    assert_eq!(reads1.len(), 1);
+    assert_eq!(reads1[0]["type"], json!("Order"));
+    assert_eq!(reads1[0]["count"], json!(2));
+    assert_eq!(reads1[0]["rank"], json!(3));
+    assert_eq!(reads1[0]["compartments"], json!(["A", "B"]));
+
+    // 2. Interface SQL: BOTH Order and Item audited!
+    let r2 = execute_sql_query(&snapshot, SqlQueryRequest {
+      owner: "alice".into(), scopes: vec!["alice".into()], type_scopes: HashMap::new(),
+      sql: r#"SELECT "id", "$objectType" FROM "Entity""#.into(),
+      parameters: HashMap::new(), object_types: all_objects(), interfaces: all_ifaces(), link_types: all_links(),
+      members: all_members(), rows: HashMap::new(), derived: HashMap::new(), parent_filters: HashMap::new(),
+      projection: None, min_commit: None, min_commits: HashMap::new(), wait_ms: None, scenario: None,
+      max_rows: Some(100), timeout_ms: Some(5000), explain: false,
+    }, None).await.unwrap();
+    let types2: HashSet<&str> = r2["reads"].as_array().unwrap().iter().map(|r| r["type"].as_str().unwrap()).collect();
+    assert_eq!(types2, HashSet::from(["Order", "Item"]));
+
+    // 3. LinkType SQL: BOTH endpoint types (Order, Item) audited!
+    let r3 = execute_sql_query(&snapshot, SqlQueryRequest {
+      owner: "alice".into(), scopes: vec!["alice".into()], type_scopes: HashMap::new(),
+      sql: r#"SELECT "from_id", "to_id" FROM "links"."HasItem""#.into(),
+      parameters: HashMap::new(), object_types: all_objects(), interfaces: all_ifaces(), link_types: all_links(),
+      members: all_members(), rows: HashMap::new(), derived: HashMap::new(), parent_filters: HashMap::new(),
+      projection: None, min_commit: None, min_commits: HashMap::new(), wait_ms: None, scenario: None,
+      max_rows: Some(100), timeout_ms: Some(5000), explain: false,
+    }, None).await.unwrap();
+    let types3: HashSet<&str> = r3["reads"].as_array().unwrap().iter().map(|r| r["type"].as_str().unwrap()).collect();
+    assert_eq!(types3, HashSet::from(["Order", "Item"]));
+
+    // 4. RLS-filtered SQL: read_stats sees ONLY RLS-visible Order row (o1: count=1, rank=1, compartments=["A"])!
+    let r4 = execute_sql_query(&snapshot, SqlQueryRequest {
+      owner: "alice".into(), scopes: vec!["alice".into()], type_scopes: HashMap::new(),
+      sql: r#"SELECT "id" FROM "Order""#.into(),
+      parameters: HashMap::new(), object_types: all_objects(), interfaces: all_ifaces(), link_types: all_links(),
+      members: all_members(),
+      rows: HashMap::from([("Order".to_string(), Predicate::Eq { column: "region".into(), value: json!("US") })]),
+      derived: HashMap::new(), parent_filters: HashMap::new(),
+      projection: None, min_commit: None, min_commits: HashMap::new(), wait_ms: None, scenario: None,
+      max_rows: Some(100), timeout_ms: Some(5000), explain: false,
+    }, None).await.unwrap();
+    let reads4 = r4["reads"].as_array().unwrap();
+    assert_eq!(reads4.len(), 1);
+    assert_eq!(reads4[0]["count"], json!(1));
+    assert_eq!(reads4[0]["rank"], json!(1));
+    assert_eq!(reads4[0]["compartments"], json!(["A"]));
   }
 }

@@ -300,12 +300,7 @@ pub fn data_type(kind: Kind) -> DataType {
   }
 }
 
-/// The canonical reference key: `canonical({type,id})` orders by the JSON-encoded id, then the JSON-encoded type.
-pub fn ref_key(kind: &str, id: &str) -> String {
-  format!("{}{}", serde_json::to_string(id).unwrap(), serde_json::to_string(kind).unwrap())
-}
-
-pub fn quote(identifier: &str) -> String { format!("\"{}\"", identifier.replace('"', "\"\"")) }
+pub use eigos_kernel_core::key::{cmp_json_str, quote, ref_key, write_ref_key_with_encoded_type};
 
 /// Legacy per-owner object table schema (without `$revision` and `__raw_json`), kept for backward-compatible Parquet restore.
 pub fn legacy_object_schema(def: &TypeDef) -> SchemaRef {

@@ -1,7 +1,6 @@
 //! Arrow array/batch builders, direct typed extraction (without JSON round-tripping), and hashing/comparison helpers.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -15,8 +14,10 @@ use datafusion::arrow::datatypes::{
 use datafusion::datasource::MemTable;
 use serde_json::{Map, Number, Value};
 
-use crate::spatial::encode_geopoint;
-use crate::types::{internal, partitions, ref_key, Failure, Kind, TypeDef};
+pub use eigos_kernel_core::key::{cmp_f64, fnv1a, fnv1a_update, FNV1A_OFFSET_BASIS};
+
+use crate::spatial::encode_geopoint_into;
+use crate::types::{internal, partitions, write_ref_key_with_encoded_type, Failure, Kind, TypeDef};
 
 /// Spreads batches over the given number of partitions so scans run in parallel without empty-partition overhead.
 pub fn spread(batches: Vec<RecordBatch>, parts: usize) -> Vec<Vec<RecordBatch>> {
@@ -60,6 +61,65 @@ enum ValueBuilder {
   Geopoint(StringBuilder),
 }
 
+impl ValueBuilder {
+  #[inline]
+  fn append_value_opt(&mut self, value: Option<&Value>, geo_buf: &mut String) -> usize {
+    match self {
+      ValueBuilder::String(b) => {
+        let s = value.and_then(Value::as_str);
+        b.append_option(s);
+        4usize.saturating_add(s.map_or(0, str::len))
+      }
+      ValueBuilder::Integer(b) => {
+        b.append_option(value.and_then(Value::as_i64));
+        8
+      }
+      ValueBuilder::Number(b) => {
+        b.append_option(value.and_then(Value::as_f64));
+        8
+      }
+      ValueBuilder::Boolean(b) => {
+        b.append_option(value.and_then(Value::as_bool));
+        1
+      }
+      ValueBuilder::Strings(b) => {
+        let mut bytes = 4usize;
+        match value.and_then(Value::as_array) {
+          Some(items) => {
+            for item in items {
+              let s = item.as_str();
+              bytes = bytes.saturating_add(4).saturating_add(s.map_or(0, str::len));
+              b.values().append_option(s);
+            }
+            b.append(true);
+          }
+          None => b.append(false),
+        }
+        bytes
+      }
+      ValueBuilder::Geopoint(b) => {
+        if let Some(v) = value
+          && encode_geopoint_into(v, geo_buf)
+        {
+          b.append_value(geo_buf.as_str());
+          4usize.saturating_add(geo_buf.len())
+        } else {
+          b.append_null();
+          4
+        }
+      }
+    }
+  }
+}
+
+/// Pre-sorted dispatch entry for single-pass sorted-merge over `serde_json::Map` (`BTreeMap`).
+struct SortedTarget {
+  name: String,
+  col_idx: Option<usize>,
+  is_classification: bool,
+  classified_idx: Option<usize>,
+}
+
 /// Conservative lower-bound overhead (bytes) for an active per-owner builder before flushing to a RecordBatch.
 /// Strictly smaller than Arrow's minimum 64-byte-aligned 2-column batch allocation (256 bytes), while
 /// ensuring many small owners still count toward `EIGOS_KERNEL_MAX_BYTES` during streaming loads.
@@ -73,6 +133,16 @@ pub struct ObjectBuilder {
   present_classified: Option<ListBuilder<StringBuilder>>,
   revision: Int64Builder,
   raw_json: StringBuilder,
+  /// Pre-encoded JSON string for `def.name` (computed once per builder, not per row).
+  encoded_type: String,
+  /// Reusable scratch buffer for `ref_key` formatting.
+  key_buf: String,
+  /// Reusable scratch buffer for `"CRS|lat|lng"` geopoint formatting.
+  geo_buf: String,
+  /// Lexicographically sorted field targets for single-pass merge with `serde_json::Map`.
+  sorted_targets: Vec<SortedTarget>,
+  /// Reusable presence bitmap aligned with `def.classified_fields`.
+  present_flags: Vec<bool>,
   pub len: usize,
   pub estimated_bytes: usize,
 }
@@ -87,6 +157,44 @@ impl ObjectBuilder {
       Kind::Strings => ValueBuilder::Strings(ListBuilder::new(StringBuilder::new())),
       Kind::Geopoint => ValueBuilder::Geopoint(StringBuilder::new()),
     }).collect();
+
+    let mut targets_map: BTreeMap<String, SortedTarget> = BTreeMap::new();
+    for (idx, c) in def.columns.iter().enumerate() {
+      targets_map
+        .entry(c.name.clone())
+        .or_insert_with(|| SortedTarget {
+          name: c.name.clone(),
+          col_idx: None,
+          is_classification: false,
+          classified_idx: None,
+        })
+        .col_idx = Some(idx);
+    }
+    if let Some(name) = &def.classification {
+      targets_map
+        .entry(name.clone())
+        .or_insert_with(|| SortedTarget {
+          name: name.clone(),
+          col_idx: None,
+          is_classification: false,
+          classified_idx: None,
+        })
+        .is_classification = true;
+    }
+    for (idx, field) in def.classified_fields.iter().enumerate() {
+      targets_map
+        .entry(field.clone())
+        .or_insert_with(|| SortedTarget {
+          name: field.clone(),
+          col_idx: None,
+          is_classification: false,
+          classified_idx: None,
+        })
+        .classified_idx = Some(idx);
+    }
+    let sorted_targets: Vec<SortedTarget> = targets_map.into_values().collect();
+    let encoded_type = serde_json::to_string(&def.name).unwrap();
+
     Self {
       id: StringBuilder::new(),
       key: StringBuilder::new(),
@@ -95,6 +203,11 @@ impl ObjectBuilder {
       present_classified: (!def.classified_fields.is_empty()).then(|| ListBuilder::new(StringBuilder::new())),
       revision: Int64Builder::new(),
       raw_json: StringBuilder::new(),
+      encoded_type,
+      key_buf: String::with_capacity(64),
+      geo_buf: String::with_capacity(48),
+      sorted_targets,
+      present_flags: vec![false; def.classified_fields.len()],
       len: 0,
       estimated_bytes: 0,
     }
@@ -116,60 +229,71 @@ impl ObjectBuilder {
     raw_json: Option<&str>,
     ranks: &HashMap<String, i64>,
   ) -> usize {
-    let key = ref_key(&def.name, id);
-    let mut row_bytes = 8usize.saturating_add(id.len()).saturating_add(key.len());
+    write_ref_key_with_encoded_type(&mut self.key_buf, id, &self.encoded_type);
+    let mut row_bytes = 8usize.saturating_add(id.len()).saturating_add(self.key_buf.len());
     self.id.append_value(id);
-    self.key.append_value(&key);
-    for (builder, c) in self.values.iter_mut().zip(&def.columns) {
-      let value = properties.get(&c.name);
-      // The published schema validated stored values, so a value of another kind cannot occur; it reads as null.
-      match builder {
-        ValueBuilder::String(b) => {
-          let s = value.and_then(Value::as_str);
-          row_bytes = row_bytes.saturating_add(4).saturating_add(s.map_or(0, str::len));
-          b.append_option(s);
-        }
-        ValueBuilder::Integer(b) => {
-          row_bytes = row_bytes.saturating_add(8);
-          b.append_option(value.and_then(Value::as_i64));
-        }
-        ValueBuilder::Number(b) => {
-          row_bytes = row_bytes.saturating_add(8);
-          b.append_option(value.and_then(Value::as_f64));
-        }
-        ValueBuilder::Boolean(b) => {
-          row_bytes = row_bytes.saturating_add(1);
-          b.append_option(value.and_then(Value::as_bool));
-        }
-        ValueBuilder::Strings(b) => {
-          row_bytes = row_bytes.saturating_add(4);
-          match value.and_then(Value::as_array) {
-            Some(items) => {
-              for item in items {
-                let s = item.as_str();
-                row_bytes = row_bytes.saturating_add(4).saturating_add(s.map_or(0, str::len));
-                b.values().append_option(s);
-              }
-              b.append(true);
+    self.key.append_value(self.key_buf.as_str());
+
+    let mut label_val: Option<&Value> = None;
+    if !self.present_flags.is_empty() {
+      self.present_flags.fill(false);
+    }
+
+    if let Some(obj) = properties.as_object() {
+      // Single linear sorted-merge over `serde_json::Map` (BTreeMap) and `sorted_targets`,
+      // avoiding repeated O(log M) tree traversals per column.
+      let mut obj_iter = obj.iter().peekable();
+      for target in &self.sorted_targets {
+        let mut matched: Option<&Value> = None;
+        while let Some(&(k, v)) = obj_iter.peek() {
+          match k.as_str().cmp(target.name.as_str()) {
+            std::cmp::Ordering::Less => {
+              obj_iter.next();
             }
-            None => b.append(false),
+            std::cmp::Ordering::Equal => {
+              matched = Some(v);
+              obj_iter.next();
+              break;
+            }
+            std::cmp::Ordering::Greater => break,
           }
         }
-        ValueBuilder::Geopoint(b) => {
-          let encoded = value.and_then(encode_geopoint);
-          row_bytes = row_bytes.saturating_add(4).saturating_add(encoded.as_ref().map_or(0, String::len));
-          b.append_option(encoded.as_deref());
+        if let Some(col_idx) = target.col_idx {
+          row_bytes = row_bytes.saturating_add(self.values[col_idx].append_value_opt(matched, &mut self.geo_buf));
+        }
+        if target.is_classification {
+          label_val = matched.filter(|v| !v.is_null());
+        }
+        if let Some(cf_idx) = target.classified_idx
+          && matched.is_some_and(|v| !v.is_null())
+        {
+          self.present_flags[cf_idx] = true;
         }
       }
+    } else {
+      for builder in &mut self.values {
+        row_bytes = row_bytes.saturating_add(builder.append_value_opt(None, &mut self.geo_buf));
+      }
     }
-    if let (Some((rank, compartments)), Some(name)) = (self.label.as_mut(), def.classification.as_deref()) {
+
+    if let Some((rank, compartments)) = self.label.as_mut() {
       // A row classification is `{sensitivity, compartments}`; a missing one adds nothing to the observed label.
-      let label = properties.get(name).filter(|v| !v.is_null());
       row_bytes = row_bytes.saturating_add(12);
-      rank.append_option(label.and_then(|l| l.get("sensitivity")).and_then(Value::as_str).and_then(|s| ranks.get(s).copied()));
-      match label {
+      match label_val {
         Some(l) => {
-          if let Some(items) = l.get("compartments").and_then(Value::as_array) {
+          let mut sens_str: Option<&str> = None;
+          let mut comps_arr: Option<&Vec<Value>> = None;
+          if let Some(lobj) = l.as_object() {
+            for (k, v) in lobj {
+              match k.as_str() {
+                "sensitivity" => sens_str = v.as_str(),
+                "compartments" => comps_arr = v.as_array(),
+                _ => {}
+              }
+            }
+          }
+          rank.append_option(sens_str.and_then(|s| ranks.get(s).copied()));
+          if let Some(items) = comps_arr {
             for tag in items.iter().filter_map(Value::as_str) {
               row_bytes = row_bytes.saturating_add(4).saturating_add(tag.len());
               compartments.values().append_value(tag);
@@ -177,13 +301,16 @@ impl ObjectBuilder {
           }
           compartments.append(true);
         }
-        None => compartments.append(false),
+        None => {
+          rank.append_null();
+          compartments.append(false);
+        }
       }
     }
     if let Some(pc) = self.present_classified.as_mut() {
       row_bytes = row_bytes.saturating_add(4);
-      for field in &def.classified_fields {
-        if properties.get(field).is_some_and(|v| !v.is_null()) {
+      for (idx, field) in def.classified_fields.iter().enumerate() {
+        if self.present_flags[idx] {
           row_bytes = row_bytes.saturating_add(4).saturating_add(field.len());
           pc.values().append_value(field);
         }
@@ -231,24 +358,8 @@ impl ObjectBuilder {
   }
 }
 
-/// FNV-1a 64-bit hash: stable across processes and builds.
-pub fn fnv1a(text: &str) -> u64 {
-  let mut hash = 0xcbf2_9ce4_8422_2325u64;
-  for byte in text.bytes() {
-    hash ^= byte as u64;
-    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-  }
-  hash
-}
-
-/// Compares two finite or non-finite floats identically to Arrow Float64 ordering, normalizing -0.0 to 0.0.
-pub fn cmp_f64(a: f64, b: f64) -> Ordering {
-  let a = if a == 0.0 { 0.0 } else { a };
-  let b = if b == 0.0 { 0.0 } else { b };
-  a.total_cmp(&b)
-}
-
 /// Reads an optional `&str` from any Arrow string array (`Utf8`, `LargeUtf8`, `Utf8View`).
+#[inline]
 pub fn str_at(array: &dyn Array, row: usize) -> Result<Option<&str>, Failure> {
   if array.is_null(row) { return Ok(None); }
   match array.data_type() {
@@ -260,11 +371,13 @@ pub fn str_at(array: &dyn Array, row: usize) -> Result<Option<&str>, Failure> {
 }
 
 /// Reads a required `&str` from any Arrow string array (`Utf8`, `LargeUtf8`, `Utf8View`).
+#[inline]
 pub fn req_str_at(array: &dyn Array, row: usize) -> Result<&str, Failure> {
   str_at(array, row)?.ok_or_else(|| internal("Unexpected null in non-null string column"))
 }
 
 /// Reads an optional `i64` from any Arrow signed integer array.
+#[inline]
 pub fn i64_at(array: &dyn Array, row: usize) -> Result<Option<i64>, Failure> {
   if array.is_null(row) { return Ok(None); }
   match array.data_type() {
@@ -279,6 +392,7 @@ pub fn i64_at(array: &dyn Array, row: usize) -> Result<Option<i64>, Failure> {
 }
 
 /// Reads an optional `f64` from an Arrow float or integer array.
+#[inline]
 pub fn f64_at(array: &dyn Array, row: usize) -> Result<Option<f64>, Failure> {
   if array.is_null(row) { return Ok(None); }
   match array.data_type() {
@@ -291,6 +405,7 @@ pub fn f64_at(array: &dyn Array, row: usize) -> Result<Option<f64>, Failure> {
 }
 
 /// Reads an optional `bool` from a `BooleanArray`.
+#[inline]
 pub fn bool_at(array: &dyn Array, row: usize) -> Result<Option<bool>, Failure> {
   if array.is_null(row) { return Ok(None); }
   match array.data_type() {
@@ -302,22 +417,158 @@ pub fn bool_at(array: &dyn Array, row: usize) -> Result<Option<bool>, Failure> {
 /// Collects all non-null strings from a `List<Utf8>` / `LargeList<Utf8>` cell into `out`.
 pub fn collect_string_list_cell(array: &dyn Array, row: usize, out: &mut BTreeSet<String>) -> Result<(), Failure> {
   if array.is_null(row) { return Ok(()); }
-  let values: ArrayRef = match array.data_type() {
-    DataType::List(_) => array.as_list::<i32>().value(row),
-    DataType::LargeList(_) => array.as_list::<i64>().value(row),
-    other => return Err(internal(format!("Expected string list array, got {other:?}"))),
-  };
-  for i in 0..values.len() {
-    if let Some(s) = str_at(values.as_ref(), i)?
-      && !out.contains(s)
-    {
-      out.insert(s.to_owned());
+  match array.data_type() {
+    DataType::List(_) => {
+      let list = array.as_list::<i32>();
+      let offsets = list.value_offsets();
+      let start = offsets[row] as usize;
+      let end = offsets[row + 1] as usize;
+      let values = list.values().as_ref();
+      for i in start..end {
+        if let Some(s) = str_at(values, i)? && !out.contains(s) {
+          out.insert(s.to_owned());
+        }
+      }
+      Ok(())
     }
+    DataType::LargeList(_) => {
+      let list = array.as_list::<i64>();
+      let offsets = list.value_offsets();
+      let start = offsets[row] as usize;
+      let end = offsets[row + 1] as usize;
+      let values = list.values().as_ref();
+      for i in start..end {
+        if let Some(s) = str_at(values, i)? && !out.contains(s) {
+          out.insert(s.to_owned());
+        }
+      }
+      Ok(())
+    }
+    other => Err(internal(format!("Expected string list array, got {other:?}"))),
+  }
+}
+
+/// Collects all non-null strings across every row of a `List<Utf8>` / `LargeList<Utf8>` array into `out`
+/// directly via value offsets without allocating per-row `ArrayRef` slices.
+pub fn collect_string_list_column(array: &dyn Array, out: &mut BTreeSet<String>) -> Result<(), Failure> {
+  match array.data_type() {
+    DataType::List(_) => {
+      let list = array.as_list::<i32>();
+      let offsets = list.value_offsets();
+      let values = list.values().as_ref();
+      if let DataType::Utf8 = values.data_type() {
+        let strs = values.as_string::<i32>();
+        for row in 0..list.len() {
+          if list.is_null(row) { continue; }
+          let start = offsets[row] as usize;
+          let end = offsets[row + 1] as usize;
+          for i in start..end {
+            if !strs.is_null(i) {
+              let s = strs.value(i);
+              if !out.contains(s) { out.insert(s.to_owned()); }
+            }
+          }
+        }
+        return Ok(());
+      }
+      for row in 0..list.len() {
+        if list.is_null(row) { continue; }
+        let start = offsets[row] as usize;
+        let end = offsets[row + 1] as usize;
+        for i in start..end {
+          if let Some(s) = str_at(values, i)? && !out.contains(s) {
+            out.insert(s.to_owned());
+          }
+        }
+      }
+      Ok(())
+    }
+    DataType::LargeList(_) => {
+      let list = array.as_list::<i64>();
+      let offsets = list.value_offsets();
+      let values = list.values().as_ref();
+      for row in 0..list.len() {
+        if list.is_null(row) { continue; }
+        let start = offsets[row] as usize;
+        let end = offsets[row + 1] as usize;
+        for i in start..end {
+          if let Some(s) = str_at(values, i)? && !out.contains(s) {
+            out.insert(s.to_owned());
+          }
+        }
+      }
+      Ok(())
+    }
+    other => Err(internal(format!("Expected string list array, got {other:?}"))),
+  }
+}
+
+/// Fast stack decimal formatting for `i64`, writing directly into a streaming FNV-1a hash.
+#[inline]
+pub fn fnv1a_update_i64(hash: &mut u64, v: i64) {
+  let mut buf = [0u8; 24];
+  let mut pos = buf.len();
+  let neg = v < 0;
+  let mut mag = v.unsigned_abs();
+  if mag == 0 {
+    pos -= 1;
+    buf[pos] = b'0';
+  } else {
+    while mag > 0 {
+      pos -= 1;
+      buf[pos] = b'0' + (mag % 10) as u8;
+      mag /= 10;
+    }
+  }
+  if neg {
+    pos -= 1;
+    buf[pos] = b'-';
+  }
+  fnv1a_update(hash, &buf[pos..]);
+}
+
+/// Streams a deterministic representation of an order-key cell directly into an FNV-1a hash,
+/// byte-identical to hashing `append_order_digest`.
+#[inline]
+pub fn fnv1a_update_order_cell(
+  hash: &mut u64,
+  scratch: &mut String,
+  array: &dyn Array,
+  row: usize,
+  kind: Kind,
+) -> Result<(), Failure> {
+  if array.is_null(row) {
+    fnv1a_update(hash, &[1u8]);
+    return Ok(());
+  }
+  match kind {
+    Kind::String => {
+      if let Some(s) = str_at(array, row)? { fnv1a_update(hash, s.as_bytes()); }
+    }
+    Kind::Integer => {
+      if let Some(v) = i64_at(array, row)? { fnv1a_update_i64(hash, v); }
+    }
+    Kind::Number => {
+      if let Some(v) = f64_at(array, row)? {
+        let v = if v == 0.0 { 0.0 } else { v };
+        scratch.clear();
+        let _ = write!(scratch, "{v}");
+        fnv1a_update(hash, scratch.as_bytes());
+      }
+    }
+    Kind::Boolean => {
+      if let Some(b) = bool_at(array, row)? {
+        fnv1a_update(hash, if b { b"true" } else { b"false" });
+      }
+    }
+    Kind::Strings => return Err(internal("Cannot digest string list as order key")),
+    Kind::Geopoint => return Err(internal("Cannot digest geopoint as order key")),
   }
   Ok(())
 }
 
 /// Appends a deterministic string representation of an order-key cell to `buf` for membership digesting.
+#[allow(dead_code)]
 pub fn append_order_digest(buf: &mut String, array: &dyn Array, row: usize, kind: Kind) -> Result<(), Failure> {
   if array.is_null(row) {
     buf.push('\u{1}');
