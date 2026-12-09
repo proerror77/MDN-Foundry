@@ -1146,6 +1146,10 @@ export class Database {
     await initializePipelineSyncSchedules(this);
     await initializeCandidateBundles(this);
     await initializeComputeRegistry(this);
+    await this.query(
+      `CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_endpoint_idx
+         ON ${s}.ml_prediction_outcomes (owner, ontology, endpoint_id, observed_at DESC)`,
+    );
     await initializeSolutionPackages(this);
     await this.query(catalogHistoryIndexes.map(index =>
       `CREATE INDEX IF NOT EXISTS ${index.name} ON ${s}.${index.table} ${index.definition}`).join(';'));

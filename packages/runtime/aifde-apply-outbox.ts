@@ -153,10 +153,17 @@ function mapOutboxRow(row: Record<string, unknown>): AiFdeApplyOutboxRecord {
 
 /**
  * Initializes the durable `aifde_apply_outbox` table in Foundry's PostgreSQL schema.
- * Safe to invoke multiple times (`CREATE TABLE IF NOT EXISTS`).
+ * Short-circuits via read-only `to_regclass` when the table already exists so non-owner
+ * runtime database roles (without `CREATE` on schema) never fail with `42501`.
  */
 export async function initializeAiFdeApplyOutbox(db: Database, client?: Sql): Promise<void> {
   const s = db.schema;
+  const exists = (await db.query<{ reg: string | null }>(
+    `SELECT to_regclass($1) AS reg`,
+    [`${s}.aifde_apply_outbox`],
+    client,
+  )).rows[0]?.reg;
+  if (exists) return;
   await db.query(
     `CREATE TABLE IF NOT EXISTS ${s}.aifde_apply_outbox (
        proposal_id text NOT NULL,

@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
 import { PermissionDenied } from '../core/identity.js';
 
 const format = 'eigos-component-source-secrets-v1';
@@ -99,4 +100,20 @@ export class ComponentSourceSecrets {
       throw new PermissionDenied('Source OAuth credential is unavailable');
     } finally { key?.fill(0); }
   }
+}
+
+/**
+ * Resolves `ComponentSourceSecrets` from `FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE` +
+ * `FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE` (and compatible `MDN_FOUNDRY_*` / `EIGOS_*` aliases)
+ * independently of pipeline snapshot storage configuration. Fails closed if only one path is set.
+ */
+export function configuredComponentSourceSecrets(
+  env: NodeJS.ProcessEnv = process.env,
+): ComponentSourceSecrets | undefined {
+  const bundle = foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env)?.trim();
+  const key = foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env)?.trim();
+  if (Boolean(bundle) !== Boolean(key)) {
+    throw new Error('Configure both FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE and FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE');
+  }
+  return bundle && key ? new ComponentSourceSecrets(bundle, key) : undefined;
 }

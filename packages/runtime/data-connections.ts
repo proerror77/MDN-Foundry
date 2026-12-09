@@ -20,7 +20,7 @@ import {
 } from '../ontology/classification.js';
 import type { PublishedOntology } from './metadata.js';
 import { Access, resource } from './access.js';
-import { ComponentSourceSecrets } from './component-source-secrets.js';
+import { ComponentSourceSecrets, configuredComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database, Sql } from './database.js';
 import { probeParquetBuffer, probeParquetFile, readParquetFile, readParquetRows } from './parquet-input.js';
 export { probeParquetBuffer, probeParquetFile } from './parquet-input.js';
@@ -250,12 +250,7 @@ export function configuredDataConnectionOptions(
   const allowedInputRoots = rawInputRoots
     ? rawInputRoots.split(',').map(s => s.trim()).filter(Boolean)
     : [];
-  const bundle = foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env)?.trim();
-  const key = foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env)?.trim();
-  if (Boolean(bundle) !== Boolean(key)) {
-    throw new Error('Configure both FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE and FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE');
-  }
-  const secrets = bundle && key ? new ComponentSourceSecrets(bundle, key) : undefined;
+  const secrets = configuredComponentSourceSecrets(env);
   return {
     snapshotStorageRoot,
     allowedInputRoots,
