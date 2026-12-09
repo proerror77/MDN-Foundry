@@ -18,7 +18,7 @@ import {
   foundryPropertyRid,
   isValidMdnRid,
 } from '../core/rid.js';
-import { combineClassification, type Classification } from '../ontology/classification.js';
+import { combineClassification, internalClassification, type Classification } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import type { DerivedExpression } from '../ontology/schema.js';
 import { Access } from './access.js';
@@ -726,19 +726,33 @@ function artifactRefDiffKey(ref: BundleArtifactRef): string {
 
 export function extractModelArtifactProvenance(manifest: CandidateBundleManifest): ModelArtifactProvenanceEntry[] {
   const entries = new Map<string, ModelArtifactProvenanceEntry>();
+  const provenanceKey = (
+    artDigest: string,
+    modelName: string | null,
+    modelVersion: string | null,
+    endpointId: string | null,
+    endpointName: string | null,
+    endpointVersion: string | null,
+  ) => `${artDigest}|${modelName ?? ''}|${modelVersion ?? ''}|${endpointId ?? ''}|${endpointName ?? ''}|${endpointVersion ?? ''}`;
+
   for (const ref of manifest.artifactRefs ?? []) {
     if (ref.kind !== 'model_artifact') continue;
     const artDigest = (ref.modelArtifactDigest ?? ref.digest)?.toLowerCase();
     if (!artDigest) continue;
-    const key = `${artDigest}|${ref.modelName ?? ''}|${ref.modelVersion ?? ''}|${ref.endpointId ?? ''}|${ref.endpointName ?? ''}|${ref.endpointVersion ?? ''}`;
+    const modelName = ref.modelName ?? ref.name ?? null;
+    const modelVersion = ref.modelVersion ?? ref.version ?? null;
+    const endpointId = ref.endpointId ?? null;
+    const endpointName = ref.endpointName ?? null;
+    const endpointVersion = ref.endpointVersion ?? null;
+    const key = provenanceKey(artDigest, modelName, modelVersion, endpointId, endpointName, endpointVersion);
     entries.set(key, {
       rid: ref.rid ?? foundryModelArtifactRid(artDigest),
       modelArtifactDigest: artDigest,
-      modelName: ref.modelName ?? ref.name ?? null,
-      modelVersion: ref.modelVersion ?? ref.version ?? null,
-      endpointId: ref.endpointId ?? null,
-      endpointName: ref.endpointName ?? null,
-      endpointVersion: ref.endpointVersion ?? null,
+      modelName,
+      modelVersion,
+      endpointId,
+      endpointName,
+      endpointVersion,
       trainingRunId: ref.trainingRunId ?? null,
       artifactUri: ref.artifactUri ?? null,
     });
@@ -746,13 +760,15 @@ export function extractModelArtifactProvenance(manifest: CandidateBundleManifest
   for (const [alias, ext] of Object.entries(manifest.externalArtifacts ?? {})) {
     if (ext.kind !== 'model_artifact') continue;
     const artDigest = (ext.modelArtifactDigest ?? ext.digest).toLowerCase();
-    const key = `${artDigest}|${ext.modelName ?? alias}|${ext.modelVersion ?? ext.version}`;
+    const modelName = ext.modelName ?? alias ?? null;
+    const modelVersion = ext.modelVersion ?? ext.version ?? null;
+    const key = provenanceKey(artDigest, modelName, modelVersion, null, null, null);
     if (!entries.has(key)) {
       entries.set(key, {
         rid: ext.rid,
         modelArtifactDigest: artDigest,
-        modelName: ext.modelName ?? alias,
-        modelVersion: ext.modelVersion ?? ext.version,
+        modelName,
+        modelVersion,
         endpointId: null,
         endpointName: null,
         endpointVersion: null,
@@ -823,35 +839,50 @@ async function verifyModelArtifactRefsIntegrity(
   ontologyId: string,
   manifest: CandidateBundleManifest,
   client?: Sql,
+  access?: Access,
 ): Promise<void> {
   const modelEntries = extractModelArtifactProvenance(manifest);
   if (modelEntries.length === 0) return;
 
   for (const entry of modelEntries) {
     if (entry.modelName && entry.modelVersion) {
-      const existingByNameVersion = (await db.query<{ artifact_digest: string }>(
-        `SELECT artifact_digest FROM ${db.schema}.ml_model_artifacts
-         WHERE owner=$1 AND ontology=$2 AND model_name=$3 AND model_version=$4
+      const nvParams: unknown[] = [scopeOwner, ontologyId, entry.modelName, entry.modelVersion];
+      const nvClassFilter = access ? ` AND ${access.dataClassificationSql(nvParams, 'classification')}` : '';
+      const existingByNameVersion = (await db.query<{ artifact_digest: string; classification?: Classification }>(
+        `SELECT artifact_digest, classification FROM ${db.schema}.ml_model_artifacts
+         WHERE owner=$1 AND ontology=$2 AND model_name=$3 AND model_version=$4${nvClassFilter}
          LIMIT 1`,
-        [scopeOwner, ontologyId, entry.modelName, entry.modelVersion],
+        nvParams,
         client,
       )).rows[0];
-      if (existingByNameVersion && existingByNameVersion.artifact_digest.toLowerCase() !== entry.modelArtifactDigest) {
-        throw new Conflict(
-          `Candidate bundle model_artifact "${entry.modelName}@${entry.modelVersion}" digest (${entry.modelArtifactDigest.slice(0, 12)}) does not match persisted immutable ModelArtifact (${existingByNameVersion.artifact_digest.slice(0, 12)})`,
-        );
+      if (existingByNameVersion) {
+        if (access) {
+          access.requireDataClassification(existingByNameVersion.classification ?? internalClassification);
+        }
+        if (existingByNameVersion.artifact_digest.toLowerCase() !== entry.modelArtifactDigest) {
+          throw new Conflict(
+            `Candidate bundle model_artifact "${entry.modelName}@${entry.modelVersion}" digest (${entry.modelArtifactDigest.slice(0, 12)}) does not match persisted immutable ModelArtifact (${existingByNameVersion.artifact_digest.slice(0, 12)})`,
+          );
+        }
       }
     }
-    const existingByDigest = (await db.query<{ model_name: string; model_version: string }>(
-      `SELECT model_name, model_version FROM ${db.schema}.ml_model_artifacts
-       WHERE owner=$1 AND ontology=$2 AND artifact_digest=$3`,
-      [scopeOwner, ontologyId, entry.modelArtifactDigest],
+    const digestParams: unknown[] = [scopeOwner, ontologyId, entry.modelArtifactDigest];
+    const digestClassFilter = access ? ` AND ${access.dataClassificationSql(digestParams, 'classification')}` : '';
+    const existingByDigest = (await db.query<{ model_name: string; model_version: string; classification?: Classification }>(
+      `SELECT model_name, model_version, classification FROM ${db.schema}.ml_model_artifacts
+       WHERE owner=$1 AND ontology=$2 AND artifact_digest=$3${digestClassFilter}`,
+      digestParams,
       client,
     )).rows;
     if (existingByDigest.length === 0) {
       throw new NotFound(
         `Candidate bundle model_artifact digest (${entry.modelArtifactDigest.slice(0, 12)}) does not match any persisted immutable ModelArtifact in scope`,
       );
+    }
+    if (access) {
+      for (const row of existingByDigest) {
+        access.requireDataClassification(row.classification ?? internalClassification);
+      }
     }
     if (entry.modelName || entry.modelVersion) {
       const anyMatch = existingByDigest.some(
@@ -1516,7 +1547,7 @@ export async function requireModelBundleEvaluation(
         `Model bundle evaluation gate blocked endpoint binding: bundle ${bundle.bundleDigest.slice(0, 12)} manifest digest integrity mismatch`,
       );
     }
-    await verifyModelArtifactRefsIntegrity(db, scopeOwner, model.document.id, bundle.manifest, tx);
+    await verifyModelArtifactRefsIntegrity(db, scopeOwner, model.document.id, bundle.manifest, tx, access);
 
     const targetArtifactDigest = target.artifact.artifactDigest.toLowerCase();
     const modelEntries = extractModelArtifactProvenance(bundle.manifest);
@@ -1568,14 +1599,11 @@ export async function requireModelBundleEvaluation(
     }
   }
 
-  const modelPolicyApplies = requiredPolicies.some(req => {
-    const enforcedKinds = req.enforcedArtifactKinds ?? policyConfig.enforcedArtifactKinds;
-    const enforcedClasses = req.enforcedChangeClasses ?? policyConfig.enforcedChangeClasses;
-    return Boolean(
-      enforcedKinds?.includes('model_artifact')
-      || enforcedClasses?.includes('model_change'),
-    );
-  });
+  const modelKinds = new Set<BundleArtifactKind>(['model_artifact']);
+  const modelClasses = new Set<BundleChangeClass>(['model_change']);
+  const modelPolicyApplies = requiredPolicies.some(req =>
+    policyAppliesToBundle(req, policyConfig, modelKinds, modelClasses),
+  );
 
   if (!modelPolicyApplies && !normalizedBundleDigest) {
     return undefined;
@@ -1823,7 +1851,7 @@ export class CandidateBundles {
     const bundleDigest = digest(manifest);
 
     return this.db.withOwner(access.actorOwner, async () => {
-      await verifyModelArtifactRefsIntegrity(this.db, scopeOwner, model.document.id, manifest, client);
+      await verifyModelArtifactRefsIntegrity(this.db, scopeOwner, model.document.id, manifest, client, access);
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.candidate_bundles
           (bundle_digest, owner, ontology, name, base_bundle_digest, ontology_release, projection_fingerprint, manifest, state, created_by)

@@ -5,7 +5,7 @@ import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
 import {
   foundryComputeEndpointRid,
   foundryModelArtifactRid,
@@ -435,6 +435,20 @@ export interface EndpointReloadReceipt {
   healthReportedDigest: string | null;
   verifiedDigest: string;
   verifiedAt: string;
+}
+
+export interface CompensatingReloadOutcome {
+  status:
+    | 'succeeded'
+    | 'failed'
+    | 'already_converged'
+    | 'skipped_active_lease'
+    | 'skipped_no_active_binding'
+    | 'skipped_no_reload_url'
+    | 'skipped_endpoint_missing';
+  targetArtifactDigest: string | null;
+  receipt: EndpointReloadReceipt | null;
+  error: string | null;
 }
 
 export interface ComputeEndpointProbeResult {
@@ -1173,6 +1187,8 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       health_url text,
       reload_timeout_ms integer,
       require_verified_reload boolean NOT NULL DEFAULT false,
+      active_reload_lease_id uuid,
+      active_reload_lease_expires_at timestamptz,
       secret_ref text,
       auth_header text NOT NULL DEFAULT 'Authorization',
       auth_prefix text NOT NULL DEFAULT 'Bearer ',
@@ -1197,6 +1213,10 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       ADD COLUMN IF NOT EXISTS reload_timeout_ms integer;
     ALTER TABLE ${s}.compute_endpoints
       ADD COLUMN IF NOT EXISTS require_verified_reload boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS active_reload_lease_id uuid;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS active_reload_lease_expires_at timestamptz;
     CREATE INDEX IF NOT EXISTS compute_endpoints_lookup
       ON ${s}.compute_endpoints (owner, ontology, kind, status);
 
@@ -1886,9 +1906,9 @@ async function pinnedHttpRequestJson(
         requestSent = true;
         const statusCode = res.statusCode ?? 0;
         if (statusCode >= 300 && statusCode < 400) {
+          finish(new ComputeTransportError(`Compute endpoint returned redirect (${statusCode}); redirects are forbidden`, true, true));
           res.destroy();
           req.destroy();
-          finish(new ComputeTransportError(`Compute endpoint returned redirect (${statusCode}); redirects are forbidden`, true, true));
           return;
         }
         const normalizedHeaders = normalizeResponseHeaders(res.headers);
@@ -1898,8 +1918,6 @@ async function pinnedHttpRequestJson(
           if (settled) return;
           total += chunk.byteLength;
           if (total > options.maxBytes) {
-            res.destroy();
-            req.destroy();
             finish(
               new ComputeTransportError(
                 `Compute endpoint response exceeded maxResponseBytes (${options.maxBytes})`,
@@ -1907,6 +1925,8 @@ async function pinnedHttpRequestJson(
                 true,
               ),
             );
+            res.destroy();
+            req.destroy();
             return;
           }
           chunks.push(chunk);
@@ -2046,16 +2066,22 @@ function extractReportedModelDigest(
   };
 }
 
-function isHealthBodyHealthy(body: Record<string, unknown> | null): boolean {
+function isHealthBodyHealthy(
+  body: Record<string, unknown> | null,
+  options: { allowReloadStatuses?: boolean } = {},
+): boolean {
   if (!body) return true;
-  if (typeof body.healthy === 'boolean') return body.healthy;
-  if (typeof body.status === 'string') {
-    const norm = body.status.trim().toLowerCase();
-    return ['ok', 'healthy', 'ready', 'up', 'serving', 'pass', 'passed'].includes(norm);
-  }
-  if (typeof body.ok === 'boolean') return body.ok;
+  if (typeof body.healthy === 'boolean' && !body.healthy) return false;
+  if (typeof body.ok === 'boolean' && !body.ok) return false;
   if (body.error !== undefined && body.error !== null && body.error !== false && body.error !== '') {
     return false;
+  }
+  if (typeof body.status === 'string') {
+    const norm = body.status.trim().toLowerCase();
+    const allowed = options.allowReloadStatuses
+      ? ['ok', 'healthy', 'ready', 'up', 'serving', 'pass', 'passed', 'loaded', 'reloaded', 'succeeded', 'success', 'applied', 'active']
+      : ['ok', 'healthy', 'ready', 'up', 'serving', 'pass', 'passed'];
+    return allowed.includes(norm);
   }
   return true;
 }
@@ -2084,8 +2110,16 @@ function computeNumericStats(values: readonly number[]): NumericMetricAggregate 
   }
   const sorted = [...values].sort((a, b) => a - b);
   const count = sorted.length;
-  let sum = 0;
-  for (const v of sorted) sum += v;
+  let mean = 0;
+  for (let i = 0; i < count; i++) {
+    const v = sorted[i]!;
+    const diff = v - mean;
+    if (Number.isFinite(diff)) {
+      mean += diff / (i + 1);
+    } else {
+      mean += v / (i + 1) - mean / (i + 1);
+    }
+  }
   const percentile = (p: number): number => {
     if (count === 1) return sorted[0]!;
     const idx = (p / 100) * (count - 1);
@@ -2096,7 +2130,7 @@ function computeNumericStats(values: readonly number[]): NumericMetricAggregate 
   };
   return {
     count,
-    mean: sum / count,
+    mean,
     min: sorted[0]!,
     max: sorted[count - 1]!,
     p50: percentile(50),
@@ -2136,13 +2170,251 @@ export class ComputeRegistry {
               b.bundle_digest AS active_bundle_digest,
               b.apollo_delivery_id AS active_apollo_delivery_id,
               b.bound_by AS active_bound_by,
-              b.bound_at AS active_bound_at
+              b.bound_at AS active_bound_at,
+              a.classification AS active_artifact_classification
             FROM ${this.db.schema}.compute_endpoints e
             LEFT JOIN ${this.db.schema}.ml_endpoint_model_bindings b
               ON b.endpoint_id = e.id
              AND b.owner = e.owner
              AND b.ontology = e.ontology
-             AND b.binding_status = 'active'`;
+             AND b.binding_status = 'active'
+            LEFT JOIN ${this.db.schema}.ml_model_artifacts a
+              ON a.id = b.model_artifact_id
+             AND a.owner = b.owner
+             AND a.ontology = b.ontology`;
+  }
+
+  private hasActiveArtifactClearance(access: Access, classification: Classification | null | undefined): boolean {
+    if (!classification) return true;
+    try {
+      access.requireDataClassification(classification);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private mapAuthorizedEndpointRow(access: Access, row: Record<string, unknown>): ComputeEndpointRecord {
+    if (row.active_binding_id) {
+      const artifactClass = (row.active_artifact_classification as Classification | null | undefined) ?? internalClassification;
+      if (!this.hasActiveArtifactClearance(access, artifactClass)) {
+        return mapEndpointRow(row, null);
+      }
+    }
+    return mapEndpointRow(row);
+  }
+
+  private computeReloadLeaseTtlMs(endpoint: { reloadTimeoutMs: number | null; timeoutMs: number }): number {
+    const reloadTimeoutMs = endpoint.reloadTimeoutMs ?? endpoint.timeoutMs;
+    return Math.min(180_000, Math.max(15_000, reloadTimeoutMs * 2 + 10_000));
+  }
+
+  private async acquireReloadLeaseInTx(
+    scopeOwner: string,
+    ontologyId: string,
+    endpointId: string,
+    endpointLabel: string,
+    leaseTtlMs: number,
+    tx: Sql,
+  ): Promise<string> {
+    const locked = (await this.db.query<{
+      active_reload_lease_id: string | null;
+      lease_active: boolean;
+    }>(
+      `SELECT active_reload_lease_id,
+              (active_reload_lease_id IS NOT NULL AND active_reload_lease_expires_at > now()) AS lease_active
+       FROM ${this.db.schema}.compute_endpoints
+       WHERE id=$1 AND owner=$2 AND ontology=$3
+       FOR UPDATE`,
+      [endpointId, scopeOwner, ontologyId],
+      tx,
+    )).rows[0];
+    if (!locked) {
+      throw new NotFound('Compute endpoint not found');
+    }
+    if (locked.lease_active) {
+      throw new Conflict(
+        `Compute endpoint "${endpointLabel}" already has a model reload transition in progress (lease ${locked.active_reload_lease_id}); retry after the active transition completes`,
+      );
+    }
+    const leaseId = randomUUID();
+    await this.db.query(
+      `UPDATE ${this.db.schema}.compute_endpoints
+       SET active_reload_lease_id = $4,
+           active_reload_lease_expires_at = now() + ($5::bigint * interval '1 millisecond')
+       WHERE id=$1 AND owner=$2 AND ontology=$3`,
+      [endpointId, scopeOwner, ontologyId, leaseId, leaseTtlMs],
+      tx,
+    );
+    return leaseId;
+  }
+
+  private async releaseReloadLease(
+    access: Access,
+    model: PublishedOntology,
+    endpointId: string,
+    leaseId: string,
+  ): Promise<void> {
+    try {
+      await this.db.withOwner(access.actorOwner, () =>
+        this.db.query(
+          `UPDATE ${this.db.schema}.compute_endpoints
+           SET active_reload_lease_id = NULL,
+               active_reload_lease_expires_at = NULL
+           WHERE id=$1 AND owner=$2 AND ontology=$3 AND active_reload_lease_id=$4`,
+          [endpointId, access.principal.owner, model.document.id, leaseId],
+        ),
+      );
+    } catch {
+      // Best-effort cleanup; short lease TTL guarantees bounded recovery even on transient DB errors.
+    }
+  }
+
+  private async compensateAfterPhase4Abort(
+    access: Access,
+    model: PublishedOntology,
+    endpointId: string,
+    attemptedArtifactDigest: string,
+    transitionLeaseId: string | null,
+    commitErr: unknown,
+  ): Promise<never> {
+    const scopeOwner = access.principal.owner;
+    let outcome: CompensatingReloadOutcome = {
+      status: 'skipped_endpoint_missing',
+      targetArtifactDigest: null,
+      receipt: null,
+      error: null,
+    };
+    try {
+      const stateRow = (await this.db.withOwner(access.actorOwner, () =>
+        this.db.query<Record<string, unknown>>(
+          `SELECT e.*,
+                  (e.active_reload_lease_id IS NOT NULL
+                   AND ($4::uuid IS NULL OR e.active_reload_lease_id <> $4::uuid)
+                   AND e.active_reload_lease_expires_at > now()) AS other_lease_active,
+                  b.id AS active_binding_id,
+                  b.sequence AS active_binding_sequence,
+                  b.model_artifact_id AS active_model_artifact_id,
+                  b.bundle_digest AS active_bundle_digest,
+                  b.apollo_delivery_id AS active_apollo_delivery_id
+           FROM ${this.db.schema}.compute_endpoints e
+           LEFT JOIN ${this.db.schema}.ml_endpoint_model_bindings b
+             ON b.endpoint_id = e.id
+            AND b.owner = e.owner
+            AND b.ontology = e.ontology
+            AND b.binding_status = 'active'
+           WHERE e.id = $1 AND e.owner = $2 AND e.ontology = $3`,
+          [endpointId, scopeOwner, model.document.id, transitionLeaseId],
+        ),
+      )).rows[0];
+      if (!stateRow) {
+        outcome = { status: 'skipped_endpoint_missing', targetArtifactDigest: null, receipt: null, error: null };
+      } else if (stateRow.other_lease_active) {
+        outcome = { status: 'skipped_active_lease', targetArtifactDigest: null, receipt: null, error: null };
+      } else if (!stateRow.reload_url) {
+        outcome = { status: 'skipped_no_reload_url', targetArtifactDigest: null, receipt: null, error: null };
+      } else if (!stateRow.active_model_artifact_id) {
+        outcome = { status: 'skipped_no_active_binding', targetArtifactDigest: null, receipt: null, error: null };
+      } else {
+        const activeArtRow = (await this.db.withOwner(access.actorOwner, () =>
+          this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+             WHERE id=$1 AND owner=$2 AND ontology=$3`,
+            [String(stateRow.active_model_artifact_id), scopeOwner, model.document.id],
+          ),
+        )).rows[0];
+        if (!activeArtRow) {
+          outcome = { status: 'skipped_no_active_binding', targetArtifactDigest: null, receipt: null, error: null };
+        } else {
+          const activeArtifact = mapModelArtifactRow(activeArtRow);
+          if (activeArtifact.artifactDigest === attemptedArtifactDigest.toLowerCase()) {
+            outcome = {
+              status: 'already_converged',
+              targetArtifactDigest: activeArtifact.artifactDigest,
+              receipt: null,
+              error: null,
+            };
+          } else {
+            try {
+              const compReceipt = await this.executeTwoPhaseReload(
+                model,
+                {
+                  id: String(stateRow.id),
+                  rid: foundryComputeEndpointRid(String(stateRow.id)),
+                  name: String(stateRow.name),
+                  version: String(stateRow.version),
+                  reloadUrl: String(stateRow.reload_url),
+                  healthUrl: stateRow.health_url ? String(stateRow.health_url) : null,
+                  reloadTimeoutMs:
+                    stateRow.reload_timeout_ms !== null && stateRow.reload_timeout_ms !== undefined
+                      ? Number(stateRow.reload_timeout_ms)
+                      : null,
+                  timeoutMs: Number(stateRow.timeout_ms),
+                  maxResponseBytes: Number(stateRow.max_response_bytes),
+                  secretRef: stateRow.secret_ref ? String(stateRow.secret_ref) : null,
+                  authHeader: String(stateRow.auth_header),
+                  authPrefix: String(stateRow.auth_prefix),
+                },
+                activeArtifact,
+                {
+                  transition: 'rollback',
+                  bundleDigest: stateRow.active_bundle_digest ? String(stateRow.active_bundle_digest) : null,
+                  apolloDeliveryId: stateRow.active_apollo_delivery_id ? String(stateRow.active_apollo_delivery_id) : null,
+                  expectedBindingId: stateRow.active_binding_id ? String(stateRow.active_binding_id) : null,
+                  expectedBindingSequence:
+                    stateRow.active_binding_sequence !== null && stateRow.active_binding_sequence !== undefined
+                      ? Number(stateRow.active_binding_sequence)
+                      : null,
+                  transitionLeaseId,
+                },
+              );
+              outcome = {
+                status: 'succeeded',
+                targetArtifactDigest: activeArtifact.artifactDigest,
+                receipt: compReceipt,
+                error: null,
+              };
+            } catch (compErr) {
+              outcome = {
+                status: 'failed',
+                targetArtifactDigest: activeArtifact.artifactDigest,
+                receipt: null,
+                error: compErr instanceof Error ? compErr.message : String(compErr),
+              };
+            }
+          }
+        }
+      }
+    } catch (lookupErr) {
+      outcome = {
+        status: 'failed',
+        targetArtifactDigest: null,
+        receipt: null,
+        error: lookupErr instanceof Error ? lookupErr.message : String(lookupErr),
+      };
+    }
+
+    const baseMsg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+    const suffix = outcome.status === 'succeeded'
+      ? ` [compensatingReload=succeeded restoredArtifactDigest=${outcome.targetArtifactDigest?.slice(0, 12)}]`
+      : outcome.status === 'failed'
+        ? ` [compensatingReload=failed targetArtifactDigest=${outcome.targetArtifactDigest?.slice(0, 12) ?? 'unknown'} error=${outcome.error ?? 'unknown'}]`
+        : ` [compensatingReload=${outcome.status}]`;
+
+    let wrapped: Error & { compensatingReload?: CompensatingReloadOutcome };
+    if (commitErr instanceof Conflict) {
+      wrapped = new Conflict(`${baseMsg}${suffix}`, { cause: commitErr });
+    } else if (commitErr instanceof NotFound) {
+      wrapped = new NotFound(`${baseMsg}${suffix}`, { cause: commitErr });
+    } else if (commitErr instanceof PermissionDenied) {
+      wrapped = new PermissionDenied(`${baseMsg}${suffix}`, { cause: commitErr });
+    } else if (commitErr instanceof InvalidInput) {
+      wrapped = new InvalidInput(`${baseMsg}${suffix}`, { cause: commitErr });
+    } else {
+      wrapped = new Error(`${baseMsg}${suffix}`, { cause: commitErr });
+    }
+    wrapped.compensatingReload = outcome;
+    throw wrapped;
   }
 
   private async resolveEndpointAuthHeaders(
@@ -2191,6 +2463,9 @@ export class ComputeRegistry {
       bundleDigest: string | null;
       apolloDeliveryId: string | null;
       reloadIdempotencyKey?: string;
+      expectedBindingId?: string | null;
+      expectedBindingSequence?: number | null;
+      transitionLeaseId?: string | null;
     },
   ): Promise<EndpointReloadReceipt> {
     if (!endpoint.reloadUrl) {
@@ -2210,6 +2485,8 @@ export class ComputeRegistry {
       'x-mdn-compute-endpoint-rid': endpoint.rid,
       'x-mdn-model-artifact-digest': artifact.artifactDigest,
       'x-idempotency-key': reloadIdempotencyKey,
+      ...(options.transitionLeaseId ? { 'x-mdn-transition-lease-id': options.transitionLeaseId } : {}),
+      ...(options.expectedBindingId ? { 'x-mdn-expected-binding-id': options.expectedBindingId } : {}),
     });
     const reloadPayload = {
       endpointRid: endpoint.rid,
@@ -2225,6 +2502,9 @@ export class ComputeRegistry {
       apolloDeliveryId: options.apolloDeliveryId,
       transition: options.transition,
       idempotencyKey: reloadIdempotencyKey,
+      expectedBindingId: options.expectedBindingId ?? null,
+      expectedBindingSequence: options.expectedBindingSequence ?? null,
+      transitionLeaseId: options.transitionLeaseId ?? null,
     };
     const reloadBodyBytes = Buffer.from(JSON.stringify(reloadPayload), 'utf8');
 
@@ -2262,9 +2542,17 @@ export class ComputeRegistry {
           `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
         );
       }
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        reloadJson = parsed as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Conflict(
+          `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" returned non-object JSON`,
+        );
       }
+      reloadJson = parsed as Record<string, unknown>;
+    }
+    if (!isHealthBodyHealthy(reloadJson, { allowReloadStatuses: true })) {
+      throw new Conflict(
+        `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" reported unhealthy or error status`,
+      );
     }
     const reloadDigestInfo = extractReportedModelDigest(reloadJson, reloadResp.headers);
     if (reloadDigestInfo.conflict) {
@@ -2275,6 +2563,11 @@ export class ComputeRegistry {
     if (reloadDigestInfo.reportedDigest && reloadDigestInfo.reportedDigest !== artifact.artifactDigest) {
       throw new Conflict(
         `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" active digest mismatch: expected ${artifact.artifactDigest.slice(0, 12)}, got ${reloadDigestInfo.reportedDigest.slice(0, 12)}`,
+      );
+    }
+    if (!parsedHealthUrl && reloadDigestInfo.reportedDigest !== artifact.artifactDigest) {
+      throw new Conflict(
+        `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" did not report verified active model digest (and no healthUrl is configured)`,
       );
     }
 
@@ -2351,6 +2644,13 @@ export class ComputeRegistry {
       healthReportedDigest = healthDigestInfo.reportedDigest;
     }
 
+    const verifiedDigest = healthReportedDigest ?? reloadDigestInfo.reportedDigest;
+    if (!verifiedDigest || verifiedDigest !== artifact.artifactDigest) {
+      throw new Conflict(
+        `Model reload for compute endpoint "${endpoint.name}@${endpoint.version}" did not yield an attested active model digest`,
+      );
+    }
+
     return {
       reloadUrl: endpoint.reloadUrl,
       reloadStatusCode: reloadResp.statusCode,
@@ -2362,7 +2662,7 @@ export class ComputeRegistry {
       healthStatusCode,
       healthDurationMs,
       healthReportedDigest,
-      verifiedDigest: artifact.artifactDigest,
+      verifiedDigest,
       verifiedAt: new Date().toISOString(),
     };
   }
@@ -2443,6 +2743,7 @@ export class ComputeRegistry {
       bundleDigest?: string | null;
       apolloDeliveryId?: string | null;
       reloadReceipt?: EndpointReloadReceipt | null;
+      verifyReload?: boolean;
       reason?: string | null;
       expectedActiveBindingId?: string | null;
       enforceCas?: boolean;
@@ -2475,13 +2776,21 @@ export class ComputeRegistry {
     }
 
     const activeRow = (await this.db.query<Record<string, unknown>>(
-      `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-       WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
-       FOR UPDATE`,
+      `SELECT b.*, a.classification AS artifact_classification
+       FROM ${this.db.schema}.ml_endpoint_model_bindings b
+       JOIN ${this.db.schema}.ml_model_artifacts a
+         ON a.id = b.model_artifact_id
+        AND a.owner = b.owner
+        AND a.ontology = b.ontology
+       WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
+       FOR UPDATE OF b`,
       [scopeOwner, model.document.id, endpointRow.id],
       tx,
     )).rows[0];
     const currentActive = activeRow ? mapEndpointModelBindingRow(activeRow) : null;
+    if (activeRow) {
+      access.requireDataClassification((activeRow.artifact_classification as Classification) ?? internalClassification);
+    }
 
     if (options.enforceCas) {
       const currentActiveId = currentActive?.id ?? null;
@@ -2526,6 +2835,27 @@ export class ComputeRegistry {
       && currentActive.bundleDigest === normalizedBundleDigest
       && currentActive.apolloDeliveryId === normalizedApolloDeliveryId
     ) {
+      if (options.verifyReload && options.reloadReceipt) {
+        const { rows: [refreshed] } = await this.db.query<Record<string, unknown>>(
+          `UPDATE ${this.db.schema}.ml_endpoint_model_bindings
+           SET reload_receipt = $4,
+               apollo_delivery_id = COALESCE($5, apollo_delivery_id)
+           WHERE id=$1 AND owner=$2 AND ontology=$3 AND binding_status='active'
+           RETURNING *`,
+          [
+            currentActive.id,
+            scopeOwner,
+            model.document.id,
+            JSON.stringify(options.reloadReceipt),
+            normalizedApolloDeliveryId,
+          ],
+          tx,
+        );
+        if (!refreshed) {
+          throw new Conflict('Concurrent endpoint model binding transition detected');
+        }
+        return { binding: mapEndpointModelBindingRow(refreshed), previousBinding: null, unchanged: true };
+      }
       return { binding: currentActive, previousBinding: null, unchanged: true };
     }
 
@@ -2668,134 +2998,55 @@ export class ComputeRegistry {
     const needsReload = hasModelBindTarget && (Boolean(input.reloadUrl) || Boolean(input.verifyReload) || input.requireVerifiedReload);
     let reloadReceipt: EndpointReloadReceipt | null = null;
     let preflightExpectedBindingId: string | null = null;
+    let preflightExistingEndpointId: string | null = null;
+    let preflightTargetArtifactDigest: string | null = null;
+    let transitionLeaseId: string | null = null;
+    let leaseClearedInCommit = false;
     let enforceCas = false;
 
-    if (needsReload) {
-      if (client) {
-        throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
-      }
-      if (!input.reloadUrl) {
-        throw new Conflict(
-          `Verified model reload is required for compute endpoint "${input.name}@${input.version}" but reloadUrl is not configured`,
-        );
-      }
-      const preflight = await this.db.withOwner(access.actorOwner, () =>
-        this.db.transaction(async tx => {
-          const existing = (await this.db.query<Record<string, unknown>>(
-            `SELECT * FROM ${this.db.schema}.compute_endpoints
-             WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4`,
-            [scopeOwner, model.document.id, input.name, input.version],
-            tx,
-          )).rows[0];
-          let activeBinding: EndpointModelBindingRecord | null = null;
-          if (existing) {
-            access.requireDataClassification(existing.classification as Classification);
-            const activeRow = (await this.db.query<Record<string, unknown>>(
-              `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-               WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
-               LIMIT 1`,
-              [scopeOwner, model.document.id, String(existing.id)],
+    try {
+      if (needsReload) {
+        if (client) {
+          throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
+        }
+        if (!input.reloadUrl) {
+          throw new Conflict(
+            `Verified model reload is required for compute endpoint "${input.name}@${input.version}" but reloadUrl is not configured`,
+          );
+        }
+        const preflight = await this.db.withOwner(access.actorOwner, () =>
+          this.db.transaction(async tx => {
+            const existing = (await this.db.query<Record<string, unknown>>(
+              `SELECT * FROM ${this.db.schema}.compute_endpoints
+               WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4`,
+              [scopeOwner, model.document.id, input.name, input.version],
               tx,
             )).rows[0];
-            if (activeRow) {
-              activeBinding = mapEndpointModelBindingRow(activeRow);
-              if (String(existing.config_digest) !== configDigest) {
-                throw new Conflict(
-                  `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding (${activeBinding.modelName}@${activeBinding.modelVersion}, digest ${activeBinding.artifactDigest.slice(0, 12)}) and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`,
-                );
+            let activeBinding: EndpointModelBindingRecord | null = null;
+            if (existing) {
+              access.requireDataClassification(existing.classification as Classification);
+              const activeRow = (await this.db.query<Record<string, unknown>>(
+                `SELECT b.*, a.classification AS artifact_classification
+                 FROM ${this.db.schema}.ml_endpoint_model_bindings b
+                 JOIN ${this.db.schema}.ml_model_artifacts a
+                   ON a.id = b.model_artifact_id
+                  AND a.owner = b.owner
+                  AND a.ontology = b.ontology
+                 WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
+                 LIMIT 1`,
+                [scopeOwner, model.document.id, String(existing.id)],
+                tx,
+              )).rows[0];
+              if (activeRow) {
+                access.requireDataClassification((activeRow.artifact_classification as Classification) ?? internalClassification);
+                activeBinding = mapEndpointModelBindingRow(activeRow);
+                if (String(existing.config_digest) !== configDigest) {
+                  throw new Conflict(
+                    `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding (${activeBinding.modelName}@${activeBinding.modelVersion}, digest ${activeBinding.artifactDigest.slice(0, 12)}) and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`,
+                  );
+                }
               }
             }
-          }
-          const targetArtifact = await this.resolveModelArtifactInTx(
-            access,
-            model,
-            {
-              artifactDigest: input.modelArtifactDigest,
-              modelName: input.modelName,
-              modelVersion: input.modelVersion,
-            },
-            tx,
-          );
-          const resolvedEndpointId = existing ? String(existing.id) : newId;
-          await requireModelBundleEvaluation(this.db, tx, access, model, {
-            bundleDigest: input.bundleDigest ?? null,
-            artifact: targetArtifact,
-            endpoint: { id: resolvedEndpointId, name: input.name, version: input.version },
-          });
-          const normalizedBundle = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
-          const normalizedApollo = input.apolloDeliveryId ?? null;
-          const isUnchanged = Boolean(
-            activeBinding
-            && activeBinding.modelArtifactId === targetArtifact.id
-            && activeBinding.artifactDigest === targetArtifact.artifactDigest
-            && activeBinding.bundleDigest === normalizedBundle
-            && activeBinding.apolloDeliveryId === normalizedApollo
-            && !input.verifyReload,
-          );
-          return {
-            resolvedEndpointId,
-            activeBinding,
-            targetArtifact,
-            isUnchanged,
-            transition: (activeBinding ? 'promote' : 'bind') as 'bind' | 'promote',
-          };
-        }),
-      );
-      if (!preflight.isUnchanged) {
-        preflightExpectedBindingId = preflight.activeBinding?.id ?? null;
-        enforceCas = true;
-        reloadReceipt = await this.executeTwoPhaseReload(
-          model,
-          {
-            id: preflight.resolvedEndpointId,
-            rid: foundryComputeEndpointRid(preflight.resolvedEndpointId),
-            name: input.name,
-            version: input.version,
-            reloadUrl: input.reloadUrl ?? null,
-            healthUrl: input.healthUrl ?? null,
-            reloadTimeoutMs: input.reloadTimeoutMs ?? null,
-            timeoutMs: input.timeoutMs,
-            maxResponseBytes: input.maxResponseBytes,
-            secretRef: input.secretRef ?? null,
-            authHeader: input.authHeader,
-            authPrefix: input.authPrefix,
-          },
-          preflight.targetArtifact,
-          {
-            transition: preflight.transition,
-            bundleDigest: input.bundleDigest ? input.bundleDigest.toLowerCase() : null,
-            apolloDeliveryId: input.apolloDeliveryId ?? null,
-            reloadIdempotencyKey: input.reloadIdempotencyKey,
-          },
-        );
-      }
-    }
-
-    const runUpsert = async (tx: Sql) => {
-      const existing = (await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.compute_endpoints
-         WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4
-         FOR UPDATE`,
-        [scopeOwner, model.document.id, input.name, input.version],
-        tx,
-      )).rows[0];
-      if (existing) {
-        access.requireDataClassification(existing.classification as Classification);
-        const existingActiveBindingRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
-           FOR UPDATE`,
-          [scopeOwner, model.document.id, String(existing.id)],
-          tx,
-        )).rows[0];
-        if (existingActiveBindingRow) {
-          const activeBinding = mapEndpointModelBindingRow(existingActiveBindingRow);
-          if (String(existing.config_digest) !== configDigest) {
-            throw new Conflict(
-              `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding (${activeBinding.modelName}@${activeBinding.modelVersion}, digest ${activeBinding.artifactDigest.slice(0, 12)}) and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`,
-            );
-          }
-          if (hasModelBindTarget) {
             const targetArtifact = await this.resolveModelArtifactInTx(
               access,
               model,
@@ -2806,122 +3057,308 @@ export class ComputeRegistry {
               },
               tx,
             );
-            const transitionRes = await this.bindEndpointModelInTx(
-              access,
-              model,
-              {
-                id: String(existing.id),
-                name: String(existing.name),
-                version: String(existing.version),
-                classification: existing.classification as Classification,
-              },
-              targetArtifact,
-              {
-                transition: 'promote',
-                bundleDigest: input.bundleDigest ?? null,
-                apolloDeliveryId: input.apolloDeliveryId ?? null,
-                reloadReceipt,
-                expectedActiveBindingId: preflightExpectedBindingId,
-                enforceCas,
-              },
-              tx,
+            const resolvedEndpointId = existing ? String(existing.id) : newId;
+            await requireModelBundleEvaluation(this.db, tx, access, model, {
+              bundleDigest: input.bundleDigest ?? null,
+              artifact: targetArtifact,
+              endpoint: { id: resolvedEndpointId, name: input.name, version: input.version },
+            });
+            const normalizedBundle = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
+            const normalizedApollo = input.apolloDeliveryId ?? null;
+            const isUnchanged = Boolean(
+              activeBinding
+              && activeBinding.modelArtifactId === targetArtifact.id
+              && activeBinding.artifactDigest === targetArtifact.artifactDigest
+              && activeBinding.bundleDigest === normalizedBundle
+              && activeBinding.apolloDeliveryId === normalizedApollo
+              && !input.verifyReload,
             );
-            return mapEndpointRow(existing, bindingToActiveSummary(transitionRes.binding));
-          }
-          return mapEndpointRow(existing, bindingToActiveSummary(activeBinding));
+            let acquiredLeaseId: string | null = null;
+            if (existing && !isUnchanged) {
+              const leaseTtlMs = this.computeReloadLeaseTtlMs({
+                reloadTimeoutMs: input.reloadTimeoutMs ?? null,
+                timeoutMs: input.timeoutMs,
+              });
+              acquiredLeaseId = await this.acquireReloadLeaseInTx(
+                scopeOwner,
+                model.document.id,
+                String(existing.id),
+                `${input.name}@${input.version}`,
+                leaseTtlMs,
+                tx,
+              );
+            }
+            return {
+              existingEndpointId: existing ? String(existing.id) : null,
+              resolvedEndpointId,
+              activeBinding,
+              targetArtifact,
+              isUnchanged,
+              acquiredLeaseId,
+              transition: (activeBinding ? 'promote' : 'bind') as 'bind' | 'promote',
+            };
+          }),
+        );
+        preflightExistingEndpointId = preflight.existingEndpointId;
+        preflightTargetArtifactDigest = preflight.targetArtifact.artifactDigest;
+        transitionLeaseId = preflight.acquiredLeaseId;
+        if (!preflight.isUnchanged) {
+          preflightExpectedBindingId = preflight.activeBinding?.id ?? null;
+          enforceCas = true;
+          reloadReceipt = await this.executeTwoPhaseReload(
+            model,
+            {
+              id: preflight.resolvedEndpointId,
+              rid: foundryComputeEndpointRid(preflight.resolvedEndpointId),
+              name: input.name,
+              version: input.version,
+              reloadUrl: input.reloadUrl ?? null,
+              healthUrl: input.healthUrl ?? null,
+              reloadTimeoutMs: input.reloadTimeoutMs ?? null,
+              timeoutMs: input.timeoutMs,
+              maxResponseBytes: input.maxResponseBytes,
+              secretRef: input.secretRef ?? null,
+              authHeader: input.authHeader,
+              authPrefix: input.authPrefix,
+            },
+            preflight.targetArtifact,
+            {
+              transition: preflight.transition,
+              bundleDigest: input.bundleDigest ? input.bundleDigest.toLowerCase() : null,
+              apolloDeliveryId: input.apolloDeliveryId ?? null,
+              reloadIdempotencyKey: input.reloadIdempotencyKey,
+              expectedBindingId: preflight.activeBinding?.id ?? null,
+              expectedBindingSequence: preflight.activeBinding?.sequence ?? null,
+              transitionLeaseId: transitionLeaseId ?? randomUUID(),
+            },
+          );
         }
       }
 
-      const { rows: [row] } = await this.db.query(
-        `INSERT INTO ${this.db.schema}.compute_endpoints
-          (id, owner, ontology, name, version, kind, execution_mode, endpoint_url,
-           reload_url, health_url, reload_timeout_ms, require_verified_reload,
-           secret_ref, auth_header, auth_prefix, timeout_ms, max_response_bytes, classification,
-           input_schema, output_schema, bound_functions, config_digest, status, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'active',$23)
-         ON CONFLICT (owner, ontology, name, version) DO UPDATE SET
-           kind=excluded.kind,
-           execution_mode=excluded.execution_mode,
-           endpoint_url=excluded.endpoint_url,
-           reload_url=excluded.reload_url,
-           health_url=excluded.health_url,
-           reload_timeout_ms=excluded.reload_timeout_ms,
-           require_verified_reload=excluded.require_verified_reload,
-           secret_ref=excluded.secret_ref,
-           auth_header=excluded.auth_header,
-           auth_prefix=excluded.auth_prefix,
-           timeout_ms=excluded.timeout_ms,
-           max_response_bytes=excluded.max_response_bytes,
-           classification=excluded.classification,
-           input_schema=excluded.input_schema,
-           output_schema=excluded.output_schema,
-           bound_functions=excluded.bound_functions,
-           config_digest=excluded.config_digest,
-           updated_at=now()
-         RETURNING *`,
-        [
-          newId,
-          scopeOwner,
-          model.document.id,
-          input.name,
-          input.version,
-          input.kind,
-          input.executionMode,
-          input.endpointUrl,
-          input.reloadUrl ?? null,
-          input.healthUrl ?? null,
-          input.reloadTimeoutMs ?? null,
-          input.requireVerifiedReload,
-          input.secretRef ?? null,
-          input.authHeader,
-          input.authPrefix,
-          input.timeoutMs,
-          input.maxResponseBytes,
-          JSON.stringify(effectiveClassification),
-          JSON.stringify(input.inputSchema),
-          JSON.stringify(input.outputSchema),
-          JSON.stringify(boundFunctions),
-          configDigest,
-          access.actorOwner,
-        ],
-        tx,
-      );
-      if (hasModelBindTarget) {
-        const targetArtifact = await this.resolveModelArtifactInTx(
-          access,
-          model,
-          {
-            artifactDigest: input.modelArtifactDigest,
-            modelName: input.modelName,
-            modelVersion: input.modelVersion,
-          },
+      const runUpsert = async (tx: Sql) => {
+        const existing = (await this.db.query<Record<string, unknown>>(
+          `SELECT *,
+                  (active_reload_lease_id IS NOT NULL AND active_reload_lease_expires_at > now()) AS lease_active
+           FROM ${this.db.schema}.compute_endpoints
+           WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4
+           FOR UPDATE`,
+          [scopeOwner, model.document.id, input.name, input.version],
+          tx,
+        )).rows[0];
+        if (existing) {
+          access.requireDataClassification(existing.classification as Classification);
+          const currentLeaseId = existing.active_reload_lease_id ? String(existing.active_reload_lease_id) : null;
+          if (transitionLeaseId) {
+            if (currentLeaseId !== transitionLeaseId) {
+              throw new Conflict(
+                `Compute endpoint "${input.name}@${input.version}" reload transition lease was lost or superseded before commit`,
+              );
+            }
+          } else if (existing.lease_active) {
+            throw new Conflict(
+              `Compute endpoint "${input.name}@${input.version}" has an active model reload transition in progress (lease ${currentLeaseId}); retry after the transition finishes`,
+            );
+          }
+          const existingActiveBindingRow = (await this.db.query<Record<string, unknown>>(
+            `SELECT b.*, a.classification AS artifact_classification
+             FROM ${this.db.schema}.ml_endpoint_model_bindings b
+             JOIN ${this.db.schema}.ml_model_artifacts a
+               ON a.id = b.model_artifact_id
+              AND a.owner = b.owner
+              AND a.ontology = b.ontology
+             WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
+             FOR UPDATE OF b`,
+            [scopeOwner, model.document.id, String(existing.id)],
+            tx,
+          )).rows[0];
+          if (existingActiveBindingRow) {
+            const activeArtifactClass = (existingActiveBindingRow.artifact_classification as Classification) ?? internalClassification;
+            const hasActiveClearance = this.hasActiveArtifactClearance(access, activeArtifactClass);
+            const activeBinding = mapEndpointModelBindingRow(existingActiveBindingRow);
+            if (String(existing.config_digest) !== configDigest) {
+              throw new Conflict(
+                hasActiveClearance
+                  ? `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding (${activeBinding.modelName}@${activeBinding.modelVersion}, digest ${activeBinding.artifactDigest.slice(0, 12)}) and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`
+                  : `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`,
+              );
+            }
+            if (hasModelBindTarget) {
+              const targetArtifact = await this.resolveModelArtifactInTx(
+                access,
+                model,
+                {
+                  artifactDigest: input.modelArtifactDigest,
+                  modelName: input.modelName,
+                  modelVersion: input.modelVersion,
+                },
+                tx,
+              );
+              const transitionRes = await this.bindEndpointModelInTx(
+                access,
+                model,
+                {
+                  id: String(existing.id),
+                  name: String(existing.name),
+                  version: String(existing.version),
+                  classification: existing.classification as Classification,
+                },
+                targetArtifact,
+                {
+                  transition: 'promote',
+                  bundleDigest: input.bundleDigest ?? null,
+                  apolloDeliveryId: input.apolloDeliveryId ?? null,
+                  reloadReceipt,
+                  verifyReload: Boolean(input.verifyReload),
+                  expectedActiveBindingId: preflightExpectedBindingId,
+                  enforceCas,
+                },
+                tx,
+              );
+              if (transitionLeaseId) {
+                await this.db.query(
+                  `UPDATE ${this.db.schema}.compute_endpoints
+                   SET active_reload_lease_id = NULL,
+                       active_reload_lease_expires_at = NULL
+                   WHERE id=$1 AND owner=$2 AND ontology=$3 AND active_reload_lease_id=$4`,
+                  [String(existing.id), scopeOwner, model.document.id, transitionLeaseId],
+                  tx,
+                );
+              }
+              return mapEndpointRow(existing, bindingToActiveSummary(transitionRes.binding));
+            }
+            if (transitionLeaseId) {
+              await this.db.query(
+                `UPDATE ${this.db.schema}.compute_endpoints
+                 SET active_reload_lease_id = NULL,
+                     active_reload_lease_expires_at = NULL
+                 WHERE id=$1 AND owner=$2 AND ontology=$3 AND active_reload_lease_id=$4`,
+                [String(existing.id), scopeOwner, model.document.id, transitionLeaseId],
+                tx,
+              );
+            }
+            const visibleSummary = this.hasActiveArtifactClearance(access, activeArtifactClass)
+              ? bindingToActiveSummary(activeBinding)
+              : null;
+            return mapEndpointRow(existing, visibleSummary);
+          }
+        }
+
+        const { rows: [row] } = await this.db.query(
+          `INSERT INTO ${this.db.schema}.compute_endpoints
+            (id, owner, ontology, name, version, kind, execution_mode, endpoint_url,
+             reload_url, health_url, reload_timeout_ms, require_verified_reload,
+             secret_ref, auth_header, auth_prefix, timeout_ms, max_response_bytes, classification,
+             input_schema, output_schema, bound_functions, config_digest, status, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'active',$23)
+           ON CONFLICT (owner, ontology, name, version) DO UPDATE SET
+             kind=excluded.kind,
+             execution_mode=excluded.execution_mode,
+             endpoint_url=excluded.endpoint_url,
+             reload_url=excluded.reload_url,
+             health_url=excluded.health_url,
+             reload_timeout_ms=excluded.reload_timeout_ms,
+             require_verified_reload=excluded.require_verified_reload,
+             active_reload_lease_id=NULL,
+             active_reload_lease_expires_at=NULL,
+             secret_ref=excluded.secret_ref,
+             auth_header=excluded.auth_header,
+             auth_prefix=excluded.auth_prefix,
+             timeout_ms=excluded.timeout_ms,
+             max_response_bytes=excluded.max_response_bytes,
+             classification=excluded.classification,
+             input_schema=excluded.input_schema,
+             output_schema=excluded.output_schema,
+             bound_functions=excluded.bound_functions,
+             config_digest=excluded.config_digest,
+             updated_at=now()
+           RETURNING *`,
+          [
+            newId,
+            scopeOwner,
+            model.document.id,
+            input.name,
+            input.version,
+            input.kind,
+            input.executionMode,
+            input.endpointUrl,
+            input.reloadUrl ?? null,
+            input.healthUrl ?? null,
+            input.reloadTimeoutMs ?? null,
+            input.requireVerifiedReload,
+            input.secretRef ?? null,
+            input.authHeader,
+            input.authPrefix,
+            input.timeoutMs,
+            input.maxResponseBytes,
+            JSON.stringify(effectiveClassification),
+            JSON.stringify(input.inputSchema),
+            JSON.stringify(input.outputSchema),
+            JSON.stringify(boundFunctions),
+            configDigest,
+            access.actorOwner,
+          ],
           tx,
         );
-        const transitionRes = await this.bindEndpointModelInTx(
-          access,
-          model,
-          {
-            id: String(row!.id),
-            name: String(row!.name),
-            version: String(row!.version),
-            classification: row!.classification as Classification,
-          },
-          targetArtifact,
-          {
-            transition: 'bind',
-            bundleDigest: input.bundleDigest ?? null,
-            apolloDeliveryId: input.apolloDeliveryId ?? null,
-            reloadReceipt,
-            expectedActiveBindingId: preflightExpectedBindingId,
-            enforceCas,
-          },
-          tx,
+        if (hasModelBindTarget) {
+          const targetArtifact = await this.resolveModelArtifactInTx(
+            access,
+            model,
+            {
+              artifactDigest: input.modelArtifactDigest,
+              modelName: input.modelName,
+              modelVersion: input.modelVersion,
+            },
+            tx,
+          );
+          const transitionRes = await this.bindEndpointModelInTx(
+            access,
+            model,
+            {
+              id: String(row!.id),
+              name: String(row!.name),
+              version: String(row!.version),
+              classification: row!.classification as Classification,
+            },
+            targetArtifact,
+            {
+              transition: 'bind',
+              bundleDigest: input.bundleDigest ?? null,
+              apolloDeliveryId: input.apolloDeliveryId ?? null,
+              reloadReceipt,
+              verifyReload: Boolean(input.verifyReload),
+              expectedActiveBindingId: preflightExpectedBindingId,
+              enforceCas,
+            },
+            tx,
+          );
+          return mapEndpointRow(row!, bindingToActiveSummary(transitionRes.binding));
+        }
+        return mapEndpointRow(row!, null);
+      };
+      try {
+        const result = await this.db.withOwner(access.actorOwner, () =>
+          client ? runUpsert(client) : this.db.transaction(runUpsert),
         );
-        return mapEndpointRow(row!, bindingToActiveSummary(transitionRes.binding));
+        leaseClearedInCommit = true;
+        return result;
+      } catch (commitErr) {
+        if (reloadReceipt && preflightExistingEndpointId && preflightTargetArtifactDigest) {
+          await this.compensateAfterPhase4Abort(
+            access,
+            model,
+            preflightExistingEndpointId,
+            preflightTargetArtifactDigest,
+            transitionLeaseId,
+            commitErr,
+          );
+        }
+        throw commitErr;
       }
-      return mapEndpointRow(row!, null);
-    };
-    return this.db.withOwner(access.actorOwner, () => (client ? runUpsert(client) : this.db.transaction(runUpsert)));
+    } finally {
+      if (transitionLeaseId && preflightExistingEndpointId && !leaseClearedInCommit) {
+        await this.releaseReloadLease(access, model, preflightExistingEndpointId, transitionLeaseId);
+      }
+    }
   }
 
   async probeEndpoint(
@@ -2935,16 +3372,61 @@ export class ComputeRegistry {
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
-    const endpoint = await this.resolveEndpoint(
-      access,
-      model,
-      {
-        endpointId: input.endpointId,
-        name: input.endpointName ?? input.name,
-        version: input.endpointVersion ?? input.version,
-      },
-      client,
-    );
+    const lookupTarget = {
+      endpointId: input.endpointId,
+      name: input.endpointName ?? input.name,
+      version: input.endpointVersion ?? input.version,
+    };
+    let endpointRow: Record<string, unknown> | undefined;
+    if (lookupTarget.endpointId) {
+      endpointRow = (await this.db.withOwner(access.actorOwner, () =>
+        this.db.query<Record<string, unknown>>(
+          `${this.endpointSelectSql()} WHERE e.id=$1 AND e.owner=$2 AND e.ontology=$3`,
+          [lookupTarget.endpointId, scopeOwner, model.document.id],
+          client,
+        ),
+      )).rows[0];
+      if (!endpointRow) throw new NotFound('Compute endpoint not found');
+    } else {
+      const params: unknown[] = [scopeOwner, model.document.id, lookupTarget.name];
+      let sql = `${this.endpointSelectSql()} WHERE e.owner=$1 AND e.ontology=$2 AND e.name=$3`;
+      if (lookupTarget.version) {
+        params.push(lookupTarget.version);
+        sql += ` AND e.version=$${params.length}`;
+      } else {
+        sql += ` ORDER BY CASE WHEN e.status='active' THEN 0 ELSE 1 END, e.updated_at DESC, e.version DESC`;
+      }
+      sql += ' LIMIT 1';
+      endpointRow = (await this.db.withOwner(access.actorOwner, () =>
+        this.db.query<Record<string, unknown>>(sql, params, client),
+      )).rows[0];
+      if (!endpointRow) {
+        throw new NotFound(
+          lookupTarget.version
+            ? `Compute endpoint "${lookupTarget.name}@${lookupTarget.version}" not found`
+            : `Compute endpoint "${lookupTarget.name}" not found`,
+        );
+      }
+    }
+    const rawEndpoint = mapEndpointRow(endpointRow);
+    access.requireDataClassification(rawEndpoint.classification);
+    if (lookupTarget.endpointId) {
+      if (lookupTarget.name && rawEndpoint.name !== lookupTarget.name) {
+        throw new InvalidInput(`Compute endpoint ${lookupTarget.endpointId} name "${rawEndpoint.name}" does not match requested "${lookupTarget.name}"`);
+      }
+      if (lookupTarget.version && rawEndpoint.version !== lookupTarget.version) {
+        throw new InvalidInput(`Compute endpoint ${lookupTarget.endpointId} version "${rawEndpoint.version}" does not match requested "${lookupTarget.version}"`);
+      }
+    }
+    const activeArtifactClass = endpointRow.active_binding_id
+      ? ((endpointRow.active_artifact_classification as Classification | null | undefined) ?? internalClassification)
+      : null;
+    const hasArtifactClearance = this.hasActiveArtifactClearance(access, activeArtifactClass);
+    const endpoint = hasArtifactClearance ? rawEndpoint : mapEndpointRow(endpointRow, null);
+    const canViewRawResponse = hasArtifactClearance
+      && access.canWriteScope(scopeOwner)
+      && access.allows({ ontology: model.document.id, permission: 'edit_definition', resource: model.document.id });
+
     if (!endpoint.healthUrl) {
       throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no healthUrl configured`);
     }
@@ -2954,8 +3436,8 @@ export class ComputeRegistry {
       'x-mdn-compute-endpoint-rid': endpoint.rid,
     });
     const timeoutMs = input.timeoutMs ?? endpoint.reloadTimeoutMs ?? endpoint.timeoutMs;
-    const expectedArtifactDigest = endpoint.activeModelBinding?.artifactDigest ?? null;
-    const activeBindingId = endpoint.activeModelBinding?.bindingId ?? null;
+    const expectedArtifactDigest = hasArtifactClearance ? (endpoint.activeModelBinding?.artifactDigest ?? null) : null;
+    const activeBindingId = hasArtifactClearance ? (endpoint.activeModelBinding?.bindingId ?? null) : null;
 
     const startedAt = Date.now();
     let resp: PinnedHttpResponse;
@@ -3014,13 +3496,13 @@ export class ComputeRegistry {
     const bodyHealthy = error === null && isHealthBodyHealthy(responseBody);
     const healthy = statusOk && bodyHealthy;
     const digestInfo = extractReportedModelDigest(responseBody, resp.headers);
-    if (digestInfo.conflict && !error) {
+    if (hasArtifactClearance && digestInfo.conflict && !error) {
       error = 'Health endpoint reported conflicting active model digests in body and x-mdn-active-model-digest header';
     }
 
     let digestParity: ComputeEndpointProbeResult['digestParity'];
     let digestMatched: boolean | null;
-    if (!expectedArtifactDigest) {
+    if (!hasArtifactClearance || !expectedArtifactDigest) {
       digestParity = 'unbound';
       digestMatched = null;
     } else if (digestInfo.conflict) {
@@ -3049,13 +3531,13 @@ export class ComputeRegistry {
       durationMs,
       probedAt: new Date().toISOString(),
       expectedArtifactDigest,
-      reportedArtifactDigest: digestInfo.reportedDigest,
-      headerArtifactDigest: digestInfo.headerDigest,
-      bodyArtifactDigest: digestInfo.bodyDigest,
+      reportedArtifactDigest: hasArtifactClearance ? digestInfo.reportedDigest : null,
+      headerArtifactDigest: hasArtifactClearance ? digestInfo.headerDigest : null,
+      bodyArtifactDigest: hasArtifactClearance ? digestInfo.bodyDigest : null,
       digestParity,
       digestMatched,
       activeBindingId,
-      responseBody,
+      responseBody: canViewRawResponse ? responseBody : null,
       error,
     };
   }
@@ -3089,15 +3571,15 @@ export class ComputeRegistry {
 
     const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query(sql, params, client));
     return rows
-      .map(r => mapEndpointRow(r))
-      .filter(ep => {
+      .filter(r => {
         try {
-          access.requireDataClassification(ep.classification);
+          access.requireDataClassification(r.classification as Classification);
           return true;
         } catch {
           return false;
         }
       })
+      .map(r => this.mapAuthorizedEndpointRow(access, r))
       .slice(0, input.limit);
   }
 
@@ -3113,9 +3595,8 @@ export class ComputeRegistry {
       ),
     );
     if (!row) throw new NotFound('Compute endpoint not found');
-    const ep = mapEndpointRow(row);
-    access.requireDataClassification(ep.classification);
-    return ep;
+    access.requireDataClassification(row.classification as Classification);
+    return this.mapAuthorizedEndpointRow(access, row);
   }
 
   async resolveEndpoint(
@@ -3157,9 +3638,8 @@ export class ComputeRegistry {
           : `Compute endpoint "${target.name}" not found`,
       );
     }
-    const ep = mapEndpointRow(row);
-    access.requireDataClassification(ep.classification);
-    return ep;
+    access.requireDataClassification(row.classification as Classification);
+    return this.mapAuthorizedEndpointRow(access, row);
   }
 
   /**
@@ -3244,13 +3724,22 @@ export class ComputeRegistry {
       );
       if (!row) throw new NotFound('Compute endpoint not found');
       const activeBindingRow = (await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+        `SELECT b.*, a.classification AS artifact_classification
+         FROM ${this.db.schema}.ml_endpoint_model_bindings b
+         JOIN ${this.db.schema}.ml_model_artifacts a
+           ON a.id = b.model_artifact_id
+          AND a.owner = b.owner
+          AND a.ontology = b.ontology
+         WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
          LIMIT 1`,
         [scopeOwner, model.document.id, input.endpointId],
         tx,
       )).rows[0];
-      return mapEndpointRow(row, activeBindingRow ? bindingToActiveSummary(mapEndpointModelBindingRow(activeBindingRow)) : null);
+      const activeSummary = activeBindingRow
+        && this.hasActiveArtifactClearance(access, (activeBindingRow.artifact_classification as Classification) ?? internalClassification)
+        ? bindingToActiveSummary(mapEndpointModelBindingRow(activeBindingRow))
+        : null;
+      return mapEndpointRow(row, activeSummary);
     };
     return this.db.withOwner(access.actorOwner, () => (client ? runUpdate(client) : this.db.transaction(runUpdate)));
   }
@@ -3328,13 +3817,24 @@ export class ComputeRegistry {
       boundModel?: { bindingId: string; artifactDigest: string; modelName: string; modelVersion: string } | null;
     }> => {
       const activeBindingRow = (await this.db.query<Record<string, unknown>>(
-        `SELECT id, artifact_digest, model_name, model_version
-         FROM ${this.db.schema}.ml_endpoint_model_bindings
-         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+        `SELECT b.id, b.artifact_digest, b.model_name, b.model_version, a.classification AS artifact_classification
+         FROM ${this.db.schema}.ml_endpoint_model_bindings b
+         JOIN ${this.db.schema}.ml_model_artifacts a
+           ON a.id = b.model_artifact_id
+          AND a.owner = b.owner
+          AND a.ontology = b.ontology
+         WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
          LIMIT 1`,
         [scopeOwner, model.document.id, ep.id],
         tx,
       )).rows[0];
+      let effectiveInvocationClassification = ep.classification;
+      if (activeBindingRow) {
+        const artifactClassification = (activeBindingRow.artifact_classification as Classification) ?? internalClassification;
+        access.requireDataClassification(artifactClassification);
+        effectiveInvocationClassification = combineClassification(ep.classification, artifactClassification);
+        access.requireDataClassification(effectiveInvocationClassification);
+      }
       const boundModel = activeBindingRow
         ? {
             bindingId: String(activeBindingRow.id),
@@ -3378,7 +3878,7 @@ export class ComputeRegistry {
             ep.id,
             ep.rid,
             input.functionName ?? null,
-            JSON.stringify(ep.classification),
+            JSON.stringify(effectiveInvocationClassification),
             inputDigest,
             JSON.stringify(ep.outputSchema),
             ep.configDigest,
@@ -3428,7 +3928,7 @@ export class ComputeRegistry {
           ep.id,
           ep.rid,
           input.functionName ?? null,
-          JSON.stringify(ep.classification),
+          JSON.stringify(effectiveInvocationClassification),
           inputDigest,
           JSON.stringify(ep.outputSchema),
           ep.configDigest,
@@ -3483,6 +3983,9 @@ export class ComputeRegistry {
       if (servedModelArtifactDigest && intentOutcome.boundModel) {
         servedDigestMismatch = servedModelArtifactDigest !== intentOutcome.boundModel.artifactDigest;
       }
+      const missingRequiredServedDigest = Boolean(
+        ep.requireVerifiedReload && intentOutcome.boundModel && !servedModelArtifactDigest,
+      );
 
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         status = 'failed';
@@ -3491,6 +3994,13 @@ export class ComputeRegistry {
         status = 'failed';
         servedDigestMismatchError = new Conflict(
           `Compute endpoint "${ep.name}@${ep.version}" served model artifact digest mismatch: expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)}, server reported ${servedModelArtifactDigest!.slice(0, 12)}`,
+        );
+        errorMessage = servedDigestMismatchError.message;
+      } else if (missingRequiredServedDigest && ep.executionMode !== 'async_callback') {
+        servedDigestMismatch = true;
+        status = 'failed';
+        servedDigestMismatchError = new Conflict(
+          `Compute endpoint "${ep.name}@${ep.version}" requires verified reload but response omitted x-mdn-served-model-digest header (expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)})`,
         );
         errorMessage = servedDigestMismatchError.message;
       } else {
@@ -3515,7 +4025,14 @@ export class ComputeRegistry {
               ? obj.jobId
               : (typeof obj.externalJobId === 'string' ? obj.externalJobId : null);
             status = obj.status === 'succeeded' ? 'succeeded' : (obj.status === 'running' ? 'running' : 'queued');
-            if (status === 'succeeded') {
+            if (status === 'succeeded' && missingRequiredServedDigest) {
+              servedDigestMismatch = true;
+              status = 'failed';
+              servedDigestMismatchError = new Conflict(
+                `Compute endpoint "${ep.name}@${ep.version}" requires verified reload but immediate succeeded response omitted x-mdn-served-model-digest header (expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)})`,
+              );
+              errorMessage = servedDigestMismatchError.message;
+            } else if (status === 'succeeded') {
               try {
                 validateComputeJsonSchema(ep.outputSchema, jsonValue, 'output');
                 parsedResult = jsonValue;
@@ -3621,7 +4138,7 @@ export class ComputeRegistry {
     const settledRecord = await this.db.withOwner(access.actorOwner, () =>
       client ? settleInvocation(client) : this.db.transaction(settleInvocation),
     );
-    const enrichedRecord: ComputeInvocationRecord = servedModelArtifactDigest !== null
+    const enrichedRecord: ComputeInvocationRecord = servedModelArtifactDigest !== null || servedDigestMismatch
       ? { ...settledRecord, servedModelArtifactDigest, servedDigestMismatch }
       : settledRecord;
 
@@ -3658,7 +4175,7 @@ export class ComputeRegistry {
           ...(settledRecord.modelName ? { modelName: settledRecord.modelName } : {}),
           ...(settledRecord.modelVersion ? { modelVersion: settledRecord.modelVersion } : {}),
           ...(servedModelArtifactDigest ? { servedModelArtifactDigest: servedModelArtifactDigest.slice(0, 128) } : {}),
-          ...(servedModelArtifactDigest ? { servedDigestMismatch } : {}),
+          ...(servedModelArtifactDigest !== null || servedDigestMismatch ? { servedDigestMismatch } : {}),
           status: settledRecord.status,
           inputDigest: settledRecord.inputDigest,
           ...(settledRecord.outputDigest ? { outputDigest: settledRecord.outputDigest } : {}),
@@ -3717,93 +4234,75 @@ export class ComputeRegistry {
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
-    let cursorState = input.cursor ? decodeKeysetCursor(input.cursor, 'compute invocations') : null;
-    const batchSize = Math.min(250, Math.max(input.limit + 1, 50));
-    const maxBatches = 10;
+    const cursorState = input.cursor ? decodeKeysetCursor(input.cursor, 'compute invocations') : null;
+    const params: unknown[] = [scopeOwner, model.document.id];
+    const needsEndpointJoin = Boolean(input.endpointName || input.endpointVersion);
+    let sql = needsEndpointJoin
+      ? `SELECT ci.*, to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+         FROM ${this.db.schema}.compute_invocations ci
+         JOIN ${this.db.schema}.compute_endpoints ce
+           ON ce.id = ci.endpoint_id AND ce.owner = ci.owner AND ce.ontology = ci.ontology
+         WHERE ci.owner=$1 AND ci.ontology=$2
+           AND ${access.dataClassificationSql(params, 'ci.classification')}
+           AND ${access.dataClassificationSql(params, 'ce.classification')}`
+      : `SELECT ci.*, to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+         FROM ${this.db.schema}.compute_invocations ci
+         WHERE ci.owner=$1 AND ci.ontology=$2
+           AND ${access.dataClassificationSql(params, 'ci.classification')}`;
+    if (input.endpointId) {
+      params.push(input.endpointId);
+      sql += ` AND ci.endpoint_id=$${params.length}`;
+    }
+    if (input.endpointName) {
+      params.push(input.endpointName);
+      sql += ` AND ce.name=$${params.length}`;
+    }
+    if (input.endpointVersion) {
+      params.push(input.endpointVersion);
+      sql += ` AND ce.version=$${params.length}`;
+    }
+    if (input.modelArtifactDigest) {
+      params.push(input.modelArtifactDigest.toLowerCase());
+      sql += ` AND ci.model_artifact_digest=$${params.length}`;
+    }
+    if (input.status) {
+      params.push(input.status);
+      sql += ` AND ci.status=$${params.length}`;
+    }
+    if (input.sinceCreatedAt) {
+      params.push(input.sinceCreatedAt);
+      sql += ` AND ci.created_at >= $${params.length}::timestamptz`;
+    }
+    if (input.untilCreatedAt) {
+      params.push(input.untilCreatedAt);
+      sql += ` AND ci.created_at <= $${params.length}::timestamptz`;
+    }
+    if (cursorState) {
+      params.push(cursorState.ts, cursorState.id);
+      sql += ` AND (ci.created_at, ci.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
+    }
+    params.push(input.limit + 1);
+    sql += ` ORDER BY ci.created_at DESC, ci.id DESC LIMIT $${params.length}`;
+
+    const { rows } = await this.db.withOwner(access.actorOwner, () =>
+      this.db.query<Record<string, unknown>>(sql, params, client),
+    );
     const authorized: { record: ComputeInvocationRecord; cursorTs: string }[] = [];
-    let exhausted = false;
-
-    for (let batch = 0; batch < maxBatches && authorized.length <= input.limit; batch++) {
-      const params: unknown[] = [scopeOwner, model.document.id];
-      const needsEndpointJoin = Boolean(input.endpointName || input.endpointVersion);
-      let sql = needsEndpointJoin
-        ? `SELECT ci.*, to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
-           FROM ${this.db.schema}.compute_invocations ci
-           JOIN ${this.db.schema}.compute_endpoints ce
-             ON ce.id = ci.endpoint_id AND ce.owner = ci.owner AND ce.ontology = ci.ontology
-           WHERE ci.owner=$1 AND ci.ontology=$2`
-        : `SELECT ci.*, to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
-           FROM ${this.db.schema}.compute_invocations ci
-           WHERE ci.owner=$1 AND ci.ontology=$2`;
-      if (input.endpointId) {
-        params.push(input.endpointId);
-        sql += ` AND ci.endpoint_id=$${params.length}`;
-      }
-      if (input.endpointName) {
-        params.push(input.endpointName);
-        sql += ` AND ce.name=$${params.length}`;
-      }
-      if (input.endpointVersion) {
-        params.push(input.endpointVersion);
-        sql += ` AND ce.version=$${params.length}`;
-      }
-      if (input.modelArtifactDigest) {
-        params.push(input.modelArtifactDigest.toLowerCase());
-        sql += ` AND ci.model_artifact_digest=$${params.length}`;
-      }
-      if (input.status) {
-        params.push(input.status);
-        sql += ` AND ci.status=$${params.length}`;
-      }
-      if (input.sinceCreatedAt) {
-        params.push(input.sinceCreatedAt);
-        sql += ` AND ci.created_at >= $${params.length}::timestamptz`;
-      }
-      if (input.untilCreatedAt) {
-        params.push(input.untilCreatedAt);
-        sql += ` AND ci.created_at <= $${params.length}::timestamptz`;
-      }
-      if (cursorState) {
-        params.push(cursorState.ts, cursorState.id);
-        sql += ` AND (ci.created_at, ci.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
-      }
-      params.push(batchSize);
-      sql += ` ORDER BY ci.created_at DESC, ci.id DESC LIMIT $${params.length}`;
-
-      const { rows } = await this.db.withOwner(access.actorOwner, () =>
-        this.db.query<Record<string, unknown>>(sql, params, client),
-      );
-      if (rows.length === 0) {
-        exhausted = true;
-        break;
-      }
-      for (const row of rows) {
-        const record = mapInvocationRow(row);
-        try {
-          access.requireDataClassification(record.classification);
-          authorized.push({ record, cursorTs: String(row.cursor_ts) });
-        } catch {
-          // Omit rows above caller's clearance.
-        }
-      }
-      const lastRaw = rows[rows.length - 1]!;
-      cursorState = {
-        ts: String(lastRaw.cursor_ts),
-        id: String(lastRaw.id),
-      };
-      if (rows.length < batchSize) {
-        exhausted = true;
-        break;
+    for (const row of rows) {
+      const record = mapInvocationRow(row);
+      try {
+        access.requireDataClassification(record.classification);
+        authorized.push({ record, cursorTs: String(row.cursor_ts) });
+      } catch {
+        // Defense-in-depth: SQL predicate already filtered unauthorized rows.
       }
     }
 
-    const hasMore = authorized.length > input.limit || !exhausted;
+    const hasMore = authorized.length > input.limit;
     const sliced = authorized.slice(0, input.limit);
     const items = sliced.map(entry => entry.record);
-    const nextCursor = hasMore
-      ? (authorized.length > input.limit && sliced.length > 0
-        ? encodeKeysetCursor(sliced[sliced.length - 1]!.cursorTs, sliced[sliced.length - 1]!.record.id)
-        : (cursorState ? encodeKeysetCursor(cursorState.ts, cursorState.id) : undefined))
+    const nextCursor = hasMore && sliced.length > 0
+      ? encodeKeysetCursor(sliced[sliced.length - 1]!.cursorTs, sliced[sliced.length - 1]!.record.id)
       : undefined;
     return nextCursor ? { items, cursor: nextCursor } : { items };
   }
@@ -4195,7 +4694,7 @@ export class ComputeRegistry {
     const normalizedBundleDigest = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
     const normalizedApolloDeliveryId = input.apolloDeliveryId ?? null;
 
-    // Phase 1 (Preflight): short read-only snapshot released BEFORE any outbound HTTP I/O!
+    // Phase 1 (Preflight): short snapshot + lease claim released BEFORE any outbound HTTP I/O!
     const preflight = await this.db.withOwner(access.actorOwner, async () => {
       const runPreflight = async (tx?: Sql) => {
         const endpoint = await this.resolveEndpoint(
@@ -4216,12 +4715,20 @@ export class ComputeRegistry {
           tx,
         );
         const activeRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+          `SELECT b.*, a.classification AS artifact_classification
+           FROM ${this.db.schema}.ml_endpoint_model_bindings b
+           JOIN ${this.db.schema}.ml_model_artifacts a
+             ON a.id = b.model_artifact_id
+            AND a.owner = b.owner
+            AND a.ontology = b.ontology
+           WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
            LIMIT 1`,
           [scopeOwner, model.document.id, endpoint.id],
           tx,
         )).rows[0];
+        if (activeRow) {
+          access.requireDataClassification((activeRow.artifact_classification as Classification) ?? internalClassification);
+        }
         const currentActive = activeRow ? mapEndpointModelBindingRow(activeRow) : null;
 
         if (input.transition === 'rollback') {
@@ -4271,7 +4778,31 @@ export class ComputeRegistry {
           && currentActive.apolloDeliveryId === normalizedApolloDeliveryId
           && !input.verifyReload,
         );
-        return { endpoint, artifact, currentActive, isUnchanged };
+        const needsReload = !isUnchanged && (
+          Boolean(endpoint.reloadUrl)
+          || Boolean(input.verifyReload)
+          || endpoint.requireVerifiedReload
+        );
+        let transitionLeaseId: string | null = null;
+        if (needsReload) {
+          if (client) {
+            throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
+          }
+          if (!endpoint.reloadUrl) {
+            throw new Conflict(
+              `Verified model reload is required for compute endpoint "${endpoint.name}@${endpoint.version}" but reloadUrl is not configured`,
+            );
+          }
+          transitionLeaseId = await this.acquireReloadLeaseInTx(
+            scopeOwner,
+            model.document.id,
+            endpoint.id,
+            `${endpoint.name}@${endpoint.version}`,
+            this.computeReloadLeaseTtlMs(endpoint),
+            tx!,
+          );
+        }
+        return { endpoint, artifact, currentActive, isUnchanged, needsReload, transitionLeaseId };
       };
       return client ? runPreflight(client) : this.db.transaction(runPreflight);
     });
@@ -4280,76 +4811,128 @@ export class ComputeRegistry {
       return { binding: preflight.currentActive, previousBinding: null, unchanged: true };
     }
 
-    const needsReload = Boolean(preflight.endpoint.reloadUrl)
-      || Boolean(input.verifyReload)
-      || preflight.endpoint.requireVerifiedReload;
-
-    // Phase 2 & 3 (Outbound Reload + Optional Health Readback): ZERO DB locks held!
+    const { needsReload, transitionLeaseId } = preflight;
     let reloadReceipt: EndpointReloadReceipt | null = null;
-    if (needsReload) {
-      if (client) {
-        throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
-      }
-      reloadReceipt = await this.executeTwoPhaseReload(model, preflight.endpoint, preflight.artifact, {
-        transition: input.transition,
-        bundleDigest: normalizedBundleDigest,
-        apolloDeliveryId: normalizedApolloDeliveryId,
-        reloadIdempotencyKey: input.reloadIdempotencyKey,
-      });
-    }
+    let leaseClearedInCommit = false;
 
-    // Phase 4 (Atomic CAS Commit): lock endpoint row, verify CAS, re-run governance gate, flip binding!
-    const expectedActiveBindingId = preflight.currentActive?.id ?? null;
-    const runCommit = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
-      const lockedEp = (await this.db.query<Record<string, unknown>>(
-        `SELECT id, name, version, classification, reload_url, health_url, require_verified_reload
-         FROM ${this.db.schema}.compute_endpoints
-         WHERE id=$1 AND owner=$2 AND ontology=$3
-         FOR UPDATE`,
-        [preflight.endpoint.id, scopeOwner, model.document.id],
-        tx,
-      )).rows[0];
-      if (!lockedEp) throw new NotFound('Compute endpoint not found');
+    try {
+      // Phase 2 & 3 (Outbound Reload + Optional Health Readback): ZERO DB locks held!
       if (needsReload) {
-        const currentReloadUrl = lockedEp.reload_url ? String(lockedEp.reload_url) : null;
-        const currentHealthUrl = lockedEp.health_url ? String(lockedEp.health_url) : null;
-        if (currentReloadUrl !== preflight.endpoint.reloadUrl || currentHealthUrl !== preflight.endpoint.healthUrl) {
-          throw new Conflict(
-            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload/health configuration changed during reload`,
-          );
-        }
-      }
-
-      const artifact = await this.resolveModelArtifactInTx(
-        access,
-        model,
-        { artifactId: preflight.artifact.id },
-        tx,
-      );
-      return this.bindEndpointModelInTx(
-        access,
-        model,
-        {
-          id: String(lockedEp.id),
-          name: String(lockedEp.name),
-          version: String(lockedEp.version),
-          classification: lockedEp.classification as Classification,
-        },
-        artifact,
-        {
+        reloadReceipt = await this.executeTwoPhaseReload(model, preflight.endpoint, preflight.artifact, {
           transition: input.transition,
           bundleDigest: normalizedBundleDigest,
           apolloDeliveryId: normalizedApolloDeliveryId,
-          reloadReceipt,
-          reason: input.reason ?? null,
-          expectedActiveBindingId,
-          enforceCas: needsReload,
-          validateExplicitBundleOnRollback: input.transition === 'rollback' && Boolean(normalizedBundleDigest),
-        },
-        tx,
-      );
-    };
-    return this.db.withOwner(access.actorOwner, () => (client ? runCommit(client) : this.db.transaction(runCommit)));
+          reloadIdempotencyKey: input.reloadIdempotencyKey,
+          expectedBindingId: preflight.currentActive?.id ?? null,
+          expectedBindingSequence: preflight.currentActive?.sequence ?? null,
+          transitionLeaseId,
+        });
+      }
+
+      // Phase 4 (Atomic CAS Commit): lock endpoint row, verify config/lease/CAS unconditionally, re-run governance gate, flip binding!
+      const expectedActiveBindingId = preflight.currentActive?.id ?? null;
+      const runCommit = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
+        const lockedEp = (await this.db.query<Record<string, unknown>>(
+          `SELECT id, name, version, classification, reload_url, health_url, require_verified_reload,
+                  active_reload_lease_id,
+                  (active_reload_lease_id IS NOT NULL AND active_reload_lease_expires_at > now()) AS lease_active
+           FROM ${this.db.schema}.compute_endpoints
+           WHERE id=$1 AND owner=$2 AND ontology=$3
+           FOR UPDATE`,
+          [preflight.endpoint.id, scopeOwner, model.document.id],
+          tx,
+        )).rows[0];
+        if (!lockedEp) throw new NotFound('Compute endpoint not found');
+        const currentReloadUrl = lockedEp.reload_url ? String(lockedEp.reload_url) : null;
+        const currentHealthUrl = lockedEp.health_url ? String(lockedEp.health_url) : null;
+        const currentRequireVerifiedReload = Boolean(lockedEp.require_verified_reload);
+        if (
+          currentReloadUrl !== preflight.endpoint.reloadUrl
+          || currentHealthUrl !== preflight.endpoint.healthUrl
+          || currentRequireVerifiedReload !== preflight.endpoint.requireVerifiedReload
+        ) {
+          throw new Conflict(
+            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload/health verification configuration changed during model binding transition`,
+          );
+        }
+        const currentLeaseId = lockedEp.active_reload_lease_id ? String(lockedEp.active_reload_lease_id) : null;
+        if (transitionLeaseId) {
+          if (currentLeaseId !== transitionLeaseId) {
+            throw new Conflict(
+              `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload transition lease was lost or superseded before commit`,
+            );
+          }
+        } else if (lockedEp.lease_active) {
+          throw new Conflict(
+            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" already has a model reload transition in progress (lease ${currentLeaseId}); retry after the active transition completes`,
+          );
+        }
+
+        const artifact = await this.resolveModelArtifactInTx(
+          access,
+          model,
+          { artifactId: preflight.artifact.id },
+          tx,
+        );
+        const result = await this.bindEndpointModelInTx(
+          access,
+          model,
+          {
+            id: String(lockedEp.id),
+            name: String(lockedEp.name),
+            version: String(lockedEp.version),
+            classification: lockedEp.classification as Classification,
+          },
+          artifact,
+          {
+            transition: input.transition,
+            bundleDigest: normalizedBundleDigest,
+            apolloDeliveryId: normalizedApolloDeliveryId,
+            reloadReceipt,
+            verifyReload: Boolean(input.verifyReload),
+            reason: input.reason ?? null,
+            expectedActiveBindingId,
+            enforceCas: true,
+            validateExplicitBundleOnRollback: input.transition === 'rollback' && Boolean(normalizedBundleDigest),
+          },
+          tx,
+        );
+        if (transitionLeaseId) {
+          await this.db.query(
+            `UPDATE ${this.db.schema}.compute_endpoints
+             SET active_reload_lease_id = NULL,
+                 active_reload_lease_expires_at = NULL
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND active_reload_lease_id=$4`,
+            [preflight.endpoint.id, scopeOwner, model.document.id, transitionLeaseId],
+            tx,
+          );
+        }
+        return result;
+      };
+      try {
+        const result = await this.db.withOwner(access.actorOwner, () =>
+          client ? runCommit(client) : this.db.transaction(runCommit),
+        );
+        leaseClearedInCommit = true;
+        return result;
+      } catch (commitErr) {
+        if (reloadReceipt) {
+          await this.compensateAfterPhase4Abort(
+            access,
+            model,
+            preflight.endpoint.id,
+            preflight.artifact.artifactDigest,
+            transitionLeaseId,
+            commitErr,
+          );
+        }
+        throw commitErr;
+      }
+    } finally {
+      if (transitionLeaseId && !leaseClearedInCommit) {
+        await this.releaseReloadLease(access, model, preflight.endpoint.id, transitionLeaseId);
+      }
+    }
   }
 
   async rollbackEndpointModel(
@@ -4366,7 +4949,7 @@ export class ComputeRegistry {
     const explicitBundleDigest = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
     const normalizedApolloDeliveryId = input.apolloDeliveryId ?? null;
 
-    // Phase 1 (Preflight): resolve endpoint, current active binding, and target prior artifact with zero held locks!
+    // Phase 1 (Preflight): resolve endpoint, current active binding, target prior artifact, and claim short-TTL lease!
     const preflight = await this.db.withOwner(access.actorOwner, async () => {
       const runPreflight = async (tx?: Sql) => {
         const endpoint = await this.resolveEndpoint(
@@ -4376,8 +4959,13 @@ export class ComputeRegistry {
           tx,
         );
         const activeRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+          `SELECT b.*, a.classification AS artifact_classification
+           FROM ${this.db.schema}.ml_endpoint_model_bindings b
+           JOIN ${this.db.schema}.ml_model_artifacts a
+             ON a.id = b.model_artifact_id
+            AND a.owner = b.owner
+            AND a.ontology = b.ontology
+           WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
            LIMIT 1`,
           [scopeOwner, model.document.id, endpoint.id],
           tx,
@@ -4385,6 +4973,7 @@ export class ComputeRegistry {
         if (!activeRow) {
           throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no active model binding to roll back`);
         }
+        access.requireDataClassification((activeRow.artifact_classification as Classification) ?? internalClassification);
         const currentActive = mapEndpointModelBindingRow(activeRow);
 
         const explicitDigest = (input.targetArtifactDigest ?? input.artifactDigest)?.toLowerCase();
@@ -4452,83 +5041,157 @@ export class ComputeRegistry {
             allowUnapprovedRollback: true,
           });
         }
-        return { endpoint, currentActive, targetArtifact, fallbackBundleDigest };
+        const needsReload = Boolean(endpoint.reloadUrl)
+          || Boolean(input.verifyReload)
+          || endpoint.requireVerifiedReload;
+        let transitionLeaseId: string | null = null;
+        if (needsReload) {
+          if (client) {
+            throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
+          }
+          if (!endpoint.reloadUrl) {
+            throw new Conflict(
+              `Verified model reload is required for compute endpoint "${endpoint.name}@${endpoint.version}" but reloadUrl is not configured`,
+            );
+          }
+          transitionLeaseId = await this.acquireReloadLeaseInTx(
+            scopeOwner,
+            model.document.id,
+            endpoint.id,
+            `${endpoint.name}@${endpoint.version}`,
+            this.computeReloadLeaseTtlMs(endpoint),
+            tx!,
+          );
+        }
+        return { endpoint, currentActive, targetArtifact, fallbackBundleDigest, needsReload, transitionLeaseId };
       };
       return client ? runPreflight(client) : this.db.transaction(runPreflight);
     });
 
     const effectiveBundleDigest = explicitBundleDigest ?? preflight.fallbackBundleDigest;
-    const needsReload = Boolean(preflight.endpoint.reloadUrl)
-      || Boolean(input.verifyReload)
-      || preflight.endpoint.requireVerifiedReload;
-
-    // Phase 2 & 3 (Outbound Reload + Optional Health Readback): ZERO DB locks held!
+    const { needsReload, transitionLeaseId } = preflight;
     let reloadReceipt: EndpointReloadReceipt | null = null;
-    if (needsReload) {
-      if (client) {
-        throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
-      }
-      reloadReceipt = await this.executeTwoPhaseReload(model, preflight.endpoint, preflight.targetArtifact, {
-        transition: 'rollback',
-        bundleDigest: effectiveBundleDigest,
-        apolloDeliveryId: normalizedApolloDeliveryId,
-        reloadIdempotencyKey: input.reloadIdempotencyKey,
-      });
-    }
+    let leaseClearedInCommit = false;
 
-    // Phase 4 (Atomic CAS Commit): lock endpoint row, verify CAS, flip active binding!
-    const expectedActiveBindingId = preflight.currentActive.id;
-    const runCommit = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
-      const lockedEp = (await this.db.query<Record<string, unknown>>(
-        `SELECT id, name, version, classification, reload_url, health_url, require_verified_reload
-         FROM ${this.db.schema}.compute_endpoints
-         WHERE id=$1 AND owner=$2 AND ontology=$3
-         FOR UPDATE`,
-        [preflight.endpoint.id, scopeOwner, model.document.id],
-        tx,
-      )).rows[0];
-      if (!lockedEp) throw new NotFound('Compute endpoint not found');
+    try {
+      // Phase 2 & 3 (Outbound Reload + Optional Health Readback): ZERO DB locks held!
       if (needsReload) {
-        const currentReloadUrl = lockedEp.reload_url ? String(lockedEp.reload_url) : null;
-        const currentHealthUrl = lockedEp.health_url ? String(lockedEp.health_url) : null;
-        if (currentReloadUrl !== preflight.endpoint.reloadUrl || currentHealthUrl !== preflight.endpoint.healthUrl) {
-          throw new Conflict(
-            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload/health configuration changed during rollback reload`,
-          );
-        }
-      }
-
-      const targetArtifact = await this.resolveModelArtifactInTx(
-        access,
-        model,
-        { artifactId: preflight.targetArtifact.id },
-        tx,
-      );
-
-      return this.bindEndpointModelInTx(
-        access,
-        model,
-        {
-          id: String(lockedEp.id),
-          name: String(lockedEp.name),
-          version: String(lockedEp.version),
-          classification: lockedEp.classification as Classification,
-        },
-        targetArtifact,
-        {
+        reloadReceipt = await this.executeTwoPhaseReload(model, preflight.endpoint, preflight.targetArtifact, {
           transition: 'rollback',
           bundleDigest: effectiveBundleDigest,
           apolloDeliveryId: normalizedApolloDeliveryId,
-          reloadReceipt,
-          reason: input.reason ?? `rollback from ${preflight.currentActive.modelName}@${preflight.currentActive.modelVersion}`,
-          expectedActiveBindingId,
-          enforceCas: needsReload,
-          validateExplicitBundleOnRollback: Boolean(explicitBundleDigest),
-        },
-        tx,
-      );
-    };
-    return this.db.withOwner(access.actorOwner, () => (client ? runCommit(client) : this.db.transaction(runCommit)));
+          reloadIdempotencyKey: input.reloadIdempotencyKey,
+          expectedBindingId: preflight.currentActive.id,
+          expectedBindingSequence: preflight.currentActive.sequence,
+          transitionLeaseId,
+        });
+      }
+
+      // Phase 4 (Atomic CAS Commit): lock endpoint row, verify config/lease/CAS unconditionally, flip active binding!
+      const expectedActiveBindingId = preflight.currentActive.id;
+      const runCommit = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
+        const lockedEp = (await this.db.query<Record<string, unknown>>(
+          `SELECT id, name, version, classification, reload_url, health_url, require_verified_reload,
+                  active_reload_lease_id,
+                  (active_reload_lease_id IS NOT NULL AND active_reload_lease_expires_at > now()) AS lease_active
+           FROM ${this.db.schema}.compute_endpoints
+           WHERE id=$1 AND owner=$2 AND ontology=$3
+           FOR UPDATE`,
+          [preflight.endpoint.id, scopeOwner, model.document.id],
+          tx,
+        )).rows[0];
+        if (!lockedEp) throw new NotFound('Compute endpoint not found');
+        const currentReloadUrl = lockedEp.reload_url ? String(lockedEp.reload_url) : null;
+        const currentHealthUrl = lockedEp.health_url ? String(lockedEp.health_url) : null;
+        const currentRequireVerifiedReload = Boolean(lockedEp.require_verified_reload);
+        if (
+          currentReloadUrl !== preflight.endpoint.reloadUrl
+          || currentHealthUrl !== preflight.endpoint.healthUrl
+          || currentRequireVerifiedReload !== preflight.endpoint.requireVerifiedReload
+        ) {
+          throw new Conflict(
+            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload/health verification configuration changed during rollback transition`,
+          );
+        }
+        const currentLeaseId = lockedEp.active_reload_lease_id ? String(lockedEp.active_reload_lease_id) : null;
+        if (transitionLeaseId) {
+          if (currentLeaseId !== transitionLeaseId) {
+            throw new Conflict(
+              `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" rollback reload lease was lost or superseded before commit`,
+            );
+          }
+        } else if (lockedEp.lease_active) {
+          throw new Conflict(
+            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" already has a model reload transition in progress (lease ${currentLeaseId}); retry after the active transition completes`,
+          );
+        }
+
+        const targetArtifact = await this.resolveModelArtifactInTx(
+          access,
+          model,
+          { artifactId: preflight.targetArtifact.id },
+          tx,
+        );
+
+        const result = await this.bindEndpointModelInTx(
+          access,
+          model,
+          {
+            id: String(lockedEp.id),
+            name: String(lockedEp.name),
+            version: String(lockedEp.version),
+            classification: lockedEp.classification as Classification,
+          },
+          targetArtifact,
+          {
+            transition: 'rollback',
+            bundleDigest: effectiveBundleDigest,
+            apolloDeliveryId: normalizedApolloDeliveryId,
+            reloadReceipt,
+            verifyReload: Boolean(input.verifyReload),
+            reason: input.reason ?? `rollback from ${preflight.currentActive.modelName}@${preflight.currentActive.modelVersion}`,
+            expectedActiveBindingId,
+            enforceCas: true,
+            validateExplicitBundleOnRollback: Boolean(explicitBundleDigest),
+          },
+          tx,
+        );
+        if (transitionLeaseId) {
+          await this.db.query(
+            `UPDATE ${this.db.schema}.compute_endpoints
+             SET active_reload_lease_id = NULL,
+                 active_reload_lease_expires_at = NULL
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND active_reload_lease_id=$4`,
+            [preflight.endpoint.id, scopeOwner, model.document.id, transitionLeaseId],
+            tx,
+          );
+        }
+        return result;
+      };
+      try {
+        const result = await this.db.withOwner(access.actorOwner, () =>
+          client ? runCommit(client) : this.db.transaction(runCommit),
+        );
+        leaseClearedInCommit = true;
+        return result;
+      } catch (commitErr) {
+        if (reloadReceipt) {
+          await this.compensateAfterPhase4Abort(
+            access,
+            model,
+            preflight.endpoint.id,
+            preflight.targetArtifact.artifactDigest,
+            transitionLeaseId,
+            commitErr,
+          );
+        }
+        throw commitErr;
+      }
+    } finally {
+      if (transitionLeaseId && !leaseClearedInCommit) {
+        await this.releaseReloadLease(access, model, preflight.endpoint.id, transitionLeaseId);
+      }
+    }
   }
 
   async getActiveEndpointModelBinding(
@@ -4546,14 +5209,21 @@ export class ComputeRegistry {
     const scopeOwner = access.principal.owner;
     const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
       this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+        `SELECT b.*, a.classification AS artifact_classification
+         FROM ${this.db.schema}.ml_endpoint_model_bindings b
+         JOIN ${this.db.schema}.ml_model_artifacts a
+           ON a.id = b.model_artifact_id
+          AND a.owner = b.owner
+          AND a.ontology = b.ontology
+         WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
          LIMIT 1`,
         [scopeOwner, model.document.id, endpoint.id],
         client,
       ),
     );
-    return row ? mapEndpointModelBindingRow(row) : null;
+    if (!row) return null;
+    access.requireDataClassification((row.artifact_classification as Classification) ?? internalClassification);
+    return mapEndpointModelBindingRow(row);
   }
 
   async listEndpointModelBindings(
@@ -4634,16 +5304,27 @@ export class ComputeRegistry {
 
     const runRecord = async (tx: Sql): Promise<PredictionOutcomeRecord> => {
       const invRow = (await this.db.query<Record<string, unknown>>(
-        `SELECT ci.*, ce.name AS endpoint_name, ce.version AS endpoint_version
+        `SELECT ci.*, ce.name AS endpoint_name, ce.version AS endpoint_version,
+                ce.classification AS endpoint_classification,
+                a.classification AS artifact_classification
          FROM ${this.db.schema}.compute_invocations ci
          JOIN ${this.db.schema}.compute_endpoints ce ON ce.id = ci.endpoint_id
+         LEFT JOIN ${this.db.schema}.ml_endpoint_model_bindings b
+           ON b.id = ci.model_binding_id AND b.owner = ci.owner AND b.ontology = ci.ontology
+         LEFT JOIN ${this.db.schema}.ml_model_artifacts a
+           ON a.id = b.model_artifact_id AND a.owner = b.owner AND a.ontology = b.ontology
          WHERE ci.id=$1 AND ci.owner=$2 AND ci.ontology=$3`,
         [input.invocationId, scopeOwner, model.document.id],
         tx,
       )).rows[0];
       if (!invRow) throw new NotFound('Compute invocation not found');
       const invocation = mapInvocationRow(invRow);
-      access.requireDataClassification(invocation.classification);
+      const effectiveOutcomeClassification = combineClassification(
+        invocation.classification,
+        invRow.endpoint_classification as Classification | undefined,
+        invRow.artifact_classification as Classification | undefined,
+      );
+      access.requireDataClassification(effectiveOutcomeClassification);
 
       if (invocation.functionName) {
         const hasExecGrant = access.allows({
@@ -4708,7 +5389,7 @@ export class ComputeRegistry {
             input.linkedObjectId ?? null,
             input.decisionId ?? null,
             JSON.stringify(input.metadata),
-            JSON.stringify(invocation.classification),
+            JSON.stringify(effectiveOutcomeClassification),
             idempotencyKey,
             access.actorOwner,
           ],
@@ -4789,7 +5470,7 @@ export class ComputeRegistry {
           input.linkedObjectId ?? null,
           input.decisionId ?? null,
           JSON.stringify(input.metadata),
-          JSON.stringify(invocation.classification),
+          JSON.stringify(effectiveOutcomeClassification),
           access.actorOwner,
         ],
         tx,
@@ -4817,109 +5498,90 @@ export class ComputeRegistry {
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
-    let cursorState = input.cursor ? decodeKeysetCursor(input.cursor, 'compute outcomes') : null;
-    const batchSize = Math.min(501, Math.max(input.limit + 1, 50));
-    const maxBatches = 10;
+    const cursorState = input.cursor ? decodeKeysetCursor(input.cursor, 'compute outcomes') : null;
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT *, to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+               FROM ${this.db.schema}.ml_prediction_outcomes
+               WHERE owner=$1 AND ontology=$2
+                 AND ${access.dataClassificationSql(params, 'classification')}`;
+    if (input.invocationId) {
+      params.push(input.invocationId);
+      sql += ` AND invocation_id=$${params.length}`;
+    }
+    if (input.endpointId) {
+      params.push(input.endpointId);
+      sql += ` AND endpoint_id=$${params.length}`;
+    }
+    if (input.endpointName) {
+      params.push(input.endpointName);
+      sql += ` AND endpoint_name=$${params.length}`;
+    }
+    if (input.modelArtifactDigest) {
+      params.push(input.modelArtifactDigest.toLowerCase());
+      sql += ` AND model_artifact_digest=$${params.length}`;
+    }
+    if (input.modelName) {
+      params.push(input.modelName);
+      sql += ` AND model_name=$${params.length}`;
+    }
+    if (input.modelVersion) {
+      params.push(input.modelVersion);
+      sql += ` AND model_version=$${params.length}`;
+    }
+    if (input.outcomeLabel) {
+      params.push(input.outcomeLabel);
+      sql += ` AND outcome_label=$${params.length}`;
+    }
+    if (input.linkedObjectType) {
+      params.push(input.linkedObjectType);
+      sql += ` AND linked_object_type=$${params.length}`;
+    }
+    if (input.linkedObjectId) {
+      params.push(input.linkedObjectId);
+      sql += ` AND linked_object_id=$${params.length}`;
+    }
+    if (input.decisionId) {
+      params.push(input.decisionId);
+      sql += ` AND decision_id=$${params.length}`;
+    }
+    if (input.sinceObservedAt) {
+      params.push(input.sinceObservedAt);
+      sql += ` AND observed_at >= $${params.length}::timestamptz`;
+    }
+    if (input.untilObservedAt) {
+      params.push(input.untilObservedAt);
+      sql += ` AND observed_at <= $${params.length}::timestamptz`;
+    }
+    if (input.beforeObservedAt) {
+      params.push(input.beforeObservedAt);
+      sql += ` AND observed_at < $${params.length}::timestamptz`;
+    }
+    if (cursorState) {
+      params.push(cursorState.ts, cursorState.id);
+      sql += ` AND (observed_at, id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
+    }
+    params.push(input.limit + 1);
+    sql += ` ORDER BY observed_at DESC, id DESC LIMIT $${params.length}`;
+
+    const { rows } = await this.db.withOwner(access.actorOwner, () =>
+      this.db.query<Record<string, unknown>>(sql, params, client),
+    );
     const authorized: { record: PredictionOutcomeRecord; cursorTs: string }[] = [];
-    let exhausted = false;
-
-    for (let batch = 0; batch < maxBatches && authorized.length <= input.limit; batch++) {
-      const params: unknown[] = [scopeOwner, model.document.id];
-      let sql = `SELECT *, to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
-                 FROM ${this.db.schema}.ml_prediction_outcomes WHERE owner=$1 AND ontology=$2`;
-      if (input.invocationId) {
-        params.push(input.invocationId);
-        sql += ` AND invocation_id=$${params.length}`;
-      }
-      if (input.endpointId) {
-        params.push(input.endpointId);
-        sql += ` AND endpoint_id=$${params.length}`;
-      }
-      if (input.endpointName) {
-        params.push(input.endpointName);
-        sql += ` AND endpoint_name=$${params.length}`;
-      }
-      if (input.modelArtifactDigest) {
-        params.push(input.modelArtifactDigest.toLowerCase());
-        sql += ` AND model_artifact_digest=$${params.length}`;
-      }
-      if (input.modelName) {
-        params.push(input.modelName);
-        sql += ` AND model_name=$${params.length}`;
-      }
-      if (input.modelVersion) {
-        params.push(input.modelVersion);
-        sql += ` AND model_version=$${params.length}`;
-      }
-      if (input.outcomeLabel) {
-        params.push(input.outcomeLabel);
-        sql += ` AND outcome_label=$${params.length}`;
-      }
-      if (input.linkedObjectType) {
-        params.push(input.linkedObjectType);
-        sql += ` AND linked_object_type=$${params.length}`;
-      }
-      if (input.linkedObjectId) {
-        params.push(input.linkedObjectId);
-        sql += ` AND linked_object_id=$${params.length}`;
-      }
-      if (input.decisionId) {
-        params.push(input.decisionId);
-        sql += ` AND decision_id=$${params.length}`;
-      }
-      if (input.sinceObservedAt) {
-        params.push(input.sinceObservedAt);
-        sql += ` AND observed_at >= $${params.length}::timestamptz`;
-      }
-      if (input.untilObservedAt) {
-        params.push(input.untilObservedAt);
-        sql += ` AND observed_at <= $${params.length}::timestamptz`;
-      }
-      if (input.beforeObservedAt) {
-        params.push(input.beforeObservedAt);
-        sql += ` AND observed_at < $${params.length}::timestamptz`;
-      }
-      if (cursorState) {
-        params.push(cursorState.ts, cursorState.id);
-        sql += ` AND (observed_at, id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
-      }
-      params.push(batchSize);
-      sql += ` ORDER BY observed_at DESC, id DESC LIMIT $${params.length}`;
-
-      const { rows } = await this.db.withOwner(access.actorOwner, () =>
-        this.db.query<Record<string, unknown>>(sql, params, client),
-      );
-      if (rows.length === 0) {
-        exhausted = true;
-        break;
-      }
-      for (const row of rows) {
-        const outcome = mapPredictionOutcomeRow(row);
-        try {
-          access.requireDataClassification(outcome.classification);
-          authorized.push({ record: outcome, cursorTs: String(row.cursor_ts) });
-        } catch {
-          // Omit rows above caller's clearance.
-        }
-      }
-      const lastRaw = rows[rows.length - 1]!;
-      cursorState = {
-        ts: String(lastRaw.cursor_ts),
-        id: String(lastRaw.id),
-      };
-      if (rows.length < batchSize) {
-        exhausted = true;
-        break;
+    for (const row of rows) {
+      const outcome = mapPredictionOutcomeRow(row);
+      try {
+        access.requireDataClassification(outcome.classification);
+        authorized.push({ record: outcome, cursorTs: String(row.cursor_ts) });
+      } catch {
+        // Defense-in-depth: SQL predicate already filtered unauthorized rows.
       }
     }
 
-    const hasMore = authorized.length > input.limit || !exhausted;
+    const hasMore = authorized.length > input.limit;
     const sliced = authorized.slice(0, input.limit);
     const items = sliced.map(entry => entry.record);
-    const nextCursor = hasMore
-      ? (authorized.length > input.limit && sliced.length > 0
-        ? encodeKeysetCursor(sliced[sliced.length - 1]!.cursorTs, sliced[sliced.length - 1]!.record.id)
-        : (cursorState ? encodeKeysetCursor(cursorState.ts, cursorState.id) : undefined))
+    const nextCursor = hasMore && sliced.length > 0
+      ? encodeKeysetCursor(sliced[sliced.length - 1]!.cursorTs, sliced[sliced.length - 1]!.record.id)
       : undefined;
     return nextCursor ? { items, cursor: nextCursor } : { items };
   }
@@ -4982,7 +5644,8 @@ export class ComputeRegistry {
       const invParams: unknown[] = [scopeOwner, model.document.id, endpointIds];
       let invSql = `SELECT id, status, duration_ms, classification, model_artifact_digest
                     FROM ${this.db.schema}.compute_invocations
-                    WHERE owner=$1 AND ontology=$2 AND endpoint_id = ANY($3::uuid[])`;
+                    WHERE owner=$1 AND ontology=$2 AND endpoint_id = ANY($3::uuid[])
+                      AND ${access.dataClassificationSql(invParams, 'classification')}`;
       if (normalizedModelDigest) {
         invParams.push(normalizedModelDigest);
         invSql += ` AND model_artifact_digest=$${invParams.length}`;
@@ -5032,10 +5695,14 @@ export class ComputeRegistry {
         unknown: 0,
       };
       const durations: number[] = [];
+      const invModelDigests = new Set<string>();
       for (const row of invRows) {
         counts[row.status] = (counts[row.status] ?? 0) + 1;
         const d = Number(row.duration_ms);
         if (Number.isFinite(d) && d >= 0) durations.push(d);
+        if (row.model_artifact_digest) {
+          invModelDigests.add(String(row.model_artifact_digest).toLowerCase());
+        }
       }
       const totalInvocations = invRows.length;
       const errorRate = totalInvocations > 0 ? (counts.failed + counts.unknown) / totalInvocations : 0;
@@ -5043,7 +5710,7 @@ export class ComputeRegistry {
       // 2. Outcome statistics & errorMetrics numeric aggregates.
       const fetchOutcomeRows = async (
         digestFilter: string | null,
-        applyWindow: boolean,
+        options: { applyTargetModelFilter: boolean; applyTimeWindow: boolean },
       ): Promise<{
         rows: {
           invocation_id: string;
@@ -5057,24 +5724,25 @@ export class ComputeRegistry {
         const outParams: unknown[] = [scopeOwner, model.document.id, endpointIds];
         let outSql = `SELECT invocation_id, model_artifact_digest, outcome_label, error_metrics, classification
                       FROM ${this.db.schema}.ml_prediction_outcomes
-                      WHERE owner=$1 AND ontology=$2 AND endpoint_id = ANY($3::uuid[])`;
+                      WHERE owner=$1 AND ontology=$2 AND endpoint_id = ANY($3::uuid[])
+                        AND ${access.dataClassificationSql(outParams, 'classification')}`;
         if (digestFilter) {
           outParams.push(digestFilter);
           outSql += ` AND model_artifact_digest=$${outParams.length}`;
         }
-        if (applyWindow && input.modelName) {
+        if (options.applyTargetModelFilter && input.modelName) {
           outParams.push(input.modelName);
           outSql += ` AND model_name=$${outParams.length}`;
         }
-        if (applyWindow && input.modelVersion) {
+        if (options.applyTargetModelFilter && input.modelVersion) {
           outParams.push(input.modelVersion);
           outSql += ` AND model_version=$${outParams.length}`;
         }
-        if (applyWindow && input.sinceObservedAt) {
+        if (options.applyTimeWindow && input.sinceObservedAt) {
           outParams.push(input.sinceObservedAt);
           outSql += ` AND observed_at >= $${outParams.length}::timestamptz`;
         }
-        if (applyWindow && input.untilObservedAt) {
+        if (options.applyTimeWindow && input.untilObservedAt) {
           outParams.push(input.untilObservedAt);
           outSql += ` AND observed_at <= $${outParams.length}::timestamptz`;
         }
@@ -5125,7 +5793,10 @@ export class ComputeRegistry {
         return result;
       };
 
-      const { rows: outcomeRows, truncated: outcomesTruncated } = await fetchOutcomeRows(normalizedModelDigest, true);
+      const { rows: outcomeRows, truncated: outcomesTruncated } = await fetchOutcomeRows(normalizedModelDigest, {
+        applyTargetModelFilter: true,
+        applyTimeWindow: true,
+      });
       const distinctInvocations = new Set<string>();
       const outcomeModelDigests = new Set<string>();
       const labelCounts = new Map<string, number>();
@@ -5181,9 +5852,48 @@ export class ComputeRegistry {
         }
       };
 
+      const lookupArtifactByNameVersion = async (
+        modelName: string,
+        modelVersion: string,
+      ): Promise<ModelArtifactRecord | null> => {
+        const row = (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+           WHERE owner=$1 AND ontology=$2 AND model_name=$3 AND model_version=$4
+           LIMIT 1`,
+          [scopeOwner, model.document.id, modelName, modelVersion],
+          client,
+        )).rows[0];
+        if (!row) return null;
+        const art = mapModelArtifactRow(row);
+        try {
+          access.requireDataClassification(art.classification);
+          return art;
+        } catch {
+          return null;
+        }
+      };
+
       let targetArtifact: ModelArtifactRecord | null = null;
       if (normalizedModelDigest) {
         targetArtifact = await lookupArtifactByDigest(normalizedModelDigest, input.modelName, input.modelVersion);
+      } else if (input.modelName && input.modelVersion) {
+        targetArtifact = await lookupArtifactByNameVersion(input.modelName, input.modelVersion);
+      } else if (input.modelName || input.modelVersion) {
+        if (outcomeModelDigests.size === 1) {
+          targetArtifact = await lookupArtifactByDigest([...outcomeModelDigests][0]!, input.modelName, input.modelVersion);
+        } else if (invModelDigests.size === 1) {
+          targetArtifact = await lookupArtifactByDigest([...invModelDigests][0]!, input.modelName, input.modelVersion);
+        } else if (
+          primaryEndpoint.activeModelBinding
+          && (!input.modelName || primaryEndpoint.activeModelBinding.modelName === input.modelName)
+          && (!input.modelVersion || primaryEndpoint.activeModelBinding.modelVersion === input.modelVersion)
+        ) {
+          targetArtifact = await lookupArtifactByDigest(
+            primaryEndpoint.activeModelBinding.artifactDigest,
+            primaryEndpoint.activeModelBinding.modelName,
+            primaryEndpoint.activeModelBinding.modelVersion,
+          );
+        }
       } else if (primaryEndpoint.activeModelBinding) {
         targetArtifact = await lookupArtifactByDigest(
           primaryEndpoint.activeModelBinding.artifactDigest,
@@ -5191,8 +5901,9 @@ export class ComputeRegistry {
           primaryEndpoint.activeModelBinding.modelVersion,
         );
       } else if (outcomeModelDigests.size === 1) {
-        const onlyDigest = [...outcomeModelDigests][0]!;
-        targetArtifact = await lookupArtifactByDigest(onlyDigest, input.modelName, input.modelVersion);
+        targetArtifact = await lookupArtifactByDigest([...outcomeModelDigests][0]!);
+      } else if (invModelDigests.size === 1) {
+        targetArtifact = await lookupArtifactByDigest([...invModelDigests][0]!);
       }
 
       let baselineComparison: ComputeOutcomeBaselineComparison = {
@@ -5211,9 +5922,15 @@ export class ComputeRegistry {
         if (!baselineArtifact) {
           throw new NotFound(`Baseline ModelArtifact (${normalizedBaselineDigest}) not found`);
         }
-        let baselineOutcomeResult = await fetchOutcomeRows(normalizedBaselineDigest, true);
+        let baselineOutcomeResult = await fetchOutcomeRows(normalizedBaselineDigest, {
+          applyTargetModelFilter: false,
+          applyTimeWindow: true,
+        });
         if (baselineOutcomeResult.rows.length === 0 && (input.sinceObservedAt || input.untilObservedAt)) {
-          baselineOutcomeResult = await fetchOutcomeRows(normalizedBaselineDigest, false);
+          baselineOutcomeResult = await fetchOutcomeRows(normalizedBaselineDigest, {
+            applyTargetModelFilter: false,
+            applyTimeWindow: false,
+          });
         }
         const baselineMetrics = collectMetricAggregates(baselineOutcomeResult.rows);
         const deltas: Record<string, MetricDriftDelta> = {};

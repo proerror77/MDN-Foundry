@@ -7,14 +7,15 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
-import { Conflict, InvalidInput, NotFound, type Principal } from '../packages/core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, type Principal } from '../packages/core/identity.js';
 import { foundryModelArtifactRid } from '../packages/core/rid.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
-import { CandidateBundles } from '../packages/runtime/candidate-bundles.js';
+import { CandidateBundles, extractModelArtifactProvenance } from '../packages/runtime/candidate-bundles.js';
 import {
   ComputeRegistry,
+  type CompensatingReloadOutcome,
   type ComputeEndpointProbeResult,
   type ComputeEndpointRecord,
   type ComputeInvocationRecord,
@@ -22,6 +23,7 @@ import {
   type EndpointModelBindingTransitionResult,
   type PredictionOutcomeRecord,
 } from '../packages/runtime/compute-registry.js';
+import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
@@ -1022,8 +1024,37 @@ test('Item #109.2 — Two-phase reload-before-flip, health readback, zero DB loc
   const lockCheckDuration = Date.now() - lockCheckStart;
   assert.ok(lockCheckDuration < 250, `Expected FOR UPDATE NOWAIT to succeed immediately during reload, took ${lockCheckDuration}ms`);
 
-  // Now perform a concurrent fast promotion (v1 -> v3) while slowBindPromise (v1 -> v2) is still in flight!
+  // While slowBindPromise (v1 -> v2) holds the short-TTL transition lease, a concurrent promotion (v1 -> v3)
+  // MUST fail fast in Phase 1 with 409 Conflict BEFORE calling POST /reload (zero split-brain!).
+  const reloadCountBeforeConcurrent = reloadCalls.length;
   reloadMode = 'ok';
+  await assert.rejects(
+    () =>
+      registry.bindEndpointModel(admin, model, {
+        endpointId: epCas.id,
+        artifactDigest: digestV3,
+        transition: 'promote',
+        apolloDeliveryId: 'apollo-blocked-by-lease',
+      }),
+    (err: unknown) => err instanceof Conflict && /reload transition in progress/i.test(err.message),
+  );
+  assert.equal(reloadCalls.length, reloadCountBeforeConcurrent, 'Concurrent promotion must be rejected before issuing POST /reload');
+
+  // Verify reload payload carried fencing metadata (expectedBindingId, expectedBindingSequence, transitionLeaseId)!
+  const inflightReloadCall = reloadCalls.at(-1)!;
+  assert.equal(inflightReloadCall.expectedBindingId, casBoundV1.binding.id);
+  assert.equal(inflightReloadCall.expectedBindingSequence, casBoundV1.binding.sequence);
+  assert.equal(typeof inflightReloadCall.transitionLeaseId, 'string');
+
+  // Now simulate lease expiration while slowBindPromise (v1 -> v2) is still in flight so v3 acquires a new lease
+  // and commits cleanly; when stale slowBindPromise finishes /reload and hits Phase 4, it MUST fail closed AND
+  // execute a compensating reload restoring the live inference server back to v3!
+  await f.db.query(
+    `UPDATE ${f.db.schema}.compute_endpoints
+     SET active_reload_lease_expires_at = now() - interval '1 second'
+     WHERE id=$1`,
+    [epCas.id],
+  );
   const fastPromoteV3 = await registry.bindEndpointModel(admin, model, {
     endpointId: epCas.id,
     artifactDigest: digestV3,
@@ -1032,13 +1063,20 @@ test('Item #109.2 — Two-phase reload-before-flip, health readback, zero DB loc
   });
   assert.equal(fastPromoteV3.binding.artifactDigest, digestV3);
 
-  // slowBindPromise finishes HTTP reload and attempts Phase 4 CAS commit -> MUST fail closed with 409 Conflict!
+  // slowBindPromise finishes HTTP reload and attempts Phase 4 commit -> MUST fail closed with 409 Conflict
+  // AND automatically restore the live inference server back to v3 via compensating reload!
   await assert.rejects(
     () => slowBindPromise,
-    (err: unknown) => err instanceof Conflict && /Concurrent endpoint model binding transition/i.test(err.message),
+    (err: unknown) =>
+      err instanceof Conflict
+      && /lease was lost or superseded|Concurrent endpoint model binding transition/i.test(err.message)
+      && /compensatingReload=succeeded/i.test(err.message)
+      && (err as Error & { compensatingReload?: CompensatingReloadOutcome }).compensatingReload?.status === 'succeeded'
+      && (err as Error & { compensatingReload?: CompensatingReloadOutcome }).compensatingReload?.targetArtifactDigest === digestV3,
   );
   const activeAfterRace = await registry.getActiveEndpointModelBinding(admin, model, { endpointId: epCas.id });
   assert.equal(activeAfterRace?.artifactDigest, digestV3);
+  assert.equal(activeLoadedDigest, digestV3, 'Compensating reload must converge live server back to committed DB artifact v3');
 
   // 5. Rollback reloads prior artifact digest (v1) and verifies health before flipping back!
   const healthBeforeRollback = healthCalls;
@@ -1118,11 +1156,39 @@ test('Item #109.3 — Outcome idempotency, bounded keyset pagination, drift summ
   await installOwnerIsolation(f.db);
   await assertOwnerIsolation(f.db);
 
-  // Verify online upgrade step 0.20.2-ml-evolve-reload-and-outcome-idempotency runs cleanly and idempotently!
+  // Verify online upgrade step 0.20.2-ml-evolve-reload-and-outcome-idempotency applies cleanly from pre-0.20.2 state and is idempotent!
+  await f.db.query(`
+    ALTER TABLE ${f.db.schema}.compute_endpoints
+      DROP COLUMN IF EXISTS reload_url,
+      DROP COLUMN IF EXISTS health_url,
+      DROP COLUMN IF EXISTS reload_timeout_ms,
+      DROP COLUMN IF EXISTS require_verified_reload,
+      DROP COLUMN IF EXISTS active_reload_lease_id,
+      DROP COLUMN IF EXISTS active_reload_lease_expires_at;
+    ALTER TABLE ${f.db.schema}.ml_endpoint_model_bindings
+      DROP COLUMN IF EXISTS apollo_delivery_id,
+      DROP COLUMN IF EXISTS reload_receipt;
+    DROP INDEX IF EXISTS ${f.db.schema}.ml_prediction_outcomes_idempotency_idx;
+    ALTER TABLE ${f.db.schema}.ml_prediction_outcomes
+      DROP COLUMN IF EXISTS idempotency_key;
+    DELETE FROM ${f.db.schema}.schema_migrations WHERE id = '0.20.2-ml-evolve-reload-and-outcome-idempotency';
+  `);
   const upgradeRes = await upgradePublicationStorage(f.db, { mode: 'online' });
   assert.equal(upgradeRes.mode, 'online');
-  const allSteps = [...upgradeRes.applied, ...upgradeRes.skipped];
-  assert.ok(allSteps.includes('0.20.2-ml-evolve-reload-and-outcome-idempotency'));
+  assert.ok(upgradeRes.applied.includes('0.20.2-ml-evolve-reload-and-outcome-idempotency'));
+  const upgradeRes2 = await upgradePublicationStorage(f.db, { mode: 'online' });
+  assert.ok(upgradeRes2.skipped.includes('0.20.2-ml-evolve-reload-and-outcome-idempotency'));
+  const leaseCols = (await f.db.query<{ column_name: string; data_type: string }>(
+    `SELECT column_name, data_type FROM information_schema.columns
+     WHERE table_schema = $1 AND table_name = 'compute_endpoints'
+       AND column_name IN ('active_reload_lease_id', 'active_reload_lease_expires_at')
+     ORDER BY column_name`,
+    [f.schema],
+  )).rows;
+  assert.deepEqual(leaseCols, [
+    { column_name: 'active_reload_lease_expires_at', data_type: 'timestamp with time zone' },
+    { column_name: 'active_reload_lease_id', data_type: 'uuid' },
+  ]);
 
   const doc = mlEvolveOntology('1');
   const capabilities = assembleRuntime(
@@ -1609,4 +1675,1011 @@ test('Item #109.3 — Outcome idempotency, bounded keyset pagination, drift summ
   const invsPayload = JSON.parse(mcpInvs.data.result!.content![0]!.text) as { items: ComputeInvocationRecord[] };
   assert.equal(invsPayload.items.length, 1);
   assert.equal(invsPayload.items[0]!.invocationId, gpuQueued.invocationId);
+});
+
+test('Item #109.4 — Round-2 adversarial remediation regressions (F1 global policy, F2 verified reload/invoke fail-closed, F4 Phase-4 TOCTOU, F6 mid-reload supersede + compensation, F8 maxResponseBytes, F9 verifyReload receipt, F10 viewer probe redaction, F12 edge cases)', async t => {
+  const f = await fixture();
+  t.after(f.close);
+
+  const doc = mlEvolveOntology('1');
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map([['ScoreClaimMl', async () => ({ score: 0.5 })]]),
+    new Map(),
+  );
+  await setGrants(f.db, 'publisher', [
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metadata = new Metadata(f.db, doc.id);
+  const model = await metadata.publish(doc, capabilities, f.publisher);
+
+  const creatorP: Principal = { owner: 'r2-creator', scopes: ['ontology:read', 'ontology:write'] };
+  const reviewerP: Principal = { owner: 'r2-reviewer', scopes: ['ontology:read', 'ontology:write'] };
+  const lowEditorP: Principal = { owner: 'r2-low-editor', scopes: ['ontology:read', 'ontology:write'] };
+  const viewerP: Principal = { owner: 'r2-viewer', scopes: ['ontology:read'] };
+  const orgId = 'org-r2-remediation';
+
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.organizations(id, display_name, status, created_by)
+     VALUES ($1, 'Round2 Remediation Org', 'active', $2) ON CONFLICT DO NOTHING`,
+    [orgId, creatorP.owner],
+  );
+  for (const [subject, role] of [
+    [creatorP.owner, 'admin'],
+    [reviewerP.owner, 'admin'],
+    [lowEditorP.owner, 'editor'],
+    [viewerP.owner, 'viewer'],
+  ] as const) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.organization_members(organization_id, member_owner, role, added_by)
+       VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+      [orgId, subject, role, creatorP.owner],
+    );
+  }
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+     VALUES ($1, 'marking', 'secret') ON CONFLICT DO NOTHING`,
+    [creatorP.owner],
+  );
+  for (const p of [creatorP, reviewerP]) {
+    await setGrants(f.db, p.owner, [
+      ...businessGrants(model),
+      { resource: doc.id, permission: 'view_definition' },
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: doc.id, permission: 'manage_definition' },
+    ]);
+  }
+  await setGrants(f.db, lowEditorP.owner, [
+    ...businessGrants(model),
+    { resource: doc.id, permission: 'view_definition' },
+    { resource: doc.id, permission: 'edit_definition' },
+  ]);
+  await setGrants(f.db, viewerP.owner, [
+    ...businessGrants(model),
+    { resource: doc.id, permission: 'view_definition' },
+  ]);
+
+  const creator = (await Access.load(f.db, creatorP, undefined, [doc.id])).forOrganization(orgId);
+  const reviewer = (await Access.load(f.db, reviewerP, undefined, [doc.id])).forOrganization(orgId);
+  const lowEditor = (await Access.load(f.db, lowEditorP, undefined, [doc.id])).forOrganization(orgId);
+  const viewer = (await Access.load(f.db, viewerP, undefined, [doc.id])).forOrganization(orgId);
+
+  let serverLoadedDigest: string | null = null;
+  let reloadBehavior: 'ok' | 'empty_200' | 'unhealthy_200' | 'oversized' | 'hold_once' = 'ok';
+  let holdRelease = (): void => {};
+  let onHoldEntered: (() => void) | null = null;
+  let predictBehavior: 'ok' | 'omit_header' | 'whitespace_header' | 'oversized' | 'async_immediate_no_header' = 'ok';
+  const receivedReloads: Record<string, unknown>[] = [];
+
+  const mlServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      void (async () => {
+        if (req.method === 'POST' && req.url === '/reload') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          receivedReloads.push(body);
+          if (reloadBehavior === 'empty_200') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ status: 'ok' }));
+            return;
+          }
+          if (reloadBehavior === 'unhealthy_200') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({
+              healthy: false,
+              error: 'weights failed silently',
+              activeArtifactDigest: String(body.artifactDigest),
+            }));
+            return;
+          }
+          if (reloadBehavior === 'oversized') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ activeArtifactDigest: String(body.artifactDigest), pad: 'x'.repeat(4096) }));
+            return;
+          }
+          if (reloadBehavior === 'hold_once') {
+            reloadBehavior = 'ok';
+            serverLoadedDigest = String(body.artifactDigest);
+            const notify = onHoldEntered;
+            onHoldEntered = null;
+            notify?.();
+            await new Promise<void>(resolve => {
+              holdRelease = resolve;
+            });
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ status: 'ok', activeArtifactDigest: serverLoadedDigest }));
+            return;
+          }
+          serverLoadedDigest = String(body.artifactDigest);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok', activeArtifactDigest: serverLoadedDigest }));
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/health') {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            ...(serverLoadedDigest ? { 'x-mdn-active-model-digest': serverLoadedDigest } : {}),
+          });
+          res.end(JSON.stringify({
+            status: 'healthy',
+            activeArtifactDigest: serverLoadedDigest,
+            gpuNode: 'gpu-prod-07.internal',
+            authSeen: Boolean(req.headers.authorization),
+          }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/predict') {
+          if (predictBehavior === 'oversized') {
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              ...(serverLoadedDigest ? { 'x-mdn-served-model-digest': serverLoadedDigest } : {}),
+            });
+            res.end(JSON.stringify({ score: 0.5, pad: 'y'.repeat(4096) }));
+            return;
+          }
+          if (predictBehavior === 'async_immediate_no_header') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ status: 'succeeded', score: 0.9 }));
+            return;
+          }
+          const headers: Record<string, string> = { 'content-type': 'application/json' };
+          if (predictBehavior === 'whitespace_header') {
+            headers['x-mdn-served-model-digest'] = '   ';
+          } else if (predictBehavior === 'ok' && serverLoadedDigest) {
+            headers['x-mdn-served-model-digest'] = serverLoadedDigest;
+          }
+          res.writeHead(200, headers);
+          res.end(JSON.stringify({ score: 0.77 }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      })();
+    });
+  });
+  mlServer.listen(0, '127.0.0.1');
+  await once(mlServer, 'listening');
+  t.after(() => new Promise<void>(resolve => mlServer.close(() => resolve())));
+  const mlBase = `http://127.0.0.1:${(mlServer.address() as AddressInfo).port}`;
+
+  const registry = new ComputeRegistry(f.db, {
+    allowLocalHttp: true,
+    secrets: { get: async () => 'r2-vault-token' },
+  });
+  const bundles = new CandidateBundles(f.db);
+
+  const d1 = sha256('r2-model-v1');
+  const d2 = sha256('r2-model-v2');
+  const dSecret = sha256('r2-secret-model-v1');
+
+  await registry.registerModelArtifact(creator, model, {
+    artifactDigest: d1,
+    modelName: 'r2-scorer',
+    modelVersion: '1.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/r2/v1.tar.gz',
+    evalSummary: { mae: 0.05 },
+  });
+  await registry.registerModelArtifact(creator, model, {
+    artifactDigest: d2,
+    modelName: 'r2-scorer',
+    modelVersion: '2.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/r2/v2.tar.gz',
+    evalSummary: { mae: 0.03 },
+  });
+  await registry.registerModelArtifact(creator, model, {
+    artifactDigest: dSecret,
+    modelName: 'r2-secret',
+    modelVersion: '1.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/r2/secret.tar.gz',
+    classification: { sensitivity: 'CONFIDENTIAL', compartments: ['secret'] },
+  });
+
+  // --- F12c: verifyModelArtifactRefsIntegrity blocks secret digest-existence oracle via bundles.create ---
+  await assert.rejects(
+    () =>
+      bundles.create(lowEditor, model, {
+        name: 'probe-secret-digest',
+        ontologyRelease: model.release,
+        artifactRefs: [{ kind: 'model_artifact', modelArtifactDigest: dSecret }],
+      }),
+    (err: unknown) => err instanceof NotFound,
+  );
+  // High-clearance creator WITH 'secret' marking CAN create a bundle referencing dSecret
+  const secretBundle = await bundles.create(creator, model, {
+    name: 'authorized-secret-bundle',
+    ontologyRelease: model.release,
+    artifactRefs: [{ kind: 'model_artifact', modelArtifactDigest: dSecret, modelName: 'r2-secret', modelVersion: '1.0.0' }],
+  });
+  assert.ok(secretBundle.bundleDigest);
+
+  // --- F12b: extractModelArtifactProvenance deduplicates identical artifactRefs + externalArtifacts ---
+  const dedupEntries = extractModelArtifactProvenance({
+    owner: creator.principal.owner,
+    ontology: doc.id,
+    ontologyRelease: model.release,
+    projectionFingerprint: 'fp',
+    pipelines: {},
+    componentDigests: {},
+    agentConfigDigest: null,
+    solutionConfigDigest: null,
+    artifactRefs: [
+      { kind: 'model_artifact', modelArtifactDigest: d1, modelName: 'r2-scorer', modelVersion: '1.0.0' },
+    ],
+    externalArtifacts: {
+      'r2-scorer': {
+        kind: 'model_artifact',
+        rid: foundryModelArtifactRid(d1),
+        digest: d1,
+        modelArtifactDigest: d1,
+        modelName: 'r2-scorer',
+        modelVersion: '1.0.0',
+        version: '1.0.0',
+      },
+    },
+  });
+  assert.equal(dedupEntries.length, 1, 'Duplicate model_artifact in artifactRefs + externalArtifacts must collapse to 1');
+
+  // --- F1 (P0 #1): Global bundle_evaluation_policy MUST NOT be bypassed by omitting bundleDigest ---
+  await bundles.setPolicy(creator, model, {
+    requiredPolicies: [
+      { policy: 'global_four_eyes', evaluatorKind: 'human_signoff', requireDistinctFromCreator: true },
+    ],
+    requireDistinctFromCreator: true,
+  });
+  const epGlobal = await registry.register(creator, model, {
+    name: 'r2-global-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+  });
+  await assert.rejects(
+    () => registry.bindEndpointModel(creator, model, { endpointId: epGlobal.id, artifactDigest: d1 }),
+    (err: unknown) => err instanceof Conflict && /requires an approved CandidateBundle bundleDigest/i.test(err.message),
+  );
+  await assert.rejects(
+    () =>
+      registry.register(creator, model, {
+        name: 'r2-global-ep-inline',
+        version: '1.0.0',
+        kind: 'ml_model',
+        endpointUrl: `${mlBase}/predict`,
+        modelArtifactDigest: d1,
+      }),
+    (err: unknown) => err instanceof Conflict && /requires an approved CandidateBundle bundleDigest/i.test(err.message),
+  );
+
+  // Scoped policy excluding model_artifact / model_change STILL allows omitting bundleDigest
+  await bundles.setPolicy(creator, model, {
+    requiredPolicies: [
+      {
+        policy: 'wasm_only_gate',
+        evaluatorKind: 'human_signoff',
+        enforcedArtifactKinds: ['wasm_component'],
+      },
+    ],
+  });
+  const boundUnderWasmPolicy = await registry.bindEndpointModel(creator, model, {
+    endpointId: epGlobal.id,
+    artifactDigest: d1,
+  });
+  assert.equal(boundUnderWasmPolicy.binding.artifactDigest, d1);
+
+  // Restore global policy to test F6 mid-reload bundle supersede + compensating reload below,
+  // but first clear policy temporarily for F2/F4/F8/F9/F10 checks
+  await bundles.setPolicy(creator, model, { requiredPolicies: [] });
+
+  // --- F2a (P0 #2): requireVerifiedReload=true WITHOUT healthUrl MUST fail closed on empty/unhealthy 200 ---
+  const epNoHealth = await registry.register(creator, model, {
+    name: 'r2-no-health-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    requireVerifiedReload: true,
+  });
+  reloadBehavior = 'empty_200';
+  await assert.rejects(
+    () => registry.bindEndpointModel(creator, model, { endpointId: epNoHealth.id, artifactDigest: d1 }),
+    (err: unknown) => err instanceof Conflict && /did not report verified active model digest/i.test(err.message),
+  );
+  assert.equal(await registry.getActiveEndpointModelBinding(creator, model, { endpointId: epNoHealth.id }), null);
+
+  reloadBehavior = 'unhealthy_200';
+  await assert.rejects(
+    () => registry.bindEndpointModel(creator, model, { endpointId: epNoHealth.id, artifactDigest: d1 }),
+    (err: unknown) => err instanceof Conflict && /unhealthy or error status/i.test(err.message),
+  );
+  assert.equal(await registry.getActiveEndpointModelBinding(creator, model, { endpointId: epNoHealth.id }), null);
+
+  // Valid digest attestation on /reload succeeds cleanly without healthUrl
+  reloadBehavior = 'ok';
+  const verifiedNoHealth = await registry.bindEndpointModel(creator, model, {
+    endpointId: epNoHealth.id,
+    artifactDigest: d1,
+    reloadIdempotencyKey: 'idem-first-verify',
+  });
+  assert.equal(verifiedNoHealth.binding.reloadReceipt?.verifiedDigest, d1);
+  assert.equal(verifiedNoHealth.binding.reloadReceipt?.reloadReportedDigest, d1);
+  assert.equal(verifiedNoHealth.binding.reloadReceipt?.healthChecked, false);
+
+  // --- F9 (P2 #9): verifyReload=true on unchanged binding MUST persist fresh reloadReceipt ---
+  const refreshedBinding = await registry.bindEndpointModel(creator, model, {
+    endpointId: epNoHealth.id,
+    artifactDigest: d1,
+    verifyReload: true,
+    reloadIdempotencyKey: 'idem-second-verify',
+  });
+  assert.equal(refreshedBinding.unchanged, true);
+  assert.equal(refreshedBinding.binding.id, verifiedNoHealth.binding.id);
+  assert.equal(refreshedBinding.binding.reloadReceipt?.reloadIdempotencyKey, 'idem-second-verify');
+  const persistedActive = await registry.getActiveEndpointModelBinding(creator, model, { endpointId: epNoHealth.id });
+  assert.equal(persistedActive?.reloadReceipt?.reloadIdempotencyKey, 'idem-second-verify');
+
+  // --- F2b (P0 #2): invoke() with requireVerifiedReload=true MUST fail closed on omitted/whitespace header ---
+  predictBehavior = 'omit_header';
+  await assert.rejects(
+    () => registry.invoke(creator, model, { endpointId: epNoHealth.id, input: { claimId: 'F2-OMIT' } }),
+    (err: unknown) => err instanceof Conflict && /omitted x-mdn-served-model-digest/i.test(err.message),
+  );
+  predictBehavior = 'whitespace_header';
+  await assert.rejects(
+    () => registry.invoke(creator, model, { endpointId: epNoHealth.id, input: { claimId: 'F2-SPACE' } }),
+    (err: unknown) => err instanceof Conflict && /omitted x-mdn-served-model-digest/i.test(err.message),
+  );
+  const f2FailedInvs = await registry.listComputeInvocations(creator, model, {
+    endpointId: epNoHealth.id,
+    status: 'failed',
+  });
+  assert.equal(f2FailedInvs.length, 2);
+  for (const failedInv of f2FailedInvs) {
+    const trace = await f.db.withOwner(creator.actorOwner, () =>
+      f.db.query<{ event: Record<string, unknown> }>(
+        `SELECT event FROM ${f.db.schema}.execution_trace WHERE request_id=$1`,
+        [`compute:${failedInv.id}`],
+      ),
+    );
+    assert.equal(trace.rows.length, 1);
+    assert.equal(trace.rows[0]!.event.servedDigestMismatch, true);
+  }
+
+  // Also test async_callback endpoint returning immediate status='succeeded' without x-mdn-served-model-digest
+  const epAsyncVerified = await registry.register(creator, model, {
+    name: 'r2-async-verified-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    executionMode: 'async_callback',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    requireVerifiedReload: true,
+    modelArtifactDigest: d1,
+  });
+  predictBehavior = 'async_immediate_no_header';
+  await assert.rejects(
+    () => registry.invoke(creator, model, { endpointId: epAsyncVerified.id, input: { claimId: 'F2-ASYNC' } }),
+    (err: unknown) => err instanceof Conflict && /omitted x-mdn-served-model-digest/i.test(err.message),
+  );
+  predictBehavior = 'ok';
+
+  // --- F8 (P2 #8): maxResponseBytes error MUST NOT be clobbered into 'response stream aborted' ---
+  const epSmall = await registry.register(creator, model, {
+    name: 'r2-small-cap',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    maxResponseBytes: 1024,
+  });
+  reloadBehavior = 'oversized';
+  await assert.rejects(
+    () => registry.bindEndpointModel(creator, model, { endpointId: epSmall.id, artifactDigest: d1 }),
+    (err: unknown) => err instanceof Conflict && /exceeded maxResponseBytes/i.test(err.message),
+  );
+  reloadBehavior = 'ok';
+  await registry.bindEndpointModel(creator, model, { endpointId: epSmall.id, artifactDigest: d1 });
+  predictBehavior = 'oversized';
+  const oversizedInv = await registry.invoke(creator, model, {
+    endpointId: epSmall.id,
+    input: { claimId: 'F8-BIG' },
+  });
+  assert.equal(oversizedInv.status, 'failed', 'Oversized response must be definitive failure, NOT unknown');
+  assert.match(oversizedInv.error ?? '', /exceeded maxResponseBytes/i);
+  predictBehavior = 'ok';
+
+  // --- F10 (P2 #10): probe_compute_endpoint redacts raw responseBody for read-only viewers ---
+  const epHealthProbe = await registry.register(creator, model, {
+    name: 'r2-probe-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    healthUrl: `${mlBase}/health`,
+    secretRef: 'vault://ml/r2',
+    requireVerifiedReload: true,
+    modelArtifactDigest: d1,
+  });
+  const editorProbe = await registry.probeEndpoint(creator, model, { endpointId: epHealthProbe.id });
+  assert.equal(editorProbe.healthy, true);
+  assert.equal(editorProbe.digestParity, 'matched');
+  assert.equal(editorProbe.responseBody?.gpuNode, 'gpu-prod-07.internal');
+  assert.equal(editorProbe.responseBody?.authSeen, true);
+
+  const viewerProbe = await registry.probeEndpoint(viewer, model, { endpointId: epHealthProbe.id });
+  assert.equal(viewerProbe.healthy, true);
+  assert.equal(viewerProbe.digestParity, 'matched');
+  assert.equal(viewerProbe.reportedArtifactDigest, d1);
+  assert.equal(viewerProbe.responseBody, null, 'Read-only viewer must NOT receive raw internal service responseBody');
+
+  // --- F4 (P1 #4): Phase 4 commit MUST catch require_verified_reload & reload_url upgrade after Phase 1 ---
+  const epToctou = await registry.register(creator, model, {
+    name: 'r2-toctou-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    requireVerifiedReload: false,
+  });
+  let txCount = 0;
+  let injectedUpgrade = false;
+  const hookedDb = new Proxy(f.db, {
+    get(target, prop, receiver) {
+      if (prop === 'transaction') {
+        return async <T>(fn: Parameters<Database['transaction']>[0]): Promise<T> => {
+          txCount += 1;
+          const res = await target.transaction(fn);
+          if (txCount === 1 && !injectedUpgrade) {
+            injectedUpgrade = true;
+            await registry.register(creator, model, {
+              name: 'r2-toctou-ep',
+              version: '1.0.0',
+              kind: 'ml_model',
+              endpointUrl: `${mlBase}/predict`,
+              reloadUrl: `${mlBase}/reload`,
+              healthUrl: `${mlBase}/health`,
+              requireVerifiedReload: true,
+            });
+          }
+          return res as T;
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const hookedRegistry = new ComputeRegistry(hookedDb, { allowLocalHttp: true });
+  await assert.rejects(
+    () => hookedRegistry.bindEndpointModel(creator, model, { endpointId: epToctou.id, artifactDigest: d1 }),
+    (err: unknown) => err instanceof Conflict && /reload\/health verification configuration changed/i.test(err.message),
+  );
+  assert.equal(await registry.getActiveEndpointModelBinding(creator, model, { endpointId: epToctou.id }), null);
+
+  // Also test Phase 4 TOCTOU on rollbackEndpointModel when require_verified_reload is toggled mid-flight!
+  const epRollbackToctou = await registry.register(creator, model, {
+    name: 'r2-rollback-toctou-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    requireVerifiedReload: false,
+  });
+  await registry.bindEndpointModel(creator, model, { endpointId: epRollbackToctou.id, artifactDigest: d1 });
+  await registry.bindEndpointModel(creator, model, { endpointId: epRollbackToctou.id, artifactDigest: d2, transition: 'promote' });
+  let rbTxCount = 0;
+  const hookedRollbackDb = new Proxy(f.db, {
+    get(target, prop, receiver) {
+      if (prop === 'transaction') {
+        return async <T>(fn: Parameters<Database['transaction']>[0]): Promise<T> => {
+          rbTxCount += 1;
+          const res = await target.transaction(fn);
+          if (rbTxCount === 1) {
+            await target.query(
+              `UPDATE ${f.db.schema}.compute_endpoints
+               SET require_verified_reload = true, reload_url = $2
+               WHERE id = $1`,
+              [epRollbackToctou.id, `${mlBase}/reload`],
+            );
+          }
+          return res as T;
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const hookedRollbackRegistry = new ComputeRegistry(hookedRollbackDb, { allowLocalHttp: true });
+  await assert.rejects(
+    () => hookedRollbackRegistry.rollbackEndpointModel(creator, model, { endpointId: epRollbackToctou.id, targetArtifactDigest: d1 }),
+    (err: unknown) => err instanceof Conflict && /reload\/health verification configuration changed/i.test(err.message),
+  );
+  const rbActive = await registry.getActiveEndpointModelBinding(creator, model, { endpointId: epRollbackToctou.id });
+  assert.equal(rbActive?.artifactDigest, d2);
+
+  // --- F6 (P1 #6): Mid-reload bundle supersede triggers automatic compensating reload back to v1 ---
+  await bundles.setPolicy(creator, model, {
+    requiredPolicies: [
+      { policy: 'global_four_eyes', evaluatorKind: 'human_signoff', requireDistinctFromCreator: true },
+    ],
+    requireDistinctFromCreator: true,
+  });
+  const bundleV1 = await bundles.create(creator, model, {
+    name: 'r2-bundle-v1',
+    ontologyRelease: model.release,
+    artifactRefs: [{ kind: 'model_artifact', modelArtifactDigest: d1, modelName: 'r2-scorer', modelVersion: '1.0.0' }],
+  });
+  await bundles.recordEvaluation(reviewer, model, {
+    bundleDigest: bundleV1.bundleDigest,
+    policy: 'global_four_eyes',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'signoff', passed: true }],
+  });
+  const bundleV2 = await bundles.create(creator, model, {
+    name: 'r2-bundle-v2',
+    ontologyRelease: model.release,
+    baseBundleDigest: bundleV1.bundleDigest,
+    artifactRefs: [{ kind: 'model_artifact', modelArtifactDigest: d2, modelName: 'r2-scorer', modelVersion: '2.0.0' }],
+  });
+  await bundles.recordEvaluation(reviewer, model, {
+    bundleDigest: bundleV2.bundleDigest,
+    policy: 'global_four_eyes',
+    evaluatorKind: 'human_signoff',
+    passed: true,
+    checks: [{ name: 'signoff', passed: true }],
+  });
+  const epComp = await registry.register(creator, model, {
+    name: 'r2-comp-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    healthUrl: `${mlBase}/health`,
+    requireVerifiedReload: true,
+    modelArtifactDigest: d1,
+    bundleDigest: bundleV1.bundleDigest,
+  });
+  assert.equal(serverLoadedDigest, d1);
+
+  let holdEnteredResolve!: () => void;
+  const holdEntered = new Promise<void>(resolve => {
+    holdEnteredResolve = resolve;
+  });
+  onHoldEntered = holdEnteredResolve;
+  reloadBehavior = 'hold_once';
+  const promoteV2Promise = registry.bindEndpointModel(creator, model, {
+    endpointId: epComp.id,
+    artifactDigest: d2,
+    bundleDigest: bundleV2.bundleDigest,
+    transition: 'promote',
+  });
+  await holdEntered;
+  assert.equal(serverLoadedDigest, d2, 'Live inference server has been mutated to v2 mid-reload');
+
+  // Supersede bundleV2 while reload is in flight!
+  await bundles.supersede(creator, model, bundleV2.bundleDigest);
+  holdRelease();
+
+  await assert.rejects(
+    () => promoteV2Promise,
+    (err: unknown) =>
+      err instanceof Conflict
+      && /superseded/i.test(err.message)
+      && /compensatingReload=succeeded/i.test(err.message)
+      && (err as Error & { compensatingReload?: CompensatingReloadOutcome }).compensatingReload?.status === 'succeeded'
+      && (err as Error & { compensatingReload?: CompensatingReloadOutcome }).compensatingReload?.targetArtifactDigest === d1,
+  );
+  assert.equal(serverLoadedDigest, d1, 'Compensating reload must restore live inference server back to v1');
+  const activeComp = await registry.getActiveEndpointModelBinding(creator, model, { endpointId: epComp.id });
+  assert.equal(activeComp?.artifactDigest, d1);
+  // Confirm lease was released cleanly so subsequent transitions work
+  const leaseCheck = (await f.db.query<{ active_reload_lease_id: string | null }>(
+    `SELECT active_reload_lease_id FROM ${f.db.schema}.compute_endpoints WHERE id=$1`,
+    [epComp.id],
+  )).rows[0];
+  assert.equal(leaseCheck?.active_reload_lease_id, null);
+
+  // --- F12a (P2 #12): computeNumericStats incremental mean resists 1e308 overflow ---
+  const invBig1 = await registry.invoke(creator, model, { endpointId: epComp.id, input: { claimId: 'BIG-1' } });
+  const invBig2 = await registry.invoke(creator, model, { endpointId: epComp.id, input: { claimId: 'BIG-2' } });
+  await registry.recordComputeOutcome(creator, model, {
+    invocationId: invBig1.invocationId,
+    errorMetrics: { huge: 1e308, wide: -1e308 },
+  });
+  await registry.recordComputeOutcome(creator, model, {
+    invocationId: invBig2.invocationId,
+    errorMetrics: { huge: 1e308, wide: 1e308 },
+  });
+  const bigSummary = await registry.summarizeComputeOutcomes(creator, model, { endpointId: epComp.id });
+  assert.equal(bigSummary.errorMetrics.huge?.mean, 1e308);
+  assert.equal(Number.isFinite(bigSummary.errorMetrics.huge?.mean ?? Number.NaN), true);
+  assert.equal(bigSummary.errorMetrics.wide?.mean, 0);
+});
+
+test('Item #109.5 — Real NOSUPERUSER NOBYPASSRLS Owner Isolation (F11), SQL-pushed cursor privacy (F3), historical/baseline drift summary (F5), and cross-classification endpoint+artifact isolation (F7)', async t => {
+  const f = await fixture();
+  const rlsRole = 'rls_ml109_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  let isolatedDb: Database | undefined;
+  t.after(async () => {
+    await isolatedDb?.close();
+    await f.db.query(`DROP OWNED BY "${rlsRole}"`).catch(() => {});
+    await f.db.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
+    await f.close();
+  });
+
+  const doc = mlEvolveOntology('1');
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map([['ScoreClaimMl', async () => ({ score: 0.5 })]]),
+    new Map(),
+  );
+  await setGrants(f.db, 'publisher', [
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const metadata = new Metadata(f.db, doc.id);
+  const model = await metadata.publish(doc, capabilities, f.publisher);
+
+  const orgId = 'org-rls-109';
+  const aliceP: Principal = { owner: 'rls-alice', scopes: ['ontology:read', 'ontology:write'] };
+  const lowEditorP: Principal = { owner: 'rls-low-editor', scopes: ['ontology:read', 'ontology:write'] };
+  const viewerP: Principal = { owner: 'rls-viewer', scopes: ['ontology:read'] };
+  const outsiderP: Principal = { owner: 'rls-outsider', scopes: ['ontology:read', 'ontology:write'] };
+
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.organizations(id, display_name, status, created_by)
+     VALUES ($1, 'RLS 109 Org', 'active', $2) ON CONFLICT DO NOTHING`,
+    [orgId, aliceP.owner],
+  );
+  for (const [subject, role] of [
+    [aliceP.owner, 'admin'],
+    [lowEditorP.owner, 'editor'],
+    [viewerP.owner, 'viewer'],
+  ] as const) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.organization_members(organization_id, member_owner, role, added_by)
+       VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+      [orgId, subject, role, aliceP.owner],
+    );
+  }
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+     VALUES ($1, 'marking', 'secret') ON CONFLICT DO NOTHING`,
+    [aliceP.owner],
+  );
+  for (const p of [aliceP, lowEditorP, outsiderP]) {
+    await setGrants(f.db, p.owner, [
+      ...businessGrants(model),
+      { resource: doc.id, permission: 'view_definition' },
+      { resource: doc.id, permission: 'edit_definition' },
+      { resource: doc.id, permission: 'manage_definition' },
+    ]);
+  }
+  await setGrants(f.db, viewerP.owner, [
+    ...businessGrants(model),
+    { resource: doc.id, permission: 'view_definition' },
+  ]);
+
+  // Install real PostgreSQL Owner RLS with a non-owner NOSUPERUSER NOBYPASSRLS role (F11)
+  await installOwnerIsolation(f.db);
+  await f.db.query(`
+    CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'rls-ml-pw' NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${f.db.schema} TO "${rlsRole}";
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+  `);
+  const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  rlsUrl.username = rlsRole;
+  rlsUrl.password = 'rls-ml-pw';
+  isolatedDb = new Database(rlsUrl.toString(), f.schema, f.db.runtimeId, undefined, true);
+  assert.equal(isolatedDb.ownerIsolation, true);
+  await assertOwnerIsolation(isolatedDb);
+
+  const loadIso = (p: Principal) =>
+    isolatedDb!.withOwner(p.owner, () => Access.load(isolatedDb!, p, undefined, [doc.id]));
+  const alice = (await loadIso(aliceP)).forOrganization(orgId);
+  const lowEditor = (await loadIso(lowEditorP)).forOrganization(orgId);
+  const viewer = (await loadIso(viewerP)).forOrganization(orgId);
+  const outsider = await loadIso(outsiderP);
+
+  let loadedDigest: string | null = null;
+  const mlServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/reload') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        loadedDigest = String(body.artifactDigest);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', activeArtifactDigest: loadedDigest }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          ...(loadedDigest ? { 'x-mdn-active-model-digest': loadedDigest } : {}),
+        });
+        res.end(JSON.stringify({ status: 'healthy', activeArtifactDigest: loadedDigest, internalHost: 'node-rls-1' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/predict') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          ...(loadedDigest ? { 'x-mdn-served-model-digest': loadedDigest } : {}),
+        });
+        res.end(JSON.stringify({ score: 0.42 }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  mlServer.listen(0, '127.0.0.1');
+  await once(mlServer, 'listening');
+  t.after(() => new Promise<void>(resolve => mlServer.close(() => resolve())));
+  const mlBase = `http://127.0.0.1:${(mlServer.address() as AddressInfo).port}`;
+
+  const isoRegistry = new ComputeRegistry(isolatedDb, { allowLocalHttp: true });
+
+  // --- F7 (P1 #7): INTERNAL endpoint bound to CONFIDENTIAL ModelArtifact MUST NOT leak model/invocations/outcomes ---
+  const dSecretModel = sha256('rls-secret-artifact-v1');
+  const dPublicModel = sha256('rls-public-artifact-v1');
+  await isoRegistry.registerModelArtifact(alice, model, {
+    artifactDigest: dSecretModel,
+    modelName: 'rls-secret-m',
+    modelVersion: '1.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/rls/secret-v1.tar.gz',
+    classification: { sensitivity: 'CONFIDENTIAL', compartments: ['secret'] },
+  });
+  await isoRegistry.registerModelArtifact(alice, model, {
+    artifactDigest: dPublicModel,
+    modelName: 'rls-public-m',
+    modelVersion: '1.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/rls/public-v1.tar.gz',
+  });
+  const internalEpWithSecretModel = await isoRegistry.register(alice, model, {
+    name: 'internal-ep-secret-model',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    healthUrl: `${mlBase}/health`,
+    requireVerifiedReload: true,
+    classification: { sensitivity: 'INTERNAL', compartments: [] },
+    modelArtifactDigest: dSecretModel,
+  });
+  const secretModelInv = await isoRegistry.invoke(alice, model, {
+    endpointId: internalEpWithSecretModel.id,
+    input: { claimId: 'F7-SECRET-1' },
+  });
+  assert.deepEqual(secretModelInv.classification, { sensitivity: 'CONFIDENTIAL', compartments: ['secret'] });
+  const secretModelOutcome = await isoRegistry.recordComputeOutcome(alice, model, {
+    invocationId: secretModelInv.invocationId,
+    outcomeLabel: 'classified_hit',
+    errorMetrics: { mae: 0.01 },
+  });
+  assert.deepEqual(secretModelOutcome.classification, { sensitivity: 'CONFIDENTIAL', compartments: ['secret'] });
+
+  // Org viewer lacking 'secret' marking gets redacted activeModelBinding, redacted probe, and 0 invocations/outcomes!
+  const viewerEpGet = await isoRegistry.get(viewer, model, internalEpWithSecretModel.id);
+  assert.equal(viewerEpGet.activeModelBinding, null);
+  const viewerEpList = await isoRegistry.list(viewer, model, { name: 'internal-ep-secret-model' });
+  assert.equal(viewerEpList.length, 1);
+  assert.equal(viewerEpList[0]!.activeModelBinding, null);
+  const viewerSecretProbe = await isoRegistry.probeEndpoint(viewer, model, { endpointId: internalEpWithSecretModel.id });
+  assert.equal(viewerSecretProbe.healthy, true);
+  assert.equal(viewerSecretProbe.expectedArtifactDigest, null);
+  assert.equal(viewerSecretProbe.reportedArtifactDigest, null);
+  assert.equal(viewerSecretProbe.activeBindingId, null);
+  assert.equal(viewerSecretProbe.digestParity, 'unbound');
+  assert.equal(viewerSecretProbe.responseBody, null);
+  await assert.rejects(
+    () => isoRegistry.getActiveEndpointModelBinding(viewer, model, { endpointId: internalEpWithSecretModel.id }),
+    (err: unknown) => err instanceof PermissionDenied,
+  );
+  await assert.rejects(
+    () => isoRegistry.getInvocation(viewer, model, secretModelInv.invocationId),
+    (err: unknown) => err instanceof PermissionDenied,
+  );
+  const viewerInvsOnSecretModel = await isoRegistry.listComputeInvocationsPage(viewer, model, {
+    endpointId: internalEpWithSecretModel.id,
+  });
+  assert.equal(viewerInvsOnSecretModel.items.length, 0);
+  assert.equal(viewerInvsOnSecretModel.cursor, undefined);
+  const viewerOutcomesOnSecretModel = await isoRegistry.listComputeOutcomesPage(viewer, model, {
+    endpointId: internalEpWithSecretModel.id,
+  });
+  assert.equal(viewerOutcomesOnSecretModel.items.length, 0);
+  assert.equal(viewerOutcomesOnSecretModel.cursor, undefined);
+
+  // Low-clearance org editor lacking 'secret' marking CANNOT invoke or blind-supersede CONFIDENTIAL bound model!
+  await assert.rejects(
+    () => isoRegistry.invoke(lowEditor, model, { endpointId: internalEpWithSecretModel.id, input: { claimId: 'LOW-INV' } }),
+    (err: unknown) => err instanceof PermissionDenied,
+  );
+  await assert.rejects(
+    () => isoRegistry.bindEndpointModel(lowEditor, model, { endpointId: internalEpWithSecretModel.id, artifactDigest: dPublicModel }),
+    (err: unknown) => err instanceof PermissionDenied,
+  );
+
+  // --- F3 (P1 #3): SQL-pushed classification filter prevents plaintext cursor UUID/timestamp leaks (>520 rows!) ---
+  const baseTs = Date.parse('2026-12-09T14:51:40.000Z');
+  const bulkCount = 520;
+  await isolatedDb.withOwner(alice.actorOwner, async () => {
+    const invIds: string[] = [];
+    const invCreatedAts: string[] = [];
+    for (let i = 0; i < bulkCount; i++) {
+      invIds.push(randomUUID());
+      invCreatedAts.push(new Date(baseTs - i * 1000).toISOString());
+    }
+    await isolatedDb!.query(
+      `INSERT INTO ${f.db.schema}.compute_invocations
+         (id, owner, ontology, endpoint_id, endpoint_rid, status, classification,
+          input_digest, model_artifact_digest, model_name, model_version, duration_ms, actor, created_at)
+       SELECT r.id, $1, $2, $3, $4, 'succeeded', '{"sensitivity":"CONFIDENTIAL","compartments":["secret"]}'::jsonb,
+              $5, $6, 'rls-secret-m', '1.0.0', 5, $7, r.ts
+       FROM unnest($8::uuid[], $9::timestamptz[]) AS r(id, ts)`,
+      [
+        alice.principal.owner,
+        doc.id,
+        internalEpWithSecretModel.id,
+        internalEpWithSecretModel.rid,
+        sha256('bulk-secret-in'),
+        dSecretModel,
+        alice.actorOwner,
+        invIds,
+        invCreatedAts,
+      ],
+    );
+    const outIds = invIds.map(() => randomUUID());
+    await isolatedDb!.query(
+      `INSERT INTO ${f.db.schema}.ml_prediction_outcomes
+         (id, owner, ontology, invocation_id, endpoint_id, endpoint_name, endpoint_version,
+          model_artifact_digest, model_name, model_version, input_digest, outcome_label,
+          error_metrics, observed_at, classification, recorded_by)
+       SELECT r.oid, $1, $2, r.iid, $3, $4, $5, $6, 'rls-secret-m', '1.0.0', $7, 'secret_bulk',
+              '{"mae":0.01}'::jsonb, r.ts, '{"sensitivity":"CONFIDENTIAL","compartments":["secret"]}'::jsonb, $8
+       FROM unnest($9::uuid[], $10::uuid[], $11::timestamptz[]) AS r(oid, iid, ts)`,
+      [
+        alice.principal.owner,
+        doc.id,
+        internalEpWithSecretModel.id,
+        internalEpWithSecretModel.name,
+        internalEpWithSecretModel.version,
+        dSecretModel,
+        sha256('bulk-secret-in'),
+        alice.actorOwner,
+        outIds,
+        invIds,
+        invCreatedAts,
+      ],
+    );
+  });
+
+  // Viewer without 'secret' marking querying >520 CONFIDENTIAL rows MUST get items: [] and cursor: undefined!
+  const f3InvPage = await isoRegistry.listComputeInvocationsPage(viewer, model, {
+    endpointId: internalEpWithSecretModel.id,
+    limit: 20,
+  });
+  assert.equal(f3InvPage.items.length, 0);
+  assert.equal(f3InvPage.cursor, undefined, 'Must NEVER emit plaintext cursor referencing unauthorized CONFIDENTIAL invocation');
+
+  const f3OutPage = await isoRegistry.listComputeOutcomesPage(viewer, model, {
+    endpointId: internalEpWithSecretModel.id,
+    limit: 20,
+  });
+  assert.equal(f3OutPage.items.length, 0);
+  assert.equal(f3OutPage.cursor, undefined, 'Must NEVER emit plaintext cursor referencing unauthorized CONFIDENTIAL outcome');
+
+  // Even Alice (who HAS 'secret' marking) under INTERNAL model egress clearance MUST NOT get CONFIDENTIAL rows or cursors!
+  const egressConstrained = await alice.measureEgress(
+    () => isoRegistry.listComputeOutcomesPage(alice, model, { endpointId: internalEpWithSecretModel.id, limit: 20 }),
+    { sensitivity: 'INTERNAL', compartments: [] },
+  );
+  assert.equal(egressConstrained.result.items.length, 0);
+  assert.equal(egressConstrained.result.cursor, undefined);
+
+  // --- F5 (P1 #5): summarize_compute_outcomes baseline live outcomes + historical modelVersion resolution ---
+  const dV1 = sha256('rls-drift-v1');
+  const dV2 = sha256('rls-drift-v2');
+  await isoRegistry.registerModelArtifact(alice, model, {
+    artifactDigest: dV1,
+    modelName: 'rls-m',
+    modelVersion: '1.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/rls/m-v1.tar.gz',
+    evalSummary: { mae: 0.05 },
+  });
+  await isoRegistry.registerModelArtifact(alice, model, {
+    artifactDigest: dV2,
+    modelName: 'rls-m',
+    modelVersion: '2.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/rls/m-v2.tar.gz',
+    evalSummary: { mae: 0.02 },
+  });
+  const driftEp = await isoRegistry.register(alice, model, {
+    name: 'rls-drift-ep',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: `${mlBase}/predict`,
+    reloadUrl: `${mlBase}/reload`,
+    healthUrl: `${mlBase}/health`,
+    requireVerifiedReload: true,
+    modelArtifactDigest: dV1,
+  });
+  for (let i = 0; i < 7; i++) {
+    const inv = await isoRegistry.invoke(alice, model, { endpointId: driftEp.id, input: { claimId: `V1-${i}` } });
+    await isoRegistry.recordComputeOutcome(alice, model, {
+      invocationId: inv.invocationId,
+      outcomeLabel: 'ok',
+      errorMetrics: { mae: 0.06 },
+      observedAt: `2026-12-09T10:0${i}:00Z`,
+    });
+  }
+  await isoRegistry.bindEndpointModel(alice, model, {
+    endpointId: driftEp.id,
+    artifactDigest: dV2,
+    transition: 'promote',
+  });
+  for (let i = 0; i < 2; i++) {
+    const inv = await isoRegistry.invoke(alice, model, { endpointId: driftEp.id, input: { claimId: `V2-${i}` } });
+    await isoRegistry.recordComputeOutcome(alice, model, {
+      invocationId: inv.invocationId,
+      outcomeLabel: 'ok',
+      errorMetrics: { mae: 0.08 },
+      observedAt: `2026-12-09T11:0${i}:00Z`,
+    });
+  }
+
+  // F5a: modelVersion="2.0.0" + baselineModelArtifactDigest=dV1 MUST retain all 7 live v1 baseline outcomes!
+  const f5a = await isoRegistry.summarizeComputeOutcomes(alice, model, {
+    endpointId: driftEp.id,
+    modelName: 'rls-m',
+    modelVersion: '2.0.0',
+    baselineModelArtifactDigest: dV1,
+  });
+  assert.equal(f5a.outcomes.outcomeCount, 2);
+  assert.equal(f5a.baselineComparison.source, 'baseline_artifact');
+  assert.equal(f5a.baselineComparison.baselineOutcomeCount, 7);
+  assert.equal(f5a.baselineComparison.deltas.mae?.baselineSource, 'baseline_outcomes');
+  assert.ok(Math.abs((f5a.baselineComparison.deltas.mae?.baselineValue ?? 0) - 0.06) < 1e-9);
+  assert.ok(Math.abs((f5a.baselineComparison.deltas.mae?.delta ?? 0) - 0.02) < 1e-9);
+
+  // F5b: Historical query for v1 (omitting modelArtifactDigest while v2 is active) MUST resolve v1's evalSummary (0.05), NOT v2's (0.02)!
+  const f5b = await isoRegistry.summarizeComputeOutcomes(alice, model, {
+    endpointId: driftEp.id,
+    modelName: 'rls-m',
+    modelVersion: '1.0.0',
+  });
+  assert.equal(f5b.modelArtifactDigest, dV1);
+  assert.equal(f5b.targetModelArtifact?.modelVersion, '1.0.0');
+  assert.equal(f5b.baselineComparison.source, 'target_artifact_eval_summary');
+  assert.equal(f5b.baselineComparison.baselineArtifactDigest, dV1);
+  assert.ok(Math.abs((f5b.baselineComparison.deltas.mae?.baselineValue ?? 0) - 0.05) < 1e-9);
+  assert.ok(Math.abs((f5b.baselineComparison.deltas.mae?.delta ?? 0) - 0.01) < 1e-9);
+
+  // Mixed classified + internal dataset: SQL-pushed filter immediately returns the 2 visible v2 outcomes past 520 CONFIDENTIAL rows!
+  const mixedOutcomes = await isoRegistry.listComputeOutcomesPage(viewer, model, { limit: 5 });
+  assert.equal(mixedOutcomes.items.length, 5);
+  assert.ok(mixedOutcomes.items.every(item => item.endpointId === driftEp.id));
+
+  // Cross-tenant isolation under real NOSUPERUSER NOBYPASSRLS: outsider sees 0 rows in raw SQL AND cannot UPDATE!
+  const isoDbRef = isolatedDb;
+  for (const tbl of ['compute_endpoints', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'compute_invocations', 'ml_prediction_outcomes']) {
+    const rawSelect = await isoDbRef.withOwner(outsider.actorOwner, () =>
+      isoDbRef.query<{ cnt: number }>(`SELECT count(*)::int AS cnt FROM ${f.db.schema}.${tbl}`),
+    );
+    assert.equal(rawSelect.rows[0]?.cnt, 0, `Outsider must see 0 rows in ${tbl} under real NOSUPERUSER NOBYPASSRLS`);
+  }
+  const rawUpdate = await isoDbRef.withOwner(outsider.actorOwner, () =>
+    isoDbRef.query(`UPDATE ${f.db.schema}.compute_endpoints SET status='disabled' WHERE id=$1`, [driftEp.id]),
+  );
+  assert.equal(rawUpdate.rowCount, 0);
 });

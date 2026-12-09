@@ -564,6 +564,8 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'health_url', definition: 'text' }, opts);
         await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'reload_timeout_ms', definition: 'integer' }, opts);
         await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'require_verified_reload', definition: 'boolean NOT NULL DEFAULT false' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'active_reload_lease_id', definition: 'uuid' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'active_reload_lease_expires_at', definition: 'timestamptz' }, opts);
       }
       const bindingsReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.ml_endpoint_model_bindings`])).rows[0]?.reg;
       if (bindingsReg) {
