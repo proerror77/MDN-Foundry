@@ -1027,6 +1027,7 @@ export class Objects {
       await this.readStored(args.from.object);
       sourceOwner = await this.sourceOwnerFor(args.from.object);
       this.access.read(this.model, navigation.target);
+      this.access.rowRule(this.model, navigation.target);
       this.access.definition(this.model, 'link', navigation.link);
       const label = this.model.links.get(navigation.link)?.classification;
       if (!this.access.canSeeModelData(label)) return undefined;
@@ -1458,7 +1459,7 @@ export class Objects {
       this.access.adoptReads(access);return result;
     }
     this.lastReadOwner = undefined;
-    await this.read(ref); this.access.read(this.model, nav.target); this.access.definition(this.model, 'link', nav.link);
+    await this.read(ref); this.access.read(this.model, nav.target); this.access.rowRule(this.model, nav.target); this.access.definition(this.model, 'link', nav.link);
     await this.lockRelationshipTargets(ref, link, view);
     const label = this.model.links.get(nav.link)?.classification;
     if (!this.access.canSeeModelData(label)) return [];

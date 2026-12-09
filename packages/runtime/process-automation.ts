@@ -32,7 +32,7 @@ export function processTarget(graph: Objects, rule: z.output<typeof processRuleS
   const target = processLogTarget(graph.model, rule.type);
   if (!target) throw new Conflict('A process rule requires a published concrete ProcessLog type');
   graph.access.readMetadata(graph.model, target.type);
-  graph.access.read(graph.model, target.objectType);
+  graph.access.readMetadata(graph.model, target.objectType);
   const values = graph.model.object(target.objectType).properties[target.property]!.schema.enum;
   if (!Array.isArray(values) ||
       (typeof rule.from === 'string' && !values.includes(rule.from)) ||

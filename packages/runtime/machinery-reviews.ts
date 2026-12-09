@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, requireScope } from '../core/identity.js';
 import { ontologyName } from '../ontology/schema.js';
-import { Access, type ScopedPrincipal } from './access.js';
+import { Access, PermissionDenied, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
@@ -29,7 +29,7 @@ type Checkpoint = z.output<typeof checkpointSchema>;
 type RuleRow = {
   id: string; owner: string; actor_owner?: string | null; ontology: string; revision: number; enabled: boolean;
   body: { machineryReview: unknown; checkpoint?: unknown; attemptedRelease?: string }; scopes: unknown;
-  last_scan: Date | null; error: string | null;
+  last_scan: Date | null; last_scan_us?: string | null; error: string | null;
 };
 
 export class MachineryReviews {
@@ -93,13 +93,16 @@ export class MachineryReviews {
       })));
   }
 
-  private async compute(access: Access, model: PublishedOntology, row: RuleRow, client: Sql, refreshOnly = false) {
-    await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))',
-      [this.db.lockKey('publication', model.document.id)], client);
-    if ((await this.metadata.active(model.document.id, client)).release !== model.release)
+  /**
+   * Phase 1 (read-only, 0ms publication advisory lock): runs process mining analysis and any optional
+   * scenario evaluation trial completely outside the `pg_advisory_xact_lock_shared('publication', ontology)`
+   * commit transaction so heavy analysis cannot block `Metadata.activate({ online: true })`.
+   */
+  private async prepareCompute(access: Access, model: PublishedOntology, row: RuleRow, refreshOnly = false) {
+    if ((await this.metadata.active(model.document.id)).release !== model.release)
       throw new Conflict('The process publication changed');
     const definition = this.definition(access, model, row);
-    const to = (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at', [], client)).rows[0]!.at;
+    const to = (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at')).rows[0]!.at;
     const previous = refreshOnly ? checkpointSchema.parse(row.body.checkpoint) : undefined;
     const checkpoint: Checkpoint = { release: model.release, to: previous?.to ?? to.toISOString(),
       from: previous?.from ?? new Date(to.getTime() - definition.periodDays * day).toISOString() };
@@ -108,50 +111,140 @@ export class MachineryReviews {
       if (!await access.canReturn(access.dataRequirements()))
         throw new Conflict('Machinery review permissions changed');
     });
+    let preparedEval: Awaited<ReturnType<ScenarioEvaluations['prepareSuiteRun']>> | undefined;
     if (definition.evaluation && !refreshOnly) {
       requireScope(access.principal, 'ontology:write');
+      access.requireWriteScope(access.principal.owner);
       if (!this.evaluations) throw new Conflict('Scheduled evaluation is unavailable');
-      const evaluated = await this.evaluations.runSuite(access, model, definition.evaluation, client);
+      preparedEval = await this.evaluations.prepareSuiteRun(access, model, definition.evaluation);
       checkpoint.evaluation = {
-        run: evaluated.run,
-        rejected: evaluated.summary.reduce((sum, variant) => sum + variant.rejected, 0),
-        completed: evaluated.summary.reduce((sum, variant) => sum + variant.completed, 0),
+        run: preparedEval.result.run,
+        rejected: preparedEval.result.summary.reduce((sum, variant) => sum + variant.rejected, 0),
+        completed: preparedEval.result.summary.reduce((sum, variant) => sum + variant.completed, 0),
       };
     }
-    // Persist the authorized analysis window, not a cache of protected object data.
-    await this.db.query(`UPDATE ${this.db.schema}.object_rules SET last_scan=$2,error=NULL,body=$3 WHERE id=$1`,
-      [row.id, refreshOnly ? row.last_scan : to, { machineryReview: definition, checkpoint, attemptedRelease: model.release }], client);
-    return report;
+    return { definition, to, checkpoint, report, preparedEval };
   }
 
-  async read(access: Access, model: PublishedOntology, id: string, run: boolean) {
+  /**
+   * Phase 2 (short atomic commit): locks the review row FIRST (`FOR UPDATE [SKIP LOCKED]`), briefly acquires
+   * `pg_advisory_xact_lock_shared('publication', ontology)` to confirm the active release has not switched,
+   * re-verifies permissions, persists any evaluation receipt, and updates the checkpoint.
+   */
+  private async commitCompute(
+    access: Access,
+    model: PublishedOntology,
+    row: RuleRow,
+    prepared: Awaited<ReturnType<MachineryReviews['prepareCompute']>>,
+    refreshOnly: boolean,
+    skipLocked: boolean,
+  ): Promise<
+    | { status: 'committed'; report: Awaited<ReturnType<MachineryReviews['report']>> }
+    | { status: 'skip_candidate' }
+    | { status: 'release_changed' }
+  > {
     return this.db.transaction(async client => {
-      const result = await this.db.query<RuleRow>(`SELECT * FROM ${this.db.schema}.object_rules
-        WHERE id=$1 AND owner=$2 AND ontology=$3 AND body ? 'machineryReview'${run ? ' FOR UPDATE' : ''}`,
-        [id, access.principal.owner, model.document.id], client);
-      const row = result.rows[0];
-      if (!row) throw new NotFound('Machinery review is unavailable');
-      if (run) return this.compute(access, model, row, client);
-      if (!row.body.checkpoint) throw new Conflict('This Machinery review has no completed analysis');
-      return this.report(access, model, row, checkpointSchema.parse(row.body.checkpoint));
+      const locked = (
+        await this.db.query<RuleRow>(
+          `SELECT *, to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_scan_us
+           FROM ${this.db.schema}.object_rules
+           WHERE id=$1 AND owner=$2 AND ontology=$3 AND revision=$4 AND body ? 'machineryReview'
+             ${skipLocked ? 'AND enabled FOR UPDATE SKIP LOCKED' : 'FOR UPDATE'}`,
+          [row.id, row.owner, row.ontology, row.revision],
+          client,
+        )
+      ).rows[0];
+      if (!locked) {
+        if (skipLocked) return { status: 'skip_candidate' as const };
+        throw new Conflict('Machinery review changed or is unavailable');
+      }
+      if (skipLocked) {
+        if ((locked.last_scan_us ?? null) !== (row.last_scan_us ?? null)
+            || (locked.body.attemptedRelease ?? null) !== (row.body.attemptedRelease ?? null)) {
+          return { status: 'skip_candidate' as const };
+        }
+      }
+
+      await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))',
+        [this.db.lockKey('publication', model.document.id)], client);
+      if ((await this.metadata.active(model.document.id, client)).release !== model.release) {
+        if (skipLocked) return { status: 'release_changed' as const };
+        throw new Conflict('The process publication changed');
+      }
+      let securityDrifted = false;
+      await this.db.withTransactionOwner(client, access.actorOwner, async () => {
+        try {
+          await access.refresh(client);
+        } catch (error) {
+          if (skipLocked && error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+            securityDrifted = true;
+            return;
+          }
+          throw error;
+        }
+        // Exclude temporary trial-variant scenario row requirements (rolled back at SAVEPOINT scenario_variant)
+        // while still re-verifying all live row, security-digest, grant, and org read/write scope requirements.
+        const liveRequirements = access.dataRequirements().filter(req => !req.row?.scenario);
+        if (
+          !await access.canReturn(liveRequirements, client)
+          || !access.canReadScope(access.principal.owner)
+          || (prepared.preparedEval && !access.canWriteScope(access.principal.owner))
+        ) {
+          throw new Conflict('Machinery review permissions changed');
+        }
+      });
+      if (securityDrifted) return { status: 'release_changed' as const };
+      if (prepared.preparedEval) {
+        if (!this.evaluations) throw new Conflict('Scheduled evaluation is unavailable');
+        await this.evaluations.persistSuiteRun(access, model, prepared.preparedEval, client);
+      }
+      // Persist the authorized analysis window, not a cache of protected object data.
+      await this.db.query(`UPDATE ${this.db.schema}.object_rules SET last_scan=$2,error=NULL,body=$3 WHERE id=$1`,
+        [row.id, refreshOnly ? row.last_scan : prepared.to, {
+          machineryReview: prepared.definition,
+          checkpoint: prepared.checkpoint,
+          attemptedRelease: model.release,
+        }], client);
+      return { status: 'committed' as const, report: prepared.report };
     });
   }
 
+  async read(access: Access, model: PublishedOntology, id: string, run: boolean) {
+    const result = await this.db.query<RuleRow>(`SELECT * FROM ${this.db.schema}.object_rules
+      WHERE id=$1 AND owner=$2 AND ontology=$3 AND body ? 'machineryReview'`,
+      [id, access.principal.owner, model.document.id]);
+    const row = result.rows[0];
+    if (!row) throw new NotFound('Machinery review is unavailable');
+    if (run) {
+      const prepared = await this.prepareCompute(access, model, row, false);
+      const committed = await this.commitCompute(access, model, row, prepared, false, false);
+      if (committed.status !== 'committed') throw new Conflict('Machinery review changed or is unavailable');
+      return committed.report;
+    }
+    if (!row.body.checkpoint) throw new Conflict('This Machinery review has no completed analysis');
+    return this.report(access, model, row, checkpointSchema.parse(row.body.checkpoint));
+  }
+
   async scanOne(): Promise<boolean> {
-    return this.db.transaction(async client => {
-      const due = `(rule.last_scan IS NULL OR rule.last_scan <= clock_timestamp() -
-        (rule.body->'machineryReview'->>'periodDays')::integer * interval '24 hours')`;
-      const result = await this.db.query<RuleRow & { current_release: string; periodic_due: boolean }>(
-        `SELECT rule.*,ontology.release AS current_release,${due} AS periodic_due
+    const due = `(rule.last_scan IS NULL OR rule.last_scan <= clock_timestamp() -
+      (rule.body->'machineryReview'->>'periodDays')::integer * interval '24 hours')`;
+    const candidates = (
+      await this.db.query<RuleRow & { current_release: string; periodic_due: boolean }>(
+        `SELECT rule.*,
+          to_char(rule.last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_scan_us,
+          ontology.release AS current_release,${due} AS periodic_due
         FROM ${this.db.schema}.object_rules rule JOIN ${this.db.schema}.ontology ontology ON ontology.id=rule.ontology
         WHERE rule.enabled AND rule.body ? 'machineryReview'
           AND (${due} OR (rule.body ? 'checkpoint'
             AND rule.body->'checkpoint'->>'release' IS DISTINCT FROM ontology.release
             AND rule.body->>'attemptedRelease' IS DISTINCT FROM ontology.release))
-        ORDER BY rule.last_scan NULLS FIRST,rule.id FOR UPDATE OF rule SKIP LOCKED LIMIT 1`, [], client);
-      const row = result.rows[0];
-      if (!row) return false;
-      await this.db.query('SAVEPOINT run_periodic_review', [], client);
+        ORDER BY rule.last_scan NULLS FIRST,rule.id`,
+      )
+    ).rows;
+    if (!candidates.length) return false;
+
+    for (const row of candidates) {
+      let releaseAtStart = row.current_release;
       try {
         const actorOwner = row.actor_owner ?? row.owner;
         const principal: ScopedPrincipal = {
@@ -161,23 +254,36 @@ export class MachineryReviews {
         };
         requireScope(principal, 'ontology:read');
         const model = await this.metadata.active(row.ontology);
+        releaseAtStart = model.release;
         const access = await Access.load(this.db, principal);
-        await this.compute(access, model, row, client, !row.periodic_due);
-        await this.db.query('RELEASE SAVEPOINT run_periodic_review', [], client);
+        const prepared = await this.prepareCompute(access, model, row, !row.periodic_due);
+        const result = await this.commitCompute(access, model, row, prepared, !row.periodic_due, true);
+        if (result.status === 'skip_candidate') continue;
+        return true;
       } catch (error) {
-        await this.db.query('ROLLBACK TO SAVEPOINT run_periodic_review', [], client);
-        await this.db.query('RELEASE SAVEPOINT run_periodic_review', [], client);
         const code = (error as { code?: string }).code;
         if (code === '55P03' || code === '40001' || code === '40P01') return true;
-        if (!(error instanceof NotFound || error instanceof Conflict || error instanceof z.ZodError) && !code)
+        // If publication or security epoch drifted mid-computation, abort cleanly without stamping an error.
+        try {
+          if ((await this.metadata.active(row.ontology)).release !== releaseAtStart) return true;
+        } catch { /* fall through to error recording */ }
+        if (error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+          return true;
+        }
+        if (!(error instanceof NotFound || error instanceof Conflict || error instanceof PermissionDenied || error instanceof z.ZodError) && !code)
           process.stderr.write('Machinery review scan failed\n');
-        await this.db.query(`UPDATE ${this.db.schema}.object_rules
+        const updated = await this.db.query(`UPDATE ${this.db.schema}.object_rules
           SET last_scan=CASE WHEN $2 THEN clock_timestamp() ELSE last_scan END,
           body=jsonb_set(body,'{attemptedRelease}',to_jsonb($3::text)),
-          error='Review failed; verify process permissions, publication and analysis window' WHERE id=$1`,
-          [row.id,row.periodic_due,row.current_release], client);
+          error='Review failed; verify process permissions, publication and analysis window'
+          WHERE id=$1 AND revision=$4 AND enabled
+            AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
+            AND (body->>'attemptedRelease') IS NOT DISTINCT FROM $6`,
+          [row.id, row.periodic_due, releaseAtStart, row.revision, row.last_scan_us ?? null, row.body.attemptedRelease ?? null]);
+        if (!updated.rowCount) continue;
+        return true;
       }
-      return true;
-    });
+    }
+    return false;
   }
 }

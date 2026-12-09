@@ -139,7 +139,7 @@ export class ScenarioEvaluations {
   private snapshot<T>(access: Access, model: PublishedOntology, evaluate: (client: Sql, at: Date, signal: AbortSignal, model:PublishedOntology) => Promise<T>,candidateBase?:string) {
     if (model.scenario) throw new Conflict('Select the current Ontology publication');
     access.require(model.document.id, 'view_definition', model.document.id);
-    return this.db.withOwner(access.principal.owner, () => this.db.transaction(async client => {
+    return this.db.withOwner(access.actorOwner, () => this.db.transaction(async client => {
       const scoped=candidateBase?model.scoped(undefined,{base:candidateBase,client}):model;
       await lockEdits(this.db, scoped, access.principal.owner, client);
       await access.refresh(client);
@@ -154,23 +154,31 @@ export class ScenarioEvaluations {
 
   /**
    * Runs an offline trial inside a REPEATABLE READ snapshot without holding the exclusive owner write lock
-   * (`lockEdits`). Every variant executes inside a SAVEPOINT that is always rolled back, so concurrent live
-   * owner writes proceed unblocked while the trial observes a consistent point-in-time snapshot.
+   * or the shared publication advisory lock (`lockEdits`). Every variant executes inside a SAVEPOINT that is
+   * always rolled back, so concurrent live owner writes and online publication upgrades proceed unblocked while
+   * the trial observes a consistent point-in-time snapshot. Persisting callers (`persistSuiteRun` /
+   * `MachineryReviews.commitCompute`) acquire the shared publication lock and re-verify release and permissions
+   * in Phase 2.
    */
   private async trialSnapshot<T>(access: Access, model: PublishedOntology, evaluate: (client: Sql, at: Date, signal: AbortSignal, model:PublishedOntology) => Promise<T>,candidateBase?:string) {
     if (model.scenario) throw new Conflict('Select the current Ontology publication');
     access.require(model.document.id, 'view_definition', model.document.id);
-    const result = await this.db.withOwner(access.principal.owner, () => this.db.transaction(async rawClient => {
+    const result = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async rawClient => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], rawClient);
+      const publicationLockKey = this.db.lockKey('publication', model.document.id);
       const ownerLockKey = this.db.lockKey('objects', model.release, access.principal.owner);
       const client: Sql = {
         query: ((text: string, values?: unknown[]) => {
-          if (typeof text === 'string' && text.includes('pg_advisory_xact_lock(') && Array.isArray(values)) {
-            if (values[0] === ownerLockKey) {
+          if (typeof text === 'string' && Array.isArray(values)) {
+            if (text.includes('pg_advisory_xact_lock(') && values[0] === ownerLockKey) {
               return Promise.resolve({ rows: [], rowCount: 1, command: 'SELECT', oid: 0, fields: [] } as never);
             }
-            if (values[1] === ownerLockKey && text.includes('pg_advisory_xact_lock_shared(')) {
-              return rawClient.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [values[0]]);
+            if (
+              text.includes('pg_advisory_xact_lock_shared(')
+              && values[0] === publicationLockKey
+              && (values.length === 1 || values[1] === ownerLockKey)
+            ) {
+              return Promise.resolve({ rows: [], rowCount: 1, command: 'SELECT', oid: 0, fields: [] } as never);
             }
           }
           return rawClient.query(text, values);
@@ -197,7 +205,7 @@ export class ScenarioEvaluations {
     }));
     // Revalidate accumulated permission requirements outside the REPEATABLE READ snapshot
     // so concurrent grant revocations or policy tightenings are always observed before returning.
-    await this.db.withOwner(access.principal.owner, () => access.refresh());
+    await this.db.withOwner(access.actorOwner, () => access.refresh());
     return result;
   }
 
@@ -368,7 +376,7 @@ export class ScenarioEvaluations {
 
   async listSuites(access:Access,model:PublishedOntology){
     access.require(model.document.id,'view_definition',model.document.id);
-    return this.db.withOwner(access.principal.owner,()=>this.db.transaction(async client=>{
+    return this.db.withOwner(access.actorOwner,()=>this.db.transaction(async client=>{
       const args=[access.principal.owner,model.document.id];
       const suites=(await this.db.query(`SELECT id,revision,name,machinery_set AS "machinerySet"
         FROM ${this.db.schema}.scenario_evaluation_suites WHERE owner=$1 AND ontology=$2 ORDER BY name,id LIMIT 100`,args,client)).rows;
@@ -391,31 +399,48 @@ export class ScenarioEvaluations {
       {status:result.status,reason:result.reason});
   }
 
-  async runSuite(access:Access,model:PublishedOntology,raw:unknown, receiptClient?: Sql){
-    const input=runEvaluationSuiteSchema.parse(raw);
-    const {trial,set}=await this.db.withOwner(access.principal.owner,
-      ()=>this.loadSuite(access,model,input.id,input.revision));
-    const report=await this.trialReport(access,model,trial);
-    const id=randomUUID();
-    const receipt=report.cases.map(item=>({
-      name:item.name,evaluatedAt:item.evaluatedAt,inputDigest:item.inputDigest,
-      variants:item.variants.map(variant=>({name:variant.name,status:variant.status,outcome:this.outcome(variant)})),
+  async prepareSuiteRun(access: Access, model: PublishedOntology, raw: unknown) {
+    const input = runEvaluationSuiteSchema.parse(raw);
+    const { trial, set } = await this.db.withOwner(access.actorOwner,
+      () => this.loadSuite(access, model, input.id, input.revision));
+    const report = await this.trialReport(access, model, trial);
+    const id = randomUUID();
+    const receipt = report.cases.map(item => ({
+      name: item.name, evaluatedAt: item.evaluatedAt, inputDigest: item.inputDigest,
+      variants: item.variants.map(variant => ({ name: variant.name, status: variant.status, outcome: this.outcome(variant) })),
     }));
+    const result = { ...this.publicTrial(report), run: id, suite: input.id, suiteRevision: input.revision };
+    return { input, trial, set, report, id, receipt, result };
+  }
+
+  async persistSuiteRun(
+    access: Access,
+    model: PublishedOntology,
+    prepared: Awaited<ReturnType<ScenarioEvaluations['prepareSuiteRun']>>,
+    receiptClient?: Sql,
+  ) {
+    const { input, trial, set, report, id, receipt } = prepared;
     const persist = async (client: Sql) => {
-      await this.loadSuite(access,model,input.id,input.revision,client);
-      if(set)await this.requireCaseSet(access,model,trial,set,client);
+      access.requireWriteScope(access.principal.owner);
+      await this.loadSuite(access, model, input.id, input.revision, client);
+      if (set) await this.requireCaseSet(access, model, trial, set, client);
       await this.db.query(`INSERT INTO ${this.db.schema}.scenario_evaluation_runs
         (id,owner,ontology,suite_id,suite_revision,release,result) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-        [id,access.principal.owner,model.document.id,input.id,input.revision,report.release,JSON.stringify(receipt)],client);
+        [id, access.principal.owner, model.document.id, input.id, input.revision, report.release, JSON.stringify(receipt)], client);
     };
     if (receiptClient) {
-      await this.db.withTransactionOwner(receiptClient, access.principal.owner, async () => {
+      await this.db.withTransactionOwner(receiptClient, access.actorOwner, async () => {
         await lockEdits(this.db, model, access.principal.owner, receiptClient);
         await access.refresh(receiptClient);
         await persist(receiptClient);
       });
     } else await this.snapshot(access, model, persist);
-    return {...this.publicTrial(report),run:id,suite:input.id,suiteRevision:input.revision};
+    return prepared.result;
+  }
+
+  async runSuite(access:Access,model:PublishedOntology,raw:unknown, receiptClient?: Sql){
+    const prepared = await this.prepareSuiteRun(access, model, raw);
+    return this.persistSuiteRun(access, model, prepared, receiptClient);
   }
 
   async promote(access:Access,model:PublishedOntology,raw:unknown){

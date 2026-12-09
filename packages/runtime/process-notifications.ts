@@ -51,6 +51,31 @@ export async function queueNotification(db: Database, client: Sql, item: QueuedN
     item.message ?? null, item.availableAt], client);
 }
 
+/** Queues a batch of notifications in one statement inside a short Phase 2 rule-scan commit transaction. */
+export async function queueNotifications(db: Database, client: Sql, items: readonly QueuedNotification[]) {
+  if (!items.length) return;
+  await db.query(
+    `INSERT INTO ${db.schema}.process_notifications(id,owner,ontology,rule_id,request_id,object_ref,trigger,scopes,message,available_at)
+     SELECT u.id,u.owner,u.ontology,u.rule_id,u.request_id,u.object_ref,u.trigger,u.scopes,u.message,u.available_at
+     FROM unnest($1::uuid[],$2::text[],$3::text[],$4::uuid[],$5::text[],$6::jsonb[],$7::jsonb[],$8::jsonb[],$9::text[],$10::timestamptz[])
+       AS u(id,owner,ontology,rule_id,request_id,object_ref,trigger,scopes,message,available_at)
+     ON CONFLICT (owner,request_id) DO NOTHING`,
+    [
+      items.map(() => randomUUID()),
+      items.map(item => item.owner),
+      items.map(item => item.ontology),
+      items.map(item => item.ruleId),
+      items.map(item => item.requestId),
+      items.map(item => JSON.stringify(item.object)),
+      items.map(item => JSON.stringify(item.trigger)),
+      items.map(item => JSON.stringify(item.scopes)),
+      items.map(item => item.message ?? null),
+      items.map(item => item.availableAt),
+    ],
+    client,
+  );
+}
+
 type Row = { id: string; owner: string; ontology: string; rule_id: string; object_ref: unknown; trigger: unknown; scopes: unknown;
   message: string | null; available_at: Date; delivered_at: Date | null; read_at: Date | null; delivered_us?: string };
 /** Delivery time in microseconds, exact, which orders the inbox with the id. */

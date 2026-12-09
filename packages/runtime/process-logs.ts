@@ -113,9 +113,9 @@ export async function readCommittedTransitions(db: Database, model: PublishedOnt
   transitions.push(...found);
   const last = found.at(-1);
   if (last && found.length === budget) return { transitions, position: { commit: last.commit, sequence: last.sequence } };
-  // Every matching transition up to the window end was returned; later ones are in later commits.
+  // Every matching transition up to the window end (and any legacy history when commit=0) was returned; later ones are in later commits.
   const end = rows[0]?.windowEnd;
-  return { transitions, position: end ? { commit: end, sequence: wholeCommit } : { commit, sequence } };
+  return { transitions, position: { commit: end ?? commit, sequence: wholeCommit } };
 }
 
 /** Extend the existing read view only when a query navigates process log types. */
