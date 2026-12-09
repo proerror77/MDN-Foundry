@@ -217,14 +217,24 @@ export function formatCellValue(element, value, { key, rawStatus = false } = {})
         value.map((item) => element('span', { class: 'val-chip' }, item == null ? '—' : String(item))),
       );
     }
-    const serialized = JSON.stringify(value);
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(value) ?? '';
+    } catch {
+      serialized = String(value);
+    }
     return element('span', { class: 'val-chip', title: serialized }, `${value.length} 项`);
   }
   if (typeof value === 'object') {
     if (typeof value.type === 'string' && typeof value.id === 'string' && Object.keys(value).length <= 3) {
       return element('span', { class: 'val-ref', title: `${value.type}:${value.id}` }, `${value.type} · ${value.id}`);
     }
-    const serialized = JSON.stringify(value);
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(value) ?? '';
+    } catch {
+      serialized = String(value);
+    }
     const preview = serialized.length > 64 ? `${serialized.slice(0, 61)}…` : serialized;
     return element('code', { class: 'val-json', title: serialized }, preview);
   }

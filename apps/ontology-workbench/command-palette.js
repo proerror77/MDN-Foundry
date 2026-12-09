@@ -137,6 +137,13 @@ export const WORKBENCH_VIEW_ITEMS = [
 
 export const COMMAND_AIFDE_MODES = [
   {
+    id: 'ontology_assistant',
+    label: '本体业务助手',
+    enLabel: 'Ontology Assistant',
+    subtitle: 'AI FDE · 业务查改与受控确认 · 日常对象问答与 Action 操作',
+    keywords: 'ai fde ontology assistant business action 本体业务助手 查改 助手',
+  },
+  {
     id: 'data_integration',
     label: '数据集成',
     enLabel: 'Data Integration',

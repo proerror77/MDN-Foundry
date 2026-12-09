@@ -168,9 +168,9 @@ export async function renderGovernanceBundles(container, ctx) {
               ['名称', '摘要', '状态', '本体 Release', '创建时间', '操作'],
               bundles.map((b) => [
                 b.name,
-                b.bundleDigest.slice(0, 12),
+                String(b.bundleDigest ?? b.bundle_digest ?? '').slice(0, 12),
                 b.state,
-                b.ontologyRelease.slice(0, 12),
+                String(b.ontologyRelease ?? b.ontology_release ?? '').slice(0, 12),
                 b.createdAt,
                 element(
                   'div',

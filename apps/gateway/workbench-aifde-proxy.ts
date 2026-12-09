@@ -32,6 +32,8 @@ export interface WorkbenchAiFdeProxyOptions {
   reviewerToken?: string;
   /** Default MCP Server ID injected when drafting proposals (FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID). */
   defaultMcpServerId?: string;
+  /** Default Ontology ID scoped to this Foundry gateway instance (FOUNDRY_AIFDE_DEFAULT_ONTOLOGY). */
+  defaultOntology?: string;
   /** Default Project ID injected when drafting proposals (FOUNDRY_AIFDE_PROJECT_ID). */
   defaultProjectId?: string;
   /** Default Agent ID injected when creating chat sessions (FOUNDRY_AIFDE_DEFAULT_AGENT_ID). */
@@ -63,6 +65,7 @@ export interface ResolvedAiFdeConfig {
   operatorToken?: string;
   reviewerToken?: string;
   defaultMcpServerId?: string;
+  defaultOntology?: string;
   defaultProjectId?: string;
   defaultAgentId?: string;
   timeoutMs: number;
@@ -70,6 +73,7 @@ export interface ResolvedAiFdeConfig {
 }
 
 export type AiFdeModeId =
+  | 'ontology_assistant'
   | 'data_integration'
   | 'ontology_editing'
   | 'functions_editing'
@@ -83,13 +87,54 @@ export interface AiFdeModeDefinition {
   enLabel: string;
   scopePill: string;
   description: string;
-  isolation: 'draft_dry_run_only' | 'isolated_branch_only' | 'sandbox_only' | 'preview_only' | 'read_only';
+  isolation:
+    | 'governed_action_confirm'
+    | 'draft_dry_run_only'
+    | 'isolated_branch_only'
+    | 'sandbox_only'
+    | 'preview_only'
+    | 'read_only';
   readOnly: boolean;
   allowedTools: readonly string[];
   blockedTools: readonly string[];
 }
 
+export const TERMINAL_TURN_STATUSES = new Set<string>([
+  'requires_action',
+  'blocked',
+  'completed',
+  'failed',
+  'cancelled',
+  'idle',
+]);
+
+export function isTerminalTurnStatus(status: unknown): boolean {
+  const normalized = String(status ?? '').trim().toLowerCase();
+  if (normalized === 'canceled') return true;
+  return TERMINAL_TURN_STATUSES.has(normalized);
+}
+
 export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
+  {
+    id: 'ontology_assistant',
+    label: '本体业务助手',
+    enLabel: 'Ontology Assistant',
+    scopePill: '业务查改 · 受控确认',
+    description: '面向日常业务对象的自然语言查询、关系补充与受控 Action 操作（所有写入变更执行前先人工确认）。',
+    isolation: 'governed_action_confirm',
+    readOnly: false,
+    allowedTools: [
+      'query_ontology',
+      'query_ontology_sql',
+      'describe_ontology',
+      'read_object',
+      'follow_links',
+      'explore_graph',
+      'apply_ontology_action',
+      'execute_ontology',
+    ],
+    blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline', 'register_function_component'],
+  },
   {
     id: 'data_integration',
     label: '数据集成',
@@ -176,6 +221,7 @@ const ALLOWED_PROPOSAL_ACTIONS = new Set(['approve', 'reject', 'continue', 'canc
 const ALLOWED_STATUS_FILTERS = new Set([
   'draft',
   'awaiting_human_approval',
+  'requires_action',
   'approved',
   'rejected',
   'continued',
@@ -286,6 +332,13 @@ export function resolveAiFdeConfig(options?: WorkbenchAiFdeProxyOptions): Resolv
       ? options.defaultMcpServerId
       : foundryEnv('AIFDE_DEFAULT_MCP_SERVER_ID', env),
   );
+  const rawDefaultOntology = trimOptional(
+    options?.defaultOntology !== undefined
+      ? options.defaultOntology
+      : foundryEnv('AIFDE_DEFAULT_ONTOLOGY', env) ?? foundryEnv('ONTOLOGY', env),
+  );
+  const defaultOntology =
+    rawDefaultOntology && SAFE_ONTOLOGY_NAME_RE.test(rawDefaultOntology) ? rawDefaultOntology : undefined;
   const defaultProjectId = trimOptional(
     options?.defaultProjectId !== undefined
       ? options.defaultProjectId
@@ -305,6 +358,7 @@ export function resolveAiFdeConfig(options?: WorkbenchAiFdeProxyOptions): Resolv
     operatorToken,
     reviewerToken,
     defaultMcpServerId,
+    defaultOntology,
     defaultProjectId,
     defaultAgentId,
     timeoutMs: Math.max(1000, Math.min(60_000, options?.timeoutMs ?? 15_000)),
@@ -560,6 +614,7 @@ function readSingleHeader(req: Request, name: string): string | undefined {
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 
 const aifdeModeSchema = z.enum([
+  'ontology_assistant',
   'data_integration',
   'ontology_editing',
   'functions_editing',
@@ -575,6 +630,9 @@ const createSessionBodySchema = z
     title: z.string().min(1).max(200).optional(),
     message: z.string().max(64_000).optional(),
     mode: aifdeModeSchema.optional(),
+    mcp_server_id: z.string().regex(SAFE_RESOURCE_ID, '无效的 mcp_server_id。').optional(),
+    target_ontology: z.string().regex(SAFE_ONTOLOGY_NAME_RE, '无效的 target_ontology。').optional(),
+    ontology: z.string().regex(SAFE_ONTOLOGY_NAME_RE, '无效的 ontology。').optional(),
   })
   .passthrough();
 
@@ -588,6 +646,9 @@ const addMessageBodySchema = z
 const createProposalBodySchema = z
   .object({
     mode: aifdeModeSchema.optional(),
+    mcp_server_id: z.string().regex(SAFE_RESOURCE_ID, '无效的 mcp_server_id。').optional(),
+    target_ontology: z.string().regex(SAFE_ONTOLOGY_NAME_RE, '无效的 target_ontology。').optional(),
+    ontology: z.string().regex(SAFE_ONTOLOGY_NAME_RE, '无效的 ontology。').optional(),
     artifact: jsonObjectSchema.optional(),
     diff_summary: jsonObjectSchema.optional(),
     verification_receipt: jsonObjectSchema.optional(),
@@ -1552,6 +1613,120 @@ const workshopValidateBodySchema = z.strictObject({
   organization: z.string().regex(SAFE_RESOURCE_ID, '组织标识格式无效。').optional(),
 });
 
+export interface AiFdeScopeFilter {
+  mcpServerId?: string;
+  ontology?: string;
+}
+
+function readOptionalTrimmedString(obj: unknown, ...keys: string[]): string | undefined {
+  if (!isPlainObject(obj)) return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return undefined;
+}
+
+function readOptionalStringArray(obj: unknown, ...keys: string[]): string[] {
+  if (!isPlainObject(obj)) return [];
+  for (const key of keys) {
+    const val = obj[key];
+    if (Array.isArray(val)) {
+      const items = val
+        .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        .map((entry) => entry.trim());
+      if (items.length > 0) return items;
+    }
+  }
+  return [];
+}
+
+export function extractRecordScopeMetadata(record: unknown): {
+  mcpServerId?: string;
+  mcpServerIds: string[];
+  ontology?: string;
+} {
+  if (!isPlainObject(record)) return { mcpServerIds: [] };
+  const metadata = isPlainObject(record.metadata) ? record.metadata : undefined;
+  const context = isPlainObject(record.context) ? record.context : undefined;
+  const artifact = isPlainObject(record.artifact) ? record.artifact : undefined;
+  const inputSamples = isPlainObject(record.input_samples) ? record.input_samples : undefined;
+  const workbenchCtx = isPlainObject(inputSamples?.workbench_context) ? inputSamples.workbench_context : undefined;
+
+  const mcpServerId =
+    readOptionalTrimmedString(record, 'mcp_server_id', 'mcpServerId') ??
+    readOptionalTrimmedString(metadata, 'mcp_server_id', 'mcpServerId') ??
+    readOptionalTrimmedString(context, 'mcp_server_id', 'mcpServerId');
+
+  const mcpServerIds =
+    readOptionalStringArray(record, 'mcp_server_ids', 'mcpServerIds').length > 0
+      ? readOptionalStringArray(record, 'mcp_server_ids', 'mcpServerIds')
+      : readOptionalStringArray(metadata, 'mcp_server_ids', 'mcpServerIds');
+
+  const ontology =
+    readOptionalTrimmedString(record, 'target_ontology', 'targetOntology', 'ontology') ??
+    readOptionalTrimmedString(metadata, 'target_ontology', 'targetOntology', 'ontology') ??
+    readOptionalTrimmedString(context, 'target_ontology', 'targetOntology', 'ontology') ??
+    readOptionalTrimmedString(artifact, 'target_ontology', 'targetOntology', 'ontology') ??
+    readOptionalTrimmedString(workbenchCtx, 'target_ontology', 'targetOntology', 'ontology');
+
+  return { mcpServerId, mcpServerIds, ontology };
+}
+
+export function matchesAiFdeScope(record: unknown, scope: AiFdeScopeFilter): boolean {
+  if (!isPlainObject(record)) return false;
+  const { mcpServerId, mcpServerIds, ontology } = extractRecordScopeMetadata(record);
+  if (scope.mcpServerId) {
+    if (mcpServerId && mcpServerId !== scope.mcpServerId) return false;
+    if (!mcpServerId && mcpServerIds.length > 0 && !mcpServerIds.includes(scope.mcpServerId)) return false;
+  }
+  if (scope.ontology && ontology && ontology.toLowerCase() !== scope.ontology.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+export function filterScopedAiFdeResponse(
+  data: unknown,
+  scope: AiFdeScopeFilter,
+  arrayKeys: readonly string[] = ['items', 'proposals', 'sessions'],
+): unknown {
+  if (!scope.mcpServerId && !scope.ontology) return data;
+  if (Array.isArray(data)) {
+    return data.filter((item) => matchesAiFdeScope(item, scope));
+  }
+  if (isPlainObject(data)) {
+    for (const key of arrayKeys) {
+      if (Array.isArray(data[key])) {
+        return {
+          ...data,
+          [key]: (data[key] as unknown[]).filter((item) => matchesAiFdeScope(item, scope)),
+        };
+      }
+    }
+  }
+  return data;
+}
+
+function mergeWithBuiltinModes(incoming: unknown[]): unknown[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const item of incoming) {
+    if (isPlainObject(item) && typeof item.id === 'string' && item.id.trim()) {
+      byId.set(item.id.trim(), item);
+    }
+  }
+  const merged: unknown[] = AIFDE_MODES.map((builtin) => {
+    const remote = byId.get(builtin.id);
+    return remote ? { ...builtin, ...remote } : { ...builtin };
+  });
+  for (const item of incoming) {
+    if (isPlainObject(item) && typeof item.id === 'string' && !AIFDE_MODE_ALLOWLIST.has(item.id.trim())) {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 export function mountWorkbenchAiFdeProxy(
   app: express.Express,
   principal: (req: Request) => Principal,
@@ -1727,6 +1902,7 @@ export function mountWorkbenchAiFdeProxy(
       authHeader?: string;
       actor: Principal;
       onSuccessJson?: (data: unknown) => void;
+      transformSuccessJson?: (data: unknown) => unknown;
     },
   ) => {
     if (!config.configured || !config.baseUrl) {
@@ -1777,6 +1953,9 @@ export function mountWorkbenchAiFdeProxy(
         }
         if (upstream.ok) {
           opts.onSuccessJson?.(parsed);
+          if (opts.transformSuccessJson) {
+            parsed = opts.transformSuccessJson(parsed);
+          }
         }
         res.status(upstream.status).json(parsed);
         return;
@@ -1807,6 +1986,7 @@ export function mountWorkbenchAiFdeProxy(
         capabilities: [...LOCAL_CAPABILITIES],
         defaults: {
           mcpServerId: config.defaultMcpServerId ?? null,
+          ontology: config.defaultOntology ?? null,
           projectId: config.defaultProjectId ?? null,
           agentId: config.defaultAgentId ?? null,
         },
@@ -1868,6 +2048,7 @@ export function mountWorkbenchAiFdeProxy(
       capabilities: healthy ? [...GOVERNED_CAPABILITIES] : [...LOCAL_CAPABILITIES],
       defaults: {
         mcpServerId: config.defaultMcpServerId ?? null,
+        ontology: config.defaultOntology ?? null,
         projectId: config.defaultProjectId ?? null,
         agentId: config.defaultAgentId ?? null,
       },
@@ -1918,11 +2099,16 @@ export function mountWorkbenchAiFdeProxy(
         try {
           const parsed = rawText ? (JSON.parse(rawText) as unknown) : {};
           if (Array.isArray(parsed)) {
-            res.json({ modes: parsed, source: 'mdn_agents' });
+            res.json({ modes: mergeWithBuiltinModes(parsed), source: 'mdn_agents' });
             return;
           }
           if (parsed && typeof parsed === 'object') {
-            res.json({ ...(parsed as Record<string, unknown>), source: 'mdn_agents' });
+            const obj = parsed as Record<string, unknown>;
+            res.json({
+              ...obj,
+              ...(Array.isArray(obj.modes) ? { modes: mergeWithBuiltinModes(obj.modes) } : {}),
+              source: 'mdn_agents',
+            });
             return;
           }
         } catch {
@@ -2033,6 +2219,42 @@ export function mountWorkbenchAiFdeProxy(
     res.status(200).json(result);
   });
 
+  const resolveListScope = (
+    req: Request,
+    config: ResolvedAiFdeConfig,
+  ):
+    | { ok: true; mcpServerId?: string; ontology?: string }
+    | { ok: false; error: string } => {
+    let mcpServerId: string | undefined;
+    if (typeof req.query.mcp_server_id === 'string' && req.query.mcp_server_id.trim()) {
+      const serverId = assertValidResourceId(req.query.mcp_server_id.trim());
+      if (!serverId) {
+        return { ok: false, error: '无效的 mcp_server_id 参数。' };
+      }
+      mcpServerId = serverId;
+    } else if (config.defaultMcpServerId) {
+      mcpServerId = config.defaultMcpServerId;
+    }
+
+    const rawOntology =
+      typeof req.query.target_ontology === 'string' && req.query.target_ontology.trim()
+        ? req.query.target_ontology.trim()
+        : typeof req.query.ontology === 'string' && req.query.ontology.trim()
+          ? req.query.ontology.trim()
+          : undefined;
+    let ontology: string | undefined;
+    if (rawOntology !== undefined) {
+      if (!SAFE_ONTOLOGY_NAME_RE.test(rawOntology)) {
+        return { ok: false, error: '无效的 target_ontology 参数。' };
+      }
+      ontology = rawOntology;
+    } else if (config.defaultOntology) {
+      ontology = config.defaultOntology;
+    }
+
+    return { ok: true, mcpServerId, ontology };
+  };
+
   router.get('/proposals', async (req, res) => {
     const config = getConfig();
     const search = new URLSearchParams();
@@ -2052,13 +2274,16 @@ export function mountWorkbenchAiFdeProxy(
       }
       search.set('team_id', teamId);
     }
-    if (typeof req.query.mcp_server_id === 'string' && req.query.mcp_server_id.trim()) {
-      const serverId = assertValidResourceId(req.query.mcp_server_id.trim());
-      if (!serverId) {
-        res.status(400).json({ error: '无效的 mcp_server_id 参数。' });
-        return;
-      }
-      search.set('mcp_server_id', serverId);
+    const scope = resolveListScope(req, config);
+    if (!scope.ok) {
+      res.status(400).json({ error: scope.error });
+      return;
+    }
+    if (scope.mcpServerId) {
+      search.set('mcp_server_id', scope.mcpServerId);
+    }
+    if (scope.ontology) {
+      search.set('target_ontology', scope.ontology);
     }
     const reviewerHeader = readSingleHeader(req, 'x-reviewer-authorization');
     const authHeader = reviewerHeader !== undefined
@@ -2074,6 +2299,11 @@ export function mountWorkbenchAiFdeProxy(
       searchParams: search,
       authHeader,
       actor: principal(req),
+      transformSuccessJson: (data) =>
+        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+          'items',
+          'proposals',
+        ]),
     });
   });
 
@@ -2113,6 +2343,26 @@ export function mountWorkbenchAiFdeProxy(
     }
     if (!payload.project_id && config.defaultProjectId) {
       payload.project_id = config.defaultProjectId;
+    }
+    const inferredScope = extractRecordScopeMetadata(payload);
+    const resolvedOntology =
+      inferredScope.ontology && SAFE_ONTOLOGY_NAME_RE.test(inferredScope.ontology)
+        ? inferredScope.ontology
+        : config.defaultOntology;
+    if (resolvedOntology) {
+      if (!payload.target_ontology) payload.target_ontology = resolvedOntology;
+      if (!payload.ontology) payload.ontology = resolvedOntology;
+    }
+    if (resolvedOntology || payload.mcp_server_id) {
+      const existingMeta = isPlainObject(payload.metadata) ? payload.metadata : {};
+      payload.metadata = {
+        ...existingMeta,
+        ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
+        ...(resolvedOntology && !existingMeta.ontology ? { ontology: resolvedOntology } : {}),
+        ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
+          ? { mcp_server_id: payload.mcp_server_id }
+          : {}),
+      };
     }
     const actor = principal(req);
     await forwardUpstream(req, res, config, {
@@ -2533,11 +2783,20 @@ export function mountWorkbenchAiFdeProxy(
           ? specObj.description.trim().slice(0, 1000)
           : `AI FDE 沙箱校验通过的函数 ${fnName}`;
         const fnSource = typeof specObj.source === 'string' ? specObj.source : '';
-        const rawTestCases = Array.isArray(specObj.testCases)
-          ? specObj.testCases
-          : Array.isArray(specObj.test_cases)
-            ? specObj.test_cases
-            : [];
+        const rawTestCases = (
+          Array.isArray(specObj.testCases)
+            ? specObj.testCases
+            : Array.isArray(specObj.test_cases)
+              ? specObj.test_cases
+              : []
+        ).map((tc) => {
+          if (!isPlainObject(tc)) return tc;
+          return {
+            name: tc.name,
+            input: tc.input,
+            expectedOutput: tc.expectedOutput !== undefined ? tc.expectedOutput : tc.expected_output,
+          };
+        });
         const targetObjectTypeRaw = specObj.targetObjectType ?? specObj.target_object_type;
         const targetObjectType =
           typeof targetObjectTypeRaw === 'string' && SAFE_ONTOLOGY_NAME_RE.test(targetObjectTypeRaw.trim())
@@ -3180,9 +3439,58 @@ export function mountWorkbenchAiFdeProxy(
 
   router.get('/sessions', async (req, res) => {
     const config = getConfig();
+    const search = new URLSearchParams();
+    const scope = resolveListScope(req, config);
+    if (!scope.ok) {
+      res.status(400).json({ error: scope.error });
+      return;
+    }
+    if (scope.mcpServerId) {
+      search.set('mcp_server_id', scope.mcpServerId);
+    }
+    if (scope.ontology) {
+      search.set('target_ontology', scope.ontology);
+    }
+    if (typeof req.query.agent_id === 'string' && req.query.agent_id.trim()) {
+      const agentId = assertValidResourceId(req.query.agent_id.trim());
+      if (!agentId) {
+        res.status(400).json({ error: '无效的 agent_id 参数。' });
+        return;
+      }
+      search.set('agent_id', agentId);
+    }
+    if (typeof req.query.status === 'string' && req.query.status.trim()) {
+      const status = req.query.status.trim();
+      if (!/^[a-z0-9_-]{1,40}$/i.test(status)) {
+        res.status(400).json({ error: '无效的会话状态过滤参数。' });
+        return;
+      }
+      search.set('status', status);
+    }
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/sessions',
+      searchParams: search,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+      transformSuccessJson: (data) =>
+        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+          'items',
+          'sessions',
+        ]),
+    });
+  });
+
+  router.get('/sessions/:id', async (req, res) => {
+    const config = getConfig();
+    const id = assertValidResourceId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的会话 ID。' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'GET',
+      apiPath: `/api/sessions/${id}`,
       authHeader: resolveOperatorAuthHeader(req, config),
       actor: principal(req),
     });
@@ -3198,6 +3506,29 @@ export function mountWorkbenchAiFdeProxy(
     const payload: Record<string, unknown> = { ...parsed.data };
     if (!payload.agent_id && config.defaultAgentId) {
       payload.agent_id = config.defaultAgentId;
+    }
+    if (!payload.mcp_server_id && config.defaultMcpServerId) {
+      payload.mcp_server_id = config.defaultMcpServerId;
+    }
+    const inferredScope = extractRecordScopeMetadata(payload);
+    const resolvedOntology =
+      inferredScope.ontology && SAFE_ONTOLOGY_NAME_RE.test(inferredScope.ontology)
+        ? inferredScope.ontology
+        : config.defaultOntology;
+    if (resolvedOntology) {
+      if (!payload.target_ontology) payload.target_ontology = resolvedOntology;
+      if (!payload.ontology) payload.ontology = resolvedOntology;
+    }
+    if (resolvedOntology || payload.mcp_server_id) {
+      const existingMeta = isPlainObject(payload.metadata) ? payload.metadata : {};
+      payload.metadata = {
+        ...existingMeta,
+        ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
+        ...(resolvedOntology && !existingMeta.ontology ? { ontology: resolvedOntology } : {}),
+        ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
+          ? { mcp_server_id: payload.mcp_server_id }
+          : {}),
+      };
     }
     await forwardUpstream(req, res, config, {
       method: 'POST',

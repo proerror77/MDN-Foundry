@@ -559,6 +559,7 @@ test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/d
   assert.deepEqual(
     AIFDE_MODES.map((m) => m.id),
     [
+      'ontology_assistant',
       'data_integration',
       'ontology_editing',
       'functions_editing',
@@ -885,9 +886,9 @@ test('Playwright Chrome E2E (1440x900): 6-mode bar, Functions Editing 2-iter sel
   await page.locator('#ai-fde-toggle').click();
   await page.locator('#ai-fde-drawer').waitFor({ state: 'visible' });
 
-  // Verify all 6 mode tabs render with zero overflow/clipping at 1440x900
+  // Verify all 7 mode tabs render with zero overflow/clipping at 1440x900
   const modeTabs = page.locator('[data-aifde-mode]');
-  assert.equal(await modeTabs.count(), 6);
+  assert.equal(await modeTabs.count(), 7);
   const overflowCheck = await page.evaluate(() => {
     const container = document.querySelector('.aifde-mode-tabs');
     if (!container) return { ok: false, reason: 'missing .aifde-mode-tabs' };

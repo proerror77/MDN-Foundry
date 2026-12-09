@@ -3104,7 +3104,7 @@ async function renderScenarios(reviewPage = 1) {
       button('接续方案',async()=>{
         const {items}=await service('scenario_continuation_sources');
         modal('接续到当前发布',items.length?table(['草稿','版本','状态',''],items.map(item=>[
-          item.name,item.release.slice(0,8),item.continuation.status==='blocked'?'操作记录不完整，需要重新提案':'可尝试接续，提交时检查契约与冲突',
+          item.name,String(item.release ?? '').slice(0,8),item.continuation.status==='blocked'?'操作记录不完整，需要重新提案':'可尝试接续，提交时检查契约与冲突',
           item.continuation.status==='blocked'?button('查看差异并重新提案',async()=>{
             const diff=await service('inspect_scenario_continuation',{id:item.id,revision:item.revision});
             modal('旧方案恢复',element('div',{},
@@ -3117,7 +3117,7 @@ async function renderScenarios(reviewPage = 1) {
               ])),
               button('新建方案重新提案',async()=>{
                 const saved=await request('/ontology/scenarios',{ontology:state.ontology,requestId:crypto.randomUUID(),
-                  name:diff.name.slice(0,180)+'（重新提案）',kind:'persisted',
+                  name:String(diff.name ?? '').slice(0,180)+'（重新提案）',kind:'persisted',
                   description:`依据旧方案 ${diff.id} 修订 ${diff.revision} 重新提案，未复制旧审批或编辑。`});
                 state.scenario=saved.id;
                 $('#editor').close();
@@ -3354,6 +3354,9 @@ async function renderGraph() {
     }
     const fmt = await loadFormat();
     if (!inspector.isConnected) return;
+    state.selected = object;
+    if (object?.ref?.type) state.activeType = object.ref.type;
+    syncAiFdeContext();
     const schema = state.model.objectTypes.find((t) => t.apiName === object.ref.type);
     const propKeys = Object.keys(schema?.properties ?? object.properties ?? {});
     const isRoot =
@@ -4052,7 +4055,7 @@ function scenarioReviews(reviews, page, refresh) {
     modal(review.name, element('div', {},
       element('p', {}, '方案第 ' + review.revision + ' 版'),
       blocked && element('p', {}, blocked),
-      review.evidenceVersion && element('p', {}, '决策版本 ' + review.evidenceVersion.slice(0, 12)),
+      review.evidenceVersion && element('p', {}, '决策版本 ' + String(review.evidenceVersion).slice(0, 12)),
       changes.length > 0 && table(['对象', '字段', '原值', '拟议值'], changes),
       review.links.length > 0 && table(['关系', '起点', '终点', '变更'],
         review.links.map((link) => [link.type, ref(link.from), ref(link.to), link.removed ? '移除' : '新增'])),
@@ -4126,7 +4129,7 @@ function inspectTask(task) {
         element('pre', { class: 'code' }, JSON.stringify(task.result, null, 2)),
       ),
     );
-  modal('任务 ' + task.id.slice(0, 8), body);
+  modal('任务 ' + String(task.id ?? '').slice(0, 8), body);
 }
 
 async function renderProcesses(reviewPage = 1) {
@@ -4168,7 +4171,7 @@ async function renderProcesses(reviewPage = 1) {
         ? table(
             ['任务', '状态', '创建时间'],
             tasks.items.map((task) => [
-              task.id.slice(0, 12),
+              String(task.id ?? '').slice(0, 12),
               task.state,
               new Date(task.createdAt).toLocaleString(),
             ]),
@@ -4335,6 +4338,11 @@ const pages = {
       element, field, button, heading, surface, table, empty, notice, service, request, jsonSchemaForm, stringify,
       ontology: state.ontology, organization: state.organization, installationId: state.solutionInstallation,
       previewSpec: state.pendingWorkshopPreview,
+      onSelectObject: (object) => {
+        state.selected = object ?? null;
+        if (object?.ref?.type) state.activeType = object.ref.type;
+        syncAiFdeContext();
+      },
       onExitPreview: async () => {
         state.pendingWorkshopPreview = null;
         await navigate('solutionViews');

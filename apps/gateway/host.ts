@@ -421,7 +421,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   if (licenseGate) {
     app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation)));
   }
-  mountWorkbenchAiFdeProxy(app, principal, options?.aiFde);
+  mountWorkbenchAiFdeProxy(app, principal, {
+    defaultOntology: ontologyId,
+    ...options?.aiFde,
+  });
   const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
     ?? configuredDataConnectionOptions({
       FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
