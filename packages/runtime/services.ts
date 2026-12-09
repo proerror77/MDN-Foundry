@@ -115,8 +115,10 @@ import {
   registerComputeEndpointSchema,
   listComputeEndpointsSchema,
   setComputeEndpointStatusSchema,
+  probeComputeEndpointSchema,
   invokeComputeEndpointSchema,
   getComputeInvocationSchema,
+  listComputeInvocationsSchema,
   completeComputeInvocationSchema,
   reconcileComputeInvocationSchema,
   registerTrainingRunSchema,
@@ -131,6 +133,7 @@ import {
   listEndpointModelBindingsSchema,
   recordComputeOutcomeSchema,
   listComputeOutcomesSchema,
+  summarizeComputeOutcomesSchema,
 } from './compute-registry.js';
 import {
   SolutionInstaller,
@@ -1706,6 +1709,13 @@ export function ontologyServices(
     async (a, input) => computeRegistry.setStatus(a, await active(), input),
   );
   register(
+    'probe_compute_endpoint',
+    'Probe a registered Compute/Model endpoint healthUrl via DNS-pinned SSRF-safe HTTP GET and compare reported active model artifact digest against the active EndpointModelBinding.',
+    probeComputeEndpointSchema,
+    false,
+    async (a, input) => computeRegistry.probeEndpoint(a, await active(), input),
+  );
+  register(
     'invoke_compute_endpoint',
     'Invoke an active governed external Compute/Model endpoint (sync or async_callback) with DNS-pinned SSRF protection and persist an auditable invocation receipt with bound immutable model provenance.',
     invokeComputeEndpointSchema,
@@ -1718,6 +1728,13 @@ export function ontologyServices(
     getComputeInvocationSchema,
     false,
     async (a, input) => computeRegistry.getInvocation(a, await active(), input),
+  );
+  register(
+    'list_compute_invocations',
+    'List persisted Compute/Model invocations in the active scope with bounded SQL pagination, optionally filtered by endpointId/endpointName, modelArtifactDigest, status, or createdAt window.',
+    listComputeInvocationsSchema,
+    false,
+    async (a, input) => computeRegistry.listComputeInvocationsPage(a, await active(), input),
   );
   register(
     'complete_compute_invocation',
@@ -1813,10 +1830,17 @@ export function ontologyServices(
   );
   register(
     'list_compute_outcomes',
-    'List persisted prediction-to-outcome feedback records joined with invocationId and immutable modelArtifactDigest provenance.',
+    'List persisted prediction-to-outcome feedback records joined with invocationId and immutable modelArtifactDigest provenance using bounded keyset pagination.',
     listComputeOutcomesSchema,
     false,
-    async (a, input) => ({ items: await computeRegistry.listComputeOutcomes(a, await active(), input) }),
+    async (a, input) => computeRegistry.listComputeOutcomesPage(a, await active(), input),
+  );
+  register(
+    'summarize_compute_outcomes',
+    'Aggregate invocation health/latency stats, outcome label coverage/histogram, per-metric errorMetrics numeric statistics (mean/min/max/p50/p95), and drift deltas vs ModelArtifact evalSummary or a baseline model artifact.',
+    summarizeComputeOutcomesSchema,
+    false,
+    async (a, input) => computeRegistry.summarizeComputeOutcomes(a, await active(), input),
   );
   register(
     'analyze_change_impact',

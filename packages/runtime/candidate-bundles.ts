@@ -730,7 +730,7 @@ export function extractModelArtifactProvenance(manifest: CandidateBundleManifest
     if (ref.kind !== 'model_artifact') continue;
     const artDigest = (ref.modelArtifactDigest ?? ref.digest)?.toLowerCase();
     if (!artDigest) continue;
-    const key = `${artDigest}|${ref.modelName ?? ''}|${ref.modelVersion ?? ''}`;
+    const key = `${artDigest}|${ref.modelName ?? ''}|${ref.modelVersion ?? ''}|${ref.endpointId ?? ''}|${ref.endpointName ?? ''}|${ref.endpointVersion ?? ''}`;
     entries.set(key, {
       rid: ref.rid ?? foundryModelArtifactRid(artDigest),
       modelArtifactDigest: artDigest,
@@ -848,7 +848,12 @@ async function verifyModelArtifactRefsIntegrity(
       [scopeOwner, ontologyId, entry.modelArtifactDigest],
       client,
     )).rows;
-    if (existingByDigest.length > 0 && (entry.modelName || entry.modelVersion)) {
+    if (existingByDigest.length === 0) {
+      throw new NotFound(
+        `Candidate bundle model_artifact digest (${entry.modelArtifactDigest.slice(0, 12)}) does not match any persisted immutable ModelArtifact in scope`,
+      );
+    }
+    if (entry.modelName || entry.modelVersion) {
       const anyMatch = existingByDigest.some(
         row =>
           (!entry.modelName || row.model_name === entry.modelName)
@@ -1387,6 +1392,223 @@ export async function requireBundleEvaluation(
   return bundle;
 }
 
+async function evaluateCandidateBundleGateInternal(
+  db: Database,
+  bundle: CandidateBundleRecord,
+  requiredPolicies: readonly RequiredPolicySpec[],
+  policyConfig: BundleEvaluationPolicyConfig,
+  client?: Sql,
+  options: {
+    extraArtifactKinds?: readonly BundleArtifactKind[];
+    extraChangeClasses?: readonly BundleChangeClass[];
+  } = {},
+): Promise<{
+  passed: boolean;
+  policies: {
+    policy: string;
+    status: PolicyGateStatus;
+    evaluation?: BundleEvaluationRecord;
+  }[];
+  artifactKinds: BundleArtifactKind[];
+  changeClasses: BundleChangeClass[];
+  baseBundle: CandidateBundleRecord | null;
+  latestEvaluations: BundleEvaluationRecord[];
+}> {
+  let baseBundle: CandidateBundleRecord | null = null;
+  if (bundle.baseBundleDigest) {
+    const { rows: [baseRow] } = await db.query<Record<string, unknown>>(
+      `SELECT * FROM ${db.schema}.candidate_bundles
+       WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
+      [bundle.baseBundleDigest, bundle.owner, bundle.ontology],
+      client,
+    );
+    if (baseRow) baseBundle = mapBundleRow(baseRow, false);
+  }
+  const artifactKinds = deriveBundleArtifactKinds(bundle);
+  for (const kind of options.extraArtifactKinds ?? []) artifactKinds.add(kind);
+  const changeClasses = deriveBundleChangeClasses(bundle, baseBundle);
+  for (const cls of options.extraChangeClasses ?? []) changeClasses.add(cls);
+
+  const { rows } = await db.query<Record<string, unknown>>(
+    `SELECT DISTINCT ON (policy) *
+     FROM ${db.schema}.candidate_bundle_evaluations
+     WHERE bundle_digest=$1 AND owner=$2
+     ORDER BY policy, sequence DESC`,
+    [bundle.bundleDigest, bundle.owner],
+    client,
+  );
+  const latestEvaluations = rows.map(mapEvalRow);
+  const latestByPolicy = new Map(latestEvaluations.map(ev => [ev.policy, ev]));
+  const now = Date.now();
+  const policies = requiredPolicies.map(req => {
+    const latest = latestByPolicy.get(req.policy);
+    const status = evaluatePolicyStatus(req, latest, bundle, policyConfig, artifactKinds, changeClasses, now);
+    return latest && status !== 'not_applicable' && status !== 'missing'
+      ? { policy: req.policy, status, evaluation: latest }
+      : { policy: req.policy, status };
+  });
+  return {
+    passed: policies.every(p => p.status === 'passed' || p.status === 'not_applicable'),
+    policies,
+    artifactKinds: [...artifactKinds].sort(),
+    changeClasses: [...changeClasses].sort(),
+    baseBundle,
+    latestEvaluations,
+  };
+}
+
+export interface RequireModelBundleEvaluationTarget {
+  bundleDigest?: string | null;
+  artifact: {
+    artifactDigest: string;
+    modelName?: string | null;
+    modelVersion?: string | null;
+  };
+  endpoint: {
+    id: string;
+    name: string;
+    version?: string | null;
+  };
+  /**
+   * When true (used for explicit rollback with an optional bundleDigest), verifies bundle existence,
+   * non-superseded state, manifest integrity, and artifact/endpoint provenance coverage without
+   * requiring fresh re-approval of evaluation policies.
+   */
+  allowUnapprovedRollback?: boolean;
+}
+
+/**
+ * Synchronous governance gate invoked before and inside EndpointModelBinding transitions (`bind` | `promote`).
+ *
+ * Enforces `bundle_evaluation_policy` whenever any required policy targets `model_artifact` or `model_change`
+ * (or whenever `bundleDigest` is explicitly supplied), verifying bundle existence, non-superseded state,
+ * canonical manifest digest integrity, persisted immutable ModelArtifact reference integrity, artifact/endpoint
+ * coverage, four-eyes `requireDistinctFromCreator`, `trustedEvaluators`, and attestation freshness.
+ */
+export async function requireModelBundleEvaluation(
+  db: Database,
+  tx: Sql,
+  access: Access,
+  model: PublishedOntology,
+  target: RequireModelBundleEvaluationTarget,
+): Promise<CandidateBundleRecord | undefined> {
+  const scopeOwner = access.principal.owner;
+  const normalizedBundleDigest = target.bundleDigest ? target.bundleDigest.toLowerCase() : null;
+
+  const verifyBundleIntegrityAndCoverage = async (bundleDigest: string): Promise<CandidateBundleRecord> => {
+    const { rows: [bRow] } = await db.query<Record<string, unknown>>(
+      `SELECT * FROM ${db.schema}.candidate_bundles
+       WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
+      [bundleDigest, scopeOwner, model.document.id],
+      tx,
+    );
+    if (!bRow) {
+      throw new NotFound(`Candidate bundle (${bundleDigest}) not found`);
+    }
+    const bundle = mapBundleRow(bRow, false);
+    if (bundle.state === 'superseded') {
+      throw new Conflict(
+        `Cannot bind endpoint model to superseded candidate bundle (${bundleDigest.slice(0, 12)})`,
+      );
+    }
+    if (digest(canonicalManifest(bundle.manifest)) !== bundle.bundleDigest) {
+      throw new Conflict(
+        `Model bundle evaluation gate blocked endpoint binding: bundle ${bundle.bundleDigest.slice(0, 12)} manifest digest integrity mismatch`,
+      );
+    }
+    await verifyModelArtifactRefsIntegrity(db, scopeOwner, model.document.id, bundle.manifest, tx);
+
+    const targetArtifactDigest = target.artifact.artifactDigest.toLowerCase();
+    const modelEntries = extractModelArtifactProvenance(bundle.manifest);
+    const matchingDigestEntries = modelEntries.filter(entry => entry.modelArtifactDigest === targetArtifactDigest);
+    if (matchingDigestEntries.length === 0) {
+      throw new Conflict(
+        `Model bundle evaluation gate blocked endpoint binding: candidate bundle ${bundle.bundleDigest.slice(0, 12)} does not reference ModelArtifact digest ${targetArtifactDigest.slice(0, 12)}`,
+      );
+    }
+    const matchingPin = matchingDigestEntries.find(entry => {
+      if (entry.endpointId && entry.endpointId !== target.endpoint.id) return false;
+      if (entry.endpointName && entry.endpointName !== target.endpoint.name) return false;
+      if (entry.endpointVersion && target.endpoint.version && entry.endpointVersion !== target.endpoint.version) return false;
+      if (entry.modelName && target.artifact.modelName && entry.modelName !== target.artifact.modelName) return false;
+      if (entry.modelVersion && target.artifact.modelVersion && entry.modelVersion !== target.artifact.modelVersion) return false;
+      return true;
+    });
+    if (!matchingPin) {
+      throw new Conflict(
+        `Model bundle evaluation gate blocked endpoint binding: candidate bundle ${bundle.bundleDigest.slice(0, 12)} pins ModelArtifact ${targetArtifactDigest.slice(0, 12)} to a different endpoint or model identity than "${target.endpoint.name}"`,
+      );
+    }
+    return bundle;
+  };
+
+  if (target.allowUnapprovedRollback) {
+    if (!normalizedBundleDigest) return undefined;
+    return verifyBundleIntegrityAndCoverage(normalizedBundleDigest);
+  }
+
+  const { rows: [policyRow] } = await db.query<{ required_policies: unknown; policy_config?: unknown }>(
+    `SELECT required_policies, policy_config FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
+    [model.document.id],
+    tx,
+  );
+  let requiredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
+  const policyConfig = normalizePolicyConfig(policyRow?.policy_config);
+
+  if (normalizedBundleDigest) {
+    const { rows: [pending] } = await db.query<{ policies?: unknown }>(
+      `SELECT details->'requiredPolicies' AS policies FROM ${db.schema}.solution_installations
+       WHERE owner=$1 AND ontology=$2 AND bundle_digest=$3 AND state='upgrade_prepared'
+       ORDER BY sequence DESC LIMIT 1`,
+      [scopeOwner, model.document.id, normalizedBundleDigest],
+      tx,
+    );
+    if (pending?.policies) {
+      requiredPolicies = mergeBundlePolicies(requiredPolicies, normalizeRequiredPolicies(pending.policies));
+    }
+  }
+
+  const modelPolicyApplies = requiredPolicies.some(req => {
+    const enforcedKinds = req.enforcedArtifactKinds ?? policyConfig.enforcedArtifactKinds;
+    const enforcedClasses = req.enforcedChangeClasses ?? policyConfig.enforcedChangeClasses;
+    return Boolean(
+      enforcedKinds?.includes('model_artifact')
+      || enforcedClasses?.includes('model_change'),
+    );
+  });
+
+  if (!modelPolicyApplies && !normalizedBundleDigest) {
+    return undefined;
+  }
+  if (!normalizedBundleDigest) {
+    throw new Conflict(
+      `Model bundle evaluation gate blocked endpoint binding: ontology "${model.document.id}" requires an approved CandidateBundle bundleDigest for model_artifact/model_change transitions`,
+    );
+  }
+
+  const bundle = await verifyBundleIntegrityAndCoverage(normalizedBundleDigest);
+  const gate = await evaluateCandidateBundleGateInternal(
+    db,
+    bundle,
+    requiredPolicies,
+    policyConfig,
+    tx,
+    {
+      extraArtifactKinds: ['model_artifact'],
+      extraChangeClasses: ['model_change'],
+    },
+  );
+  if (!gate.passed) {
+    const failedSummary = gate.policies
+      .filter(p => p.status !== 'passed' && p.status !== 'not_applicable')
+      .map(p => `${p.policy}:${p.status}`);
+    throw new Conflict(
+      `Model bundle evaluation gate blocked endpoint binding: bundle ${bundle.bundleDigest.slice(0, 12)} failed policies [${failedSummary.join(', ')}]`,
+    );
+  }
+  return bundle;
+}
+
 export class CandidateBundles {
   private readonly pipelines?: Pipelines;
 
@@ -1832,45 +2054,7 @@ export class CandidateBundles {
     baseBundle: CandidateBundleRecord | null;
     latestEvaluations: BundleEvaluationRecord[];
   }> {
-    let baseBundle: CandidateBundleRecord | null = null;
-    if (bundle.baseBundleDigest) {
-      const { rows: [baseRow] } = await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.candidate_bundles
-         WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
-        [bundle.baseBundleDigest, bundle.owner, bundle.ontology],
-        client,
-      );
-      if (baseRow) baseBundle = mapBundleRow(baseRow, false);
-    }
-    const artifactKinds = deriveBundleArtifactKinds(bundle);
-    const changeClasses = deriveBundleChangeClasses(bundle, baseBundle);
-
-    const { rows } = await this.db.query<Record<string, unknown>>(
-      `SELECT DISTINCT ON (policy) *
-       FROM ${this.db.schema}.candidate_bundle_evaluations
-       WHERE bundle_digest=$1 AND owner=$2
-       ORDER BY policy, sequence DESC`,
-      [bundle.bundleDigest, bundle.owner],
-      client,
-    );
-    const latestEvaluations = rows.map(mapEvalRow);
-    const latestByPolicy = new Map(latestEvaluations.map(ev => [ev.policy, ev]));
-    const now = Date.now();
-    const policies = requiredPolicies.map(req => {
-      const latest = latestByPolicy.get(req.policy);
-      const status = evaluatePolicyStatus(req, latest, bundle, policyConfig, artifactKinds, changeClasses, now);
-      return latest && status !== 'not_applicable' && status !== 'missing'
-        ? { policy: req.policy, status, evaluation: latest }
-        : { policy: req.policy, status };
-    });
-    return {
-      passed: policies.every(p => p.status === 'passed' || p.status === 'not_applicable'),
-      policies,
-      artifactKinds: [...artifactKinds].sort(),
-      changeClasses: [...changeClasses].sort(),
-      baseBundle,
-      latestEvaluations,
-    };
+    return evaluateCandidateBundleGateInternal(this.db, bundle, requiredPolicies, policyConfig, client);
   }
 
   async evaluateGate(

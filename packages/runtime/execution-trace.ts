@@ -52,6 +52,8 @@ const events = z.discriminatedUnion('kind', [
     modelArtifactDigest: sha256.optional(),
     modelName: name.optional(),
     modelVersion: name.optional(),
+    servedModelArtifactDigest: name.optional(),
+    servedDigestMismatch: z.boolean().optional(),
     status: z.enum(['pending', 'queued', 'running', 'succeeded', 'failed', 'unknown']),
     inputDigest: sha256,
     outputDigest: sha256.optional(),

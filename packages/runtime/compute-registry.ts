@@ -18,6 +18,7 @@ import {
   type Classification,
 } from '../ontology/classification.js';
 import { Access } from './access.js';
+import { requireModelBundleEvaluation } from './candidate-bundles.js';
 import { listAppliedFunctionNames } from './component-packages.js';
 import {
   type DataConnectionDnsLookup,
@@ -77,6 +78,16 @@ const artifactUriSchema = z
   .regex(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/, 'artifactUri must be a valid URI with scheme (e.g. s3://, oci://, https://)');
 const secretRefSchema = z.string().regex(/^[A-Za-z0-9_./:@#-]{1,200}$/);
 const authHeaderSchema = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
+const safeIdempotencyKeySchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine(v => !/[\u0000-\u001F\u007F]/.test(v), 'idempotencyKey must not contain control characters');
+const apolloDeliveryIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine(v => !/[\u0000-\u001F\u007F]/.test(v), 'apolloDeliveryId must not contain control characters');
 const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
 
 export const trainingRunStatusSchema = z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled']);
@@ -101,6 +112,10 @@ export const registerComputeEndpointSchema = z.strictObject({
   kind: computeEndpointKindSchema,
   executionMode: computeExecutionModeSchema.default('sync'),
   endpointUrl: z.url().max(2048),
+  reloadUrl: z.url().max(2048).optional(),
+  healthUrl: z.url().max(2048).optional(),
+  reloadTimeoutMs: z.number().int().min(500).max(60_000).optional(),
+  requireVerifiedReload: z.boolean().default(false),
   secretRef: secretRefSchema.optional(),
   authHeader: authHeaderSchema.default('Authorization'),
   authPrefix: z.string().max(32).default('Bearer '),
@@ -114,7 +129,28 @@ export const registerComputeEndpointSchema = z.strictObject({
   modelName: modelNameSchema.optional(),
   modelVersion: versionSchema.optional(),
   bundleDigest: sha256HexSchema.optional(),
+  apolloDeliveryId: apolloDeliveryIdSchema.optional(),
+  verifyReload: z.boolean().optional(),
+  reloadIdempotencyKey: safeIdempotencyKeySchema.optional(),
 });
+
+export const probeComputeEndpointSchema = z.strictObject({
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  name: endpointNameSchema.optional(),
+  endpointVersion: versionSchema.optional(),
+  version: versionSchema.optional(),
+  timeoutMs: z.number().int().min(500).max(60_000).optional(),
+}).refine(
+  v => Boolean(v.endpointId || v.endpointName || v.name),
+  { message: 'Probe compute endpoint requires either endpointId or endpointName/name' },
+).refine(
+  v => !(v.endpointName && v.name && v.endpointName !== v.name),
+  { message: 'endpointName and name must match when both are provided' },
+).refine(
+  v => !(v.endpointVersion && v.version && v.endpointVersion !== v.version),
+  { message: 'endpointVersion and version must match when both are provided' },
+);
 
 export const listComputeEndpointsSchema = z.strictObject({
   kind: computeEndpointKindSchema.optional(),
@@ -170,6 +206,18 @@ export interface ComputeInvokeAuditOptions {
 export const getComputeInvocationSchema = z.strictObject({
   invocationId: z.uuid(),
   includeOutcomes: z.boolean().optional(),
+});
+
+export const listComputeInvocationsSchema = z.strictObject({
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  endpointVersion: versionSchema.optional(),
+  modelArtifactDigest: sha256HexSchema.optional(),
+  status: computeInvocationStatusSchema.optional(),
+  sinceCreatedAt: z.iso.datetime({ offset: true }).optional(),
+  untilCreatedAt: z.iso.datetime({ offset: true }).optional(),
+  cursor: z.string().min(1).max(256).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
 });
 
 export const registerTrainingRunSchema = z.strictObject({
@@ -255,6 +303,9 @@ export const bindEndpointModelSchema = z.strictObject({
   modelName: modelNameSchema.optional(),
   modelVersion: versionSchema.optional(),
   bundleDigest: sha256HexSchema.optional(),
+  apolloDeliveryId: apolloDeliveryIdSchema.optional(),
+  verifyReload: z.boolean().optional(),
+  reloadIdempotencyKey: safeIdempotencyKeySchema.optional(),
   transition: z.enum(['bind', 'promote', 'rollback']).default('bind'),
   reason: z.string().min(1).max(1000).optional(),
 }).refine(
@@ -274,6 +325,9 @@ export const rollbackEndpointModelSchema = z.strictObject({
   modelName: modelNameSchema.optional(),
   modelVersion: versionSchema.optional(),
   bundleDigest: sha256HexSchema.optional(),
+  apolloDeliveryId: apolloDeliveryIdSchema.optional(),
+  verifyReload: z.boolean().optional(),
+  reloadIdempotencyKey: safeIdempotencyKeySchema.optional(),
   reason: z.string().min(1).max(1000).optional(),
 }).refine(
   v => Boolean(v.endpointId || v.endpointName),
@@ -302,6 +356,7 @@ export const recordComputeOutcomeSchema = z.strictObject({
   linkedObjectId: z.string().min(1).max(256).optional(),
   decisionId: z.string().min(1).max(256).optional(),
   metadata: z.record(z.string(), z.unknown()).default({}),
+  idempotencyKey: safeIdempotencyKeySchema.optional(),
 }).refine(
   v => v.actualValue !== undefined || v.outcomeLabel !== undefined || Object.keys(v.errorMetrics).length > 0,
   { message: 'Outcome requires at least one of actualValue, outcomeLabel, or errorMetrics' },
@@ -323,8 +378,25 @@ export const listComputeOutcomesSchema = z.strictObject({
   decisionId: z.string().min(1).max(256).optional(),
   sinceObservedAt: z.iso.datetime({ offset: true }).optional(),
   untilObservedAt: z.iso.datetime({ offset: true }).optional(),
+  beforeObservedAt: z.iso.datetime({ offset: true }).optional(),
+  cursor: z.string().min(1).max(256).optional(),
   limit: z.number().int().min(1).max(500).default(100),
 });
+
+export const summarizeComputeOutcomesSchema = z.strictObject({
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  endpointVersion: versionSchema.optional(),
+  modelArtifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  sinceObservedAt: z.iso.datetime({ offset: true }).optional(),
+  untilObservedAt: z.iso.datetime({ offset: true }).optional(),
+  baselineModelArtifactDigest: sha256HexSchema.optional(),
+}).refine(
+  v => Boolean(v.endpointId || v.endpointName),
+  { message: 'Summarize compute outcomes requires either endpointId or endpointName' },
+);
 
 export const completeComputeInvocationSchema = z.strictObject({
   invocationId: z.uuid(),
@@ -350,6 +422,130 @@ export const reconcileComputeInvocationSchema = z.strictObject({
   { message: 'Failed reconciliations require an error message; succeeded reconciliations must not include error' },
 );
 
+export interface EndpointReloadReceipt {
+  reloadUrl: string;
+  reloadStatusCode: number;
+  reloadDurationMs: number;
+  reloadIdempotencyKey: string;
+  reloadReportedDigest: string | null;
+  healthUrl: string | null;
+  healthChecked: boolean;
+  healthStatusCode: number | null;
+  healthDurationMs: number | null;
+  healthReportedDigest: string | null;
+  verifiedDigest: string;
+  verifiedAt: string;
+}
+
+export interface ComputeEndpointProbeResult {
+  endpointId: string;
+  endpointRid: string;
+  endpointName: string;
+  endpointVersion: string;
+  healthUrl: string;
+  reachable: boolean;
+  healthy: boolean;
+  statusCode: number | null;
+  durationMs: number;
+  probedAt: string;
+  expectedArtifactDigest: string | null;
+  reportedArtifactDigest: string | null;
+  headerArtifactDigest: string | null;
+  bodyArtifactDigest: string | null;
+  digestParity: 'matched' | 'mismatch' | 'unreported' | 'unbound';
+  digestMatched: boolean | null;
+  activeBindingId: string | null;
+  responseBody: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface NumericMetricAggregate {
+  count: number;
+  mean: number | null;
+  min: number | null;
+  max: number | null;
+  p50: number | null;
+  p95: number | null;
+}
+
+export interface MetricDriftDelta {
+  metric: string;
+  observedMean: number;
+  baselineValue: number;
+  delta: number;
+  relativeDelta: number | null;
+  baselineSource: 'baseline_outcomes' | 'baseline_eval_summary' | 'artifact_eval_summary';
+}
+
+export interface ComputeOutcomeBaselineComparison {
+  source: 'baseline_artifact' | 'target_artifact_eval_summary' | 'none';
+  baselineArtifactDigest: string | null;
+  baselineModelName: string | null;
+  baselineModelVersion: string | null;
+  baselineEvalSummary: Record<string, unknown> | null;
+  baselineOutcomeCount: number;
+  baselineMetrics: Record<string, NumericMetricAggregate>;
+  deltas: Record<string, MetricDriftDelta>;
+}
+
+export interface ComputeOutcomeDriftSummary {
+  owner: string;
+  ontology: string;
+  endpoint: {
+    id: string;
+    rid: string;
+    name: string;
+    version: string;
+  };
+  modelArtifactDigest: string | null;
+  modelName: string | null;
+  modelVersion: string | null;
+  targetModelArtifact: {
+    artifactDigest: string;
+    modelName: string;
+    modelVersion: string;
+    evalSummary: Record<string, unknown>;
+  } | null;
+  window: {
+    sinceObservedAt: string | null;
+    untilObservedAt: string | null;
+  };
+  invocations: {
+    total: number;
+    pending: number;
+    queued: number;
+    running: number;
+    succeeded: number;
+    failed: number;
+    unknown: number;
+    errorRate: number;
+    durationMs: NumericMetricAggregate;
+    truncated: boolean;
+  };
+  outcomes: {
+    outcomeCount: number;
+    labeledOutcomeCount: number;
+    distinctInvocationCount: number;
+    labelCoverage: number;
+    outcomeLabelCoverage: number;
+    invocationOutcomeCoverage: number;
+    outcomeLabelHistogram: Record<string, number>;
+    truncated: boolean;
+  };
+  errorMetrics: Record<string, NumericMetricAggregate>;
+  baselineComparison: ComputeOutcomeBaselineComparison;
+}
+
+export interface ComputeOutcomesPage {
+  items: PredictionOutcomeRecord[];
+  cursor?: string;
+}
+
+export interface ComputeInvocationsPage {
+  items: ComputeInvocationRecord[];
+  cursor?: string;
+}
+
 export interface ActiveEndpointModelBindingSummary {
   bindingId: string;
   modelArtifactId: string;
@@ -357,6 +553,7 @@ export interface ActiveEndpointModelBindingSummary {
   modelName: string;
   modelVersion: string;
   bundleDigest: string | null;
+  apolloDeliveryId: string | null;
   boundBy: string;
   boundAt: string;
 }
@@ -371,6 +568,10 @@ export interface ComputeEndpointRecord {
   kind: ComputeEndpointKind;
   executionMode: ComputeExecutionMode;
   endpointUrl: string;
+  reloadUrl: string | null;
+  healthUrl: string | null;
+  reloadTimeoutMs: number | null;
+  requireVerifiedReload: boolean;
   secretRef: string | null;
   authHeader: string;
   authPrefix: string;
@@ -449,6 +650,8 @@ export interface EndpointModelBindingRecord {
   bindingStatus: EndpointModelBindingStatus;
   previousBindingId: string | null;
   bundleDigest: string | null;
+  apolloDeliveryId: string | null;
+  reloadReceipt: EndpointReloadReceipt | null;
   reason: string | null;
   boundBy: string;
   boundAt: string;
@@ -486,8 +689,10 @@ export interface PredictionOutcomeRecord {
   decisionId: string | null;
   metadata: Record<string, unknown>;
   classification: Classification;
+  idempotencyKey: string | null;
   recordedBy: string;
   recordedAt: string;
+  duplicate?: boolean;
 }
 
 export interface ComputeInvocationRecord {
@@ -509,6 +714,8 @@ export interface ComputeInvocationRecord {
   modelName: string | null;
   modelVersion: string | null;
   modelBindingId: string | null;
+  servedModelArtifactDigest?: string | null;
+  servedDigestMismatch?: boolean;
   durationMs: number;
   result: unknown;
   error: string | null;
@@ -887,12 +1094,18 @@ export function mlModelLifecycleTablesDdl(s: string): string {
       binding_status text NOT NULL CHECK (binding_status IN ('active', 'superseded', 'rolled_back')) DEFAULT 'active',
       previous_binding_id uuid REFERENCES ${s}.ml_endpoint_model_bindings(id),
       bundle_digest text REFERENCES ${s}.candidate_bundles(bundle_digest),
+      apollo_delivery_id text,
+      reload_receipt jsonb,
       reason text,
       bound_by text NOT NULL,
       bound_at timestamptz NOT NULL DEFAULT now(),
       deactivated_by text,
       deactivated_at timestamptz
     );
+    ALTER TABLE ${s}.ml_endpoint_model_bindings
+      ADD COLUMN IF NOT EXISTS apollo_delivery_id text;
+    ALTER TABLE ${s}.ml_endpoint_model_bindings
+      ADD COLUMN IF NOT EXISTS reload_receipt jsonb;
     CREATE UNIQUE INDEX IF NOT EXISTS ml_endpoint_model_bindings_active_idx
       ON ${s}.ml_endpoint_model_bindings (owner, ontology, endpoint_id)
       WHERE binding_status = 'active';
@@ -924,11 +1137,17 @@ export function mlModelLifecycleTablesDdl(s: string): string {
       decision_id text,
       metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
       classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+      idempotency_key text,
       recorded_by text NOT NULL,
       recorded_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE ${s}.ml_prediction_outcomes
+      ADD COLUMN IF NOT EXISTS idempotency_key text;
     CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_invocation_idx
       ON ${s}.ml_prediction_outcomes (owner, ontology, invocation_id, observed_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS ml_prediction_outcomes_idempotency_idx
+      ON ${s}.ml_prediction_outcomes (owner, ontology, invocation_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_model_idx
       ON ${s}.ml_prediction_outcomes (owner, ontology, model_artifact_digest, observed_at DESC)
       WHERE model_artifact_digest IS NOT NULL;
@@ -950,6 +1169,10 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       kind text NOT NULL CHECK (kind IN ('ml_model', 'llm_model', 'optimizer', 'gpu_compute', 'vector_service')),
       execution_mode text NOT NULL CHECK (execution_mode IN ('sync', 'async_callback')),
       endpoint_url text NOT NULL,
+      reload_url text,
+      health_url text,
+      reload_timeout_ms integer,
+      require_verified_reload boolean NOT NULL DEFAULT false,
       secret_ref text,
       auth_header text NOT NULL DEFAULT 'Authorization',
       auth_prefix text NOT NULL DEFAULT 'Bearer ',
@@ -966,6 +1189,14 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (owner, ontology, name, version)
     );
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS reload_url text;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS health_url text;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS reload_timeout_ms integer;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS require_verified_reload boolean NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS compute_endpoints_lookup
       ON ${s}.compute_endpoints (owner, ontology, kind, status);
 
@@ -1086,6 +1317,7 @@ function mapEndpointRow(
             modelName: String(row.active_model_name),
             modelVersion: String(row.active_model_version),
             bundleDigest: row.active_bundle_digest ? String(row.active_bundle_digest) : null,
+            apolloDeliveryId: row.active_apollo_delivery_id ? String(row.active_apollo_delivery_id) : null,
             boundBy: String(row.active_bound_by),
             boundAt: new Date(String(row.active_bound_at)).toISOString(),
           }
@@ -1100,6 +1332,10 @@ function mapEndpointRow(
     kind: row.kind as ComputeEndpointKind,
     executionMode: row.execution_mode as ComputeExecutionMode,
     endpointUrl: String(row.endpoint_url),
+    reloadUrl: row.reload_url ? String(row.reload_url) : null,
+    healthUrl: row.health_url ? String(row.health_url) : null,
+    reloadTimeoutMs: row.reload_timeout_ms !== null && row.reload_timeout_ms !== undefined ? Number(row.reload_timeout_ms) : null,
+    requireVerifiedReload: Boolean(row.require_verified_reload),
     secretRef: row.secret_ref ? String(row.secret_ref) : null,
     authHeader: String(row.auth_header),
     authPrefix: String(row.auth_prefix),
@@ -1222,6 +1458,8 @@ function mapEndpointModelBindingRow(row: Record<string, unknown>): EndpointModel
     bindingStatus: row.binding_status as EndpointModelBindingStatus,
     previousBindingId: row.previous_binding_id ? String(row.previous_binding_id) : null,
     bundleDigest: row.bundle_digest ? String(row.bundle_digest) : null,
+    apolloDeliveryId: row.apollo_delivery_id ? String(row.apollo_delivery_id) : null,
+    reloadReceipt: row.reload_receipt ? (parseMaybeJson(row.reload_receipt, null) as EndpointReloadReceipt | null) : null,
     reason: row.reason ? String(row.reason) : null,
     boundBy: String(row.bound_by),
     boundAt: new Date(String(row.bound_at)).toISOString(),
@@ -1238,6 +1476,7 @@ function bindingToActiveSummary(binding: EndpointModelBindingRecord): ActiveEndp
     modelName: binding.modelName,
     modelVersion: binding.modelVersion,
     bundleDigest: binding.bundleDigest,
+    apolloDeliveryId: binding.apolloDeliveryId,
     boundBy: binding.boundBy,
     boundAt: binding.boundAt,
   };
@@ -1296,6 +1535,7 @@ function mapPredictionOutcomeRow(row: Record<string, unknown>): PredictionOutcom
     decisionId: row.decision_id ? String(row.decision_id) : null,
     metadata,
     classification,
+    idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : null,
     recordedBy: String(row.recorded_by),
     recordedAt: new Date(String(row.recorded_at)).toISOString(),
   };
@@ -1337,6 +1577,7 @@ CREATE TABLE IF NOT EXISTS ml_prediction_outcomes (
   decision_id TEXT,
   metadata_json TEXT NOT NULL DEFAULT '{}',
   classification_json TEXT NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}',
+  idempotency_key TEXT,
   recorded_by TEXT NOT NULL,
   recorded_at TEXT NOT NULL
 );
@@ -1388,6 +1629,14 @@ export class SqliteMlOutcomeStore {
     if (!this.initialized) {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
       this.db.exec(SQLITE_ML_OUTCOMES_SCHEMA_SQL);
+      try {
+        this.db.exec('ALTER TABLE ml_prediction_outcomes ADD COLUMN idempotency_key TEXT;');
+      } catch {
+        // Column already exists on fresh or upgraded SQLite files.
+      }
+      this.db.exec(
+        'CREATE UNIQUE INDEX IF NOT EXISTS ml_prediction_outcomes_idempotency_idx ON ml_prediction_outcomes (owner, ontology, invocation_id, idempotency_key) WHERE idempotency_key IS NOT NULL;',
+      );
       this.initialized = true;
     }
     return this.db;
@@ -1405,8 +1654,8 @@ export class SqliteMlOutcomeStore {
          model_artifact_digest, model_name, model_version, input_digest, output_digest,
          predicted_result_json, actual_value_json, outcome_label, error_metrics_json,
          observed_at, linked_object_type, linked_object_id, decision_id,
-         metadata_json, classification_json, recorded_by, recorded_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         metadata_json, classification_json, idempotency_key, recorded_by, recorded_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       record.id,
       record.owner,
@@ -1430,6 +1679,7 @@ export class SqliteMlOutcomeStore {
       record.decisionId,
       JSON.stringify(record.metadata ?? {}),
       JSON.stringify(record.classification ?? internalClassification),
+      record.idempotencyKey ?? null,
       record.recordedBy,
       record.recordedAt,
     );
@@ -1543,17 +1793,34 @@ class ComputeTransportError extends Error {
   }
 }
 
-async function pinnedHttpPostJson(
+interface PinnedHttpResponse {
+  statusCode: number;
+  body: Buffer;
+  headers: Record<string, string>;
+  requestSent: boolean;
+}
+
+function normalizeResponseHeaders(raw: http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined) continue;
+    out[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  return out;
+}
+
+async function pinnedHttpRequestJson(
+  method: 'GET' | 'POST',
   url: URL,
   headers: Record<string, string>,
-  bodyBytes: Buffer,
+  bodyBytes: Buffer | undefined,
   options: {
     timeoutMs: number;
     maxBytes: number;
     allowLocalHttp: boolean;
     dnsLookup: DataConnectionDnsLookup;
   },
-): Promise<{ statusCode: number; body: Buffer; requestSent: boolean }> {
+): Promise<PinnedHttpResponse> {
   const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
   const transport = url.protocol === 'https:' ? https : http;
   const customLookup: LookupFunction = (hostname, lookupOpts, cb) => {
@@ -1579,12 +1846,23 @@ async function pinnedHttpPostJson(
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     let requestSent = false;
-    const finish = (err?: unknown, result?: { statusCode: number; body: Buffer; requestSent: boolean }) => {
+    const finish = (err?: unknown, result?: PinnedHttpResponse) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err !== undefined) rejectPromise(err);
       else resolvePromise(result!);
+    };
+
+    const reqHeaders: Record<string, string> = {
+      ...headers,
+      accept: 'application/json',
+      ...(method === 'POST' && bodyBytes !== undefined
+        ? {
+            'content-type': 'application/json',
+            'content-length': String(bodyBytes.byteLength),
+          }
+        : {}),
     };
 
     const req = transport.request(
@@ -1593,13 +1871,8 @@ async function pinnedHttpPostJson(
         hostname: cleanHost,
         port: url.port ? Number(url.port) : undefined,
         path: `${url.pathname}${url.search}`,
-        method: 'POST',
-        headers: {
-          ...headers,
-          'content-type': 'application/json',
-          'content-length': String(bodyBytes.byteLength),
-          accept: 'application/json',
-        },
+        method,
+        headers: reqHeaders,
         agent: false,
         lookup: customLookup,
         ...(url.protocol === 'https:'
@@ -1618,6 +1891,7 @@ async function pinnedHttpPostJson(
           finish(new ComputeTransportError(`Compute endpoint returned redirect (${statusCode}); redirects are forbidden`, true, true));
           return;
         }
+        const normalizedHeaders = normalizeResponseHeaders(res.headers);
         const chunks: Buffer[] = [];
         let total = 0;
         res.on('data', (chunk: Buffer) => {
@@ -1645,7 +1919,12 @@ async function pinnedHttpPostJson(
             finish(new ComputeTransportError('Compute endpoint closed connection before completing response', true, false));
             return;
           }
-          finish(undefined, { statusCode, body: Buffer.concat(chunks), requestSent: true });
+          finish(undefined, {
+            statusCode,
+            body: Buffer.concat(chunks),
+            headers: normalizedHeaders,
+            requestSent: true,
+          });
         });
         res.on('error', err => {
           finish(new ComputeTransportError(err.message, true, false, { cause: err }));
@@ -1691,9 +1970,138 @@ async function pinnedHttpPostJson(
       const sent = requestSent || ((req.socket?.bytesWritten ?? 0) > 0);
       finish(new ComputeTransportError(err.message, sent, !sent, { cause: err }));
     });
-    req.write(bodyBytes);
+    if (method === 'POST' && bodyBytes !== undefined) {
+      req.write(bodyBytes);
+    }
     req.end();
   });
+}
+
+async function pinnedHttpPostJson(
+  url: URL,
+  headers: Record<string, string>,
+  bodyBytes: Buffer,
+  options: {
+    timeoutMs: number;
+    maxBytes: number;
+    allowLocalHttp: boolean;
+    dnsLookup: DataConnectionDnsLookup;
+  },
+): Promise<PinnedHttpResponse> {
+  return pinnedHttpRequestJson('POST', url, headers, bodyBytes, options);
+}
+
+async function pinnedHttpGetJson(
+  url: URL,
+  headers: Record<string, string>,
+  options: {
+    timeoutMs: number;
+    maxBytes: number;
+    allowLocalHttp: boolean;
+    dnsLookup: DataConnectionDnsLookup;
+  },
+): Promise<PinnedHttpResponse> {
+  return pinnedHttpRequestJson('GET', url, headers, undefined, options);
+}
+
+function extractReportedModelDigest(
+  body: Record<string, unknown> | null,
+  headers: Record<string, string>,
+): {
+  reportedDigest: string | null;
+  bodyDigest: string | null;
+  headerDigest: string | null;
+  conflict: boolean;
+} {
+  const candidateKeys = [
+    'activeArtifactDigest',
+    'active_artifact_digest',
+    'active_model_digest',
+    'activeModelDigest',
+    'loaded_model_digest',
+    'loadedModelDigest',
+    'active_candidate_digest',
+    'activeCandidateDigest',
+  ] as const;
+  let bodyDigest: string | null = null;
+  if (body) {
+    for (const key of candidateKeys) {
+      const raw = body[key];
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        bodyDigest = raw.trim().toLowerCase();
+        break;
+      }
+    }
+  }
+  const rawHeader = headers['x-mdn-active-model-digest'];
+  const headerDigest = typeof rawHeader === 'string' && rawHeader.trim().length > 0
+    ? rawHeader.trim().toLowerCase()
+    : null;
+  const conflict = Boolean(bodyDigest && headerDigest && bodyDigest !== headerDigest);
+  return {
+    reportedDigest: conflict ? null : (bodyDigest ?? headerDigest),
+    bodyDigest,
+    headerDigest,
+    conflict,
+  };
+}
+
+function isHealthBodyHealthy(body: Record<string, unknown> | null): boolean {
+  if (!body) return true;
+  if (typeof body.healthy === 'boolean') return body.healthy;
+  if (typeof body.status === 'string') {
+    const norm = body.status.trim().toLowerCase();
+    return ['ok', 'healthy', 'ready', 'up', 'serving', 'pass', 'passed'].includes(norm);
+  }
+  if (typeof body.ok === 'boolean') return body.ok;
+  if (body.error !== undefined && body.error !== null && body.error !== false && body.error !== '') {
+    return false;
+  }
+  return true;
+}
+
+const keysetCursorSchema = z.strictObject({
+  ts: z.iso.datetime({ offset: true }),
+  id: z.uuid(),
+});
+
+function encodeKeysetCursor(ts: string, id: string): string {
+  return Buffer.from(JSON.stringify({ ts, id }), 'utf8').toString('base64url');
+}
+
+function decodeKeysetCursor(cursor: string, label: string): { ts: string; id: string } {
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    return keysetCursorSchema.parse(parsed);
+  } catch {
+    throw new InvalidInput(`Invalid ${label} pagination cursor`);
+  }
+}
+
+function computeNumericStats(values: readonly number[]): NumericMetricAggregate {
+  if (values.length === 0) {
+    return { count: 0, mean: null, min: null, max: null, p50: null, p95: null };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const count = sorted.length;
+  let sum = 0;
+  for (const v of sorted) sum += v;
+  const percentile = (p: number): number => {
+    if (count === 1) return sorted[0]!;
+    const idx = (p / 100) * (count - 1);
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    const weight = idx - lo;
+    return sorted[lo]! * (1 - weight) + sorted[hi]! * weight;
+  };
+  return {
+    count,
+    mean: sum / count,
+    min: sorted[0]!,
+    max: sorted[count - 1]!,
+    p50: percentile(50),
+    p95: percentile(95),
+  };
 }
 
 export class ComputeRegistry {
@@ -1726,6 +2134,7 @@ export class ComputeRegistry {
               b.model_name AS active_model_name,
               b.model_version AS active_model_version,
               b.bundle_digest AS active_bundle_digest,
+              b.apollo_delivery_id AS active_apollo_delivery_id,
               b.bound_by AS active_bound_by,
               b.bound_at AS active_bound_at
             FROM ${this.db.schema}.compute_endpoints e
@@ -1734,6 +2143,228 @@ export class ComputeRegistry {
              AND b.owner = e.owner
              AND b.ontology = e.ontology
              AND b.binding_status = 'active'`;
+  }
+
+  private async resolveEndpointAuthHeaders(
+    ep: { name: string; secretRef: string | null; authHeader: string; authPrefix: string },
+    baseHeaders: Record<string, string> = {},
+  ): Promise<Record<string, string>> {
+    const headers: Record<string, string> = { ...baseHeaders };
+    if (ep.secretRef) {
+      if (!this.secrets) {
+        throw new Conflict(`Compute endpoint "${ep.name}" requires secretRef "${ep.secretRef}" but no secret resolver is configured`);
+      }
+      const secretVal = await this.secrets.get(ep.secretRef);
+      if (!secretVal) {
+        throw new Conflict(`Secret "${ep.secretRef}" for compute endpoint "${ep.name}" could not be resolved`);
+      }
+      headers[ep.authHeader] = `${ep.authPrefix}${secretVal}`;
+    }
+    return headers;
+  }
+
+  /**
+   * Executes outbound two-phase weight reload (`POST reloadUrl`) and optional health/active-digest
+   * readback (`GET healthUrl`) completely OUTSIDE any database transaction so zero DB locks are
+   * held across network I/O. Fails closed (`Conflict`) on any transport error, timeout, non-2xx,
+   * unhealthy status, or active-digest mismatch.
+   */
+  private async executeTwoPhaseReload(
+    model: PublishedOntology,
+    endpoint: {
+      id: string;
+      rid: string;
+      name: string;
+      version: string;
+      reloadUrl: string | null;
+      healthUrl: string | null;
+      reloadTimeoutMs: number | null;
+      timeoutMs: number;
+      maxResponseBytes: number;
+      secretRef: string | null;
+      authHeader: string;
+      authPrefix: string;
+    },
+    artifact: ModelArtifactRecord,
+    options: {
+      transition: 'bind' | 'promote' | 'rollback';
+      bundleDigest: string | null;
+      apolloDeliveryId: string | null;
+      reloadIdempotencyKey?: string;
+    },
+  ): Promise<EndpointReloadReceipt> {
+    if (!endpoint.reloadUrl) {
+      throw new Conflict(
+        `Verified model reload is required for compute endpoint "${endpoint.name}@${endpoint.version}" but reloadUrl is not configured`,
+      );
+    }
+    const parsedReloadUrl = validateHttpJsonUrlBase(endpoint.reloadUrl, this.allowLocalHttp);
+    const parsedHealthUrl = endpoint.healthUrl
+      ? validateHttpJsonUrlBase(endpoint.healthUrl, this.allowLocalHttp)
+      : null;
+    const timeoutMs = endpoint.reloadTimeoutMs ?? endpoint.timeoutMs;
+    const reloadIdempotencyKey = options.reloadIdempotencyKey ?? randomUUID();
+
+    const reloadHeaders = await this.resolveEndpointAuthHeaders(endpoint, {
+      'x-mdn-ontology': model.document.id,
+      'x-mdn-compute-endpoint-rid': endpoint.rid,
+      'x-mdn-model-artifact-digest': artifact.artifactDigest,
+      'x-idempotency-key': reloadIdempotencyKey,
+    });
+    const reloadPayload = {
+      endpointRid: endpoint.rid,
+      endpointId: endpoint.id,
+      endpointName: endpoint.name,
+      endpointVersion: endpoint.version,
+      modelArtifactRid: artifact.rid,
+      artifactDigest: artifact.artifactDigest,
+      modelName: artifact.modelName,
+      modelVersion: artifact.modelVersion,
+      artifactUri: artifact.artifactUri,
+      bundleDigest: options.bundleDigest,
+      apolloDeliveryId: options.apolloDeliveryId,
+      transition: options.transition,
+      idempotencyKey: reloadIdempotencyKey,
+    };
+    const reloadBodyBytes = Buffer.from(JSON.stringify(reloadPayload), 'utf8');
+
+    const reloadStart = Date.now();
+    let reloadResp: PinnedHttpResponse;
+    try {
+      reloadResp = await pinnedHttpPostJson(parsedReloadUrl, reloadHeaders, reloadBodyBytes, {
+        timeoutMs,
+        maxBytes: endpoint.maxResponseBytes,
+        allowLocalHttp: this.allowLocalHttp,
+        dnsLookup: this.dnsLookup,
+      });
+    } catch (err) {
+      if (err instanceof InvalidInput) throw err;
+      if (err instanceof ComputeTransportError && err.cause instanceof InvalidInput) throw err.cause;
+      throw new Conflict(
+        `Model reload request for compute endpoint "${endpoint.name}@${endpoint.version}" failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const reloadDurationMs = Math.max(0, Date.now() - reloadStart);
+    if (reloadResp.statusCode < 200 || reloadResp.statusCode >= 300) {
+      throw new Conflict(
+        `Model reload request for compute endpoint "${endpoint.name}@${endpoint.version}" failed with HTTP ${reloadResp.statusCode}`,
+      );
+    }
+
+    let reloadJson: Record<string, unknown> | null = null;
+    const reloadText = reloadResp.body.toString('utf8').trim();
+    if (reloadText.length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(reloadText);
+      } catch (parseErr) {
+        throw new Conflict(
+          `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+        );
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        reloadJson = parsed as Record<string, unknown>;
+      }
+    }
+    const reloadDigestInfo = extractReportedModelDigest(reloadJson, reloadResp.headers);
+    if (reloadDigestInfo.conflict) {
+      throw new Conflict(
+        `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" reported conflicting body and header digests`,
+      );
+    }
+    if (reloadDigestInfo.reportedDigest && reloadDigestInfo.reportedDigest !== artifact.artifactDigest) {
+      throw new Conflict(
+        `Model reload response for compute endpoint "${endpoint.name}@${endpoint.version}" active digest mismatch: expected ${artifact.artifactDigest.slice(0, 12)}, got ${reloadDigestInfo.reportedDigest.slice(0, 12)}`,
+      );
+    }
+
+    let healthChecked = false;
+    let healthStatusCode: number | null = null;
+    let healthDurationMs: number | null = null;
+    let healthReportedDigest: string | null = null;
+
+    if (parsedHealthUrl) {
+      const healthHeaders = await this.resolveEndpointAuthHeaders(endpoint, {
+        'x-mdn-ontology': model.document.id,
+        'x-mdn-compute-endpoint-rid': endpoint.rid,
+      });
+      const healthStart = Date.now();
+      let healthResp: PinnedHttpResponse;
+      try {
+        healthResp = await pinnedHttpGetJson(parsedHealthUrl, healthHeaders, {
+          timeoutMs,
+          maxBytes: endpoint.maxResponseBytes,
+          allowLocalHttp: this.allowLocalHttp,
+          dnsLookup: this.dnsLookup,
+        });
+      } catch (err) {
+        if (err instanceof InvalidInput) throw err;
+        if (err instanceof ComputeTransportError && err.cause instanceof InvalidInput) throw err.cause;
+        throw new Conflict(
+          `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      healthChecked = true;
+      healthStatusCode = healthResp.statusCode;
+      healthDurationMs = Math.max(0, Date.now() - healthStart);
+      if (healthResp.statusCode < 200 || healthResp.statusCode >= 300) {
+        throw new Conflict(
+          `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" failed with HTTP ${healthResp.statusCode}`,
+        );
+      }
+      let healthJson: Record<string, unknown> | null = null;
+      const healthText = healthResp.body.toString('utf8').trim();
+      if (healthText.length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(healthText);
+        } catch (parseErr) {
+          throw new Conflict(
+            `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+          );
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          healthJson = parsed as Record<string, unknown>;
+        }
+      }
+      if (!isHealthBodyHealthy(healthJson)) {
+        throw new Conflict(
+          `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" reported unhealthy status`,
+        );
+      }
+      const healthDigestInfo = extractReportedModelDigest(healthJson, healthResp.headers);
+      if (healthDigestInfo.conflict) {
+        throw new Conflict(
+          `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" reported conflicting body and header digests`,
+        );
+      }
+      if (!healthDigestInfo.reportedDigest) {
+        throw new Conflict(
+          `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" did not report active model digest`,
+        );
+      }
+      if (healthDigestInfo.reportedDigest !== artifact.artifactDigest) {
+        throw new Conflict(
+          `Post-reload health verification for compute endpoint "${endpoint.name}@${endpoint.version}" active digest mismatch: expected ${artifact.artifactDigest.slice(0, 12)}, got ${healthDigestInfo.reportedDigest.slice(0, 12)}`,
+        );
+      }
+      healthReportedDigest = healthDigestInfo.reportedDigest;
+    }
+
+    return {
+      reloadUrl: endpoint.reloadUrl,
+      reloadStatusCode: reloadResp.statusCode,
+      reloadDurationMs,
+      reloadIdempotencyKey,
+      reloadReportedDigest: reloadDigestInfo.reportedDigest,
+      healthUrl: endpoint.healthUrl,
+      healthChecked,
+      healthStatusCode,
+      healthDurationMs,
+      healthReportedDigest,
+      verifiedDigest: artifact.artifactDigest,
+      verifiedAt: new Date().toISOString(),
+    };
   }
 
   private async resolveModelArtifactInTx(
@@ -1802,27 +2433,6 @@ export class ComputeRegistry {
     return artifact;
   }
 
-  private async verifyBundleForBindingInTx(
-    scopeOwner: string,
-    ontologyId: string,
-    bundleDigest: string,
-    tx: Sql,
-  ): Promise<void> {
-    const normalized = bundleDigest.toLowerCase();
-    const { rows: [bRow] } = await this.db.query<{ bundle_digest: string; state: string }>(
-      `SELECT bundle_digest, state FROM ${this.db.schema}.candidate_bundles
-       WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
-      [normalized, scopeOwner, ontologyId],
-      tx,
-    );
-    if (!bRow) {
-      throw new NotFound(`Candidate bundle (${normalized}) not found`);
-    }
-    if (bRow.state === 'superseded') {
-      throw new Conflict(`Cannot bind endpoint model to superseded candidate bundle (${normalized.slice(0, 12)})`);
-    }
-  }
-
   private async bindEndpointModelInTx(
     access: Access,
     model: PublishedOntology,
@@ -1831,7 +2441,12 @@ export class ComputeRegistry {
     options: {
       transition: 'bind' | 'promote' | 'rollback';
       bundleDigest?: string | null;
+      apolloDeliveryId?: string | null;
+      reloadReceipt?: EndpointReloadReceipt | null;
       reason?: string | null;
+      expectedActiveBindingId?: string | null;
+      enforceCas?: boolean;
+      validateExplicitBundleOnRollback?: boolean;
     },
     tx: Sql,
   ): Promise<EndpointModelBindingTransitionResult> {
@@ -1840,8 +2455,23 @@ export class ComputeRegistry {
     access.requireDataClassification(artifact.classification);
 
     const normalizedBundleDigest = options.bundleDigest ? options.bundleDigest.toLowerCase() : null;
-    if (normalizedBundleDigest) {
-      await this.verifyBundleForBindingInTx(scopeOwner, model.document.id, normalizedBundleDigest, tx);
+    const normalizedApolloDeliveryId = options.apolloDeliveryId ?? null;
+
+    if (options.transition === 'rollback') {
+      if (options.validateExplicitBundleOnRollback && normalizedBundleDigest) {
+        await requireModelBundleEvaluation(this.db, tx, access, model, {
+          bundleDigest: normalizedBundleDigest,
+          artifact,
+          endpoint: endpointRow,
+          allowUnapprovedRollback: true,
+        });
+      }
+    } else {
+      await requireModelBundleEvaluation(this.db, tx, access, model, {
+        bundleDigest: normalizedBundleDigest,
+        artifact,
+        endpoint: endpointRow,
+      });
     }
 
     const activeRow = (await this.db.query<Record<string, unknown>>(
@@ -1852,6 +2482,16 @@ export class ComputeRegistry {
       tx,
     )).rows[0];
     const currentActive = activeRow ? mapEndpointModelBindingRow(activeRow) : null;
+
+    if (options.enforceCas) {
+      const currentActiveId = currentActive?.id ?? null;
+      const expectedActiveId = options.expectedActiveBindingId ?? null;
+      if (currentActiveId !== expectedActiveId) {
+        throw new Conflict(
+          `Concurrent endpoint model binding transition detected during reload (expected active binding ${expectedActiveId ?? 'none'}, found ${currentActiveId ?? 'none'})`,
+        );
+      }
+    }
 
     if (options.transition === 'rollback') {
       if (!currentActive) {
@@ -1884,6 +2524,7 @@ export class ComputeRegistry {
       && currentActive.modelArtifactId === artifact.id
       && currentActive.artifactDigest === artifact.artifactDigest
       && currentActive.bundleDigest === normalizedBundleDigest
+      && currentActive.apolloDeliveryId === normalizedApolloDeliveryId
     ) {
       return { binding: currentActive, previousBinding: null, unchanged: true };
     }
@@ -1912,8 +2553,8 @@ export class ComputeRegistry {
       `INSERT INTO ${this.db.schema}.ml_endpoint_model_bindings
         (id, owner, ontology, endpoint_id, endpoint_name, endpoint_version,
          model_artifact_id, artifact_digest, model_name, model_version,
-         binding_status, previous_binding_id, bundle_digest, reason, bound_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14)
+         binding_status, previous_binding_id, bundle_digest, apollo_delivery_id, reload_receipt, reason, bound_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14,$15,$16)
        RETURNING *`,
       [
         newBindingId,
@@ -1928,6 +2569,8 @@ export class ComputeRegistry {
         artifact.modelVersion,
         previousBinding?.id ?? null,
         normalizedBundleDigest,
+        normalizedApolloDeliveryId,
+        options.reloadReceipt ? JSON.stringify(options.reloadReceipt) : null,
         options.reason ?? null,
         access.actorOwner,
       ],
@@ -1959,6 +2602,9 @@ export class ComputeRegistry {
     if (input.bundleDigest && !hasModelBindTarget) {
       throw new InvalidInput('bundleDigest on registerComputeEndpoint requires modelArtifactDigest or (modelName, modelVersion)');
     }
+    if (input.apolloDeliveryId && !hasModelBindTarget) {
+      throw new InvalidInput('apolloDeliveryId on registerComputeEndpoint requires modelArtifactDigest or (modelName, modelVersion)');
+    }
 
     if (FORBIDDEN_HEADERS.has(input.authHeader.toLowerCase())) {
       throw new InvalidInput(`Header "${input.authHeader}" cannot be configured as authHeader`);
@@ -1970,6 +2616,18 @@ export class ComputeRegistry {
     const parsedUrl = validateHttpJsonUrlBase(input.endpointUrl, this.allowLocalHttp);
     if (!this.allowLocalHttp) {
       await resolveValidatedAddresses(parsedUrl.hostname, this.allowLocalHttp, this.dnsLookup);
+    }
+    if (input.reloadUrl) {
+      const parsedReloadUrl = validateHttpJsonUrlBase(input.reloadUrl, this.allowLocalHttp);
+      if (!this.allowLocalHttp) {
+        await resolveValidatedAddresses(parsedReloadUrl.hostname, this.allowLocalHttp, this.dnsLookup);
+      }
+    }
+    if (input.healthUrl) {
+      const parsedHealthUrl = validateHttpJsonUrlBase(input.healthUrl, this.allowLocalHttp);
+      if (!this.allowLocalHttp) {
+        await resolveValidatedAddresses(parsedHealthUrl.hostname, this.allowLocalHttp, this.dnsLookup);
+      }
     }
 
     const appliedFunctionNames = await listAppliedFunctionNames(this.db, model.document.id, client);
@@ -1991,6 +2649,10 @@ export class ComputeRegistry {
       kind: input.kind,
       executionMode: input.executionMode,
       endpointUrl: input.endpointUrl,
+      ...(input.reloadUrl !== undefined ? { reloadUrl: input.reloadUrl } : {}),
+      ...(input.healthUrl !== undefined ? { healthUrl: input.healthUrl } : {}),
+      ...(input.reloadTimeoutMs !== undefined ? { reloadTimeoutMs: input.reloadTimeoutMs } : {}),
+      ...(input.requireVerifiedReload ? { requireVerifiedReload: true } : {}),
       secretRef: input.secretRef ?? null,
       authHeader: input.authHeader,
       authPrefix: input.authPrefix,
@@ -2002,7 +2664,113 @@ export class ComputeRegistry {
       boundFunctions,
     });
 
-    const id = randomUUID();
+    const newId = randomUUID();
+    const needsReload = hasModelBindTarget && (Boolean(input.reloadUrl) || Boolean(input.verifyReload) || input.requireVerifiedReload);
+    let reloadReceipt: EndpointReloadReceipt | null = null;
+    let preflightExpectedBindingId: string | null = null;
+    let enforceCas = false;
+
+    if (needsReload) {
+      if (client) {
+        throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
+      }
+      if (!input.reloadUrl) {
+        throw new Conflict(
+          `Verified model reload is required for compute endpoint "${input.name}@${input.version}" but reloadUrl is not configured`,
+        );
+      }
+      const preflight = await this.db.withOwner(access.actorOwner, () =>
+        this.db.transaction(async tx => {
+          const existing = (await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.compute_endpoints
+             WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4`,
+            [scopeOwner, model.document.id, input.name, input.version],
+            tx,
+          )).rows[0];
+          let activeBinding: EndpointModelBindingRecord | null = null;
+          if (existing) {
+            access.requireDataClassification(existing.classification as Classification);
+            const activeRow = (await this.db.query<Record<string, unknown>>(
+              `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+               WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+               LIMIT 1`,
+              [scopeOwner, model.document.id, String(existing.id)],
+              tx,
+            )).rows[0];
+            if (activeRow) {
+              activeBinding = mapEndpointModelBindingRow(activeRow);
+              if (String(existing.config_digest) !== configDigest) {
+                throw new Conflict(
+                  `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding (${activeBinding.modelName}@${activeBinding.modelVersion}, digest ${activeBinding.artifactDigest.slice(0, 12)}) and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`,
+                );
+              }
+            }
+          }
+          const targetArtifact = await this.resolveModelArtifactInTx(
+            access,
+            model,
+            {
+              artifactDigest: input.modelArtifactDigest,
+              modelName: input.modelName,
+              modelVersion: input.modelVersion,
+            },
+            tx,
+          );
+          const resolvedEndpointId = existing ? String(existing.id) : newId;
+          await requireModelBundleEvaluation(this.db, tx, access, model, {
+            bundleDigest: input.bundleDigest ?? null,
+            artifact: targetArtifact,
+            endpoint: { id: resolvedEndpointId, name: input.name, version: input.version },
+          });
+          const normalizedBundle = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
+          const normalizedApollo = input.apolloDeliveryId ?? null;
+          const isUnchanged = Boolean(
+            activeBinding
+            && activeBinding.modelArtifactId === targetArtifact.id
+            && activeBinding.artifactDigest === targetArtifact.artifactDigest
+            && activeBinding.bundleDigest === normalizedBundle
+            && activeBinding.apolloDeliveryId === normalizedApollo
+            && !input.verifyReload,
+          );
+          return {
+            resolvedEndpointId,
+            activeBinding,
+            targetArtifact,
+            isUnchanged,
+            transition: (activeBinding ? 'promote' : 'bind') as 'bind' | 'promote',
+          };
+        }),
+      );
+      if (!preflight.isUnchanged) {
+        preflightExpectedBindingId = preflight.activeBinding?.id ?? null;
+        enforceCas = true;
+        reloadReceipt = await this.executeTwoPhaseReload(
+          model,
+          {
+            id: preflight.resolvedEndpointId,
+            rid: foundryComputeEndpointRid(preflight.resolvedEndpointId),
+            name: input.name,
+            version: input.version,
+            reloadUrl: input.reloadUrl ?? null,
+            healthUrl: input.healthUrl ?? null,
+            reloadTimeoutMs: input.reloadTimeoutMs ?? null,
+            timeoutMs: input.timeoutMs,
+            maxResponseBytes: input.maxResponseBytes,
+            secretRef: input.secretRef ?? null,
+            authHeader: input.authHeader,
+            authPrefix: input.authPrefix,
+          },
+          preflight.targetArtifact,
+          {
+            transition: preflight.transition,
+            bundleDigest: input.bundleDigest ? input.bundleDigest.toLowerCase() : null,
+            apolloDeliveryId: input.apolloDeliveryId ?? null,
+            reloadIdempotencyKey: input.reloadIdempotencyKey,
+          },
+        );
+      }
+    }
+
     const runUpsert = async (tx: Sql) => {
       const existing = (await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${this.db.schema}.compute_endpoints
@@ -2051,6 +2819,10 @@ export class ComputeRegistry {
               {
                 transition: 'promote',
                 bundleDigest: input.bundleDigest ?? null,
+                apolloDeliveryId: input.apolloDeliveryId ?? null,
+                reloadReceipt,
+                expectedActiveBindingId: preflightExpectedBindingId,
+                enforceCas,
               },
               tx,
             );
@@ -2062,14 +2834,19 @@ export class ComputeRegistry {
 
       const { rows: [row] } = await this.db.query(
         `INSERT INTO ${this.db.schema}.compute_endpoints
-          (id, owner, ontology, name, version, kind, execution_mode, endpoint_url, secret_ref,
-           auth_header, auth_prefix, timeout_ms, max_response_bytes, classification,
+          (id, owner, ontology, name, version, kind, execution_mode, endpoint_url,
+           reload_url, health_url, reload_timeout_ms, require_verified_reload,
+           secret_ref, auth_header, auth_prefix, timeout_ms, max_response_bytes, classification,
            input_schema, output_schema, bound_functions, config_digest, status, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'active',$19)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'active',$23)
          ON CONFLICT (owner, ontology, name, version) DO UPDATE SET
            kind=excluded.kind,
            execution_mode=excluded.execution_mode,
            endpoint_url=excluded.endpoint_url,
+           reload_url=excluded.reload_url,
+           health_url=excluded.health_url,
+           reload_timeout_ms=excluded.reload_timeout_ms,
+           require_verified_reload=excluded.require_verified_reload,
            secret_ref=excluded.secret_ref,
            auth_header=excluded.auth_header,
            auth_prefix=excluded.auth_prefix,
@@ -2083,7 +2860,7 @@ export class ComputeRegistry {
            updated_at=now()
          RETURNING *`,
         [
-          id,
+          newId,
           scopeOwner,
           model.document.id,
           input.name,
@@ -2091,6 +2868,10 @@ export class ComputeRegistry {
           input.kind,
           input.executionMode,
           input.endpointUrl,
+          input.reloadUrl ?? null,
+          input.healthUrl ?? null,
+          input.reloadTimeoutMs ?? null,
+          input.requireVerifiedReload,
           input.secretRef ?? null,
           input.authHeader,
           input.authPrefix,
@@ -2129,6 +2910,10 @@ export class ComputeRegistry {
           {
             transition: 'bind',
             bundleDigest: input.bundleDigest ?? null,
+            apolloDeliveryId: input.apolloDeliveryId ?? null,
+            reloadReceipt,
+            expectedActiveBindingId: preflightExpectedBindingId,
+            enforceCas,
           },
           tx,
         );
@@ -2137,6 +2922,142 @@ export class ComputeRegistry {
       return mapEndpointRow(row!, null);
     };
     return this.db.withOwner(access.actorOwner, () => (client ? runUpsert(client) : this.db.transaction(runUpsert)));
+  }
+
+  async probeEndpoint(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ComputeEndpointProbeResult> {
+    const input = probeComputeEndpointSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const endpoint = await this.resolveEndpoint(
+      access,
+      model,
+      {
+        endpointId: input.endpointId,
+        name: input.endpointName ?? input.name,
+        version: input.endpointVersion ?? input.version,
+      },
+      client,
+    );
+    if (!endpoint.healthUrl) {
+      throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no healthUrl configured`);
+    }
+    const parsedHealthUrl = validateHttpJsonUrlBase(endpoint.healthUrl, this.allowLocalHttp);
+    const headers = await this.resolveEndpointAuthHeaders(endpoint, {
+      'x-mdn-ontology': model.document.id,
+      'x-mdn-compute-endpoint-rid': endpoint.rid,
+    });
+    const timeoutMs = input.timeoutMs ?? endpoint.reloadTimeoutMs ?? endpoint.timeoutMs;
+    const expectedArtifactDigest = endpoint.activeModelBinding?.artifactDigest ?? null;
+    const activeBindingId = endpoint.activeModelBinding?.bindingId ?? null;
+
+    const startedAt = Date.now();
+    let resp: PinnedHttpResponse;
+    try {
+      resp = await pinnedHttpGetJson(parsedHealthUrl, headers, {
+        timeoutMs,
+        maxBytes: endpoint.maxResponseBytes,
+        allowLocalHttp: this.allowLocalHttp,
+        dnsLookup: this.dnsLookup,
+      });
+    } catch (err) {
+      if (err instanceof InvalidInput) throw err;
+      if (err instanceof ComputeTransportError && err.cause instanceof InvalidInput) throw err.cause;
+      return {
+        endpointId: endpoint.id,
+        endpointRid: endpoint.rid,
+        endpointName: endpoint.name,
+        endpointVersion: endpoint.version,
+        healthUrl: endpoint.healthUrl,
+        reachable: false,
+        healthy: false,
+        statusCode: null,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        probedAt: new Date().toISOString(),
+        expectedArtifactDigest,
+        reportedArtifactDigest: null,
+        headerArtifactDigest: null,
+        bodyArtifactDigest: null,
+        digestParity: expectedArtifactDigest ? 'unreported' : 'unbound',
+        digestMatched: expectedArtifactDigest ? false : null,
+        activeBindingId,
+        responseBody: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const text = resp.body.toString('utf8').trim();
+    let responseBody: Record<string, unknown> | null = null;
+    let error: string | null = null;
+    if (text.length > 0) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          responseBody = parsed as Record<string, unknown>;
+        }
+      } catch (parseErr) {
+        error = `Health endpoint returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
+      }
+    }
+
+    const statusOk = resp.statusCode >= 200 && resp.statusCode < 300;
+    if (!statusOk && !error) {
+      error = `Health endpoint responded with HTTP ${resp.statusCode}`;
+    }
+    const bodyHealthy = error === null && isHealthBodyHealthy(responseBody);
+    const healthy = statusOk && bodyHealthy;
+    const digestInfo = extractReportedModelDigest(responseBody, resp.headers);
+    if (digestInfo.conflict && !error) {
+      error = 'Health endpoint reported conflicting active model digests in body and x-mdn-active-model-digest header';
+    }
+
+    let digestParity: ComputeEndpointProbeResult['digestParity'];
+    let digestMatched: boolean | null;
+    if (!expectedArtifactDigest) {
+      digestParity = 'unbound';
+      digestMatched = null;
+    } else if (digestInfo.conflict) {
+      digestParity = 'mismatch';
+      digestMatched = false;
+    } else if (!digestInfo.reportedDigest) {
+      digestParity = 'unreported';
+      digestMatched = false;
+    } else if (digestInfo.reportedDigest === expectedArtifactDigest) {
+      digestParity = 'matched';
+      digestMatched = true;
+    } else {
+      digestParity = 'mismatch';
+      digestMatched = false;
+    }
+
+    return {
+      endpointId: endpoint.id,
+      endpointRid: endpoint.rid,
+      endpointName: endpoint.name,
+      endpointVersion: endpoint.version,
+      healthUrl: endpoint.healthUrl,
+      reachable: true,
+      healthy,
+      statusCode: resp.statusCode,
+      durationMs,
+      probedAt: new Date().toISOString(),
+      expectedArtifactDigest,
+      reportedArtifactDigest: digestInfo.reportedDigest,
+      headerArtifactDigest: digestInfo.headerDigest,
+      bodyArtifactDigest: digestInfo.bodyDigest,
+      digestParity,
+      digestMatched,
+      activeBindingId,
+      responseBody,
+      error,
+    };
   }
 
   async list(
@@ -2544,6 +3465,9 @@ export class ComputeRegistry {
     let outputDigest: string | null = null;
     let errorMessage: string | null = null;
     let outputSchemaError: InvalidInput | undefined;
+    let servedModelArtifactDigest: string | null = null;
+    let servedDigestMismatch = false;
+    let servedDigestMismatchError: Conflict | undefined;
 
     try {
       const resp = await pinnedHttpPostJson(parsedUrl, headers, requestBody, {
@@ -2552,9 +3476,23 @@ export class ComputeRegistry {
         allowLocalHttp: this.allowLocalHttp,
         dnsLookup: this.dnsLookup,
       });
+      const rawServedHeader = resp.headers['x-mdn-served-model-digest'];
+      servedModelArtifactDigest = typeof rawServedHeader === 'string' && rawServedHeader.trim().length > 0
+        ? rawServedHeader.trim().toLowerCase()
+        : null;
+      if (servedModelArtifactDigest && intentOutcome.boundModel) {
+        servedDigestMismatch = servedModelArtifactDigest !== intentOutcome.boundModel.artifactDigest;
+      }
+
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         status = 'failed';
         errorMessage = `Compute endpoint responded with HTTP ${resp.statusCode}`;
+      } else if (servedDigestMismatch && ep.requireVerifiedReload) {
+        status = 'failed';
+        servedDigestMismatchError = new Conflict(
+          `Compute endpoint "${ep.name}@${ep.version}" served model artifact digest mismatch: expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)}, server reported ${servedModelArtifactDigest!.slice(0, 12)}`,
+        );
+        errorMessage = servedDigestMismatchError.message;
       } else {
         const text = resp.body.toString('utf8');
         let jsonValue: unknown;
@@ -2639,6 +3577,7 @@ export class ComputeRegistry {
       const currentStatus = String(locked.status) as ComputeInvocationStatus;
       if (currentStatus !== 'pending' || (locked.reconciled_at !== null && locked.reconciled_at !== undefined)) {
         outputSchemaError = undefined;
+        servedDigestMismatchError = undefined;
         const { rows: [backfilled] } = await this.db.query<Record<string, unknown>>(
           `UPDATE ${this.db.schema}.compute_invocations
            SET external_job_id = COALESCE(external_job_id, $4),
@@ -2682,6 +3621,10 @@ export class ComputeRegistry {
     const settledRecord = await this.db.withOwner(access.actorOwner, () =>
       client ? settleInvocation(client) : this.db.transaction(settleInvocation),
     );
+    const enrichedRecord: ComputeInvocationRecord = servedModelArtifactDigest !== null
+      ? { ...settledRecord, servedModelArtifactDigest, servedDigestMismatch }
+      : settledRecord;
+
     if (audit?.metrics) {
       const cbKey = `compute:${ep.name}`;
       const prev = audit.metrics.callbacks[cbKey] ?? { count: 0, durationMs: 0 };
@@ -2690,7 +3633,7 @@ export class ComputeRegistry {
         durationMs: prev.durationMs + settledRecord.durationMs,
       };
     }
-    if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId) {
+    if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId || servedDigestMismatch) {
       const scenarioId = audit?.scenarioId ?? model.scenario;
       const taskId = audit?.taskId;
       const requestId = !taskId && !scenarioId ? (audit?.requestId ?? `compute:${settledRecord.id}`) : undefined;
@@ -2714,6 +3657,8 @@ export class ComputeRegistry {
           ...(settledRecord.modelArtifactDigest ? { modelArtifactDigest: settledRecord.modelArtifactDigest } : {}),
           ...(settledRecord.modelName ? { modelName: settledRecord.modelName } : {}),
           ...(settledRecord.modelVersion ? { modelVersion: settledRecord.modelVersion } : {}),
+          ...(servedModelArtifactDigest ? { servedModelArtifactDigest: servedModelArtifactDigest.slice(0, 128) } : {}),
+          ...(servedModelArtifactDigest ? { servedDigestMismatch } : {}),
           status: settledRecord.status,
           inputDigest: settledRecord.inputDigest,
           ...(settledRecord.outputDigest ? { outputDigest: settledRecord.outputDigest } : {}),
@@ -2723,10 +3668,13 @@ export class ComputeRegistry {
         access.dataRequirements(),
       );
     }
+    if (servedDigestMismatchError) {
+      throw servedDigestMismatchError;
+    }
     if (outputSchemaError) {
       throw outputSchemaError;
     }
-    return settledRecord;
+    return enrichedRecord;
   }
 
   async getInvocation(
@@ -2756,6 +3704,118 @@ export class ComputeRegistry {
       return { ...record, outcomes };
     }
     return record;
+  }
+
+  async listComputeInvocationsPage(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<ComputeInvocationsPage> {
+    const input = listComputeInvocationsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    let cursorState = input.cursor ? decodeKeysetCursor(input.cursor, 'compute invocations') : null;
+    const batchSize = Math.min(250, Math.max(input.limit + 1, 50));
+    const maxBatches = 10;
+    const authorized: { record: ComputeInvocationRecord; cursorTs: string }[] = [];
+    let exhausted = false;
+
+    for (let batch = 0; batch < maxBatches && authorized.length <= input.limit; batch++) {
+      const params: unknown[] = [scopeOwner, model.document.id];
+      const needsEndpointJoin = Boolean(input.endpointName || input.endpointVersion);
+      let sql = needsEndpointJoin
+        ? `SELECT ci.*, to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+           FROM ${this.db.schema}.compute_invocations ci
+           JOIN ${this.db.schema}.compute_endpoints ce
+             ON ce.id = ci.endpoint_id AND ce.owner = ci.owner AND ce.ontology = ci.ontology
+           WHERE ci.owner=$1 AND ci.ontology=$2`
+        : `SELECT ci.*, to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+           FROM ${this.db.schema}.compute_invocations ci
+           WHERE ci.owner=$1 AND ci.ontology=$2`;
+      if (input.endpointId) {
+        params.push(input.endpointId);
+        sql += ` AND ci.endpoint_id=$${params.length}`;
+      }
+      if (input.endpointName) {
+        params.push(input.endpointName);
+        sql += ` AND ce.name=$${params.length}`;
+      }
+      if (input.endpointVersion) {
+        params.push(input.endpointVersion);
+        sql += ` AND ce.version=$${params.length}`;
+      }
+      if (input.modelArtifactDigest) {
+        params.push(input.modelArtifactDigest.toLowerCase());
+        sql += ` AND ci.model_artifact_digest=$${params.length}`;
+      }
+      if (input.status) {
+        params.push(input.status);
+        sql += ` AND ci.status=$${params.length}`;
+      }
+      if (input.sinceCreatedAt) {
+        params.push(input.sinceCreatedAt);
+        sql += ` AND ci.created_at >= $${params.length}::timestamptz`;
+      }
+      if (input.untilCreatedAt) {
+        params.push(input.untilCreatedAt);
+        sql += ` AND ci.created_at <= $${params.length}::timestamptz`;
+      }
+      if (cursorState) {
+        params.push(cursorState.ts, cursorState.id);
+        sql += ` AND (ci.created_at, ci.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
+      }
+      params.push(batchSize);
+      sql += ` ORDER BY ci.created_at DESC, ci.id DESC LIMIT $${params.length}`;
+
+      const { rows } = await this.db.withOwner(access.actorOwner, () =>
+        this.db.query<Record<string, unknown>>(sql, params, client),
+      );
+      if (rows.length === 0) {
+        exhausted = true;
+        break;
+      }
+      for (const row of rows) {
+        const record = mapInvocationRow(row);
+        try {
+          access.requireDataClassification(record.classification);
+          authorized.push({ record, cursorTs: String(row.cursor_ts) });
+        } catch {
+          // Omit rows above caller's clearance.
+        }
+      }
+      const lastRaw = rows[rows.length - 1]!;
+      cursorState = {
+        ts: String(lastRaw.cursor_ts),
+        id: String(lastRaw.id),
+      };
+      if (rows.length < batchSize) {
+        exhausted = true;
+        break;
+      }
+    }
+
+    const hasMore = authorized.length > input.limit || !exhausted;
+    const sliced = authorized.slice(0, input.limit);
+    const items = sliced.map(entry => entry.record);
+    const nextCursor = hasMore
+      ? (authorized.length > input.limit && sliced.length > 0
+        ? encodeKeysetCursor(sliced[sliced.length - 1]!.cursorTs, sliced[sliced.length - 1]!.record.id)
+        : (cursorState ? encodeKeysetCursor(cursorState.ts, cursorState.id) : undefined))
+      : undefined;
+    return nextCursor ? { items, cursor: nextCursor } : { items };
+  }
+
+  async listComputeInvocations(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<ComputeInvocationRecord[]> {
+    const page = await this.listComputeInvocationsPage(access, model, raw, client);
+    return page.items;
   }
 
   // --- Immutable ML Model Lifecycle Registry (TrainingRun / ModelArtifact / EndpointModelBinding / Outcomes) ---
@@ -3132,32 +4192,138 @@ export class ComputeRegistry {
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
-    const runBind = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
-      const endpoint = await this.resolveEndpoint(
-        access,
-        model,
-        { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
-        tx,
-      );
-      // Lock the endpoint row to serialize concurrent binding transitions on the same endpoint.
+    const normalizedBundleDigest = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
+    const normalizedApolloDeliveryId = input.apolloDeliveryId ?? null;
+
+    // Phase 1 (Preflight): short read-only snapshot released BEFORE any outbound HTTP I/O!
+    const preflight = await this.db.withOwner(access.actorOwner, async () => {
+      const runPreflight = async (tx?: Sql) => {
+        const endpoint = await this.resolveEndpoint(
+          access,
+          model,
+          { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
+          tx,
+        );
+        const artifact = await this.resolveModelArtifactInTx(
+          access,
+          model,
+          {
+            artifactId: input.artifactId,
+            artifactDigest: input.artifactDigest,
+            modelName: input.modelName,
+            modelVersion: input.modelVersion,
+          },
+          tx,
+        );
+        const activeRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+           LIMIT 1`,
+          [scopeOwner, model.document.id, endpoint.id],
+          tx,
+        )).rows[0];
+        const currentActive = activeRow ? mapEndpointModelBindingRow(activeRow) : null;
+
+        if (input.transition === 'rollback') {
+          if (!currentActive) {
+            throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no active model binding to roll back`);
+          }
+          if (currentActive.modelArtifactId === artifact.id && currentActive.artifactDigest === artifact.artifactDigest) {
+            throw new Conflict(
+              `Compute endpoint "${endpoint.name}@${endpoint.version}" is already actively bound to ${artifact.modelName}@${artifact.modelVersion} (${artifact.artifactDigest.slice(0, 12)})`,
+            );
+          }
+          const priorMatch = (await this.db.query<Record<string, unknown>>(
+            `SELECT id FROM ${this.db.schema}.ml_endpoint_model_bindings
+             WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
+               AND model_artifact_id=$4 AND binding_status IN ('superseded', 'rolled_back')
+             ORDER BY sequence DESC LIMIT 1`,
+            [scopeOwner, model.document.id, endpoint.id, artifact.id],
+            tx,
+          )).rows[0];
+          if (!priorMatch) {
+            throw new Conflict(
+              `Cannot roll back endpoint "${endpoint.name}@${endpoint.version}" to ${artifact.modelName}@${artifact.modelVersion} (${artifact.artifactDigest.slice(0, 12)}): artifact was never previously bound to this endpoint`,
+            );
+          }
+          if (normalizedBundleDigest) {
+            await requireModelBundleEvaluation(this.db, tx ?? this.db.pool, access, model, {
+              bundleDigest: normalizedBundleDigest,
+              artifact,
+              endpoint,
+              allowUnapprovedRollback: true,
+            });
+          }
+        } else {
+          await requireModelBundleEvaluation(this.db, tx ?? this.db.pool, access, model, {
+            bundleDigest: normalizedBundleDigest,
+            artifact,
+            endpoint,
+          });
+        }
+
+        const isUnchanged = Boolean(
+          input.transition !== 'rollback'
+          && currentActive
+          && currentActive.modelArtifactId === artifact.id
+          && currentActive.artifactDigest === artifact.artifactDigest
+          && currentActive.bundleDigest === normalizedBundleDigest
+          && currentActive.apolloDeliveryId === normalizedApolloDeliveryId
+          && !input.verifyReload,
+        );
+        return { endpoint, artifact, currentActive, isUnchanged };
+      };
+      return client ? runPreflight(client) : this.db.transaction(runPreflight);
+    });
+
+    if (preflight.isUnchanged && preflight.currentActive) {
+      return { binding: preflight.currentActive, previousBinding: null, unchanged: true };
+    }
+
+    const needsReload = Boolean(preflight.endpoint.reloadUrl)
+      || Boolean(input.verifyReload)
+      || preflight.endpoint.requireVerifiedReload;
+
+    // Phase 2 & 3 (Outbound Reload + Optional Health Readback): ZERO DB locks held!
+    let reloadReceipt: EndpointReloadReceipt | null = null;
+    if (needsReload) {
+      if (client) {
+        throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
+      }
+      reloadReceipt = await this.executeTwoPhaseReload(model, preflight.endpoint, preflight.artifact, {
+        transition: input.transition,
+        bundleDigest: normalizedBundleDigest,
+        apolloDeliveryId: normalizedApolloDeliveryId,
+        reloadIdempotencyKey: input.reloadIdempotencyKey,
+      });
+    }
+
+    // Phase 4 (Atomic CAS Commit): lock endpoint row, verify CAS, re-run governance gate, flip binding!
+    const expectedActiveBindingId = preflight.currentActive?.id ?? null;
+    const runCommit = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
       const lockedEp = (await this.db.query<Record<string, unknown>>(
-        `SELECT id, name, version, classification FROM ${this.db.schema}.compute_endpoints
+        `SELECT id, name, version, classification, reload_url, health_url, require_verified_reload
+         FROM ${this.db.schema}.compute_endpoints
          WHERE id=$1 AND owner=$2 AND ontology=$3
          FOR UPDATE`,
-        [endpoint.id, scopeOwner, model.document.id],
+        [preflight.endpoint.id, scopeOwner, model.document.id],
         tx,
       )).rows[0];
       if (!lockedEp) throw new NotFound('Compute endpoint not found');
+      if (needsReload) {
+        const currentReloadUrl = lockedEp.reload_url ? String(lockedEp.reload_url) : null;
+        const currentHealthUrl = lockedEp.health_url ? String(lockedEp.health_url) : null;
+        if (currentReloadUrl !== preflight.endpoint.reloadUrl || currentHealthUrl !== preflight.endpoint.healthUrl) {
+          throw new Conflict(
+            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload/health configuration changed during reload`,
+          );
+        }
+      }
 
       const artifact = await this.resolveModelArtifactInTx(
         access,
         model,
-        {
-          artifactId: input.artifactId,
-          artifactDigest: input.artifactDigest,
-          modelName: input.modelName,
-          modelVersion: input.modelVersion,
-        },
+        { artifactId: preflight.artifact.id },
         tx,
       );
       return this.bindEndpointModelInTx(
@@ -3172,13 +4338,18 @@ export class ComputeRegistry {
         artifact,
         {
           transition: input.transition,
-          bundleDigest: input.bundleDigest ?? null,
+          bundleDigest: normalizedBundleDigest,
+          apolloDeliveryId: normalizedApolloDeliveryId,
+          reloadReceipt,
           reason: input.reason ?? null,
+          expectedActiveBindingId,
+          enforceCas: needsReload,
+          validateExplicitBundleOnRollback: input.transition === 'rollback' && Boolean(normalizedBundleDigest),
         },
         tx,
       );
     };
-    return this.db.withOwner(access.actorOwner, () => (client ? runBind(client) : this.db.transaction(runBind)));
+    return this.db.withOwner(access.actorOwner, () => (client ? runCommit(client) : this.db.transaction(runCommit)));
   }
 
   async rollbackEndpointModel(
@@ -3192,80 +4363,147 @@ export class ComputeRegistry {
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
-    const runRollback = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
-      const endpoint = await this.resolveEndpoint(
-        access,
-        model,
-        { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
-        tx,
-      );
+    const explicitBundleDigest = input.bundleDigest ? input.bundleDigest.toLowerCase() : null;
+    const normalizedApolloDeliveryId = input.apolloDeliveryId ?? null;
+
+    // Phase 1 (Preflight): resolve endpoint, current active binding, and target prior artifact with zero held locks!
+    const preflight = await this.db.withOwner(access.actorOwner, async () => {
+      const runPreflight = async (tx?: Sql) => {
+        const endpoint = await this.resolveEndpoint(
+          access,
+          model,
+          { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
+          tx,
+        );
+        const activeRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+           LIMIT 1`,
+          [scopeOwner, model.document.id, endpoint.id],
+          tx,
+        )).rows[0];
+        if (!activeRow) {
+          throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no active model binding to roll back`);
+        }
+        const currentActive = mapEndpointModelBindingRow(activeRow);
+
+        const explicitDigest = (input.targetArtifactDigest ?? input.artifactDigest)?.toLowerCase();
+        let targetArtifact: ModelArtifactRecord;
+        let fallbackBundleDigest: string | null = null;
+        if (explicitDigest || (input.modelName && input.modelVersion)) {
+          targetArtifact = await this.resolveModelArtifactInTx(
+            access,
+            model,
+            {
+              artifactDigest: explicitDigest,
+              modelName: input.modelName,
+              modelVersion: input.modelVersion,
+            },
+            tx,
+          );
+          if (currentActive.modelArtifactId === targetArtifact.id && currentActive.artifactDigest === targetArtifact.artifactDigest) {
+            throw new Conflict(
+              `Compute endpoint "${endpoint.name}@${endpoint.version}" is already actively bound to ${targetArtifact.modelName}@${targetArtifact.modelVersion} (${targetArtifact.artifactDigest.slice(0, 12)})`,
+            );
+          }
+          const priorRow = (await this.db.query<Record<string, unknown>>(
+            `SELECT bundle_digest FROM ${this.db.schema}.ml_endpoint_model_bindings
+             WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
+               AND model_artifact_id=$4 AND binding_status IN ('superseded', 'rolled_back')
+             ORDER BY sequence DESC LIMIT 1`,
+            [scopeOwner, model.document.id, endpoint.id, targetArtifact.id],
+            tx,
+          )).rows[0];
+          if (!priorRow) {
+            throw new Conflict(
+              `Cannot roll back endpoint "${endpoint.name}@${endpoint.version}" to ${targetArtifact.modelName}@${targetArtifact.modelVersion} (${targetArtifact.artifactDigest.slice(0, 12)}): artifact was never previously bound to this endpoint`,
+            );
+          }
+          fallbackBundleDigest = priorRow.bundle_digest ? String(priorRow.bundle_digest) : null;
+        } else {
+          const priorRow = (await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+             WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
+               AND binding_status IN ('superseded', 'rolled_back')
+               AND artifact_digest <> $4
+             ORDER BY sequence DESC LIMIT 1`,
+            [scopeOwner, model.document.id, endpoint.id, currentActive.artifactDigest],
+            tx,
+          )).rows[0];
+          if (!priorRow) {
+            throw new Conflict(
+              `Compute endpoint "${endpoint.name}@${endpoint.version}" has no prior model artifact binding to roll back to`,
+            );
+          }
+          fallbackBundleDigest = priorRow.bundle_digest ? String(priorRow.bundle_digest) : null;
+          targetArtifact = await this.resolveModelArtifactInTx(
+            access,
+            model,
+            { artifactId: String(priorRow.model_artifact_id) },
+            tx,
+          );
+        }
+
+        if (explicitBundleDigest) {
+          await requireModelBundleEvaluation(this.db, tx ?? this.db.pool, access, model, {
+            bundleDigest: explicitBundleDigest,
+            artifact: targetArtifact,
+            endpoint,
+            allowUnapprovedRollback: true,
+          });
+        }
+        return { endpoint, currentActive, targetArtifact, fallbackBundleDigest };
+      };
+      return client ? runPreflight(client) : this.db.transaction(runPreflight);
+    });
+
+    const effectiveBundleDigest = explicitBundleDigest ?? preflight.fallbackBundleDigest;
+    const needsReload = Boolean(preflight.endpoint.reloadUrl)
+      || Boolean(input.verifyReload)
+      || preflight.endpoint.requireVerifiedReload;
+
+    // Phase 2 & 3 (Outbound Reload + Optional Health Readback): ZERO DB locks held!
+    let reloadReceipt: EndpointReloadReceipt | null = null;
+    if (needsReload) {
+      if (client) {
+        throw new Conflict('Two-phase verified model reload cannot run inside a caller-managed database transaction');
+      }
+      reloadReceipt = await this.executeTwoPhaseReload(model, preflight.endpoint, preflight.targetArtifact, {
+        transition: 'rollback',
+        bundleDigest: effectiveBundleDigest,
+        apolloDeliveryId: normalizedApolloDeliveryId,
+        reloadIdempotencyKey: input.reloadIdempotencyKey,
+      });
+    }
+
+    // Phase 4 (Atomic CAS Commit): lock endpoint row, verify CAS, flip active binding!
+    const expectedActiveBindingId = preflight.currentActive.id;
+    const runCommit = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
       const lockedEp = (await this.db.query<Record<string, unknown>>(
-        `SELECT id, name, version, classification FROM ${this.db.schema}.compute_endpoints
+        `SELECT id, name, version, classification, reload_url, health_url, require_verified_reload
+         FROM ${this.db.schema}.compute_endpoints
          WHERE id=$1 AND owner=$2 AND ontology=$3
          FOR UPDATE`,
-        [endpoint.id, scopeOwner, model.document.id],
+        [preflight.endpoint.id, scopeOwner, model.document.id],
         tx,
       )).rows[0];
       if (!lockedEp) throw new NotFound('Compute endpoint not found');
-
-      const activeRow = (await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
-         FOR UPDATE`,
-        [scopeOwner, model.document.id, endpoint.id],
-        tx,
-      )).rows[0];
-      if (!activeRow) {
-        throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no active model binding to roll back`);
-      }
-      const currentActive = mapEndpointModelBindingRow(activeRow);
-
-      const explicitDigest = (input.targetArtifactDigest ?? input.artifactDigest)?.toLowerCase();
-      let targetArtifact: ModelArtifactRecord;
-      let fallbackBundleDigest: string | null = null;
-      if (explicitDigest || (input.modelName && input.modelVersion)) {
-        targetArtifact = await this.resolveModelArtifactInTx(
-          access,
-          model,
-          {
-            artifactDigest: explicitDigest,
-            modelName: input.modelName,
-            modelVersion: input.modelVersion,
-          },
-          tx,
-        );
-        const priorRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT bundle_digest FROM ${this.db.schema}.ml_endpoint_model_bindings
-           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
-             AND model_artifact_id=$4 AND binding_status IN ('superseded', 'rolled_back')
-           ORDER BY sequence DESC LIMIT 1`,
-          [scopeOwner, model.document.id, endpoint.id, targetArtifact.id],
-          tx,
-        )).rows[0];
-        fallbackBundleDigest = priorRow?.bundle_digest ? String(priorRow.bundle_digest) : null;
-      } else {
-        const priorRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
-           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
-             AND binding_status IN ('superseded', 'rolled_back')
-             AND artifact_digest <> $4
-           ORDER BY sequence DESC LIMIT 1`,
-          [scopeOwner, model.document.id, endpoint.id, currentActive.artifactDigest],
-          tx,
-        )).rows[0];
-        if (!priorRow) {
+      if (needsReload) {
+        const currentReloadUrl = lockedEp.reload_url ? String(lockedEp.reload_url) : null;
+        const currentHealthUrl = lockedEp.health_url ? String(lockedEp.health_url) : null;
+        if (currentReloadUrl !== preflight.endpoint.reloadUrl || currentHealthUrl !== preflight.endpoint.healthUrl) {
           throw new Conflict(
-            `Compute endpoint "${endpoint.name}@${endpoint.version}" has no prior model artifact binding to roll back to`,
+            `Compute endpoint "${preflight.endpoint.name}@${preflight.endpoint.version}" reload/health configuration changed during rollback reload`,
           );
         }
-        fallbackBundleDigest = priorRow.bundle_digest ? String(priorRow.bundle_digest) : null;
-        targetArtifact = await this.resolveModelArtifactInTx(
-          access,
-          model,
-          { artifactId: String(priorRow.model_artifact_id) },
-          tx,
-        );
       }
+
+      const targetArtifact = await this.resolveModelArtifactInTx(
+        access,
+        model,
+        { artifactId: preflight.targetArtifact.id },
+        tx,
+      );
 
       return this.bindEndpointModelInTx(
         access,
@@ -3279,13 +4517,18 @@ export class ComputeRegistry {
         targetArtifact,
         {
           transition: 'rollback',
-          bundleDigest: input.bundleDigest ?? fallbackBundleDigest,
-          reason: input.reason ?? `rollback from ${currentActive.modelName}@${currentActive.modelVersion}`,
+          bundleDigest: effectiveBundleDigest,
+          apolloDeliveryId: normalizedApolloDeliveryId,
+          reloadReceipt,
+          reason: input.reason ?? `rollback from ${preflight.currentActive.modelName}@${preflight.currentActive.modelVersion}`,
+          expectedActiveBindingId,
+          enforceCas: needsReload,
+          validateExplicitBundleOnRollback: Boolean(explicitBundleDigest),
         },
         tx,
       );
     };
-    return this.db.withOwner(access.actorOwner, () => (client ? runRollback(client) : this.db.transaction(runRollback)));
+    return this.db.withOwner(access.actorOwner, () => (client ? runCommit(client) : this.db.transaction(runCommit)));
   }
 
   async getActiveEndpointModelBinding(
@@ -3428,6 +4671,92 @@ export class ComputeRegistry {
 
       const id = randomUUID();
       const observedAt = input.observedAt ?? new Date().toISOString();
+      const idempotencyKey = input.idempotencyKey ?? null;
+
+      if (idempotencyKey) {
+        const inserted = await this.db.query<Record<string, unknown>>(
+          `INSERT INTO ${this.db.schema}.ml_prediction_outcomes
+            (id, owner, ontology, invocation_id, endpoint_id, endpoint_name, endpoint_version,
+             model_artifact_digest, model_name, model_version,
+             input_digest, output_digest, predicted_result,
+             actual_value, outcome_label, error_metrics, observed_at,
+             linked_object_type, linked_object_id, decision_id,
+             metadata, classification, idempotency_key, recorded_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+           ON CONFLICT (owner, ontology, invocation_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+           DO NOTHING
+           RETURNING *`,
+          [
+            id,
+            scopeOwner,
+            model.document.id,
+            invocation.id,
+            invocation.endpointId,
+            String(invRow.endpoint_name),
+            String(invRow.endpoint_version),
+            invocation.modelArtifactDigest,
+            invocation.modelName,
+            invocation.modelVersion,
+            invocation.inputDigest,
+            invocation.outputDigest,
+            invocation.result !== null ? JSON.stringify(invocation.result) : null,
+            input.actualValue !== undefined ? JSON.stringify(input.actualValue) : null,
+            input.outcomeLabel ?? null,
+            JSON.stringify(input.errorMetrics),
+            observedAt,
+            input.linkedObjectType ?? null,
+            input.linkedObjectId ?? null,
+            input.decisionId ?? null,
+            JSON.stringify(input.metadata),
+            JSON.stringify(invocation.classification),
+            idempotencyKey,
+            access.actorOwner,
+          ],
+          tx,
+        );
+        if (inserted.rows[0]) {
+          return { ...mapPredictionOutcomeRow(inserted.rows[0]), duplicate: false };
+        }
+        const existingRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.ml_prediction_outcomes
+           WHERE owner=$1 AND ontology=$2 AND invocation_id=$3 AND idempotency_key=$4`,
+          [scopeOwner, model.document.id, invocation.id, idempotencyKey],
+          tx,
+        )).rows[0];
+        if (!existingRow) {
+          throw new Conflict('Concurrent outcome idempotency claim could not be resolved');
+        }
+        const existing = mapPredictionOutcomeRow(existingRow);
+        access.requireDataClassification(existing.classification);
+
+        const existingPayloadDigest = digest({
+          actualValue: existing.actualValue ?? null,
+          outcomeLabel: existing.outcomeLabel ?? null,
+          errorMetrics: existing.errorMetrics ?? {},
+          linkedObjectType: existing.linkedObjectType ?? null,
+          linkedObjectId: existing.linkedObjectId ?? null,
+          decisionId: existing.decisionId ?? null,
+          metadata: existing.metadata ?? {},
+        });
+        const incomingPayloadDigest = digest({
+          actualValue: input.actualValue ?? null,
+          outcomeLabel: input.outcomeLabel ?? null,
+          errorMetrics: input.errorMetrics,
+          linkedObjectType: input.linkedObjectType ?? null,
+          linkedObjectId: input.linkedObjectId ?? null,
+          decisionId: input.decisionId ?? null,
+          metadata: input.metadata,
+        });
+        const observedAtMismatch = input.observedAt !== undefined
+          && Date.parse(existing.observedAt) !== Date.parse(input.observedAt);
+        if (existingPayloadDigest !== incomingPayloadDigest || observedAtMismatch) {
+          throw new Conflict(
+            `Prediction outcome idempotencyKey "${idempotencyKey}" already used for invocation "${invocation.id}" with a different payload`,
+          );
+        }
+        return { ...existing, duplicate: true };
+      }
+
       const { rows: [inserted] } = await this.db.query<Record<string, unknown>>(
         `INSERT INTO ${this.db.schema}.ml_prediction_outcomes
           (id, owner, ontology, invocation_id, endpoint_id, endpoint_name, endpoint_version,
@@ -3435,8 +4764,8 @@ export class ComputeRegistry {
            input_digest, output_digest, predicted_result,
            actual_value, outcome_label, error_metrics, observed_at,
            linked_object_type, linked_object_id, decision_id,
-           metadata, classification, recorded_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+           metadata, classification, idempotency_key, recorded_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,NULL,$23)
          RETURNING *`,
         [
           id,
@@ -3465,16 +4794,134 @@ export class ComputeRegistry {
         ],
         tx,
       );
-      return mapPredictionOutcomeRow(inserted!);
+      return { ...mapPredictionOutcomeRow(inserted!), duplicate: false };
     };
 
     const record = await this.db.withOwner(access.actorOwner, () =>
       client ? runRecord(client) : this.db.transaction(runRecord),
     );
-    if (this.sqliteOutcomeStore) {
+    if (this.sqliteOutcomeStore && !record.duplicate) {
       await this.sqliteOutcomeStore.recordOutcome(record);
     }
     return record;
+  }
+
+  async listComputeOutcomesPage(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<ComputeOutcomesPage> {
+    const input = listComputeOutcomesSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    let cursorState = input.cursor ? decodeKeysetCursor(input.cursor, 'compute outcomes') : null;
+    const batchSize = Math.min(501, Math.max(input.limit + 1, 50));
+    const maxBatches = 10;
+    const authorized: { record: PredictionOutcomeRecord; cursorTs: string }[] = [];
+    let exhausted = false;
+
+    for (let batch = 0; batch < maxBatches && authorized.length <= input.limit; batch++) {
+      const params: unknown[] = [scopeOwner, model.document.id];
+      let sql = `SELECT *, to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+                 FROM ${this.db.schema}.ml_prediction_outcomes WHERE owner=$1 AND ontology=$2`;
+      if (input.invocationId) {
+        params.push(input.invocationId);
+        sql += ` AND invocation_id=$${params.length}`;
+      }
+      if (input.endpointId) {
+        params.push(input.endpointId);
+        sql += ` AND endpoint_id=$${params.length}`;
+      }
+      if (input.endpointName) {
+        params.push(input.endpointName);
+        sql += ` AND endpoint_name=$${params.length}`;
+      }
+      if (input.modelArtifactDigest) {
+        params.push(input.modelArtifactDigest.toLowerCase());
+        sql += ` AND model_artifact_digest=$${params.length}`;
+      }
+      if (input.modelName) {
+        params.push(input.modelName);
+        sql += ` AND model_name=$${params.length}`;
+      }
+      if (input.modelVersion) {
+        params.push(input.modelVersion);
+        sql += ` AND model_version=$${params.length}`;
+      }
+      if (input.outcomeLabel) {
+        params.push(input.outcomeLabel);
+        sql += ` AND outcome_label=$${params.length}`;
+      }
+      if (input.linkedObjectType) {
+        params.push(input.linkedObjectType);
+        sql += ` AND linked_object_type=$${params.length}`;
+      }
+      if (input.linkedObjectId) {
+        params.push(input.linkedObjectId);
+        sql += ` AND linked_object_id=$${params.length}`;
+      }
+      if (input.decisionId) {
+        params.push(input.decisionId);
+        sql += ` AND decision_id=$${params.length}`;
+      }
+      if (input.sinceObservedAt) {
+        params.push(input.sinceObservedAt);
+        sql += ` AND observed_at >= $${params.length}::timestamptz`;
+      }
+      if (input.untilObservedAt) {
+        params.push(input.untilObservedAt);
+        sql += ` AND observed_at <= $${params.length}::timestamptz`;
+      }
+      if (input.beforeObservedAt) {
+        params.push(input.beforeObservedAt);
+        sql += ` AND observed_at < $${params.length}::timestamptz`;
+      }
+      if (cursorState) {
+        params.push(cursorState.ts, cursorState.id);
+        sql += ` AND (observed_at, id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
+      }
+      params.push(batchSize);
+      sql += ` ORDER BY observed_at DESC, id DESC LIMIT $${params.length}`;
+
+      const { rows } = await this.db.withOwner(access.actorOwner, () =>
+        this.db.query<Record<string, unknown>>(sql, params, client),
+      );
+      if (rows.length === 0) {
+        exhausted = true;
+        break;
+      }
+      for (const row of rows) {
+        const outcome = mapPredictionOutcomeRow(row);
+        try {
+          access.requireDataClassification(outcome.classification);
+          authorized.push({ record: outcome, cursorTs: String(row.cursor_ts) });
+        } catch {
+          // Omit rows above caller's clearance.
+        }
+      }
+      const lastRaw = rows[rows.length - 1]!;
+      cursorState = {
+        ts: String(lastRaw.cursor_ts),
+        id: String(lastRaw.id),
+      };
+      if (rows.length < batchSize) {
+        exhausted = true;
+        break;
+      }
+    }
+
+    const hasMore = authorized.length > input.limit || !exhausted;
+    const sliced = authorized.slice(0, input.limit);
+    const items = sliced.map(entry => entry.record);
+    const nextCursor = hasMore
+      ? (authorized.length > input.limit && sliced.length > 0
+        ? encodeKeysetCursor(sliced[sliced.length - 1]!.cursorTs, sliced[sliced.length - 1]!.record.id)
+        : (cursorState ? encodeKeysetCursor(cursorState.ts, cursorState.id) : undefined))
+      : undefined;
+    return nextCursor ? { items, cursor: nextCursor } : { items };
   }
 
   async listComputeOutcomes(
@@ -3483,77 +4930,408 @@ export class ComputeRegistry {
     raw: unknown = {},
     client?: Sql,
   ): Promise<PredictionOutcomeRecord[]> {
-    const input = listComputeOutcomesSchema.parse(raw);
+    const page = await this.listComputeOutcomesPage(access, model, raw, client);
+    return page.items;
+  }
+
+  async summarizeComputeOutcomes(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ComputeOutcomeDriftSummary> {
+    const input = summarizeComputeOutcomesSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
-    const params: unknown[] = [scopeOwner, model.document.id];
-    let sql = `SELECT * FROM ${this.db.schema}.ml_prediction_outcomes WHERE owner=$1 AND ontology=$2`;
-    if (input.invocationId) {
-      params.push(input.invocationId);
-      sql += ` AND invocation_id=$${params.length}`;
-    }
+    // Resolve target endpoint(s) respecting RLS and classification.
+    let primaryEndpoint: ComputeEndpointRecord;
+    let endpointIds: string[];
     if (input.endpointId) {
-      params.push(input.endpointId);
-      sql += ` AND endpoint_id=$${params.length}`;
+      primaryEndpoint = await this.resolveEndpoint(
+        access,
+        model,
+        { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
+        client,
+      );
+      endpointIds = [primaryEndpoint.id];
+    } else if (input.endpointVersion) {
+      primaryEndpoint = await this.resolveEndpoint(
+        access,
+        model,
+        { name: input.endpointName, version: input.endpointVersion },
+        client,
+      );
+      endpointIds = [primaryEndpoint.id];
+    } else {
+      const matchingEndpoints = await this.list(access, model, { name: input.endpointName, limit: 200 }, client);
+      if (matchingEndpoints.length === 0) {
+        throw new NotFound(`Compute endpoint "${input.endpointName}" not found`);
+      }
+      primaryEndpoint = matchingEndpoints.find(e => e.status === 'active') ?? matchingEndpoints[0]!;
+      endpointIds = matchingEndpoints.map(e => e.id);
     }
-    if (input.endpointName) {
-      params.push(input.endpointName);
-      sql += ` AND endpoint_name=$${params.length}`;
-    }
-    if (input.modelArtifactDigest) {
-      params.push(input.modelArtifactDigest.toLowerCase());
-      sql += ` AND model_artifact_digest=$${params.length}`;
-    }
-    if (input.modelName) {
-      params.push(input.modelName);
-      sql += ` AND model_name=$${params.length}`;
-    }
-    if (input.modelVersion) {
-      params.push(input.modelVersion);
-      sql += ` AND model_version=$${params.length}`;
-    }
-    if (input.outcomeLabel) {
-      params.push(input.outcomeLabel);
-      sql += ` AND outcome_label=$${params.length}`;
-    }
-    if (input.linkedObjectType) {
-      params.push(input.linkedObjectType);
-      sql += ` AND linked_object_type=$${params.length}`;
-    }
-    if (input.linkedObjectId) {
-      params.push(input.linkedObjectId);
-      sql += ` AND linked_object_id=$${params.length}`;
-    }
-    if (input.decisionId) {
-      params.push(input.decisionId);
-      sql += ` AND decision_id=$${params.length}`;
-    }
-    if (input.sinceObservedAt) {
-      params.push(input.sinceObservedAt);
-      sql += ` AND observed_at >= $${params.length}`;
-    }
-    if (input.untilObservedAt) {
-      params.push(input.untilObservedAt);
-      sql += ` AND observed_at <= $${params.length}`;
-    }
-    sql += ' ORDER BY observed_at DESC, recorded_at DESC';
 
-    const { rows } = await this.db.withOwner(access.actorOwner, () =>
-      this.db.query<Record<string, unknown>>(sql, params, client),
-    );
-    return rows
-      .map(mapPredictionOutcomeRow)
-      .filter(outcome => {
+    const normalizedModelDigest = input.modelArtifactDigest?.toLowerCase() ?? null;
+    const normalizedBaselineDigest = input.baselineModelArtifactDigest?.toLowerCase() ?? null;
+    const sampleCap = 10_000;
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      // 1. Invocation statistics for the filtered endpoint(s) and model/window.
+      const invParams: unknown[] = [scopeOwner, model.document.id, endpointIds];
+      let invSql = `SELECT id, status, duration_ms, classification, model_artifact_digest
+                    FROM ${this.db.schema}.compute_invocations
+                    WHERE owner=$1 AND ontology=$2 AND endpoint_id = ANY($3::uuid[])`;
+      if (normalizedModelDigest) {
+        invParams.push(normalizedModelDigest);
+        invSql += ` AND model_artifact_digest=$${invParams.length}`;
+      }
+      if (input.modelName) {
+        invParams.push(input.modelName);
+        invSql += ` AND model_name=$${invParams.length}`;
+      }
+      if (input.modelVersion) {
+        invParams.push(input.modelVersion);
+        invSql += ` AND model_version=$${invParams.length}`;
+      }
+      if (input.sinceObservedAt) {
+        invParams.push(input.sinceObservedAt);
+        invSql += ` AND created_at >= $${invParams.length}::timestamptz`;
+      }
+      if (input.untilObservedAt) {
+        invParams.push(input.untilObservedAt);
+        invSql += ` AND created_at <= $${invParams.length}::timestamptz`;
+      }
+      invParams.push(sampleCap + 1);
+      invSql += ` ORDER BY created_at DESC, id DESC LIMIT $${invParams.length}`;
+
+      const rawInvRows = (await this.db.query<{
+        id: string;
+        status: ComputeInvocationStatus;
+        duration_ms: number;
+        classification: Classification;
+        model_artifact_digest: string | null;
+      }>(invSql, invParams, client)).rows;
+      const invTruncated = rawInvRows.length > sampleCap;
+      const invRows = rawInvRows.slice(0, sampleCap).filter(row => {
         try {
-          access.requireDataClassification(outcome.classification);
+          access.requireDataClassification(row.classification ?? internalClassification);
           return true;
         } catch {
           return false;
         }
-      })
-      .slice(0, input.limit);
+      });
+
+      const counts: Record<ComputeInvocationStatus, number> = {
+        pending: 0,
+        queued: 0,
+        running: 0,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+      };
+      const durations: number[] = [];
+      for (const row of invRows) {
+        counts[row.status] = (counts[row.status] ?? 0) + 1;
+        const d = Number(row.duration_ms);
+        if (Number.isFinite(d) && d >= 0) durations.push(d);
+      }
+      const totalInvocations = invRows.length;
+      const errorRate = totalInvocations > 0 ? (counts.failed + counts.unknown) / totalInvocations : 0;
+
+      // 2. Outcome statistics & errorMetrics numeric aggregates.
+      const fetchOutcomeRows = async (
+        digestFilter: string | null,
+        applyWindow: boolean,
+      ): Promise<{
+        rows: {
+          invocation_id: string;
+          model_artifact_digest: string | null;
+          outcome_label: string | null;
+          error_metrics: Record<string, unknown>;
+          classification: Classification;
+        }[];
+        truncated: boolean;
+      }> => {
+        const outParams: unknown[] = [scopeOwner, model.document.id, endpointIds];
+        let outSql = `SELECT invocation_id, model_artifact_digest, outcome_label, error_metrics, classification
+                      FROM ${this.db.schema}.ml_prediction_outcomes
+                      WHERE owner=$1 AND ontology=$2 AND endpoint_id = ANY($3::uuid[])`;
+        if (digestFilter) {
+          outParams.push(digestFilter);
+          outSql += ` AND model_artifact_digest=$${outParams.length}`;
+        }
+        if (applyWindow && input.modelName) {
+          outParams.push(input.modelName);
+          outSql += ` AND model_name=$${outParams.length}`;
+        }
+        if (applyWindow && input.modelVersion) {
+          outParams.push(input.modelVersion);
+          outSql += ` AND model_version=$${outParams.length}`;
+        }
+        if (applyWindow && input.sinceObservedAt) {
+          outParams.push(input.sinceObservedAt);
+          outSql += ` AND observed_at >= $${outParams.length}::timestamptz`;
+        }
+        if (applyWindow && input.untilObservedAt) {
+          outParams.push(input.untilObservedAt);
+          outSql += ` AND observed_at <= $${outParams.length}::timestamptz`;
+        }
+        outParams.push(sampleCap + 1);
+        outSql += ` ORDER BY observed_at DESC, id DESC LIMIT $${outParams.length}`;
+        const rawOut = (await this.db.query<{
+          invocation_id: string;
+          model_artifact_digest: string | null;
+          outcome_label: string | null;
+          error_metrics: Record<string, unknown>;
+          classification: Classification;
+        }>(outSql, outParams, client)).rows;
+        const truncated = rawOut.length > sampleCap;
+        const filtered = rawOut.slice(0, sampleCap).filter(row => {
+          try {
+            access.requireDataClassification(row.classification ?? internalClassification);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        return { rows: filtered, truncated };
+      };
+
+      const collectMetricAggregates = (
+        rows: readonly { error_metrics: Record<string, unknown> }[],
+      ): Record<string, NumericMetricAggregate> => {
+        const buckets = new Map<string, number[]>();
+        for (const row of rows) {
+          const metrics = row.error_metrics && typeof row.error_metrics === 'object' && !Array.isArray(row.error_metrics)
+            ? row.error_metrics
+            : {};
+          for (const [k, v] of Object.entries(metrics)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              let arr = buckets.get(k);
+              if (!arr) {
+                arr = [];
+                buckets.set(k, arr);
+              }
+              arr.push(v);
+            }
+          }
+        }
+        const result: Record<string, NumericMetricAggregate> = {};
+        for (const key of [...buckets.keys()].sort()) {
+          result[key] = computeNumericStats(buckets.get(key)!);
+        }
+        return result;
+      };
+
+      const { rows: outcomeRows, truncated: outcomesTruncated } = await fetchOutcomeRows(normalizedModelDigest, true);
+      const distinctInvocations = new Set<string>();
+      const outcomeModelDigests = new Set<string>();
+      const labelCounts = new Map<string, number>();
+      let labeledOutcomeCount = 0;
+
+      for (const row of outcomeRows) {
+        distinctInvocations.add(String(row.invocation_id));
+        if (row.model_artifact_digest) {
+          outcomeModelDigests.add(String(row.model_artifact_digest).toLowerCase());
+        }
+        if (row.outcome_label) {
+          labeledOutcomeCount += 1;
+          labelCounts.set(row.outcome_label, (labelCounts.get(row.outcome_label) ?? 0) + 1);
+        }
+      }
+      const outcomeLabelHistogram: Record<string, number> = {};
+      for (const label of [...labelCounts.keys()].sort()) {
+        outcomeLabelHistogram[label] = labelCounts.get(label)!;
+      }
+      const outcomeCount = outcomeRows.length;
+      const distinctInvocationCount = distinctInvocations.size;
+      const outcomeLabelCoverage = outcomeCount > 0 ? labeledOutcomeCount / outcomeCount : 0;
+      const invocationOutcomeCoverage = counts.succeeded > 0 ? Math.min(1, distinctInvocationCount / counts.succeeded) : 0;
+      const labelCoverage = counts.succeeded > 0 ? invocationOutcomeCoverage : outcomeLabelCoverage;
+      const errorMetrics = collectMetricAggregates(outcomeRows);
+
+      // 3. Resolve target ModelArtifact (for evalSummary baseline fallback) and optional explicit baseline artifact.
+      const lookupArtifactByDigest = async (
+        artDigest: string,
+        nameHint?: string,
+        versionHint?: string,
+      ): Promise<ModelArtifactRecord | null> => {
+        const params: unknown[] = [scopeOwner, model.document.id, artDigest.toLowerCase()];
+        let sql = `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+                   WHERE owner=$1 AND ontology=$2 AND artifact_digest=$3`;
+        if (nameHint) {
+          params.push(nameHint);
+          sql += ` AND model_name=$${params.length}`;
+        }
+        if (versionHint) {
+          params.push(versionHint);
+          sql += ` AND model_version=$${params.length}`;
+        }
+        sql += ' ORDER BY created_at DESC LIMIT 1';
+        const row = (await this.db.query<Record<string, unknown>>(sql, params, client)).rows[0];
+        if (!row) return null;
+        const art = mapModelArtifactRow(row);
+        try {
+          access.requireDataClassification(art.classification);
+          return art;
+        } catch {
+          return null;
+        }
+      };
+
+      let targetArtifact: ModelArtifactRecord | null = null;
+      if (normalizedModelDigest) {
+        targetArtifact = await lookupArtifactByDigest(normalizedModelDigest, input.modelName, input.modelVersion);
+      } else if (primaryEndpoint.activeModelBinding) {
+        targetArtifact = await lookupArtifactByDigest(
+          primaryEndpoint.activeModelBinding.artifactDigest,
+          primaryEndpoint.activeModelBinding.modelName,
+          primaryEndpoint.activeModelBinding.modelVersion,
+        );
+      } else if (outcomeModelDigests.size === 1) {
+        const onlyDigest = [...outcomeModelDigests][0]!;
+        targetArtifact = await lookupArtifactByDigest(onlyDigest, input.modelName, input.modelVersion);
+      }
+
+      let baselineComparison: ComputeOutcomeBaselineComparison = {
+        source: 'none',
+        baselineArtifactDigest: null,
+        baselineModelName: null,
+        baselineModelVersion: null,
+        baselineEvalSummary: null,
+        baselineOutcomeCount: 0,
+        baselineMetrics: {},
+        deltas: {},
+      };
+
+      if (normalizedBaselineDigest) {
+        const baselineArtifact = await lookupArtifactByDigest(normalizedBaselineDigest);
+        if (!baselineArtifact) {
+          throw new NotFound(`Baseline ModelArtifact (${normalizedBaselineDigest}) not found`);
+        }
+        let baselineOutcomeResult = await fetchOutcomeRows(normalizedBaselineDigest, true);
+        if (baselineOutcomeResult.rows.length === 0 && (input.sinceObservedAt || input.untilObservedAt)) {
+          baselineOutcomeResult = await fetchOutcomeRows(normalizedBaselineDigest, false);
+        }
+        const baselineMetrics = collectMetricAggregates(baselineOutcomeResult.rows);
+        const deltas: Record<string, MetricDriftDelta> = {};
+        for (const [metric, agg] of Object.entries(errorMetrics)) {
+          if (agg.mean === null) continue;
+          const baseOutcomeMean = baselineMetrics[metric]?.mean;
+          const baseEvalVal = baselineArtifact.evalSummary[metric];
+          if (typeof baseOutcomeMean === 'number' && Number.isFinite(baseOutcomeMean)) {
+            const delta = agg.mean - baseOutcomeMean;
+            deltas[metric] = {
+              metric,
+              observedMean: agg.mean,
+              baselineValue: baseOutcomeMean,
+              delta,
+              relativeDelta: baseOutcomeMean !== 0 ? delta / Math.abs(baseOutcomeMean) : null,
+              baselineSource: 'baseline_outcomes',
+            };
+          } else if (typeof baseEvalVal === 'number' && Number.isFinite(baseEvalVal)) {
+            const delta = agg.mean - baseEvalVal;
+            deltas[metric] = {
+              metric,
+              observedMean: agg.mean,
+              baselineValue: baseEvalVal,
+              delta,
+              relativeDelta: baseEvalVal !== 0 ? delta / Math.abs(baseEvalVal) : null,
+              baselineSource: 'baseline_eval_summary',
+            };
+          }
+        }
+        baselineComparison = {
+          source: 'baseline_artifact',
+          baselineArtifactDigest: baselineArtifact.artifactDigest,
+          baselineModelName: baselineArtifact.modelName,
+          baselineModelVersion: baselineArtifact.modelVersion,
+          baselineEvalSummary: baselineArtifact.evalSummary,
+          baselineOutcomeCount: baselineOutcomeResult.rows.length,
+          baselineMetrics,
+          deltas,
+        };
+      } else if (targetArtifact) {
+        const deltas: Record<string, MetricDriftDelta> = {};
+        for (const [metric, agg] of Object.entries(errorMetrics)) {
+          if (agg.mean === null) continue;
+          const evalVal = targetArtifact.evalSummary[metric];
+          if (typeof evalVal === 'number' && Number.isFinite(evalVal)) {
+            const delta = agg.mean - evalVal;
+            deltas[metric] = {
+              metric,
+              observedMean: agg.mean,
+              baselineValue: evalVal,
+              delta,
+              relativeDelta: evalVal !== 0 ? delta / Math.abs(evalVal) : null,
+              baselineSource: 'artifact_eval_summary',
+            };
+          }
+        }
+        baselineComparison = {
+          source: 'target_artifact_eval_summary',
+          baselineArtifactDigest: targetArtifact.artifactDigest,
+          baselineModelName: targetArtifact.modelName,
+          baselineModelVersion: targetArtifact.modelVersion,
+          baselineEvalSummary: targetArtifact.evalSummary,
+          baselineOutcomeCount: 0,
+          baselineMetrics: {},
+          deltas,
+        };
+      }
+
+      return {
+        owner: scopeOwner,
+        ontology: model.document.id,
+        endpoint: {
+          id: primaryEndpoint.id,
+          rid: primaryEndpoint.rid,
+          name: primaryEndpoint.name,
+          version: primaryEndpoint.version,
+        },
+        modelArtifactDigest: normalizedModelDigest ?? targetArtifact?.artifactDigest ?? null,
+        modelName: input.modelName ?? targetArtifact?.modelName ?? null,
+        modelVersion: input.modelVersion ?? targetArtifact?.modelVersion ?? null,
+        targetModelArtifact: targetArtifact
+          ? {
+              artifactDigest: targetArtifact.artifactDigest,
+              modelName: targetArtifact.modelName,
+              modelVersion: targetArtifact.modelVersion,
+              evalSummary: targetArtifact.evalSummary,
+            }
+          : null,
+        window: {
+          sinceObservedAt: input.sinceObservedAt ?? null,
+          untilObservedAt: input.untilObservedAt ?? null,
+        },
+        invocations: {
+          total: totalInvocations,
+          pending: counts.pending,
+          queued: counts.queued,
+          running: counts.running,
+          succeeded: counts.succeeded,
+          failed: counts.failed,
+          unknown: counts.unknown,
+          errorRate,
+          durationMs: computeNumericStats(durations),
+          truncated: invTruncated,
+        },
+        outcomes: {
+          outcomeCount,
+          labeledOutcomeCount,
+          distinctInvocationCount,
+          labelCoverage,
+          outcomeLabelCoverage,
+          invocationOutcomeCoverage,
+          outcomeLabelHistogram,
+          truncated: outcomesTruncated,
+        },
+        errorMetrics,
+        baselineComparison,
+      };
+    });
   }
 
   async completeInvocation(
