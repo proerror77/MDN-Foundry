@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
 import type { Access } from './access.js';
@@ -16,6 +17,27 @@ import { notifySecurityCacheInvalidated } from './security.js';
  */
 export const ORG_SCOPE_PREFIX = 'org:';
 export const SHARED_PUBLIC_SCOPE = 'shared:public';
+
+/**
+ * Default namespace prefixes for consumer (`memberAccess: true`) collaborative Organizations.
+ *
+ * Consumer tokens remain strictly isolated from operator-only Organizations (e.g. `acme`,
+ * `monday`, `ops`, `company-ops`, `internal`), operator security groups, and markings.
+ * Only active Organization memberships whose ID matches an allowlisted collaboration
+ * prefix (`<namespace>_<id>`) are surfaced to `memberAccess` principals.
+ */
+export const DEFAULT_MEMBER_COLLAB_ORG_PREFIXES = Object.freeze(['coord_', 'pair_', 'trip_'] as const);
+
+const memberCollabOrgPrefixPattern = /^[a-z][a-z0-9-]{1,23}_$/;
+
+export const memberCollabOrgPrefixSchema = z
+  .string()
+  .regex(
+    memberCollabOrgPrefixPattern,
+    'Member collaboration organization prefix must be 2..24 lowercase alphanumeric or hyphen characters followed by "_"',
+  );
+
+const registeredMemberCollabOrgPrefixes = new Set<string>();
 
 export const organizationIdSchema = z
   .string()
@@ -86,6 +108,63 @@ export const setOrganizationStatusSchema = z.strictObject({
   organizationId: organizationIdSchema,
   status: organizationStatusSchema,
 });
+
+export function parseMemberCollaborationOrgPrefixes(raw: string): readonly string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const parts = trimmed.split(',').map(part => part.trim());
+  const validated: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (!memberCollabOrgPrefixPattern.test(part)) {
+      throw new InvalidInput(
+        `Invalid member collaboration organization prefix "${part}": must match ${memberCollabOrgPrefixPattern.source}`,
+      );
+    }
+    if (!seen.has(part)) {
+      seen.add(part);
+      validated.push(part);
+    }
+  }
+  return validated;
+}
+
+export function registerMemberCollaborationOrgPrefix(prefix: string): void {
+  if (!memberCollabOrgPrefixPattern.test(prefix)) {
+    throw new InvalidInput(
+      `Invalid member collaboration organization prefix "${prefix}": must match ${memberCollabOrgPrefixPattern.source}`,
+    );
+  }
+  registeredMemberCollabOrgPrefixes.add(prefix);
+}
+
+export function unregisterMemberCollaborationOrgPrefix(prefix: string): void {
+  registeredMemberCollabOrgPrefixes.delete(prefix);
+}
+
+export function memberCollaborationOrgPrefixes(
+  env: Record<string, string | undefined> = process.env,
+): readonly string[] {
+  const configured = foundryEnv('MEMBER_COLLAB_ORG_PREFIXES', env);
+  const base = configured === undefined
+    ? DEFAULT_MEMBER_COLLAB_ORG_PREFIXES
+    : parseMemberCollaborationOrgPrefixes(configured);
+  if (!registeredMemberCollabOrgPrefixes.size) return base;
+  return [...new Set([...base, ...registeredMemberCollabOrgPrefixes])].sort();
+}
+
+export function isMemberCollaborationOrganizationId(
+  organizationId: string,
+  prefixes: readonly string[] = memberCollaborationOrgPrefixes(),
+): boolean {
+  if (!organizationIdSchema.safeParse(organizationId).success) return false;
+  return prefixes.some(
+    prefix =>
+      memberCollabOrgPrefixPattern.test(prefix)
+      && organizationId.startsWith(prefix)
+      && organizationId.length > prefix.length,
+  );
+}
 
 export function orgScopeOwner(organizationId: string): string {
   return `${ORG_SCOPE_PREFIX}${organizationIdSchema.parse(organizationId)}`;
@@ -286,10 +365,34 @@ export class Organizations {
   }
 
   private isPlatformOperator(access: Access): boolean {
+    if (access.principal.memberAccess) return false;
     return (
       access.allows({ ontology: 'Eigos', resource: 'Eigos', permission: 'manage_definition' }) ||
       access.allows({ ontology: '*', resource: '*', permission: 'manage_definition' })
     );
+  }
+
+  private async hasActiveConsumerAccount(actor: string, client: Sql): Promise<boolean> {
+    const { rows } = await this.db.query<{ active: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM ${this.db.schema}.accounts
+         WHERE owner = $1 AND status = 'active' AND approved_at IS NOT NULL AND revoked_at IS NULL
+       ) AS active`,
+      [actor],
+      client,
+    );
+    return rows[0]?.active === true;
+  }
+
+  private async enforceMemberCollabBoundary(access: Access, organizationId: string, client: Sql): Promise<void> {
+    if (!access.principal.memberAccess) return;
+    if (!isMemberCollaborationOrganizationId(organizationId)) {
+      throw new PermissionDenied('Organization access denied');
+    }
+    const actor = this.requireActor(access);
+    if (!(await this.hasActiveConsumerAccount(actor, client))) {
+      throw new PermissionDenied('Organization access denied');
+    }
   }
 
   private async requireMemberOrOperator(
@@ -298,6 +401,7 @@ export class Organizations {
     client: Sql,
     requireAdmin = false,
   ): Promise<{ org: OrgRow; role: OrganizationRole | undefined }> {
+    await this.enforceMemberCollabBoundary(access, organizationId, client);
     const s = this.db.schema;
     const actor = this.requireActor(access);
     const orgRow = (
@@ -339,6 +443,7 @@ export class Organizations {
     }
     const run = async (client: Sql) => {
       await access.refresh(client);
+      await this.enforceMemberCollabBoundary(access, input.id, client);
       await this.lockOrg(input.id, client);
       const s = this.db.schema;
       const inserted = await this.db.query<OrgRow>(
@@ -382,6 +487,10 @@ export class Organizations {
     const input = listOrganizationsSchema.parse(raw ?? {});
     const actor = this.requireActor(access);
     await access.refresh(client);
+    const collabPrefixes = access.principal.memberAccess ? memberCollaborationOrgPrefixes() : undefined;
+    if (access.principal.memberAccess && !(await this.hasActiveConsumerAccount(actor, client))) {
+      return [];
+    }
     const s = this.db.schema;
     const { rows } = await this.db.query<OrgRow & { role: OrganizationRole }>(
       `SELECT o.id, o.display_name, o.description, o.status, o.created_by, o.created_at, o.updated_at, m.role
@@ -393,6 +502,11 @@ export class Organizations {
       [actor, Boolean(input.includeSuspended)],
       client,
     );
+    if (collabPrefixes) {
+      return rows
+        .filter(row => isMemberCollaborationOrganizationId(row.id, collabPrefixes))
+        .map(row => ({ ...formatOrg(row), role: row.role }));
+    }
     return rows.map(row => ({ ...formatOrg(row), role: row.role }));
   }
 

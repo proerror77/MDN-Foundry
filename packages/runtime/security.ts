@@ -128,7 +128,9 @@ export function permits(expression: Expression | undefined, properties: Record<s
     if (item.op === 'subject') return value === context.subject;
     return (Array.isArray(value) ? value : [value]).some(group => typeof group === 'string' && context.groups.includes(group));
   };
-  return expression.all.every(check) && (!expression.any.length || expression.any.some(check));
+  const all = expression.all ?? [];
+  const any = expression.any ?? [];
+  return all.every(check) && (!any.length || any.some(check));
 }
 export function markingsOf(policy: ObjectPolicy | undefined, properties: Record<string, unknown>): string[] {
   if (!policy?.markingsProperty) return [];
@@ -143,6 +145,6 @@ export function policySql(expression: Expression | undefined, values: unknown[],
     if (item.op === 'subject') return `${field}=${bind(JSON.stringify(context.subject))}::jsonb`;
     return `EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${field})='array' THEN ${field} ELSE jsonb_build_array(${field}) END) g WHERE jsonb_typeof(g)='string' AND g#>>'{}'=ANY(${bind(context.groups)}::text[]))`;
   };
-  const all = expression.all.map(check), any = expression.any.map(check);
+  const all = (expression.all ?? []).map(check), any = (expression.any ?? []).map(check);
   return [...all, ...(any.length ? ['(' + any.join(' OR ') + ')'] : [])].join(' AND ') || 'TRUE';
 }
