@@ -1860,3 +1860,190 @@ test('15. [R2-P0-C] onModified.watch (automation.ts:185) and related-object proc
     await f.close();
   }
 });
+
+test('16. [R3-P0] Objects.storedSelection (objects.ts:1029) tracks security on navigation.target before early returns (mismatched query.from & derived org-scoped target)', async () => {
+  const f = await fixture();
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildRelatedProcessDocument(f.model.document, '1');
+    // Vector B schema: org-scoped policy-bound target with a derived property + TestRecord derived linked count.
+    doc.objectTypes.push({
+      apiName: 'OrgSecret',
+      displayName: 'Org Secret',
+      description: 'Organization-scoped policy-bound target with a derived property',
+      scope: 'organization',
+      primaryKey: 'id',
+      titleProperty: 'title',
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        title: { description: 'Title', schema: { type: 'string' }, required: true },
+        derivedMarker: {
+          description: 'Derived field forcing DerivedProperties.calculate fallback to storedSelection',
+          schema: { type: 'integer' },
+          required: false,
+          derived: { op: 'literal', value: 1 },
+        },
+      },
+      interfaces: {},
+    });
+    doc.linkTypes.push({
+      apiName: 'RecordOrgSecret',
+      description: 'Links TestRecord to OrgSecret',
+      from: { type: 'TestRecord', name: 'orgSecrets', cardinality: 'many' },
+      to: { type: 'OrgSecret', name: 'records', cardinality: 'many' },
+    });
+    doc.objectTypes.find(t => t.apiName === 'TestRecord')!.properties.orgSecretCount = {
+      description: 'Count of linked OrgSecrets',
+      schema: { type: 'integer' },
+      required: false,
+      derived: { op: 'linked', path: [{ link: 'orgSecrets' }], aggregate: 'count' },
+    };
+
+    const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
+
+    // Attach object_policies to BOTH RelatedItem (Vector A) and OrgSecret (Vector B).
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'RelatedItem', $2), ($1, 'OrgSecret', $3)`,
+      [
+        model.document.id,
+        objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'label', value: 'allowed' }] } }),
+        objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'title', value: 'allowed' }] } }),
+      ],
+    );
+
+    const tenantA1 = { owner: 'r3-vector-a-owner', scopes: ['ontology:read', 'ontology:write'] };
+    const tenantB1 = { owner: 'r3-vector-a-tenant-b', scopes: ['ontology:read', 'ontology:write'] };
+    const tenantA2 = { owner: 'r3-vector-b-owner', scopes: ['ontology:read', 'ontology:write'] };
+    const tenantB2 = { owner: 'r3-vector-b-tenant-b', scopes: ['ontology:read', 'ontology:write'] };
+    for (const p of [tenantA1, tenantB1, tenantA2, tenantB2]) {
+      await setGrants(f.db, p.owner, businessGrants(model));
+    }
+
+    const actions = new Actions(f.db, f.capabilities.functions);
+    const automation = new Automation(f.db, f.metadata, actions);
+
+    // --- Vector A (PROBE 3A): mismatched query.from to policy-bound RelatedItem (early return at objects.ts:1036) ---
+    const accessA1 = await Access.load(f.db, tenantA1);
+    const accessB1 = await Access.load(f.db, tenantB1);
+    await new Objects(f.db, model, accessA1).create(
+      { type: 'TestRecord', id: 'src-1' },
+      { id: 'src-1', name: 'source-one', status: 'draft' },
+    );
+    await new Objects(f.db, model, accessB1).create(
+      { type: 'TestRecord', id: 'tb-a-1' },
+      { id: 'tb-a-1', name: 'tb-a-one', status: 'active' },
+    );
+    const wfA1 = await automation.workflow(accessA1, model, {
+      name: 'Vector A wf',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'VA' } } }],
+    });
+    const wfB1 = await automation.workflow(accessB1, model, {
+      name: 'Vector A Tenant B wf',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'VB1' } } }],
+    });
+    const ruleA1 = await automation.rule(accessA1, model, {
+      name: 'Mismatched query.from policy-bound target',
+      workflow: wfA1.id,
+      query: { type: 'TestRecord', from: { object: { type: 'TestRecord', id: 'src-1' }, link: 'relatedItems' } },
+      enabled: true,
+    });
+    await automation.rule(accessB1, model, {
+      name: 'Vector A Tenant B rule',
+      workflow: wfB1.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+
+    let trueCountA = 0;
+    for (let i = 0; i < 15; i++) {
+      if (await automation.scanObjectRules()) trueCountA++;
+      else break;
+    }
+    assert.ok(trueCountA <= 3, `Vector A mismatched query.from must converge without hot-spin (trueCount=${trueCountA})`);
+    const rowA1 = (await f.db.query<{ last_scan: Date | null; enabled: boolean; error: string | null }>(
+      `SELECT last_scan, enabled, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [ruleA1.id],
+    )).rows[0]!;
+    assert.ok(rowA1.last_scan !== null, 'Vector A rule must advance last_scan on Scan #1');
+    assert.equal(rowA1.enabled, true);
+    assert.equal(rowA1.error, null);
+    const tenantB1Runs = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [tenantB1.owner],
+    )).rows[0]!.n);
+    assert.equal(tenantB1Runs, 1, 'Vector A must not starve Tenant B');
+
+    // --- Vector B (PROBE 3B): valid derived-property rule traversing to org-scoped policy-bound OrgSecret (0 readable scopes -> early return at objects.ts:1039) ---
+    const accessA2 = await Access.load(f.db, tenantA2);
+    const accessB2 = await Access.load(f.db, tenantB2);
+    await new Objects(f.db, model, accessA2).create(
+      { type: 'TestRecord', id: 'drv-1' },
+      { id: 'drv-1', name: 'drv-one', status: 'active' },
+    );
+    await new Objects(f.db, model, accessB2).create(
+      { type: 'TestRecord', id: 'tb-b-1' },
+      { id: 'tb-b-1', name: 'tb-b-one', status: 'active' },
+    );
+    const wfA2 = await automation.workflow(accessA2, model, {
+      name: 'Vector B wf',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'VB' } } }],
+    });
+    const wfB2 = await automation.workflow(accessB2, model, {
+      name: 'Vector B Tenant B wf',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'VB2' } } }],
+    });
+    const ruleA2 = await automation.rule(accessA2, model, {
+      name: 'Derived org-scoped policy-bound rule',
+      workflow: wfA2.id,
+      query: { type: 'TestRecord', where: { status: 'active', orgSecretCount: 0 } },
+      enabled: true,
+    });
+    await automation.rule(accessB2, model, {
+      name: 'Vector B Tenant B rule',
+      workflow: wfB2.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+
+    let trueCountB = 0;
+    for (let i = 0; i < 15; i++) {
+      if (await automation.scanObjectRules()) trueCountB++;
+      else break;
+    }
+    assert.ok(trueCountB <= 3, `Vector B derived org-scoped policy rule must converge without hot-spin (trueCount=${trueCountB})`);
+    const rowA2 = (await f.db.query<{ last_scan: Date | null; enabled: boolean; error: string | null }>(
+      `SELECT last_scan, enabled, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [ruleA2.id],
+    )).rows[0]!;
+    assert.ok(rowA2.last_scan !== null, 'Vector B rule must advance last_scan on Scan #1');
+    assert.equal(rowA2.enabled, true);
+    assert.equal(rowA2.error, null);
+    const tenantA2Runs = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [tenantA2.owner],
+    )).rows[0]!.n);
+    assert.equal(tenantA2Runs, 1, 'Vector B valid derived rule must match and enqueue its own workflow run');
+    const tenantB2Runs = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [tenantB2.owner],
+    )).rows[0]!.n);
+    assert.equal(tenantB2Runs, 1, 'Vector B must not starve Tenant B');
+
+    // Subsequent idle polls across all 4 rules must emit 0 UPDATE object_rules.
+    const tracker = instrumentObjectRuleUpdates(f.db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        assert.equal(await automation.scanObjectRules(), false);
+      }
+      assert.equal(tracker.count(), 0, 'Post-convergence idle polls must emit 0 UPDATE object_rules');
+    } finally {
+      tracker.restore();
+    }
+  } finally {
+    await f.close();
+  }
+});
