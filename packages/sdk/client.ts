@@ -464,7 +464,13 @@ export class OntologyClient {
     return this.service<T>('get_bundle_policy', {}, options);
   }
   setBundlePolicy<T = Record<string, unknown>>(
-    input: { requiredPolicies: ({ policy: string; evaluatorKind?: 'pipeline_diff' | 'agent_eval' | 'static_check' | 'human_signoff' } | string)[] },
+    input: {
+      requiredPolicies: (Record<string, unknown> | string)[];
+      trustedEvaluators?: Record<string, unknown>;
+      requireDistinctFromCreator?: boolean;
+      enforcedArtifactKinds?: string[];
+      enforcedChangeClasses?: string[];
+    },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('set_bundle_policy', input, options);
@@ -499,6 +505,9 @@ export class OntologyClient {
   ) {
     return this.service<T>('diff_candidate_bundles', input, options);
   }
+  getBundleDeliveryProvenance<T = Record<string, unknown>>(bundleDigest: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_bundle_delivery_provenance', { bundleDigest }, options);
+  }
   registerComputeEndpoint<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
     return this.service<T>('register_compute_endpoint', input, options);
   }
@@ -515,13 +524,21 @@ export class OntologyClient {
     return this.service<T>('set_compute_endpoint_status', input, options);
   }
   invokeComputeEndpoint<T = Record<string, unknown>>(
-    input: { endpointId: string; functionName?: string; input: Record<string, unknown>; idempotencyKey?: string },
+    input: { endpointId?: string; name?: string; version?: string; functionName?: string; input: Record<string, unknown>; idempotencyKey?: string },
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('invoke_compute_endpoint', input, options);
   }
-  getComputeInvocation<T = Record<string, unknown>>(invocationId: string, options?: ServiceCallOptions) {
-    return this.service<T>('get_compute_invocation', { invocationId }, options);
+  getComputeInvocation<T = Record<string, unknown>>(
+    invocationId: string,
+    options?: ServiceCallOptions & { includeOutcomes?: boolean },
+  ) {
+    const { includeOutcomes, ...svcOpts } = options ?? {};
+    return this.service<T>(
+      'get_compute_invocation',
+      includeOutcomes !== undefined ? { invocationId, includeOutcomes } : { invocationId },
+      svcOpts,
+    );
   }
   completeComputeInvocation<T = Record<string, unknown>>(
     input: { invocationId: string; status: 'succeeded' | 'failed'; result?: unknown; error?: string; callbackId?: string; externalJobId?: string },
@@ -534,6 +551,71 @@ export class OntologyClient {
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('reconcile_compute_invocation', input, options);
+  }
+  registerTrainingRun<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('register_training_run', input, options);
+  }
+  completeTrainingRun<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('complete_training_run', input, options);
+  }
+  getTrainingRun<T = Record<string, unknown>>(trainingRunId: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_training_run', { trainingRunId }, options);
+  }
+  listTrainingRuns<T = Record<string, unknown>>(
+    input: { modelName?: string; targetVersion?: string; status?: string; limit?: number } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_training_runs', input, options);
+  }
+  registerModelArtifact<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('register_model_artifact', input, options);
+  }
+  getModelArtifact<T = Record<string, unknown>>(
+    input: { artifactId?: string; artifactDigest?: string; modelName?: string; modelVersion?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('get_model_artifact', input, options);
+  }
+  listModelArtifacts<T = Record<string, unknown>>(
+    input: { modelName?: string; modelVersion?: string; artifactKind?: string; artifactDigest?: string; trainingRunId?: string; limit?: number } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_model_artifacts', input, options);
+  }
+  bindEndpointModel<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('bind_endpoint_model', input, options);
+  }
+  rollbackEndpointModel<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('rollback_endpoint_model', input, options);
+  }
+  listEndpointModelBindings<T = Record<string, unknown>>(
+    input: { endpointId?: string; endpointName?: string; endpointVersion?: string; artifactDigest?: string; modelName?: string; modelVersion?: string; bindingStatus?: string; bundleDigest?: string; limit?: number } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_endpoint_model_bindings', input, options);
+  }
+  recordComputeOutcome<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
+    return this.service<T>('record_compute_outcome', input, options);
+  }
+  listComputeOutcomes<T = Record<string, unknown>>(
+    input: {
+      invocationId?: string;
+      endpointId?: string;
+      endpointName?: string;
+      modelArtifactDigest?: string;
+      modelName?: string;
+      modelVersion?: string;
+      outcomeLabel?: string;
+      linkedObjectType?: string;
+      linkedObjectId?: string;
+      decisionId?: string;
+      sinceObservedAt?: string;
+      untilObservedAt?: string;
+      limit?: number;
+    } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[] }>('list_compute_outcomes', input, options);
   }
   analyzeChangeImpact<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
     return this.service<T>('analyze_change_impact', input, options);

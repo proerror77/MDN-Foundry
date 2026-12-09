@@ -15,11 +15,13 @@ import {
   foundryDerivedPropertyRid,
   foundryFunctionRid,
   foundryInterfaceRid,
+  foundryModelArtifactRid,
   foundryObjectTypeRid,
   foundryOntologyRid,
   foundryPipelineRid,
   foundryProcessRid,
   foundryPropertyRid,
+  foundryTrainingRunRid,
   requireMdnRid,
 } from '../core/rid.js';
 import type { Classification } from '../ontology/classification.js';
@@ -312,6 +314,117 @@ export class ResourceCatalog {
         });
       }
 
+      const trainingRunRows = (await this.db.query<{
+        id: string;
+        model_name: string;
+        target_version: string;
+        status: string;
+        dataset_snapshot_digest: string | null;
+        pipeline_build_id: string | null;
+        classification: Classification;
+      }>(
+        `SELECT id, model_name, target_version, status, dataset_snapshot_digest, pipeline_build_id, classification
+         FROM ${this.db.schema}.ml_training_runs
+         WHERE owner=$1 AND ontology=$2
+         ORDER BY created_at DESC`,
+        [scopeOwner, ontologyId],
+        client,
+      )).rows;
+      const visibleTrainingRunRids = new Set<string>();
+      for (const row of trainingRunRows) {
+        try {
+          access.requireDataClassification(row.classification);
+        } catch {
+          continue;
+        }
+        const rid = foundryTrainingRunRid(row.id);
+        visibleTrainingRunRids.add(rid);
+        put({
+          rid,
+          kind: 'training-run',
+          name: `${row.model_name}@${row.target_version}`,
+          ontology: ontologyId,
+          owner: scopeOwner,
+          version: row.target_version,
+          status: row.status,
+          dependencies: [ontRid],
+          metadata: {
+            trainingRunId: row.id,
+            modelName: row.model_name,
+            targetVersion: row.target_version,
+            datasetSnapshotDigest: row.dataset_snapshot_digest,
+            pipelineBuildId: row.pipeline_build_id,
+          },
+        });
+      }
+
+      const modelArtifactRows = (await this.db.query<{
+        id: string;
+        artifact_digest: string;
+        model_name: string;
+        model_version: string;
+        artifact_kind: string;
+        artifact_uri: string;
+        training_run_id: string | null;
+        classification: Classification;
+      }>(
+        `SELECT id, artifact_digest, model_name, model_version, artifact_kind, artifact_uri, training_run_id, classification
+         FROM ${this.db.schema}.ml_model_artifacts
+         WHERE owner=$1 AND ontology=$2
+         ORDER BY model_name, model_version`,
+        [scopeOwner, ontologyId],
+        client,
+      )).rows;
+      const visibleModelArtifactRids = new Set<string>();
+      for (const row of modelArtifactRows) {
+        try {
+          access.requireDataClassification(row.classification);
+        } catch {
+          continue;
+        }
+        const rid = foundryModelArtifactRid(row.artifact_digest);
+        visibleModelArtifactRids.add(rid);
+        const deps = [ontRid];
+        if (row.training_run_id) {
+          const runRid = foundryTrainingRunRid(row.training_run_id);
+          if (visibleTrainingRunRids.has(runRid)) deps.push(runRid);
+        }
+        put({
+          rid,
+          kind: 'model-artifact',
+          name: `${row.model_name}@${row.model_version}`,
+          ontology: ontologyId,
+          owner: scopeOwner,
+          version: row.model_version,
+          status: 'immutable',
+          dependencies: deps,
+          metadata: {
+            artifactId: row.id,
+            artifactDigest: row.artifact_digest,
+            modelName: row.model_name,
+            modelVersion: row.model_version,
+            artifactKind: row.artifact_kind,
+            artifactUri: row.artifact_uri,
+            trainingRunId: row.training_run_id,
+          },
+        });
+      }
+
+      const activeBindingRows = (await this.db.query<{
+        endpoint_id: string;
+        artifact_digest: string;
+        model_name: string;
+        model_version: string;
+        bundle_digest: string | null;
+      }>(
+        `SELECT endpoint_id, artifact_digest, model_name, model_version, bundle_digest
+         FROM ${this.db.schema}.ml_endpoint_model_bindings
+         WHERE owner=$1 AND ontology=$2 AND binding_status='active'`,
+        [scopeOwner, ontologyId],
+        client,
+      )).rows;
+      const endpointActiveModel = new Map(activeBindingRows.map(r => [r.endpoint_id, r]));
+
       const computeRows = (await this.db.query<{
         id: string;
         name: string;
@@ -346,6 +459,14 @@ export class ResourceCatalog {
             functionToComputeEndpoints.set(fnName, list);
           }
         }
+        const activeBinding = endpointActiveModel.get(row.id);
+        const deps = [ontRid];
+        if (activeBinding) {
+          const artRid = foundryModelArtifactRid(activeBinding.artifact_digest);
+          if (visibleModelArtifactRids.has(artRid)) {
+            deps.push(artRid);
+          }
+        }
         put({
           rid,
           kind: 'compute-endpoint',
@@ -354,13 +475,21 @@ export class ResourceCatalog {
           owner: scopeOwner,
           version: row.version,
           status: row.status,
-          dependencies: [ontRid],
+          dependencies: deps,
           metadata: {
             endpointId: row.id,
             endpointKind: row.kind,
             executionMode: row.execution_mode,
             configDigest: row.config_digest,
             boundFunctions,
+            ...(activeBinding
+              ? {
+                  activeModelArtifactDigest: activeBinding.artifact_digest,
+                  activeModelName: activeBinding.model_name,
+                  activeModelVersion: activeBinding.model_version,
+                  bundleDigest: activeBinding.bundle_digest,
+                }
+              : {}),
           },
         });
       }
@@ -749,7 +878,7 @@ export class ResourceCatalog {
       SELECT * FROM history ORDER BY rid COLLATE "C" LIMIT $5
     `, params, client));
     // Historical manifests can reference a pipeline or endpoint whose current grants have changed.
-    const dataKinds = ['pipeline', 'data-connection', 'compute-endpoint'] as const;
+    const dataKinds = ['pipeline', 'data-connection', 'compute-endpoint', 'model-artifact', 'training-run'] as const;
     return result.rows.map(row => ({ ...row, ontology, owner, dependencies: dedupeSorted(row.dependencies.filter(rid =>
       visible.has(rid) || !dataKinds.some(kind => rid.startsWith(prefix + kind + '.')))) }));
   }

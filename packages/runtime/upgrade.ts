@@ -335,6 +335,221 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }, opts);
     },
   },
+  {
+    id: '0.20.0-ml-model-lifecycle-registry',
+    phase: 'expand',
+    description: 'Expand compute_invocations with immutable model artifact provenance columns and create ML model lifecycle tables (training runs, immutable model artifacts, endpoint bindings, prediction outcomes)',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const computeReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.compute_invocations`])).rows[0]?.reg;
+      if (computeReg) {
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'model_artifact_digest', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'model_name', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'model_version', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'model_binding_id', definition: 'uuid' }, opts);
+        await createIndexConcurrently(
+          db,
+          {
+            name: 'compute_invocations_model_artifact_idx',
+            table: 'compute_invocations',
+            definition: '(owner, ontology, model_artifact_digest, created_at DESC) WHERE model_artifact_digest IS NOT NULL',
+          },
+          opts,
+        );
+      }
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.ml_training_runs (
+           id uuid PRIMARY KEY,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           model_name text NOT NULL,
+           target_version text NOT NULL,
+           dataset_snapshot_digest text,
+           pipeline_build_id uuid,
+           input_snapshot_id uuid,
+           feature_spec_digest text,
+           hyperparameters jsonb NOT NULL DEFAULT '{}'::jsonb,
+           metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+           compute_endpoint_name text,
+           compute_invocation_id uuid,
+           classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+           status text NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')) DEFAULT 'queued',
+           error text,
+           metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+           created_by text NOT NULL,
+           created_at timestamptz NOT NULL DEFAULT now(),
+           started_at timestamptz,
+           completed_at timestamptz
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_training_runs_lookup', table: 'ml_training_runs', definition: '(owner, ontology, model_name, created_at DESC)' },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_training_runs_status_idx', table: 'ml_training_runs', definition: '(owner, ontology, status, created_at DESC)' },
+        opts,
+      );
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.ml_model_artifacts (
+           id uuid PRIMARY KEY,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           artifact_digest text NOT NULL CHECK (artifact_digest ~ '^[a-f0-9]{64}$'),
+           model_name text NOT NULL,
+           model_version text NOT NULL,
+           artifact_kind text NOT NULL CHECK (artifact_kind IN (
+             'weights_bundle',
+             'container_image',
+             'onnx_model',
+             'wasm_model',
+             'optimizer_package',
+             'prompt_model_bundle'
+           )),
+           artifact_uri text NOT NULL,
+           training_run_id uuid REFERENCES ${s}.ml_training_runs(id),
+           eval_summary jsonb NOT NULL DEFAULT '{}'::jsonb,
+           metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+           classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+           payload_digest text NOT NULL,
+           created_by text NOT NULL,
+           created_at timestamptz NOT NULL DEFAULT now(),
+           UNIQUE (owner, ontology, model_name, model_version)
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_model_artifacts_digest_idx', table: 'ml_model_artifacts', definition: '(owner, ontology, artifact_digest)' },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_model_artifacts_training_run_idx', table: 'ml_model_artifacts', definition: '(owner, ontology, training_run_id) WHERE training_run_id IS NOT NULL' },
+        opts,
+      );
+      const hasTrigger = (await db.query<{ exists: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM pg_trigger t
+           WHERE t.tgrelid = to_regclass($1) AND t.tgname = 'ml_model_artifacts_immutable' AND NOT t.tgisinternal
+         ) AS exists`,
+        [`${s}.ml_model_artifacts`],
+      )).rows[0]?.exists;
+      if (!hasTrigger) {
+        await runLockSafeDdl(
+          db,
+          `CREATE OR REPLACE FUNCTION ${s}.reject_ml_model_artifact_mutation() RETURNS trigger LANGUAGE plpgsql AS $ml_immut$
+           BEGIN
+             RAISE EXCEPTION 'ml_model_artifacts records are immutable and cannot be updated or deleted';
+           END $ml_immut$`,
+          opts,
+        );
+        await runLockSafeDdl(
+          db,
+          `CREATE OR REPLACE TRIGGER ml_model_artifacts_immutable
+             BEFORE UPDATE OR DELETE ON ${s}.ml_model_artifacts
+             FOR EACH STATEMENT EXECUTE FUNCTION ${s}.reject_ml_model_artifact_mutation()`,
+          opts,
+        );
+      }
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.ml_endpoint_model_bindings (
+           id uuid PRIMARY KEY,
+           sequence bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           endpoint_id uuid NOT NULL REFERENCES ${s}.compute_endpoints(id) ON DELETE CASCADE,
+           endpoint_name text NOT NULL,
+           endpoint_version text NOT NULL,
+           model_artifact_id uuid NOT NULL REFERENCES ${s}.ml_model_artifacts(id),
+           artifact_digest text NOT NULL CHECK (artifact_digest ~ '^[a-f0-9]{64}$'),
+           model_name text NOT NULL,
+           model_version text NOT NULL,
+           binding_status text NOT NULL CHECK (binding_status IN ('active', 'superseded', 'rolled_back')) DEFAULT 'active',
+           previous_binding_id uuid REFERENCES ${s}.ml_endpoint_model_bindings(id),
+           bundle_digest text REFERENCES ${s}.candidate_bundles(bundle_digest),
+           reason text,
+           bound_by text NOT NULL,
+           bound_at timestamptz NOT NULL DEFAULT now(),
+           deactivated_by text,
+           deactivated_at timestamptz
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'ml_endpoint_model_bindings_active_idx',
+          table: 'ml_endpoint_model_bindings',
+          definition: "(owner, ontology, endpoint_id) WHERE binding_status = 'active'",
+          unique: true,
+        },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_endpoint_model_bindings_history_idx', table: 'ml_endpoint_model_bindings', definition: '(owner, ontology, endpoint_id, sequence DESC)' },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_endpoint_model_bindings_artifact_idx', table: 'ml_endpoint_model_bindings', definition: '(owner, ontology, artifact_digest, sequence DESC)' },
+        opts,
+      );
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.ml_prediction_outcomes (
+           id uuid PRIMARY KEY,
+           owner text NOT NULL,
+           ontology text NOT NULL,
+           invocation_id uuid NOT NULL REFERENCES ${s}.compute_invocations(id) ON DELETE CASCADE,
+           endpoint_id uuid NOT NULL REFERENCES ${s}.compute_endpoints(id) ON DELETE CASCADE,
+           endpoint_name text NOT NULL,
+           endpoint_version text NOT NULL,
+           model_artifact_digest text,
+           model_name text,
+           model_version text,
+           input_digest text NOT NULL,
+           output_digest text,
+           predicted_result jsonb,
+           actual_value jsonb,
+           outcome_label text,
+           error_metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+           observed_at timestamptz NOT NULL DEFAULT now(),
+           linked_object_type text,
+           linked_object_id text,
+           decision_id text,
+           metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+           classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+           recorded_by text NOT NULL,
+           recorded_at timestamptz NOT NULL DEFAULT now()
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_prediction_outcomes_invocation_idx', table: 'ml_prediction_outcomes', definition: '(owner, ontology, invocation_id, observed_at DESC)' },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_prediction_outcomes_model_idx', table: 'ml_prediction_outcomes', definition: '(owner, ontology, model_artifact_digest, observed_at DESC) WHERE model_artifact_digest IS NOT NULL' },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        { name: 'ml_prediction_outcomes_object_idx', table: 'ml_prediction_outcomes', definition: '(owner, ontology, linked_object_type, linked_object_id) WHERE linked_object_type IS NOT NULL AND linked_object_id IS NOT NULL' },
+        opts,
+      );
+    },
+  },
   ASYNC_ACTOR_OWNER_MIGRATION,
 ];
 
