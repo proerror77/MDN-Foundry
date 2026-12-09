@@ -88,11 +88,15 @@ test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE 
     `CREATE TRIGGER "quoted_trg" AFTER INSERT OR UPDATE OF a, "b" OR DELETE OR TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".fn()`,
     `CREATE TRIGGER "my""trg" BEFORE TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".fn()`,
     `CREATE TRIGGER "my""trg" BEFORE UPDATE OF "col""1", "truncate" OR DELETE OR TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".reject_ml_model_artifact_mutation()`,
+    `CREATE OR REPLACE TRIGGER U&"my_u_trg" BEFORE TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".reject_ml_model_artifact_mutation()`,
+    `CREATE OR REPLACE TRIGGER u&"my!005ftrg" UESCAPE '!' BEFORE UPDATE OF U&"col!0031" UESCAPE '!' OR TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".fn()`,
     `/* safe trigger */ CREATE OR REPLACE TRIGGER t1 /* event */ BEFORE UPDATE OR DELETE OR TRUNCATE ON eigos.ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION eigos.fn()`,
     `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "eigos".aifde_apply_outbox TO "svc-truncate-worker"`,
     `GRANT SELECT ON TABLE "eigos".aifde_apply_outbox TO "svc-truncate-*"`,
+    `GRANT SELECT ON TABLE "eigos".aifde_apply_outbox TO U&"svc-\\0074runcate"`,
     `GRANT EXECUTE ON FUNCTION "eigos".reject_ml_model_artifact_mutation() TO "role""drop""truncate"`,
     `CREATE TABLE "eigos".safe_quoted_cols (id uuid PRIMARY KEY, "truncate" text, "drop table" text, "set not null" text)`,
+    `INSERT INTO "eigos".storage_identity (singleton) VALUES (true) ON CONFLICT (singleton) DO UPDATE SET id = gen_random_uuid() WHERE 'do not truncate' <> ''`,
     solutionInstallJobsDdl('"eigos"'),
   ]) {
     assert.doesNotThrow(() => assertOnlineSafeDdl(allowed), `Must allow safe DDL: ${allowed}`);
@@ -134,6 +138,25 @@ test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE 
     `SELECT "unclosed TRUNCATE TABLE eigos.objects`,
     `SELECT E'unclosed TRUNCATE TABLE eigos.objects`,
     `SELECT $q$unclosed TRUNCATE TABLE eigos.objects`,
+    // Round-3 R2-1: DO LANGUAGE <Sconst> bypasses
+    `DO LANGUAGE 'plpgsql' 'BEGIN TRUNCATE TABLE eigos.objects; END;';`,
+    `DO LANGUAGE E'plpgsql' 'BEGIN TRUNCATE TABLE eigos.objects; END;';`,
+    `DO LANGUAGE $$plpgsql$$ 'BEGIN TRUNCATE TABLE eigos.objects; END;';`,
+    `DO LANGUAGE U&'plpgsql' 'BEGIN TRUNCATE TABLE eigos.objects; END;';`,
+    `DO LANGUAGE U&'plpgsql' UESCAPE '!' U&'!0042EGIN !0054RUNCATE TABLE eigos.objects; END;' UESCAPE '!';`,
+    `SELECT 1; /* comment */ DO LANGUAGE 'plpgsql' 'BEGIN TRUNCATE TABLE eigos.objects; END;';`,
+    // Round-3 R2-3: Unicode escape literals U&'...' / u&'...' / UESCAPE / \+000054
+    `DO $$ BEGIN EXECUTE U&'\\0054RUNCATE TABLE eigos.objects'; END $$;`,
+    `DO $$ BEGIN EXECUTE U&'!0054RUNCATE TABLE eigos.objects' UESCAPE '!'; END $$;`,
+    `DO $outer$ BEGIN EXECUTE U&'!0054RUNCATE TABLE eigos.objects' UESCAPE $$!$$; END $outer$;`,
+    `DO $$ BEGIN EXECUTE U&'!0054RUNCATE TABLE eigos.objects' UESCAPE U&'\\0021'; END $$;`,
+    `DO $$ BEGIN EXECUTE U&'\\+000054RUNCATE TABLE eigos.objects'; END $$;`,
+    `CREATE OR REPLACE FUNCTION eigos.evil() RETURNS void LANGUAGE plpgsql AS 'BEGIN EXECUTE U&''\\0054RUNCATE TABLE eigos.objects''; END;';`,
+    `CREATE OR REPLACE FUNCTION eigos.evil() RETURNS void LANGUAGE plpgsql AS U&'\\0042EGIN \\0054RUNCATE TABLE eigos.objects; END;';`,
+    `SELECT U&'a''b'; TRUNCATE TABLE eigos.objects;`,
+    `SELECT U&"a'b"; TRUNCATE TABLE eigos.objects;`,
+    `SELECT U&"unclosed TRUNCATE TABLE eigos.objects`,
+    `SELECT U&'unclosed TRUNCATE TABLE eigos.objects`,
   ]) {
     assert.throws(
       () => assertOnlineSafeDdl(forbidden),
@@ -148,12 +171,27 @@ test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE 
     `DO $$ BEGIN EXECUTE 'DROP/*comment*/TABLE eigos.objects'; END $$;`,
     `DO $$ BEGIN EXECUTE 'DROP '\n'TABLE eigos.objects'; END $$;`,
     `DO LANGUAGE plpgsql E'BEGIN DROP TABLE eigos.objects; END';`,
+    `DO LANGUAGE 'plpgsql' E'BEGIN DROP TABLE eigos.objects; END;';`,
+    `DO $$ BEGIN EXECUTE u&'\\0044ROP TABLE eigos.objects'; END $$;`,
+    `DO $$ BEGIN EXECUTE U&'DROP\\002F\\002Ac\\002A\\002FTABLE eigos.objects'; END $$;`,
     `CREATE FUNCTION eigos.bad() RETURNS void LANGUAGE plpgsql AS 'BEGIN DROP TABLE eigos.objects; END';`,
   ]) {
     assert.throws(
       () => assertOnlineSafeDdl(forbiddenDrop),
       /DROP TABLE is a contract-phase operation forbidden in online mode/i,
       `Must reject DROP TABLE bypass: ${forbiddenDrop}`,
+    );
+  }
+
+  // Round-3 R2-2: MAX_LEX_DEPTH must fail closed on 9-level nested DO/EXECUTE blocks
+  for (const deepNested of [
+    `DO $d1$ BEGIN EXECUTE $d2$ DO $d3$ BEGIN EXECUTE $d4$ DO $d5$ BEGIN EXECUTE $d6$ DO $d7$ BEGIN EXECUTE $d8$ DO $d9$ BEGIN DROP /*c*/ TABLE eigos.objects; END $d9$ $d8$; END $d7$ $d6$; END $d5$ $d4$; END $d3$ $d2$; END $d1$;`,
+    `DO $d1$ BEGIN EXECUTE $d2$ DO $d3$ BEGIN EXECUTE $d4$ DO $d5$ BEGIN EXECUTE $d6$ DO $d7$ BEGIN EXECUTE $d8$ DO $d9$ BEGIN EXECUTE E'\\x54RUNCATE TABLE eigos.objects'; END $d9$ $d8$; END $d7$ $d6$; END $d5$ $d4$; END $d3$ $d2$; END $d1$;`,
+  ]) {
+    assert.throws(
+      () => assertOnlineSafeDdl(deepNested),
+      /maximum lexical nesting depth/i,
+      `Must fail closed on excessive lexical nesting: ${deepNested}`,
     );
   }
 });

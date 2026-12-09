@@ -69,7 +69,7 @@ function rawSchemaName(db: Database): string {
 }
 
 const MAX_LEX_DEPTH = 8;
-const INLINE_CODE_STRING_PREFIX_RE = /(?:\bDO(?:\s+LANGUAGE\s+(?:"__ident__"|[a-z_][a-z0-9_$]*))?|\bAS)\s*$/i;
+const INLINE_CODE_STRING_PREFIX_RE = /\bAS\s*$/i;
 
 function isPgIdentStart(ch: string): boolean {
   const code = ch.charCodeAt(0);
@@ -84,6 +84,16 @@ function isPgIdentCont(ch: string): boolean {
   return isPgIdentStart(ch)
     || (code >= 48 && code <= 57)
     || code === 36;
+}
+
+function isSqlSpace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
+}
+
+function emitUnicodeCodePoint(cp: number): string {
+  if (cp >= 0xd800 && cp <= 0xdfff) return String.fromCharCode(cp);
+  if (cp >= 0 && cp <= 0x10ffff) return String.fromCodePoint(cp);
+  return ' ';
 }
 
 function matchDollarTag(sql: string, start: number): string | null {
@@ -143,13 +153,12 @@ function scanSingleQuotedString(
         }
       }
       if (next === 'u' && /^[0-9a-fA-F]{4}/.test(sql.slice(i + 2))) {
-        content += String.fromCharCode(parseInt(sql.slice(i + 2, i + 6), 16));
+        content += emitUnicodeCodePoint(parseInt(sql.slice(i + 2, i + 6), 16));
         i += 6;
         continue;
       }
       if (next === 'U' && /^[0-9a-fA-F]{8}/.test(sql.slice(i + 2))) {
-        const cp = parseInt(sql.slice(i + 2, i + 10), 16);
-        content += cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+        content += emitUnicodeCodePoint(parseInt(sql.slice(i + 2, i + 10), 16));
         i += 10;
         continue;
       }
@@ -218,25 +227,162 @@ function scanContinuedSingleQuotedString(
 }
 
 /**
+ * Skips SQL whitespace and comments (`--` and nested `/* ... *\/`), returning the next index
+ * (or the position of an unclosed block comment so callers fail closed).
+ */
+function skipSqlWhitespaceAndComments(sql: string, start: number): number {
+  const n = sql.length;
+  let i = start;
+  while (i < n) {
+    const ch = sql[i]!;
+    if (isSqlSpace(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      i += 2;
+      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      let depthCount = 1;
+      let j = i + 2;
+      while (j < n && depthCount > 0) {
+        if (sql[j] === '/' && sql[j + 1] === '*') {
+          depthCount++;
+          j += 2;
+        } else if (sql[j] === '*' && sql[j + 1] === '/') {
+          depthCount--;
+          j += 2;
+        } else {
+          j++;
+        }
+      }
+      if (depthCount !== 0) break;
+      i = j;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * Parses an optional PostgreSQL `UESCAPE <Sconst>` clause following `U&'...'` or `U&"..."`.
+ * Only consumes the clause when a valid closed 1-character string literal follows `UESCAPE`.
+ */
+function scanOptionalUescape(sql: string, start: number): { escChar: string; end: number } {
+  const n = sql.length;
+  const kwStart = skipSqlWhitespaceAndComments(sql, start);
+  if (kwStart + 7 > n || sql.slice(kwStart, kwStart + 7).toUpperCase() !== 'UESCAPE') {
+    return { escChar: '\\', end: start };
+  }
+  if (kwStart + 7 < n && isPgIdentCont(sql[kwStart + 7]!)) {
+    return { escChar: '\\', end: start };
+  }
+  const litStart = skipSqlWhitespaceAndComments(sql, kwStart + 7);
+  if (litStart >= n) return { escChar: '\\', end: start };
+
+  let scanned: { closed: true; end: number; content: string } | { closed: false } = { closed: false };
+  const ch = sql[litStart]!;
+  if (ch === "'") {
+    scanned = scanContinuedSingleQuotedString(sql, litStart, false);
+  } else if ((ch === 'E' || ch === 'e') && sql[litStart + 1] === "'") {
+    scanned = scanContinuedSingleQuotedString(sql, litStart + 1, true);
+  } else if ((ch === 'U' || ch === 'u') && sql[litStart + 1] === '&' && sql[litStart + 2] === "'") {
+    const rawU = scanContinuedSingleQuotedString(sql, litStart + 2, false);
+    if (rawU.closed) {
+      scanned = { closed: true, end: rawU.end, content: decodeUnicodeEscapes(rawU.content, '\\') };
+    }
+  } else if (ch === '$') {
+    const tag = matchDollarTag(sql, litStart);
+    if (tag) {
+      const closeIdx = sql.indexOf(tag, litStart + tag.length);
+      if (closeIdx !== -1) {
+        scanned = { closed: true, end: closeIdx + tag.length, content: sql.slice(litStart + tag.length, closeIdx) };
+      }
+    }
+  }
+  if (!scanned.closed || scanned.content.length !== 1) {
+    return { escChar: '\\', end: start };
+  }
+  return { escChar: scanned.content, end: scanned.end };
+}
+
+/**
+ * Decodes PostgreSQL SQL-standard Unicode escapes (`<esc><esc>`, `<esc>XXXX`, `<esc>+XXXXXX`)
+ * inside a `U&'...'` / `u&'...'` literal using `escChar` (default `\`).
+ */
+function decodeUnicodeEscapes(raw: string, escChar: string): string {
+  let out = '';
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    if (raw[i] !== escChar) {
+      out += raw[i]!;
+      i++;
+      continue;
+    }
+    if (raw[i + 1] === escChar) {
+      out += escChar;
+      i += 2;
+      continue;
+    }
+    if (raw[i + 1] === '+' && i + 8 <= n && /^[0-9a-fA-F]{6}$/.test(raw.slice(i + 2, i + 8))) {
+      out += emitUnicodeCodePoint(parseInt(raw.slice(i + 2, i + 8), 16));
+      i += 8;
+      continue;
+    }
+    if (i + 5 <= n && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 1, i + 5))) {
+      out += emitUnicodeCodePoint(parseInt(raw.slice(i + 1, i + 5), 16));
+      i += 5;
+      continue;
+    }
+    out += raw[i]!;
+    i++;
+  }
+  return out;
+}
+
+/**
  * Single-pass PostgreSQL lexer for online DDL safety verification:
  * - Strips `--` line comments (terminated by `\n` or `\r`) and nested `/* ... *\/` block comments
  *   (failing closed on unclosed block comments).
- * - Handles standard `'...'` and C-style escape `E'...'` / `e'...'` literals (including `\'`, `\\`,
- *   hex/octal/unicode escapes, `''`, and newline continuations), failing closed on unclosed quotes.
- * - Replaces double-quoted identifiers (`"..."`, supporting escaped `""`) with `"__ident__"` so
- *   identifiers containing `'`, `--`, `/*`, or forbidden keywords (e.g. role `"svc-truncate-*"`)
- *   neither desynchronize the lexer nor trigger false positives.
+ * - Handles standard `'...'`, C-style escape `E'...'` / `e'...'`, and SQL-standard Unicode escape
+ *   `U&'...'` / `u&'...'` (with optional `UESCAPE` and newline continuations), failing closed on
+ *   unclosed quotes or excessive lexical nesting (`depth >= MAX_LEX_DEPTH`).
+ * - Replaces double-quoted identifiers (`"..."` and `U&"..."` / `u&"..."` with optional `UESCAPE`,
+ *   supporting escaped `""`) with `"__ident__"` so identifiers containing `'`, `--`, `/*`, Unicode
+ *   escapes, or forbidden keywords (e.g. role `"svc-truncate-*"`) neither desynchronize the lexer
+ *   nor trigger false positives.
  * - Matches dollar-quoted boundaries (`$$...$$` and `$tag$...$tag$`) explicitly so contents inside
  *   dollar quotes can never desync outer SQL, while recursively stripping only comments and normalizing
- *   quoted identifiers inside dollar-quoted / inline `DO` / `AS` code bodies so unsafe DDL (including
- *   `DO $$ BEGIN EXECUTE 'TRUNCATE/DROP ...'; END $$`) remains visible to safety checks.
+ *   quoted identifiers inside dollar-quoted bodies, `DO ...;` statements (including all `DO LANGUAGE
+ *   <Sconst>` forms), and `AS '...'` inline code bodies so unsafe DDL remains visible to safety checks.
  */
 function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer', depth = 0): string {
+  if (depth >= MAX_LEX_DEPTH) {
+    throw new InvalidInput(`Online DDL exceeds maximum lexical nesting depth (${MAX_LEX_DEPTH})`);
+  }
   let out = '';
   let i = 0;
   const n = sql.length;
+  let atStatementStart = true;
+  let inDoStatement = false;
   while (i < n) {
     const ch = sql[i]!;
+    if (isSqlSpace(ch)) {
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      out += ch;
+      atStatementStart = true;
+      inDoStatement = false;
+      i++;
+      continue;
+    }
     if (ch === '-' && sql[i + 1] === '-') {
       out += ' ';
       i += 2;
@@ -263,11 +409,13 @@ function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer
       } else {
         // Unclosed block comment: fail closed by leaving remainder visible to DDL rules.
         out += '/*';
+        atStatementStart = false;
         i += 2;
       }
       continue;
     }
     if (ch === '"') {
+      atStatementStart = false;
       const scanned = scanDoubleQuotedIdent(sql, i);
       if (scanned.closed) {
         out += '"__ident__"';
@@ -279,15 +427,49 @@ function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer
       }
       continue;
     }
+    if ((ch === 'U' || ch === 'u') && sql[i + 1] === '&' && sql[i + 2] === '"') {
+      atStatementStart = false;
+      const scanned = scanDoubleQuotedIdent(sql, i + 2);
+      if (scanned.closed) {
+        const uesc = scanOptionalUescape(sql, scanned.end);
+        out += '"__ident__"';
+        i = uesc.end;
+      } else {
+        // Unclosed Unicode quoted identifier: fail closed.
+        out += sql.slice(i, i + 3);
+        i += 3;
+      }
+      continue;
+    }
+    if ((ch === 'U' || ch === 'u') && sql[i + 1] === '&' && sql[i + 2] === "'") {
+      atStatementStart = false;
+      const scanned = scanContinuedSingleQuotedString(sql, i + 2, false);
+      if (!scanned.closed) {
+        out += sql.slice(i, i + 3);
+        i += 3;
+        continue;
+      }
+      const uesc = scanOptionalUescape(sql, scanned.end);
+      if (mode === 'body' || inDoStatement || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
+        const decoded = decodeUnicodeEscapes(scanned.content, uesc.escChar);
+        const inner = stripSqlCommentsAndStrings(decoded, 'body', depth + 1);
+        out += `'${inner}'`;
+      } else {
+        out += "''";
+      }
+      i = uesc.end;
+      continue;
+    }
     if ((ch === 'E' || ch === 'e') && sql[i + 1] === "'") {
+      atStatementStart = false;
       const scanned = scanContinuedSingleQuotedString(sql, i + 1, true);
       if (!scanned.closed) {
         out += `${ch}'`;
         i += 2;
         continue;
       }
-      if (mode === 'body' || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
-        const inner = depth < MAX_LEX_DEPTH ? stripSqlCommentsAndStrings(scanned.content, 'body', depth + 1) : scanned.content;
+      if (mode === 'body' || inDoStatement || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
+        const inner = stripSqlCommentsAndStrings(scanned.content, 'body', depth + 1);
         out += `'${inner}'`;
       } else {
         out += "''";
@@ -296,14 +478,15 @@ function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer
       continue;
     }
     if (ch === "'") {
+      atStatementStart = false;
       const scanned = scanContinuedSingleQuotedString(sql, i, false);
       if (!scanned.closed) {
         out += "'";
         i++;
         continue;
       }
-      if (mode === 'body' || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
-        const inner = depth < MAX_LEX_DEPTH ? stripSqlCommentsAndStrings(scanned.content, 'body', depth + 1) : scanned.content;
+      if (mode === 'body' || inDoStatement || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
+        const inner = stripSqlCommentsAndStrings(scanned.content, 'body', depth + 1);
         out += `'${inner}'`;
       } else {
         out += "''";
@@ -312,6 +495,7 @@ function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer
       continue;
     }
     if (ch === '$') {
+      atStatementStart = false;
       const tag = matchDollarTag(sql, i);
       if (tag) {
         const bodyStart = i + tag.length;
@@ -322,7 +506,7 @@ function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer
           i = bodyStart;
         } else {
           const body = sql.slice(bodyStart, closeIdx);
-          const cleanedBody = depth < MAX_LEX_DEPTH ? stripSqlCommentsAndStrings(body, 'body', depth + 1) : body;
+          const cleanedBody = stripSqlCommentsAndStrings(body, 'body', depth + 1);
           out += ` ${tag} ${cleanedBody} ${tag} `;
           i = closeIdx + tag.length;
         }
@@ -335,10 +519,16 @@ function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer
     if (isPgIdentStart(ch)) {
       let j = i + 1;
       while (j < n && isPgIdentCont(sql[j]!)) j++;
-      out += sql.slice(i, j);
+      const ident = sql.slice(i, j);
+      if (mode === 'outer' && atStatementStart && ident.toUpperCase() === 'DO') {
+        inDoStatement = true;
+      }
+      atStatementStart = false;
+      out += ident;
       i = j;
       continue;
     }
+    atStatementStart = false;
     out += ch;
     i++;
   }
