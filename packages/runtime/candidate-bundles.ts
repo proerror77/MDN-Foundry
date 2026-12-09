@@ -11,6 +11,7 @@ import {
   foundryDerivedPropertyRid,
   foundryFunctionRid,
   foundryInterfaceRid,
+  foundryModelArtifactRid,
   foundryObjectTypeRid,
   foundryPipelineRid,
   foundryProcessRid,
@@ -67,6 +68,7 @@ export const bundleArtifactKindSchema = z.enum([
   'policy_revision',
   'compute_endpoint',
   'solution_overlay',
+  'model_artifact',
 ]);
 export type BundleArtifactKind = z.infer<typeof bundleArtifactKindSchema>;
 
@@ -79,6 +81,7 @@ export const bundleChangeClassSchema = z.enum([
   'agent_change',
   'solution_change',
   'external_artifact_change',
+  'model_change',
 ]);
 export type BundleChangeClass = z.infer<typeof bundleChangeClassSchema>;
 
@@ -192,6 +195,7 @@ export const externalArtifactKindSchema = z.enum([
   'policy_revision',
   'compute_endpoint',
   'solution_overlay',
+  'model_artifact',
 ]);
 
 export const externalArtifactRefSchema = z.strictObject({
@@ -199,8 +203,37 @@ export const externalArtifactRefSchema = z.strictObject({
   kind: externalArtifactKindSchema,
   version: z.string().min(1).max(128),
   digest: digestHexSchema,
-});
+  modelArtifactDigest: digestHexSchema.optional(),
+  modelName: z.string().min(1).max(120).optional(),
+  modelVersion: z.string().min(1).max(64).optional(),
+}).refine(
+  v => !(v.modelArtifactDigest && v.modelArtifactDigest !== v.digest),
+  { message: 'External artifact modelArtifactDigest must match digest when provided' },
+);
 export type ExternalArtifactRef = z.infer<typeof externalArtifactRefSchema>;
+
+export const bundleArtifactRefSchema = z.strictObject({
+  kind: bundleArtifactKindSchema,
+  rid: z.string().min(1).max(320).refine(isValidMdnRid, 'Invalid MDN RID').optional(),
+  name: z.string().min(1).max(120).optional(),
+  version: z.string().min(1).max(128).optional(),
+  digest: digestHexSchema.optional(),
+  modelArtifactDigest: digestHexSchema.optional(),
+  modelName: z.string().min(1).max(120).optional(),
+  modelVersion: z.string().min(1).max(64).optional(),
+  endpointId: z.uuid().optional(),
+  endpointName: z.string().min(1).max(80).optional(),
+  endpointVersion: z.string().min(1).max(64).optional(),
+  trainingRunId: z.uuid().optional(),
+  artifactUri: z.string().min(1).max(2048).optional(),
+}).refine(
+  v => Boolean(v.digest ?? v.modelArtifactDigest),
+  { message: 'Bundle artifactRef requires digest or modelArtifactDigest' },
+).refine(
+  v => !(v.digest && v.modelArtifactDigest && v.digest !== v.modelArtifactDigest),
+  { message: 'Bundle artifactRef digest and modelArtifactDigest must match when both are provided' },
+);
+export type BundleArtifactRef = z.infer<typeof bundleArtifactRefSchema>;
 
 export const createCandidateBundleSchema = z.strictObject({
   name: bundleNameSchema,
@@ -212,6 +245,7 @@ export const createCandidateBundleSchema = z.strictObject({
   agentConfigDigest: digestHexSchema.optional(),
   solutionConfigDigest: digestHexSchema.optional(),
   externalArtifacts: z.record(z.string().min(1).max(120), externalArtifactRefSchema).default({}),
+  artifactRefs: z.array(bundleArtifactRefSchema).max(128).optional(),
 });
 
 export const diffCandidateBundlesSchema = z.strictObject({
@@ -274,6 +308,50 @@ export interface CandidateBundleManifest {
   agentConfigDigest: string | null;
   solutionConfigDigest: string | null;
   externalArtifacts?: Record<string, ExternalArtifactRef>;
+  artifactRefs?: BundleArtifactRef[];
+}
+
+export interface ModelArtifactProvenanceEntry {
+  rid: string;
+  modelArtifactDigest: string;
+  modelName: string | null;
+  modelVersion: string | null;
+  endpointId: string | null;
+  endpointName: string | null;
+  endpointVersion: string | null;
+  trainingRunId: string | null;
+  artifactUri: string | null;
+}
+
+export interface ApolloDeliveryProvenance {
+  candidate_digest: string;
+  bundle_digest: string;
+  ontology: string;
+  ontology_release: string;
+  projection_fingerprint: string;
+  state: CandidateBundleRecord['state'];
+  artifact_kinds: BundleArtifactKind[];
+  change_classes: BundleChangeClass[];
+  model_artifacts: ModelArtifactProvenanceEntry[];
+  evolve_provenance: {
+    candidate_digest: string;
+    base_bundle_digest: string | null;
+    ontology_release: string;
+    model_artifact_digests: string[];
+    model_artifacts: ModelArtifactProvenanceEntry[];
+    created_by: string;
+    created_at: string;
+    gate_passed?: boolean;
+    verified_policies?: string[];
+    evaluations?: {
+      policy: string;
+      evaluatorKind: EvaluatorKind;
+      passed: boolean;
+      recordedBy: string;
+      recordedAt: string;
+      evalSuiteDigest: string | null;
+    }[];
+  };
 }
 
 export interface CandidateBundleDiff {
@@ -288,6 +366,7 @@ export interface CandidateBundleDiff {
   pipelines: { added: string[]; removed: string[]; changed: string[] };
   componentDigests: { added: string[]; removed: string[]; changed: string[] };
   externalArtifacts: { added: string[]; removed: string[]; changed: string[] };
+  artifactRefs: { added: string[]; removed: string[]; changed: string[] };
 }
 
 export interface CandidateBundleRecord {
@@ -588,6 +667,202 @@ function requiresDistinctFromCreator(
   return false;
 }
 
+function normalizeBundleArtifactRef(ref: BundleArtifactRef): BundleArtifactRef {
+  const resolvedDigest = (ref.modelArtifactDigest ?? ref.digest)?.toLowerCase();
+  if (ref.kind === 'model_artifact' && resolvedDigest) {
+    return {
+      kind: 'model_artifact',
+      rid: ref.rid ?? foundryModelArtifactRid(resolvedDigest),
+      ...(ref.name ?? ref.modelName ? { name: ref.name ?? ref.modelName } : {}),
+      ...(ref.version ?? ref.modelVersion ? { version: ref.version ?? ref.modelVersion } : {}),
+      digest: resolvedDigest,
+      modelArtifactDigest: resolvedDigest,
+      ...(ref.modelName ? { modelName: ref.modelName } : {}),
+      ...(ref.modelVersion ? { modelVersion: ref.modelVersion } : {}),
+      ...(ref.endpointId ? { endpointId: ref.endpointId } : {}),
+      ...(ref.endpointName ? { endpointName: ref.endpointName } : {}),
+      ...(ref.endpointVersion ? { endpointVersion: ref.endpointVersion } : {}),
+      ...(ref.trainingRunId ? { trainingRunId: ref.trainingRunId } : {}),
+      ...(ref.artifactUri ? { artifactUri: ref.artifactUri } : {}),
+    };
+  }
+  return {
+    kind: ref.kind,
+    ...(ref.rid ? { rid: ref.rid } : {}),
+    ...(ref.name ? { name: ref.name } : {}),
+    ...(ref.version ? { version: ref.version } : {}),
+    ...(ref.digest ? { digest: ref.digest.toLowerCase() } : {}),
+    ...(ref.modelArtifactDigest ? { modelArtifactDigest: ref.modelArtifactDigest.toLowerCase() } : {}),
+    ...(ref.modelName ? { modelName: ref.modelName } : {}),
+    ...(ref.modelVersion ? { modelVersion: ref.modelVersion } : {}),
+    ...(ref.endpointId ? { endpointId: ref.endpointId } : {}),
+    ...(ref.endpointName ? { endpointName: ref.endpointName } : {}),
+    ...(ref.endpointVersion ? { endpointVersion: ref.endpointVersion } : {}),
+    ...(ref.trainingRunId ? { trainingRunId: ref.trainingRunId } : {}),
+    ...(ref.artifactUri ? { artifactUri: ref.artifactUri } : {}),
+  };
+}
+
+function artifactRefSortKey(ref: BundleArtifactRef): string {
+  return [
+    ref.kind,
+    ref.modelName ?? ref.name ?? '',
+    ref.modelVersion ?? ref.version ?? '',
+    ref.modelArtifactDigest ?? ref.digest ?? '',
+    ref.rid ?? '',
+    ref.endpointId ?? '',
+  ].join('|');
+}
+
+function artifactRefDiffKey(ref: BundleArtifactRef): string {
+  if (ref.kind === 'model_artifact') {
+    if (ref.modelName && ref.modelVersion) return `model_artifact:${ref.modelName}@${ref.modelVersion}`;
+    if (ref.modelName) return `model_artifact:${ref.modelName}`;
+  }
+  if (ref.name) return `${ref.kind}:${ref.name}`;
+  if (ref.rid) return ref.rid;
+  return `${ref.kind}:${ref.modelArtifactDigest ?? ref.digest ?? 'unknown'}`;
+}
+
+export function extractModelArtifactProvenance(manifest: CandidateBundleManifest): ModelArtifactProvenanceEntry[] {
+  const entries = new Map<string, ModelArtifactProvenanceEntry>();
+  for (const ref of manifest.artifactRefs ?? []) {
+    if (ref.kind !== 'model_artifact') continue;
+    const artDigest = (ref.modelArtifactDigest ?? ref.digest)?.toLowerCase();
+    if (!artDigest) continue;
+    const key = `${artDigest}|${ref.modelName ?? ''}|${ref.modelVersion ?? ''}`;
+    entries.set(key, {
+      rid: ref.rid ?? foundryModelArtifactRid(artDigest),
+      modelArtifactDigest: artDigest,
+      modelName: ref.modelName ?? ref.name ?? null,
+      modelVersion: ref.modelVersion ?? ref.version ?? null,
+      endpointId: ref.endpointId ?? null,
+      endpointName: ref.endpointName ?? null,
+      endpointVersion: ref.endpointVersion ?? null,
+      trainingRunId: ref.trainingRunId ?? null,
+      artifactUri: ref.artifactUri ?? null,
+    });
+  }
+  for (const [alias, ext] of Object.entries(manifest.externalArtifacts ?? {})) {
+    if (ext.kind !== 'model_artifact') continue;
+    const artDigest = (ext.modelArtifactDigest ?? ext.digest).toLowerCase();
+    const key = `${artDigest}|${ext.modelName ?? alias}|${ext.modelVersion ?? ext.version}`;
+    if (!entries.has(key)) {
+      entries.set(key, {
+        rid: ext.rid,
+        modelArtifactDigest: artDigest,
+        modelName: ext.modelName ?? alias,
+        modelVersion: ext.modelVersion ?? ext.version,
+        endpointId: null,
+        endpointName: null,
+        endpointVersion: null,
+        trainingRunId: null,
+        artifactUri: null,
+      });
+    }
+  }
+  return [...entries.values()].sort((a, b) =>
+    `${a.modelName ?? ''}|${a.modelVersion ?? ''}|${a.modelArtifactDigest}`.localeCompare(
+      `${b.modelName ?? ''}|${b.modelVersion ?? ''}|${b.modelArtifactDigest}`,
+    ),
+  );
+}
+
+export function buildApolloDeliveryProvenance(
+  bundle: CandidateBundleRecord,
+  options: {
+    baseBundle?: CandidateBundleRecord | null;
+    gatePassed?: boolean;
+    verifiedPolicies?: string[];
+    evaluations?: BundleEvaluationRecord[];
+  } = {},
+): ApolloDeliveryProvenance {
+  const artifactKinds = [...deriveBundleArtifactKinds(bundle)].sort();
+  const changeClasses = [...deriveBundleChangeClasses(bundle, options.baseBundle)].sort();
+  const modelArtifacts = extractModelArtifactProvenance(bundle.manifest);
+  const modelArtifactDigests = [...new Set(modelArtifacts.map(m => m.modelArtifactDigest))].sort();
+  return {
+    candidate_digest: bundle.bundleDigest,
+    bundle_digest: bundle.bundleDigest,
+    ontology: bundle.ontology,
+    ontology_release: bundle.ontologyRelease,
+    projection_fingerprint: bundle.projectionFingerprint,
+    state: bundle.state,
+    artifact_kinds: artifactKinds,
+    change_classes: changeClasses,
+    model_artifacts: modelArtifacts,
+    evolve_provenance: {
+      candidate_digest: bundle.bundleDigest,
+      base_bundle_digest: bundle.baseBundleDigest,
+      ontology_release: bundle.ontologyRelease,
+      model_artifact_digests: modelArtifactDigests,
+      model_artifacts: modelArtifacts,
+      created_by: bundle.createdBy,
+      created_at: bundle.createdAt,
+      ...(options.gatePassed !== undefined ? { gate_passed: options.gatePassed } : {}),
+      ...(options.verifiedPolicies !== undefined ? { verified_policies: options.verifiedPolicies } : {}),
+      ...(options.evaluations !== undefined
+        ? {
+            evaluations: options.evaluations.map(ev => ({
+              policy: ev.policy,
+              evaluatorKind: ev.evaluatorKind,
+              passed: ev.passed,
+              recordedBy: ev.recordedBy,
+              recordedAt: ev.recordedAt,
+              evalSuiteDigest: ev.evalSuiteDigest,
+            })),
+          }
+        : {}),
+    },
+  };
+}
+
+async function verifyModelArtifactRefsIntegrity(
+  db: Database,
+  scopeOwner: string,
+  ontologyId: string,
+  manifest: CandidateBundleManifest,
+  client?: Sql,
+): Promise<void> {
+  const modelEntries = extractModelArtifactProvenance(manifest);
+  if (modelEntries.length === 0) return;
+
+  for (const entry of modelEntries) {
+    if (entry.modelName && entry.modelVersion) {
+      const existingByNameVersion = (await db.query<{ artifact_digest: string }>(
+        `SELECT artifact_digest FROM ${db.schema}.ml_model_artifacts
+         WHERE owner=$1 AND ontology=$2 AND model_name=$3 AND model_version=$4
+         LIMIT 1`,
+        [scopeOwner, ontologyId, entry.modelName, entry.modelVersion],
+        client,
+      )).rows[0];
+      if (existingByNameVersion && existingByNameVersion.artifact_digest.toLowerCase() !== entry.modelArtifactDigest) {
+        throw new Conflict(
+          `Candidate bundle model_artifact "${entry.modelName}@${entry.modelVersion}" digest (${entry.modelArtifactDigest.slice(0, 12)}) does not match persisted immutable ModelArtifact (${existingByNameVersion.artifact_digest.slice(0, 12)})`,
+        );
+      }
+    }
+    const existingByDigest = (await db.query<{ model_name: string; model_version: string }>(
+      `SELECT model_name, model_version FROM ${db.schema}.ml_model_artifacts
+       WHERE owner=$1 AND ontology=$2 AND artifact_digest=$3`,
+      [scopeOwner, ontologyId, entry.modelArtifactDigest],
+      client,
+    )).rows;
+    if (existingByDigest.length > 0 && (entry.modelName || entry.modelVersion)) {
+      const anyMatch = existingByDigest.some(
+        row =>
+          (!entry.modelName || row.model_name === entry.modelName)
+          && (!entry.modelVersion || row.model_version === entry.modelVersion),
+      );
+      if (!anyMatch) {
+        throw new Conflict(
+          `Candidate bundle model_artifact digest ${entry.modelArtifactDigest.slice(0, 12)} does not match persisted modelName/modelVersion`,
+        );
+      }
+    }
+  }
+}
+
 function deriveBundleArtifactKinds(bundle: CandidateBundleRecord): Set<BundleArtifactKind> {
   const kinds = new Set<BundleArtifactKind>(['ontology_release']);
   if (Object.keys(bundle.manifest.pipelines ?? {}).length > 0) kinds.add('pipeline');
@@ -597,6 +872,9 @@ function deriveBundleArtifactKinds(bundle: CandidateBundleRecord): Set<BundleArt
   for (const ext of Object.values(bundle.manifest.externalArtifacts ?? {})) {
     kinds.add(ext.kind);
   }
+  for (const ref of bundle.manifest.artifactRefs ?? []) {
+    kinds.add(ref.kind);
+  }
   return kinds;
 }
 
@@ -605,6 +883,14 @@ function deriveBundleChangeClasses(
   baseBundle?: CandidateBundleRecord | null,
 ): Set<BundleChangeClass> {
   const classes = new Set<BundleChangeClass>();
+  const currentModels = extractModelArtifactProvenance(bundle.manifest);
+  const nonModelArtifactRefs = (m: CandidateBundleManifest) =>
+    (m.artifactRefs ?? []).filter(r => r.kind !== 'model_artifact');
+  const nonModelExternalArtifacts = (m: CandidateBundleManifest) =>
+    Object.fromEntries(
+      Object.entries(m.externalArtifacts ?? {}).filter(([, v]) => v.kind !== 'model_artifact'),
+    );
+
   if (baseBundle) {
     if (bundle.manifest.projectionFingerprint !== baseBundle.manifest.projectionFingerprint) {
       classes.add('projection_change');
@@ -624,7 +910,14 @@ function deriveBundleChangeClasses(
     if (bundle.manifest.solutionConfigDigest !== baseBundle.manifest.solutionConfigDigest) {
       classes.add('solution_change');
     }
-    if (digest(bundle.manifest.externalArtifacts ?? {}) !== digest(baseBundle.manifest.externalArtifacts ?? {})) {
+    const baseModels = extractModelArtifactProvenance(baseBundle.manifest);
+    if (digest(currentModels) !== digest(baseModels)) {
+      classes.add('model_change');
+    }
+    if (
+      digest(nonModelExternalArtifacts(bundle.manifest)) !== digest(nonModelExternalArtifacts(baseBundle.manifest))
+      || digest(nonModelArtifactRefs(bundle.manifest)) !== digest(nonModelArtifactRefs(baseBundle.manifest))
+    ) {
       classes.add('external_artifact_change');
     }
   } else {
@@ -633,7 +926,13 @@ function deriveBundleChangeClasses(
     if (Object.keys(bundle.manifest.componentDigests ?? {}).length > 0) classes.add('function_change');
     if (bundle.manifest.agentConfigDigest) classes.add('agent_change');
     if (bundle.manifest.solutionConfigDigest) classes.add('solution_change');
-    if (Object.keys(bundle.manifest.externalArtifacts ?? {}).length > 0) classes.add('external_artifact_change');
+    if (currentModels.length > 0) classes.add('model_change');
+    if (
+      Object.keys(nonModelExternalArtifacts(bundle.manifest)).length > 0
+      || nonModelArtifactRefs(bundle.manifest).length > 0
+    ) {
+      classes.add('external_artifact_change');
+    }
   }
   return classes;
 }
@@ -705,6 +1004,11 @@ function canonicalManifest(manifest: CandidateBundleManifest): CandidateBundleMa
   const sortedExternal = externalKeys.length > 0
     ? Object.fromEntries(externalKeys.map(k => [k, manifest.externalArtifacts![k]!]))
     : undefined;
+  const normalizedRefs = manifest.artifactRefs && manifest.artifactRefs.length > 0
+    ? manifest.artifactRefs
+        .map(normalizeBundleArtifactRef)
+        .sort((a, b) => artifactRefSortKey(a).localeCompare(artifactRefSortKey(b)))
+    : undefined;
   return {
     owner: manifest.owner,
     ontology: manifest.ontology,
@@ -715,6 +1019,7 @@ function canonicalManifest(manifest: CandidateBundleManifest): CandidateBundleMa
     agentConfigDigest: manifest.agentConfigDigest,
     solutionConfigDigest: manifest.solutionConfigDigest,
     ...(sortedExternal ? { externalArtifacts: sortedExternal } : {}),
+    ...(normalizedRefs ? { artifactRefs: normalizedRefs } : {}),
   };
 }
 
@@ -1017,6 +1322,9 @@ export async function requireBundleEvaluation(
     }
   }
 
+  // Ensure any immutable model_artifact references match persisted ml_model_artifacts (fail closed on digest mismatch)
+  await verifyModelArtifactRefsIntegrity(db, bundle.owner, model.document.id, bundle.manifest, client);
+
   // Load base bundle (when referenced) to evaluate change-class enforcement scope
   let baseBundle: CandidateBundleRecord | null = null;
   if (bundle.baseBundleDigest) {
@@ -1274,6 +1582,10 @@ export class CandidateBundles {
       }
     }
 
+    const normalizedArtifactRefs = input.artifactRefs && input.artifactRefs.length > 0
+      ? input.artifactRefs.map(normalizeBundleArtifactRef)
+      : undefined;
+
     const manifest = canonicalManifest({
       owner: scopeOwner,
       ontology: model.document.id,
@@ -1284,10 +1596,12 @@ export class CandidateBundles {
       agentConfigDigest: input.agentConfigDigest ?? null,
       solutionConfigDigest: input.solutionConfigDigest ?? null,
       ...(Object.keys(input.externalArtifacts).length > 0 ? { externalArtifacts: input.externalArtifacts } : {}),
+      ...(normalizedArtifactRefs ? { artifactRefs: normalizedArtifactRefs } : {}),
     });
     const bundleDigest = digest(manifest);
 
     return this.db.withOwner(access.actorOwner, async () => {
+      await verifyModelArtifactRefsIntegrity(this.db, scopeOwner, model.document.id, manifest, client);
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.candidate_bundles
           (bundle_digest, owner, ontology, name, base_bundle_digest, ontology_release, projection_fingerprint, manifest, state, created_by)
@@ -1513,6 +1827,10 @@ export class CandidateBundles {
       status: PolicyGateStatus;
       evaluation?: BundleEvaluationRecord;
     }[];
+    artifactKinds: BundleArtifactKind[];
+    changeClasses: BundleChangeClass[];
+    baseBundle: CandidateBundleRecord | null;
+    latestEvaluations: BundleEvaluationRecord[];
   }> {
     let baseBundle: CandidateBundleRecord | null = null;
     if (bundle.baseBundleDigest) {
@@ -1535,7 +1853,8 @@ export class CandidateBundles {
       [bundle.bundleDigest, bundle.owner],
       client,
     );
-    const latestByPolicy = new Map(rows.map(r => [String(r.policy), mapEvalRow(r)]));
+    const latestEvaluations = rows.map(mapEvalRow);
+    const latestByPolicy = new Map(latestEvaluations.map(ev => [ev.policy, ev]));
     const now = Date.now();
     const policies = requiredPolicies.map(req => {
       const latest = latestByPolicy.get(req.policy);
@@ -1547,6 +1866,10 @@ export class CandidateBundles {
     return {
       passed: policies.every(p => p.status === 'passed' || p.status === 'not_applicable'),
       policies,
+      artifactKinds: [...artifactKinds].sort(),
+      changeClasses: [...changeClasses].sort(),
+      baseBundle,
+      latestEvaluations,
     };
   }
 
@@ -1558,12 +1881,16 @@ export class CandidateBundles {
     client?: Sql,
   ): Promise<{
     bundleDigest: string;
+    candidate_digest: string;
     passed: boolean;
+    artifactKinds: BundleArtifactKind[];
+    changeClasses: BundleChangeClass[];
     policies: {
       policy: string;
       status: PolicyGateStatus;
       evaluation?: BundleEvaluationRecord;
     }[];
+    evolve_provenance: ApolloDeliveryProvenance['evolve_provenance'];
   }> {
     const bundle = await this.get(access, model, bundleDigest, client);
     const { requiredPolicies, policyConfig } = await this.candidatePoliciesWithConfig(
@@ -1578,7 +1905,47 @@ export class CandidateBundles {
     const result = await this.db.withOwner(access.actorOwner, () =>
       this.evaluateGateInternal(bundle, required, policyConfig, client),
     );
-    return { bundleDigest: bundle.bundleDigest, ...result };
+    const verifiedPolicies = result.policies.filter(p => p.status === 'passed').map(p => p.policy);
+    const apollo = buildApolloDeliveryProvenance(bundle, {
+      baseBundle: result.baseBundle,
+      gatePassed: result.passed,
+      verifiedPolicies,
+      evaluations: result.latestEvaluations,
+    });
+    return {
+      bundleDigest: bundle.bundleDigest,
+      candidate_digest: apollo.candidate_digest,
+      passed: result.passed,
+      artifactKinds: result.artifactKinds,
+      changeClasses: result.changeClasses,
+      policies: result.policies,
+      evolve_provenance: apollo.evolve_provenance,
+    };
+  }
+
+  async getDeliveryProvenance(
+    access: Access,
+    model: PublishedOntology,
+    bundleDigest: string,
+    client?: Sql,
+  ): Promise<ApolloDeliveryProvenance> {
+    const bundle = await this.get(access, model, bundleDigest, client);
+    const { requiredPolicies, policyConfig } = await this.candidatePoliciesWithConfig(
+      access,
+      model,
+      bundleDigest,
+      client,
+    );
+    const gate = await this.db.withOwner(access.actorOwner, () =>
+      this.evaluateGateInternal(bundle, requiredPolicies, policyConfig, client),
+    );
+    const verifiedPolicies = gate.policies.filter(p => p.status === 'passed').map(p => p.policy);
+    return buildApolloDeliveryProvenance(bundle, {
+      baseBundle: gate.baseBundle,
+      gatePassed: gate.passed,
+      verifiedPolicies,
+      evaluations: gate.latestEvaluations,
+    });
   }
 
   async diffBundles(
@@ -1619,6 +1986,12 @@ export class CandidateBundles {
       base.manifest.externalArtifacts ?? {},
       target.manifest.externalArtifacts ?? {},
     );
+    const toArtifactRefMap = (refs?: readonly BundleArtifactRef[]): Record<string, BundleArtifactRef> =>
+      Object.fromEntries((refs ?? []).map(ref => [artifactRefDiffKey(ref), ref]));
+    const artifactRefs = diffRecordMap(
+      toArtifactRefMap(base.manifest.artifactRefs),
+      toArtifactRefMap(target.manifest.artifactRefs),
+    );
 
     const changedLayers: string[] = [];
     if (ontologyReleaseChanged) changedLayers.push('ontologyRelease');
@@ -1631,6 +2004,9 @@ export class CandidateBundles {
     if (solutionConfigChanged) changedLayers.push('solutionConfigDigest');
     if (externalArtifacts.added.length || externalArtifacts.removed.length || externalArtifacts.changed.length) {
       changedLayers.push('externalArtifacts');
+    }
+    if (artifactRefs.added.length || artifactRefs.removed.length || artifactRefs.changed.length) {
+      changedLayers.push('artifactRefs');
     }
 
     return {
@@ -1661,6 +2037,7 @@ export class CandidateBundles {
       pipelines,
       componentDigests,
       externalArtifacts,
+      artifactRefs,
     };
   }
 

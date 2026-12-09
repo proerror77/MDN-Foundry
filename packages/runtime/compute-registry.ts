@@ -6,7 +6,11 @@ import { isIP, type LookupFunction } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
-import { foundryComputeEndpointRid } from '../core/rid.js';
+import {
+  foundryComputeEndpointRid,
+  foundryModelArtifactRid,
+  foundryTrainingRunRid,
+} from '../core/rid.js';
 import {
   classificationSchema,
   combineClassification,
@@ -63,10 +67,33 @@ export const computeInvocationStatusSchema = z.enum([
 export type ComputeInvocationStatus = z.infer<typeof computeInvocationStatusSchema>;
 
 const endpointNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/);
+const modelNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
 const versionSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/);
+const sha256HexSchema = z.string().regex(/^[a-fA-F0-9]{64}$/);
+const artifactUriSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .regex(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/, 'artifactUri must be a valid URI with scheme (e.g. s3://, oci://, https://)');
 const secretRefSchema = z.string().regex(/^[A-Za-z0-9_./:@#-]{1,200}$/);
 const authHeaderSchema = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
 const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
+
+export const trainingRunStatusSchema = z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled']);
+export type TrainingRunStatus = z.infer<typeof trainingRunStatusSchema>;
+
+export const modelArtifactKindSchema = z.enum([
+  'weights_bundle',
+  'container_image',
+  'onnx_model',
+  'wasm_model',
+  'optimizer_package',
+  'prompt_model_bundle',
+]);
+export type ModelArtifactKind = z.infer<typeof modelArtifactKindSchema>;
+
+export const endpointModelBindingStatusSchema = z.enum(['active', 'superseded', 'rolled_back']);
+export type EndpointModelBindingStatus = z.infer<typeof endpointModelBindingStatusSchema>;
 
 export const registerComputeEndpointSchema = z.strictObject({
   name: endpointNameSchema,
@@ -83,6 +110,10 @@ export const registerComputeEndpointSchema = z.strictObject({
   inputSchema: z.record(z.string(), z.unknown()).default({ type: 'object' }),
   outputSchema: z.record(z.string(), z.unknown()).default({ type: 'object' }),
   boundFunctions: z.array(z.string().min(1).max(120)).max(64).default([]),
+  modelArtifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  bundleDigest: sha256HexSchema.optional(),
 });
 
 export const listComputeEndpointsSchema = z.strictObject({
@@ -138,6 +169,161 @@ export interface ComputeInvokeAuditOptions {
 
 export const getComputeInvocationSchema = z.strictObject({
   invocationId: z.uuid(),
+  includeOutcomes: z.boolean().optional(),
+});
+
+export const registerTrainingRunSchema = z.strictObject({
+  modelName: modelNameSchema,
+  targetVersion: versionSchema,
+  datasetSnapshotDigest: z.string().min(1).max(128).optional(),
+  pipelineBuildId: z.uuid().optional(),
+  inputSnapshotId: z.uuid().optional(),
+  featureSpecDigest: z.string().min(1).max(128).optional(),
+  hyperparameters: z.record(z.string(), z.unknown()).default({}),
+  metrics: z.record(z.string(), z.unknown()).default({}),
+  computeEndpointName: endpointNameSchema.optional(),
+  invocationId: z.uuid().optional(),
+  status: z.enum(['queued', 'running']).default('queued'),
+  startedAt: z.iso.datetime({ offset: true }).optional(),
+  classification: classificationSchema.default(internalClassification),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+});
+
+export const completeTrainingRunSchema = z.strictObject({
+  trainingRunId: z.uuid(),
+  status: z.enum(['running', 'succeeded', 'failed', 'cancelled']),
+  metrics: z.record(z.string(), z.unknown()).optional(),
+  error: z.string().min(1).max(2000).optional(),
+  computeEndpointName: endpointNameSchema.optional(),
+  invocationId: z.uuid().optional(),
+  startedAt: z.iso.datetime({ offset: true }).optional(),
+  completedAt: z.iso.datetime({ offset: true }).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+}).refine(
+  v => !(v.status === 'succeeded' && v.error !== undefined),
+  { message: 'Succeeded training runs must not include error' },
+);
+
+export const getTrainingRunSchema = z.strictObject({
+  trainingRunId: z.uuid(),
+});
+
+export const listTrainingRunsSchema = z.strictObject({
+  modelName: modelNameSchema.optional(),
+  targetVersion: versionSchema.optional(),
+  status: trainingRunStatusSchema.optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+});
+
+export const registerModelArtifactSchema = z.strictObject({
+  artifactDigest: sha256HexSchema,
+  modelName: modelNameSchema,
+  modelVersion: versionSchema,
+  artifactKind: modelArtifactKindSchema,
+  artifactUri: artifactUriSchema,
+  trainingRunId: z.uuid().optional(),
+  evalSummary: z.record(z.string(), z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  classification: classificationSchema.default(internalClassification),
+});
+
+export const getModelArtifactSchema = z.strictObject({
+  artifactId: z.uuid().optional(),
+  artifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+}).refine(
+  v => Boolean(v.artifactId || v.artifactDigest || (v.modelName && v.modelVersion)),
+  { message: 'Get model artifact requires artifactId, artifactDigest, or both modelName and modelVersion' },
+);
+
+export const listModelArtifactsSchema = z.strictObject({
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  artifactKind: modelArtifactKindSchema.optional(),
+  artifactDigest: sha256HexSchema.optional(),
+  trainingRunId: z.uuid().optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+});
+
+export const bindEndpointModelSchema = z.strictObject({
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  endpointVersion: versionSchema.optional(),
+  artifactId: z.uuid().optional(),
+  artifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  bundleDigest: sha256HexSchema.optional(),
+  transition: z.enum(['bind', 'promote', 'rollback']).default('bind'),
+  reason: z.string().min(1).max(1000).optional(),
+}).refine(
+  v => Boolean(v.endpointId || v.endpointName),
+  { message: 'Bind endpoint model requires either endpointId or endpointName' },
+).refine(
+  v => Boolean(v.artifactId || v.artifactDigest || (v.modelName && v.modelVersion)),
+  { message: 'Bind endpoint model requires artifactId, artifactDigest, or both modelName and modelVersion' },
+);
+
+export const rollbackEndpointModelSchema = z.strictObject({
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  endpointVersion: versionSchema.optional(),
+  targetArtifactDigest: sha256HexSchema.optional(),
+  artifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  bundleDigest: sha256HexSchema.optional(),
+  reason: z.string().min(1).max(1000).optional(),
+}).refine(
+  v => Boolean(v.endpointId || v.endpointName),
+  { message: 'Rollback endpoint model requires either endpointId or endpointName' },
+);
+
+export const listEndpointModelBindingsSchema = z.strictObject({
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  endpointVersion: versionSchema.optional(),
+  artifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  bindingStatus: endpointModelBindingStatusSchema.optional(),
+  bundleDigest: sha256HexSchema.optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+});
+
+export const recordComputeOutcomeSchema = z.strictObject({
+  invocationId: z.uuid(),
+  actualValue: z.unknown().optional(),
+  outcomeLabel: z.string().min(1).max(200).optional(),
+  errorMetrics: z.record(z.string(), z.unknown()).default({}),
+  observedAt: z.iso.datetime({ offset: true }).optional(),
+  linkedObjectType: z.string().min(1).max(120).optional(),
+  linkedObjectId: z.string().min(1).max(256).optional(),
+  decisionId: z.string().min(1).max(256).optional(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+}).refine(
+  v => v.actualValue !== undefined || v.outcomeLabel !== undefined || Object.keys(v.errorMetrics).length > 0,
+  { message: 'Outcome requires at least one of actualValue, outcomeLabel, or errorMetrics' },
+).refine(
+  v => Boolean(v.linkedObjectType) === Boolean(v.linkedObjectId),
+  { message: 'linkedObjectType and linkedObjectId must be provided together' },
+);
+
+export const listComputeOutcomesSchema = z.strictObject({
+  invocationId: z.uuid().optional(),
+  endpointId: z.uuid().optional(),
+  endpointName: endpointNameSchema.optional(),
+  modelArtifactDigest: sha256HexSchema.optional(),
+  modelName: modelNameSchema.optional(),
+  modelVersion: versionSchema.optional(),
+  outcomeLabel: z.string().min(1).max(200).optional(),
+  linkedObjectType: z.string().min(1).max(120).optional(),
+  linkedObjectId: z.string().min(1).max(256).optional(),
+  decisionId: z.string().min(1).max(256).optional(),
+  sinceObservedAt: z.iso.datetime({ offset: true }).optional(),
+  untilObservedAt: z.iso.datetime({ offset: true }).optional(),
+  limit: z.number().int().min(1).max(500).default(100),
 });
 
 export const completeComputeInvocationSchema = z.strictObject({
@@ -164,6 +350,17 @@ export const reconcileComputeInvocationSchema = z.strictObject({
   { message: 'Failed reconciliations require an error message; succeeded reconciliations must not include error' },
 );
 
+export interface ActiveEndpointModelBindingSummary {
+  bindingId: string;
+  modelArtifactId: string;
+  artifactDigest: string;
+  modelName: string;
+  modelVersion: string;
+  bundleDigest: string | null;
+  boundBy: string;
+  boundAt: string;
+}
+
 export interface ComputeEndpointRecord {
   id: string;
   rid: string;
@@ -185,13 +382,117 @@ export interface ComputeEndpointRecord {
   boundFunctions: string[];
   configDigest: string;
   status: ComputeEndpointStatus;
+  activeModelBinding: ActiveEndpointModelBindingSummary | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface TrainingRunRecord {
+  id: string;
+  rid: string;
+  owner: string;
+  ontology: string;
+  modelName: string;
+  targetVersion: string;
+  datasetSnapshotDigest: string | null;
+  pipelineBuildId: string | null;
+  inputSnapshotId: string | null;
+  featureSpecDigest: string | null;
+  hyperparameters: Record<string, unknown>;
+  metrics: Record<string, unknown>;
+  computeEndpointName: string | null;
+  invocationId: string | null;
+  classification: Classification;
+  status: TrainingRunStatus;
+  error: string | null;
+  metadata: Record<string, unknown>;
+  createdBy: string;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface ModelArtifactRecord {
+  id: string;
+  rid: string;
+  owner: string;
+  ontology: string;
+  artifactDigest: string;
+  modelName: string;
+  modelVersion: string;
+  artifactKind: ModelArtifactKind;
+  artifactUri: string;
+  trainingRunId: string | null;
+  evalSummary: Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  classification: Classification;
+  createdBy: string;
+  createdAt: string;
+  duplicate?: boolean;
+}
+
+export interface EndpointModelBindingRecord {
+  id: string;
+  sequence: number;
+  owner: string;
+  ontology: string;
+  endpointId: string;
+  endpointRid: string;
+  endpointName: string;
+  endpointVersion: string;
+  modelArtifactId: string;
+  modelArtifactRid: string;
+  artifactDigest: string;
+  modelName: string;
+  modelVersion: string;
+  bindingStatus: EndpointModelBindingStatus;
+  previousBindingId: string | null;
+  bundleDigest: string | null;
+  reason: string | null;
+  boundBy: string;
+  boundAt: string;
+  deactivatedBy: string | null;
+  deactivatedAt: string | null;
+}
+
+export interface EndpointModelBindingTransitionResult {
+  binding: EndpointModelBindingRecord;
+  previousBinding: EndpointModelBindingRecord | null;
+  unchanged: boolean;
+}
+
+export interface PredictionOutcomeRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  invocationId: string;
+  endpointId: string;
+  endpointRid: string;
+  endpointName: string;
+  endpointVersion: string;
+  modelArtifactDigest: string | null;
+  modelName: string | null;
+  modelVersion: string | null;
+  inputDigest: string;
+  outputDigest: string | null;
+  predictedResult: unknown;
+  actualValue: unknown;
+  outcomeLabel: string | null;
+  errorMetrics: Record<string, unknown>;
+  observedAt: string;
+  linkedObjectType: string | null;
+  linkedObjectId: string | null;
+  decisionId: string | null;
+  metadata: Record<string, unknown>;
+  classification: Classification;
+  recordedBy: string;
+  recordedAt: string;
+}
+
 export interface ComputeInvocationRecord {
   id: string;
+  invocationId: string;
   owner: string;
   ontology: string;
   endpointId: string;
@@ -204,18 +505,27 @@ export interface ComputeInvocationRecord {
   outputDigest: string | null;
   endpointConfigDigest: string | null;
   idempotencyKey: string | null;
+  modelArtifactDigest: string | null;
+  modelName: string | null;
+  modelVersion: string | null;
+  modelBindingId: string | null;
   durationMs: number;
   result: unknown;
   error: string | null;
   actor: string;
   createdAt: string;
   completedAt: string | null;
+  outcomes?: PredictionOutcomeRecord[];
 }
+
+export type InvokeComputeResult = ComputeInvocationRecord;
 
 export interface ComputeRegistryOptions {
   secrets?: DataConnectionSecretResolver;
   allowLocalHttp?: boolean;
   dnsLookup?: DataConnectionDnsLookup;
+  outcomeSqlitePath?: string;
+  outcomeStore?: SqliteMlOutcomeStore;
 }
 
 const VALID_JSON_SCHEMA_TYPES = new Set([
@@ -494,6 +804,140 @@ export function validateComputeJsonSchema(
   }
 }
 
+export function mlModelLifecycleTablesDdl(s: string): string {
+  return `
+    CREATE TABLE IF NOT EXISTS ${s}.ml_training_runs (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      model_name text NOT NULL,
+      target_version text NOT NULL,
+      dataset_snapshot_digest text,
+      pipeline_build_id uuid,
+      input_snapshot_id uuid,
+      feature_spec_digest text,
+      hyperparameters jsonb NOT NULL DEFAULT '{}'::jsonb,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      compute_endpoint_name text,
+      compute_invocation_id uuid,
+      classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+      status text NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')) DEFAULT 'queued',
+      error text,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      started_at timestamptz,
+      completed_at timestamptz
+    );
+    CREATE INDEX IF NOT EXISTS ml_training_runs_lookup
+      ON ${s}.ml_training_runs (owner, ontology, model_name, created_at DESC);
+    CREATE INDEX IF NOT EXISTS ml_training_runs_status_idx
+      ON ${s}.ml_training_runs (owner, ontology, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS ${s}.ml_model_artifacts (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      artifact_digest text NOT NULL CHECK (artifact_digest ~ '^[a-f0-9]{64}$'),
+      model_name text NOT NULL,
+      model_version text NOT NULL,
+      artifact_kind text NOT NULL CHECK (artifact_kind IN (
+        'weights_bundle',
+        'container_image',
+        'onnx_model',
+        'wasm_model',
+        'optimizer_package',
+        'prompt_model_bundle'
+      )),
+      artifact_uri text NOT NULL,
+      training_run_id uuid REFERENCES ${s}.ml_training_runs(id),
+      eval_summary jsonb NOT NULL DEFAULT '{}'::jsonb,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+      payload_digest text NOT NULL,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (owner, ontology, model_name, model_version)
+    );
+    CREATE INDEX IF NOT EXISTS ml_model_artifacts_digest_idx
+      ON ${s}.ml_model_artifacts (owner, ontology, artifact_digest);
+    CREATE INDEX IF NOT EXISTS ml_model_artifacts_training_run_idx
+      ON ${s}.ml_model_artifacts (owner, ontology, training_run_id)
+      WHERE training_run_id IS NOT NULL;
+    CREATE OR REPLACE FUNCTION ${s}.reject_ml_model_artifact_mutation() RETURNS trigger LANGUAGE plpgsql AS $ml_immut$
+    BEGIN
+      RAISE EXCEPTION 'ml_model_artifacts records are immutable and cannot be updated or deleted';
+    END $ml_immut$;
+    CREATE OR REPLACE TRIGGER ml_model_artifacts_immutable
+      BEFORE UPDATE OR DELETE OR TRUNCATE ON ${s}.ml_model_artifacts
+      FOR EACH STATEMENT EXECUTE FUNCTION ${s}.reject_ml_model_artifact_mutation();
+
+    CREATE TABLE IF NOT EXISTS ${s}.ml_endpoint_model_bindings (
+      id uuid PRIMARY KEY,
+      sequence bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      endpoint_id uuid NOT NULL REFERENCES ${s}.compute_endpoints(id) ON DELETE CASCADE,
+      endpoint_name text NOT NULL,
+      endpoint_version text NOT NULL,
+      model_artifact_id uuid NOT NULL REFERENCES ${s}.ml_model_artifacts(id),
+      artifact_digest text NOT NULL CHECK (artifact_digest ~ '^[a-f0-9]{64}$'),
+      model_name text NOT NULL,
+      model_version text NOT NULL,
+      binding_status text NOT NULL CHECK (binding_status IN ('active', 'superseded', 'rolled_back')) DEFAULT 'active',
+      previous_binding_id uuid REFERENCES ${s}.ml_endpoint_model_bindings(id),
+      bundle_digest text REFERENCES ${s}.candidate_bundles(bundle_digest),
+      reason text,
+      bound_by text NOT NULL,
+      bound_at timestamptz NOT NULL DEFAULT now(),
+      deactivated_by text,
+      deactivated_at timestamptz
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ml_endpoint_model_bindings_active_idx
+      ON ${s}.ml_endpoint_model_bindings (owner, ontology, endpoint_id)
+      WHERE binding_status = 'active';
+    CREATE INDEX IF NOT EXISTS ml_endpoint_model_bindings_history_idx
+      ON ${s}.ml_endpoint_model_bindings (owner, ontology, endpoint_id, sequence DESC);
+    CREATE INDEX IF NOT EXISTS ml_endpoint_model_bindings_artifact_idx
+      ON ${s}.ml_endpoint_model_bindings (owner, ontology, artifact_digest, sequence DESC);
+
+    CREATE TABLE IF NOT EXISTS ${s}.ml_prediction_outcomes (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      invocation_id uuid NOT NULL REFERENCES ${s}.compute_invocations(id) ON DELETE CASCADE,
+      endpoint_id uuid NOT NULL REFERENCES ${s}.compute_endpoints(id) ON DELETE CASCADE,
+      endpoint_name text NOT NULL,
+      endpoint_version text NOT NULL,
+      model_artifact_digest text,
+      model_name text,
+      model_version text,
+      input_digest text NOT NULL,
+      output_digest text,
+      predicted_result jsonb,
+      actual_value jsonb,
+      outcome_label text,
+      error_metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      observed_at timestamptz NOT NULL DEFAULT now(),
+      linked_object_type text,
+      linked_object_id text,
+      decision_id text,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      classification jsonb NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}'::jsonb,
+      recorded_by text NOT NULL,
+      recorded_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_invocation_idx
+      ON ${s}.ml_prediction_outcomes (owner, ontology, invocation_id, observed_at DESC);
+    CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_model_idx
+      ON ${s}.ml_prediction_outcomes (owner, ontology, model_artifact_digest, observed_at DESC)
+      WHERE model_artifact_digest IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_object_idx
+      ON ${s}.ml_prediction_outcomes (owner, ontology, linked_object_type, linked_object_id)
+      WHERE linked_object_type IS NOT NULL AND linked_object_id IS NOT NULL;
+  `;
+}
+
 export async function initializeComputeRegistry(db: Database): Promise<void> {
   const s = db.schema;
   await db.query(`
@@ -540,6 +984,10 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       output_schema jsonb,
       endpoint_config_digest text,
       idempotency_key text,
+      model_artifact_digest text,
+      model_name text,
+      model_version text,
+      model_binding_id uuid,
       request_payload jsonb,
       duration_ms integer NOT NULL DEFAULT 0,
       result jsonb,
@@ -557,6 +1005,14 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       ADD COLUMN IF NOT EXISTS endpoint_config_digest text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS idempotency_key text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS model_artifact_digest text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS model_name text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS model_version text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS model_binding_id uuid;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS request_payload jsonb;
     ALTER TABLE ${s}.compute_invocations
@@ -594,6 +1050,9 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
     CREATE UNIQUE INDEX IF NOT EXISTS compute_invocations_idempotency_key_idx
       ON ${s}.compute_invocations (owner, ontology, endpoint_id, idempotency_key)
       WHERE idempotency_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS compute_invocations_model_artifact_idx
+      ON ${s}.compute_invocations (owner, ontology, model_artifact_digest, created_at DESC)
+      WHERE model_artifact_digest IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS ${s}.compute_callback_receipts (
       id uuid PRIMARY KEY,
@@ -606,11 +1065,31 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       received_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (owner, ontology, invocation_id, callback_key)
     );
+
+    ${mlModelLifecycleTablesDdl(s)}
   `);
 }
 
-function mapEndpointRow(row: Record<string, unknown>): ComputeEndpointRecord {
+function mapEndpointRow(
+  row: Record<string, unknown>,
+  activeModelBindingOverride?: ActiveEndpointModelBindingSummary | null,
+): ComputeEndpointRecord {
   const id = String(row.id);
+  const activeModelBinding: ActiveEndpointModelBindingSummary | null =
+    activeModelBindingOverride !== undefined
+      ? activeModelBindingOverride
+      : (row.active_binding_id
+        ? {
+            bindingId: String(row.active_binding_id),
+            modelArtifactId: String(row.active_model_artifact_id),
+            artifactDigest: String(row.active_artifact_digest),
+            modelName: String(row.active_model_name),
+            modelVersion: String(row.active_model_version),
+            bundleDigest: row.active_bundle_digest ? String(row.active_bundle_digest) : null,
+            boundBy: String(row.active_bound_by),
+            boundAt: new Date(String(row.active_bound_at)).toISOString(),
+          }
+        : null);
   return {
     id,
     rid: foundryComputeEndpointRid(id),
@@ -632,15 +1111,21 @@ function mapEndpointRow(row: Record<string, unknown>): ComputeEndpointRecord {
     boundFunctions: Array.isArray(row.bound_functions) ? row.bound_functions.map(String) : [],
     configDigest: String(row.config_digest),
     status: row.status as ComputeEndpointStatus,
+    activeModelBinding,
     createdBy: String(row.created_by),
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
   };
 }
 
-function mapInvocationRow(row: Record<string, unknown>): ComputeInvocationRecord {
+function mapInvocationRow(
+  row: Record<string, unknown>,
+  outcomes?: PredictionOutcomeRecord[],
+): ComputeInvocationRecord {
+  const id = String(row.id);
   return {
-    id: String(row.id),
+    id,
+    invocationId: id,
     owner: String(row.owner),
     ontology: String(row.ontology),
     endpointId: String(row.endpoint_id),
@@ -653,13 +1138,397 @@ function mapInvocationRow(row: Record<string, unknown>): ComputeInvocationRecord
     outputDigest: row.output_digest ? String(row.output_digest) : null,
     endpointConfigDigest: row.endpoint_config_digest ? String(row.endpoint_config_digest) : null,
     idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : null,
+    modelArtifactDigest: row.model_artifact_digest ? String(row.model_artifact_digest) : null,
+    modelName: row.model_name ? String(row.model_name) : null,
+    modelVersion: row.model_version ? String(row.model_version) : null,
+    modelBindingId: row.model_binding_id ? String(row.model_binding_id) : null,
     durationMs: Number(row.duration_ms),
     result: row.result ?? null,
     error: row.error ? String(row.error) : null,
     actor: String(row.actor),
     createdAt: new Date(String(row.created_at)).toISOString(),
     completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
+    ...(outcomes !== undefined ? { outcomes } : {}),
   };
+}
+
+function mapTrainingRunRow(row: Record<string, unknown>): TrainingRunRecord {
+  const id = String(row.id);
+  return {
+    id,
+    rid: foundryTrainingRunRid(id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    modelName: String(row.model_name),
+    targetVersion: String(row.target_version),
+    datasetSnapshotDigest: row.dataset_snapshot_digest ? String(row.dataset_snapshot_digest) : null,
+    pipelineBuildId: row.pipeline_build_id ? String(row.pipeline_build_id) : null,
+    inputSnapshotId: row.input_snapshot_id ? String(row.input_snapshot_id) : null,
+    featureSpecDigest: row.feature_spec_digest ? String(row.feature_spec_digest) : null,
+    hyperparameters: (row.hyperparameters as Record<string, unknown>) ?? {},
+    metrics: (row.metrics as Record<string, unknown>) ?? {},
+    computeEndpointName: row.compute_endpoint_name ? String(row.compute_endpoint_name) : null,
+    invocationId: row.compute_invocation_id ? String(row.compute_invocation_id) : null,
+    classification: (row.classification as Classification) ?? internalClassification,
+    status: row.status as TrainingRunStatus,
+    error: row.error ? String(row.error) : null,
+    metadata: (row.metadata as Record<string, unknown>) ?? {},
+    createdBy: String(row.created_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    startedAt: row.started_at ? new Date(String(row.started_at)).toISOString() : null,
+    completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
+  };
+}
+
+function mapModelArtifactRow(row: Record<string, unknown>, duplicate?: boolean): ModelArtifactRecord {
+  const artifactDigest = String(row.artifact_digest).toLowerCase();
+  return {
+    id: String(row.id),
+    rid: foundryModelArtifactRid(artifactDigest),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    artifactDigest,
+    modelName: String(row.model_name),
+    modelVersion: String(row.model_version),
+    artifactKind: row.artifact_kind as ModelArtifactKind,
+    artifactUri: String(row.artifact_uri),
+    trainingRunId: row.training_run_id ? String(row.training_run_id) : null,
+    evalSummary: (row.eval_summary as Record<string, unknown>) ?? {},
+    metadata: (row.metadata as Record<string, unknown>) ?? {},
+    classification: (row.classification as Classification) ?? internalClassification,
+    createdBy: String(row.created_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    ...(duplicate !== undefined ? { duplicate } : {}),
+  };
+}
+
+function mapEndpointModelBindingRow(row: Record<string, unknown>): EndpointModelBindingRecord {
+  const endpointId = String(row.endpoint_id);
+  const artifactDigest = String(row.artifact_digest).toLowerCase();
+  return {
+    id: String(row.id),
+    sequence: Number(row.sequence),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    endpointId,
+    endpointRid: foundryComputeEndpointRid(endpointId),
+    endpointName: String(row.endpoint_name),
+    endpointVersion: String(row.endpoint_version),
+    modelArtifactId: String(row.model_artifact_id),
+    modelArtifactRid: foundryModelArtifactRid(artifactDigest),
+    artifactDigest,
+    modelName: String(row.model_name),
+    modelVersion: String(row.model_version),
+    bindingStatus: row.binding_status as EndpointModelBindingStatus,
+    previousBindingId: row.previous_binding_id ? String(row.previous_binding_id) : null,
+    bundleDigest: row.bundle_digest ? String(row.bundle_digest) : null,
+    reason: row.reason ? String(row.reason) : null,
+    boundBy: String(row.bound_by),
+    boundAt: new Date(String(row.bound_at)).toISOString(),
+    deactivatedBy: row.deactivated_by ? String(row.deactivated_by) : null,
+    deactivatedAt: row.deactivated_at ? new Date(String(row.deactivated_at)).toISOString() : null,
+  };
+}
+
+function bindingToActiveSummary(binding: EndpointModelBindingRecord): ActiveEndpointModelBindingSummary {
+  return {
+    bindingId: binding.id,
+    modelArtifactId: binding.modelArtifactId,
+    artifactDigest: binding.artifactDigest,
+    modelName: binding.modelName,
+    modelVersion: binding.modelVersion,
+    bundleDigest: binding.bundleDigest,
+    boundBy: binding.boundBy,
+    boundAt: binding.boundAt,
+  };
+}
+
+function parseMaybeJson(value: unknown, fallback: unknown = null): unknown {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function mapPredictionOutcomeRow(row: Record<string, unknown>): PredictionOutcomeRecord {
+  const endpointId = String(row.endpoint_id);
+  const predicted = Object.hasOwn(row, 'predicted_result_json')
+    ? parseMaybeJson(row.predicted_result_json, null)
+    : (row.predicted_result ?? null);
+  const actual = Object.hasOwn(row, 'actual_value_json')
+    ? parseMaybeJson(row.actual_value_json, null)
+    : (row.actual_value ?? null);
+  const errorMetrics = Object.hasOwn(row, 'error_metrics_json')
+    ? ((parseMaybeJson(row.error_metrics_json, {}) as Record<string, unknown>) ?? {})
+    : ((row.error_metrics as Record<string, unknown>) ?? {});
+  const metadata = Object.hasOwn(row, 'metadata_json')
+    ? ((parseMaybeJson(row.metadata_json, {}) as Record<string, unknown>) ?? {})
+    : ((row.metadata as Record<string, unknown>) ?? {});
+  const classification = Object.hasOwn(row, 'classification_json')
+    ? ((parseMaybeJson(row.classification_json, internalClassification) as Classification) ?? internalClassification)
+    : ((row.classification as Classification) ?? internalClassification);
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    invocationId: String(row.invocation_id),
+    endpointId,
+    endpointRid: foundryComputeEndpointRid(endpointId),
+    endpointName: String(row.endpoint_name),
+    endpointVersion: String(row.endpoint_version),
+    modelArtifactDigest: row.model_artifact_digest ? String(row.model_artifact_digest).toLowerCase() : null,
+    modelName: row.model_name ? String(row.model_name) : null,
+    modelVersion: row.model_version ? String(row.model_version) : null,
+    inputDigest: String(row.input_digest),
+    outputDigest: row.output_digest ? String(row.output_digest) : null,
+    predictedResult: predicted,
+    actualValue: actual,
+    outcomeLabel: row.outcome_label ? String(row.outcome_label) : null,
+    errorMetrics,
+    observedAt: new Date(String(row.observed_at)).toISOString(),
+    linkedObjectType: row.linked_object_type ? String(row.linked_object_type) : null,
+    linkedObjectId: row.linked_object_id ? String(row.linked_object_id) : null,
+    decisionId: row.decision_id ? String(row.decision_id) : null,
+    metadata,
+    classification,
+    recordedBy: String(row.recorded_by),
+    recordedAt: new Date(String(row.recorded_at)).toISOString(),
+  };
+}
+
+interface SqliteStatementLike {
+  run(...params: unknown[]): { changes?: number | bigint };
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+}
+
+interface SqliteDatabaseLike {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatementLike;
+  close(): void;
+}
+
+const SQLITE_ML_OUTCOMES_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS ml_prediction_outcomes (
+  id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  ontology TEXT NOT NULL,
+  invocation_id TEXT NOT NULL,
+  endpoint_id TEXT NOT NULL,
+  endpoint_name TEXT NOT NULL,
+  endpoint_version TEXT NOT NULL,
+  model_artifact_digest TEXT,
+  model_name TEXT,
+  model_version TEXT,
+  input_digest TEXT NOT NULL,
+  output_digest TEXT,
+  predicted_result_json TEXT,
+  actual_value_json TEXT,
+  outcome_label TEXT,
+  error_metrics_json TEXT NOT NULL DEFAULT '{}',
+  observed_at TEXT NOT NULL,
+  linked_object_type TEXT,
+  linked_object_id TEXT,
+  decision_id TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  classification_json TEXT NOT NULL DEFAULT '{"sensitivity":"INTERNAL","compartments":[]}',
+  recorded_by TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_invocation_idx
+  ON ml_prediction_outcomes (owner, ontology, invocation_id, observed_at DESC);
+CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_model_idx
+  ON ml_prediction_outcomes (owner, ontology, model_artifact_digest, observed_at DESC);
+CREATE INDEX IF NOT EXISTS ml_prediction_outcomes_object_idx
+  ON ml_prediction_outcomes (owner, ontology, linked_object_type, linked_object_id);
+`;
+
+export interface SqliteOutcomeQueryFilter {
+  owner: string;
+  ontology: string;
+  invocationId?: string;
+  endpointId?: string;
+  endpointName?: string;
+  modelArtifactDigest?: string;
+  modelName?: string;
+  modelVersion?: string;
+  outcomeLabel?: string;
+  linkedObjectType?: string;
+  linkedObjectId?: string;
+  decisionId?: string;
+  sinceObservedAt?: string;
+  untilObservedAt?: string;
+  limit?: number;
+}
+
+/**
+ * Durable SQLite-backed store for `ml_prediction_outcomes` (powered by Node 22 built-in `node:sqlite`),
+ * mirroring the Postgres outcome schema for standalone/offline evaluation exports, edge deployments,
+ * and restart-persistence verification.
+ */
+export class SqliteMlOutcomeStore {
+  readonly backend = 'sqlite' as const;
+  private db?: SqliteDatabaseLike;
+  private initialized = false;
+
+  constructor(private readonly filePath: string) {}
+
+  private async ensureOpen(): Promise<SqliteDatabaseLike> {
+    if (!this.db) {
+      const sqliteMod = (await import('node:sqlite')) as unknown as {
+        DatabaseSync: new (path: string) => SqliteDatabaseLike;
+      };
+      this.db = new sqliteMod.DatabaseSync(this.filePath);
+    }
+    if (!this.initialized) {
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+      this.db.exec(SQLITE_ML_OUTCOMES_SCHEMA_SQL);
+      this.initialized = true;
+    }
+    return this.db;
+  }
+
+  async initialize(): Promise<void> {
+    await this.ensureOpen();
+  }
+
+  async recordOutcome(record: PredictionOutcomeRecord): Promise<PredictionOutcomeRecord> {
+    const db = await this.ensureOpen();
+    db.prepare(
+      `INSERT OR REPLACE INTO ml_prediction_outcomes (
+         id, owner, ontology, invocation_id, endpoint_id, endpoint_name, endpoint_version,
+         model_artifact_digest, model_name, model_version, input_digest, output_digest,
+         predicted_result_json, actual_value_json, outcome_label, error_metrics_json,
+         observed_at, linked_object_type, linked_object_id, decision_id,
+         metadata_json, classification_json, recorded_by, recorded_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      record.id,
+      record.owner,
+      record.ontology,
+      record.invocationId,
+      record.endpointId,
+      record.endpointName,
+      record.endpointVersion,
+      record.modelArtifactDigest,
+      record.modelName,
+      record.modelVersion,
+      record.inputDigest,
+      record.outputDigest,
+      record.predictedResult !== undefined ? JSON.stringify(record.predictedResult) : null,
+      record.actualValue !== undefined ? JSON.stringify(record.actualValue) : null,
+      record.outcomeLabel,
+      JSON.stringify(record.errorMetrics ?? {}),
+      record.observedAt,
+      record.linkedObjectType,
+      record.linkedObjectId,
+      record.decisionId,
+      JSON.stringify(record.metadata ?? {}),
+      JSON.stringify(record.classification ?? internalClassification),
+      record.recordedBy,
+      record.recordedAt,
+    );
+    const persisted = await this.getOutcome(record.id, record.owner, record.ontology);
+    return persisted ?? record;
+  }
+
+  async getOutcome(id: string, owner: string, ontology: string): Promise<PredictionOutcomeRecord | null> {
+    const db = await this.ensureOpen();
+    const row = db
+      .prepare(`SELECT * FROM ml_prediction_outcomes WHERE id = ? AND owner = ? AND ontology = ? LIMIT 1`)
+      .get(id, owner, ontology);
+    return row ? mapPredictionOutcomeRow(row) : null;
+  }
+
+  async listOutcomes(filter: SqliteOutcomeQueryFilter): Promise<PredictionOutcomeRecord[]> {
+    const db = await this.ensureOpen();
+    const params: unknown[] = [filter.owner, filter.ontology];
+    let sql = `SELECT * FROM ml_prediction_outcomes WHERE owner = ? AND ontology = ?`;
+    if (filter.invocationId) {
+      params.push(filter.invocationId);
+      sql += ` AND invocation_id = ?`;
+    }
+    if (filter.endpointId) {
+      params.push(filter.endpointId);
+      sql += ` AND endpoint_id = ?`;
+    }
+    if (filter.endpointName) {
+      params.push(filter.endpointName);
+      sql += ` AND endpoint_name = ?`;
+    }
+    if (filter.modelArtifactDigest) {
+      params.push(filter.modelArtifactDigest.toLowerCase());
+      sql += ` AND model_artifact_digest = ?`;
+    }
+    if (filter.modelName) {
+      params.push(filter.modelName);
+      sql += ` AND model_name = ?`;
+    }
+    if (filter.modelVersion) {
+      params.push(filter.modelVersion);
+      sql += ` AND model_version = ?`;
+    }
+    if (filter.outcomeLabel) {
+      params.push(filter.outcomeLabel);
+      sql += ` AND outcome_label = ?`;
+    }
+    if (filter.linkedObjectType) {
+      params.push(filter.linkedObjectType);
+      sql += ` AND linked_object_type = ?`;
+    }
+    if (filter.linkedObjectId) {
+      params.push(filter.linkedObjectId);
+      sql += ` AND linked_object_id = ?`;
+    }
+    if (filter.decisionId) {
+      params.push(filter.decisionId);
+      sql += ` AND decision_id = ?`;
+    }
+    if (filter.sinceObservedAt) {
+      params.push(filter.sinceObservedAt);
+      sql += ` AND observed_at >= ?`;
+    }
+    if (filter.untilObservedAt) {
+      params.push(filter.untilObservedAt);
+      sql += ` AND observed_at <= ?`;
+    }
+    const limit = Math.min(500, Math.max(1, filter.limit ?? 100));
+    params.push(limit);
+    sql += ` ORDER BY observed_at DESC, recorded_at DESC LIMIT ?`;
+    const rows = db.prepare(sql).all(...params);
+    return rows.map(mapPredictionOutcomeRow);
+  }
+
+  async close(): Promise<void> {
+    if (this.db) {
+      this.db.close();
+      this.db = undefined;
+      this.initialized = false;
+    }
+  }
+}
+
+function validateArtifactUri(uri: string): void {
+  try {
+    const parsed = new URL(uri);
+    if (parsed.username || parsed.password) {
+      throw new InvalidInput('artifactUri must not contain embedded credentials');
+    }
+  } catch (err) {
+    if (err instanceof InvalidInput) throw err;
+    // Non-WHATWG custom URI schemes with valid regex syntax are permitted (already matched by artifactUriSchema).
+    if (/@/.test(uri.split('://')[1]?.split('/')[0] ?? '')) {
+      const authority = uri.split('://')[1]?.split('/')[0] ?? '';
+      if (authority.includes(':') && authority.indexOf(':') < authority.indexOf('@')) {
+        throw new InvalidInput('artifactUri must not contain embedded credentials');
+      }
+    }
+  }
 }
 
 class ComputeTransportError extends Error {
@@ -831,11 +1700,244 @@ export class ComputeRegistry {
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowLocalHttp: boolean;
   private readonly dnsLookup: DataConnectionDnsLookup;
+  private readonly sqliteOutcomeStore?: SqliteMlOutcomeStore;
+  private readonly ownsSqliteOutcomeStore: boolean;
 
   constructor(private readonly db: Database, options: ComputeRegistryOptions = {}) {
     this.secrets = options.secrets;
     this.allowLocalHttp = options.allowLocalHttp ?? false;
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+    this.sqliteOutcomeStore = options.outcomeStore
+      ?? (options.outcomeSqlitePath ? new SqliteMlOutcomeStore(options.outcomeSqlitePath) : undefined);
+    this.ownsSqliteOutcomeStore = !options.outcomeStore && Boolean(options.outcomeSqlitePath);
+  }
+
+  async close(): Promise<void> {
+    if (this.ownsSqliteOutcomeStore && this.sqliteOutcomeStore) {
+      await this.sqliteOutcomeStore.close();
+    }
+  }
+
+  private endpointSelectSql(): string {
+    return `SELECT e.*,
+              b.id AS active_binding_id,
+              b.model_artifact_id AS active_model_artifact_id,
+              b.artifact_digest AS active_artifact_digest,
+              b.model_name AS active_model_name,
+              b.model_version AS active_model_version,
+              b.bundle_digest AS active_bundle_digest,
+              b.bound_by AS active_bound_by,
+              b.bound_at AS active_bound_at
+            FROM ${this.db.schema}.compute_endpoints e
+            LEFT JOIN ${this.db.schema}.ml_endpoint_model_bindings b
+              ON b.endpoint_id = e.id
+             AND b.owner = e.owner
+             AND b.ontology = e.ontology
+             AND b.binding_status = 'active'`;
+  }
+
+  private async resolveModelArtifactInTx(
+    access: Access,
+    model: PublishedOntology,
+    target: { artifactId?: string; artifactDigest?: string; modelName?: string; modelVersion?: string },
+    tx?: Sql,
+  ): Promise<ModelArtifactRecord> {
+    const scopeOwner = access.principal.owner;
+    const normalizedDigest = target.artifactDigest?.toLowerCase();
+    let rows: Record<string, unknown>[];
+    if (target.artifactId) {
+      rows = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+         WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        [target.artifactId, scopeOwner, model.document.id],
+        tx,
+      )).rows;
+    } else if (target.modelName && target.modelVersion) {
+      rows = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+         WHERE owner=$1 AND ontology=$2 AND model_name=$3 AND model_version=$4`,
+        [scopeOwner, model.document.id, target.modelName, target.modelVersion],
+        tx,
+      )).rows;
+    } else if (normalizedDigest) {
+      const params: unknown[] = [scopeOwner, model.document.id, normalizedDigest];
+      let sql = `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+                 WHERE owner=$1 AND ontology=$2 AND artifact_digest=$3`;
+      if (target.modelName) {
+        params.push(target.modelName);
+        sql += ` AND model_name=$${params.length}`;
+      }
+      if (target.modelVersion) {
+        params.push(target.modelVersion);
+        sql += ` AND model_version=$${params.length}`;
+      }
+      sql += ' ORDER BY created_at DESC LIMIT 2';
+      rows = (await this.db.query<Record<string, unknown>>(sql, params, tx)).rows;
+      if (rows.length > 1) {
+        throw new Conflict(
+          `Multiple ModelArtifacts match artifactDigest ${normalizedDigest.slice(0, 12)}; specify modelName and modelVersion to disambiguate`,
+        );
+      }
+    } else {
+      throw new InvalidInput('Model artifact lookup requires artifactId, artifactDigest, or both modelName and modelVersion');
+    }
+
+    const row = rows[0];
+    if (!row) {
+      throw new NotFound('ModelArtifact not found');
+    }
+    const artifact = mapModelArtifactRow(row);
+    access.requireDataClassification(artifact.classification);
+    if (normalizedDigest && artifact.artifactDigest !== normalizedDigest) {
+      throw new Conflict(
+        `ModelArtifact "${artifact.modelName}@${artifact.modelVersion}" digest (${artifact.artifactDigest.slice(0, 12)}) does not match requested digest (${normalizedDigest.slice(0, 12)})`,
+      );
+    }
+    if (target.modelName && artifact.modelName !== target.modelName) {
+      throw new Conflict(`ModelArtifact modelName "${artifact.modelName}" does not match requested "${target.modelName}"`);
+    }
+    if (target.modelVersion && artifact.modelVersion !== target.modelVersion) {
+      throw new Conflict(`ModelArtifact modelVersion "${artifact.modelVersion}" does not match requested "${target.modelVersion}"`);
+    }
+    return artifact;
+  }
+
+  private async verifyBundleForBindingInTx(
+    scopeOwner: string,
+    ontologyId: string,
+    bundleDigest: string,
+    tx: Sql,
+  ): Promise<void> {
+    const normalized = bundleDigest.toLowerCase();
+    const { rows: [bRow] } = await this.db.query<{ bundle_digest: string; state: string }>(
+      `SELECT bundle_digest, state FROM ${this.db.schema}.candidate_bundles
+       WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
+      [normalized, scopeOwner, ontologyId],
+      tx,
+    );
+    if (!bRow) {
+      throw new NotFound(`Candidate bundle (${normalized}) not found`);
+    }
+    if (bRow.state === 'superseded') {
+      throw new Conflict(`Cannot bind endpoint model to superseded candidate bundle (${normalized.slice(0, 12)})`);
+    }
+  }
+
+  private async bindEndpointModelInTx(
+    access: Access,
+    model: PublishedOntology,
+    endpointRow: { id: string; name: string; version: string; classification: Classification },
+    artifact: ModelArtifactRecord,
+    options: {
+      transition: 'bind' | 'promote' | 'rollback';
+      bundleDigest?: string | null;
+      reason?: string | null;
+    },
+    tx: Sql,
+  ): Promise<EndpointModelBindingTransitionResult> {
+    const scopeOwner = access.principal.owner;
+    access.requireDataClassification(endpointRow.classification);
+    access.requireDataClassification(artifact.classification);
+
+    const normalizedBundleDigest = options.bundleDigest ? options.bundleDigest.toLowerCase() : null;
+    if (normalizedBundleDigest) {
+      await this.verifyBundleForBindingInTx(scopeOwner, model.document.id, normalizedBundleDigest, tx);
+    }
+
+    const activeRow = (await this.db.query<Record<string, unknown>>(
+      `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+       WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+       FOR UPDATE`,
+      [scopeOwner, model.document.id, endpointRow.id],
+      tx,
+    )).rows[0];
+    const currentActive = activeRow ? mapEndpointModelBindingRow(activeRow) : null;
+
+    if (options.transition === 'rollback') {
+      if (!currentActive) {
+        throw new Conflict(`Compute endpoint "${endpointRow.name}@${endpointRow.version}" has no active model binding to roll back`);
+      }
+      if (
+        currentActive.modelArtifactId === artifact.id
+        && currentActive.artifactDigest === artifact.artifactDigest
+      ) {
+        throw new Conflict(
+          `Compute endpoint "${endpointRow.name}@${endpointRow.version}" is already actively bound to ${artifact.modelName}@${artifact.modelVersion} (${artifact.artifactDigest.slice(0, 12)})`,
+        );
+      }
+      const priorMatch = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
+           AND model_artifact_id=$4 AND binding_status IN ('superseded', 'rolled_back')
+         ORDER BY sequence DESC
+         LIMIT 1`,
+        [scopeOwner, model.document.id, endpointRow.id, artifact.id],
+        tx,
+      )).rows[0];
+      if (!priorMatch) {
+        throw new Conflict(
+          `Cannot roll back endpoint "${endpointRow.name}@${endpointRow.version}" to ${artifact.modelName}@${artifact.modelVersion} (${artifact.artifactDigest.slice(0, 12)}): artifact was never previously bound to this endpoint`,
+        );
+      }
+    } else if (
+      currentActive
+      && currentActive.modelArtifactId === artifact.id
+      && currentActive.artifactDigest === artifact.artifactDigest
+      && currentActive.bundleDigest === normalizedBundleDigest
+    ) {
+      return { binding: currentActive, previousBinding: null, unchanged: true };
+    }
+
+    let previousBinding: EndpointModelBindingRecord | null = null;
+    if (currentActive) {
+      const deactivateStatus: EndpointModelBindingStatus = options.transition === 'rollback' ? 'rolled_back' : 'superseded';
+      const { rows: [updatedPrev] } = await this.db.query<Record<string, unknown>>(
+        `UPDATE ${this.db.schema}.ml_endpoint_model_bindings
+         SET binding_status=$4,
+             deactivated_by=$5,
+             deactivated_at=now()
+         WHERE id=$1 AND owner=$2 AND ontology=$3 AND binding_status='active'
+         RETURNING *`,
+        [currentActive.id, scopeOwner, model.document.id, deactivateStatus, access.actorOwner],
+        tx,
+      );
+      if (!updatedPrev) {
+        throw new Conflict('Concurrent endpoint model binding transition detected');
+      }
+      previousBinding = mapEndpointModelBindingRow(updatedPrev);
+    }
+
+    const newBindingId = randomUUID();
+    const { rows: [inserted] } = await this.db.query<Record<string, unknown>>(
+      `INSERT INTO ${this.db.schema}.ml_endpoint_model_bindings
+        (id, owner, ontology, endpoint_id, endpoint_name, endpoint_version,
+         model_artifact_id, artifact_digest, model_name, model_version,
+         binding_status, previous_binding_id, bundle_digest, reason, bound_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14)
+       RETURNING *`,
+      [
+        newBindingId,
+        scopeOwner,
+        model.document.id,
+        endpointRow.id,
+        endpointRow.name,
+        endpointRow.version,
+        artifact.id,
+        artifact.artifactDigest,
+        artifact.modelName,
+        artifact.modelVersion,
+        previousBinding?.id ?? null,
+        normalizedBundleDigest,
+        options.reason ?? null,
+        access.actorOwner,
+      ],
+      tx,
+    );
+    return {
+      binding: mapEndpointModelBindingRow(inserted!),
+      previousBinding,
+      unchanged: false,
+    };
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<ComputeEndpointRecord> {
@@ -848,6 +1950,15 @@ export class ComputeRegistry {
       input.classification,
     );
     access.requireDataClassification(effectiveClassification);
+
+    const hasModelBindTarget = Boolean(input.modelArtifactDigest || (input.modelName && input.modelVersion));
+    if ((input.modelName && !input.modelVersion && !input.modelArtifactDigest)
+      || (!input.modelName && input.modelVersion && !input.modelArtifactDigest)) {
+      throw new InvalidInput('Binding a model during registerComputeEndpoint requires modelArtifactDigest or both modelName and modelVersion');
+    }
+    if (input.bundleDigest && !hasModelBindTarget) {
+      throw new InvalidInput('bundleDigest on registerComputeEndpoint requires modelArtifactDigest or (modelName, modelVersion)');
+    }
 
     if (FORBIDDEN_HEADERS.has(input.authHeader.toLowerCase())) {
       throw new InvalidInput(`Header "${input.authHeader}" cannot be configured as authHeader`);
@@ -893,15 +2004,60 @@ export class ComputeRegistry {
 
     const id = randomUUID();
     const runUpsert = async (tx: Sql) => {
-      const existing = (await this.db.query<{ classification: Classification }>(
-        `SELECT classification FROM ${this.db.schema}.compute_endpoints
+      const existing = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.compute_endpoints
          WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4
          FOR UPDATE`,
         [scopeOwner, model.document.id, input.name, input.version],
         tx,
       )).rows[0];
       if (existing) {
-        access.requireDataClassification(existing.classification);
+        access.requireDataClassification(existing.classification as Classification);
+        const existingActiveBindingRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+           FOR UPDATE`,
+          [scopeOwner, model.document.id, String(existing.id)],
+          tx,
+        )).rows[0];
+        if (existingActiveBindingRow) {
+          const activeBinding = mapEndpointModelBindingRow(existingActiveBindingRow);
+          if (String(existing.config_digest) !== configDigest) {
+            throw new Conflict(
+              `Compute endpoint "${input.name}@${input.version}" has an active immutable ModelArtifact binding (${activeBinding.modelName}@${activeBinding.modelVersion}, digest ${activeBinding.artifactDigest.slice(0, 12)}) and cannot be silently overwritten; register a new endpoint version or transition its model binding explicitly`,
+            );
+          }
+          if (hasModelBindTarget) {
+            const targetArtifact = await this.resolveModelArtifactInTx(
+              access,
+              model,
+              {
+                artifactDigest: input.modelArtifactDigest,
+                modelName: input.modelName,
+                modelVersion: input.modelVersion,
+              },
+              tx,
+            );
+            const transitionRes = await this.bindEndpointModelInTx(
+              access,
+              model,
+              {
+                id: String(existing.id),
+                name: String(existing.name),
+                version: String(existing.version),
+                classification: existing.classification as Classification,
+              },
+              targetArtifact,
+              {
+                transition: 'promote',
+                bundleDigest: input.bundleDigest ?? null,
+              },
+              tx,
+            );
+            return mapEndpointRow(existing, bindingToActiveSummary(transitionRes.binding));
+          }
+          return mapEndpointRow(existing, bindingToActiveSummary(activeBinding));
+        }
       }
 
       const { rows: [row] } = await this.db.query(
@@ -949,7 +2105,36 @@ export class ComputeRegistry {
         ],
         tx,
       );
-      return mapEndpointRow(row!);
+      if (hasModelBindTarget) {
+        const targetArtifact = await this.resolveModelArtifactInTx(
+          access,
+          model,
+          {
+            artifactDigest: input.modelArtifactDigest,
+            modelName: input.modelName,
+            modelVersion: input.modelVersion,
+          },
+          tx,
+        );
+        const transitionRes = await this.bindEndpointModelInTx(
+          access,
+          model,
+          {
+            id: String(row!.id),
+            name: String(row!.name),
+            version: String(row!.version),
+            classification: row!.classification as Classification,
+          },
+          targetArtifact,
+          {
+            transition: 'bind',
+            bundleDigest: input.bundleDigest ?? null,
+          },
+          tx,
+        );
+        return mapEndpointRow(row!, bindingToActiveSummary(transitionRes.binding));
+      }
+      return mapEndpointRow(row!, null);
     };
     return this.db.withOwner(access.actorOwner, () => (client ? runUpsert(client) : this.db.transaction(runUpsert)));
   }
@@ -966,24 +2151,24 @@ export class ComputeRegistry {
     access.require(model.document.id, 'view_definition', model.document.id);
 
     const params: unknown[] = [scopeOwner, model.document.id];
-    let sql = `SELECT * FROM ${this.db.schema}.compute_endpoints WHERE owner=$1 AND ontology=$2`;
+    let sql = `${this.endpointSelectSql()} WHERE e.owner=$1 AND e.ontology=$2`;
     if (input.kind) {
       params.push(input.kind);
-      sql += ` AND kind=$${params.length}`;
+      sql += ` AND e.kind=$${params.length}`;
     }
     if (input.status) {
       params.push(input.status);
-      sql += ` AND status=$${params.length}`;
+      sql += ` AND e.status=$${params.length}`;
     }
     if (input.name) {
       params.push(input.name);
-      sql += ` AND name=$${params.length}`;
+      sql += ` AND e.name=$${params.length}`;
     }
-    sql += ' ORDER BY name, version';
+    sql += ' ORDER BY e.name, e.version';
 
     const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query(sql, params, client));
     return rows
-      .map(mapEndpointRow)
+      .map(r => mapEndpointRow(r))
       .filter(ep => {
         try {
           access.requireDataClassification(ep.classification);
@@ -1001,7 +2186,7 @@ export class ComputeRegistry {
     access.require(model.document.id, 'view_definition', model.document.id);
     const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
       this.db.query(
-        `SELECT * FROM ${this.db.schema}.compute_endpoints WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        `${this.endpointSelectSql()} WHERE e.id=$1 AND e.owner=$2 AND e.ontology=$3`,
         [endpointId, scopeOwner, model.document.id],
         client,
       ),
@@ -1035,12 +2220,12 @@ export class ComputeRegistry {
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
     const params: unknown[] = [scopeOwner, model.document.id, target.name];
-    let sql = `SELECT * FROM ${this.db.schema}.compute_endpoints WHERE owner=$1 AND ontology=$2 AND name=$3`;
+    let sql = `${this.endpointSelectSql()} WHERE e.owner=$1 AND e.ontology=$2 AND e.name=$3`;
     if (target.version) {
       params.push(target.version);
-      sql += ` AND version=$${params.length}`;
+      sql += ` AND e.version=$${params.length}`;
     } else {
-      sql += ` ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC, version DESC`;
+      sql += ` ORDER BY CASE WHEN e.status='active' THEN 0 ELSE 1 END, e.updated_at DESC, e.version DESC`;
     }
     sql += ' LIMIT 1';
     const { rows: [row] } = await this.db.withOwner(access.actorOwner, () => this.db.query(sql, params, client));
@@ -1137,7 +2322,14 @@ export class ComputeRegistry {
         tx,
       );
       if (!row) throw new NotFound('Compute endpoint not found');
-      return mapEndpointRow(row);
+      const activeBindingRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+         LIMIT 1`,
+        [scopeOwner, model.document.id, input.endpointId],
+        tx,
+      )).rows[0];
+      return mapEndpointRow(row, activeBindingRow ? bindingToActiveSummary(mapEndpointModelBindingRow(activeBindingRow)) : null);
     };
     return this.db.withOwner(access.actorOwner, () => (client ? runUpdate(client) : this.db.transaction(runUpdate)));
   }
@@ -1148,7 +2340,7 @@ export class ComputeRegistry {
     raw: unknown,
     client?: Sql,
     audit?: ComputeInvokeAuditOptions,
-  ): Promise<ComputeInvocationRecord> {
+  ): Promise<InvokeComputeResult> {
     const input = invokeComputeEndpointSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
@@ -1206,27 +2398,55 @@ export class ComputeRegistry {
       headers[ep.authHeader] = `${ep.authPrefix}${secretVal}`;
     }
 
-    const requestPayload = {
-      invocationId,
-      ontology: model.document.id,
-      ontologyRelease: model.release,
-      endpointRid: ep.rid,
-      functionName: input.functionName ?? null,
-      executionMode: ep.executionMode,
-      input: input.input,
-    };
-    const requestBody = Buffer.from(JSON.stringify(requestPayload), 'utf8');
     const inputDigest = digest(input.input);
 
-    // 1. Persist intent BEFORE any outbound HTTP call! If this DB write fails, ZERO HTTP calls occur.
-    const persistIntent = async (tx: Sql): Promise<{ replay?: ComputeInvocationRecord }> => {
+    // 1. Persist intent atomically with any active immutable EndpointModelBinding BEFORE any outbound HTTP call!
+    const persistIntent = async (tx: Sql): Promise<{
+      replay?: ComputeInvocationRecord;
+      requestPayload?: Record<string, unknown>;
+      boundModel?: { bindingId: string; artifactDigest: string; modelName: string; modelVersion: string } | null;
+    }> => {
+      const activeBindingRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT id, artifact_digest, model_name, model_version
+         FROM ${this.db.schema}.ml_endpoint_model_bindings
+         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+         LIMIT 1`,
+        [scopeOwner, model.document.id, ep.id],
+        tx,
+      )).rows[0];
+      const boundModel = activeBindingRow
+        ? {
+            bindingId: String(activeBindingRow.id),
+            artifactDigest: String(activeBindingRow.artifact_digest).toLowerCase(),
+            modelName: String(activeBindingRow.model_name),
+            modelVersion: String(activeBindingRow.model_version),
+          }
+        : null;
+      const requestPayload: Record<string, unknown> = {
+        invocationId,
+        ontology: model.document.id,
+        ontologyRelease: model.release,
+        endpointRid: ep.rid,
+        functionName: input.functionName ?? null,
+        executionMode: ep.executionMode,
+        ...(boundModel
+          ? {
+              modelArtifactDigest: boundModel.artifactDigest,
+              modelName: boundModel.modelName,
+              modelVersion: boundModel.modelVersion,
+            }
+          : {}),
+        input: input.input,
+      };
+
       if (input.idempotencyKey) {
         const inserted = await this.db.query<Record<string, unknown>>(
           `INSERT INTO ${this.db.schema}.compute_invocations
             (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
              classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
+             model_artifact_digest, model_name, model_version, model_binding_id,
              request_payload, duration_ms, actor)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,0,$13)
+           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,0,$17)
            ON CONFLICT (owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
            DO NOTHING
            RETURNING *`,
@@ -1242,6 +2462,10 @@ export class ComputeRegistry {
             JSON.stringify(ep.outputSchema),
             ep.configDigest,
             input.idempotencyKey,
+            boundModel?.artifactDigest ?? null,
+            boundModel?.modelName ?? null,
+            boundModel?.modelVersion ?? null,
+            boundModel?.bindingId ?? null,
             JSON.stringify(requestPayload),
             access.actorOwner,
           ],
@@ -1266,15 +2490,16 @@ export class ComputeRegistry {
           }
           return { replay: existing };
         }
-        return {};
+        return { requestPayload, boundModel };
       }
 
       await this.db.query(
         `INSERT INTO ${this.db.schema}.compute_invocations
           (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
            classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
+           model_artifact_digest, model_name, model_version, model_binding_id,
            request_payload, duration_ms, actor)
-         VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,0,$12)`,
+         VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,0,$16)`,
         [
           invocationId,
           scopeOwner,
@@ -1286,12 +2511,16 @@ export class ComputeRegistry {
           inputDigest,
           JSON.stringify(ep.outputSchema),
           ep.configDigest,
+          boundModel?.artifactDigest ?? null,
+          boundModel?.modelName ?? null,
+          boundModel?.modelVersion ?? null,
+          boundModel?.bindingId ?? null,
           JSON.stringify(requestPayload),
           access.actorOwner,
         ],
         tx,
       );
-      return {};
+      return { requestPayload, boundModel };
     };
 
     const intentOutcome = await this.db.withOwner(access.actorOwner, () =>
@@ -1300,6 +2529,12 @@ export class ComputeRegistry {
     if (intentOutcome.replay) {
       return intentOutcome.replay;
     }
+    if (intentOutcome.boundModel) {
+      headers['x-mdn-model-artifact-digest'] = intentOutcome.boundModel.artifactDigest;
+      headers['x-mdn-model-name'] = intentOutcome.boundModel.modelName;
+      headers['x-mdn-model-version'] = intentOutcome.boundModel.modelVersion;
+    }
+    const requestBody = Buffer.from(JSON.stringify(intentOutcome.requestPayload!), 'utf8');
 
     // 2. Dispatch HTTP call and track whether bytes reached the socket.
     const startedAt = Date.now();
@@ -1476,6 +2711,9 @@ export class ComputeRegistry {
           endpointName: ep.name,
           endpointKind: ep.kind,
           ...(input.functionName ? { functionName: input.functionName } : {}),
+          ...(settledRecord.modelArtifactDigest ? { modelArtifactDigest: settledRecord.modelArtifactDigest } : {}),
+          ...(settledRecord.modelName ? { modelName: settledRecord.modelName } : {}),
+          ...(settledRecord.modelVersion ? { modelVersion: settledRecord.modelVersion } : {}),
           status: settledRecord.status,
           inputDigest: settledRecord.inputDigest,
           ...(settledRecord.outputDigest ? { outputDigest: settledRecord.outputDigest } : {}),
@@ -1494,23 +2732,828 @@ export class ComputeRegistry {
   async getInvocation(
     access: Access,
     model: PublishedOntology,
-    invocationId: string,
+    invocationIdOrRaw: string | { invocationId: string; includeOutcomes?: boolean },
     client?: Sql,
   ): Promise<ComputeInvocationRecord> {
+    const parsed = typeof invocationIdOrRaw === 'string'
+      ? { invocationId: invocationIdOrRaw, includeOutcomes: false }
+      : getComputeInvocationSchema.parse(invocationIdOrRaw);
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
     const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
       this.db.query(
         `SELECT * FROM ${this.db.schema}.compute_invocations WHERE id=$1 AND owner=$2 AND ontology=$3`,
-        [invocationId, scopeOwner, model.document.id],
+        [parsed.invocationId, scopeOwner, model.document.id],
         client,
       ),
     );
     if (!row) throw new NotFound('Compute invocation not found');
     const record = mapInvocationRow(row);
     access.requireDataClassification(record.classification);
+    if (parsed.includeOutcomes) {
+      const outcomes = await this.listComputeOutcomes(access, model, { invocationId: parsed.invocationId }, client);
+      return { ...record, outcomes };
+    }
     return record;
+  }
+
+  // --- Immutable ML Model Lifecycle Registry (TrainingRun / ModelArtifact / EndpointModelBinding / Outcomes) ---
+
+  async registerTrainingRun(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<TrainingRunRecord> {
+    const input = registerTrainingRunSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+    const effectiveClassification = combineClassification(
+      model.document.classification ?? internalClassification,
+      input.classification,
+    );
+    access.requireDataClassification(effectiveClassification);
+
+    const id = randomUUID();
+    const startedAt = input.startedAt ?? (input.status === 'running' ? new Date().toISOString() : null);
+    const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
+      this.db.query<Record<string, unknown>>(
+        `INSERT INTO ${this.db.schema}.ml_training_runs
+          (id, owner, ontology, model_name, target_version, dataset_snapshot_digest,
+           pipeline_build_id, input_snapshot_id, feature_spec_digest,
+           hyperparameters, metrics, compute_endpoint_name, compute_invocation_id,
+           classification, status, metadata, created_by, started_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+         RETURNING *`,
+        [
+          id,
+          scopeOwner,
+          model.document.id,
+          input.modelName,
+          input.targetVersion,
+          input.datasetSnapshotDigest ?? null,
+          input.pipelineBuildId ?? null,
+          input.inputSnapshotId ?? null,
+          input.featureSpecDigest ?? null,
+          JSON.stringify(input.hyperparameters),
+          JSON.stringify(input.metrics),
+          input.computeEndpointName ?? null,
+          input.invocationId ?? null,
+          JSON.stringify(effectiveClassification),
+          input.status,
+          JSON.stringify(input.metadata),
+          access.actorOwner,
+          startedAt,
+        ],
+        client,
+      ),
+    );
+    return mapTrainingRunRow(row!);
+  }
+
+  async completeTrainingRun(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<TrainingRunRecord> {
+    const input = completeTrainingRunSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+
+    const runTransition = async (tx: Sql): Promise<TrainingRunRecord> => {
+      const existingRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_training_runs
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         FOR UPDATE`,
+        [input.trainingRunId, scopeOwner, model.document.id],
+        tx,
+      )).rows[0];
+      if (!existingRow) throw new NotFound('Training run not found');
+      const existing = mapTrainingRunRow(existingRow);
+      access.requireDataClassification(existing.classification);
+
+      if (existing.status === 'succeeded' || existing.status === 'failed' || existing.status === 'cancelled') {
+        throw new Conflict(`Training run "${existing.id}" is already terminal (${existing.status})`);
+      }
+
+      const mergedMetrics = input.metrics ? { ...existing.metrics, ...input.metrics } : existing.metrics;
+      const mergedMetadata = input.metadata ? { ...existing.metadata, ...input.metadata } : existing.metadata;
+      const nowIso = new Date().toISOString();
+      const startedAt = existing.startedAt ?? input.startedAt ?? nowIso;
+      const isTerminal = input.status === 'succeeded' || input.status === 'failed' || input.status === 'cancelled';
+      const completedAt = isTerminal ? (input.completedAt ?? nowIso) : null;
+      const errorMessage = input.status === 'succeeded' ? null : (input.error ?? existing.error);
+
+      const { rows: [updated] } = await this.db.query<Record<string, unknown>>(
+        `UPDATE ${this.db.schema}.ml_training_runs
+         SET status=$4,
+             metrics=$5,
+             error=$6,
+             compute_endpoint_name=COALESCE($7, compute_endpoint_name),
+             compute_invocation_id=COALESCE($8, compute_invocation_id),
+             metadata=$9,
+             started_at=$10,
+             completed_at=$11
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         RETURNING *`,
+        [
+          input.trainingRunId,
+          scopeOwner,
+          model.document.id,
+          input.status,
+          JSON.stringify(mergedMetrics),
+          errorMessage,
+          input.computeEndpointName ?? null,
+          input.invocationId ?? null,
+          JSON.stringify(mergedMetadata),
+          startedAt,
+          completedAt,
+        ],
+        tx,
+      );
+      return mapTrainingRunRow(updated!);
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runTransition(client) : this.db.transaction(runTransition)));
+  }
+
+  async getTrainingRun(
+    access: Access,
+    model: PublishedOntology,
+    trainingRunId: string,
+    client?: Sql,
+  ): Promise<TrainingRunRecord> {
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
+      this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_training_runs
+         WHERE id=$1 AND owner=$2 AND ontology=$3`,
+        [trainingRunId, scopeOwner, model.document.id],
+        client,
+      ),
+    );
+    if (!row) throw new NotFound('Training run not found');
+    const run = mapTrainingRunRow(row);
+    access.requireDataClassification(run.classification);
+    return run;
+  }
+
+  async listTrainingRuns(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<TrainingRunRecord[]> {
+    const input = listTrainingRunsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT * FROM ${this.db.schema}.ml_training_runs WHERE owner=$1 AND ontology=$2`;
+    if (input.modelName) {
+      params.push(input.modelName);
+      sql += ` AND model_name=$${params.length}`;
+    }
+    if (input.targetVersion) {
+      params.push(input.targetVersion);
+      sql += ` AND target_version=$${params.length}`;
+    }
+    if (input.status) {
+      params.push(input.status);
+      sql += ` AND status=$${params.length}`;
+    }
+    sql += ' ORDER BY created_at DESC';
+
+    const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query<Record<string, unknown>>(sql, params, client));
+    return rows
+      .map(mapTrainingRunRow)
+      .filter(run => {
+        try {
+          access.requireDataClassification(run.classification);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .slice(0, input.limit);
+  }
+
+  /**
+   * Registers an immutable ModelArtifact keyed by `(owner, ontology, modelName, modelVersion)`.
+   *
+   * Immutability contract:
+   * - Re-registering the same `(modelName, modelVersion)` with a DIFFERENT `artifactDigest` or payload fails closed
+   *   with `Conflict` (HTTP 409) — never silently overwrites.
+   * - Re-registering the exact same `(modelName, modelVersion, artifactDigest)` with an identical payload is
+   *   idempotent and returns the existing immutable record with `duplicate: true`.
+   * - Existing `ml_model_artifacts` rows are also protected against UPDATE/DELETE/TRUNCATE by a database trigger.
+   */
+  async registerModelArtifact(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ModelArtifactRecord> {
+    const input = registerModelArtifactSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+    validateArtifactUri(input.artifactUri);
+
+    const effectiveClassification = combineClassification(
+      model.document.classification ?? internalClassification,
+      input.classification,
+    );
+    access.requireDataClassification(effectiveClassification);
+
+    const normalizedDigest = input.artifactDigest.toLowerCase();
+    const payloadDigest = digest({
+      artifactDigest: normalizedDigest,
+      modelName: input.modelName,
+      modelVersion: input.modelVersion,
+      artifactKind: input.artifactKind,
+      artifactUri: input.artifactUri,
+      trainingRunId: input.trainingRunId ?? null,
+      evalSummary: input.evalSummary,
+      metadata: input.metadata,
+      classification: effectiveClassification,
+    });
+
+    const runInsert = async (tx: Sql): Promise<ModelArtifactRecord> => {
+      if (input.trainingRunId) {
+        const runRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT id, classification FROM ${this.db.schema}.ml_training_runs
+           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+          [input.trainingRunId, scopeOwner, model.document.id],
+          tx,
+        )).rows[0];
+        if (!runRow) {
+          throw new NotFound(`Referenced training run (${input.trainingRunId}) not found`);
+        }
+        access.requireDataClassification((runRow.classification as Classification) ?? internalClassification);
+      }
+
+      const id = randomUUID();
+      const inserted = await this.db.query<Record<string, unknown>>(
+        `INSERT INTO ${this.db.schema}.ml_model_artifacts
+          (id, owner, ontology, artifact_digest, model_name, model_version,
+           artifact_kind, artifact_uri, training_run_id, eval_summary, metadata,
+           classification, payload_digest, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT (owner, ontology, model_name, model_version) DO NOTHING
+         RETURNING *`,
+        [
+          id,
+          scopeOwner,
+          model.document.id,
+          normalizedDigest,
+          input.modelName,
+          input.modelVersion,
+          input.artifactKind,
+          input.artifactUri,
+          input.trainingRunId ?? null,
+          JSON.stringify(input.evalSummary),
+          JSON.stringify(input.metadata),
+          JSON.stringify(effectiveClassification),
+          payloadDigest,
+          access.actorOwner,
+        ],
+        tx,
+      );
+      if (inserted.rows[0]) {
+        return mapModelArtifactRow(inserted.rows[0], false);
+      }
+
+      const existingRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_model_artifacts
+         WHERE owner=$1 AND ontology=$2 AND model_name=$3 AND model_version=$4`,
+        [scopeOwner, model.document.id, input.modelName, input.modelVersion],
+        tx,
+      )).rows[0];
+      if (!existingRow) {
+        throw new Conflict(`Immutable ModelArtifact "${input.modelName}@${input.modelVersion}" conflict could not be resolved`);
+      }
+      const existing = mapModelArtifactRow(existingRow, true);
+      access.requireDataClassification(existing.classification);
+
+      if (existing.artifactDigest !== normalizedDigest) {
+        throw new Conflict(
+          `Immutable ModelArtifact "${input.modelName}@${input.modelVersion}" already exists with a different artifactDigest (${existing.artifactDigest.slice(0, 12)} !== ${normalizedDigest.slice(0, 12)}); immutable model artifacts cannot be overwritten`,
+        );
+      }
+      if (String(existingRow.payload_digest) !== payloadDigest) {
+        throw new Conflict(
+          `Immutable ModelArtifact "${input.modelName}@${input.modelVersion}" already exists with a different payload; immutable model artifacts cannot be mutated`,
+        );
+      }
+      return existing;
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runInsert(client) : this.db.transaction(runInsert)));
+  }
+
+  async getModelArtifact(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ModelArtifactRecord> {
+    const input = getModelArtifactSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    return this.db.withOwner(access.actorOwner, () =>
+      this.resolveModelArtifactInTx(access, model, input, client),
+    );
+  }
+
+  async listModelArtifacts(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<ModelArtifactRecord[]> {
+    const input = listModelArtifactsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT * FROM ${this.db.schema}.ml_model_artifacts WHERE owner=$1 AND ontology=$2`;
+    if (input.modelName) {
+      params.push(input.modelName);
+      sql += ` AND model_name=$${params.length}`;
+    }
+    if (input.modelVersion) {
+      params.push(input.modelVersion);
+      sql += ` AND model_version=$${params.length}`;
+    }
+    if (input.artifactKind) {
+      params.push(input.artifactKind);
+      sql += ` AND artifact_kind=$${params.length}`;
+    }
+    if (input.artifactDigest) {
+      params.push(input.artifactDigest.toLowerCase());
+      sql += ` AND artifact_digest=$${params.length}`;
+    }
+    if (input.trainingRunId) {
+      params.push(input.trainingRunId);
+      sql += ` AND training_run_id=$${params.length}`;
+    }
+    sql += ' ORDER BY created_at DESC, model_name, model_version';
+
+    const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query<Record<string, unknown>>(sql, params, client));
+    return rows
+      .map(row => mapModelArtifactRow(row))
+      .filter(art => {
+        try {
+          access.requireDataClassification(art.classification);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .slice(0, input.limit);
+  }
+
+  async bindEndpointModel(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<EndpointModelBindingTransitionResult> {
+    const input = bindEndpointModelSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+
+    const runBind = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
+      const endpoint = await this.resolveEndpoint(
+        access,
+        model,
+        { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
+        tx,
+      );
+      // Lock the endpoint row to serialize concurrent binding transitions on the same endpoint.
+      const lockedEp = (await this.db.query<Record<string, unknown>>(
+        `SELECT id, name, version, classification FROM ${this.db.schema}.compute_endpoints
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         FOR UPDATE`,
+        [endpoint.id, scopeOwner, model.document.id],
+        tx,
+      )).rows[0];
+      if (!lockedEp) throw new NotFound('Compute endpoint not found');
+
+      const artifact = await this.resolveModelArtifactInTx(
+        access,
+        model,
+        {
+          artifactId: input.artifactId,
+          artifactDigest: input.artifactDigest,
+          modelName: input.modelName,
+          modelVersion: input.modelVersion,
+        },
+        tx,
+      );
+      return this.bindEndpointModelInTx(
+        access,
+        model,
+        {
+          id: String(lockedEp.id),
+          name: String(lockedEp.name),
+          version: String(lockedEp.version),
+          classification: lockedEp.classification as Classification,
+        },
+        artifact,
+        {
+          transition: input.transition,
+          bundleDigest: input.bundleDigest ?? null,
+          reason: input.reason ?? null,
+        },
+        tx,
+      );
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runBind(client) : this.db.transaction(runBind)));
+  }
+
+  async rollbackEndpointModel(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<EndpointModelBindingTransitionResult> {
+    const input = rollbackEndpointModelSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+
+    const runRollback = async (tx: Sql): Promise<EndpointModelBindingTransitionResult> => {
+      const endpoint = await this.resolveEndpoint(
+        access,
+        model,
+        { endpointId: input.endpointId, name: input.endpointName, version: input.endpointVersion },
+        tx,
+      );
+      const lockedEp = (await this.db.query<Record<string, unknown>>(
+        `SELECT id, name, version, classification FROM ${this.db.schema}.compute_endpoints
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         FOR UPDATE`,
+        [endpoint.id, scopeOwner, model.document.id],
+        tx,
+      )).rows[0];
+      if (!lockedEp) throw new NotFound('Compute endpoint not found');
+
+      const activeRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+         FOR UPDATE`,
+        [scopeOwner, model.document.id, endpoint.id],
+        tx,
+      )).rows[0];
+      if (!activeRow) {
+        throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no active model binding to roll back`);
+      }
+      const currentActive = mapEndpointModelBindingRow(activeRow);
+
+      const explicitDigest = (input.targetArtifactDigest ?? input.artifactDigest)?.toLowerCase();
+      let targetArtifact: ModelArtifactRecord;
+      let fallbackBundleDigest: string | null = null;
+      if (explicitDigest || (input.modelName && input.modelVersion)) {
+        targetArtifact = await this.resolveModelArtifactInTx(
+          access,
+          model,
+          {
+            artifactDigest: explicitDigest,
+            modelName: input.modelName,
+            modelVersion: input.modelVersion,
+          },
+          tx,
+        );
+        const priorRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT bundle_digest FROM ${this.db.schema}.ml_endpoint_model_bindings
+           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
+             AND model_artifact_id=$4 AND binding_status IN ('superseded', 'rolled_back')
+           ORDER BY sequence DESC LIMIT 1`,
+          [scopeOwner, model.document.id, endpoint.id, targetArtifact.id],
+          tx,
+        )).rows[0];
+        fallbackBundleDigest = priorRow?.bundle_digest ? String(priorRow.bundle_digest) : null;
+      } else {
+        const priorRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3
+             AND binding_status IN ('superseded', 'rolled_back')
+             AND artifact_digest <> $4
+           ORDER BY sequence DESC LIMIT 1`,
+          [scopeOwner, model.document.id, endpoint.id, currentActive.artifactDigest],
+          tx,
+        )).rows[0];
+        if (!priorRow) {
+          throw new Conflict(
+            `Compute endpoint "${endpoint.name}@${endpoint.version}" has no prior model artifact binding to roll back to`,
+          );
+        }
+        fallbackBundleDigest = priorRow.bundle_digest ? String(priorRow.bundle_digest) : null;
+        targetArtifact = await this.resolveModelArtifactInTx(
+          access,
+          model,
+          { artifactId: String(priorRow.model_artifact_id) },
+          tx,
+        );
+      }
+
+      return this.bindEndpointModelInTx(
+        access,
+        model,
+        {
+          id: String(lockedEp.id),
+          name: String(lockedEp.name),
+          version: String(lockedEp.version),
+          classification: lockedEp.classification as Classification,
+        },
+        targetArtifact,
+        {
+          transition: 'rollback',
+          bundleDigest: input.bundleDigest ?? fallbackBundleDigest,
+          reason: input.reason ?? `rollback from ${currentActive.modelName}@${currentActive.modelVersion}`,
+        },
+        tx,
+      );
+    };
+    return this.db.withOwner(access.actorOwner, () => (client ? runRollback(client) : this.db.transaction(runRollback)));
+  }
+
+  async getActiveEndpointModelBinding(
+    access: Access,
+    model: PublishedOntology,
+    target: { endpointId?: string; endpointName?: string; endpointVersion?: string },
+    client?: Sql,
+  ): Promise<EndpointModelBindingRecord | null> {
+    const endpoint = await this.resolveEndpoint(
+      access,
+      model,
+      { endpointId: target.endpointId, name: target.endpointName, version: target.endpointVersion },
+      client,
+    );
+    const scopeOwner = access.principal.owner;
+    const { rows: [row] } = await this.db.withOwner(access.actorOwner, () =>
+      this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.ml_endpoint_model_bindings
+         WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND binding_status='active'
+         LIMIT 1`,
+        [scopeOwner, model.document.id, endpoint.id],
+        client,
+      ),
+    );
+    return row ? mapEndpointModelBindingRow(row) : null;
+  }
+
+  async listEndpointModelBindings(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<EndpointModelBindingRecord[]> {
+    const input = listEndpointModelBindingsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT b.*, e.classification AS endpoint_classification, a.classification AS artifact_classification
+               FROM ${this.db.schema}.ml_endpoint_model_bindings b
+               JOIN ${this.db.schema}.compute_endpoints e ON e.id = b.endpoint_id
+               JOIN ${this.db.schema}.ml_model_artifacts a ON a.id = b.model_artifact_id
+               WHERE b.owner=$1 AND b.ontology=$2`;
+    if (input.endpointId) {
+      params.push(input.endpointId);
+      sql += ` AND b.endpoint_id=$${params.length}`;
+    }
+    if (input.endpointName) {
+      params.push(input.endpointName);
+      sql += ` AND b.endpoint_name=$${params.length}`;
+    }
+    if (input.endpointVersion) {
+      params.push(input.endpointVersion);
+      sql += ` AND b.endpoint_version=$${params.length}`;
+    }
+    if (input.artifactDigest) {
+      params.push(input.artifactDigest.toLowerCase());
+      sql += ` AND b.artifact_digest=$${params.length}`;
+    }
+    if (input.modelName) {
+      params.push(input.modelName);
+      sql += ` AND b.model_name=$${params.length}`;
+    }
+    if (input.modelVersion) {
+      params.push(input.modelVersion);
+      sql += ` AND b.model_version=$${params.length}`;
+    }
+    if (input.bindingStatus) {
+      params.push(input.bindingStatus);
+      sql += ` AND b.binding_status=$${params.length}`;
+    }
+    if (input.bundleDigest) {
+      params.push(input.bundleDigest.toLowerCase());
+      sql += ` AND b.bundle_digest=$${params.length}`;
+    }
+    sql += ' ORDER BY b.sequence DESC';
+
+    const { rows } = await this.db.withOwner(access.actorOwner, () => this.db.query<Record<string, unknown>>(sql, params, client));
+    return rows
+      .filter(row => {
+        try {
+          access.requireDataClassification(row.endpoint_classification as Classification);
+          access.requireDataClassification(row.artifact_classification as Classification);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .map(mapEndpointModelBindingRow)
+      .slice(0, input.limit);
+  }
+
+  async recordComputeOutcome(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<PredictionOutcomeRecord> {
+    const input = recordComputeOutcomeSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+
+    const runRecord = async (tx: Sql): Promise<PredictionOutcomeRecord> => {
+      const invRow = (await this.db.query<Record<string, unknown>>(
+        `SELECT ci.*, ce.name AS endpoint_name, ce.version AS endpoint_version
+         FROM ${this.db.schema}.compute_invocations ci
+         JOIN ${this.db.schema}.compute_endpoints ce ON ce.id = ci.endpoint_id
+         WHERE ci.id=$1 AND ci.owner=$2 AND ci.ontology=$3`,
+        [input.invocationId, scopeOwner, model.document.id],
+        tx,
+      )).rows[0];
+      if (!invRow) throw new NotFound('Compute invocation not found');
+      const invocation = mapInvocationRow(invRow);
+      access.requireDataClassification(invocation.classification);
+
+      if (invocation.functionName) {
+        const hasExecGrant = access.allows({
+          ontology: model.document.id,
+          permission: 'execute_function',
+          resource: `${model.document.id}/function/${invocation.functionName}`,
+        });
+        const hasEditGrant = access.allows({
+          ontology: model.document.id,
+          permission: 'edit_definition',
+          resource: model.document.id,
+        });
+        if (!hasExecGrant && !hasEditGrant) {
+          access.require(model.document.id, 'execute_function', `${model.document.id}/function/${invocation.functionName}`);
+        }
+      } else {
+        access.require(model.document.id, 'edit_definition', model.document.id);
+      }
+
+      if (invocation.status !== 'succeeded') {
+        throw new Conflict(
+          `Cannot record prediction outcome for compute invocation "${invocation.id}" with status "${invocation.status}" (requires succeeded)`,
+        );
+      }
+
+      const id = randomUUID();
+      const observedAt = input.observedAt ?? new Date().toISOString();
+      const { rows: [inserted] } = await this.db.query<Record<string, unknown>>(
+        `INSERT INTO ${this.db.schema}.ml_prediction_outcomes
+          (id, owner, ontology, invocation_id, endpoint_id, endpoint_name, endpoint_version,
+           model_artifact_digest, model_name, model_version,
+           input_digest, output_digest, predicted_result,
+           actual_value, outcome_label, error_metrics, observed_at,
+           linked_object_type, linked_object_id, decision_id,
+           metadata, classification, recorded_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+         RETURNING *`,
+        [
+          id,
+          scopeOwner,
+          model.document.id,
+          invocation.id,
+          invocation.endpointId,
+          String(invRow.endpoint_name),
+          String(invRow.endpoint_version),
+          invocation.modelArtifactDigest,
+          invocation.modelName,
+          invocation.modelVersion,
+          invocation.inputDigest,
+          invocation.outputDigest,
+          invocation.result !== null ? JSON.stringify(invocation.result) : null,
+          input.actualValue !== undefined ? JSON.stringify(input.actualValue) : null,
+          input.outcomeLabel ?? null,
+          JSON.stringify(input.errorMetrics),
+          observedAt,
+          input.linkedObjectType ?? null,
+          input.linkedObjectId ?? null,
+          input.decisionId ?? null,
+          JSON.stringify(input.metadata),
+          JSON.stringify(invocation.classification),
+          access.actorOwner,
+        ],
+        tx,
+      );
+      return mapPredictionOutcomeRow(inserted!);
+    };
+
+    const record = await this.db.withOwner(access.actorOwner, () =>
+      client ? runRecord(client) : this.db.transaction(runRecord),
+    );
+    if (this.sqliteOutcomeStore) {
+      await this.sqliteOutcomeStore.recordOutcome(record);
+    }
+    return record;
+  }
+
+  async listComputeOutcomes(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    client?: Sql,
+  ): Promise<PredictionOutcomeRecord[]> {
+    const input = listComputeOutcomesSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const params: unknown[] = [scopeOwner, model.document.id];
+    let sql = `SELECT * FROM ${this.db.schema}.ml_prediction_outcomes WHERE owner=$1 AND ontology=$2`;
+    if (input.invocationId) {
+      params.push(input.invocationId);
+      sql += ` AND invocation_id=$${params.length}`;
+    }
+    if (input.endpointId) {
+      params.push(input.endpointId);
+      sql += ` AND endpoint_id=$${params.length}`;
+    }
+    if (input.endpointName) {
+      params.push(input.endpointName);
+      sql += ` AND endpoint_name=$${params.length}`;
+    }
+    if (input.modelArtifactDigest) {
+      params.push(input.modelArtifactDigest.toLowerCase());
+      sql += ` AND model_artifact_digest=$${params.length}`;
+    }
+    if (input.modelName) {
+      params.push(input.modelName);
+      sql += ` AND model_name=$${params.length}`;
+    }
+    if (input.modelVersion) {
+      params.push(input.modelVersion);
+      sql += ` AND model_version=$${params.length}`;
+    }
+    if (input.outcomeLabel) {
+      params.push(input.outcomeLabel);
+      sql += ` AND outcome_label=$${params.length}`;
+    }
+    if (input.linkedObjectType) {
+      params.push(input.linkedObjectType);
+      sql += ` AND linked_object_type=$${params.length}`;
+    }
+    if (input.linkedObjectId) {
+      params.push(input.linkedObjectId);
+      sql += ` AND linked_object_id=$${params.length}`;
+    }
+    if (input.decisionId) {
+      params.push(input.decisionId);
+      sql += ` AND decision_id=$${params.length}`;
+    }
+    if (input.sinceObservedAt) {
+      params.push(input.sinceObservedAt);
+      sql += ` AND observed_at >= $${params.length}`;
+    }
+    if (input.untilObservedAt) {
+      params.push(input.untilObservedAt);
+      sql += ` AND observed_at <= $${params.length}`;
+    }
+    sql += ' ORDER BY observed_at DESC, recorded_at DESC';
+
+    const { rows } = await this.db.withOwner(access.actorOwner, () =>
+      this.db.query<Record<string, unknown>>(sql, params, client),
+    );
+    return rows
+      .map(mapPredictionOutcomeRow)
+      .filter(outcome => {
+        try {
+          access.requireDataClassification(outcome.classification);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .slice(0, input.limit);
   }
 
   async completeInvocation(

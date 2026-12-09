@@ -119,6 +119,18 @@ import {
   getComputeInvocationSchema,
   completeComputeInvocationSchema,
   reconcileComputeInvocationSchema,
+  registerTrainingRunSchema,
+  completeTrainingRunSchema,
+  getTrainingRunSchema,
+  listTrainingRunsSchema,
+  registerModelArtifactSchema,
+  getModelArtifactSchema,
+  listModelArtifactsSchema,
+  bindEndpointModelSchema,
+  rollbackEndpointModelSchema,
+  listEndpointModelBindingsSchema,
+  recordComputeOutcomeSchema,
+  listComputeOutcomesSchema,
 } from './compute-registry.js';
 import {
   SolutionInstaller,
@@ -1666,6 +1678,13 @@ export function ontologyServices(
     async (a, input) => candidateBundles.diffBundles(a, await active(), input),
   );
   register(
+    'get_bundle_delivery_provenance',
+    'Return Apollo-compatible candidate_digest and evolve_provenance delivery verification metadata (including bound immutable model_artifact digests and policy evaluations) for a Candidate Bundle.',
+    bundleDigestSchema,
+    false,
+    async (a, input) => candidateBundles.getDeliveryProvenance(a, await active(), input.bundleDigest),
+  );
+  register(
     'register_compute_endpoint',
     'Register or update a governed external Compute/Model endpoint (ML model, LLM, optimizer, GPU compute, or vector service) with SSRF protection, secretRef auth, and bound Ontology functions.',
     registerComputeEndpointSchema,
@@ -1688,17 +1707,17 @@ export function ontologyServices(
   );
   register(
     'invoke_compute_endpoint',
-    'Invoke an active governed external Compute/Model endpoint (sync or async_callback) with DNS-pinned SSRF protection and persist an auditable invocation receipt.',
+    'Invoke an active governed external Compute/Model endpoint (sync or async_callback) with DNS-pinned SSRF protection and persist an auditable invocation receipt with bound immutable model provenance.',
     invokeComputeEndpointSchema,
     true,
     async (a, input) => computeRegistry.invoke(a, await active(), input),
   );
   register(
     'get_compute_invocation',
-    'Read a persisted external Compute/Model invocation receipt by ID in the active scope.',
+    'Read a persisted external Compute/Model invocation receipt by ID in the active scope (optionally including recorded actual prediction outcomes).',
     getComputeInvocationSchema,
     false,
-    async (a, input) => computeRegistry.getInvocation(a, await active(), input.invocationId),
+    async (a, input) => computeRegistry.getInvocation(a, await active(), input),
   );
   register(
     'complete_compute_invocation',
@@ -1713,6 +1732,91 @@ export function ontologyServices(
     reconcileComputeInvocationSchema,
     true,
     async (a, input) => computeRegistry.reconcileInvocation(a, await active(), input),
+  );
+  // Immutable ML Model Lifecycle Registry (TrainingRun, ModelArtifact, EndpointModelBinding, Prediction Outcomes)
+  register(
+    'register_training_run',
+    'Register a governed ML TrainingRun linking dataset/pipeline snapshot digests, feature spec digest, hyperparameters, and optional GPU compute invocation.',
+    registerTrainingRunSchema,
+    true,
+    async (a, input) => computeRegistry.registerTrainingRun(a, await active(), input),
+  );
+  register(
+    'complete_training_run',
+    'Transition an ML TrainingRun to running, succeeded, failed, or cancelled and record final training metrics.',
+    completeTrainingRunSchema,
+    true,
+    async (a, input) => computeRegistry.completeTrainingRun(a, await active(), input),
+  );
+  register(
+    'get_training_run',
+    'Read a persisted ML TrainingRun record by ID in the active scope.',
+    getTrainingRunSchema,
+    false,
+    async (a, input) => computeRegistry.getTrainingRun(a, await active(), input.trainingRunId),
+  );
+  register(
+    'list_training_runs',
+    'List governed ML TrainingRuns in the active scope, optionally filtered by modelName, targetVersion, or status.',
+    listTrainingRunsSchema,
+    false,
+    async (a, input) => ({ items: await computeRegistry.listTrainingRuns(a, await active(), input) }),
+  );
+  register(
+    'register_model_artifact',
+    'Register an immutable ML ModelArtifact pinned to a SHA-256 artifactDigest; fails closed with 409 Conflict if (modelName, modelVersion) already exists with a different digest or payload.',
+    registerModelArtifactSchema,
+    true,
+    async (a, input) => computeRegistry.registerModelArtifact(a, await active(), input),
+  );
+  register(
+    'get_model_artifact',
+    'Read an immutable ML ModelArtifact by artifactId, artifactDigest, or (modelName, modelVersion).',
+    getModelArtifactSchema,
+    false,
+    async (a, input) => computeRegistry.getModelArtifact(a, await active(), input),
+  );
+  register(
+    'list_model_artifacts',
+    'List immutable ML ModelArtifacts in the active scope.',
+    listModelArtifactsSchema,
+    false,
+    async (a, input) => ({ items: await computeRegistry.listModelArtifacts(a, await active(), input) }),
+  );
+  register(
+    'bind_endpoint_model',
+    'Atomically bind or promote a registered ComputeRegistry endpoint to an exact immutable ModelArtifact digest, marking any prior active binding superseded (or rolled_back when transition=rollback).',
+    bindEndpointModelSchema,
+    true,
+    async (a, input) => computeRegistry.bindEndpointModel(a, await active(), input),
+  );
+  register(
+    'rollback_endpoint_model',
+    'Atomically roll back a registered ComputeRegistry endpoint to a prior bound immutable ModelArtifact digest, marking the active binding rolled_back.',
+    rollbackEndpointModelSchema,
+    true,
+    async (a, input) => computeRegistry.rollbackEndpointModel(a, await active(), input),
+  );
+  register(
+    'list_endpoint_model_bindings',
+    'List immutable EndpointModelBinding records (active, superseded, rolled_back) in the active scope.',
+    listEndpointModelBindingsSchema,
+    false,
+    async (a, input) => ({ items: await computeRegistry.listEndpointModelBindings(a, await active(), input) }),
+  );
+  register(
+    'record_compute_outcome',
+    'Attach real-world ground-truth outcome feedback (actualValue, outcomeLabel, errorMetrics, observedAt, linkedObjectType/linkedObjectId, decisionId) to a succeeded compute invocation for offline evaluation, drift analysis, and retraining.',
+    recordComputeOutcomeSchema,
+    true,
+    async (a, input) => computeRegistry.recordComputeOutcome(a, await active(), input),
+  );
+  register(
+    'list_compute_outcomes',
+    'List persisted prediction-to-outcome feedback records joined with invocationId and immutable modelArtifactDigest provenance.',
+    listComputeOutcomesSchema,
+    false,
+    async (a, input) => ({ items: await computeRegistry.listComputeOutcomes(a, await active(), input) }),
   );
   register(
     'analyze_change_impact',

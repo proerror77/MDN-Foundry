@@ -20,6 +20,8 @@ export const FOUNDRY_RID_TYPES = [
   'data-connection',
   'pipeline',
   'compute-endpoint',
+  'training-run',
+  'model-artifact',
   'function',
   'action',
   'agent-profile',
@@ -214,6 +216,22 @@ export const foundryComputeEndpointRid = (endpointId: string, instance = DEFAULT
     instance,
     type: 'compute-endpoint',
     locator: validateLocatorSegment(endpointId, 'endpointId'),
+  });
+
+export const foundryTrainingRunRid = (trainingRunId: string, instance = DEFAULT_RID_INSTANCE): string =>
+  buildMdnRid({
+    service: 'foundry',
+    instance,
+    type: 'training-run',
+    locator: validateLocatorSegment(trainingRunId, 'trainingRunId'),
+  });
+
+export const foundryModelArtifactRid = (artifactDigest: string, instance = DEFAULT_RID_INSTANCE): string =>
+  buildMdnRid({
+    service: 'foundry',
+    instance,
+    type: 'model-artifact',
+    locator: validateLocatorSegment(artifactDigest.toLowerCase(), 'artifactDigest'),
   });
 
 export const foundryFunctionRid = (ontology: string, fnName: string, instance = DEFAULT_RID_INSTANCE): string =>
