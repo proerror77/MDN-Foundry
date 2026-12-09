@@ -1546,13 +1546,24 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
   assert.equal(untouchedCollision?.indisvalid, true);
   assert.equal(untouchedCollision?.table_name, 'ml_training_runs');
 
-  // 5. Verify zero leaked session-level advisory locks remain in the pool
+  // 5. Verify zero leaked session-level advisory locks remain for this test's index lock keys
+  //    (scoped to our keys so parallel test files sharing the DB under --test-concurrency=2 never interfere)
+  const trackedLockKeys = [
+    f.db.lockKey('concurrent_index', f.schema, idxName.toLowerCase()),
+    ownerDb.lockKey('concurrent_index', f.schema, crossIdxName.toLowerCase()),
+    f.db.lockKey('concurrent_index', f.schema, collisionName.toLowerCase()),
+  ];
   const heldAdvisoryLocks = Number(
     (await f.db.query<{ cnt: string }>(
       `SELECT count(*)::text AS cnt
-         FROM pg_locks
-        WHERE locktype = 'advisory'
-          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+         FROM pg_locks l
+         CROSS JOIN unnest($1::text[]) AS k(lock_key)
+        WHERE l.locktype = 'advisory'
+          AND l.objsubid = 1
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND l.classid = ((hashtextextended(k.lock_key, 0) >> 32) & x'ffffffff'::bigint)::oid
+          AND l.objid = (hashtextextended(k.lock_key, 0) & x'ffffffff'::bigint)::oid`,
+      [trackedLockKeys],
     )).rows[0]?.cnt ?? '0',
   );
   assert.equal(heldAdvisoryLocks, 0, 'createIndexConcurrently must never leak session advisory locks to pooled connections');
