@@ -1584,3 +1584,279 @@ test('12. [P2 #8] security_epoch change and force=true bypass Phase 0 idle skip 
     await f.close();
   }
 });
+
+test('13. [R2-P0-A] Policy-bound process target (process-automation.ts:35) advances last_scan on 0-transition Scan #1 without hot-spin or starving Tenant B', async () => {
+  const f = await setupProcessFixture();
+  try {
+    // Attach an object_policies row to TestRecord so Phase 2 canReturn enforces evidencedResources on TestRecord.
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'TestRecord', $2)`,
+      [f.model.document.id, objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'name', value: 'allowed' }] } })],
+    );
+
+    const tenantB = { owner: 'policy-proc-tenant-b', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(f.db, tenantB.owner, businessGrants(f.model));
+    const accessA = await Access.load(f.db, principal);
+    const accessB = await Access.load(f.db, tenantB);
+
+    const wfB = await f.automation.workflow(accessB, f.model, {
+      name: 'Tenant B policy proc copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'BPolicyCopied' } } }],
+    });
+
+    // Tenant A saves a process rule on policy-bound TestRecord with 0 pending transitions.
+    const ruleA = await f.automation.rule(accessA, f.model, {
+      name: 'Tenant A policy-bound proc rule',
+      workflow: f.workflow.id,
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      enabled: true,
+    });
+    // Tenant B saves a process rule and commits a matching allowed transition.
+    const ruleB = await f.automation.rule(accessB, f.model, {
+      name: 'Tenant B policy-bound proc rule',
+      workflow: wfB.id,
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      enabled: true,
+    });
+    await new Objects(f.db, f.model, accessB).create(
+      { type: 'TestRecord', id: 'tb-pol-1' },
+      { id: 'tb-pol-1', name: 'allowed', status: 'active' },
+    );
+
+    // Must converge in <= 3 scans without hot-spin or starving Tenant B!
+    let trueCount = 0;
+    for (let i = 0; i < 15; i++) {
+      if (await f.automation.scanProcessRules()) trueCount++;
+      else break;
+    }
+    assert.ok(trueCount <= 3, `Policy-bound process rule must converge without hot-spin (trueCount=${trueCount})`);
+
+    const rowA = (await f.db.query<{ last_scan: Date | null; enabled: boolean; error: string | null }>(
+      `SELECT last_scan, enabled, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [ruleA.id],
+    )).rows[0]!;
+    assert.ok(rowA.last_scan !== null, 'Rule A must advance last_scan on Scan #1 despite 0 transitions');
+    assert.equal(rowA.enabled, true);
+    assert.equal(rowA.error, null);
+
+    const rowB = (await f.db.query<{ last_scan: Date | null }>(
+      `SELECT last_scan FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [ruleB.id],
+    )).rows[0]!;
+    assert.ok(rowB.last_scan !== null, 'Tenant B rule must not be starved');
+
+    const bRuns = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [tenantB.owner],
+    )).rows[0]!.n);
+    assert.equal(bRuns, 1, 'Tenant B matching transition must enqueue 1 workflow run');
+
+    // Idle polls must return false with 0 UPDATE object_rules.
+    const tracker = instrumentObjectRuleUpdates(f.db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        assert.equal(await f.automation.scanProcessRules(), false);
+      }
+      assert.equal(tracker.count(), 0, 'Idle polls on policy-bound process rule must emit 0 UPDATE object_rules');
+    } finally {
+      tracker.restore();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('14. [R2-P0-B] Policy-bound object-set rule (automation.ts:1513) advances match_commit on unrelated commits & heartbeats without starving Tenant B', async () => {
+  const f = await fixture();
+  const prevHeartbeat = process.env.FOUNDRY_RULE_IDLE_HEARTBEAT_SECONDS;
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildRelatedProcessDocument(f.model.document, '1');
+    const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
+
+    const tenantB = { owner: 'policy-obj-tenant-b', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    await setGrants(f.db, tenantB.owner, businessGrants(model));
+
+    // Attach object_policies row to TestRecord.
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'TestRecord', $2)`,
+      [model.document.id, objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'name', value: 'allowed' }] } })],
+    );
+
+    const accessA = await Access.load(f.db, principal);
+    const accessB = await Access.load(f.db, tenantB);
+    const actions = new Actions(f.db, f.capabilities.functions);
+    const automation = new Automation(f.db, f.metadata, actions);
+
+    const wfA = await automation.workflow(accessA, model, {
+      name: 'Tenant A policy obj copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'APolicyObj' } } }],
+    });
+    const wfB = await automation.workflow(accessB, model, {
+      name: 'Tenant B policy obj copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'BPolicyObj' } } }],
+    });
+
+    const ruleA = await automation.rule(accessA, model, {
+      name: 'Tenant A policy-bound obj rule',
+      workflow: wfA.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+    const ruleB = await automation.rule(accessB, model, {
+      name: 'Tenant B policy-bound obj rule',
+      workflow: wfB.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+
+    // Initial drain (0 objects).
+    while (await automation.scanObjectRules()) { /* drain */ }
+    const commitBeforeA = (await f.db.query<{ match_commit: string }>(
+      `SELECT match_commit::text AS match_commit FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [ruleA.id],
+    )).rows[0]!.match_commit;
+
+    // Tenant A commits an UNRELATED RelatedItem (advances change_commits without touching TestRecord -> changed.refs.length === 0).
+    await new Objects(f.db, model, accessA).create(
+      { type: 'RelatedItem', id: 'unrel-1' },
+      { id: 'unrel-1', label: 'unrelated-commit' },
+    );
+    // Tenant B commits a matching allowed TestRecord.
+    await new Objects(f.db, model, accessB).create(
+      { type: 'TestRecord', id: 'tb-obj-1' },
+      { id: 'tb-obj-1', name: 'allowed', status: 'active' },
+    );
+
+    let trueCount = 0;
+    for (let i = 0; i < 15; i++) {
+      if (await automation.scanObjectRules()) trueCount++;
+      else break;
+    }
+    assert.ok(trueCount <= 3, `Policy-bound object-set rule must advance match_commit on unrelated commit without hot-spin (trueCount=${trueCount})`);
+
+    const commitAfterA = (await f.db.query<{ match_commit: string }>(
+      `SELECT match_commit::text AS match_commit FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [ruleA.id],
+    )).rows[0]!.match_commit;
+    assert.ok(BigInt(commitAfterA) > BigInt(commitBeforeA), 'Rule A match_commit must advance past unrelated commit');
+
+    const bRuns = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [tenantB.owner],
+    )).rows[0]!.n);
+    assert.equal(bRuns, 1, 'Tenant B object-set rule must not be starved');
+
+    // Also verify heartbeat_due on policy-bound object-set rule with latest <= match_commit completes cleanly without spinning.
+    process.env.FOUNDRY_RULE_IDLE_HEARTBEAT_SECONDS = '10';
+    await f.db.query(
+      `UPDATE ${f.db.schema}.object_rules SET last_scan = now() - interval '30 seconds' WHERE id = $1`,
+      [ruleA.id],
+    );
+    assert.equal(await automation.scanObjectRules(), true, 'Expired heartbeat on policy-bound object rule must succeed in 1 scan');
+    assert.equal(await automation.scanObjectRules(), false, 'Post-heartbeat scan must be idle without spinning');
+    void ruleB;
+  } finally {
+    if (prevHeartbeat === undefined) delete process.env.FOUNDRY_RULE_IDLE_HEARTBEAT_SECONDS;
+    else process.env.FOUNDRY_RULE_IDLE_HEARTBEAT_SECONDS = prevHeartbeat;
+    await f.close();
+  }
+});
+
+test('15. [R2-P0-C] onModified.watch (automation.ts:185) and related-object process rule (automation.ts:413) on policy-bound RelatedItem converge cleanly on Scan #1', async () => {
+  const f = await fixture();
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildRelatedProcessDocument(f.model.document, '1');
+    const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+
+    // Attach object_policies row to RelatedItem (target of both validateFieldWatch and relatedContract).
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'RelatedItem', $2)`,
+      [model.document.id, objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'label', value: 'allowed' }] } })],
+    );
+
+    const access = await Access.load(f.db, principal);
+    const actions = new Actions(f.db, f.capabilities.functions);
+    const automation = new Automation(f.db, f.metadata, actions);
+
+    const wf = await automation.workflow(access, model, {
+      name: 'Watch copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'WatchCopied' } } }],
+    });
+
+    // Site C: onModified.watch traversing into policy-bound RelatedItem with 0 matched TestRecords.
+    const watchRule = await automation.rule(access, model, {
+      name: 'Watch policy-bound RelatedItem',
+      workflow: wf.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      onModified: { watch: [{ path: ['relatedItems'], properties: ['label'] }], includeAdded: false },
+      enabled: true,
+    });
+
+    // Site D: related-object direct-effect process rule traversing into policy-bound RelatedItem with 0 transitions.
+    const relProcRule = await automation.rule(access, model, {
+      name: 'Related proc policy-bound RelatedItem',
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      effect: {
+        action: 'TagRelated',
+        input: {},
+        related: {
+          path: ['relatedItems'],
+          sourceParameter: 'source',
+          transitionParameter: 'transition',
+          targetParameter: 'target',
+        },
+      },
+      enabled: true,
+    });
+
+    // Both must converge on Scan #1 (<= 2 calls each, zero hot-spin).
+    let objTrue = 0;
+    for (let i = 0; i < 10; i++) {
+      if (await automation.scanObjectRules()) objTrue++;
+      else break;
+    }
+    let procTrue = 0;
+    for (let i = 0; i < 10; i++) {
+      if (await automation.scanProcessRules()) procTrue++;
+      else break;
+    }
+    assert.equal(objTrue, 1, `onModified.watch on policy-bound RelatedItem must converge in 1 scan (got ${objTrue})`);
+    assert.equal(procTrue, 1, `Related-object process rule on policy-bound RelatedItem must converge in 1 scan (got ${procTrue})`);
+
+    const rows = (await f.db.query<{ id: string; last_scan: Date | null; enabled: boolean; error: string | null }>(
+      `SELECT id, last_scan, enabled, error FROM ${f.db.schema}.object_rules WHERE id = ANY($1::uuid[])`,
+      [[watchRule.id, relProcRule.id]],
+    )).rows;
+    assert.equal(rows.length, 2);
+    for (const r of rows) {
+      assert.ok(r.last_scan !== null, `Rule ${r.id} must advance last_scan on Scan #1`);
+      assert.equal(r.enabled, true);
+      assert.equal(r.error, null);
+    }
+
+    // Subsequent idle polls must return false with 0 UPDATE object_rules.
+    const tracker = instrumentObjectRuleUpdates(f.db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        assert.equal(await automation.scanOne(), false);
+      }
+      assert.equal(tracker.count(), 0, 'Idle polls on policy-bound watch & related process rules must emit 0 UPDATE object_rules');
+    } finally {
+      tracker.restore();
+    }
+  } finally {
+    await f.close();
+  }
+});

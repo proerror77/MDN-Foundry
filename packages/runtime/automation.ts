@@ -182,7 +182,7 @@ function validateFieldWatch(graph: Objects, type: string, watches?: FieldWatch) 
     const target = watch.path.reduce((current, link) => {
       const navigation = graph.model.navigation(current, link);
       graph.access.definition(graph.model, 'link', navigation.link);
-      graph.access.read(graph.model, navigation.target);
+      graph.access.readMetadata(graph.model, navigation.target);
       return navigation.target;
     }, type);
     const properties = graph.model.object(target).properties;
@@ -410,7 +410,7 @@ export class Automation {
     const target = related.path.reduce((type, link) => {
       const nav = model.navigation(type, link);
       access.definition(model, 'link', nav.link);
-      access.read(model, nav.target);
+      access.readMetadata(model, nav.target);
       return nav.target;
     }, source);
     const bindings = [[related.sourceParameter, source], [related.transitionParameter, process], [related.targetParameter, target]] as const;
@@ -1510,7 +1510,7 @@ export class Automation {
     input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>): Promise<RuleScanMutations> {
     const { access, client, model, owner } = graph;
     for (const type of model.concreteTypes(input.query.type)) {
-      access.read(model, type);
+      access.readMetadata(model, type);
       validateFieldWatch(graph, type, input.onModified?.watch);
     }
     const ruleId = String(rule.id), revision = Number(rule.revision);
