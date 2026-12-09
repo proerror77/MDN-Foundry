@@ -1266,3 +1266,206 @@ test('Item #109.8 — createIndexConcurrently recovers from mid-flight 55P03 inv
   assert.throws(() => assertOnlineSafeDdl(`DROP INDEX ${s}.${idxName}`), /DROP INDEX must use CONCURRENTLY/);
   assert.doesNotThrow(() => assertOnlineSafeDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${s}.${idxName}`));
 });
+
+test('Item #109.9 — createIndexConcurrently serializes concurrent builders, preserves external active builds, and rejects cross-table collisions', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const s = f.db.schema;
+  const idxName = 'ml_prediction_outcomes_endpoint_idx';
+  const idxSpec = {
+    name: idxName,
+    table: 'ml_prediction_outcomes',
+    definition: '(owner, ontology, endpoint_id, observed_at DESC)',
+  };
+
+  const readIndexMeta = async (name = idxName) =>
+    (await f.db.query<{ oid: string; indisvalid: boolean; in_progress: boolean; table_name: string }>(
+      `SELECT c.oid::text AS oid,
+              i.indisvalid,
+              t.relname AS table_name,
+              EXISTS (
+                SELECT 1
+                  FROM pg_stat_progress_create_index p
+                 WHERE p.index_relid = c.oid
+              ) AS in_progress
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_index i ON i.indexrelid = c.oid
+         JOIN pg_class t ON t.oid = i.indrelid
+        WHERE n.nspname = $1 AND c.relname = $2`,
+      [f.schema, name.toLowerCase()],
+    )).rows[0];
+
+  const waitForInProgress = async (name = idxName): Promise<{ oid: string; indisvalid: boolean; in_progress: boolean; table_name: string }> => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const meta = await readIndexMeta(name);
+      if (meta && !meta.indisvalid && meta.in_progress) {
+        return meta;
+      }
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    throw new Error(`Timed out waiting for ${name} to enter pg_stat_progress_create_index`);
+  };
+
+  // 1. Session A & Session C joining while Session B is actively in pg_stat_progress_create_index:
+  //    MUST NOT throw XX000 / 40P01, MUST NOT drop or replace Session B's OID, and all callers converge.
+  await f.db.query(`DROP INDEX IF EXISTS ${s}.${idxName}`);
+  const blocker1 = await f.db.pool.connect();
+  let blocker1Open = false;
+  try {
+    await blocker1.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    blocker1Open = true;
+    await blocker1.query('SELECT pg_current_xact_id()');
+    await blocker1.query(`SELECT count(*) FROM ${s}.ml_prediction_outcomes`);
+
+    const sessionB = createIndexConcurrently(f.db, idxSpec, {
+      lockTimeoutMs: 5_000,
+      maxLockAttempts: 3,
+      retryDelayMs: 40,
+    });
+    const inFlightB = await waitForInProgress();
+
+    // Session A waits on the advisory lock within its lockTimeoutMs; Session C hits 55P03 and retries.
+    const sessionA = createIndexConcurrently(f.db, idxSpec, {
+      lockTimeoutMs: 5_000,
+      maxLockAttempts: 3,
+      retryDelayMs: 40,
+    });
+    const sessionC = createIndexConcurrently(f.db, idxSpec, {
+      lockTimeoutMs: 120,
+      maxLockAttempts: 12,
+      retryDelayMs: 40,
+    });
+
+    // Give Session C time to experience at least one 55P03 lock_timeout retry on the advisory lock
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const stillB = await readIndexMeta();
+    assert.equal(stillB?.oid, inFlightB.oid, 'Concurrent waiters must NOT drop or replace Session B OID while building');
+    assert.equal(stillB?.in_progress, true);
+
+    await blocker1.query('COMMIT');
+    blocker1Open = false;
+
+    const [resB, resA, resC] = await Promise.all([sessionB, sessionA, sessionC]);
+    assert.deepEqual(resB, { created: true, repaired: false });
+    assert.deepEqual(resA, { created: false, repaired: false });
+    assert.deepEqual(resC, { created: false, repaired: false });
+
+    const finalB = await readIndexMeta();
+    assert.equal(finalB?.indisvalid, true);
+    assert.equal(finalB?.oid, inFlightB.oid, 'Session B OID must remain intact after concurrent callers converge');
+  } finally {
+    if (blocker1Open) {
+      await blocker1.query('ROLLBACK').catch(() => {});
+    }
+    blocker1.release();
+  }
+
+  // 2. Parallel Promise.all burst starting at the exact same tick converges cleanly with exactly one builder
+  await f.db.query(`DROP INDEX IF EXISTS ${s}.${idxName}`);
+  const burstResults = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      createIndexConcurrently(f.db, idxSpec, {
+        lockTimeoutMs: 2_000,
+        maxLockAttempts: 5,
+        retryDelayMs: 40,
+      }),
+    ),
+  );
+  assert.equal(burstResults.filter(r => r.created).length, 1, 'Exactly one concurrent caller should create the index');
+  assert.equal(burstResults.filter(r => r.repaired).length, 0, 'No caller should falsely repair a healthy concurrent build');
+  assert.equal((await readIndexMeta())?.indisvalid, true);
+
+  // 3. External active CREATE INDEX CONCURRENTLY (without Foundry advisory lock, visible in pg_stat_progress_create_index)
+  //    is NEVER dropped by createIndexConcurrently — both on retry exhaustion and on convergence!
+  await f.db.query(`DROP INDEX IF EXISTS ${s}.${idxName}`);
+  const blocker2 = await f.db.pool.connect();
+  const externalClient = await f.db.pool.connect();
+  let blocker2Open = false;
+  let externalBuild: Promise<unknown> | undefined;
+  try {
+    await blocker2.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    blocker2Open = true;
+    await blocker2.query('SELECT pg_current_xact_id()');
+    await blocker2.query(`SELECT count(*) FROM ${s}.ml_prediction_outcomes`);
+
+    externalBuild = externalClient.query(
+      `CREATE INDEX CONCURRENTLY ${idxName} ON ${s}.ml_prediction_outcomes (owner, ontology, endpoint_id, observed_at DESC)`,
+    );
+    const inFlightExt = await waitForInProgress();
+
+    // 3a. Short retry exhaustion fails closed with Conflict without disturbing the external build
+    await assert.rejects(
+      () =>
+        createIndexConcurrently(f.db, idxSpec, {
+          lockTimeoutMs: 100,
+          maxLockAttempts: 2,
+          retryDelayMs: 30,
+        }),
+      /still building \(in_progress=true, indisvalid=false\)/,
+      'Must fail closed on retry exhaustion without dropping an active external build',
+    );
+    const stillExt = await readIndexMeta();
+    assert.equal(stillExt?.oid, inFlightExt.oid, 'External builder OID must not be dropped on retry exhaustion');
+    assert.equal(stillExt?.in_progress, true);
+
+    // 3b. Waiting caller backs off cleanly until external build commits, preserving external OID
+    const waiterPromise = createIndexConcurrently(f.db, idxSpec, {
+      lockTimeoutMs: 500,
+      maxLockAttempts: 15,
+      retryDelayMs: 40,
+    });
+    await new Promise(resolve => setTimeout(resolve, 90));
+    await blocker2.query('COMMIT');
+    blocker2Open = false;
+
+    const [, waiterRes] = await Promise.all([externalBuild, waiterPromise]);
+    assert.deepEqual(waiterRes, { created: false, repaired: false });
+    const finalExt = await readIndexMeta();
+    assert.equal(finalExt?.indisvalid, true);
+    assert.equal(finalExt?.oid, inFlightExt.oid, 'External builder OID must remain intact after convergence');
+  } finally {
+    if (blocker2Open) {
+      await blocker2.query('ROLLBACK').catch(() => {});
+    }
+    blocker2.release();
+    await externalBuild?.catch(() => {});
+    externalClient.release();
+  }
+
+  // 4. Cross-table index name collision in the same schema fails closed with Conflict on Attempt 1
+  const collisionName = 'ml_cross_table_collision_idx';
+  await f.db.query(`CREATE INDEX ${collisionName} ON ${s}.ml_training_runs (owner, ontology)`);
+  t.after(async () => {
+    await f.db.query(`DROP INDEX IF EXISTS ${s}.${collisionName}`).catch(() => {});
+  });
+  await assert.rejects(
+    () =>
+      createIndexConcurrently(
+        f.db,
+        {
+          name: collisionName,
+          table: 'ml_prediction_outcomes',
+          definition: '(owner, ontology)',
+        },
+        { lockTimeoutMs: 500, maxLockAttempts: 5, retryDelayMs: 200 },
+      ),
+    /already exists on table "ml_training_runs" \(expected "ml_prediction_outcomes"\)/,
+    'Same-name index on a different table in the same schema must fail closed with Conflict',
+  );
+  const untouchedCollision = await readIndexMeta(collisionName);
+  assert.equal(untouchedCollision?.indisvalid, true);
+  assert.equal(untouchedCollision?.table_name, 'ml_training_runs');
+
+  // 5. Verify zero leaked session-level advisory locks remain in the pool
+  const heldAdvisoryLocks = Number(
+    (await f.db.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt
+         FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+    )).rows[0]?.cnt ?? '0',
+  );
+  assert.equal(heldAdvisoryLocks, 0, 'createIndexConcurrently must never leak session advisory locks to pooled connections');
+});
