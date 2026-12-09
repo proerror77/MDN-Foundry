@@ -523,6 +523,12 @@ export class OntologyClient {
   ) {
     return this.service<T>('set_compute_endpoint_status', input, options);
   }
+  probeComputeEndpoint<T = Record<string, unknown>>(
+    input: { endpointId?: string; endpointName?: string; name?: string; endpointVersion?: string; version?: string; timeoutMs?: number },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('probe_compute_endpoint', input, options);
+  }
   invokeComputeEndpoint<T = Record<string, unknown>>(
     input: { endpointId?: string; name?: string; version?: string; functionName?: string; input: Record<string, unknown>; idempotencyKey?: string },
     options?: ServiceCallOptions,
@@ -539,6 +545,22 @@ export class OntologyClient {
       includeOutcomes !== undefined ? { invocationId, includeOutcomes } : { invocationId },
       svcOpts,
     );
+  }
+  listComputeInvocations<T = Record<string, unknown>>(
+    input: {
+      endpointId?: string;
+      endpointName?: string;
+      endpointVersion?: string;
+      modelArtifactDigest?: string;
+      status?: 'pending' | 'queued' | 'running' | 'succeeded' | 'failed' | 'unknown';
+      sinceCreatedAt?: string;
+      untilCreatedAt?: string;
+      cursor?: string;
+      limit?: number;
+    } = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<{ items: T[]; cursor?: string }>('list_compute_invocations', input, options);
   }
   completeComputeInvocation<T = Record<string, unknown>>(
     input: { invocationId: string; status: 'succeeded' | 'failed'; result?: unknown; error?: string; callbackId?: string; externalJobId?: string },
@@ -611,11 +633,29 @@ export class OntologyClient {
       decisionId?: string;
       sinceObservedAt?: string;
       untilObservedAt?: string;
+      beforeObservedAt?: string;
+      cursor?: string;
       limit?: number;
     } = {},
     options?: ServiceCallOptions,
   ) {
-    return this.service<{ items: T[] }>('list_compute_outcomes', input, options);
+    return this.service<{ items: T[]; cursor?: string }>('list_compute_outcomes', input, options);
+  }
+  summarizeComputeOutcomes<T = Record<string, unknown>>(
+    input: {
+      endpointId?: string;
+      endpointName?: string;
+      endpointVersion?: string;
+      modelArtifactDigest?: string;
+      modelName?: string;
+      modelVersion?: string;
+      sinceObservedAt?: string;
+      untilObservedAt?: string;
+      baselineModelArtifactDigest?: string;
+    },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('summarize_compute_outcomes', input, options);
   }
   analyzeChangeImpact<T = Record<string, unknown>>(input: Record<string, unknown>, options?: ServiceCallOptions) {
     return this.service<T>('analyze_change_impact', input, options);

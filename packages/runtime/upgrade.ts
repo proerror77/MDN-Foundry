@@ -1111,6 +1111,43 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   ASYNC_ACTOR_OWNER_MIGRATION,
+  {
+    id: '0.20.2-ml-evolve-reload-and-outcome-idempotency',
+    phase: 'expand',
+    description: 'Expand compute_endpoints with reload/health verification columns, ml_endpoint_model_bindings with apollo_delivery_id/reload_receipt, and ml_prediction_outcomes with idempotency_key and partial unique index',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const endpointsReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.compute_endpoints`])).rows[0]?.reg;
+      if (endpointsReg) {
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'reload_url', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'health_url', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'reload_timeout_ms', definition: 'integer' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'require_verified_reload', definition: 'boolean NOT NULL DEFAULT false' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'active_reload_lease_id', definition: 'uuid' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_endpoints', column: 'active_reload_lease_expires_at', definition: 'timestamptz' }, opts);
+      }
+      const bindingsReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.ml_endpoint_model_bindings`])).rows[0]?.reg;
+      if (bindingsReg) {
+        await ensureColumnOnline(db, { table: 'ml_endpoint_model_bindings', column: 'apollo_delivery_id', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'ml_endpoint_model_bindings', column: 'reload_receipt', definition: 'jsonb' }, opts);
+      }
+      const outcomesReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.ml_prediction_outcomes`])).rows[0]?.reg;
+      if (outcomesReg) {
+        await ensureColumnOnline(db, { table: 'ml_prediction_outcomes', column: 'idempotency_key', definition: 'text' }, opts);
+        await createIndexConcurrently(
+          db,
+          {
+            name: 'ml_prediction_outcomes_idempotency_idx',
+            table: 'ml_prediction_outcomes',
+            definition: '(owner, ontology, invocation_id, idempotency_key) WHERE idempotency_key IS NOT NULL',
+            unique: true,
+          },
+          opts,
+        );
+      }
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {

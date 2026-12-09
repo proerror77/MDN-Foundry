@@ -342,6 +342,27 @@ export class Access {
     }
     this.useModelData(label);
   }
+  /**
+   * SQL predicate matching `requireDataClassification(label)` so unauthorized rows are excluded
+   * inside PostgreSQL before pagination, keyset cursors, or row caps are evaluated.
+   */
+  dataClassificationSql(values: unknown[], column = 'classification'): string {
+    const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
+    const compartments = `COALESCE(NULLIF(${column}->'compartments', 'null'::jsonb), '[]'::jsonb)`;
+    const clauses: string[] = [
+      `(jsonb_typeof(${compartments}) = 'array' AND ${compartments} <@ ${bind(JSON.stringify(this.security.markings))}::jsonb)`,
+    ];
+    const clearance = this.modelClearance();
+    if (clearance) {
+      const rank = sensitivityRank[clearance.sensitivity];
+      const available = Object.entries(sensitivityRank).flatMap(([label, level]) => level <= rank ? [label] : []);
+      clauses.push(
+        `(COALESCE(${column}->>'sensitivity', 'INTERNAL') = ANY(${bind(available)}::text[])`
+        + ` AND ${compartments} <@ ${bind(JSON.stringify(clearance.compartments))}::jsonb)`,
+      );
+    }
+    return '(' + clauses.join(' AND ') + ')';
+  }
   private recordData(key: string, requirement: Requirement) {
     this.data.set(key, requirement);
     this.egress.getStore()?.requirements.set(key, requirement);
