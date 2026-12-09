@@ -1,3 +1,11 @@
+import { renderChineseStatusPill, renderOverflowMenu, renderStatusPill } from './format.js';
+
+const ROLE_LABELS = {
+  admin: { label: '管理员', tone: 'info' },
+  editor: { label: '协作成员', tone: 'success' },
+  viewer: { label: '只读成员', tone: 'neutral' },
+};
+
 export async function renderOrganizations(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, service, state, setOrganization } = ctx;
 
@@ -116,28 +124,14 @@ export async function renderOrganizations(container, ctx) {
       orgs.length
         ? table(
             ['组织 ID', '名称', '我的角色', '状态', '说明', '操作'],
-            orgs.map((org) => [
-              org.id,
-              org.displayName,
-              org.role,
-              org.status,
-              org.description ?? '',
-              element(
-                'div',
-                { class: 'actions-row' },
-                org.status === 'active' &&
-                  button(
-                    activeScope === org.id ? '当前作用域' : '切换作用域',
-                    async () => {
-                      await setOrganization(org.id);
-                      notice(`已切换至组织作用域：org:${org.id}`);
-                      await renderOrganizations(container, ctx);
-                    },
-                    activeScope === org.id ? 'primary' : '',
-                  ),
-                button('成员', () => openMembersModal(org)),
-                org.role === 'admin' &&
-                  button(org.status === 'active' ? '停用' : '恢复', async () => {
+            orgs.map((org) => {
+              const roleMeta = ROLE_LABELS[org.role] ?? { label: org.role, tone: 'neutral' };
+              const overflowItems = [
+                { label: '成员管理', onClick: () => openMembersModal(org) },
+                org.role === 'admin' && {
+                  label: org.status === 'active' ? '停用组织' : '恢复组织',
+                  danger: org.status === 'active',
+                  onClick: async () => {
                     await service('set_organization_status', {
                       organizationId: org.id,
                       status: org.status === 'active' ? 'suspended' : 'active',
@@ -149,9 +143,32 @@ export async function renderOrganizations(container, ctx) {
                     notice('组织状态已更新。');
                     await ctx.refreshOrganizations();
                     await renderOrganizations(container, ctx);
-                  }),
-              ),
-            ]),
+                  },
+                },
+              ].filter(Boolean);
+              return [
+                element('span', { class: 'val-chip code' }, org.id),
+                element('span', { class: 'cell-title' }, org.displayName),
+                renderStatusPill(element, roleMeta.label, roleMeta.tone, org.role),
+                renderChineseStatusPill(element, org.status),
+                org.description || element('span', { class: 'val-null' }, '—'),
+                element(
+                  'div',
+                  { class: 'actions-row' },
+                  org.status === 'active' &&
+                    button(
+                      activeScope === org.id ? '当前作用域' : '切换作用域',
+                      async () => {
+                        await setOrganization(org.id);
+                        notice(`已切换至组织作用域：org:${org.id}`);
+                        await renderOrganizations(container, ctx);
+                      },
+                      activeScope === org.id ? 'primary btn-compact' : 'btn-compact',
+                    ),
+                  renderOverflowMenu(element, overflowItems, { ariaLabel: `组织 ${org.id} 更多操作` }),
+                ),
+              ];
+            }),
           )
         : empty('当前账户尚未加入任何组织，可点击右上角“新建组织”开始团队协作。'),
     ),

@@ -36,6 +36,74 @@ let idlePrefetchTimer = null;
 let idlePrefetchIdleId = null;
 let aiFdeDrawer = null;
 let aiFdeDrawerPromise = null;
+const sidebarRail = {
+  aiOpen: false,
+  manualCollapsed: false,
+  manualExpandedWhileAiOpen: false,
+};
+
+function isSidebarRailActive() {
+  if (typeof window !== 'undefined' && window.innerWidth <= 720) return false;
+  if (sidebarRail.aiOpen) {
+    if (sidebarRail.manualExpandedWhileAiOpen) return false;
+    return typeof window === 'undefined' || window.innerWidth <= 1680;
+  }
+  return sidebarRail.manualCollapsed;
+}
+
+function hideRailTooltip() {
+  const tip = $('#rail-tooltip');
+  if (!tip) return;
+  tip.classList.remove('show');
+  tip.hidden = true;
+}
+
+function showRailTooltip(target) {
+  if (!isSidebarRailActive()) return;
+  const tip = $('#rail-tooltip');
+  const label = target?.dataset?.tooltip || target?.getAttribute('aria-label') || target?.textContent?.trim();
+  if (!tip || !label) return;
+  const rect = target.getBoundingClientRect();
+  tip.textContent = label;
+  tip.hidden = false;
+  tip.style.top = `${Math.round(rect.top + rect.height / 2)}px`;
+  tip.classList.add('show');
+}
+
+function applySidebarRailMode() {
+  const workspace = document.querySelector('.workspace');
+  const toggleBtn = $('#sidebar-rail-toggle');
+  const collapsed = isSidebarRailActive();
+  if (workspace) {
+    workspace.classList.toggle('rail-mode', collapsed);
+    workspace.dataset.railMode = collapsed ? 'true' : 'false';
+  }
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-pressed', String(collapsed));
+    toggleBtn.title = collapsed ? '展开侧栏' : '收起侧栏';
+  }
+  if (!collapsed) hideRailTooltip();
+}
+
+function handleAiFdeOpenChange(nextOpen) {
+  const open = Boolean(nextOpen);
+  if (sidebarRail.aiOpen !== open) {
+    sidebarRail.aiOpen = open;
+    sidebarRail.manualExpandedWhileAiOpen = false;
+  }
+  applySidebarRailMode();
+}
+
+function toggleSidebarRailManually() {
+  const currentlyCollapsed = isSidebarRailActive();
+  if (sidebarRail.aiOpen) {
+    sidebarRail.manualExpandedWhileAiOpen = currentlyCollapsed;
+    if (!currentlyCollapsed) sidebarRail.manualCollapsed = false;
+  } else {
+    sidebarRail.manualCollapsed = !currentlyCollapsed;
+  }
+  applySidebarRailMode();
+}
 
 function ensurePerfCache() {
   if (perfCache && perfModule) return Promise.resolve({ perfCache, perfModule });
@@ -146,6 +214,7 @@ function ensureAiFdeDrawer() {
         currentType,
         titleOf,
         navigate,
+        onOpenChange: handleAiFdeOpenChange,
         loadDraftIntoPipelineBuilder: async (draftSpec, previewResult = null, stagedUpload = null) => {
           const primaryAlias = draftSpec?.definition?.primaryInput || draftSpec?.primaryInput || 'raw';
           state.pendingPipelineDraft = {
@@ -286,6 +355,8 @@ function updateTopbarContext() {
   }
   const orgObj = state.organizations.find((o) => o.id === state.organization);
   const scopeLabel = orgObj ? `组织 · ${orgObj.displayName}` : state.organization ? `组织 · ${state.organization}` : '个人私有空间';
+  const scopeCaption = $('#sidebar-scope-caption');
+  if (scopeCaption) scopeCaption.textContent = scopeLabel;
   const ontLabel = state.membership?.version ? `${state.ontology} v${state.membership.version}` : state.ontology;
   const releaseDigest = state.membership?.release ?? '';
   ctx.hidden = false;
@@ -425,7 +496,7 @@ function notice(message, error = false) {
   }
   $('#notice').textContent = message;
   $('#notice').hidden = false;
-  $('#notice').style.background = error ? '#853c31' : '#20342e';
+  $('#notice').style.background = error ? '#991b1b' : '#0f172a';
   clearTimeout(notice.timer);
   notice.timer = setTimeout(() => {
     $('#notice').hidden = true;
@@ -1093,6 +1164,48 @@ async function renderObjects() {
     perfPill.textContent = isHit ? `⚡ 缓存命中 · ${ms} ms` : `${ms} ms`;
   }
 
+  const activeTypeCountBadge = element('span', { class: 'panel-count', hidden: true });
+  const typeRail = element(
+    'aside',
+    { class: 'explorer-type-rail', 'data-testid': 'explorer-type-rail', 'aria-label': '对象类型目录' },
+    element(
+      'div',
+      { class: 'explorer-type-rail-head' },
+      element('span', {}, '对象类型'),
+      element('span', {}, `${visibleTypes.length} 类`),
+    ),
+    element(
+      'div',
+      { class: 'explorer-type-list' },
+      visibleTypes.map((t) => {
+        const isCurrent = t.apiName === type;
+        return element(
+          'button',
+          {
+            type: 'button',
+            class: `explorer-type-item${isCurrent ? ' active' : ''}`,
+            'data-explorer-type': t.apiName,
+            'aria-current': isCurrent ? 'true' : 'false',
+            onclick: () => {
+              if (state.type === t.apiName) return;
+              state.type = t.apiName;
+              renderObjects();
+            },
+          },
+          element(
+            'span',
+            { class: 'explorer-type-names' },
+            element('span', {}, t.displayName || t.apiName),
+            t.displayName && t.displayName !== t.apiName
+              ? element('span', { class: 'explorer-type-sub' }, t.apiName)
+              : null,
+          ),
+          isCurrent ? activeTypeCountBadge : null,
+        );
+      }),
+    ),
+  );
+
   function renderRowsTable(autoSelectFirst = false) {
     const schema = state.model.objectTypes.find((t) => t.apiName === type);
     const columns = [
@@ -1176,6 +1289,10 @@ async function renderObjects() {
       countNode.textContent = needle
         ? `显示 ${visibleRows.length} / ${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`
         : `${state.rows.length} 个对象${nextCursor ? '，还有更多' : ''}`;
+    }
+    if (activeTypeCountBadge) {
+      activeTypeCountBadge.hidden = false;
+      activeTypeCountBadge.textContent = `${state.rows.length}${nextCursor ? '+' : ''}`;
     }
     if (autoSelectFirst && visibleRows.length > 0) {
       void selectRow(0).catch((error) => notice(error.message, true));
@@ -1321,74 +1438,208 @@ async function renderObjects() {
     ),
     element(
       'div',
-      { class: 'toolbar' },
-      groupSelect,
-      typeSelect,
-      mode,
-      search,
-      semanticName,
-      button('查询', () => load(false, { force: true }), 'primary'),
-    ),
-    advanced,
-    element(
-      'div',
-      { class: 'toolbar' },
-      element('span', { id: 'result-count', class: 'subtle' }),
-      perfPill,
-      localFilter,
-      element('span', { class: 'spacer' }),
-      state.scenario && element('span', { class: 'badge' }, '当前方案 ' + state.scenario.slice(0, 8)),
-      button('聚合', async () => {
-        const property = select(propertyNames, propertyNames[0]),
-          metric = select(['count', 'sum', 'avg', 'min', 'max'], 'count');
-        modal(
-          '聚合当前对象集',
-          element(
-            'div',
-            {},
-            field('计算', metric),
-            field('属性', property),
-            button(
-              '计算',
-              async () => {
-                const { limit, ...q } = lastQuery;
-                const result = await service('aggregate_set', {
-                  set: { op: 'query', query: q },
-                  metrics: {
-                    value:
-                      metric.value === 'count'
-                        ? { op: 'count' }
-                        : { op: metric.value, property: property.value },
+      { class: 'explorer-3pane' },
+      typeRail,
+      element(
+        'div',
+        { class: 'explorer-main-col' },
+        element(
+          'div',
+          { class: 'toolbar' },
+          groupSelect,
+          typeSelect,
+          mode,
+          search,
+          semanticName,
+          button('查询', () => load(false, { force: true }), 'primary'),
+        ),
+        advanced,
+        element(
+          'div',
+          { class: 'toolbar' },
+          element('span', { id: 'result-count', class: 'subtle' }),
+          perfPill,
+          localFilter,
+          element('span', { class: 'spacer' }),
+          state.scenario && element('span', { class: 'badge' }, '当前方案 ' + state.scenario.slice(0, 8)),
+          button('聚合', async () => {
+            const property = select(propertyNames, propertyNames[0]),
+              metric = select(['count', 'sum', 'avg', 'min', 'max'], 'count');
+            modal(
+              '聚合当前对象集',
+              element(
+                'div',
+                {},
+                field('计算', metric),
+                field('属性', property),
+                button(
+                  '计算',
+                  async () => {
+                    const { limit, ...q } = lastQuery;
+                    const result = await service('aggregate_set', {
+                      set: { op: 'query', query: q },
+                      metrics: {
+                        value:
+                          metric.value === 'count'
+                            ? { op: 'count' }
+                            : { op: metric.value, property: property.value },
+                      },
+                      ...(state.scenario ? { scenarioId: state.scenario } : {}),
+                    });
+                    modal(
+                      '聚合结果',
+                      table(
+                        ['结果'],
+                        result.items.map((item) => [stringify(item.metrics.value)]),
+                      ),
+                    );
                   },
-                  ...(state.scenario ? { scenarioId: state.scenario } : {}),
-                });
-                modal(
-                  '聚合结果',
-                  table(
-                    ['结果'],
-                    result.items.map((item) => [stringify(item.metrics.value)]),
-                  ),
-                );
-              },
-              'primary',
-            ),
-          ),
-        );
-      }),
+                  'primary',
+                ),
+              ),
+            );
+          }),
+        ),
+        element('div', { class: 'split' }, results, detail),
+      ),
     ),
-    element('div', { class: 'split' }, results, detail),
   );
   await load();
 }
+const PERSON_TYPE_RE = /^(person|people|contact|user|member|employee|stakeholder|owner|individual)$/i;
+const ORG_TYPE_RE = /^(organization|org|company|enterprise|customerorg|vendor|partner|team|department)$/i;
+
+function resolveLinkMetadata(sourceType, navName) {
+  for (const def of state.model?.linkTypes ?? []) {
+    if (def.from?.type === sourceType && def.from?.name === navName) {
+      return {
+        navName,
+        apiName: def.apiName,
+        description: def.description ?? '',
+        targetType: def.to?.type ?? '',
+        cardinality: def.to?.cardinality ?? 'many',
+        direction: 'outbound',
+      };
+    }
+    if (def.to?.type === sourceType && def.to?.name === navName) {
+      return {
+        navName,
+        apiName: def.apiName,
+        description: def.description ?? '',
+        targetType: def.from?.type ?? '',
+        cardinality: def.from?.cardinality ?? 'many',
+        direction: 'inbound',
+      };
+    }
+  }
+  return null;
+}
+
+function classifyKeyStakeholderLink(meta) {
+  if (!meta || !meta.targetType) return null;
+  const nav = String(meta.navName ?? '');
+  const api = String(meta.apiName ?? '');
+  const combined = `${nav} ${api}`.toLowerCase();
+  const isPersonTarget = PERSON_TYPE_RE.test(meta.targetType);
+  const isOrgTarget = ORG_TYPE_RE.test(meta.targetType);
+  const targetModel = state.model?.objectTypes?.find((t) => t.apiName === meta.targetType);
+
+  if (/(^|[_\s-])(ownerperson|owner|ownedby|accountowner|dealowner|projectowner)($|[_\s-])|ownerperson|owner_person/i.test(combined)) {
+    return { ...meta, priority: 10, roleLabel: '负责人', emptyLabel: '未指派', kind: isOrgTarget ? 'org' : 'person' };
+  }
+  if (/(^|[_\s-])(assignee|assignedto|handler)($|[_\s-])/i.test(combined)) {
+    return { ...meta, priority: 15, roleLabel: '经办人', emptyLabel: '未指派', kind: isOrgTarget ? 'org' : 'person' };
+  }
+  if (/primarycontact|primary_contact|maincontact|main_contact/i.test(combined)) {
+    return { ...meta, priority: 20, roleLabel: '主联系人', emptyLabel: '未关联', kind: 'person' };
+  }
+  if (/(^|[_\s-])(contact|contacts|contactperson|contactpersons)($|[_\s-])/i.test(combined)) {
+    return { ...meta, priority: 25, roleLabel: '联系人', emptyLabel: '未关联', kind: 'person' };
+  }
+  if (/stakeholder|keyperson|relatedperson|persons|people/i.test(combined)) {
+    return { ...meta, priority: 30, roleLabel: '关系人', emptyLabel: '未关联', kind: 'person' };
+  }
+  if (/participant|attendee/i.test(combined)) {
+    return { ...meta, priority: 34, roleLabel: '参与人', emptyLabel: '未关联', kind: 'person' };
+  }
+  if (/promisedby|promised_by/i.test(combined)) {
+    return { ...meta, priority: 36, roleLabel: '承诺方', emptyLabel: '未关联', kind: isOrgTarget ? 'org' : 'person' };
+  }
+  if (/promisedto|promised_to/i.test(combined)) {
+    return { ...meta, priority: 37, roleLabel: '受诺方', emptyLabel: '未关联', kind: isOrgTarget ? 'org' : 'person' };
+  }
+  if (/counterparty/i.test(combined)) {
+    return { ...meta, priority: 38, roleLabel: '对手方', emptyLabel: '未关联', kind: isPersonTarget ? 'person' : 'org' };
+  }
+  if (/(^|[_\s-])(organization|organizations|org|company|customerorg|clientorg)($|[_\s-])/i.test(combined)) {
+    return { ...meta, priority: 40, roleLabel: '关联组织', emptyLabel: '未关联', kind: 'org' };
+  }
+  if (/(^|[_\s-])subject($|[_\s-])/i.test(combined) && (isPersonTarget || isOrgTarget)) {
+    return { ...meta, priority: 44, roleLabel: '主体对象', emptyLabel: '未关联', kind: isOrgTarget ? 'org' : 'person' };
+  }
+  if (/reviewer|approver/i.test(combined) && (isPersonTarget || isOrgTarget)) {
+    return { ...meta, priority: 46, roleLabel: '审阅人', emptyLabel: '未指派', kind: isOrgTarget ? 'org' : 'person' };
+  }
+  if (isPersonTarget) {
+    const desc = meta.description && meta.description.length <= 10 ? meta.description : '';
+    const roleLabel = desc || targetModel?.displayName || meta.navName;
+    return { ...meta, priority: 60, roleLabel, emptyLabel: '未关联', kind: 'person' };
+  }
+  if (isOrgTarget) {
+    const desc = meta.description && meta.description.length <= 10 ? meta.description : '';
+    const roleLabel = desc || targetModel?.displayName || '关联组织';
+    return { ...meta, priority: 65, roleLabel, emptyLabel: '未关联', kind: 'org' };
+  }
+  return null;
+}
+
+function getActionsForObject(object) {
+  const typeDef = state.model?.objectTypes?.find((t) => t.apiName === object?.ref?.type);
+  const ifaceNames = new Set(Object.keys(typeDef?.interfaces ?? {}));
+  return (state.model?.actionTypes ?? []).filter((action) =>
+    Object.values(action.objectParameters ?? {}).some(
+      (paramType) => paramType === object?.ref?.type || ifaceNames.has(paramType),
+    ),
+  );
+}
+
+function pickBindingActionForLink(object, linkInfo, objectActions) {
+  if (!objectActions.length) return null;
+  const navLower = String(linkInfo.navName ?? '').toLowerCase();
+  const targetLower = String(linkInfo.targetType ?? '').toLowerCase();
+  const scoreAction = (action) => {
+    let score = 0;
+    const text = `${action.apiName} ${action.description ?? ''} ${Object.keys(action.parameters?.properties ?? {}).join(' ')}`.toLowerCase();
+    if (navLower && text.includes(navLower)) score += 6;
+    if (targetLower && text.includes(targetLower)) score += 3;
+    if (/link|bind|assign|owner|contact|stakeholder|relation|establish/i.test(text)) score += 4;
+    if (/update|edit|set/i.test(text)) score += 1;
+    return score;
+  };
+  const ranked = [...objectActions].sort((a, b) => scoreAction(b) - scoreAction(a));
+  return ranked[0] ?? null;
+}
+
+function objectMonogram(title) {
+  const clean = String(title ?? '').trim();
+  if (!clean) return 'O';
+  if (/^[A-Za-z0-9]/.test(clean)) {
+    const parts = clean.split(/[\s_-]+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return clean.slice(0, 2).toUpperCase();
+  }
+  return clean.slice(0, 1);
+}
+
 let showObjectGeneration = 0;
-async function showObject(object, target, fmtArg) {
+async function showObject(object, target, fmtArg, navStack = []) {
   const generation = ++showObjectGeneration;
   state.selected = object;
   state.activeType = object?.ref?.type ?? state.activeType;
   syncAiFdeContext();
   const fmt = fmtArg ?? (await loadFormat());
   if (generation !== showObjectGeneration) return;
-  const type = state.model.objectTypes.find((type) => type.apiName === object.ref.type);
+  const type = state.model.objectTypes.find((t) => t.apiName === object.ref.type);
   let view;
   try {
     view = await service('object_view', { type: object.ref.type });
@@ -1414,52 +1665,127 @@ async function showObject(object, target, fmtArg) {
     }
     return false;
   };
+
+  const navigateToLinkedObject = async (linkedObj) => {
+    let resolved = linkedObj;
+    try {
+      resolved = await service('read_object', {
+        object: linkedObj.ref,
+        ...(state.scenario ? { scenarioId: state.scenario } : {}),
+      });
+    } catch {
+      resolved = linkedObj;
+    }
+    await showObject(resolved, target, fmt, [...navStack, object]);
+  };
+
+  const objectActions = getActionsForObject(object);
+  const displayTitle = titleOf(object);
+  const backBtn =
+    navStack.length > 0
+      ? button(
+          `← 返回 ${titleOf(navStack[navStack.length - 1])}`,
+          () => showObject(navStack[navStack.length - 1], target, fmt, navStack.slice(0, -1)),
+          'obj360-back-btn',
+        )
+      : null;
+  if (backBtn) backBtn.dataset.testid = 'obj360-back-btn';
+
+  // Classify prioritized Person / Organization / stakeholder / owner links dynamically
+  const keyLinks = (view.links ?? [])
+    .map((navName) => classifyKeyStakeholderLink(resolveLinkMetadata(object.ref.type, navName)))
+    .filter(Boolean)
+    .sort((a, b) => a.priority - b.priority)
+    .slice(0, 6);
+
+  const keyLinksStrip = keyLinks.length
+    ? element(
+        'section',
+        { class: 'obj360-key-links', 'data-testid': 'obj360-key-links', 'aria-label': '关键关联对象（负责人 · 关系人 · 组织）' },
+        element(
+          'div',
+          { class: 'obj360-key-links-head' },
+          element('span', {}, '关键关联对象'),
+          element('span', { class: 'subtle' }, '点击直达 360° 视图'),
+        ),
+        element(
+          'div',
+          { class: 'obj360-key-links-chips' },
+          element('span', { class: 'subtle' }, '正在读取关键关联…'),
+        ),
+      )
+    : null;
+
   const node = element(
     'div',
-    { class: 'inspector-card' },
+    { class: 'inspector-card obj360-card' },
     element(
       'div',
       { class: 'inspector-header' },
-      element('h2', {}, titleOf(object)),
+      backBtn,
       element(
         'div',
-        { class: 'inspector-meta-row' },
-        element('p', { class: 'inspector-rev' }, `${object.ref.type} · 修订 ${object.revision}`),
-        element('span', { class: 'code subtle' }, object.ref.id),
-        copyButton(object.ref.id, '复制 ID'),
+        { class: 'obj360-identity' },
+        element('div', { class: 'obj360-avatar', 'aria-hidden': 'true' }, objectMonogram(displayTitle)),
+        element(
+          'div',
+          { class: 'obj360-title-wrap' },
+          element(
+            'div',
+            { class: 'obj360-title-row' },
+            element('h2', {}, displayTitle),
+            element('span', { class: 'badge' }, type?.displayName || object.ref.type),
+            element('span', { class: 'inspector-rev' }, `修订 ${object.revision}`),
+          ),
+          element(
+            'div',
+            { class: 'inspector-meta-row' },
+            element('span', { class: 'code subtle' }, `${object.ref.type}:${object.ref.id}`),
+            copyButton(object.ref.id, '复制 ID'),
+          ),
+        ),
       ),
       element(
         'div',
-        { class: 'inspector-actions' },
-        button('执行操作', () => actionDialog(object), 'primary'),
-        button('编辑历史', async () => {
-          const history = await service('edit_history', { object: object.ref });
-          modal(
-            '编辑历史',
-            history.items.length
-              ? table(
-                  ['操作', '时间', '修改后'],
-                  history.items.map((item) => [
-                    item.operation,
-                    fmt.renderTime(element, item.at),
-                    fmt.formatCellValue(element, item.after),
-                  ]),
-                )
-              : empty('没有可见的编辑记录。'),
-          );
-        }),
-        button('查看图谱', () => {
-          state.graphRoot = object.ref;
-          navigate('graph');
-        }),
-        button('来源身份', () => identityDialog(object)),
+        { class: 'inspector-actions obj360-actions' },
+        button('执行操作', () => actionDialog(object), 'primary btn-compact'),
+        button(
+          '编辑历史',
+          async () => {
+            const history = await service('edit_history', { object: object.ref });
+            modal(
+              '编辑历史',
+              history.items.length
+                ? table(
+                    ['操作', '时间', '修改后'],
+                    history.items.map((item) => [
+                      item.operation,
+                      fmt.renderHumanTime(element, item.at),
+                      fmt.formatCellValue(element, item.after),
+                    ]),
+                  )
+                : empty('没有可见的编辑记录。'),
+            );
+          },
+          'btn-compact',
+        ),
+        button(
+          '查看图谱',
+          () => {
+            state.graphRoot = object.ref;
+            navigate('graph');
+          },
+          'btn-compact',
+        ),
+        button('来源身份', () => identityDialog(object), 'btn-compact'),
       ),
     ),
+    keyLinksStrip,
     element(
       'dl',
       { class: 'inspector-props' },
-      view.properties
-        .filter((name) => type.properties[name])
+      (view.properties ?? [])
+        .filter((name) => type?.properties?.[name])
         .map((name) => {
           const raw = object.properties[name];
           return element(
@@ -1471,35 +1797,185 @@ async function showObject(object, target, fmtArg) {
         }),
     ),
   );
-  const links = element('div', { class: 'inspector-actions' });
-  for (const link of view.links)
-    links.append(
-      button(link, async () => {
-        const related = await relatedObjects(object.ref, link);
-        modal(
-          link,
-          related.items.length
+
+  // Cache loaded links per navName so hoisted strip & bottom relation tabs share data cleanly
+  const loadedLinkCache = new Map();
+
+  if (view.links?.length > 0) {
+    const relTabs = element('div', { class: 'obj360-rel-tabs', role: 'tablist', 'aria-label': '关联关系' });
+    const relBody = element('div', { class: 'obj360-rel-body' });
+    let activeRelLink = null;
+    const relButtons = new Map();
+
+    const openRelTab = async (linkName) => {
+      activeRelLink = linkName;
+      for (const [name, btn] of relButtons) {
+        const isActive = name === linkName;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
+      }
+      relBody.replaceChildren(element('span', { class: 'subtle' }, '正在加载关联对象…'));
+      try {
+        let items = loadedLinkCache.get(linkName);
+        let truncated = false;
+        if (!items) {
+          const related = await relatedObjects(object.ref, linkName);
+          items = related.items;
+          truncated = related.truncated;
+          loadedLinkCache.set(linkName, items);
+        }
+        if (generation !== showObjectGeneration || activeRelLink !== linkName || !relBody.isConnected) return;
+        const countSpan = relButtons.get(linkName)?.querySelector('.panel-count');
+        if (countSpan) countSpan.textContent = String(items.length);
+        relBody.replaceChildren(
+          items.length
             ? element(
                 'div',
                 {},
-                ...relatedNotice(related),
+                ...(truncated ? [element('p', { class: 'subtle' }, `仅显示前 ${items.length} 个关联对象。`)] : []),
                 table(
-                  ['对象', '类型'],
-                  related.items.map((item) => [titleOf(item), item.ref.type]),
-                  (index) => {
-                    $('#editor').close();
-                    showObject(related.items[index], target, fmt);
-                  },
+                  ['对象', '类型', '标识'],
+                  items.map((item) => [
+                    element('span', { class: 'obj-title' }, titleOf(item)),
+                    element('span', { class: 'badge' }, item.ref.type),
+                    element('span', { class: 'code subtle' }, item.ref.id),
+                  ]),
+                  (index) => navigateToLinkedObject(items[index]),
                 ),
               )
-            : empty('没有可见的关联对象。'),
+            : element('div', { class: 'subtle' }, '该关系下暂无关联对象。'),
         );
+      } catch (error) {
+        if (generation === showObjectGeneration && activeRelLink === linkName && relBody.isConnected) {
+          relBody.replaceChildren(element('div', { class: 'subtle' }, error.message || '读取关联对象失败'));
+        }
+      }
+    };
+
+    for (const linkName of view.links) {
+      const meta = resolveLinkMetadata(object.ref.type, linkName);
+      const classified = classifyKeyStakeholderLink(meta);
+      const tabLabel = classified?.roleLabel ? `${classified.roleLabel} (${linkName})` : linkName;
+      const tabBtn = element(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          class: 'obj360-rel-tab',
+          'aria-selected': 'false',
+          onclick: () => void openRelTab(linkName),
+        },
+        element('span', {}, tabLabel),
+        element('span', { class: 'panel-count' }, '·'),
+      );
+      relButtons.set(linkName, tabBtn);
+      relTabs.append(tabBtn);
+    }
+    relBody.replaceChildren(element('div', { class: 'subtle' }, '点击上方关联关系标签查看并直达关联对象。'));
+    node.append(element('section', { class: 'obj360-relations' }, relTabs, relBody));
+  }
+
+  target.replaceChildren(node);
+
+  // Hydrate hoisted key Person / Organization / stakeholder chips asynchronously via SWR-cached follow_links
+  if (keyLinksStrip && keyLinks.length) {
+    const chipsHost = keyLinksStrip.querySelector('.obj360-key-links-chips');
+    const results = await Promise.allSettled(
+      keyLinks.map(async (linkInfo) => {
+        const res = await service('follow_links', {
+          object: object.ref,
+          link: linkInfo.navName,
+          ...(state.scenario ? { scenarioId: state.scenario } : {}),
+        });
+        const items = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
+        return { linkInfo, items };
       }),
     );
-  if (view.links.length > 0) {
-    node.append(element('div', {}, element('h3', {}, '关联关系'), links));
+    if (generation !== showObjectGeneration || !chipsHost?.isConnected) return;
+
+    const chipNodes = [];
+    for (const outcome of results) {
+      if (outcome.status !== 'fulfilled') continue;
+      const { linkInfo, items } = outcome.value;
+      loadedLinkCache.set(linkInfo.navName, items);
+      // Update matching bottom relation tab count badge if present
+      const matchingTab = node.querySelector(`.obj360-rel-tab`);
+      if (matchingTab) {
+        for (const tabBtn of node.querySelectorAll('.obj360-rel-tab')) {
+          if (tabBtn.textContent?.includes(linkInfo.navName)) {
+            const c = tabBtn.querySelector('.panel-count');
+            if (c) c.textContent = String(items.length);
+          }
+        }
+      }
+
+      if (items.length > 0) {
+        const visibleItems = items.slice(0, 6);
+        for (const linked of visibleItems) {
+          const targetName = titleOf(linked);
+          const chip = element(
+            'button',
+            {
+              type: 'button',
+              class: `key-link-chip${linkInfo.kind === 'org' ? ' org-chip' : ''}`,
+              'data-testid': 'key-link-chip',
+              'data-link-name': linkInfo.navName,
+              'data-target-type': linked.ref.type,
+              'data-target-id': linked.ref.id,
+              title: `查看 ${linkInfo.roleLabel}：${targetName} (${linked.ref.type}:${linked.ref.id})`,
+              onclick: () => void navigateToLinkedObject(linked).catch((err) => notice(err.message, true)),
+            },
+            element('span', { class: 'key-link-role' }, linkInfo.roleLabel),
+            element('span', { 'aria-hidden': 'true' }, '·'),
+            element('span', { class: 'key-link-name' }, targetName),
+          );
+          chipNodes.push(chip);
+        }
+        if (items.length > 6) {
+          chipNodes.push(
+            element('span', { class: 'panel-count' }, `${linkInfo.roleLabel} +${items.length - 6}`),
+          );
+        }
+      } else {
+        const bindAction = pickBindingActionForLink(object, linkInfo, objectActions);
+        const assignBtn = bindAction
+          ? element(
+              'button',
+              {
+                type: 'button',
+                class: 'key-link-assign-btn',
+                'data-testid': 'key-link-assign-btn',
+                title: `通过 ${bindAction.apiName} 补全${linkInfo.roleLabel}`,
+                onclick: () =>
+                  actionDialog(object, {
+                    defaultAction: bindAction.apiName,
+                    actions: objectActions.map((a) => a.apiName),
+                  }),
+              },
+              linkInfo.emptyLabel === '未指派' ? '指派' : '关联',
+            )
+          : null;
+        chipNodes.push(
+          element(
+            'span',
+            {
+              class: 'key-link-empty-chip',
+              'data-testid': 'key-link-empty',
+              'data-link-name': linkInfo.navName,
+            },
+            element('span', {}, `${linkInfo.roleLabel}：${linkInfo.emptyLabel}`),
+            assignBtn,
+          ),
+        );
+      }
+    }
+
+    if (chipNodes.length > 0) {
+      chipsHost.replaceChildren(...chipNodes);
+    } else {
+      keyLinksStrip.remove();
+    }
   }
-  target.replaceChildren(node);
 }
 function actionDialog(object, options = {}) {
   const scenarioId = options.live ? null : state.scenario;
@@ -1507,9 +1983,13 @@ function actionDialog(object, options = {}) {
     ? state.model.actionTypes.filter(action => options.actions.includes(action.apiName))
     : state.model.actionTypes;
   if (!actions.length) throw new Error('当前身份没有可用的流程操作。');
+  const defaultActionName =
+    options.defaultAction && actions.some((a) => a.apiName === options.defaultAction)
+      ? options.defaultAction
+      : actions[0].apiName;
   const picker = select(
       actions.map((action) => [action.apiName, action.apiName]),
-      actions[0].apiName,
+      defaultActionName,
     ),
     holder = element('div');
   const draw = () => {
@@ -1555,9 +2035,13 @@ function actionDialog(object, options = {}) {
 
 async function renderFunctionInvocations() {
   const ontology = state.ontology;
+  const fmt = await loadFormat();
   const functions = [...new Set(state.model.functionTypes.map(item => item.apiName))].sort();
   if (!functions.length) {
-    $('#main').replaceChildren(heading('函数调用'), empty('当前没有可查看的函数。'));
+    $('#main').replaceChildren(
+      heading('函数调用', '查看已发布本体函数的调用历史、执行耗时、Fuel 与模型用量统计。'),
+      empty('当前没有可查看的函数。'),
+    );
     return;
   }
   const picker = select(functions, functions[0]);
@@ -1575,8 +2059,10 @@ async function renderFunctionInvocations() {
       data.items.length ? table(
         ['时间', '版本', '调用者', '状态', '耗时', '宿主耗时', 'Fuel', '模型用量', '宿主回调'],
         data.items.map(item => [
-          new Date(item.startedAt).toLocaleString(), item.version ?? '内置', item.owner,
-          item.status === 'returned' ? '成功' : item.errorCode,
+          fmt.renderHumanTime(element, item.startedAt), item.version ?? '内置', item.owner,
+          item.status === 'returned'
+            ? fmt.renderStatusPill(element, '成功', 'success', item.status)
+            : fmt.renderStatusPill(element, item.errorCode || '异常', 'danger', item.errorCode || item.status),
           item.durationMs + ' ms', item.hostMs === null ? null : item.hostMs + ' ms',
           item.fuelUsed?.toLocaleString(), item.modelUsage?.map(row => row.alias + ' · 输入 ' + row.inputTokens + ' / 输出 ' + row.outputTokens
             + (row.reportedCalls < row.calls ? '（' + (row.calls - row.reportedCalls) + ' 次无完整报告）' : '')).join('，'), callbackText(item.callbacks),
@@ -1586,7 +2072,10 @@ async function renderFunctionInvocations() {
     );
   }
   picker.onchange = () => { results.replaceChildren(); void load().catch(error => notice(error.message, true)); };
-  $('#main').replaceChildren(heading('函数调用'), surface(field('函数', picker), button('刷新', () => load()), results));
+  $('#main').replaceChildren(
+    heading('函数调用', '查看已发布本体函数的调用历史、执行耗时、Fuel 与模型用量统计。'),
+    surface(field('函数', picker), button('刷新', () => load()), results),
+  );
   await load();
 }
 
@@ -3702,7 +4191,11 @@ async function renderGraph() {
   await load();
 }
 async function renderPublishedWorkflows() {
-  const [published,runs] = await Promise.all([service('published_workflows'),service('workflow_runs')]);
+  const [published, runs, fmt] = await Promise.all([
+    service('published_workflows'),
+    service('workflow_runs'),
+    loadFormat(),
+  ]);
   const open = async workflow => {
     const outcome = element('div');
     const input = select([['','选择对象']], '');
@@ -3725,16 +4218,28 @@ async function renderPublishedWorkflows() {
         await renderPublishedWorkflows();
       },'primary')));
   };
-  const label = {pending:'待执行',working:'执行中',completed:'已完成',failed:'失败',canceled:'已取消',
-    'waiting-proposal':'等待生成方案','waiting-approval':'等待审核'};
+  const label = {pending:'待执行',working:'执行中',completed:'已完成',failed:'异常',canceled:'已取消',
+    'waiting-proposal':'等待生成方案','waiting-approval':'待审批'};
   $('#main').replaceChildren(
-    heading('已发布流程','选择流程和你有权使用的对象。',button('刷新',renderPublishedWorkflows)),
-    surface(published.items.length ? table(['流程','说明',''],published.items.map(item=>[
-      item.name,item.description,button('运行',()=>open(item)),
+    heading('已发布流程','面向业务成员的受控流程入口，选择流程和已授权对象即可一键触发并追踪进度。',button('刷新',renderPublishedWorkflows)),
+    surface(published.items.length ? table(['流程','说明','操作'],published.items.map(item=>[
+      element('span', { class: 'cell-title' }, item.name),item.description || '—',button('运行',()=>open(item), 'primary btn-compact'),
     ])) : empty('暂无可用的已发布流程。')),
     element('section',{class:'section'},element('h2',{},'我的运行'),
       surface(runs.items.length ? table(['流程','状态','进度'],runs.items.map(run=>[
-        run.name,label[run.state]??run.state,run.step+' / '+run.stepCount,
+        element('span', { class: 'cell-title' }, run.name),
+        fmt.renderChineseStatusPill(element, run.state, {
+          overrides: {
+            pending: { tone: 'warning', label: label.pending },
+            working: { tone: 'info', label: label.working },
+            completed: { tone: 'success', label: label.completed },
+            failed: { tone: 'danger', label: label.failed },
+            canceled: { tone: 'neutral', label: label.canceled },
+            'waiting-proposal': { tone: 'warning', label: label['waiting-proposal'] },
+            'waiting-approval': { tone: 'warning', label: label['waiting-approval'] },
+          },
+        }),
+        element('span', { class: 'val-num' }, run.step+' / '+run.stepCount),
       ])) : empty('暂无流程运行。'))));
 }
 function workflowPublication(workflow) {
@@ -3748,44 +4253,58 @@ function workflowPublication(workflow) {
     },'primary')));
 }
 async function renderRules() {
-  const [workflows, rules] = await Promise.all([service('workflows'), service('rules')]);
+  const [workflows, rules, fmt] = await Promise.all([service('workflows'), service('rules'), loadFormat()]);
   const panel = surface(
     rules.items.length
       ? table(
-          ['规则', '触发条件', '状态', '最近检查', ''],
+          ['规则', '触发条件', '状态', '最近检查', '操作'],
           rules.items.map((rule) => {
             const process = rule.process;
             const condition = process
               ? process.type + ' · ' + (process.from === null ? '空' : process.from ?? '任意') +
                 ' → ' + (process.to ?? '任意') + (process.dwellSeconds ? ' · ' + process.dwellSeconds + ' 秒' : '')
               : rule.query.type;
+            const openPreview = async () => {
+              const list=await request('/ontology/scenarios?ontology='+encodeURIComponent(state.ontology));
+              const choices=list.items.map(row=>({row,checkbox:element('input',{type:'checkbox'})}));
+              const elapsed=element('input',{type:'number',min:0,value:0});
+              const results=element('div');
+              modal('自动化预演',element('div',{},
+                choices.map(({row,checkbox})=>element('label',{class:'toolbar'},checkbox,row.name)),
+                field('模拟经过的秒数',elapsed),
+                button('运行预演',async()=>{
+                  const scenarios=choices.filter(item=>item.checkbox.checked).map(({row})=>({id:row.id,revision:Number(row.revision)}));
+                  const report=await service('preview_automation',{rule:rule.id,revision:Number(rule.revision),scenarios,elapsedSeconds:Number(elapsed.value)});
+                  results.replaceChildren(table(['方案','匹配且执行','仍在等待'],report.scenarios.map(item=>[
+                    item.name,item.results.length,item.waiting.length])),
+                  element('pre',{class:'code'},JSON.stringify(report.scenarios,null,2)));
+                }),results));
+            };
             return [
-              rule.name,
-              condition,
-              rule.enabled ? '监测中' : '已停用',
-              rule.error || (rule.lastScan ? new Date(rule.lastScan).toLocaleString() : '尚未检查'),
-              element('div',{class:'actions'},
-              button(rule.enabled ? '停用' : '启用', async () => {
-                const { lastScan, error, ...input } = rule;
-                await service('save_rule', { ...input, enabled: !rule.enabled });
-                await renderRules();
-              }),
-                !rule.machineryReview&&button('预演',async()=>{
-                  const list=await request('/ontology/scenarios?ontology='+encodeURIComponent(state.ontology));
-                  const choices=list.items.map(row=>({row,checkbox:element('input',{type:'checkbox'})}));
-                  const elapsed=element('input',{type:'number',min:0,value:0});
-                  const results=element('div');
-                  modal('自动化预演',element('div',{},
-                    choices.map(({row,checkbox})=>element('label',{class:'toolbar'},checkbox,row.name)),
-                    field('模拟经过的秒数',elapsed),
-                    button('运行预演',async()=>{
-                      const scenarios=choices.filter(item=>item.checkbox.checked).map(({row})=>({id:row.id,revision:Number(row.revision)}));
-                      const report=await service('preview_automation',{rule:rule.id,revision:Number(rule.revision),scenarios,elapsedSeconds:Number(elapsed.value)});
-                      results.replaceChildren(table(['方案','匹配且执行','仍在等待'],report.scenarios.map(item=>[
-                        item.name,item.results.length,item.waiting.length])),
-                      element('pre',{class:'code'},JSON.stringify(report.scenarios,null,2)));
-                    }),results));
-                }),
+              element('span', { class: 'cell-title' }, rule.name),
+              element('span', { class: 'code' }, condition),
+              fmt.renderStatusPill(element, rule.enabled ? '监测中' : '已停用', rule.enabled ? 'success' : 'neutral'),
+              rule.error
+                ? fmt.renderStatusPill(element, rule.error, 'danger', rule.error)
+                : rule.lastScan
+                  ? fmt.renderHumanTime(element, rule.lastScan)
+                  : element('span', { class: 'val-null' }, '尚未检查'),
+              element(
+                'div',
+                { class: 'actions-row' },
+                button(
+                  rule.enabled ? '停用' : '启用',
+                  async () => {
+                    const { lastScan, error, ...input } = rule;
+                    await service('save_rule', { ...input, enabled: !rule.enabled });
+                    await renderRules();
+                  },
+                  rule.enabled ? 'btn-compact' : 'primary btn-compact',
+                ),
+                !rule.machineryReview &&
+                  fmt.renderOverflowMenu(element, [{ label: '自动化预演', onClick: openPreview }], {
+                    ariaLabel: `规则 ${rule.name} 更多操作`,
+                  }),
               ),
             ];
           }),
@@ -3904,7 +4423,7 @@ async function renderRules() {
   $('#main').replaceChildren(
     heading(
       '规则与监测',
-      '监测对象匹配、状态转换或状态停留时间。',
+      '配置对象匹配、状态转换与停留时长监测规则，并管理可由规则触发的受控业务流程。',
       button('创建流程', makeWorkflow),
       button(
         '创建规则',
@@ -3993,46 +4512,62 @@ async function renderRules() {
       surface(
         workflows.items.length
           ? table(
-              ['名称', '步骤', '发布', ''],
-              workflows.items.map((workflow) => [
-                workflow.name,
-                solution.workflowLabel?.(workflow) ?? workflow.steps.map((step) => step.action).join(' → '),
-                state.membership?.canPublishWorkflows && !solution.workflowLabel?.(workflow) &&
-                  element('div',{class:'actions'},
-                    button('发布',()=>workflowPublication(workflow)),
-                    workflow.publication && button('下架',async()=>{
-                      await service('withdraw_workflow',{id:workflow.id,revision:workflow.publication.revision});
+              ['名称', '步骤', '操作'],
+              workflows.items.map((workflow) => {
+                const canPub = Boolean(state.membership?.canPublishWorkflows && !solution.workflowLabel?.(workflow));
+                const overflowItems = [
+                  canPub && { label: '发布到工作区', onClick: () => workflowPublication(workflow) },
+                  canPub && workflow.publication && {
+                    label: '下架已发布版本',
+                    danger: true,
+                    onClick: async () => {
+                      await service('withdraw_workflow', { id: workflow.id, revision: workflow.publication.revision });
                       await renderRules();
-                    })),
-                button('运行', () => {
-                  if (solution.runWorkflow?.(workflow)) return;
-                  const form = jsonSchemaForm({
-                    properties: { type: { type: 'string' }, id: { type: 'string' } },
-                    required: ['type', 'id'],
-                  });
-                  modal(
-                    '选择流程对象',
-                    element(
-                      'div',
-                      {},
-                      form.node,
-                      button(
-                        '运行流程',
-                        async () => {
-                          await service('run_workflow', {
-                            workflow: workflow.id,
-                            object: form.read(),
-                            requestId: crypto.randomUUID(),
-                          });
-                          $('#editor').close();
-                          navigate('processes');
-                        },
-                        'primary',
-                      ),
+                    },
+                  },
+                ].filter(Boolean);
+                return [
+                  element('span', { class: 'cell-title' }, workflow.name),
+                  solution.workflowLabel?.(workflow) ?? workflow.steps.map((step) => step.action).join(' → '),
+                  element(
+                    'div',
+                    { class: 'actions-row' },
+                    button(
+                      '运行',
+                      () => {
+                        if (solution.runWorkflow?.(workflow)) return;
+                        const form = jsonSchemaForm({
+                          properties: { type: { type: 'string' }, id: { type: 'string' } },
+                          required: ['type', 'id'],
+                        });
+                        modal(
+                          '选择流程对象',
+                          element(
+                            'div',
+                            {},
+                            form.node,
+                            button(
+                              '运行流程',
+                              async () => {
+                                await service('run_workflow', {
+                                  workflow: workflow.id,
+                                  object: form.read(),
+                                  requestId: crypto.randomUUID(),
+                                });
+                                $('#editor').close();
+                                navigate('processes');
+                              },
+                              'primary',
+                            ),
+                          ),
+                        );
+                      },
+                      'btn-compact',
                     ),
-                  );
-                }),
-              ]),
+                    fmt.renderOverflowMenu(element, overflowItems, { ariaLabel: `流程 ${workflow.name} 更多操作` }),
+                  ),
+                ];
+              }),
             )
           : empty('流程由已发布的 Action 组成。'),
       ),
@@ -4137,10 +4672,11 @@ async function renderProcesses(reviewPage = 1) {
   const pageSignal = activePageAbort?.signal;
   const pendingProcess = state.pendingMachineryProcess;
   state.pendingMachineryProcess = null;
-  const [tasks, workflows, reviews] = await Promise.all([
+  const [tasks, workflows, reviews, fmt] = await Promise.all([
     service('tasks', {}, { signal: pageSignal }),
     service('workflow_runs', {}, { signal: pageSignal }),
     service('pending_scenario_reviews', { page: reviewPage }, { signal: pageSignal }),
+    loadFormat(),
   ]);
   if (pageSignal?.aborted) return;
   const machinery = element('div', { class: 'section' });
@@ -4159,7 +4695,7 @@ async function renderProcesses(reviewPage = 1) {
     });
   };
   $('#main').replaceChildren(
-    heading('流程运行', '追踪原始任务、PA 信息回传及规则触发的执行步骤。', button('刷新', () => {
+    heading('流程运行', '统一追踪后台任务、受邀方案审阅、自动化规则执行及 Machinery 流程挖掘分析。', button('刷新', () => {
       perfCache?.invalidateBuckets(['processes', 'machinery']);
       return renderProcesses(reviewPage);
     })),
@@ -4171,9 +4707,12 @@ async function renderProcesses(reviewPage = 1) {
         ? table(
             ['任务', '状态', '创建时间'],
             tasks.items.map((task) => [
-              String(task.id ?? '').slice(0, 12),
-              task.state,
-              new Date(task.createdAt).toLocaleString(),
+              fmt.renderDigestChip(element, task.id, {
+                length: 12,
+                onCopied: (_v, failed) => notice(failed ? '无法访问剪贴板' : '已复制任务 ID', Boolean(failed)),
+              }),
+              fmt.renderChineseStatusPill(element, task.state),
+              fmt.renderHumanTime(element, task.createdAt),
             ]),
             (index) => inspectTask(tasks.items[index]),
           )
@@ -4186,33 +4725,47 @@ async function renderProcesses(reviewPage = 1) {
       surface(
         workflows.items.length
           ? table(
-              ['流程', '状态', '进度', '反馈', ''],
+              ['流程', '状态', '进度', '反馈', '操作'],
               workflows.items.map((run) => [
-                run.name,
-                run.state,
-                run.step + ' / ' + run.stepCount,
-                run.error ?? '',
-                element('div', {},
+                element('span', { class: 'cell-title' }, run.name),
+                fmt.renderChineseStatusPill(element, run.state),
+                element('span', { class: 'val-num' }, run.step + ' / ' + run.stepCount),
+                run.error ? element('span', { class: 'subtle' }, run.error) : element('span', { class: 'val-null' }, '—'),
+                element(
+                  'div',
+                  { class: 'actions-row' },
                   run.state === 'waiting-approval' && run.proposal && run.object &&
-                    button('提交已批准方案', async () => {
-                      const scenarioId = run.proposal.scenarioId;
-                      const proposal = await request('/ontology/scenarios/' + encodeURIComponent(scenarioId) +
-                        '?ontology=' + encodeURIComponent(state.ontology));
-                      await applyAction(run.proposal.mergeAction, {
-                        [run.proposal.mergeObjectParameter]: run.object, scenarioId, revision: proposal.revision,
-                      }, null);
-                      await renderProcesses(reviewPage);
-                    }),
+                    button(
+                      '提交已批准方案',
+                      async () => {
+                        const scenarioId = run.proposal.scenarioId;
+                        const proposal = await request('/ontology/scenarios/' + encodeURIComponent(scenarioId) +
+                          '?ontology=' + encodeURIComponent(state.ontology));
+                        await applyAction(run.proposal.mergeAction, {
+                          [run.proposal.mergeObjectParameter]: run.object, scenarioId, revision: proposal.revision,
+                        }, null);
+                        await renderProcesses(reviewPage);
+                      },
+                      'primary btn-compact',
+                    ),
                   run.state === 'failed' && !run.proposal
-                    ? button('重试剩余步骤', async () => {
-                        await service('retry_workflow', { id: run.id });
-                        await renderProcesses(reviewPage);
-                      })
+                    ? button(
+                        '重试剩余步骤',
+                        async () => {
+                          await service('retry_workflow', { id: run.id });
+                          await renderProcesses(reviewPage);
+                        },
+                        'primary btn-compact',
+                      )
                     : ['pending', 'working', 'waiting-proposal', 'waiting-approval', 'failed'].includes(run.state)
-                      && button('停止后续步骤', async () => {
-                        await service('cancel_workflow', { id: run.id });
-                        await renderProcesses(reviewPage);
-                      }),
+                      && button(
+                        '停止后续步骤',
+                        async () => {
+                          await service('cancel_workflow', { id: run.id });
+                          await renderProcesses(reviewPage);
+                        },
+                        'btn-compact',
+                      ),
                 ),
               ]),
             )
@@ -4552,16 +5105,47 @@ function startWorkbench(options = {}) {
       await render();
     };
   }
+  const railToggle = $('#sidebar-rail-toggle');
+  if (railToggle) {
+    railToggle.onclick = () => toggleSidebarRailManually();
+  }
+  window.addEventListener('resize', () => applySidebarRailMode(), { passive: true });
+  applySidebarRailMode();
   document.querySelectorAll('[data-page]').forEach((btn) => {
-    btn.onclick = () => navigate(btn.dataset.page);
+    btn.onclick = () => {
+      hideRailTooltip();
+      return navigate(btn.dataset.page);
+    };
     let hoverTimer = 0;
     const scheduleHoverPrefetch = () => {
       clearTimeout(hoverTimer);
       hoverTimer = setTimeout(() => prefetchPage(btn.dataset.page), 60);
     };
-    btn.addEventListener('pointerenter', scheduleHoverPrefetch, { passive: true });
-    btn.addEventListener('focus', scheduleHoverPrefetch, { passive: true });
-    btn.addEventListener('pointerleave', () => clearTimeout(hoverTimer), { passive: true });
+    btn.addEventListener(
+      'pointerenter',
+      () => {
+        showRailTooltip(btn);
+        scheduleHoverPrefetch();
+      },
+      { passive: true },
+    );
+    btn.addEventListener(
+      'focus',
+      () => {
+        showRailTooltip(btn);
+        scheduleHoverPrefetch();
+      },
+      { passive: true },
+    );
+    btn.addEventListener(
+      'pointerleave',
+      () => {
+        clearTimeout(hoverTimer);
+        hideRailTooltip();
+      },
+      { passive: true },
+    );
+    btn.addEventListener('blur', () => hideRailTooltip(), { passive: true });
   });
   $('#connect').onclick = () => login().catch((error) => notice(error.message, true));
   $('#welcome-connect').onclick = $('#connect').onclick;

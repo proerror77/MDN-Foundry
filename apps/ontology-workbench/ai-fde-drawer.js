@@ -5,7 +5,7 @@ export const MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024;
 export const MAX_AUTONOMOUS_LOOP_ITERATIONS = 3;
 
 const DRAWER_WIDTH_STORAGE_KEY = 'foundry_workbench_aifde_width';
-const DRAWER_DEFAULT_WIDTH = 432;
+const DRAWER_DEFAULT_WIDTH = 384;
 const DRAWER_MIN_WIDTH = 340;
 const DRAWER_MAX_WIDTH = 640;
 
@@ -1736,14 +1736,16 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const syncOpenClass = () => {
+    const isVisibleOpen = drawerState.open && Boolean(state.token);
     const workspace = document.querySelector('.workspace');
     if (workspace) {
-      workspace.classList.toggle('ai-fde-open', drawerState.open && Boolean(state.token));
+      workspace.classList.toggle('ai-fde-open', isVisibleOpen);
     }
     if (drawerEl) {
-      drawerEl.hidden = !drawerState.open || !state.token;
+      drawerEl.hidden = !isVisibleOpen;
     }
     syncToggleVisual();
+    ctx.onOpenChange?.(isVisibleOpen);
   };
 
   const renderHeaderStatus = () => {

@@ -1,4 +1,5 @@
 import { createCanvasGraph } from './graph-canvas.js';
+import { formatHumanTimestamp } from './format.js';
 import { renderInterestList, showObjectInterests } from './observation-interests.js';
 
 const duration = value => value == null ? '—' : new Intl.NumberFormat('zh-CN', {
@@ -23,7 +24,7 @@ function formatSlaSeconds(seconds) {
 }
 
 const status = { conforming: '符合', deviation: '偏离', unknown: '证据不足' };
-const localTime = iso => new Date(iso).toLocaleString('zh-CN');
+const localTime = iso => formatHumanTimestamp(iso);
 const edgeText = edge => (edge.from ?? '开始') + ' → ' + (edge.to ?? '结束');
 const edgeIdOf = edge => (edge.from ?? '__start__') + '->' + (edge.to ?? '__end__');
 
@@ -195,14 +196,14 @@ function buildProcessGraphData(result, showUnusedRef) {
     const sla = formatSlaSeconds(row.dwellSeconds);
     const metricCompact = metric && metric.value != null ? compactMetric(metrics.node, metric.value) : null;
 
-    let accent = row.current > 0 ? '#0f6258' : '#64748b';
+    let accent = row.current > 0 ? '#2563eb' : '#64748b';
     let fill = '#ffffff';
-    let borderColor = row.current > 0 ? '#9fd0c8' : '#cbd5e1';
-    let selectedBorderColor = '#0f6258';
-    let badgeBg = row.current > 0 ? '#e6f3f0' : '#f1f5f9';
-    let badgeBorder = row.current > 0 ? '#9fd0c8' : '#dde4ec';
-    let badgeColor = row.current > 0 ? '#0f6258' : '#475569';
-    let footerColor = '#0f6258';
+    let borderColor = row.current > 0 ? '#bfdbfe' : '#cbd5e1';
+    let selectedBorderColor = '#2563eb';
+    let badgeBg = row.current > 0 ? '#eff6ff' : '#f1f5f9';
+    let badgeBorder = row.current > 0 ? '#bfdbfe' : '#dde4ec';
+    let badgeColor = row.current > 0 ? '#1e40af' : '#475569';
+    let footerColor = '#2563eb';
 
     if (hasBreach || tone === 'red') {
       accent = '#dc2626';
@@ -313,13 +314,13 @@ function buildProcessGraphData(result, showUnusedRef) {
     const actionLabel = edge.action || observedActionNames[0] || '';
     const countText = kind === 'expectedOnly' ? '未触发' : edge.count + ' 次';
 
-    let strokeColor = '#0f766e';
-    let highlightColor = '#0a4d45';
-    let arrowColor = '#0f766e';
+    let strokeColor = '#2563eb';
+    let highlightColor = '#1d4ed8';
+    let arrowColor = '#2563eb';
     let dash = null;
-    let pillBg = 'rgba(230, 247, 244, 0.96)';
-    let pillBorder = '#7cc4b8';
-    let pillColor = '#0a4d45';
+    let pillBg = 'rgba(239, 246, 255, 0.96)';
+    let pillBorder = '#93c5fd';
+    let pillColor = '#1e40af';
 
     if (kind === 'deviation') {
       strokeColor = '#dc2626';
