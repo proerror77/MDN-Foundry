@@ -141,7 +141,7 @@ function precisionLabOntology(version = '1.2.0'): OntologyDocument {
   };
 }
 
-test('Static audit & unit tests: Precision Daylight format helpers, Chinese statuses, and zero SVG/innerHTML in modified workbench JS', async () => {
+test('Static audit & unit tests: Precision Daylight format helpers, Chinese statuses, and zero SVG/innerHTML in modified workbench JS', { timeout: 15_000 }, async () => {
   const jsFiles = [
     'apps/ontology-workbench/format.js',
     'apps/ontology-workbench/governance-bundles.js',
@@ -198,7 +198,10 @@ test('Static audit & unit tests: Precision Daylight format helpers, Chinese stat
 
 test(
   'Chrome E2E (1440x900): Precision Daylight V2 governance gate, anti-squeeze auto-rail with AI FDE, Workshop switcher, and 360° Object View hoisted owner/contact chips',
-  { skip: !process.env.WORKBENCH_CHROME && 'Set WORKBENCH_CHROME to run the real browser' },
+  {
+    skip: !process.env.WORKBENCH_CHROME && 'Set WORKBENCH_CHROME to run the real browser',
+    timeout: 60_000,
+  },
   async (t) => {
     const docV1 = precisionLabOntology('1.2.0');
     const docV2 = precisionLabOntology('1.3.0');
@@ -224,7 +227,24 @@ test(
     });
 
     const f = await fixture();
-    t.after(f.close);
+    const root = await mkdtemp(join(tmpdir(), 'foundry-precision-v2-'));
+    let server: ReturnType<typeof createServer> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let context: Awaited<ReturnType<NonNullable<typeof browser>['newContext']>> | undefined;
+    let page: Awaited<ReturnType<NonNullable<typeof context>['newPage']>> | undefined;
+
+    // Single deterministic LIFO cleanup: close browser before tearing down keep-alive HTTP sockets and Postgres schema.
+    t.after(async () => {
+      await page?.close().catch(() => {});
+      await context?.close().catch(() => {});
+      await browser?.close().catch(() => {});
+      server?.closeAllConnections?.();
+      if (server?.listening) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      await rm(root, { recursive: true, force: true }).catch(() => {});
+      await f.close().catch(() => {});
+    });
 
     const orgId = 'precision-org';
     const adminUser = { owner: 'user:precision-admin', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
@@ -238,9 +258,6 @@ test(
     await admin.refresh();
     const orgAccess = admin.forOrganization(orgId);
     const capabilities = assembleRuntime(f.db, [], new Map(), new Map());
-
-    const root = await mkdtemp(join(tmpdir(), 'foundry-precision-v2-'));
-    t.after(() => rm(root, { recursive: true, force: true }));
 
     const installed = await new SolutionInstaller(f.db, {
       dataConnections: { snapshotStorageRoot: root, allowedInputRoots: [root] },
@@ -325,9 +342,8 @@ test(
     });
 
     const token = 'precision-v2-token-'.repeat(3);
-    const server = createServer().listen(0, '127.0.0.1');
+    server = createServer().listen(0, '127.0.0.1');
     await once(server, 'listening');
-    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
 
     const config = readConfig({
@@ -347,10 +363,15 @@ test(
     );
     server.on('request', host.app);
 
-    const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME, headless: true });
-    t.after(() => browser.close());
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    page.setDefaultTimeout(10_000);
+    browser = await chromium.launch({
+      executablePath: process.env.WORKBENCH_CHROME || undefined,
+      headless: true,
+      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    });
+    context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    page = await context.newPage();
+    page.setDefaultTimeout(15_000);
+    page.setDefaultNavigationTimeout(15_000);
 
     const pageErrors: string[] = [];
     const failedHttp: string[] = [];
@@ -499,8 +520,12 @@ test(
 
     // 4. Adaptive 3-Column Anti-Squeeze: opening AI FDE auto-collapses sidebar to <= 72px icon rail
     await page.locator('#ai-fde-toggle').click();
-    await page.locator('#ai-fde-drawer').waitFor({ state: 'visible' });
-    await page.waitForTimeout(240); // allow 180ms CSS grid transition to settle
+    await page.locator('#ai-fde-drawer').waitFor({ state: 'visible', timeout: 15_000 });
+    await page.waitForFunction(
+      () => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 999) <= 72,
+      undefined,
+      { timeout: 15_000 },
+    );
 
     const withAiGeo = await assertCleanGeometry('Governance with AI FDE open');
     assert.ok(withAiGeo.sidebarWidth <= 72, `Sidebar must auto-collapse to <= 72px icon rail when AI FDE opens (got ${withAiGeo.sidebarWidth}px)`);
@@ -509,42 +534,55 @@ test(
 
     // Manual rail toggle overrides cleanly while AI FDE is open, then collapses back
     await page.locator('[data-testid="sidebar-rail-toggle"]').click();
-    await page.waitForTimeout(240);
+    await page.waitForFunction(
+      () => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0) >= 200,
+      undefined,
+      { timeout: 15_000 },
+    );
     const manuallyExpandedWidth = await page.evaluate(() => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0));
     assert.ok(manuallyExpandedWidth >= 200, `Manual expand toggle must restore full sidebar (got ${manuallyExpandedWidth}px)`);
+
     await page.locator('[data-testid="sidebar-rail-toggle"]').click();
-    await page.waitForTimeout(240);
+    await page.waitForFunction(
+      () => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 999) <= 72,
+      undefined,
+      { timeout: 15_000 },
+    );
     const manuallyCollapsedWidth = await page.evaluate(() => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0));
     assert.ok(manuallyCollapsedWidth <= 72, `Manual collapse toggle must return to rail (got ${manuallyCollapsedWidth}px)`);
 
     // Closing AI FDE restores expanded sidebar automatically!
     await page.locator('#ai-fde-toggle').click();
-    await page.locator('#ai-fde-drawer').waitFor({ state: 'hidden' });
-    await page.waitForTimeout(240);
+    await page.locator('#ai-fde-drawer').waitFor({ state: 'hidden', timeout: 15_000 });
+    await page.waitForFunction(
+      () => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0) >= 200,
+      undefined,
+      { timeout: 15_000 },
+    );
     const restoredSidebarWidth = await page.evaluate(() => Math.round(document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 0));
     assert.ok(restoredSidebarWidth >= 200, `Closing AI FDE must restore expanded sidebar >= 200px (got ${restoredSidebarWidth}px)`);
 
     // 5. All 3 Palantir navigation sections (business, analysis, governance) remain accessible with 0 page errors
-    const allNavPages = [
-      'solutionViews',
-      'published',
-      'objects',
-      'sqlStudio',
-      'graph',
-      'scenarios',
-      'functionInvocations',
-      'pipelines',
-      'model',
-      'rules',
-      'processes',
-      'governanceBundles',
-      'organizations',
+    const allNavPages: Array<[string, RegExp]> = [
+      ['solutionViews', /业务应用|crm-command-center/],
+      ['published', /已发布流程/],
+      ['objects', /对象探索/],
+      ['sqlStudio', /SQL Studio/],
+      ['graph', /关系与模拟/],
+      ['scenarios', /方案比较/],
+      ['functionInvocations', /函数调用/],
+      ['pipelines', /数据连接、管道与隔离行/],
+      ['model', /本体建模/],
+      ['rules', /规则与监测/],
+      ['processes', /流程运行/],
+      ['governanceBundles', /变更与发布门禁/],
+      ['organizations', /组织与共享图谱作用域/],
     ];
-    for (const pageKey of allNavPages) {
+    for (const [pageKey, headingPattern] of allNavPages) {
       const btn = page.locator(`.sidebar nav button[data-page="${pageKey}"]`);
       if (await btn.isVisible()) {
         await btn.click();
-        await page.waitForTimeout(120);
+        await page.locator('#main h1', { hasText: headingPattern }).waitFor({ state: 'visible', timeout: 15_000 });
       }
     }
 
