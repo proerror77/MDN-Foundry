@@ -60,7 +60,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
     const buttons = [];
     const failed = build.visibility?.retryableTransactionIds ?? [];
     for (const id of failed) {
-      buttons.push(button(failed.length === 1 ? '重试索引' : '重试索引 ' + id.slice(0, 8), () => retryFailedIndex(id)));
+      buttons.push(button(failed.length === 1 ? '重试索引' : '重试索引 ' + String(id ?? '').slice(0, 8), () => retryFailedIndex(id)));
     }
     if (build.quarantinedRows > 0)
       buttons.push(
@@ -106,7 +106,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
       );
     };
     modal(
-      `隔离行检查 · 构建 ${build.id.slice(0, 8)}`,
+      `隔离行检查 · 构建 ${String(build?.id ?? '').slice(0, 8)}`,
       element(
         'div',
         {},
@@ -409,7 +409,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
                   }),
                   button('抓取快照', async () => {
                     const snap = await service('capture_input_snapshot', { connectionName: c.name });
-                    notice(`快照已抓取：${snap.rowCount} 行（${snap.id.slice(0, 8)}）。`);
+                    notice(`快照已抓取：${snap.rowCount} 行（${String(snap?.id ?? '').slice(0, 8)}）。`);
                     await renderPipelines(container, ctx);
                   }),
                 ),
@@ -475,7 +475,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
                 const bInfo = buildLabels[b.state] ?? { label: b.state, tone: 'neutral' };
                 const syncLabel = syncStateLabel(b.visibility?.state);
                 return [
-                  element('span', { class: 'code' }, b.id.slice(0, 8)),
+                  element('span', { class: 'code' }, String(b?.id ?? '').slice(0, 8)),
                   renderStatusPill(element, b.mode === 'incremental' ? '增量' : b.mode === 'full' ? '全量' : b.mode, 'neutral', b.mode),
                   renderStatusPill(element, bInfo.label, bInfo.tone, b.state),
                   renderSyncPill(element, b.visibility?.state, syncLabel),
@@ -498,7 +498,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
           ? table(
               ['快照 ID', '连接名', '行数', '水位范围', '观测时间'],
               snapRes.items.slice(0, 20).map((s) => [
-                element('span', { class: 'code' }, s.id.slice(0, 8)),
+                element('span', { class: 'code' }, String(s?.id ?? '').slice(0, 8)),
                 element('span', { class: 'obj-title' }, s.connectionName),
                 element('span', { class: 'val-num' }, String(s.rowCount)),
                 s.watermarkFrom || s.watermarkTo

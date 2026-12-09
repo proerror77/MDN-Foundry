@@ -4714,6 +4714,10 @@ tbody tr.machinery-canvas-row-match td:first-child {
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 
+.aifde-mode-tab[data-aifde-mode='ontology_assistant'] {
+  grid-column: 1 / -1;
+}
+
 .aifde-mode-tab:hover:not(:disabled) {
   background: var(--surface-subtle);
   color: var(--ink);
@@ -4753,6 +4757,12 @@ tbody tr.machinery-canvas-row-match td:first-child {
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink-secondary);
+}
+
+.aifde-mode-scope-pill.assistant {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
 }
 
 .aifde-mode-scope-pill.draft {
@@ -4807,6 +4817,10 @@ tbody tr.machinery-canvas-row-match td:first-child {
   gap: 5px;
 }
 
+.aifde-loop-card.assistant {
+  border-color: #93c5fd;
+}
+
 .aifde-loop-card.branch {
   border-color: var(--warning-border, #f59e0b66);
 }
@@ -4821,6 +4835,11 @@ tbody tr.machinery-canvas-row-match td:first-child {
 
 .aifde-loop-card.preview {
   border-color: #6ee7b7;
+}
+
+.aifde-proposal-degraded {
+  border-style: dashed;
+  border-color: var(--warning-border, #fed7aa);
 }
 
 .aifde-loop-card-head {

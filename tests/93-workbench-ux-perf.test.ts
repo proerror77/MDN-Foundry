@@ -304,7 +304,10 @@ test('Unit: command-palette.js fuzzy matcher & multi-category catalog ranking', 
   assert.ok(catalog.some((c) => c.category === 'objectType' && c.id === 'objectType:CustomerDeal'));
   assert.ok(catalog.some((c) => c.category === 'pipeline' && c.id === 'pipeline:pipe-1'));
   assert.ok(catalog.some((c) => c.category === 'process' && c.id === 'process:CustomerDealStageLog'));
-  assert.equal(catalog.filter((c) => c.category === 'aifdeMode').length, 6);
+  assert.equal(catalog.filter((c) => c.category === 'aifdeMode').length, 7);
+
+  const rankedOa = mod.rankCommands(catalog, '本体业务助手');
+  assert.equal(rankedOa[0]?.item.id, 'aifdeMode:ontology_assistant');
 
   const rankedFn = mod.rankCommands(catalog, '函数编写');
   assert.equal(rankedFn[0]?.item.id, 'aifdeMode:functions_editing');

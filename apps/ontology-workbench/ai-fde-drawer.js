@@ -14,6 +14,16 @@ const TEXT_EXTENSIONS = new Set(['md', 'markdown', 'txt', 'yaml', 'yml', 'sql'])
 
 export const DEFAULT_AIFDE_MODES = [
   {
+    id: 'ontology_assistant',
+    label: '本体业务助手',
+    enLabel: 'Ontology Assistant',
+    scopePill: '业务查改 · 受控确认',
+    description: '日常业务对象问答、关系补充与受控 Action 操作（写入变更前先人工确认）',
+    isolation: 'governed_action_confirm',
+    readOnly: false,
+    placeholder: '直接对话查询对象、补充关系或触发受控业务操作（例如：“蔡詩穎 这是我妈”）…',
+  },
+  {
     id: 'data_integration',
     label: '数据集成',
     enLabel: 'Data Integration',
@@ -75,6 +85,65 @@ export const DEFAULT_AIFDE_MODES = [
   },
 ];
 
+export const TERMINAL_TURN_STATUSES = new Set([
+  'requires_action',
+  'blocked',
+  'completed',
+  'failed',
+  'cancelled',
+  'idle',
+]);
+
+export function isTerminalTurnStatus(status) {
+  const normalized = String(status ?? '').trim().toLowerCase();
+  if (normalized === 'canceled') return true;
+  return TERMINAL_TURN_STATUSES.has(normalized);
+}
+
+/**
+ * Context-aware default AI FDE mode routing by active Workbench page.
+ */
+export function resolveDefaultModeForPage(page) {
+  const p = String(page ?? '').trim();
+  if (p === 'objects' || p === 'graph' || p === 'solutionViews' || p === 'published') {
+    return 'ontology_assistant';
+  }
+  if (p === 'pipelines' || p === 'dataSources' || p === 'imports') {
+    return 'data_integration';
+  }
+  if (p === 'model' || p === 'branches') {
+    return 'ontology_editing';
+  }
+  if (p === 'functionInvocations' || p === 'functions') {
+    return 'functions_editing';
+  }
+  if (
+    p === 'alerts' ||
+    p === 'machinery' ||
+    p === 'audit' ||
+    p === 'processes' ||
+    p === 'rules' ||
+    p === 'governanceBundles'
+  ) {
+    return 'governance_triage';
+  }
+  if (p === 'sqlStudio') {
+    return 'exploration';
+  }
+  return 'ontology_assistant';
+}
+
+export function safeJsonPreview(value, maxLen = 80, fallback = '未指定') {
+  if (value === undefined) return fallback;
+  try {
+    const serialized = JSON.stringify(value);
+    if (typeof serialized !== 'string') return fallback;
+    return serialized.length > maxLen ? serialized.slice(0, maxLen) : serialized;
+  } catch {
+    return String(value ?? fallback).slice(0, maxLen);
+  }
+}
+
 const MODE_BY_ID = new Map(DEFAULT_AIFDE_MODES.map((m) => [m.id, m]));
 const VALID_STEP_KINDS = new Set(STEP_KINDS);
 
@@ -97,6 +166,7 @@ const PAGE_LABELS = {
 const PROPOSAL_STATUS_META = {
   draft: { label: '草稿', tone: 'neutral' },
   awaiting_human_approval: { label: '待人工审批', tone: 'warning' },
+  requires_action: { label: '待确认操作', tone: 'warning' },
   approved: { label: '已批准', tone: 'success' },
   applied: { label: '已受控落地', tone: 'success' },
   rejected: { label: '已驳回', tone: 'danger' },
@@ -162,23 +232,24 @@ export function formatShortDigest(digest) {
 function summarizePipelineStepDetail(step) {
   if (!step || typeof step !== 'object') return '';
   if (step.kind === 'map_fields' && Array.isArray(step.mappings)) {
-    const fields = step.mappings.map((m) => m.targetField).filter(Boolean);
+    const fields = step.mappings.map((m) => m?.targetField ?? m?.target_field).filter(Boolean);
     return `映射 ${fields.length} 字段${fields.length ? ` (${fields.slice(0, 4).join(', ')}${fields.length > 4 ? '…' : ''})` : ''}`;
   }
   if (step.kind === 'normalize' && Array.isArray(step.rules)) {
-    const fields = step.rules.map((r) => r.field).filter(Boolean);
+    const fields = step.rules.map((r) => r?.field).filter(Boolean);
     return `标准化 ${fields.join(', ')}`;
   }
   if (step.kind === 'deduplicate' && Array.isArray(step.keys)) {
-    return `按 [${step.keys.join(', ')}] 去重 (${step.onDuplicate ?? 'keep_first'})`;
+    return `按 [${step.keys.filter(Boolean).join(', ')}] 去重 (${step.onDuplicate ?? step.on_duplicate ?? 'keep_first'})`;
   }
   if (step.kind === 'filter') {
     return step.predicate?.field ? `过滤字段 ${step.predicate.field}` : '条件过滤';
   }
   if (step.kind === 'derive') {
-    return step.targetField ? `派生字段 ${step.targetField}` : '字段派生';
+    const targetField = step.targetField ?? step.target_field;
+    return targetField ? `派生字段 ${targetField}` : '字段派生';
   }
-  return step.description || '';
+  return typeof step.description === 'string' ? step.description : '';
 }
 
 function normalizeDiffOp(rawOp) {
@@ -190,364 +261,439 @@ function normalizeDiffOp(rawOp) {
 
 /**
  * Build a deterministic, structured, color-coded diff model for a proposal card
- * covering pipeline_draft (inputs, steps, expectations, target) and
- * ontology_branch (objectTypes, properties, linkTypes, actions).
+ * covering pipeline_draft (inputs, steps, expectations, target),
+ * ontology_branch (objectTypes, properties, linkTypes, actions),
+ * wasm_function, and workshop_view. Never throws on malformed/snake_case payloads.
  */
 export function buildStructuredProposalDiff(proposal) {
   if (!proposal || typeof proposal !== 'object') return null;
-  const artifact = proposal.artifact && typeof proposal.artifact === 'object' ? proposal.artifact : null;
-  const diffSummary = proposal.diff_summary && typeof proposal.diff_summary === 'object' ? proposal.diff_summary : null;
-  const kind = artifact?.kind ?? diffSummary?.kind ?? null;
-  if (!artifact && !diffSummary) return null;
+  try {
+    const artifact = proposal.artifact && typeof proposal.artifact === 'object' ? proposal.artifact : null;
+    const rawDiffSummary = proposal.diff_summary ?? proposal.diffSummary;
+    const diffSummary = rawDiffSummary && typeof rawDiffSummary === 'object' ? rawDiffSummary : null;
+    const kind = artifact?.kind ?? diffSummary?.kind ?? null;
+    if (!artifact && !diffSummary) return null;
 
-  const sections = [];
-  const counts = { add: 0, modify: 0, remove: 0 };
-  const pushSection = (title, rows) => {
-    if (!rows.length) return;
-    for (const row of rows) {
-      if (row.op === 'add') counts.add += 1;
-      else if (row.op === 'modify') counts.modify += 1;
-      else if (row.op === 'remove') counts.remove += 1;
-    }
-    sections.push({ title, rows });
-  };
-
-  if (kind === 'pipeline_draft') {
-    const spec = artifact?.spec && typeof artifact.spec === 'object' ? artifact.spec : artifact ?? {};
-    const def = spec.definition && typeof spec.definition === 'object' ? spec.definition : {};
-    const name = spec.name ?? diffSummary?.name ?? 'pipeline';
-    const version = spec.version ?? diffSummary?.version ?? '1.0.0';
-    const targetDatasource = spec.targetDatasource ?? spec.target_datasource ?? diffSummary?.target_datasource ?? '—';
-
-    const targetRows = [
-      {
-        op: 'add',
-        tag: '注册管道',
-        name: `${name}@${version}`,
-        detail: `目标数据源 → ${targetDatasource}`,
-      },
-    ];
-    for (const inp of Array.isArray(def.inputs) ? def.inputs : []) {
-      targetRows.push({
-        op: 'add',
-        tag: '输入源',
-        name: String(inp.alias ?? 'raw'),
-        detail: `连接 ${inp.connectionName ?? '—'}`,
-      });
-    }
-    pushSection('管道目标与输入', targetRows);
-
-    const modifiedStepIds = new Set(Array.isArray(diffSummary?.modified_steps) ? diffSummary.modified_steps : []);
-    const stepRows = [];
-    for (const step of Array.isArray(def.steps) ? def.steps : []) {
-      stepRows.push({
-        op: modifiedStepIds.has(step.id) ? 'modify' : 'add',
-        tag: String(step.kind ?? 'step'),
-        name: String(step.id ?? step.kind ?? 'step'),
-        detail: summarizePipelineStepDetail(step),
-      });
-    }
-    for (const removedId of Array.isArray(diffSummary?.removed_steps) ? diffSummary.removed_steps : []) {
-      stepRows.push({
-        op: 'remove',
-        tag: '移除步骤',
-        name: String(removedId),
-        detail: '从管道 DAG 移除',
-      });
-    }
-    pushSection(`变换步骤 (${stepRows.length})`, stepRows);
-
-    const expRows = [];
-    for (const exp of Array.isArray(def.expectations) ? def.expectations : []) {
-      expRows.push({
-        op: 'add',
-        tag: String(exp.kind ?? 'expectation'),
-        name: String(exp.name ?? exp.field ?? 'check'),
-        detail: `字段 ${exp.field ?? '—'} · 失败动作 ${exp.onFailure ?? 'quarantine_row'}`,
-      });
-    }
-    for (const removedExp of Array.isArray(diffSummary?.removed_expectations) ? diffSummary.removed_expectations : []) {
-      expRows.push({
-        op: 'remove',
-        tag: '移除门禁',
-        name: String(removedExp),
-        detail: '已移除的质量门禁',
-      });
-    }
-    pushSection(`数据质量门禁 (${expRows.length})`, expRows);
-
-    if (Array.isArray(diffSummary?.changes) && diffSummary.changes.length) {
-      const changeRows = diffSummary.changes.map((c) => ({
-        op: normalizeDiffOp(c.op ?? c.action),
-        tag: String(c.kind ?? c.section ?? '变更'),
-        name: String(c.name ?? c.path ?? ''),
-        detail: String(c.detail ?? c.description ?? ''),
-      }));
-      pushSection('附加差异项', changeRows);
-    }
-  } else if (kind === 'ontology_branch' || diffSummary?.entries || diffSummary?.added_object_types || diffSummary?.objectTypes) {
-    const objectRows = [];
-    const linkRows = [];
-    const actionRows = [];
-    const seen = new Set();
-    const pushUnique = (targetList, row) => {
-      const key = `${row.op}|${row.tag}|${row.name}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      targetList.push(row);
+    const sections = [];
+    const counts = { add: 0, modify: 0, remove: 0 };
+    const pushSection = (title, rows) => {
+      if (!Array.isArray(rows) || !rows.length) return;
+      for (const row of rows) {
+        if (row.op === 'add') counts.add += 1;
+        else if (row.op === 'modify') counts.modify += 1;
+        else if (row.op === 'remove') counts.remove += 1;
+      }
+      sections.push({ title, rows });
     };
 
-    const routeEntry = (entry) => {
-      const op = normalizeDiffOp(entry.op ?? entry.action);
-      const rawKind = String(entry.kind ?? 'objectType');
-      const name = String(entry.name ?? entry.apiName ?? '');
-      const detail = String(entry.detail ?? entry.description ?? '');
-      if (/link/i.test(rawKind)) {
-        pushUnique(linkRows, { op, tag: '关系类型', name, detail });
-      } else if (/action/i.test(rawKind)) {
-        pushUnique(actionRows, { op, tag: '操作', name, detail });
-      } else if (/prop/i.test(rawKind)) {
-        pushUnique(objectRows, { op, tag: '属性', name, detail });
-      } else {
-        pushUnique(objectRows, { op, tag: '对象类型', name, detail });
-      }
-    };
+    if (kind === 'pipeline_draft') {
+      const spec = artifact?.spec && typeof artifact.spec === 'object' ? artifact.spec : artifact ?? {};
+      const def = spec.definition && typeof spec.definition === 'object' ? spec.definition : {};
+      const name = spec.name ?? diffSummary?.name ?? 'pipeline';
+      const version = spec.version ?? diffSummary?.version ?? '1.0.0';
+      const targetDatasource =
+        spec.targetDatasource ??
+        spec.target_datasource ??
+        diffSummary?.target_datasource ??
+        diffSummary?.targetDatasource ??
+        '—';
 
-    if (Array.isArray(diffSummary?.entries)) {
-      for (const entry of diffSummary.entries) routeEntry(entry);
-    }
-    for (const name of Array.isArray(diffSummary?.added_object_types) ? diffSummary.added_object_types : []) {
-      pushUnique(objectRows, { op: 'add', tag: '对象类型', name: String(name), detail: '新增对象类型定义' });
-    }
-    for (const name of Array.isArray(diffSummary?.updated_object_types) ? diffSummary.updated_object_types : []) {
-      const typeName = String(name);
-      const hasDetailAlready = objectRows.some(
-        (r) => r.name === typeName || r.name.startsWith(`${typeName}.`),
-      );
-      if (!hasDetailAlready) {
-        pushUnique(objectRows, { op: 'modify', tag: '对象类型', name: typeName, detail: '更新属性或元数据' });
-      }
-    }
-    for (const name of Array.isArray(diffSummary?.removed_object_types) ? diffSummary.removed_object_types : []) {
-      pushUnique(objectRows, { op: 'remove', tag: '对象类型', name: String(name), detail: '删除对象类型' });
-    }
-    for (const name of Array.isArray(diffSummary?.added_link_types) ? diffSummary.added_link_types : []) {
-      pushUnique(linkRows, { op: 'add', tag: '关系类型', name: String(name), detail: '新增本体关系' });
-    }
-    for (const name of Array.isArray(diffSummary?.updated_link_types) ? diffSummary.updated_link_types : []) {
-      pushUnique(linkRows, { op: 'modify', tag: '关系类型', name: String(name), detail: '更新关系配置' });
-    }
-    for (const name of Array.isArray(diffSummary?.removed_link_types) ? diffSummary.removed_link_types : []) {
-      pushUnique(linkRows, { op: 'remove', tag: '关系类型', name: String(name), detail: '删除关系类型' });
-    }
-    for (const name of Array.isArray(diffSummary?.added_action_types) ? diffSummary.added_action_types : []) {
-      pushUnique(actionRows, { op: 'add', tag: '操作', name: String(name), detail: '新增受控操作' });
-    }
-    for (const name of Array.isArray(diffSummary?.removed_action_types) ? diffSummary.removed_action_types : []) {
-      pushUnique(actionRows, { op: 'remove', tag: '操作', name: String(name), detail: '删除操作定义' });
-    }
-
-    // Support structured objectTypes / properties / linkTypes / actions lists if supplied directly
-    for (const ot of Array.isArray(diffSummary?.objectTypes) ? diffSummary.objectTypes : []) {
-      routeEntry(typeof ot === 'string' ? { op: 'add', kind: 'objectType', name: ot } : { kind: 'objectType', ...ot });
-    }
-    for (const pr of Array.isArray(diffSummary?.properties) ? diffSummary.properties : []) {
-      routeEntry(typeof pr === 'string' ? { op: 'add', kind: 'property', name: pr } : { kind: 'property', ...pr });
-    }
-    for (const lt of Array.isArray(diffSummary?.linkTypes) ? diffSummary.linkTypes : []) {
-      routeEntry(typeof lt === 'string' ? { op: 'add', kind: 'linkType', name: lt } : { kind: 'linkType', ...lt });
-    }
-    for (const act of Array.isArray(diffSummary?.actions) ? diffSummary.actions : []) {
-      routeEntry(typeof act === 'string' ? { op: 'add', kind: 'action', name: act } : { kind: 'action', ...act });
-    }
-
-    pushSection(`对象类型与属性 (${objectRows.length})`, objectRows);
-    pushSection(`关系类型 (${linkRows.length})`, linkRows);
-    pushSection(`受控操作 (${actionRows.length})`, actionRows);
-  } else if (kind === 'wasm_function') {
-    const spec = artifact?.spec && typeof artifact.spec === 'object' ? artifact.spec : artifact ?? {};
-    const fnName = spec.name ?? diffSummary?.name ?? 'function';
-    const fnVersion = spec.version ?? diffSummary?.version ?? '1.0.0';
-    const fnKind = spec.functionKind ?? spec.function_kind ?? diffSummary?.function_kind ?? 'row_transform';
-    const fnLang = spec.language ?? diffSummary?.language ?? 'javascript';
-    const sourceText = typeof spec.source === 'string' ? spec.source : '';
-    const lineCount = sourceText ? sourceText.split(/\r?\n/).length : Number(diffSummary?.source_lines ?? 0);
-    const tests = Array.isArray(spec.testCases)
-      ? spec.testCases
-      : Array.isArray(spec.test_cases)
-        ? spec.test_cases
-        : [];
-    pushSection('函数组件定义', [
-      {
-        op: 'add',
-        tag: fnKind === 'query_function' ? '查询函数' : '行变换函数',
-        name: `${fnName}@${fnVersion}`,
-        detail: `${fnLang.toUpperCase()} · ${lineCount} 行 · SHA-256 ${formatShortDigest(spec.sourceDigest ?? spec.source_digest)}`,
-      },
-    ]);
-    if (tests.length) {
-      pushSection(
-        `沙箱单元测试 (${tests.length})`,
-        tests.map((tc) => ({
+      const targetRows = [
+        {
           op: 'add',
-          tag: '单测',
-          name: String(tc.name ?? 'case'),
-          detail: `期望输出 ${JSON.stringify(tc.expectedOutput).slice(0, 80)}`,
-        })),
-      );
-    }
-  } else if (kind === 'workshop_view') {
-    const spec =
-      (artifact?.view_spec && typeof artifact.view_spec === 'object' && artifact.view_spec) ||
-      (artifact?.viewSpec && typeof artifact.viewSpec === 'object' && artifact.viewSpec) ||
-      (artifact?.spec && typeof artifact.spec === 'object' && artifact.spec) ||
-      artifact ||
-      {};
-    const appId = spec.id ?? diffSummary?.id ?? 'workshop-view';
-    const appTitle = spec.title ?? diffSummary?.title ?? appId;
-    const appVersion = spec.version ?? diffSummary?.version ?? '1.0.0';
-    const objectType = spec.objectType ?? diffSummary?.object_type ?? '—';
-    pushSection('Workshop 应用定义', [
-      {
-        op: 'add',
-        tag: 'SolutionView',
-        name: `${appTitle} (${appId}@${appVersion})`,
-        detail: `主对象类型 → ${objectType}`,
-      },
-    ]);
-    const views = Array.isArray(spec.views) ? spec.views : [];
-    const kpiRows = views
-      .filter((v) => v.kind === 'metric')
-      .map((v) => ({
-        op: 'add',
-        tag: 'KPI',
-        name: String(v.title ?? v.id),
-        detail: `${v.objectType}${v.where && Object.keys(v.where).length ? ` · ${JSON.stringify(v.where)}` : ''}`,
-      }));
-    const listRows = views
-      .filter((v) => v.kind !== 'metric' && v.kind !== 'action_form')
-      .map((v) => ({
-        op: 'add',
-        tag: String(v.kind),
-        name: String(v.title ?? v.id),
-        detail: `${v.objectType} · 列 [${(v.columns ?? []).join(', ')}]`,
-      }));
-    const actionRows = (Array.isArray(spec.actions) ? spec.actions : [])
-      .map((act) => ({
-        op: 'add',
-        tag: '绑定操作',
-        name: String(act),
-        detail: `绑定对象 ${objectType}`,
-      }));
-    pushSection(`实时指标 KPI (${kpiRows.length})`, kpiRows);
-    pushSection(`列表与检视视图 (${listRows.length})`, listRows);
-    pushSection(`绑定本体操作 (${actionRows.length})`, actionRows);
-  } else if (diffSummary && typeof diffSummary === 'object') {
-    const genericRows = [];
-    for (const [k, v] of Object.entries(diffSummary)) {
-      if (k === 'summary' || k === 'kind') continue;
-      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-        genericRows.push({ op: 'modify', tag: k, name: String(v), detail: '' });
+          tag: '注册管道',
+          name: `${name}@${version}`,
+          detail: `目标数据源 → ${targetDatasource}`,
+        },
+      ];
+      for (const inp of Array.isArray(def.inputs) ? def.inputs : []) {
+        if (!inp || typeof inp !== 'object') continue;
+        targetRows.push({
+          op: 'add',
+          tag: '输入源',
+          name: String(inp.alias ?? 'raw'),
+          detail: `连接 ${inp.connectionName ?? inp.connection_name ?? '—'}`,
+        });
       }
-    }
-    pushSection('变更概要', genericRows);
-  }
+      pushSection('管道目标与输入', targetRows);
 
-  return {
-    kind,
-    summary: diffSummary?.summary || proposal.generated_changes?.summary || '',
-    counts,
-    sections,
-  };
+      const modifiedStepIds = new Set(
+        Array.isArray(diffSummary?.modified_steps)
+          ? diffSummary.modified_steps
+          : Array.isArray(diffSummary?.modifiedSteps)
+            ? diffSummary.modifiedSteps
+            : [],
+      );
+      const stepRows = [];
+      for (const step of Array.isArray(def.steps) ? def.steps : []) {
+        if (!step || typeof step !== 'object') continue;
+        stepRows.push({
+          op: modifiedStepIds.has(step.id) ? 'modify' : 'add',
+          tag: String(step.kind ?? 'step'),
+          name: String(step.id ?? step.kind ?? 'step'),
+          detail: summarizePipelineStepDetail(step),
+        });
+      }
+      const removedSteps = Array.isArray(diffSummary?.removed_steps)
+        ? diffSummary.removed_steps
+        : Array.isArray(diffSummary?.removedSteps)
+          ? diffSummary.removedSteps
+          : [];
+      for (const removedId of removedSteps) {
+        if (removedId == null) continue;
+        stepRows.push({
+          op: 'remove',
+          tag: '移除步骤',
+          name: String(removedId),
+          detail: '从管道 DAG 移除',
+        });
+      }
+      pushSection(`变换步骤 (${stepRows.length})`, stepRows);
+
+      const expRows = [];
+      for (const exp of Array.isArray(def.expectations) ? def.expectations : []) {
+        if (!exp || typeof exp !== 'object') continue;
+        expRows.push({
+          op: 'add',
+          tag: String(exp.kind ?? 'expectation'),
+          name: String(exp.name ?? exp.field ?? 'check'),
+          detail: `字段 ${exp.field ?? '—'} · 失败动作 ${exp.onFailure ?? exp.on_failure ?? 'quarantine_row'}`,
+        });
+      }
+      const removedExps = Array.isArray(diffSummary?.removed_expectations)
+        ? diffSummary.removed_expectations
+        : Array.isArray(diffSummary?.removedExpectations)
+          ? diffSummary.removedExpectations
+          : [];
+      for (const removedExp of removedExps) {
+        if (removedExp == null) continue;
+        expRows.push({
+          op: 'remove',
+          tag: '移除门禁',
+          name: String(removedExp),
+          detail: '已移除的质量门禁',
+        });
+      }
+      pushSection(`数据质量门禁 (${expRows.length})`, expRows);
+
+      if (Array.isArray(diffSummary?.changes) && diffSummary.changes.length) {
+        const changeRows = diffSummary.changes
+          .filter((c) => c && typeof c === 'object')
+          .map((c) => ({
+            op: normalizeDiffOp(c.op ?? c.action),
+            tag: String(c.kind ?? c.section ?? '变更'),
+            name: String(c.name ?? c.path ?? ''),
+            detail: String(c.detail ?? c.description ?? ''),
+          }));
+        pushSection('附加差异项', changeRows);
+      }
+    } else if (
+      kind === 'ontology_branch' ||
+      diffSummary?.entries ||
+      diffSummary?.items ||
+      diffSummary?.added_object_types ||
+      diffSummary?.objectTypes
+    ) {
+      const objectRows = [];
+      const linkRows = [];
+      const actionRows = [];
+      const seen = new Set();
+      const pushUnique = (targetList, row) => {
+        const key = `${row.op}|${row.tag}|${row.name}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        targetList.push(row);
+      };
+
+      const routeEntry = (entry) => {
+        if (!entry || typeof entry !== 'object') return;
+        const op = normalizeDiffOp(entry.op ?? entry.action);
+        const rawKind = String(entry.kind ?? 'objectType');
+        const name = String(entry.name ?? entry.apiName ?? entry.api_name ?? '');
+        const detail = String(entry.detail ?? entry.description ?? '');
+        if (/link/i.test(rawKind)) {
+          pushUnique(linkRows, { op, tag: '关系类型', name, detail });
+        } else if (/action/i.test(rawKind)) {
+          pushUnique(actionRows, { op, tag: '操作', name, detail });
+        } else if (/prop/i.test(rawKind)) {
+          pushUnique(objectRows, { op, tag: '属性', name, detail });
+        } else {
+          pushUnique(objectRows, { op, tag: '对象类型', name, detail });
+        }
+      };
+
+      if (Array.isArray(diffSummary?.entries)) {
+        for (const entry of diffSummary.entries) routeEntry(entry);
+      }
+      if (Array.isArray(diffSummary?.items)) {
+        for (const entry of diffSummary.items) routeEntry(entry);
+      }
+      for (const name of Array.isArray(diffSummary?.added_object_types) ? diffSummary.added_object_types : []) {
+        pushUnique(objectRows, { op: 'add', tag: '对象类型', name: String(name), detail: '新增对象类型定义' });
+      }
+      const updatedTypes = [
+        ...(Array.isArray(diffSummary?.updated_object_types) ? diffSummary.updated_object_types : []),
+        ...(Array.isArray(diffSummary?.modified_object_types) ? diffSummary.modified_object_types : []),
+      ];
+      for (const name of updatedTypes) {
+        const typeName = String(name);
+        const hasDetailAlready = objectRows.some(
+          (r) => r.name === typeName || r.name.startsWith(`${typeName}.`),
+        );
+        if (!hasDetailAlready) {
+          pushUnique(objectRows, { op: 'modify', tag: '对象类型', name: typeName, detail: '更新属性或元数据' });
+        }
+      }
+      for (const name of Array.isArray(diffSummary?.removed_object_types) ? diffSummary.removed_object_types : []) {
+        pushUnique(objectRows, { op: 'remove', tag: '对象类型', name: String(name), detail: '删除对象类型' });
+      }
+      for (const name of Array.isArray(diffSummary?.added_link_types) ? diffSummary.added_link_types : []) {
+        pushUnique(linkRows, { op: 'add', tag: '关系类型', name: String(name), detail: '新增本体关系' });
+      }
+      for (const name of Array.isArray(diffSummary?.updated_link_types) ? diffSummary.updated_link_types : []) {
+        pushUnique(linkRows, { op: 'modify', tag: '关系类型', name: String(name), detail: '更新关系配置' });
+      }
+      for (const name of Array.isArray(diffSummary?.removed_link_types) ? diffSummary.removed_link_types : []) {
+        pushUnique(linkRows, { op: 'remove', tag: '关系类型', name: String(name), detail: '删除关系类型' });
+      }
+      for (const name of Array.isArray(diffSummary?.added_action_types) ? diffSummary.added_action_types : []) {
+        pushUnique(actionRows, { op: 'add', tag: '操作', name: String(name), detail: '新增受控操作' });
+      }
+      for (const name of Array.isArray(diffSummary?.removed_action_types) ? diffSummary.removed_action_types : []) {
+        pushUnique(actionRows, { op: 'remove', tag: '操作', name: String(name), detail: '删除操作定义' });
+      }
+
+      // Support structured objectTypes / properties / linkTypes / actions lists if supplied directly
+      for (const ot of Array.isArray(diffSummary?.objectTypes) ? diffSummary.objectTypes : []) {
+        if (ot == null) continue;
+        routeEntry(typeof ot === 'string' ? { op: 'add', kind: 'objectType', name: ot } : { kind: 'objectType', ...ot });
+      }
+      for (const pr of Array.isArray(diffSummary?.properties) ? diffSummary.properties : []) {
+        if (pr == null) continue;
+        routeEntry(typeof pr === 'string' ? { op: 'add', kind: 'property', name: pr } : { kind: 'property', ...pr });
+      }
+      for (const lt of Array.isArray(diffSummary?.linkTypes) ? diffSummary.linkTypes : []) {
+        if (lt == null) continue;
+        routeEntry(typeof lt === 'string' ? { op: 'add', kind: 'linkType', name: lt } : { kind: 'linkType', ...lt });
+      }
+      for (const act of Array.isArray(diffSummary?.actions) ? diffSummary.actions : []) {
+        if (act == null) continue;
+        routeEntry(typeof act === 'string' ? { op: 'add', kind: 'action', name: act } : { kind: 'action', ...act });
+      }
+
+      pushSection(`对象类型与属性 (${objectRows.length})`, objectRows);
+      pushSection(`关系类型 (${linkRows.length})`, linkRows);
+      pushSection(`受控操作 (${actionRows.length})`, actionRows);
+    } else if (kind === 'wasm_function') {
+      const spec = artifact?.spec && typeof artifact.spec === 'object' ? artifact.spec : artifact ?? {};
+      const fnName = spec.name ?? diffSummary?.name ?? 'function';
+      const fnVersion = spec.version ?? diffSummary?.version ?? '1.0.0';
+      const fnKind = spec.functionKind ?? spec.function_kind ?? diffSummary?.function_kind ?? diffSummary?.functionKind ?? 'row_transform';
+      const fnLang = String(spec.language ?? diffSummary?.language ?? 'javascript');
+      const sourceText = typeof spec.source === 'string' ? spec.source : '';
+      const lineCount = sourceText ? sourceText.split(/\r?\n/).length : Number(diffSummary?.source_lines ?? diffSummary?.sourceLines ?? 0);
+      const tests = Array.isArray(spec.testCases)
+        ? spec.testCases
+        : Array.isArray(spec.test_cases)
+          ? spec.test_cases
+          : [];
+      pushSection('函数组件定义', [
+        {
+          op: 'add',
+          tag: fnKind === 'query_function' ? '查询函数' : '行变换函数',
+          name: `${fnName}@${fnVersion}`,
+          detail: `${fnLang.toUpperCase()} · ${lineCount} 行 · SHA-256 ${formatShortDigest(spec.sourceDigest ?? spec.source_digest)}`,
+        },
+      ]);
+      const validTests = tests.filter((tc) => tc && typeof tc === 'object');
+      if (validTests.length) {
+        pushSection(
+          `沙箱单元测试 (${validTests.length})`,
+          validTests.map((tc) => {
+            const expected = tc.expectedOutput !== undefined ? tc.expectedOutput : tc.expected_output;
+            return {
+              op: 'add',
+              tag: '单测',
+              name: String(tc.name ?? 'case'),
+              detail: `期望输出 ${safeJsonPreview(expected, 80, '未指定')}`,
+            };
+          }),
+        );
+      }
+    } else if (kind === 'workshop_view') {
+      const spec =
+        (artifact?.view_spec && typeof artifact.view_spec === 'object' && artifact.view_spec) ||
+        (artifact?.viewSpec && typeof artifact.viewSpec === 'object' && artifact.viewSpec) ||
+        (artifact?.spec && typeof artifact.spec === 'object' && artifact.spec) ||
+        artifact ||
+        {};
+      const appId = spec.id ?? diffSummary?.id ?? 'workshop-view';
+      const appTitle = spec.title ?? diffSummary?.title ?? appId;
+      const appVersion = spec.version ?? diffSummary?.version ?? '1.0.0';
+      const objectType = spec.objectType ?? spec.object_type ?? diffSummary?.object_type ?? diffSummary?.objectType ?? '—';
+      pushSection('Workshop 应用定义', [
+        {
+          op: 'add',
+          tag: 'SolutionView',
+          name: `${appTitle} (${appId}@${appVersion})`,
+          detail: `主对象类型 → ${objectType}`,
+        },
+      ]);
+      const views = Array.isArray(spec.views) ? spec.views.filter((v) => v && typeof v === 'object') : [];
+      const kpiRows = views
+        .filter((v) => v.kind === 'metric')
+        .map((v) => {
+          const vOt = v.objectType ?? v.object_type ?? objectType;
+          const whereStr =
+            v.where && typeof v.where === 'object' && Object.keys(v.where).length
+              ? ` · ${safeJsonPreview(v.where, 120, '{}')}`
+              : '';
+          return {
+            op: 'add',
+            tag: 'KPI',
+            name: String(v.title ?? v.id ?? 'kpi'),
+            detail: `${vOt}${whereStr}`,
+          };
+        });
+      const listRows = views
+        .filter((v) => v.kind !== 'metric' && v.kind !== 'action_form')
+        .map((v) => ({
+          op: 'add',
+          tag: String(v.kind ?? 'view'),
+          name: String(v.title ?? v.id ?? 'view'),
+          detail: `${v.objectType ?? v.object_type ?? objectType} · 列 [${(Array.isArray(v.columns) ? v.columns : []).join(', ')}]`,
+        }));
+      const actionRows = (Array.isArray(spec.actions) ? spec.actions : [])
+        .filter((act) => act != null)
+        .map((act) => ({
+          op: 'add',
+          tag: '绑定操作',
+          name: String(act),
+          detail: `绑定对象 ${objectType}`,
+        }));
+      pushSection(`实时指标 KPI (${kpiRows.length})`, kpiRows);
+      pushSection(`列表与检视视图 (${listRows.length})`, listRows);
+      pushSection(`绑定本体操作 (${actionRows.length})`, actionRows);
+    } else if (diffSummary && typeof diffSummary === 'object') {
+      const genericRows = [];
+      for (const [k, v] of Object.entries(diffSummary)) {
+        if (k === 'summary' || k === 'kind') continue;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          genericRows.push({ op: 'modify', tag: k, name: String(v), detail: '' });
+        }
+      }
+      pushSection('变更概要', genericRows);
+    }
+
+    return {
+      kind,
+      summary: diffSummary?.summary || proposal.generated_changes?.summary || proposal.generatedChanges?.summary || '',
+      counts,
+      sections,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function formatVerificationReceiptSummary(proposal) {
-  const rec = proposal?.verification_receipt;
-  if (!rec || typeof rec !== 'object') return null;
-  const kind = proposal?.artifact?.kind ?? proposal?.diff_summary?.kind ?? null;
-  const verified = rec.verified === true;
-  const iterations = Number(rec.iterations ?? 1);
-  const pills = [];
+  try {
+    const rec = proposal?.verification_receipt ?? proposal?.verificationReceipt;
+    if (!rec || typeof rec !== 'object') return null;
+    const kind = proposal?.artifact?.kind ?? proposal?.diff_summary?.kind ?? proposal?.diffSummary?.kind ?? null;
+    const verified = rec.verified === true;
+    const iterations = Number(rec.iterations ?? 1);
+    const pills = [];
 
-  if (kind === 'pipeline_draft') {
-    const quarantined = Number(rec.quarantined_rows ?? 0);
-    const emitted = rec.emitted_rows;
-    const inputRows = rec.input_rows;
-    const expPassed = rec.expectations_passed;
-    const expTotal = rec.expectations_total;
-    if (inputRows !== undefined) pills.push({ text: `输入 ${inputRows} 行`, tone: 'neutral' });
-    if (emitted !== undefined) pills.push({ text: `输出 ${emitted} 行`, tone: 'ok' });
-    if (expTotal !== undefined) pills.push({ text: `门禁 ${expPassed ?? 0}/${expTotal}`, tone: expPassed === expTotal ? 'ok' : 'warn' });
-    pills.push({ text: `隔离 ${quarantined} 行`, tone: quarantined === 0 ? 'ok' : 'warn' });
+    if (kind === 'pipeline_draft') {
+      const quarantined = Number(rec.quarantined_rows ?? rec.quarantinedRows ?? 0);
+      const emitted = rec.emitted_rows ?? rec.emittedRows;
+      const inputRows = rec.input_rows ?? rec.inputRows;
+      const expPassed = rec.expectations_passed ?? rec.expectationsPassed;
+      const expTotal = rec.expectations_total ?? rec.expectationsTotal;
+      if (inputRows !== undefined) pills.push({ text: `输入 ${inputRows} 行`, tone: 'neutral' });
+      if (emitted !== undefined) pills.push({ text: `输出 ${emitted} 行`, tone: 'ok' });
+      if (expTotal !== undefined) pills.push({ text: `门禁 ${expPassed ?? 0}/${expTotal}`, tone: expPassed === expTotal ? 'ok' : 'warn' });
+      pills.push({ text: `隔离 ${quarantined} 行`, tone: quarantined === 0 ? 'ok' : 'warn' });
+      return {
+        verified,
+        tone: verified ? 'ok' : 'warn',
+        headline: verified
+          ? `干跑校验通过 · ${iterations} 轮自修 · ${quarantined} 隔离`
+          : `干跑校验未通过 · ${iterations} 轮 · ${quarantined} 隔离`,
+        pills,
+      };
+    }
+
+    if (kind === 'ontology_branch') {
+      const candidate =
+        rec.candidate_release ??
+        rec.candidateRelease ??
+        rec.candidate_digest ??
+        rec.candidateDigest ??
+        proposal?.artifact?.candidate_digest ??
+        proposal?.artifact?.candidate_release;
+      const branchName = proposal?.artifact?.branch_name ?? proposal?.artifact?.branchName;
+      const rev = rec.revision ?? proposal?.artifact?.revision;
+      if (branchName) pills.push({ text: `分支 ${branchName}`, tone: 'neutral' });
+      if (rev !== undefined) pills.push({ text: `r${rev}`, tone: 'neutral' });
+      if (candidate) pills.push({ text: `候选 ${formatShortDigest(candidate)}`, tone: 'ok' });
+      if (rec.main_untouched !== false && rec.mainUntouched !== false) pills.push({ text: '主干未修改', tone: 'ok' });
+      return {
+        verified,
+        tone: verified ? 'ok' : 'warn',
+        headline: verified
+          ? `隔离分支校验通过 · ${iterations} 轮自修${candidate ? ` · 候选 ${formatShortDigest(candidate)}` : ''}`
+          : `隔离分支校验未通过 · ${iterations} 轮`,
+        pills,
+      };
+    }
+
+    if (kind === 'wasm_function') {
+      const passed = Number(rec.passed_count ?? rec.passedCount ?? 0);
+      const total = Number(rec.total_count ?? rec.totalCount ?? 0);
+      const srcDigest = rec.source_digest ?? rec.sourceDigest ?? proposal?.artifact?.source_digest ?? proposal?.artifact?.sourceDigest;
+      pills.push({ text: `单测 ${passed}/${total}`, tone: passed === total && total > 0 ? 'ok' : 'warn' });
+      if (srcDigest) pills.push({ text: `源码 ${formatShortDigest(srcDigest)}`, tone: 'neutral' });
+      pills.push({ text: '零副作用沙箱', tone: 'ok' });
+      return {
+        verified,
+        tone: verified ? 'ok' : 'warn',
+        headline: verified
+          ? `沙箱编译与单测通过 · ${iterations} 轮自修 · ${passed}/${total} 通过`
+          : `沙箱单测未通过 · ${iterations} 轮 · ${passed}/${total} 通过`,
+        pills,
+      };
+    }
+
+    if (kind === 'workshop_view') {
+      const viewSpec = proposal?.artifact?.view_spec ?? proposal?.artifact?.viewSpec;
+      const viewCount = Number(rec.view_count ?? rec.views_count ?? rec.viewCount ?? viewSpec?.views?.length ?? 0);
+      const kpiCount = Number(rec.kpi_count ?? rec.kpiCount ?? viewSpec?.kpis?.length ?? 0);
+      const actionCount = Number(rec.action_count ?? rec.actionCount ?? viewSpec?.actions?.length ?? 0);
+      pills.push({ text: `${viewCount} 个视图`, tone: 'ok' });
+      if (kpiCount > 0) pills.push({ text: `${kpiCount} 项 KPI`, tone: 'ok' });
+      if (actionCount > 0) pills.push({ text: `${actionCount} 个操作`, tone: 'neutral' });
+      pills.push({ text: '本体绑定校验通过', tone: verified ? 'ok' : 'warn' });
+      return {
+        verified,
+        tone: verified ? 'ok' : 'warn',
+        headline: verified
+          ? `Workshop 视图 Schema 校验通过 · ${iterations} 轮自修 · ${viewCount} 个视图`
+          : `Workshop 视图校验未通过 · ${iterations} 轮`,
+        pills,
+      };
+    }
+
     return {
       verified,
       tone: verified ? 'ok' : 'warn',
-      headline: verified
-        ? `干跑校验通过 · ${iterations} 轮自修 · ${quarantined} 隔离`
-        : `干跑校验未通过 · ${iterations} 轮 · ${quarantined} 隔离`,
+      headline: verified ? `校验通过 · ${iterations} 轮` : `校验未通过 · ${iterations} 轮`,
       pills,
     };
+  } catch {
+    return null;
   }
-
-  if (kind === 'ontology_branch') {
-    const candidate = rec.candidate_release ?? rec.candidate_digest ?? proposal?.artifact?.candidate_digest ?? proposal?.artifact?.candidate_release;
-    const branchName = proposal?.artifact?.branch_name;
-    const rev = rec.revision ?? proposal?.artifact?.revision;
-    if (branchName) pills.push({ text: `分支 ${branchName}`, tone: 'neutral' });
-    if (rev !== undefined) pills.push({ text: `r${rev}`, tone: 'neutral' });
-    if (candidate) pills.push({ text: `候选 ${formatShortDigest(candidate)}`, tone: 'ok' });
-    if (rec.main_untouched !== false) pills.push({ text: '主干未修改', tone: 'ok' });
-    return {
-      verified,
-      tone: verified ? 'ok' : 'warn',
-      headline: verified
-        ? `隔离分支校验通过 · ${iterations} 轮自修${candidate ? ` · 候选 ${formatShortDigest(candidate)}` : ''}`
-        : `隔离分支校验未通过 · ${iterations} 轮`,
-      pills,
-    };
-  }
-
-  if (kind === 'wasm_function') {
-    const passed = Number(rec.passed_count ?? rec.passedCount ?? 0);
-    const total = Number(rec.total_count ?? rec.totalCount ?? 0);
-    const srcDigest = rec.source_digest ?? rec.sourceDigest ?? proposal?.artifact?.source_digest ?? proposal?.artifact?.sourceDigest;
-    pills.push({ text: `单测 ${passed}/${total}`, tone: passed === total && total > 0 ? 'ok' : 'warn' });
-    if (srcDigest) pills.push({ text: `源码 ${formatShortDigest(srcDigest)}`, tone: 'neutral' });
-    pills.push({ text: '零副作用沙箱', tone: 'ok' });
-    return {
-      verified,
-      tone: verified ? 'ok' : 'warn',
-      headline: verified
-        ? `沙箱编译与单测通过 · ${iterations} 轮自修 · ${passed}/${total} 通过`
-        : `沙箱单测未通过 · ${iterations} 轮 · ${passed}/${total} 通过`,
-      pills,
-    };
-  }
-
-  if (kind === 'workshop_view') {
-    const viewCount = Number(rec.view_count ?? rec.views_count ?? proposal?.artifact?.view_spec?.views?.length ?? 0);
-    const kpiCount = Number(rec.kpi_count ?? proposal?.artifact?.view_spec?.kpis?.length ?? 0);
-    const actionCount = Number(rec.action_count ?? proposal?.artifact?.view_spec?.actions?.length ?? 0);
-    pills.push({ text: `${viewCount} 个视图`, tone: 'ok' });
-    if (kpiCount > 0) pills.push({ text: `${kpiCount} 项 KPI`, tone: 'ok' });
-    if (actionCount > 0) pills.push({ text: `${actionCount} 个操作`, tone: 'neutral' });
-    pills.push({ text: '本体绑定校验通过', tone: verified ? 'ok' : 'warn' });
-    return {
-      verified,
-      tone: verified ? 'ok' : 'warn',
-      headline: verified
-        ? `Workshop 视图 Schema 校验通过 · ${iterations} 轮自修 · ${viewCount} 个视图`
-        : `Workshop 视图校验未通过 · ${iterations} 轮`,
-      pills,
-    };
-  }
-
-  return {
-    verified,
-    tone: verified ? 'ok' : 'warn',
-    headline: verified ? `校验通过 · ${iterations} 轮` : `校验未通过 · ${iterations} 轮`,
-    pills,
-  };
 }
 
 export function fileExtension(filename) {
@@ -1050,6 +1196,51 @@ export function buildLiveContextSnapshot(state, resolveCurrentType, resolveTitle
     });
   }
 
+  const selectedObject = selected?.ref
+    ? {
+        ref: { type: selected.ref.type, id: selected.ref.id },
+        revision: selected.revision ?? null,
+        title: selectedObjectTitle,
+        properties:
+          selected.properties && typeof selected.properties === 'object' && !Array.isArray(selected.properties)
+            ? { ...selected.properties }
+            : null,
+      }
+    : null;
+
+  const objectTypeDef =
+    objectType && Array.isArray(state?.model?.objectTypes)
+      ? state.model.objectTypes.find((t) => t?.apiName === objectType) ?? null
+      : null;
+  const implementedInterfaces = new Set(
+    objectTypeDef?.interfaces && typeof objectTypeDef.interfaces === 'object'
+      ? Object.keys(objectTypeDef.interfaces)
+      : [],
+  );
+  const availableActionTypes =
+    objectType && Array.isArray(state?.model?.actionTypes)
+      ? state.model.actionTypes
+          .filter((act) => {
+            if (!act || typeof act !== 'object' || typeof act.apiName !== 'string') return false;
+            const objParams =
+              act.objectParameters && typeof act.objectParameters === 'object'
+                ? Object.values(act.objectParameters)
+                : [];
+            return objParams.some((target) => target === objectType || implementedInterfaces.has(target));
+          })
+          .map((act) => ({
+            apiName: act.apiName,
+            description: typeof act.description === 'string' ? act.description : '',
+            objectParameters:
+              act.objectParameters && typeof act.objectParameters === 'object' ? { ...act.objectParameters } : {},
+            requiredParameters: Array.isArray(act.parameters?.required) ? [...act.parameters.required] : [],
+            parameterKeys:
+              act.parameters?.properties && typeof act.parameters.properties === 'object'
+                ? Object.keys(act.parameters.properties)
+                : [],
+          }))
+      : [];
+
   return {
     ontology,
     version,
@@ -1060,18 +1251,41 @@ export function buildLiveContextSnapshot(state, resolveCurrentType, resolveTitle
     objectType,
     selectedObjectRef,
     selectedObjectTitle,
+    selectedObject,
+    availableActionTypes,
     lastError,
     chips,
   };
 }
 
-export function formatContextPromptPrefix(liveContext, dismissedIds, attachments) {
+export function formatContextPromptPrefix(liveContext, dismissedIds, attachments, options = {}) {
+  const mode = options?.mode ?? null;
   const lines = [];
   const activeChips = (liveContext?.chips ?? []).filter((c) => !dismissedIds?.has(c.id));
   if (activeChips.length) {
     lines.push('[Workbench 实时上下文]');
     for (const chip of activeChips) {
       lines.push(`- ${chip.label}`);
+    }
+  }
+  if (mode === 'ontology_assistant') {
+    if (liveContext?.selectedObject?.properties && !dismissedIds?.has('objectRef')) {
+      const sel = liveContext.selectedObject;
+      const revText = sel.revision != null ? ` (revision: ${sel.revision})` : '';
+      lines.push('[选中对象完整属性]');
+      lines.push(`- ref: ${sel.ref.type}/${sel.ref.id}${revText}`);
+      lines.push(`- properties: ${safeJsonPreview(sel.properties, 3000, '{}')}`);
+    }
+    if (Array.isArray(liveContext?.availableActionTypes) && liveContext.availableActionTypes.length && !dismissedIds?.has('objectType')) {
+      lines.push(`[针对 ${liveContext.objectType ?? '当前对象类型'} 可用的受控 ActionTypes]`);
+      for (const act of liveContext.availableActionTypes.slice(0, 15)) {
+        const objParamsStr = Object.entries(act.objectParameters ?? {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join(', ');
+        const paramKeysStr = (act.parameterKeys ?? []).slice(0, 10).join(', ');
+        const desc = act.description ? `：${act.description.slice(0, 100)}` : '';
+        lines.push(`- ${act.apiName} (对象参数: ${objParamsStr || '无'}; 参数: ${paramKeysStr || '无'})${desc}`);
+      }
     }
   }
   if (attachments?.length) {
@@ -1082,7 +1296,7 @@ export function formatContextPromptPrefix(liveContext, dismissedIds, attachments
         lines.push(`- 数据文件 ${att.filename}（${att.rowCount ?? 0} 行，uploadPath=${att.stagedUpload?.path ?? ''}）`);
         if (cols) lines.push(`  列摘要: ${cols}`);
         if (att.sampleRows?.length) {
-          lines.push(`  样本行(前2行): ${JSON.stringify(att.sampleRows.slice(0, 2)).slice(0, 800)}`);
+          lines.push(`  样本行(前2行): ${safeJsonPreview(att.sampleRows.slice(0, 2), 800, '[]')}`);
         }
       } else {
         lines.push(`- 文档 ${att.filename}（${formatBytes(att.size)}，${att.lineCount ?? 0} 行）:`);
@@ -1127,24 +1341,181 @@ function normalizeEventsList(raw) {
   return [];
 }
 
-function extractAssistantReplyFromEvents(eventsRaw, afterSeq = -1) {
+function normalizeTurnStatusValue(raw) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'canceled') return 'cancelled';
+  return s;
+}
+
+function extractTextFromMessageField(val) {
+  if (typeof val === 'string' && val.trim()) return val.trim();
+  if (Array.isArray(val)) {
+    const joined = val
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') return part.text ?? part.content ?? '';
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+    if (joined) return joined;
+  }
+  return null;
+}
+
+function mapEventTypeToTerminalStatus(eventType, payload, ev) {
+  const t = String(eventType ?? '').trim().toLowerCase();
+  if (
+    t === 'requires_action' ||
+    t === 'session.requires_action' ||
+    t === 'turn.requires_action' ||
+    t === 'action.required' ||
+    t === 'approval.required' ||
+    t === 'confirmation.required'
+  ) {
+    return 'requires_action';
+  }
+  if (
+    t === 'blocked' ||
+    t === 'session.blocked' ||
+    t === 'turn.blocked' ||
+    t === 'policy.blocked' ||
+    t === 'tool.blocked' ||
+    t === 'guard.blocked'
+  ) {
+    return 'blocked';
+  }
+  if (t === 'completed' || t === 'session.completed' || t === 'turn.completed' || t === 'run.completed') {
+    return 'completed';
+  }
+  if (t === 'failed' || t === 'session.failed' || t === 'turn.failed' || t === 'run.failed' || t === 'error' || t === 'session.error') {
+    return 'failed';
+  }
+  if (t === 'cancelled' || t === 'canceled' || t === 'session.cancelled' || t === 'session.canceled' || t === 'turn.cancelled') {
+    return 'cancelled';
+  }
+  if (t === 'idle' || t === 'session.idle') {
+    return 'idle';
+  }
+  if (
+    t === 'session.status_changed' ||
+    t === 'session.status' ||
+    t === 'turn.status' ||
+    t === 'status' ||
+    t === 'run.status'
+  ) {
+    return normalizeTurnStatusValue(payload?.status ?? payload?.state ?? ev?.status ?? ev?.state);
+  }
+  return null;
+}
+
+/**
+ * Inspect session events + optional wrapper/response metadata to detect both assistant replies
+ * and terminal turn states (`requires_action`, `blocked`, `completed`, `failed`, `cancelled`, `idle`).
+ */
+export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta = null) {
   const events = normalizeEventsList(eventsRaw);
-  const relevant = events.filter((e) => (e?.seq ?? 0) > afterSeq);
-  for (let i = relevant.length - 1; i >= 0; i--) {
-    const ev = relevant[i];
+  const relevant = events.filter((e) => Number(e?.seq ?? 0) > afterSeq);
+  let maxSeq = afterSeq;
+  let assistantText = null;
+  let assistantSeq = afterSeq;
+  let eventStatus = null;
+  let blockerText = null;
+  let requiredAction = null;
+
+  for (const ev of relevant) {
+    const seq = Number(ev?.seq ?? maxSeq);
+    if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
     const type = String(ev?.event_type ?? ev?.type ?? '');
-    if (
+    const payload = ev?.payload && typeof ev.payload === 'object' ? ev.payload : ev;
+    const isAssistant =
       type === 'assistant.message' ||
       type === 'agent.message' ||
       type === 'session.assistant_message' ||
-      type === 'message.assistant'
-    ) {
-      const payload = ev?.payload ?? ev;
-      const text = payload?.message ?? payload?.content ?? payload?.text;
-      if (typeof text === 'string' && text.trim()) {
-        return { text: text.trim(), seq: ev?.seq ?? afterSeq };
+      type === 'message.assistant' ||
+      ev?.role === 'assistant' ||
+      payload?.role === 'assistant';
+    if (isAssistant) {
+      const txt =
+        extractTextFromMessageField(payload?.message) ??
+        extractTextFromMessageField(payload?.content) ??
+        extractTextFromMessageField(payload?.text);
+      if (txt) {
+        assistantText = txt;
+        assistantSeq = seq;
       }
     }
+    const mappedStatus = mapEventTypeToTerminalStatus(type, payload, ev);
+    if (mappedStatus) {
+      eventStatus = mappedStatus;
+      const detail =
+        extractTextFromMessageField(payload?.message) ??
+        extractTextFromMessageField(payload?.reason) ??
+        extractTextFromMessageField(payload?.blocker) ??
+        extractTextFromMessageField(payload?.error) ??
+        extractTextFromMessageField(payload?.detail) ??
+        extractTextFromMessageField(payload?.prompt) ??
+        extractTextFromMessageField(payload?.question) ??
+        extractTextFromMessageField(payload?.summary) ??
+        extractTextFromMessageField(ev?.message) ??
+        extractTextFromMessageField(ev?.error);
+      if (detail) blockerText = detail;
+      const actionCandidate = payload?.required_action ?? payload?.action ?? payload?.pending_approval ?? payload?.proposal_id ?? null;
+      if (actionCandidate) requiredAction = actionCandidate;
+    }
+  }
+
+  const eventsObj = eventsRaw && typeof eventsRaw === 'object' && !Array.isArray(eventsRaw) ? eventsRaw : null;
+  const respObj = responseMeta && typeof responseMeta === 'object' && !Array.isArray(responseMeta) ? responseMeta : null;
+  const wrapperStatus = normalizeTurnStatusValue(
+    eventsObj?.status ??
+      eventsObj?.session_status ??
+      eventsObj?.turn_status ??
+      eventsObj?.state ??
+      respObj?.status ??
+      respObj?.session_status ??
+      respObj?.turn_status ??
+      respObj?.state,
+  );
+  if (!blockerText) {
+    blockerText =
+      extractTextFromMessageField(eventsObj?.reason) ??
+      extractTextFromMessageField(eventsObj?.blocker) ??
+      extractTextFromMessageField(eventsObj?.error) ??
+      extractTextFromMessageField(eventsObj?.prompt) ??
+      extractTextFromMessageField(respObj?.reason) ??
+      extractTextFromMessageField(respObj?.blocker) ??
+      extractTextFromMessageField(respObj?.error) ??
+      extractTextFromMessageField(respObj?.prompt) ??
+      null;
+  }
+  if (!requiredAction) {
+    requiredAction =
+      eventsObj?.required_action ??
+      eventsObj?.pending_approval ??
+      respObj?.required_action ??
+      respObj?.pending_approval ??
+      null;
+  }
+
+  const status = eventStatus ?? wrapperStatus ?? (assistantText ? 'completed' : null);
+  const terminal = Boolean(assistantText) || isTerminalTurnStatus(status);
+  return {
+    terminal,
+    status,
+    replyText: assistantText,
+    blockerText,
+    requiredAction,
+    seq: assistantText ? Math.max(maxSeq, assistantSeq) : maxSeq,
+  };
+}
+
+function extractAssistantReplyFromEvents(eventsRaw, afterSeq = -1) {
+  const outcome = inspectSessionTurnOutcome(eventsRaw, afterSeq);
+  if (outcome.replyText) {
+    return { text: outcome.replyText, seq: outcome.seq };
   }
   return null;
 }
@@ -1178,7 +1549,9 @@ export function createAiFdeDrawer(ctx) {
   const drawerState = {
     open: false,
     tab: 'chat', // 'chat' | 'proposals' | 'actions'
-    activeMode: 'data_integration', // 'data_integration' | 'ontology_editing' | 'functions_editing' | 'workshop_builder' | 'governance_triage' | 'exploration'
+    activeMode: resolveDefaultModeForPage(state?.page),
+    modePinnedInCurrentOpen: false,
+    lastObservedPage: state?.page ?? 'objects',
     modes: DEFAULT_AIFDE_MODES.map((m) => ({ ...m })),
     modesSource: 'foundry_builtin',
     width: Math.max(
@@ -1402,15 +1775,17 @@ export function createAiFdeDrawer(ctx) {
     }
     if (modeScopeEl) {
       const toneClass =
-        active.isolation === 'draft_dry_run_only'
-          ? 'draft'
-          : active.isolation === 'isolated_branch_only'
-            ? 'branch'
-            : active.isolation === 'sandbox_only'
-              ? 'sandbox'
-              : active.isolation === 'preview_only'
-                ? 'preview'
-                : 'readonly';
+        active.isolation === 'governed_action_confirm'
+          ? 'assistant'
+          : active.isolation === 'draft_dry_run_only'
+            ? 'draft'
+            : active.isolation === 'isolated_branch_only'
+              ? 'branch'
+              : active.isolation === 'sandbox_only'
+                ? 'sandbox'
+                : active.isolation === 'preview_only'
+                  ? 'preview'
+                  : 'readonly';
       modeScopeEl.replaceChildren(
         element('span', { class: 'aifde-mode-active-badge', 'data-testid': 'aifde-mode-badge' }, active.label),
         element(
@@ -1429,8 +1804,11 @@ export function createAiFdeDrawer(ctx) {
     }
   };
 
-  const setActiveMode = (modeId) => {
+  const setActiveMode = (modeId, { userPinned = true } = {}) => {
     if (!MODE_BY_ID.has(modeId)) return;
+    if (userPinned) {
+      drawerState.modePinnedInCurrentOpen = true;
+    }
     drawerState.activeMode = modeId;
     const slot = getSessionSlot(modeId);
     drawerState.sessionId = slot.sessionId;
@@ -1806,8 +2184,19 @@ export function createAiFdeDrawer(ctx) {
     }
   };
 
+  const buildScopedProposalsQuery = (statusFilter = '') => {
+    const params = new URLSearchParams();
+    if (statusFilter) params.set('status', statusFilter);
+    const defaultMcp = drawerState.status.defaults?.mcpServerId;
+    if (defaultMcp) params.set('mcp_server_id', defaultMcp);
+    if (state.ontology) params.set('target_ontology', state.ontology);
+    const qs = params.toString();
+    return qs ? `?${qs}` : '';
+  };
+
   /**
    * Send one turn to MDN-Agents governed session under an explicit mode, reading inline reply or polling /events cleanly.
+   * Stops polling immediately on any terminal turn state (`requires_action`, `blocked`, `completed`, `failed`, `cancelled`, `idle`).
    */
   const requestAiFdeTurn = async ({ mode, message, title, context = {}, attachments = [], resetSession = false }) => {
     const slot = getSessionSlot(mode);
@@ -1816,12 +2205,18 @@ export function createAiFdeDrawer(ctx) {
       slot.lastEventSeq = -1;
     }
 
+    const defaultMcp = drawerState.status.defaults?.mcpServerId;
+    const activeOntology = state.ontology ?? drawerState.status.defaults?.ontology ?? undefined;
     let response;
     if (!slot.sessionId) {
       response = await request('/workbench/aifde/sessions', {
-        title: title || `Foundry Workbench · ${state.ontology ?? 'Ontology'} (${mode})`,
+        title: title || `Foundry Workbench · ${activeOntology ?? 'Ontology'} (${mode})`,
         mode,
         ...(drawerState.status.defaults?.agentId ? { agent_id: drawerState.status.defaults.agentId } : {}),
+        ...(defaultMcp ? { mcp_server_id: defaultMcp } : {}),
+        ...(activeOntology ? { target_ontology: activeOntology, ontology: activeOntology } : {}),
+        context,
+        attachments,
         message,
       });
       slot.sessionId = response?.id ?? response?.session_id ?? null;
@@ -1845,30 +2240,111 @@ export function createAiFdeDrawer(ctx) {
       (typeof response?.assistant_message === 'string' && response.assistant_message.trim()) ||
       (typeof response?.message_reply === 'string' && response.message_reply.trim()) ||
       null;
+    const inlineStatus = normalizeTurnStatusValue(
+      response?.status ?? response?.session_status ?? response?.turn_status ?? response?.state,
+    );
+    const inlineBlocker =
+      extractTextFromMessageField(response?.reason) ??
+      extractTextFromMessageField(response?.blocker) ??
+      extractTextFromMessageField(response?.error) ??
+      extractTextFromMessageField(response?.prompt) ??
+      null;
 
     if (inlineReply) {
-      return { sessionId: slot.sessionId, replyText: inlineReply };
+      return {
+        sessionId: slot.sessionId,
+        replyText: inlineReply,
+        status: inlineStatus ?? 'completed',
+        blockerText: inlineBlocker,
+        requiredAction: response?.required_action ?? response?.pending_approval ?? null,
+        terminal: true,
+      };
     }
 
     if (slot.sessionId) {
-      const delays = [0, 120, 220, 350, 500];
-      for (const delayMs of delays) {
+      // Short fast schedule for synchronous/mock backends; extends cleanly when upstream reports an active running status
+      const fastDelays = [0, 120, 220, 350, 500];
+      const activeExtraDelays = [700, 1000, 1200, 1500, 1500, 1500, 2000, 2000, 2000, 2000, 2000, 2000];
+      let latestOutcome = null;
+      const pollOnce = async () => {
+        const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/events`);
+        return inspectSessionTurnOutcome(events, slot.lastEventSeq, response);
+      };
+
+      let sawActiveStatus = false;
+      for (const delayMs of fastDelays) {
         if (delayMs > 0) await sleep(delayMs);
         try {
-          const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/events`);
-          const found = extractAssistantReplyFromEvents(events, slot.lastEventSeq);
-          if (found) {
-            slot.lastEventSeq = found.seq;
+          const outcome = await pollOnce();
+          latestOutcome = outcome;
+          if (outcome.seq > slot.lastEventSeq) {
+            slot.lastEventSeq = outcome.seq;
             if (mode === drawerState.activeMode) drawerState.lastEventSeq = slot.lastEventSeq;
-            return { sessionId: slot.sessionId, replyText: found.text };
+          }
+          if (outcome.terminal) {
+            return {
+              sessionId: slot.sessionId,
+              replyText: outcome.replyText,
+              status: outcome.status,
+              blockerText: outcome.blockerText ?? inlineBlocker,
+              requiredAction: outcome.requiredAction,
+              terminal: true,
+            };
+          }
+          if (outcome.status && !isTerminalTurnStatus(outcome.status)) {
+            sawActiveStatus = true;
           }
         } catch {
           break;
         }
       }
+
+      if (sawActiveStatus && !latestOutcome?.terminal) {
+        for (const delayMs of activeExtraDelays) {
+          await sleep(delayMs);
+          try {
+            const outcome = await pollOnce();
+            latestOutcome = outcome;
+            if (outcome.seq > slot.lastEventSeq) {
+              slot.lastEventSeq = outcome.seq;
+              if (mode === drawerState.activeMode) drawerState.lastEventSeq = slot.lastEventSeq;
+            }
+            if (outcome.terminal) {
+              return {
+                sessionId: slot.sessionId,
+                replyText: outcome.replyText,
+                status: outcome.status,
+                blockerText: outcome.blockerText ?? inlineBlocker,
+                requiredAction: outcome.requiredAction,
+                terminal: true,
+              };
+            }
+          } catch {
+            break;
+          }
+        }
+      }
+
+      if (latestOutcome) {
+        return {
+          sessionId: slot.sessionId,
+          replyText: latestOutcome.replyText,
+          status: latestOutcome.status ?? inlineStatus,
+          blockerText: latestOutcome.blockerText ?? inlineBlocker,
+          requiredAction: latestOutcome.requiredAction,
+          terminal: Boolean(latestOutcome.terminal || isTerminalTurnStatus(inlineStatus)),
+        };
+      }
     }
 
-    return { sessionId: slot.sessionId, replyText: null };
+    return {
+      sessionId: slot.sessionId,
+      replyText: null,
+      status: inlineStatus,
+      blockerText: inlineBlocker,
+      requiredAction: response?.required_action ?? response?.pending_approval ?? null,
+      terminal: isTerminalTurnStatus(inlineStatus),
+    };
   };
 
   const refreshProposals = async () => {
@@ -1883,15 +2359,21 @@ export function createAiFdeDrawer(ctx) {
     drawerState.proposalsError = null;
     renderBody();
     try {
-      const qs = drawerState.proposalFilterStatus
-        ? `?status=${encodeURIComponent(drawerState.proposalFilterStatus)}`
-        : '';
+      const qs = buildScopedProposalsQuery(drawerState.proposalFilterStatus);
       const list = await request(`/workbench/aifde/proposals${qs}`);
-      drawerState.proposals = Array.isArray(list) ? list : Array.isArray(list?.items) ? list.items : [];
+      const rawItems = Array.isArray(list)
+        ? list
+        : Array.isArray(list?.items)
+          ? list.items
+          : Array.isArray(list?.proposals)
+            ? list.proposals
+            : [];
+      drawerState.proposals = rawItems.filter((item) => item && typeof item === 'object');
       // Pre-warm canonical artifact digests for proposals that omit upstream artifact_digest
       for (const item of drawerState.proposals) {
-        const pid = item?.id ?? item?.proposal_id;
-        if (pid && item.artifact && typeof item.artifact === 'object' && !item.artifact_digest && !drawerState.artifactDigestByProposal.has(pid)) {
+        const pid = item?.id ?? item?.proposal_id ?? item?.proposalId;
+        const existingDigest = item.artifact_digest ?? item.artifactDigest;
+        if (pid && item.artifact && typeof item.artifact === 'object' && !existingDigest && !drawerState.artifactDigestByProposal.has(pid)) {
           void computeArtifactDigestHex(item.artifact).then((hex) => {
             if (hex) {
               drawerState.artifactDigestByProposal.set(pid, hex);
@@ -1901,7 +2383,7 @@ export function createAiFdeDrawer(ctx) {
         }
       }
     } catch (error) {
-      drawerState.proposalsError = error.message || '读取 FDE 提案失败';
+      drawerState.proposalsError = error?.message || '读取 FDE 提案失败';
     } finally {
       drawerState.proposalsLoading = false;
       renderBody();
@@ -2097,10 +2579,11 @@ export function createAiFdeDrawer(ctx) {
     verificationReceipt,
     generatedChangesSummary,
   } = {}) => {
+    if (drawerState.draftSubmitting) return null;
     const live = getLiveContext();
-    const finalTitle = (title ?? drawerState.draftTitle).trim() || `${live.ontology ?? 'Ontology'} 变更与导入提案`;
-    const finalGoal = (goal ?? drawerState.draftGoal).trim() || '基于当前工作台上下文与附加样本生成只读 FDE 变更方案。';
-    const finalMcpServerId = (mcpServerId ?? drawerState.draftMcpServerId ?? drawerState.status.defaults?.mcpServerId ?? '').trim();
+    const finalTitle = String(title ?? drawerState.draftTitle ?? '').trim() || `${live.ontology ?? 'Ontology'} 变更与导入提案`;
+    const finalGoal = String(goal ?? drawerState.draftGoal ?? '').trim() || '基于当前工作台上下文与附加样本生成只读 FDE 变更方案。';
+    const finalMcpServerId = String(mcpServerId ?? drawerState.draftMcpServerId ?? drawerState.status.defaults?.mcpServerId ?? '').trim();
 
     const changedProperties = [];
     if (live.objectType && state.model?.objectTypes) {
@@ -2151,6 +2634,7 @@ export function createAiFdeDrawer(ctx) {
       goal: finalGoal,
       ...(mode && MODE_BY_ID.has(mode) ? { mode } : {}),
       ...(finalMcpServerId ? { mcp_server_id: finalMcpServerId } : {}),
+      ...(live.ontology ? { target_ontology: live.ontology, ontology: live.ontology } : {}),
       ...(drawerState.status.defaults?.projectId ? { project_id: drawerState.status.defaults.projectId } : {}),
       ...(live.release ? { ontology_release: live.release } : {}),
       ...(artifact && typeof artifact === 'object' ? { artifact } : {}),
@@ -2372,8 +2856,16 @@ export function createAiFdeDrawer(ctx) {
 
           if (!turn.replyText) {
             traceEntry.status = 'failed';
-            traceEntry.message = `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
-            lastDiagnostic = 'AI FDE returned empty response';
+            traceEntry.message =
+              turn.status === 'requires_action' || turn.status === 'blocked'
+                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
+                : `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
+            traceEntry.detail = turn.blockerText || '';
+            lastDiagnostic = turn.blockerText || 'AI FDE returned empty response';
+            renderBody();
+            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
+              break;
+            }
             continue;
           }
           const extracted = extractStructuredJsonFromReply(turn.replyText);
@@ -2451,7 +2943,7 @@ export function createAiFdeDrawer(ctx) {
 
           const qSamples = (previewRes.sampleQuarantined ?? []).slice(0, 4);
           const reasonSummary = qSamples
-            .map((q) => `${q.reasonCode}: ${q.reasonDetail} (row=${JSON.stringify(q.rawRow)})`)
+            .map((q) => `${q?.reasonCode ?? q?.reason_code ?? 'error'}: ${q?.reasonDetail ?? q?.reason_detail ?? ''} (row=${safeJsonPreview(q?.rawRow ?? q?.raw_row, 300, '{}')})`)
             .join('; ');
           const expSummary = failedExpectations
             .map((e) => `${e.name}[${e.kind}] failedCount=${e.failedCount}`)
@@ -2692,7 +3184,7 @@ export function createAiFdeDrawer(ctx) {
           status: 'running',
           message:
             iter === 1
-              ? `第 1 轮：正在向 AI FDE 起草隔离分支 Schema 补丁（分支 ${loop.branch.id.slice(0, 8)}）…`
+              ? `第 1 轮：正在向 AI FDE 起草隔离分支 Schema 补丁（分支 ${String(loop.branch?.id ?? '').slice(0, 8)}）…`
               : `第 ${iter} 轮：正在根据 Foundry 分支校验错误自动修正补丁…`,
           detail: '',
         };
@@ -2732,9 +3224,16 @@ export function createAiFdeDrawer(ctx) {
 
           if (!turn.replyText) {
             traceEntry.status = 'failed';
-            traceEntry.message = `第 ${iter} 轮：AI FDE 未返回有效内容`;
-            lastValidationError = 'AI FDE returned empty response';
+            traceEntry.message =
+              turn.status === 'requires_action' || turn.status === 'blocked'
+                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
+                : `第 ${iter} 轮：AI FDE 未返回有效内容`;
+            traceEntry.detail = turn.blockerText || '';
+            lastValidationError = turn.blockerText || 'AI FDE returned empty response';
             renderBody();
+            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
+              break;
+            }
             continue;
           }
           const extracted = extractStructuredJsonFromReply(turn.replyText);
@@ -2795,7 +3294,7 @@ export function createAiFdeDrawer(ctx) {
       }
 
       if (loop.verified) {
-        notice(`隔离分支 ${loop.branch.id.slice(0, 8)} 校验通过（共 ${loop.iterations} 轮），主干 main 未受影响。`);
+        notice(`隔离分支 ${String(loop.branch?.id ?? '').slice(0, 8)} 校验通过（共 ${loop.iterations} 轮），主干 main 未受影响。`);
       } else {
         notice(`隔离分支自修达到上限，请查看校验错误详情。`, true);
       }
@@ -2978,10 +3477,20 @@ export function createAiFdeDrawer(ctx) {
           });
 
           if (!turn.replyText) {
-            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
-            traceEntry.message = `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
-            lastDiagnostic = 'AI FDE returned empty response';
+            traceEntry.status =
+              turn.status === 'requires_action' || turn.status === 'blocked' || iter >= MAX_AUTONOMOUS_LOOP_ITERATIONS
+                ? 'failed'
+                : 'repaired';
+            traceEntry.message =
+              turn.status === 'requires_action' || turn.status === 'blocked'
+                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
+                : `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
+            traceEntry.detail = turn.blockerText || '';
+            lastDiagnostic = turn.blockerText || 'AI FDE returned empty response';
             renderBody();
+            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
+              break;
+            }
             continue;
           }
           const extracted = extractStructuredJsonFromReply(turn.replyText);
@@ -2998,20 +3507,29 @@ export function createAiFdeDrawer(ctx) {
           rawDraft = buildLocalFallbackFunctionDraft(instruction, fnKind);
         }
 
+        const rawTestCases = Array.isArray(rawDraft.testCases)
+          ? rawDraft.testCases
+          : Array.isArray(rawDraft.test_cases)
+            ? rawDraft.test_cases
+            : [];
+        const normalizedTestCases = rawTestCases
+          .filter((tc) => tc && typeof tc === 'object')
+          .map((tc) => ({
+            name: String(tc.name ?? 'case'),
+            input: tc.input,
+            expectedOutput: tc.expectedOutput !== undefined ? tc.expectedOutput : tc.expected_output,
+          }));
         const draft = {
           name: String(rawDraft.name || 'customTransform').trim(),
-          kind: rawDraft.kind === 'query_function' ? 'query_function' : fnKind,
+          kind: rawDraft.kind === 'query_function' || rawDraft.function_kind === 'query_function' ? 'query_function' : fnKind,
           language: rawDraft.language === 'typescript' ? 'typescript' : 'javascript',
           version: typeof rawDraft.version === 'string' && rawDraft.version.trim() ? rawDraft.version.trim() : '1.0.0',
-          description: typeof rawDraft.description === 'string' ? rawDraft.description.trim() : instruction.slice(0, 140),
+          description: typeof rawDraft.description === 'string' ? rawDraft.description.trim() : String(instruction ?? '').slice(0, 140),
           source: typeof rawDraft.source === 'string' ? rawDraft.source : '',
-          testCases: Array.isArray(rawDraft.testCases)
-            ? rawDraft.testCases
-            : Array.isArray(rawDraft.test_cases)
-              ? rawDraft.test_cases
-              : [],
-          ...(typeof rawDraft.targetObjectType === 'string' && rawDraft.targetObjectType.trim()
-            ? { targetObjectType: rawDraft.targetObjectType.trim() }
+          testCases: normalizedTestCases,
+          ...((typeof rawDraft.targetObjectType === 'string' && rawDraft.targetObjectType.trim()) ||
+          (typeof rawDraft.target_object_type === 'string' && rawDraft.target_object_type.trim())
+            ? { targetObjectType: String(rawDraft.targetObjectType ?? rawDraft.target_object_type).trim() }
             : {}),
         };
         loop.draft = draft;
@@ -3276,10 +3794,20 @@ export function createAiFdeDrawer(ctx) {
           });
 
           if (!turn.replyText) {
-            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
-            traceEntry.message = `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
-            lastDiagnostic = 'AI FDE returned empty response';
+            traceEntry.status =
+              turn.status === 'requires_action' || turn.status === 'blocked' || iter >= MAX_AUTONOMOUS_LOOP_ITERATIONS
+                ? 'failed'
+                : 'repaired';
+            traceEntry.message =
+              turn.status === 'requires_action' || turn.status === 'blocked'
+                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
+                : `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
+            traceEntry.detail = turn.blockerText || '';
+            lastDiagnostic = turn.blockerText || 'AI FDE returned empty response';
             renderBody();
+            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
+              break;
+            }
             continue;
           }
           const extracted = extractStructuredJsonFromReply(turn.replyText);
@@ -3335,7 +3863,7 @@ export function createAiFdeDrawer(ctx) {
         }
 
         const errs = Array.isArray(valRes.errors) ? valRes.errors : [];
-        const firstErr = errs[0]?.message || valRes.error || '视图 Schema 校验失败';
+        const firstErr = String(errs[0]?.message || valRes.error || '视图 Schema 校验失败');
         traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
         traceEntry.message =
           iter < MAX_AUTONOMOUS_LOOP_ITERATIONS
@@ -3475,7 +4003,7 @@ export function createAiFdeDrawer(ctx) {
       ['操作', impacted.actions?.length ?? 0],
       ['数据管道', impacted.pipelines?.length ?? 0],
       ['自动化规则', impacted.rules?.length ?? 0],
-      ['关联 RID', impacted.rids?.length ?? report?.affectedRids?.length ?? 0],
+      ['关联 RID', impacted.rids?.length ?? report?.affectedRids?.length ?? report?.affected_rids?.length ?? 0],
     ];
     pushMessage({
       role: 'assistant',
@@ -3575,12 +4103,25 @@ export function createAiFdeDrawer(ctx) {
       safeList('list_pipelines'),
       safeList('list_pipeline_builds', { limit: 20 }),
     ]);
-    const failedBuilds = builds.filter((b) => b.status === 'failed' || b.state === 'failed' || (b.quarantinedRows ?? b.quarantinedCount ?? 0) > 0);
+    const failedBuilds = builds.filter(
+      (b) =>
+        b &&
+        (b.status === 'failed' ||
+          b.state === 'failed' ||
+          (b.quarantinedRows ?? b.quarantined_rows ?? b.quarantinedCount ?? b.quarantined_count ?? 0) > 0),
+    );
     let pendingProposalsCount = 0;
     if (drawerState.status.configured && drawerState.status.healthy) {
       try {
-        const props = await request('/workbench/aifde/proposals?status=awaiting_human_approval');
-        pendingProposalsCount = Array.isArray(props) ? props.length : 0;
+        const qs = buildScopedProposalsQuery('awaiting_human_approval');
+        const props = await request(`/workbench/aifde/proposals${qs}`);
+        pendingProposalsCount = Array.isArray(props)
+          ? props.length
+          : Array.isArray(props?.items)
+            ? props.items.length
+            : Array.isArray(props?.proposals)
+              ? props.proposals.length
+              : 0;
       } catch {
         // ignore best-effort count
       }
@@ -3594,7 +4135,13 @@ export function createAiFdeDrawer(ctx) {
       summaryParts.push(`待人工四眼审批 FDE 提案 ${pendingProposalsCount} 条`);
     }
     const detail = failedBuilds.length
-      ? `需关注构建：${failedBuilds.slice(0, 3).map((b) => `${b.pipelineName ?? b.pipelineId} (${b.state ?? b.status}, 隔离 ${b.quarantinedRows ?? b.quarantinedCount ?? 0} 行)`).join('；')}`
+      ? `需关注构建：${failedBuilds
+          .slice(0, 3)
+          .map(
+            (b) =>
+              `${b.pipelineName ?? b.pipeline_name ?? b.pipelineId ?? b.pipeline_id ?? 'pipeline'} (${b.state ?? b.status ?? 'unknown'}, 隔离 ${b.quarantinedRows ?? b.quarantined_rows ?? b.quarantinedCount ?? b.quarantined_count ?? 0} 行)`,
+          )
+          .join('；')}`
       : '当前数据管道构建状态健康，未发现阻塞性告警。';
     pushMessage({
       role: 'assistant',
@@ -3621,8 +4168,8 @@ export function createAiFdeDrawer(ctx) {
         return;
       }
       const lines = processes.slice(0, 6).map((p) => {
-        const name = p.objectType ?? p.process ?? p.apiName ?? 'Process';
-        const stateCount = Array.isArray(p.states) ? p.states.length : p.stateCount ?? 0;
+        const name = p?.objectType ?? p?.object_type ?? p?.process ?? p?.apiName ?? p?.api_name ?? 'Process';
+        const stateCount = Array.isArray(p?.states) ? p.states.length : p?.stateCount ?? p?.state_count ?? 0;
         return `${name}（${stateCount} 个状态节点）`;
       });
       pushMessage({
@@ -3719,7 +4266,9 @@ export function createAiFdeDrawer(ctx) {
     const activeAttachments = attachmentsOverride ?? drawerState.attachments;
     const live = getLiveContext();
     const activeModeMeta = getActiveModeMeta();
-    const contextPrefix = formatContextPromptPrefix(live, drawerState.dismissedContextIds, activeAttachments);
+    const contextPrefix = formatContextPromptPrefix(live, drawerState.dismissedContextIds, activeAttachments, {
+      mode: drawerState.activeMode,
+    });
     const modeHeader = `[AI FDE 模式: ${activeModeMeta.id} (${activeModeMeta.label} · ${activeModeMeta.scopePill})]`;
     const composedMessage = contextPrefix
       ? `${modeHeader}\n${contextPrefix}\n\n[用户指令]\n${text}`
@@ -3739,10 +4288,19 @@ export function createAiFdeDrawer(ctx) {
           message: composedMessage,
           context: {
             ontology: live.ontology,
+            target_ontology: live.ontology,
+            version: live.version,
+            organization: live.organization,
             page: live.page,
             objectType: live.objectType,
             selectedObjectRef: live.selectedObjectRef,
             mode: drawerState.activeMode,
+            ...(drawerState.activeMode === 'ontology_assistant'
+              ? {
+                  selectedObject: live.selectedObject,
+                  availableActionTypes: live.availableActionTypes,
+                }
+              : {}),
           },
           attachments: activeAttachments.map((a) => ({
             kind: a.kind,
@@ -3751,10 +4309,26 @@ export function createAiFdeDrawer(ctx) {
             rowCount: a.rowCount,
           })),
         });
-        const replyText =
+        const statusLabelMap = {
+          requires_action: '需确认操作',
+          blocked: '已阻塞',
+          failed: '执行失败',
+          cancelled: '已取消',
+        };
+        const statusTag = turn.status && statusLabelMap[turn.status] ? ` · ${statusLabelMap[turn.status]}` : '';
+        const primaryReply =
           turn.replyText ??
-          '已通过 MDN-Agents 受治理会话提交上下文。如需生成可审计的四眼变更方案，可点击下方「生成只读 FDE 提案」。';
-        const extractedSql = drawerState.activeMode === 'exploration' ? extractSqlBlockFromReply(replyText) : null;
+          turn.blockerText ??
+          (turn.status === 'requires_action'
+            ? '上游助手请求人工确认或补充信息，请检查当前上下文或切换到「FDE 提案 & 审批」确认。'
+            : turn.status === 'blocked'
+              ? '当前操作已被治理策略或模式范围限制阻塞，请确认模式或检查权限。'
+              : '已通过 MDN-Agents 受治理会话提交上下文。如需生成可审计的四眼变更方案，可点击下方「生成只读 FDE 提案」。');
+        const extraDetails =
+          turn.replyText && turn.blockerText && turn.blockerText !== turn.replyText
+            ? `${statusLabelMap[turn.status] ?? '状态提示'}：${turn.blockerText}`
+            : null;
+        const extractedSql = drawerState.activeMode === 'exploration' ? extractSqlBlockFromReply(primaryReply) : null;
         const msgActions = [];
         if (extractedSql && loadQueryIntoSqlStudio) {
           msgActions.push({
@@ -3767,7 +4341,13 @@ export function createAiFdeDrawer(ctx) {
             },
           });
         }
-        if (!turn.replyText) {
+        if (turn.status === 'requires_action') {
+          msgActions.push({
+            label: '查看待审批提案',
+            primary: !extractedSql,
+            onClick: () => setTab('proposals'),
+          });
+        } else if (!turn.replyText && !turn.blockerText) {
           msgActions.push({
             label: '生成只读 FDE 提案',
             primary: !extractedSql,
@@ -3779,13 +4359,33 @@ export function createAiFdeDrawer(ctx) {
         }
         pushMessage({
           role: 'assistant',
-          meta: `MDN-Agents · ${activeModeMeta.label} · ${String(turn.sessionId ?? '').slice(0, 8)}`,
-          text: replyText,
+          meta: `MDN-Agents · ${activeModeMeta.label}${statusTag} · ${String(turn.sessionId ?? '').slice(0, 8)}`,
+          text: primaryReply,
+          details: extraDetails,
           actions: msgActions,
         });
       } else {
         const lowered = text.toLowerCase();
-        if (drawerState.activeMode === 'exploration' && (lowered.includes('sql') || lowered.includes('查询'))) {
+        if (drawerState.activeMode === 'ontology_assistant') {
+          const sel = live.selectedObject;
+          const actionNames = (live.availableActionTypes ?? []).map((a) => a.apiName);
+          const selText = sel
+            ? `当前已选中对象「${sel.title || sel.ref.id}」(${sel.ref.type}/${sel.ref.id})，属性：${safeJsonPreview(sel.properties, 240, '{}')}`
+            : `当前位于「${live.pageLabel}」${live.objectType ? `（对象类型：${live.objectType}）` : ''}，尚未选中具体对象。`;
+          const actText = actionNames.length
+            ? `针对 ${live.objectType} 可用的受控 ActionTypes（${actionNames.length} 个）：${actionNames.join(', ')}`
+            : '当前对象类型暂无匹配的受控 ActionType，可先连接 MDN-Agents 或检查对象权限。';
+          pushMessage({
+            role: 'assistant',
+            meta: `本地 Foundry 辅助 · ${activeModeMeta.label}`,
+            text: `当前未连接 MDN-Agents（本地只读模式）。${selText}`,
+            details: actText,
+            actions: [
+              { label: '分析当前类型影响', primary: true, onClick: () => runLocalImpactAnalysis() },
+              { label: '生成只读 SQL 草案', onClick: () => runExplorationSqlDraft() },
+            ],
+          });
+        } else if (drawerState.activeMode === 'exploration' && (lowered.includes('sql') || lowered.includes('查询'))) {
           await runExplorationSqlDraft();
         } else if (lowered.includes('影响') || lowered.includes('impact')) {
           await runLocalImpactAnalysis();
@@ -4046,11 +4646,11 @@ export function createAiFdeDrawer(ctx) {
         element(
           'div',
           { class: 'aifde-receipt-metrics' },
-          element('span', { class: 'aifde-metric-pill', title: loop.branch.id }, `Branch ${loop.branch.id.slice(0, 8)}`),
-          element('span', { class: 'aifde-metric-pill' }, `修订 v${loop.branch.revision}`),
+          element('span', { class: 'aifde-metric-pill', title: loop.branch?.id ?? '' }, `Branch ${String(loop.branch?.id ?? '').slice(0, 8)}`),
+          element('span', { class: 'aifde-metric-pill' }, `修订 v${loop.branch?.revision ?? 0}`),
           element('span', { class: 'aifde-metric-pill ok' }, `迭代 ${loop.iterations}/${loop.maxIterations} 轮`),
-          loop.branch.candidate &&
-            element('span', { class: 'aifde-metric-pill', title: loop.branch.candidate }, `候选 ${loop.branch.candidate.slice(0, 8)}`),
+          loop.branch?.candidate &&
+            element('span', { class: 'aifde-metric-pill', title: loop.branch.candidate }, `候选 ${String(loop.branch.candidate).slice(0, 8)}`),
         ),
         element(
           'div',
@@ -4177,7 +4777,11 @@ export function createAiFdeDrawer(ctx) {
                       {},
                       element('span', { class: `aifde-badge ${passed ? 'success' : 'danger'}` }, passed ? '通过' : '失败'),
                     ),
-                    element('td', { class: 'aifde-fn-expected' }, JSON.stringify(tc.expectedOutput)),
+                    element(
+                      'td',
+                      { class: 'aifde-fn-expected' },
+                      safeJsonPreview(tc?.expectedOutput !== undefined ? tc.expectedOutput : tc?.expected_output, 200, '未指定'),
+                    ),
                   );
                 }),
               ),
@@ -4385,6 +4989,59 @@ export function createAiFdeDrawer(ctx) {
       ),
     );
 
+  const renderOntologyAssistantWorkspace = () => {
+    const live = getLiveContext();
+    const sel = live.selectedObject;
+    const actionsList = Array.isArray(live.availableActionTypes) ? live.availableActionTypes : [];
+    const selLabel = sel
+      ? `${sel.title && sel.title !== sel.ref.id ? `${sel.title} (${sel.ref.type}/${sel.ref.id})` : `${sel.ref.type}/${sel.ref.id}`}`
+      : live.objectType
+        ? `对象类型：${live.objectType}（点击左侧任意记录可自动带入完整属性）`
+        : '在左侧选中业务对象或直接用自然语言提问';
+
+    return element(
+      'section',
+      { class: 'aifde-loop-card assistant', 'data-testid': 'aifde-oa-workspace' },
+      element(
+        'div',
+        { class: 'aifde-loop-card-head' },
+        element('strong', {}, '本体业务助手（日常查改）'),
+        element('span', { class: 'aifde-badge info' }, '受控确认'),
+      ),
+      element('div', { class: 'subtle' }, selLabel),
+      actionsList.length > 0 &&
+        element(
+          'div',
+          { class: 'aifde-receipt-metrics' },
+          element('span', { class: 'aifde-metric-pill ok' }, `可用操作 ${actionsList.length} 项`),
+          ...actionsList.slice(0, 3).map((act) => element('span', { class: 'aifde-metric-pill', title: act.description || act.apiName }, act.apiName)),
+        ),
+      element(
+        'div',
+        { class: 'aifde-inline-chips' },
+        sel
+          ? button(
+              `解读「${sel.title || sel.ref.id}」与关联关系`,
+              () => sendChatMessage(`请结合当前选中的对象「${sel.title || sel.ref.id}」(${sel.ref.type}/${sel.ref.id}) 完整属性，帮我解读关键信息与关联关系。`),
+              'primary aifde-btn-sm',
+            )
+          : button(
+              `查询「${live.objectType ?? live.ontology ?? '当前本体'}」概览`,
+              () => sendChatMessage(`请帮我总结当前本体「${live.ontology ?? ''}」中「${live.objectType ?? '核心对象'}」的关键记录与常用业务操作。`),
+              'primary aifde-btn-sm',
+            ),
+        button(
+          '列出可用业务操作',
+          () =>
+            sendChatMessage(
+              `请列出当前针对「${live.objectType ?? live.ontology ?? '当前本体'}」可执行的受控 ActionTypes 及所需参数说明。`,
+            ),
+          'aifde-btn-sm',
+        ),
+      ),
+    );
+  };
+
   const renderExplorationWorkspace = () =>
     element(
       'section',
@@ -4409,7 +5066,9 @@ export function createAiFdeDrawer(ctx) {
 
   const renderChatTab = () => {
     const items = [];
-    if (drawerState.activeMode === 'data_integration') {
+    if (drawerState.activeMode === 'ontology_assistant') {
+      items.push(renderOntologyAssistantWorkspace());
+    } else if (drawerState.activeMode === 'data_integration') {
       items.push(renderDataIntegrationWorkspace());
     } else if (drawerState.activeMode === 'ontology_editing') {
       items.push(renderOntologyEditingWorkspace());
@@ -4439,7 +5098,7 @@ export function createAiFdeDrawer(ctx) {
             'p',
             {},
             drawerState.status.configured && drawerState.status.healthy
-              ? '已通过同源网关联通 MDN-Agents。上方可切换 6 种专用工程模式，支持隔离干跑自修、分支校验、函数沙箱单测、Workshop 只读预览与四眼受控落地。'
+              ? '已通过同源网关联通 MDN-Agents。上方支持「本体业务助手」日常查改与 6 种专用工程模式，支持隔离干跑自修、分支校验、函数沙箱单测、Workshop 只读预览与四眼受控落地。'
               : '当前运行在本地 Foundry 辅助模式（未配置 FOUNDRY_AIFDE_URL）。支持拖入文件暂存探查、干跑预览、沙箱函数自测、Workshop 只读预览与 SQL 草案。',
           ),
           element(
@@ -4558,6 +5217,12 @@ export function createAiFdeDrawer(ctx) {
       mcpInput.addEventListener('input', () => {
         drawerState.draftMcpServerId = mcpInput.value;
       });
+      const submitDraftBtn = button(
+        drawerState.draftSubmitting ? '提交中…' : '生成只读提案',
+        () => submitDraftProposal(),
+        'primary aifde-btn-sm',
+      );
+      submitDraftBtn.disabled = drawerState.draftSubmitting;
       draftCard = element(
         'div',
         { class: 'aifde-draft-card' },
@@ -4568,11 +5233,7 @@ export function createAiFdeDrawer(ctx) {
         element(
           'div',
           { class: 'aifde-draft-actions' },
-          button(
-            drawerState.draftSubmitting ? '提交中…' : '生成只读提案',
-            () => submitDraftProposal(),
-            'primary aifde-btn-sm',
-          ),
+          submitDraftBtn,
           button(
             '取消',
             () => {
@@ -4585,6 +5246,502 @@ export function createAiFdeDrawer(ctx) {
       );
     }
 
+    const renderDegradedProposalCard = (rawProposal, err) => {
+      const safeId =
+        rawProposal && typeof rawProposal === 'object'
+          ? String(rawProposal.id ?? rawProposal.proposal_id ?? rawProposal.proposalId ?? 'unknown')
+          : 'unknown';
+      const safeTitle =
+        rawProposal && typeof rawProposal === 'object' && typeof rawProposal.title === 'string' && rawProposal.title.trim()
+          ? rawProposal.title.trim()
+          : safeId;
+      const safeStatus = formatProposalStatus(rawProposal?.status);
+      return element(
+        'article',
+        {
+          class: 'aifde-proposal-card aifde-proposal-degraded',
+          'data-proposal-id': safeId,
+          'data-proposal-degraded': 'true',
+        },
+        element(
+          'div',
+          { class: 'aifde-proposal-head' },
+          element('strong', { class: 'aifde-proposal-title' }, safeTitle),
+          element('span', { class: `aifde-badge ${safeStatus.tone}` }, safeStatus.label),
+        ),
+        element(
+          'div',
+          { class: 'aifde-proposal-meta subtle' },
+          `提案卡片降级渲染（数据字段异常：${String(err?.message ?? err ?? 'unknown error').slice(0, 120)}）`,
+        ),
+        safeId !== 'unknown' &&
+          element(
+            'div',
+            { class: 'aifde-review-actions' },
+            button('查看审计详情', () => inspectProposalDetail(safeId), 'ghost aifde-btn-sm'),
+          ),
+      );
+    };
+
+    const buildSingleProposalCard = (p) => {
+      if (!p || typeof p !== 'object') {
+        throw new Error('proposal payload is not an object');
+      }
+      const pid = String(p.id ?? p.proposal_id ?? p.proposalId ?? '');
+      const localReceipt = drawerState.appliedReceiptsByProposal.get(pid) ?? null;
+      const rawUpstreamReceipt = p.apply_receipt ?? p.applyReceipt;
+      const upstreamReceipt = rawUpstreamReceipt && typeof rawUpstreamReceipt === 'object' ? rawUpstreamReceipt : null;
+      const appliedReceipt =
+        upstreamReceipt?.outcome === 'applied'
+          ? upstreamReceipt
+          : localReceipt?.outcome === 'applied'
+            ? localReceipt.receipt ?? localReceipt
+            : null;
+      const isAlreadyApplied = Boolean(appliedReceipt) || p.status === 'applied' || p.status === 'completed';
+      const effectiveStatus = isAlreadyApplied && p.status === 'approved' ? 'applied' : p.status;
+      const st = formatProposalStatus(effectiveStatus);
+      const targets = extractMatchedTargets(p);
+      const blockers = Array.isArray(p.blocking_reasons)
+        ? p.blocking_reasons
+        : Array.isArray(p.blockingReasons)
+          ? p.blockingReasons
+          : [];
+      const canApprove = (p.viewer_can_approve ?? p.viewerCanApprove) === true;
+      const blockReason = p.viewer_approval_block_reason ?? p.viewerApprovalBlockReason;
+      const createdBy = p.created_by ?? p.createdBy ?? p.creator_id ?? '—';
+      const approvedBy = p.approved_by ?? p.approvedBy ?? p.reviewed_by ?? p.reviewer_id ?? null;
+      const viewerSubject = p.viewer_subject_id ?? p.viewerSubjectId ?? null;
+      const reviewerVal = drawerState.reviewerTokenByProposal.get(pid) ?? '';
+      const commentVal = drawerState.reviewCommentByProposal.get(pid) ?? '';
+      const isSelected = drawerState.selectedProposalId === pid;
+      const detail = isSelected ? drawerState.selectedProposalDetail : null;
+      const modeMeta = p.mode ? MODE_BY_ID.get(p.mode) : null;
+      const modeLabel = modeMeta?.label ?? (p.mode || null);
+      const artifactKind = p.artifact?.kind ?? null;
+      const artifactKindMeta = formatArtifactKind(artifactKind);
+      const isApplyable = Boolean(artifactKindMeta?.applyable);
+      const rawDigest = p.artifact_digest ?? p.artifactDigest;
+      const fullDigest =
+        (typeof rawDigest === 'string' && rawDigest.trim()) ||
+        drawerState.artifactDigestByProposal.get(pid) ||
+        null;
+      const baseReleaseDigest =
+        p.artifact?.base_release_digest ??
+        p.artifact?.baseReleaseDigest ??
+        p.artifact?.base_release ??
+        p.base_release_digest ??
+        p.baseReleaseDigest ??
+        p.ontology_release ??
+        p.ontologyRelease ??
+        null;
+      const structuredDiff = buildStructuredProposalDiff(p);
+      const receiptSummary = formatVerificationReceiptSummary(p);
+      const defaultExpanded = isSelected || p.status === 'approved' || isAlreadyApplied || drawerState.proposals.length <= 2;
+      const isDiffCollapsed = drawerState.diffCollapsedByProposal.has(pid)
+        ? drawerState.diffCollapsedByProposal.get(pid)
+        : !defaultExpanded;
+      const applyError = drawerState.applyErrorByProposal.get(pid) ?? null;
+      const isConfirmingApply = drawerState.applyConfirmProposalId === pid;
+      const isApplyBusy = drawerState.actionBusyId === `${pid}:apply`;
+
+      const copyDigest = async () => {
+        if (!fullDigest) return;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(fullDigest);
+          }
+          notice(`已复制 SHA-256 摘要：${formatShortDigest(fullDigest)}`);
+        } catch {
+          notice(`SHA-256 摘要：${fullDigest}`);
+        }
+      };
+
+      const reviewerInput = element('input', {
+        type: 'password',
+        class: 'aifde-reviewer-input',
+        placeholder: '独立审阅人 Bearer Token（X-Reviewer-Authorization，四眼审批必填）',
+        value: reviewerVal,
+        autocomplete: 'off',
+      });
+      reviewerInput.addEventListener('input', () => {
+        drawerState.reviewerTokenByProposal.set(pid, reviewerInput.value);
+      });
+
+      const commentInput = element('input', {
+        type: 'text',
+        class: 'aifde-comment-input',
+        placeholder: '审批备注 / 驳回原因…',
+        value: commentVal,
+      });
+      commentInput.addEventListener('input', () => {
+        drawerState.reviewCommentByProposal.set(pid, commentInput.value);
+      });
+
+      const approveBtn = button(
+        '批准',
+        () => submitProposalAction(pid, 'approve'),
+        'primary aifde-btn-sm',
+      );
+      const syncApproveDisabled = () => {
+        const hasExplicitReviewer = Boolean((drawerState.reviewerTokenByProposal.get(pid) ?? '').trim());
+        approveBtn.disabled =
+          drawerState.actionBusyId !== null ||
+          p.status !== 'awaiting_human_approval' ||
+          ((p.viewer_can_approve === false || p.viewerCanApprove === false) && !hasExplicitReviewer);
+      };
+      reviewerInput.addEventListener('input', syncApproveDisabled);
+      syncApproveDisabled();
+
+      // Build structured diff collapsible panel using pure DOM nodes only
+      let structuredDiffPanel = null;
+      if (structuredDiff && (structuredDiff.sections.length > 0 || structuredDiff.summary)) {
+        const diffBody = !isDiffCollapsed
+          ? element(
+              'div',
+              { class: 'aifde-p1-diff-body', 'data-testid': `aifde-diff-body-${pid}` },
+              ...structuredDiff.sections.map((sec) =>
+                element(
+                  'div',
+                  { class: 'aifde-p1-diff-section' },
+                  element('div', { class: 'aifde-p1-diff-sec-title' }, sec.title),
+                  ...sec.rows.map((row) => {
+                    const opLabel = row.op === 'add' ? '+ 新增' : row.op === 'remove' ? '- 删除' : '~ 修改';
+                    return element(
+                      'div',
+                      { class: `aifde-p1-diff-row ${row.op}` },
+                      element('span', { class: `aifde-p1-diff-op ${row.op}` }, opLabel),
+                      row.tag && element('span', { class: 'aifde-p1-diff-tag' }, row.tag),
+                      element('code', { class: 'aifde-p1-diff-name' }, row.name),
+                      row.detail && element('span', { class: 'aifde-p1-diff-detail' }, row.detail),
+                    );
+                  }),
+                ),
+              ),
+            )
+          : null;
+
+        structuredDiffPanel = element(
+          'div',
+          { class: 'aifde-p1-diff-panel', 'data-testid': `aifde-diff-panel-${pid}` },
+          element(
+            'button',
+            {
+              type: 'button',
+              class: 'aifde-p1-diff-toggle',
+              'aria-expanded': String(!isDiffCollapsed),
+              onclick: () => {
+                drawerState.diffCollapsedByProposal.set(pid, !isDiffCollapsed);
+                renderBody();
+              },
+            },
+            element('span', { class: 'aifde-p1-diff-toggle-title' }, `${isDiffCollapsed ? '▸' : '▾'} 结构化变更 Diff`),
+            element(
+              'span',
+              { class: 'aifde-p1-diff-counts' },
+              element('span', { class: 'aifde-p1-count add' }, `+${structuredDiff.counts.add}`),
+              element('span', { class: 'aifde-p1-count modify' }, `~${structuredDiff.counts.modify}`),
+              element('span', { class: 'aifde-p1-count remove' }, `-${structuredDiff.counts.remove}`),
+            ),
+          ),
+          diffBody,
+        );
+      }
+
+      // Build Governed Apply confirmation box & immutable receipt box
+      let applySection = null;
+      if (isAlreadyApplied && appliedReceipt) {
+        const resObj = appliedReceipt.result ?? localReceipt?.result ?? {};
+        const pipelineId = resObj.pipeline_id ?? resObj.pipelineId;
+        const releaseDigest = resObj.release_digest ?? resObj.releaseDigest;
+        const installationId = resObj.installation_id ?? resObj.installationId;
+        const resultLine =
+          artifactKind === 'pipeline_draft' || pipelineId
+            ? `已注册管道 ${resObj.name ?? p.artifact?.spec?.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.spec?.version ?? p.artifact?.version ?? ''} · Pipeline ID: ${formatShortDigest(pipelineId)}`
+            : artifactKind === 'wasm_function'
+              ? `已注册函数组件 ${resObj.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.version ?? '1.0.0'} · 产品 ${resObj.product ?? '—'} · 单测 ${resObj.tests_passed ?? '—'}/${resObj.tests_total ?? '—'}`
+              : artifactKind === 'workshop_view' || installationId
+                ? `已安装 Workshop 视图「${resObj.title ?? p.artifact?.view_spec?.title ?? resObj.solution_id ?? ''}」· Installation ID: ${formatShortDigest(installationId)}`
+                : `已合并本体分支 · 新发布摘要: ${formatShortDigest(releaseDigest)}`;
+        applySection = element(
+          'div',
+          { class: 'aifde-apply-receipt', 'data-testid': `aifde-apply-receipt-${pid}` },
+          element(
+            'div',
+            { class: 'aifde-apply-receipt-head' },
+            element('span', { class: 'aifde-badge success' }, '已受控落地'),
+            appliedReceipt.applied_at &&
+              element('span', { class: 'subtle aifde-apply-ts' }, String(appliedReceipt.applied_at).replace('T', ' ').slice(0, 19)),
+          ),
+          element('div', { class: 'aifde-apply-receipt-line' }, resultLine),
+          element(
+            'div',
+            { class: 'aifde-apply-receipt-audit subtle' },
+            `SHA-256 ${formatShortDigest(appliedReceipt.artifact_digest ?? fullDigest)} · 审阅人: ${appliedReceipt.approved_by ?? approvedBy ?? '—'} · 执行人: ${appliedReceipt.applied_by ?? '—'}`,
+          ),
+          element(
+            'div',
+            { class: 'aifde-apply-receipt-actions' },
+            artifactKind === 'pipeline_draft' &&
+              button('前往数据管道查看', () => navigate('pipelines'), 'aifde-btn-sm'),
+            artifactKind === 'ontology_branch' &&
+              button('查看最新本体模型', () => navigate('model'), 'aifde-btn-sm'),
+            artifactKind === 'wasm_function' &&
+              button('前往函数调用查看', () => navigate('functionInvocations'), 'aifde-btn-sm'),
+            artifactKind === 'workshop_view' &&
+              button(
+                '前往业务应用查看',
+                async () => {
+                  if (state.pendingWorkshopPreview) state.pendingWorkshopPreview = null;
+                  await navigate('solutionViews');
+                },
+                'aifde-btn-sm',
+              ),
+          ),
+        );
+      } else if (isApplyable) {
+        const targetOpLabel =
+          artifactKind === 'pipeline_draft'
+            ? `register_pipeline (${p.artifact?.spec?.name ?? p.artifact?.name ?? 'pipeline'}@${p.artifact?.spec?.version ?? p.artifact?.version ?? '1.0.0'} → ${p.artifact?.spec?.targetDatasource ?? p.artifact?.target_datasource ?? '—'})`
+            : artifactKind === 'wasm_function'
+              ? `register_function_component (${p.artifact?.name ?? p.artifact?.spec?.name ?? 'function'}@${p.artifact?.version ?? '1.0.0'} · 沙箱复检)`
+              : artifactKind === 'workshop_view'
+                ? `save_workshop_view (${p.artifact?.view_spec?.title ?? p.artifact?.viewSpec?.title ?? 'Workshop 视图'} → ${p.artifact?.view_spec?.objectType ?? p.artifact?.viewSpec?.objectType ?? '—'})`
+                : `merge_branch (分支 ${p.artifact?.branch_name ?? p.artifact?.branch_id ?? '—'})`;
+
+        const applyBtn = button(
+          isApplyBusy ? '正在校验并受控落地…' : p.status === 'approved' ? '执行受控落地 (防篡改校验)' : '执行受控落地',
+          () => {
+            drawerState.applyConfirmProposalId = isConfirmingApply ? null : pid;
+            drawerState.applyErrorByProposal.delete(pid);
+            renderBody();
+          },
+          p.status === 'approved' ? 'aifde-apply-trigger-btn aifde-btn-sm' : 'aifde-apply-trigger-btn disabled aifde-btn-sm',
+        );
+        applyBtn.dataset.testid = `aifde-apply-btn-${pid}`;
+        applyBtn.disabled = p.status !== 'approved' || drawerState.actionBusyId !== null;
+
+        let confirmPanel = null;
+        if (p.status === 'approved' && isConfirmingApply) {
+          const noteInput = element('input', {
+            type: 'text',
+            class: 'aifde-comment-input',
+            placeholder: '可选：执行受控落地备注（将写入不可变审计回执）…',
+            value: drawerState.applyNoteByProposal.get(pid) ?? '',
+          });
+          noteInput.addEventListener('input', () => {
+            drawerState.applyNoteByProposal.set(pid, noteInput.value);
+          });
+          const confirmExecBtn = button(
+            isApplyBusy ? '执行中…' : '确认执行受控落地',
+            () => executeGovernedApply(p),
+            'primary aifde-btn-sm',
+          );
+          confirmExecBtn.dataset.testid = `aifde-apply-confirm-btn-${pid}`;
+          confirmExecBtn.disabled = drawerState.actionBusyId !== null;
+
+          confirmPanel = element(
+            'div',
+            { class: 'aifde-apply-confirm-panel', 'data-testid': `aifde-apply-confirm-${pid}` },
+            element('div', { class: 'aifde-apply-confirm-title' }, '防篡改受控落地确认 (Anti-TOCTOU)'),
+            element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, '目标操作：'), element('code', {}, targetOpLabel)),
+            element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, 'SHA-256：'), element('code', { class: 'aifde-apply-digest-full' }, fullDigest ?? '计算中…')),
+            baseReleaseDigest &&
+              element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, '基线版本：'), element('code', {}, formatShortDigest(baseReleaseDigest))),
+            element(
+              'div',
+              { class: 'aifde-apply-confirm-row' },
+              element('span', { class: 'subtle' }, '四眼校验：'),
+              element('span', {}, `发起人 ${createdBy} ≠ 审阅人 ${approvedBy ?? '—'}`),
+            ),
+            noteInput,
+            element(
+              'div',
+              { class: 'aifde-review-actions' },
+              confirmExecBtn,
+              button(
+                '取消',
+                () => {
+                  drawerState.applyConfirmProposalId = null;
+                  renderBody();
+                },
+                'aifde-btn-sm',
+              ),
+            ),
+          );
+        }
+
+        applySection = element(
+          'div',
+          { class: 'aifde-apply-box' },
+          element(
+            'div',
+            { class: 'aifde-apply-bar' },
+            applyBtn,
+            p.status !== 'approved' &&
+              element('span', { class: 'aifde-apply-hint subtle' }, '需独立审阅人四眼批准后方可受控落地'),
+          ),
+          confirmPanel,
+          applyError &&
+            element(
+              'div',
+              { class: 'aifde-apply-error', 'data-testid': `aifde-apply-error-${pid}` },
+              element('span', { class: 'aifde-badge danger' }, applyError.code || 'apply_blocked'),
+              element('span', {}, applyError.error),
+            ),
+        );
+      }
+
+      const auditHistory = Array.isArray(detail?.audit_history)
+        ? detail.audit_history
+        : Array.isArray(detail?.auditHistory)
+          ? detail.auditHistory
+          : [];
+
+      return element(
+        'article',
+        { class: `aifde-proposal-card ${isSelected ? 'selected' : ''} ${isAlreadyApplied ? 'aifde-p1-applied-card' : ''}`, 'data-proposal-id': pid },
+        element(
+          'div',
+          { class: 'aifde-proposal-head' },
+          element('strong', { class: 'aifde-proposal-title' }, p.title || pid),
+          element('span', { class: `aifde-badge ${st.tone}` }, st.label),
+        ),
+        (modeLabel || artifactKindMeta || fullDigest) &&
+          element(
+            'div',
+            { class: 'aifde-p1-badges-row' },
+            modeLabel && element('span', { class: 'aifde-badge info' }, modeLabel),
+            artifactKindMeta && element('span', { class: `aifde-p1-kind-pill ${artifactKindMeta.tone}` }, artifactKindMeta.label),
+            fullDigest &&
+              element(
+                'button',
+                {
+                  type: 'button',
+                  class: 'aifde-p1-digest-pill',
+                  title: `点击复制完整 SHA-256 摘要：${fullDigest}`,
+                  'data-testid': `aifde-digest-pill-${pid}`,
+                  onclick: copyDigest,
+                },
+                `SHA-256 · ${formatShortDigest(fullDigest)}`,
+              ),
+          ),
+        receiptSummary &&
+          element(
+            'div',
+            { class: `aifde-p1-receipt-strip ${receiptSummary.tone}`, 'data-testid': `aifde-receipt-strip-${pid}` },
+            element(
+              'div',
+              { class: 'aifde-p1-receipt-headline' },
+              element('span', { class: `aifde-p1-dot ${receiptSummary.tone}` }),
+              element('strong', {}, receiptSummary.headline),
+            ),
+            receiptSummary.pills.length > 0 &&
+              element(
+                'div',
+                { class: 'aifde-p1-receipt-pills' },
+                ...receiptSummary.pills.map((pill) =>
+                  element('span', { class: `aifde-metric-pill ${pill.tone}` }, pill.text),
+                ),
+              ),
+          ),
+        element(
+          'div',
+          { class: 'aifde-proposal-meta subtle' },
+          `发起人: ${createdBy}`,
+          approvedBy ? ` · 审阅人: ${approvedBy}` : '',
+          !approvedBy && viewerSubject ? ` · 当前视角: ${viewerSubject}` : '',
+          blockers.length ? ` · 阻塞项 ${blockers.length}` : '',
+        ),
+        approvedBy &&
+          element(
+            'div',
+            { class: 'aifde-p1-four-eyes-verified', 'data-testid': `aifde-four-eyes-badge-${pid}` },
+            element('span', { class: 'aifde-badge success' }, '四眼已批'),
+            element('span', { class: 'subtle' }, `独立审阅人 ${approvedBy} 已完成批准`),
+          ),
+        p.goal && element('div', { class: 'aifde-proposal-goal' }, String(p.goal)),
+        structuredDiffPanel,
+        targets.length > 0 &&
+          element(
+            'div',
+            { class: 'aifde-target-chips' },
+            targets
+              .filter((t) => t != null)
+              .slice(0, 6)
+              .map((t) =>
+                element(
+                  'span',
+                  { class: 'aifde-target-chip' },
+                  typeof t === 'string'
+                    ? t
+                    : `${t.target_kind ?? t.kind ?? 'target'}:${t.target_name ?? t.name ?? t.target_id ?? ''}`,
+                ),
+              ),
+          ),
+        !structuredDiffPanel &&
+          element(
+            'div',
+            { class: 'aifde-proposal-changes subtle' },
+            `变更摘要：${summarizeGeneratedChanges(p.generated_changes ?? p.generatedChanges)}`,
+          ),
+        p.status === 'awaiting_human_approval' &&
+          element(
+            'div',
+            { class: `aifde-four-eyes ${canApprove ? 'allowed' : 'blocked'}` },
+            element('strong', {}, canApprove ? '四眼校验通过：当前身份可审阅' : '四眼审批保护：禁止发起人自审'),
+            blockReason && element('span', {}, String(blockReason)),
+          ),
+        applySection,
+        (p.status === 'awaiting_human_approval' || (p.status === 'approved' && !isAlreadyApplied)) &&
+          element(
+            'div',
+            { class: 'aifde-review-controls' },
+            p.status === 'awaiting_human_approval' && reviewerInput,
+            commentInput,
+            element(
+              'div',
+              { class: 'aifde-review-actions' },
+              p.status === 'awaiting_human_approval' && approveBtn,
+              p.status === 'awaiting_human_approval' &&
+                button('驳回', () => submitProposalAction(pid, 'reject'), 'danger aifde-btn-sm'),
+              p.status === 'approved' &&
+                !isApplyable &&
+                button('继续执行', () => submitProposalAction(pid, 'continue'), 'primary aifde-btn-sm'),
+              button('取消提案', () => submitProposalAction(pid, 'cancel'), 'aifde-btn-sm'),
+              button('审计详情', () => inspectProposalDetail(pid), 'ghost aifde-btn-sm'),
+            ),
+          ),
+        p.status !== 'awaiting_human_approval' && (p.status !== 'approved' || isAlreadyApplied) &&
+          element(
+            'div',
+            { class: 'aifde-review-actions' },
+            button('查看审计详情', () => inspectProposalDetail(pid), 'ghost aifde-btn-sm'),
+          ),
+        isSelected &&
+          element(
+            'div',
+            { class: 'aifde-proposal-detail' },
+            drawerState.detailLoading
+              ? element('span', { class: 'subtle' }, '读取审计轨迹中…')
+              : auditHistory.length
+                ? element(
+                    'div',
+                    { class: 'aifde-audit-list' },
+                    element('div', { class: 'aifde-audit-heading' }, `审计历史 (${auditHistory.length})`),
+                    ...auditHistory.slice(-5).map((entry) =>
+                      element(
+                        'div',
+                        { class: 'aifde-audit-row' },
+                        element('span', { class: 'code' }, String(entry?.action ?? '')),
+                        element('span', { class: 'subtle' }, String(entry?.actor_type ?? entry?.actorType ?? '')),
+                      ),
+                    ),
+                  )
+                : element('span', { class: 'subtle' }, '暂无额外审计记录。'),
+          ),
+      );
+    };
+
     const listNodes = [];
     if (drawerState.proposalsLoading) {
       listNodes.push(element('div', { class: 'subtle aifde-loading' }, '正在加载 FDE 提案列表…'));
@@ -4594,434 +5751,11 @@ export function createAiFdeDrawer(ctx) {
       listNodes.push(empty('当前筛选条件下暂无 FDE 提案，可点击上方「新建只读提案」起草。'));
     } else {
       for (const p of drawerState.proposals) {
-        const pid = p.id ?? p.proposal_id;
-        const localReceipt = drawerState.appliedReceiptsByProposal.get(pid) ?? null;
-        const upstreamReceipt = p.apply_receipt && typeof p.apply_receipt === 'object' ? p.apply_receipt : null;
-        const appliedReceipt =
-          upstreamReceipt?.outcome === 'applied'
-            ? upstreamReceipt
-            : localReceipt?.outcome === 'applied'
-              ? localReceipt.receipt ?? localReceipt
-              : null;
-        const isAlreadyApplied = Boolean(appliedReceipt) || p.status === 'applied' || p.status === 'completed';
-        const effectiveStatus = isAlreadyApplied && p.status === 'approved' ? 'applied' : p.status;
-        const st = formatProposalStatus(effectiveStatus);
-        const targets = extractMatchedTargets(p);
-        const blockers = Array.isArray(p.blocking_reasons) ? p.blocking_reasons : [];
-        const canApprove = p.viewer_can_approve === true;
-        const blockReason = p.viewer_approval_block_reason;
-        const reviewerVal = drawerState.reviewerTokenByProposal.get(pid) ?? '';
-        const commentVal = drawerState.reviewCommentByProposal.get(pid) ?? '';
-        const isSelected = drawerState.selectedProposalId === pid;
-        const detail = isSelected ? drawerState.selectedProposalDetail : null;
-        const modeMeta = p.mode ? MODE_BY_ID.get(p.mode) : null;
-        const modeLabel = modeMeta?.label ?? (p.mode || null);
-        const artifactKind = p.artifact?.kind ?? null;
-        const artifactKindMeta = formatArtifactKind(artifactKind);
-        const isApplyable = Boolean(artifactKindMeta?.applyable);
-        const fullDigest =
-          (typeof p.artifact_digest === 'string' && p.artifact_digest.trim()) ||
-          drawerState.artifactDigestByProposal.get(pid) ||
-          null;
-        const baseReleaseDigest =
-          p.artifact?.base_release_digest ??
-          p.artifact?.base_release ??
-          p.base_release_digest ??
-          p.ontology_release ??
-          null;
-        const structuredDiff = buildStructuredProposalDiff(p);
-        const receiptSummary = formatVerificationReceiptSummary(p);
-        const defaultExpanded = isSelected || p.status === 'approved' || isAlreadyApplied || drawerState.proposals.length <= 2;
-        const isDiffCollapsed = drawerState.diffCollapsedByProposal.has(pid)
-          ? drawerState.diffCollapsedByProposal.get(pid)
-          : !defaultExpanded;
-        const applyError = drawerState.applyErrorByProposal.get(pid) ?? null;
-        const isConfirmingApply = drawerState.applyConfirmProposalId === pid;
-        const isApplyBusy = drawerState.actionBusyId === `${pid}:apply`;
-
-        const copyDigest = async () => {
-          if (!fullDigest) return;
-          try {
-            if (navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(fullDigest);
-            }
-            notice(`已复制 SHA-256 摘要：${formatShortDigest(fullDigest)}`);
-          } catch {
-            notice(`SHA-256 摘要：${fullDigest}`);
-          }
-        };
-
-        const reviewerInput = element('input', {
-          type: 'password',
-          class: 'aifde-reviewer-input',
-          placeholder: '独立审阅人 Bearer Token（X-Reviewer-Authorization，四眼审批必填）',
-          value: reviewerVal,
-          autocomplete: 'off',
-        });
-        reviewerInput.addEventListener('input', () => {
-          drawerState.reviewerTokenByProposal.set(pid, reviewerInput.value);
-        });
-
-        const commentInput = element('input', {
-          type: 'text',
-          class: 'aifde-comment-input',
-          placeholder: '审批备注 / 驳回原因…',
-          value: commentVal,
-        });
-        commentInput.addEventListener('input', () => {
-          drawerState.reviewCommentByProposal.set(pid, commentInput.value);
-        });
-
-        const approveBtn = button(
-          '批准',
-          () => submitProposalAction(pid, 'approve'),
-          'primary aifde-btn-sm',
-        );
-        const syncApproveDisabled = () => {
-          const hasExplicitReviewer = Boolean((drawerState.reviewerTokenByProposal.get(pid) ?? '').trim());
-          approveBtn.disabled =
-            drawerState.actionBusyId !== null ||
-            p.status !== 'awaiting_human_approval' ||
-            (p.viewer_can_approve === false && !hasExplicitReviewer);
-        };
-        reviewerInput.addEventListener('input', syncApproveDisabled);
-        syncApproveDisabled();
-
-        // Build structured diff collapsible panel using pure DOM nodes only
-        let structuredDiffPanel = null;
-        if (structuredDiff && (structuredDiff.sections.length > 0 || structuredDiff.summary)) {
-          const diffBody = !isDiffCollapsed
-            ? element(
-                'div',
-                { class: 'aifde-p1-diff-body', 'data-testid': `aifde-diff-body-${pid}` },
-                ...structuredDiff.sections.map((sec) =>
-                  element(
-                    'div',
-                    { class: 'aifde-p1-diff-section' },
-                    element('div', { class: 'aifde-p1-diff-sec-title' }, sec.title),
-                    ...sec.rows.map((row) => {
-                      const opLabel = row.op === 'add' ? '+ 新增' : row.op === 'remove' ? '- 删除' : '~ 修改';
-                      return element(
-                        'div',
-                        { class: `aifde-p1-diff-row ${row.op}` },
-                        element('span', { class: `aifde-p1-diff-op ${row.op}` }, opLabel),
-                        row.tag && element('span', { class: 'aifde-p1-diff-tag' }, row.tag),
-                        element('code', { class: 'aifde-p1-diff-name' }, row.name),
-                        row.detail && element('span', { class: 'aifde-p1-diff-detail' }, row.detail),
-                      );
-                    }),
-                  ),
-                ),
-              )
-            : null;
-
-          structuredDiffPanel = element(
-            'div',
-            { class: 'aifde-p1-diff-panel', 'data-testid': `aifde-diff-panel-${pid}` },
-            element(
-              'button',
-              {
-                type: 'button',
-                class: 'aifde-p1-diff-toggle',
-                'aria-expanded': String(!isDiffCollapsed),
-                onclick: () => {
-                  drawerState.diffCollapsedByProposal.set(pid, !isDiffCollapsed);
-                  renderBody();
-                },
-              },
-              element('span', { class: 'aifde-p1-diff-toggle-title' }, `${isDiffCollapsed ? '▸' : '▾'} 结构化变更 Diff`),
-              element(
-                'span',
-                { class: 'aifde-p1-diff-counts' },
-                element('span', { class: 'aifde-p1-count add' }, `+${structuredDiff.counts.add}`),
-                element('span', { class: 'aifde-p1-count modify' }, `~${structuredDiff.counts.modify}`),
-                element('span', { class: 'aifde-p1-count remove' }, `-${structuredDiff.counts.remove}`),
-              ),
-            ),
-            diffBody,
-          );
+        try {
+          listNodes.push(buildSingleProposalCard(p));
+        } catch (cardErr) {
+          listNodes.push(renderDegradedProposalCard(p, cardErr));
         }
-
-        // Build Governed Apply confirmation box & immutable receipt box
-        let applySection = null;
-        if (isAlreadyApplied && appliedReceipt) {
-          const resObj = appliedReceipt.result ?? localReceipt?.result ?? {};
-          const pipelineId = resObj.pipeline_id ?? resObj.pipelineId;
-          const releaseDigest = resObj.release_digest ?? resObj.releaseDigest;
-          const installationId = resObj.installation_id ?? resObj.installationId;
-          const resultLine =
-            artifactKind === 'pipeline_draft' || pipelineId
-              ? `已注册管道 ${resObj.name ?? p.artifact?.spec?.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.spec?.version ?? p.artifact?.version ?? ''} · Pipeline ID: ${formatShortDigest(pipelineId)}`
-              : artifactKind === 'wasm_function'
-                ? `已注册函数组件 ${resObj.name ?? p.artifact?.name ?? ''}@${resObj.version ?? p.artifact?.version ?? '1.0.0'} · 产品 ${resObj.product ?? '—'} · 单测 ${resObj.tests_passed ?? '—'}/${resObj.tests_total ?? '—'}`
-                : artifactKind === 'workshop_view' || installationId
-                  ? `已安装 Workshop 视图「${resObj.title ?? p.artifact?.view_spec?.title ?? resObj.solution_id ?? ''}」· Installation ID: ${formatShortDigest(installationId)}`
-                  : `已合并本体分支 · 新发布摘要: ${formatShortDigest(releaseDigest)}`;
-          applySection = element(
-            'div',
-            { class: 'aifde-apply-receipt', 'data-testid': `aifde-apply-receipt-${pid}` },
-            element(
-              'div',
-              { class: 'aifde-apply-receipt-head' },
-              element('span', { class: 'aifde-badge success' }, '已受控落地'),
-              appliedReceipt.applied_at &&
-                element('span', { class: 'subtle aifde-apply-ts' }, String(appliedReceipt.applied_at).replace('T', ' ').slice(0, 19)),
-            ),
-            element('div', { class: 'aifde-apply-receipt-line' }, resultLine),
-            element(
-              'div',
-              { class: 'aifde-apply-receipt-audit subtle' },
-              `SHA-256 ${formatShortDigest(appliedReceipt.artifact_digest ?? fullDigest)} · 审阅人: ${appliedReceipt.approved_by ?? p.approved_by ?? '—'} · 执行人: ${appliedReceipt.applied_by ?? '—'}`,
-            ),
-            element(
-              'div',
-              { class: 'aifde-apply-receipt-actions' },
-              artifactKind === 'pipeline_draft' &&
-                button('前往数据管道查看', () => navigate('pipelines'), 'aifde-btn-sm'),
-              artifactKind === 'ontology_branch' &&
-                button('查看最新本体模型', () => navigate('model'), 'aifde-btn-sm'),
-              artifactKind === 'wasm_function' &&
-                button('前往函数调用查看', () => navigate('functionInvocations'), 'aifde-btn-sm'),
-              artifactKind === 'workshop_view' &&
-                button(
-                  '前往业务应用查看',
-                  async () => {
-                    if (state.pendingWorkshopPreview) state.pendingWorkshopPreview = null;
-                    await navigate('solutionViews');
-                  },
-                  'aifde-btn-sm',
-                ),
-            ),
-          );
-        } else if (isApplyable) {
-          const targetOpLabel =
-            artifactKind === 'pipeline_draft'
-              ? `register_pipeline (${p.artifact?.spec?.name ?? p.artifact?.name ?? 'pipeline'}@${p.artifact?.spec?.version ?? p.artifact?.version ?? '1.0.0'} → ${p.artifact?.spec?.targetDatasource ?? p.artifact?.target_datasource ?? '—'})`
-              : artifactKind === 'wasm_function'
-                ? `register_function_component (${p.artifact?.name ?? p.artifact?.spec?.name ?? 'function'}@${p.artifact?.version ?? '1.0.0'} · 沙箱复检)`
-                : artifactKind === 'workshop_view'
-                  ? `save_workshop_view (${p.artifact?.view_spec?.title ?? p.artifact?.viewSpec?.title ?? 'Workshop 视图'} → ${p.artifact?.view_spec?.objectType ?? p.artifact?.viewSpec?.objectType ?? '—'})`
-                  : `merge_branch (分支 ${p.artifact?.branch_name ?? p.artifact?.branch_id ?? '—'})`;
-
-          const applyBtn = button(
-            isApplyBusy ? '正在校验并受控落地…' : p.status === 'approved' ? '执行受控落地 (防篡改校验)' : '执行受控落地',
-            () => {
-              drawerState.applyConfirmProposalId = isConfirmingApply ? null : pid;
-              drawerState.applyErrorByProposal.delete(pid);
-              renderBody();
-            },
-            p.status === 'approved' ? 'aifde-apply-trigger-btn aifde-btn-sm' : 'aifde-apply-trigger-btn disabled aifde-btn-sm',
-          );
-          applyBtn.dataset.testid = `aifde-apply-btn-${pid}`;
-          applyBtn.disabled = p.status !== 'approved' || drawerState.actionBusyId !== null;
-
-          let confirmPanel = null;
-          if (p.status === 'approved' && isConfirmingApply) {
-            const noteInput = element('input', {
-              type: 'text',
-              class: 'aifde-comment-input',
-              placeholder: '可选：执行受控落地备注（将写入不可变审计回执）…',
-              value: drawerState.applyNoteByProposal.get(pid) ?? '',
-            });
-            noteInput.addEventListener('input', () => {
-              drawerState.applyNoteByProposal.set(pid, noteInput.value);
-            });
-            const confirmExecBtn = button(
-              isApplyBusy ? '执行中…' : '确认执行受控落地',
-              () => executeGovernedApply(p),
-              'primary aifde-btn-sm',
-            );
-            confirmExecBtn.dataset.testid = `aifde-apply-confirm-btn-${pid}`;
-            confirmExecBtn.disabled = drawerState.actionBusyId !== null;
-
-            confirmPanel = element(
-              'div',
-              { class: 'aifde-apply-confirm-panel', 'data-testid': `aifde-apply-confirm-${pid}` },
-              element('div', { class: 'aifde-apply-confirm-title' }, '防篡改受控落地确认 (Anti-TOCTOU)'),
-              element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, '目标操作：'), element('code', {}, targetOpLabel)),
-              element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, 'SHA-256：'), element('code', { class: 'aifde-apply-digest-full' }, fullDigest ?? '计算中…')),
-              baseReleaseDigest &&
-                element('div', { class: 'aifde-apply-confirm-row' }, element('span', { class: 'subtle' }, '基线版本：'), element('code', {}, formatShortDigest(baseReleaseDigest))),
-              element(
-                'div',
-                { class: 'aifde-apply-confirm-row' },
-                element('span', { class: 'subtle' }, '四眼校验：'),
-                element('span', {}, `发起人 ${p.created_by ?? '—'} ≠ 审阅人 ${p.approved_by ?? '—'}`),
-              ),
-              noteInput,
-              element(
-                'div',
-                { class: 'aifde-review-actions' },
-                confirmExecBtn,
-                button(
-                  '取消',
-                  () => {
-                    drawerState.applyConfirmProposalId = null;
-                    renderBody();
-                  },
-                  'aifde-btn-sm',
-                ),
-              ),
-            );
-          }
-
-          applySection = element(
-            'div',
-            { class: 'aifde-apply-box' },
-            element(
-              'div',
-              { class: 'aifde-apply-bar' },
-              applyBtn,
-              p.status !== 'approved' &&
-                element('span', { class: 'aifde-apply-hint subtle' }, '需独立审阅人四眼批准后方可受控落地'),
-            ),
-            confirmPanel,
-            applyError &&
-              element(
-                'div',
-                { class: 'aifde-apply-error', 'data-testid': `aifde-apply-error-${pid}` },
-                element('span', { class: 'aifde-badge danger' }, applyError.code || 'apply_blocked'),
-                element('span', {}, applyError.error),
-              ),
-          );
-        }
-
-        listNodes.push(
-          element(
-            'article',
-            { class: `aifde-proposal-card ${isSelected ? 'selected' : ''} ${isAlreadyApplied ? 'aifde-p1-applied-card' : ''}`, 'data-proposal-id': pid },
-            element(
-              'div',
-              { class: 'aifde-proposal-head' },
-              element('strong', { class: 'aifde-proposal-title' }, p.title || pid),
-              element('span', { class: `aifde-badge ${st.tone}` }, st.label),
-            ),
-            (modeLabel || artifactKindMeta || fullDigest) &&
-              element(
-                'div',
-                { class: 'aifde-p1-badges-row' },
-                modeLabel && element('span', { class: 'aifde-badge info' }, modeLabel),
-                artifactKindMeta && element('span', { class: `aifde-p1-kind-pill ${artifactKindMeta.tone}` }, artifactKindMeta.label),
-                fullDigest &&
-                  element(
-                    'button',
-                    {
-                      type: 'button',
-                      class: 'aifde-p1-digest-pill',
-                      title: `点击复制完整 SHA-256 摘要：${fullDigest}`,
-                      'data-testid': `aifde-digest-pill-${pid}`,
-                      onclick: copyDigest,
-                    },
-                    `SHA-256 · ${formatShortDigest(fullDigest)}`,
-                  ),
-              ),
-            receiptSummary &&
-              element(
-                'div',
-                { class: `aifde-p1-receipt-strip ${receiptSummary.tone}`, 'data-testid': `aifde-receipt-strip-${pid}` },
-                element(
-                  'div',
-                  { class: 'aifde-p1-receipt-headline' },
-                  element('span', { class: `aifde-p1-dot ${receiptSummary.tone}` }),
-                  element('strong', {}, receiptSummary.headline),
-                ),
-                receiptSummary.pills.length > 0 &&
-                  element(
-                    'div',
-                    { class: 'aifde-p1-receipt-pills' },
-                    ...receiptSummary.pills.map((pill) =>
-                      element('span', { class: `aifde-metric-pill ${pill.tone}` }, pill.text),
-                    ),
-                  ),
-              ),
-            element(
-              'div',
-              { class: 'aifde-proposal-meta subtle' },
-              `发起人: ${p.created_by ?? '—'}`,
-              p.approved_by ? ` · 审阅人: ${p.approved_by}` : '',
-              !p.approved_by && p.viewer_subject_id ? ` · 当前视角: ${p.viewer_subject_id}` : '',
-              blockers.length ? ` · 阻塞项 ${blockers.length}` : '',
-            ),
-            p.approved_by &&
-              element(
-                'div',
-                { class: 'aifde-p1-four-eyes-verified', 'data-testid': `aifde-four-eyes-badge-${pid}` },
-                element('span', { class: 'aifde-badge success' }, '四眼已批'),
-                element('span', { class: 'subtle' }, `独立审阅人 ${p.approved_by} 已完成批准`),
-              ),
-            p.goal && element('div', { class: 'aifde-proposal-goal' }, p.goal),
-            structuredDiffPanel,
-            targets.length > 0 &&
-              element(
-                'div',
-                { class: 'aifde-target-chips' },
-                targets.slice(0, 6).map((t) =>
-                  element(
-                    'span',
-                    { class: 'aifde-target-chip' },
-                    typeof t === 'string' ? t : `${t.target_kind ?? t.kind ?? 'target'}:${t.target_name ?? t.name ?? t.target_id ?? ''}`,
-                  ),
-                ),
-              ),
-            !structuredDiffPanel &&
-              element('div', { class: 'aifde-proposal-changes subtle' }, `变更摘要：${summarizeGeneratedChanges(p.generated_changes)}`),
-            p.status === 'awaiting_human_approval' &&
-              element(
-                'div',
-                { class: `aifde-four-eyes ${canApprove ? 'allowed' : 'blocked'}` },
-                element('strong', {}, canApprove ? '四眼校验通过：当前身份可审阅' : '四眼审批保护：禁止发起人自审'),
-                blockReason && element('span', {}, blockReason),
-              ),
-            applySection,
-            (p.status === 'awaiting_human_approval' || (p.status === 'approved' && !isAlreadyApplied)) &&
-              element(
-                'div',
-                { class: 'aifde-review-controls' },
-                p.status === 'awaiting_human_approval' && reviewerInput,
-                commentInput,
-                element(
-                  'div',
-                  { class: 'aifde-review-actions' },
-                  p.status === 'awaiting_human_approval' && approveBtn,
-                  p.status === 'awaiting_human_approval' &&
-                    button('驳回', () => submitProposalAction(pid, 'reject'), 'danger aifde-btn-sm'),
-                  p.status === 'approved' &&
-                    !isApplyable &&
-                    button('继续执行', () => submitProposalAction(pid, 'continue'), 'primary aifde-btn-sm'),
-                  button('取消提案', () => submitProposalAction(pid, 'cancel'), 'aifde-btn-sm'),
-                  button('审计详情', () => inspectProposalDetail(pid), 'ghost aifde-btn-sm'),
-                ),
-              ),
-            (p.status !== 'awaiting_human_approval' && (p.status !== 'approved' || isAlreadyApplied)) &&
-              element(
-                'div',
-                { class: 'aifde-review-actions' },
-                button('查看审计详情', () => inspectProposalDetail(pid), 'ghost aifde-btn-sm'),
-              ),
-            isSelected &&
-              element(
-                'div',
-                { class: 'aifde-proposal-detail' },
-                drawerState.detailLoading
-                  ? element('span', { class: 'subtle' }, '读取审计轨迹中…')
-                  : detail?.audit_history?.length
-                    ? element(
-                        'div',
-                        { class: 'aifde-audit-list' },
-                        element('div', { class: 'aifde-audit-heading' }, `审计历史 (${detail.audit_history.length})`),
-                        ...detail.audit_history.slice(-5).map((entry) =>
-                          element(
-                            'div',
-                            { class: 'aifde-audit-row' },
-                            element('span', { class: 'code' }, entry.action),
-                            element('span', { class: 'subtle' }, entry.actor_type ?? ''),
-                          ),
-                        ),
-                      )
-                    : element('span', { class: 'subtle' }, '暂无额外审计记录。'),
-              ),
-          ),
-        );
       }
     }
 
@@ -5031,7 +5765,22 @@ export function createAiFdeDrawer(ctx) {
   const renderActionsTab = () => {
     const live = getLiveContext();
     const modeSpecific = [];
-    if (drawerState.activeMode === 'data_integration') {
+    if (drawerState.activeMode === 'ontology_assistant') {
+      modeSpecific.push({
+        title: live.selectedObject
+          ? `解读「${live.selectedObject.title || live.selectedObject.ref.id}」并建议受控操作`
+          : `查询「${live.objectType ?? live.ontology ?? '当前本体'}」并列出可用操作`,
+        desc: '结合当前选中对象的完整属性与匹配 ActionTypes，在确认前辅助查询与整理业务操作。',
+        badge: '本体业务助手',
+        run: async () => {
+          setTab('chat');
+          const prompt = live.selectedObject
+            ? `请结合当前选中的对象「${live.selectedObject.title || live.selectedObject.ref.id}」(${live.selectedObject.ref.type}/${live.selectedObject.ref.id}) 的完整属性，帮我总结信息并列出可执行的受控操作。`
+            : `请帮我查询当前「${live.objectType ?? live.ontology ?? '本体'}」的核心记录并列出可执行业务操作。`;
+          await sendChatMessage(prompt);
+        },
+      });
+    } else if (drawerState.activeMode === 'data_integration') {
       modeSpecific.push({
         title: 'AI FDE 生成管道并干跑自修',
         desc: '围绕暂存 CSV/JSON 生成 Pipeline Builder DAG，自动执行 preview_pipeline 自修（最多 3 轮）并可一键载入画布。',
@@ -5052,6 +5801,34 @@ export function createAiFdeDrawer(ctx) {
             await runOntologyBranchAutonomousLoop();
           } else {
             bodyEl?.querySelector('[data-testid="aifde-oe-instruction"]')?.focus();
+          }
+        },
+      });
+    } else if (drawerState.activeMode === 'functions_editing') {
+      modeSpecific.push({
+        title: '在隔离沙箱起草并单测函数',
+        desc: '围绕当前本体 Schema 起草行变换或查询函数并在 250ms 零副作用 VM 沙箱自动自测。',
+        badge: '函数编写',
+        run: async () => {
+          setTab('chat');
+          if (drawerState.fnInstruction.trim()) {
+            await runFunctionsEditingAutonomousLoop();
+          } else {
+            bodyEl?.querySelector('[data-testid="aifde-fn-instruction"]')?.focus();
+          }
+        },
+      });
+    } else if (drawerState.activeMode === 'workshop_builder') {
+      modeSpecific.push({
+        title: '生成并只读预览 Workshop 业务视图',
+        desc: '声明式生成 KPI、列表、筛选器与绑定操作，通过本体 Schema 校验后一键只读预览。',
+        badge: '应用构建',
+        run: async () => {
+          setTab('chat');
+          if (drawerState.wsInstruction.trim()) {
+            await runWorkshopBuilderAutonomousLoop();
+          } else {
+            bodyEl?.querySelector('[data-testid="aifde-ws-instruction"]')?.focus();
           }
         },
       });
@@ -5136,7 +5913,7 @@ export function createAiFdeDrawer(ctx) {
           {
             type: 'button',
             class: 'aifde-action-card',
-            onclick: () => Promise.resolve(card.run()).catch((err) => notice(err.message, true)),
+            onclick: () => Promise.resolve(card.run()).catch((err) => notice(err?.message || String(err || '执行快速动作失败'), true)),
           },
           element(
             'div',
@@ -5157,12 +5934,23 @@ export function createAiFdeDrawer(ctx) {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     }
-    if (drawerState.tab === 'chat') {
-      bodyEl.replaceChildren(renderChatTab());
-    } else if (drawerState.tab === 'proposals') {
-      bodyEl.replaceChildren(renderProposalsTab());
-    } else {
-      bodyEl.replaceChildren(renderActionsTab());
+    try {
+      if (drawerState.tab === 'chat') {
+        bodyEl.replaceChildren(renderChatTab());
+      } else if (drawerState.tab === 'proposals') {
+        bodyEl.replaceChildren(renderProposalsTab());
+      } else {
+        bodyEl.replaceChildren(renderActionsTab());
+      }
+    } catch (renderErr) {
+      bodyEl.replaceChildren(
+        element(
+          'div',
+          { class: 'aifde-empty-box' },
+          element('strong', {}, '面板渲染遇到异常，已自动隔离'),
+          element('p', { class: 'subtle' }, String(renderErr?.message ?? renderErr ?? '未知渲染错误')),
+        ),
+      );
     }
     renderComposerState();
   };
@@ -5175,9 +5963,26 @@ export function createAiFdeDrawer(ctx) {
     }
   };
 
+  const applySmartDefaultMode = (page) => {
+    const suggested = resolveDefaultModeForPage(page);
+    if (!MODE_BY_ID.has(suggested)) return;
+    drawerState.activeMode = suggested;
+    const slot = getSessionSlot(suggested);
+    drawerState.sessionId = slot.sessionId;
+    drawerState.lastEventSeq = slot.lastEventSeq;
+  };
+
   const setOpen = (nextOpen) => {
     if (!state.token && nextOpen) return;
+    const wasOpen = drawerState.open;
     drawerState.open = Boolean(nextOpen);
+    if (drawerState.open && !wasOpen) {
+      drawerState.modePinnedInCurrentOpen = false;
+      drawerState.lastObservedPage = state?.page ?? 'objects';
+      applySmartDefaultMode(state?.page);
+    } else if (!drawerState.open) {
+      drawerState.modePinnedInCurrentOpen = false;
+    }
     syncOpenClass();
     if (drawerState.open) {
       renderModeBar();
@@ -5325,7 +6130,7 @@ export function createAiFdeDrawer(ctx) {
             class: `aifde-mode-tab${drawerState.activeMode === m.id ? ' active' : ''}`,
             'data-aifde-mode': m.id,
             'aria-selected': String(drawerState.activeMode === m.id),
-            onclick: () => setActiveMode(m.id),
+            onclick: () => setActiveMode(m.id, { userPinned: true }),
           },
           m.label,
         );
@@ -5579,8 +6384,32 @@ export function createAiFdeDrawer(ctx) {
     notifyContextChange: () => {
       syncOpenClass();
       if (drawerState.open) {
+        const currentPage = state?.page ?? 'objects';
+        const anyLoopRunning =
+          drawerState.diLoop.running ||
+          drawerState.oeLoop.running ||
+          drawerState.fnLoop.running ||
+          drawerState.wsLoop.running;
+        if (
+          currentPage !== drawerState.lastObservedPage &&
+          !drawerState.modePinnedInCurrentOpen &&
+          !drawerState.sending &&
+          !anyLoopRunning
+        ) {
+          drawerState.lastObservedPage = currentPage;
+          applySmartDefaultMode(currentPage);
+          renderModeBar();
+          renderBody();
+        } else {
+          drawerState.lastObservedPage = currentPage;
+          if (
+            drawerState.tab === 'actions' ||
+            (drawerState.tab === 'chat' && drawerState.activeMode === 'ontology_assistant')
+          ) {
+            renderBody();
+          }
+        }
         renderContextBar();
-        if (drawerState.tab === 'actions') renderBody();
       }
     },
     onConnected: () => {

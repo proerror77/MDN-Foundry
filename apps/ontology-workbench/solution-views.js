@@ -16,9 +16,21 @@ export function schemaHasProperty(schema, name) {
   return Array.isArray(variants) && variants.some((choice) => schemaHasProperty(choice, name));
 }
 
+function resolveActionObjectInputs(action) {
+  if (!action || typeof action !== 'object') return [];
+  if (Array.isArray(action.objectInputs)) return action.objectInputs;
+  if (Array.isArray(action.object_inputs)) return action.object_inputs;
+  return [];
+}
+
+function resolveViewObjectType(view) {
+  if (!view || typeof view !== 'object') return '';
+  return view.objectType ?? view.object_type ?? '';
+}
+
 export function buildActionInitial(action, object) {
-  if (!object || !action) return {};
-  const objectInputs = Array.isArray(action.objectInputs) ? action.objectInputs : [];
+  if (!object?.ref || !action || typeof action !== 'object') return {};
+  const objectInputs = resolveActionObjectInputs(action);
   const initial = Object.fromEntries(objectInputs.map((name) => [name, object.ref]));
   if (
     objectInputs.length > 0 &&
@@ -32,13 +44,14 @@ export function buildActionInitial(action, object) {
 }
 
 export function classifySolutionViews(views = []) {
+  const safeViews = Array.isArray(views) ? views.filter((v) => v && typeof v === 'object') : [];
   const metrics = [];
   const worklists = [];
   const standaloneActions = [];
   const details = [];
   const objectActions = [];
 
-  for (const view of views) {
+  for (const view of safeViews) {
     if (view.kind === 'metric') {
       metrics.push(view);
     } else if (view.kind === 'list' || view.kind === 'approval_queue') {
@@ -46,7 +59,7 @@ export function classifySolutionViews(views = []) {
     } else if (view.kind === 'detail') {
       details.push(view);
     } else if (view.kind === 'action_form') {
-      const inputs = Array.isArray(view.action?.objectInputs) ? view.action.objectInputs : [];
+      const inputs = resolveActionObjectInputs(view.action);
       if (inputs.length === 0) standaloneActions.push(view);
       else objectActions.push(view);
     } else {
@@ -61,7 +74,7 @@ export function classifySolutionViews(views = []) {
     standaloneActions,
     details,
     objectActions,
-    primaryTabs: primaryTabs.length ? primaryTabs : [...views],
+    primaryTabs: primaryTabs.length ? primaryTabs : [...safeViews],
   };
 }
 
@@ -79,7 +92,8 @@ function whereMatches(a = {}, b = {}) {
 
 export function findTargetViewForMetric(metricView, views = []) {
   const { worklists } = classifySolutionViews(views);
-  const sameType = worklists.filter((v) => v.objectType === metricView.objectType);
+  const metricOt = resolveViewObjectType(metricView);
+  const sameType = worklists.filter((v) => resolveViewObjectType(v) === metricOt);
   if (!sameType.length) return null;
   const exactWhere = sameType.find((v) => whereMatches(v.where, metricView.where));
   return exactWhere ?? sameType[0];
@@ -107,25 +121,34 @@ function summarizeSolution(views = []) {
 
 export function buildPreviewInstallation(previewSpec) {
   if (!previewSpec || typeof previewSpec !== 'object') return null;
-  const previewActions = previewSpec.previewActions ?? {};
-  const views = (Array.isArray(previewSpec.views) ? previewSpec.views : []).map((v) => ({
-    id: v.id,
-    title: v.title,
-    kind: v.kind,
-    objectType: v.objectType,
-    columns: Array.isArray(v.columns) ? v.columns : Array.isArray(previewSpec.columns) ? previewSpec.columns : [],
-    where: v.where ?? {},
-    action:
-      v.action && previewActions[v.action]
-        ? {
-            name: previewActions[v.action].name,
-            parameters: previewActions[v.action].parameters ?? { type: 'object', properties: {} },
-            objectInputs: Array.isArray(previewActions[v.action].objectInputs) ? previewActions[v.action].objectInputs : [],
-          }
-        : v.action
-          ? { name: v.action, parameters: { type: 'object', properties: {} }, objectInputs: [] }
-          : undefined,
-  }));
+  const previewActions = previewSpec.previewActions ?? previewSpec.preview_actions ?? {};
+  const views = (Array.isArray(previewSpec.views) ? previewSpec.views : [])
+    .filter((v) => v && typeof v === 'object')
+    .map((v) => {
+      const actionKey = typeof v.action === 'string' ? v.action : v.action?.name;
+      const previewAct = actionKey ? previewActions[actionKey] : null;
+      return {
+        id: v.id,
+        title: v.title,
+        kind: v.kind,
+        objectType: v.objectType ?? v.object_type ?? previewSpec.objectType ?? previewSpec.object_type ?? '',
+        columns: Array.isArray(v.columns) ? v.columns : Array.isArray(previewSpec.columns) ? previewSpec.columns : [],
+        where: v.where ?? {},
+        action: previewAct
+          ? {
+              name: previewAct.name ?? actionKey,
+              parameters: previewAct.parameters ?? { type: 'object', properties: {} },
+              objectInputs: resolveActionObjectInputs(previewAct),
+            }
+          : actionKey
+            ? {
+                name: actionKey,
+                parameters: v.action?.parameters ?? { type: 'object', properties: {} },
+                objectInputs: resolveActionObjectInputs(v.action),
+              }
+            : undefined,
+      };
+    });
   return {
     id: `aifde-preview:${previewSpec.id || 'draft'}`,
     solution: previewSpec.id || 'workshop-preview',
@@ -154,9 +177,10 @@ export async function renderSolutionViews(container, ctx) {
     installationId,
     previewSpec,
     onExitPreview,
+    onSelectObject,
   } = ctx;
 
-  const items = previewSpec ? [] : (await service('installed_solution_views')).items;
+  const items = previewSpec ? [] : ((await service('installed_solution_views'))?.items ?? []);
 
   const home = () => {
     container.replaceChildren(
@@ -166,7 +190,8 @@ export async function renderSolutionViews(container, ctx) {
             'div',
             { class: 'app-grid' },
             items.map((item) => {
-              const stats = summarizeSolution(item.views);
+              const itemViews = Array.isArray(item?.views) ? item.views : [];
+              const stats = summarizeSolution(itemViews);
               const previewTitles = stats.worklists.slice(0, 3).map((v) => v.title);
               return element(
                 'article',
@@ -190,7 +215,7 @@ export async function renderSolutionViews(container, ctx) {
                 element(
                   'div',
                   { class: 'app-card-footer' },
-                  element('span', { class: 'subtle' }, `共 ${item.views.length} 个已授权视图`),
+                  element('span', { class: 'subtle' }, `共 ${itemViews.length} 个已授权视图`),
                   button('打开应用', () => open(item), 'primary'),
                 ),
               );
@@ -331,15 +356,31 @@ export async function renderSolutionViews(container, ctx) {
     }
 
     const matches = (object, view) =>
-      object.ref.type === view.objectType &&
-      Object.entries(view.where ?? {}).every(
-        ([name, value]) => Object.hasOwn(object.properties, name) && object.properties[name] === value,
+      object?.ref?.type === resolveViewObjectType(view) &&
+      Object.entries(view?.where ?? {}).every(
+        ([name, value]) => Boolean(object.properties) && Object.hasOwn(object.properties, name) && object.properties[name] === value,
       );
 
     function actionForm(view, object, target, refresh) {
-      const action = view.action;
+      const rawAction = view?.action;
+      const action =
+        typeof rawAction === 'string' && rawAction.trim()
+          ? { name: rawAction.trim(), parameters: { type: 'object', properties: {} }, objectInputs: [] }
+          : rawAction && typeof rawAction === 'object'
+            ? rawAction
+            : null;
+      if (!action || !action.name) {
+        target.replaceChildren(surface(empty('该视图未配置可执行的操作定义。')));
+        return;
+      }
       const initial = buildActionInitial(action, object);
-      const form = jsonSchemaForm(action.parameters, initial);
+      let form;
+      try {
+        form = jsonSchemaForm(action.parameters ?? { type: 'object', properties: {} }, initial);
+      } catch (err) {
+        target.replaceChildren(surface(empty(`操作表单初始化失败：${err?.message || '参数 Schema 无效'}`)));
+        return;
+      }
       let requestId = crypto.randomUUID();
       let previousInput;
       const submit = button(
@@ -351,7 +392,7 @@ export async function renderSolutionViews(container, ctx) {
           }
           if (!target.isConnected) return;
           const input = form.read();
-          const fingerprint = JSON.stringify(input);
+          const fingerprint = JSON.stringify(input) ?? '{}';
           if (previousInput !== undefined && previousInput !== fingerprint) requestId = crypto.randomUUID();
           previousInput = fingerprint;
           const result = await request('/ontology/actions', { ...scope, action: action.name, input, requestId });
@@ -415,7 +456,7 @@ export async function renderSolutionViews(container, ctx) {
       });
       const freshness = element('span', { role: 'status', 'aria-live': 'polite', class: 'freshness-meta' });
       const refreshBtn = button('刷新数据', () => updateFreshness(true));
-      const isSplitView = view.kind !== 'metric' && !(view.kind === 'action_form' && !view.action?.objectInputs?.length);
+      const isSplitView = view.kind !== 'metric' && !(view.kind === 'action_form' && resolveActionObjectInputs(view.action).length === 0);
 
       const viewBar = element(
         'div',
@@ -457,8 +498,9 @@ export async function renderSolutionViews(container, ctx) {
       let rowElements = new Map();
       let activeVirtualTable = null;
 
-      const relatedActionsCount = installation.views.filter(
-        (other) => other.action && other.objectType === view.objectType,
+      const installViews = Array.isArray(installation.views) ? installation.views : [];
+      const relatedActionsCount = installViews.filter(
+        (other) => other?.action && resolveViewObjectType(other) === resolveViewObjectType(view),
       ).length;
 
       function renderInspectorPrompt() {
@@ -507,15 +549,16 @@ export async function renderSolutionViews(container, ctx) {
           await refresh();
           return;
         }
-        const related = installation.views.find((other) => other.kind === 'detail' && matches(object, other));
+        onSelectObject?.(object);
+        const related = installViews.find((other) => other?.kind === 'detail' && matches(object, other));
         const display = view.kind === 'list' || view.kind === 'approval_queue' ? (related ?? view) : view;
         const propColumns =
           Array.isArray(display.columns) && display.columns.length > 0
             ? display.columns
             : Object.keys(object.properties ?? {});
-        const commands = installation.views.filter(
+        const commands = installViews.filter(
           (other) =>
-            other.action &&
+            other?.action &&
             matches(object, other) &&
             !(other.id === view.id && ['action_form', 'approval_queue'].includes(view.kind)),
         );
@@ -567,7 +610,7 @@ export async function renderSolutionViews(container, ctx) {
                 'dl',
                 { class: 'inspector-props' },
                 propColumns.map((column) => {
-                  const raw = object.properties[column];
+                  const raw = object.properties?.[column];
                   return element(
                     'div',
                     { class: `inspector-prop${isWideValue(raw, column) ? ' wide' : ''}` },
@@ -635,11 +678,11 @@ export async function renderSolutionViews(container, ctx) {
             if (obj.properties?.[prop] !== expected) return false;
           }
           if (!needle) return true;
-          if (obj.ref.id.toLowerCase().includes(needle)) return true;
+          if (String(obj?.ref?.id ?? '').toLowerCase().includes(needle)) return true;
           const titleInfo = extractObjectTitle(obj);
           if (titleInfo && titleInfo.text.toLowerCase().includes(needle)) return true;
           return (view.columns ?? []).some((col) => {
-            const v = obj.properties[col];
+            const v = obj?.properties?.[col];
             return v != null && String(v).toLowerCase().includes(needle);
           });
         });
@@ -680,7 +723,7 @@ export async function renderSolutionViews(container, ctx) {
             renderRowCells: (object) => [
               renderObjectIdentity(element, button, object, inspect, { preferredKey: sampleTitleKey }),
               ...extraColumns.map((column) =>
-                formatCellValue(element, object.properties[column], { key: column }),
+                formatCellValue(element, object.properties?.[column], { key: column }),
               ),
             ],
             onSelect: (_idx, object) =>
@@ -724,7 +767,7 @@ export async function renderSolutionViews(container, ctx) {
               },
               element('td', {}, renderObjectIdentity(element, button, object, inspect, { preferredKey: sampleTitleKey })),
               extraColumns.map((column) =>
-                element('td', {}, formatCellValue(element, object.properties[column], { key: column })),
+                element('td', {}, formatCellValue(element, object.properties?.[column], { key: column })),
               ),
             );
             rowElements.set(key, tr);
@@ -806,7 +849,7 @@ export async function renderSolutionViews(container, ctx) {
           }
         }
 
-        if (view.kind === 'action_form' && view.action && !view.action.objectInputs.length && !actions.childElementCount) {
+        if (view.kind === 'action_form' && view.action && resolveActionObjectInputs(view.action).length === 0 && !actions.childElementCount) {
           actionForm(view, undefined, actions, refresh);
         }
       }

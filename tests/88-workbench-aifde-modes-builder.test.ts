@@ -536,6 +536,7 @@ test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/d
   assert.deepEqual(
     drawerMod.DEFAULT_AIFDE_MODES.map((m) => m.id),
     [
+      'ontology_assistant',
       'data_integration',
       'ontology_editing',
       'functions_editing',
@@ -618,7 +619,7 @@ test('Gateway /workbench/aifde/modes fallback, mode allowlist validation, and st
   assert.equal(fbModesRes.status, 200);
   const fbModes = (await fbModesRes.json()) as { modes: Array<{ id: string }>; source: string };
   assert.equal(fbModes.source, 'foundry_fallback');
-  assert.equal(fbModes.modes.length, 6);
+  assert.equal(fbModes.modes.length, 7);
 
   // Invalid mode rejected 400 on /sessions, /messages, and /proposals
   const badSess = await fetch(`${fallbackHost.origin}/workbench/aifde/sessions`, {
@@ -737,8 +738,12 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
   const drawer = page.locator('#ai-fde-drawer');
   await drawer.waitFor({ state: 'visible' });
 
-  // 2. Verify Mode Switching across all 4 Palantir modes updates scope pills & workspaces
+  // 2. Verify smart default on Objects page selects ontology_assistant, and mode switching updates scope pills & workspaces
   const scopePill = page.locator('[data-testid="aifde-mode-scope-pill"]');
+  assert.equal((await scopePill.textContent())?.trim(), '业务查改 · 受控确认');
+  await page.locator('[data-testid="aifde-oa-workspace"]').waitFor({ state: 'visible' });
+
+  await page.locator('[data-aifde-mode="data_integration"]').click();
   assert.equal((await scopePill.textContent())?.trim(), '隔离草稿 · 仅干跑');
 
   await page.locator('[data-aifde-mode="ontology_editing"]').click();
