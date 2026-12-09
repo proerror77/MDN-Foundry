@@ -68,56 +68,196 @@ function rawSchemaName(db: Database): string {
   return db.schema.replace(/^"|"$/g, '').replaceAll('""', '"');
 }
 
+const MAX_LEX_DEPTH = 8;
+const INLINE_CODE_STRING_PREFIX_RE = /(?:\bDO(?:\s+LANGUAGE\s+(?:"__ident__"|[a-z_][a-z0-9_$]*))?|\bAS)\s*$/i;
+
+function isPgIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95
+    || code >= 0x80;
+}
+
+function isPgIdentCont(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isPgIdentStart(ch)
+    || (code >= 48 && code <= 57)
+    || code === 36;
+}
+
+function matchDollarTag(sql: string, start: number): string | null {
+  if (sql[start] !== '$') return null;
+  const n = sql.length;
+  let j = start + 1;
+  if (j < n && sql[j] === '$') return '$$';
+  if (j >= n || !isPgIdentStart(sql[j]!)) return null;
+  j++;
+  while (j < n && isPgIdentCont(sql[j]!) && sql[j] !== '$') j++;
+  return j < n && sql[j] === '$' ? sql.slice(start, j + 1) : null;
+}
+
+function scanDoubleQuotedIdent(
+  sql: string,
+  openQuoteIdx: number,
+): { closed: true; end: number } | { closed: false } {
+  const n = sql.length;
+  let i = openQuoteIdx + 1;
+  while (i < n) {
+    if (sql[i] === '"') {
+      if (sql[i + 1] === '"') {
+        i += 2;
+        continue;
+      }
+      return { closed: true, end: i + 1 };
+    }
+    i++;
+  }
+  return { closed: false };
+}
+
+function scanSingleQuotedString(
+  sql: string,
+  openQuoteIdx: number,
+  isEscape: boolean,
+): { closed: true; end: number; content: string } | { closed: false } {
+  const n = sql.length;
+  let i = openQuoteIdx + 1;
+  let content = '';
+  while (i < n) {
+    const ch = sql[i]!;
+    if (isEscape && ch === '\\') {
+      if (i + 1 >= n) return { closed: false };
+      const next = sql[i + 1]!;
+      if (next === 'n') { content += '\n'; i += 2; continue; }
+      if (next === 'r') { content += '\r'; i += 2; continue; }
+      if (next === 't') { content += '\t'; i += 2; continue; }
+      if (next === 'f') { content += '\f'; i += 2; continue; }
+      if (next === 'b') { content += '\b'; i += 2; continue; }
+      if (next === 'x') {
+        const hex = /^[0-9a-fA-F]{1,2}/.exec(sql.slice(i + 2))?.[0];
+        if (hex) {
+          content += String.fromCharCode(parseInt(hex, 16));
+          i += 2 + hex.length;
+          continue;
+        }
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}/.test(sql.slice(i + 2))) {
+        content += String.fromCharCode(parseInt(sql.slice(i + 2, i + 6), 16));
+        i += 6;
+        continue;
+      }
+      if (next === 'U' && /^[0-9a-fA-F]{8}/.test(sql.slice(i + 2))) {
+        const cp = parseInt(sql.slice(i + 2, i + 10), 16);
+        content += cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+        i += 10;
+        continue;
+      }
+      if (next >= '0' && next <= '7') {
+        const oct = /^[0-7]{1,3}/.exec(sql.slice(i + 1))?.[0]!;
+        content += String.fromCharCode(parseInt(oct, 8) & 0xff);
+        i += 1 + oct.length;
+        continue;
+      }
+      content += next;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      if (sql[i + 1] === "'") {
+        content += "'";
+        i += 2;
+        continue;
+      }
+      return { closed: true, end: i + 1, content };
+    }
+    content += ch;
+    i++;
+  }
+  return { closed: false };
+}
+
 /**
- * Single-pass PostgreSQL-aware comment and single-quoted string stripper.
- * Handles string-embedded comment delimiters and nested PostgreSQL block comments
- * without allowing string/comment smuggling to hide unsafe DDL, while deliberately
- * preserving dollar-quoted bodies (`DO $$ ... $$`) so unsafe DDL inside `DO` blocks
- * or functions is still rejected.
+ * Scans a PostgreSQL single-quoted literal including SQL-standard newline continuations
+ * (`'part1' \n 'part2'` or `E'part1' \n 'part2'`).
  */
-function stripSqlCommentsAndStrings(sql: string): string {
+function scanContinuedSingleQuotedString(
+  sql: string,
+  openQuoteIdx: number,
+  isEscape: boolean,
+): { closed: true; end: number; content: string } | { closed: false } {
+  const first = scanSingleQuotedString(sql, openQuoteIdx, isEscape);
+  if (!first.closed) return first;
+  let end = first.end;
+  let content = first.content;
+  const n = sql.length;
+  while (end < n) {
+    let j = end;
+    let sawNewline = false;
+    while (j < n) {
+      const ch = sql[j]!;
+      if (ch === '\n' || ch === '\r') {
+        sawNewline = true;
+        j++;
+      } else if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+        j++;
+      } else if (ch === '-' && sql[j + 1] === '-') {
+        j += 2;
+        while (j < n && sql[j] !== '\n' && sql[j] !== '\r') j++;
+      } else {
+        break;
+      }
+    }
+    if (!sawNewline || sql[j] !== "'") break;
+    const next = scanSingleQuotedString(sql, j, isEscape);
+    if (!next.closed) break;
+    content += next.content;
+    end = next.end;
+  }
+  return { closed: true, end, content };
+}
+
+/**
+ * Single-pass PostgreSQL lexer for online DDL safety verification:
+ * - Strips `--` line comments (terminated by `\n` or `\r`) and nested `/* ... *\/` block comments
+ *   (failing closed on unclosed block comments).
+ * - Handles standard `'...'` and C-style escape `E'...'` / `e'...'` literals (including `\'`, `\\`,
+ *   hex/octal/unicode escapes, `''`, and newline continuations), failing closed on unclosed quotes.
+ * - Replaces double-quoted identifiers (`"..."`, supporting escaped `""`) with `"__ident__"` so
+ *   identifiers containing `'`, `--`, `/*`, or forbidden keywords (e.g. role `"svc-truncate-*"`)
+ *   neither desynchronize the lexer nor trigger false positives.
+ * - Matches dollar-quoted boundaries (`$$...$$` and `$tag$...$tag$`) explicitly so contents inside
+ *   dollar quotes can never desync outer SQL, while recursively stripping only comments and normalizing
+ *   quoted identifiers inside dollar-quoted / inline `DO` / `AS` code bodies so unsafe DDL (including
+ *   `DO $$ BEGIN EXECUTE 'TRUNCATE/DROP ...'; END $$`) remains visible to safety checks.
+ */
+function stripSqlCommentsAndStrings(sql: string, mode: 'outer' | 'body' = 'outer', depth = 0): string {
   let out = '';
   let i = 0;
   const n = sql.length;
   while (i < n) {
     const ch = sql[i]!;
-    if (ch === "'") {
-      out += "''";
-      i++;
-      while (i < n) {
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
     if (ch === '-' && sql[i + 1] === '-') {
       out += ' ';
       i += 2;
-      while (i < n && sql[i] !== '\n') i++;
+      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i++;
       continue;
     }
     if (ch === '/' && sql[i + 1] === '*') {
-      let depth = 1;
+      let depthCount = 1;
       let j = i + 2;
-      while (j < n && depth > 0) {
+      while (j < n && depthCount > 0) {
         if (sql[j] === '/' && sql[j + 1] === '*') {
-          depth++;
+          depthCount++;
           j += 2;
         } else if (sql[j] === '*' && sql[j + 1] === '/') {
-          depth--;
+          depthCount--;
           j += 2;
         } else {
           j++;
         }
       }
-      if (depth === 0) {
+      if (depthCount === 0) {
         out += ' ';
         i = j;
       } else {
@@ -127,13 +267,85 @@ function stripSqlCommentsAndStrings(sql: string): string {
       }
       continue;
     }
+    if (ch === '"') {
+      const scanned = scanDoubleQuotedIdent(sql, i);
+      if (scanned.closed) {
+        out += '"__ident__"';
+        i = scanned.end;
+      } else {
+        // Unclosed quoted identifier: fail closed.
+        out += '"';
+        i++;
+      }
+      continue;
+    }
+    if ((ch === 'E' || ch === 'e') && sql[i + 1] === "'") {
+      const scanned = scanContinuedSingleQuotedString(sql, i + 1, true);
+      if (!scanned.closed) {
+        out += `${ch}'`;
+        i += 2;
+        continue;
+      }
+      if (mode === 'body' || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
+        const inner = depth < MAX_LEX_DEPTH ? stripSqlCommentsAndStrings(scanned.content, 'body', depth + 1) : scanned.content;
+        out += `'${inner}'`;
+      } else {
+        out += "''";
+      }
+      i = scanned.end;
+      continue;
+    }
+    if (ch === "'") {
+      const scanned = scanContinuedSingleQuotedString(sql, i, false);
+      if (!scanned.closed) {
+        out += "'";
+        i++;
+        continue;
+      }
+      if (mode === 'body' || INLINE_CODE_STRING_PREFIX_RE.test(out)) {
+        const inner = depth < MAX_LEX_DEPTH ? stripSqlCommentsAndStrings(scanned.content, 'body', depth + 1) : scanned.content;
+        out += `'${inner}'`;
+      } else {
+        out += "''";
+      }
+      i = scanned.end;
+      continue;
+    }
+    if (ch === '$') {
+      const tag = matchDollarTag(sql, i);
+      if (tag) {
+        const bodyStart = i + tag.length;
+        const closeIdx = sql.indexOf(tag, bodyStart);
+        if (closeIdx === -1) {
+          // Unclosed dollar-quoted string: fail closed.
+          out += tag;
+          i = bodyStart;
+        } else {
+          const body = sql.slice(bodyStart, closeIdx);
+          const cleanedBody = depth < MAX_LEX_DEPTH ? stripSqlCommentsAndStrings(body, 'body', depth + 1) : body;
+          out += ` ${tag} ${cleanedBody} ${tag} `;
+          i = closeIdx + tag.length;
+        }
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    if (isPgIdentStart(ch)) {
+      let j = i + 1;
+      while (j < n && isPgIdentCont(sql[j]!)) j++;
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
     out += ch;
     i++;
   }
   return out;
 }
 
-const TRIGGER_IDENT = `(?:"[^"\\n;]+"|[a-z_][a-z0-9_$]*)`;
+const TRIGGER_IDENT = `(?:"(?:""|[^"])*"|[a-z_][a-z0-9_$]*)`;
 const TRIGGER_EVENT = `(?:INSERT|DELETE|TRUNCATE|UPDATE(?:\\s+OF\\s+${TRIGGER_IDENT}(?:\\s*,\\s*${TRIGGER_IDENT})*)?)`;
 const TRIGGER_EVENT_HEADER_RE = new RegExp(
   `(\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?TRIGGER\\s+${TRIGGER_IDENT}\\s+(?:BEFORE|AFTER)\\s+)(${TRIGGER_EVENT}(?:\\s+OR\\s+${TRIGGER_EVENT}){0,6})(\\s+ON\\b)`,

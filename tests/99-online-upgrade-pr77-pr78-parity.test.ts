@@ -8,17 +8,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
+import { createWorker } from '../apps/worker/start.js';
 import { readConfig } from '../packages/core/config.js';
 import type { Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { PgAiFdeApplyOutboxStore } from '../packages/runtime/aifde-apply-outbox.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { CandidateBundles } from '../packages/runtime/candidate-bundles.js';
-import { sealSourceSecrets } from '../packages/runtime/component-source-secrets.js';
+import { ComponentSourceSecrets, sealSourceSecrets } from '../packages/runtime/component-source-secrets.js';
 import { ComputeRegistry } from '../packages/runtime/compute-registry.js';
 import { Database } from '../packages/runtime/database.js';
+import type { FunctionHandler } from '../packages/runtime/functions.js';
+import { Objects } from '../packages/runtime/objects.js';
 import { assertOnlineSafeDdl, listAppliedSchemaMigrations, recordSchemaMigration } from '../packages/runtime/online-migration.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { solutionInstallJobsDdl } from '../packages/runtime/solution-packages.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { OntologyClient } from '../packages/sdk/client.js';
 import { fixture } from './platform-fixture.js';
@@ -74,16 +79,23 @@ async function createIsolatedRoleDb(adminDb: Database, schema: string) {
   return { role, rlsDb, cleanup };
 }
 
-test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE while blocking every statement-level TRUNCATE', () => {
+test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE and quoted identifiers while blocking every lexical/DO bypass', () => {
   for (const allowed of [
     `CREATE OR REPLACE TRIGGER ml_model_artifacts_immutable
        BEFORE UPDATE OR DELETE OR TRUNCATE ON "eigos".ml_model_artifacts
        FOR EACH STATEMENT EXECUTE FUNCTION "eigos".reject_ml_model_artifact_mutation()`,
     `CREATE TRIGGER ml_model_artifacts_immutable BEFORE TRUNCATE ON eigos.ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION eigos.reject_ml_model_artifact_mutation()`,
     `CREATE TRIGGER "quoted_trg" AFTER INSERT OR UPDATE OF a, "b" OR DELETE OR TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".fn()`,
+    `CREATE TRIGGER "my""trg" BEFORE TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".fn()`,
+    `CREATE TRIGGER "my""trg" BEFORE UPDATE OF "col""1", "truncate" OR DELETE OR TRUNCATE ON "eigos".ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION "eigos".reject_ml_model_artifact_mutation()`,
     `/* safe trigger */ CREATE OR REPLACE TRIGGER t1 /* event */ BEFORE UPDATE OR DELETE OR TRUNCATE ON eigos.ml_model_artifacts FOR EACH STATEMENT EXECUTE FUNCTION eigos.fn()`,
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "eigos".aifde_apply_outbox TO "svc-truncate-worker"`,
+    `GRANT SELECT ON TABLE "eigos".aifde_apply_outbox TO "svc-truncate-*"`,
+    `GRANT EXECUTE ON FUNCTION "eigos".reject_ml_model_artifact_mutation() TO "role""drop""truncate"`,
+    `CREATE TABLE "eigos".safe_quoted_cols (id uuid PRIMARY KEY, "truncate" text, "drop table" text, "set not null" text)`,
+    solutionInstallJobsDdl('"eigos"'),
   ]) {
-    assert.doesNotThrow(() => assertOnlineSafeDdl(allowed), `Must allow trigger DDL: ${allowed}`);
+    assert.doesNotThrow(() => assertOnlineSafeDdl(allowed), `Must allow safe DDL: ${allowed}`);
   }
 
   for (const forbidden of [
@@ -95,6 +107,7 @@ test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE 
     '/* comment */ TRUNCATE /* inline */ eigos.objects',
     '/* outer /* nested */ comment */ TRUNCATE eigos.objects',
     '-- line comment\nTRUNCATE eigos.objects',
+    '-- carriage-return comment\rTRUNCATE eigos.objects',
     `SELECT '/*'; TRUNCATE eigos.objects; SELECT '*/'`,
     `SELECT '--'; TRUNCATE eigos.objects`,
     '/* CREATE TRIGGER x BEFORE */ TRUNCATE eigos.objects /* ON y */',
@@ -103,11 +116,44 @@ test('Item #109.1 — assertOnlineSafeDdl allows CREATE TRIGGER ... OR TRUNCATE 
        BEFORE UPDATE OR DELETE OR TRUNCATE ON "eigos".ml_model_artifacts
        FOR EACH STATEMENT EXECUTE FUNCTION "eigos".reject_ml_model_artifact_mutation();
      TRUNCATE eigos.objects`,
+    // Round-2 P1 #1: All 11 adversarial lexical desync & DO EXECUTE bypasses
+    `SELECT E'\\''; TRUNCATE TABLE eigos.objects; -- '`,
+    `SELECT E'\\''; TRUNCATE TABLE eigos.objects; SELECT E'\\'';`,
+    `SELECT e'\\\\'; TRUNCATE TABLE eigos.objects;`,
+    `SELECT E'part1'\n'\\''; TRUNCATE TABLE eigos.objects;`,
+    `SELECT 1 AS "a'b"; TRUNCATE TABLE eigos.objects;`,
+    `SELECT 1 AS "a--b"; TRUNCATE TABLE eigos.objects;`,
+    `SELECT 1 AS "a/*b", 2 AS "c*/d"; TRUNCATE TABLE eigos.objects;`,
+    `SELECT $$--$$; TRUNCATE TABLE eigos.objects;`,
+    `SELECT $$/*$$; TRUNCATE TABLE eigos.objects; SELECT $$*/$$;`,
+    `SELECT $q$'$q$; TRUNCATE TABLE eigos.objects; SELECT $q$'$q$;`,
+    `DO $$ BEGIN EXECUTE 'TRUNCATE TABLE eigos.objects'; END $$;`,
+    `DO $$ BEGIN EXECUTE E'TRUNCATE\\x20TABLE eigos.objects'; END $$;`,
+    `DO $$ BEGIN PERFORM '/*'; TRUNCATE TABLE eigos.objects; PERFORM '*/'; END $$;`,
+    `DO 'BEGIN TRUNCATE TABLE eigos.objects; END';`,
+    `SELECT "unclosed TRUNCATE TABLE eigos.objects`,
+    `SELECT E'unclosed TRUNCATE TABLE eigos.objects`,
+    `SELECT $q$unclosed TRUNCATE TABLE eigos.objects`,
   ]) {
     assert.throws(
       () => assertOnlineSafeDdl(forbidden),
       /TRUNCATE is forbidden in online migration mode/i,
       `Must reject statement-level TRUNCATE: ${forbidden}`,
+    );
+  }
+
+  for (const forbiddenDrop of [
+    `SELECT E'\\''; DROP TABLE eigos.objects; SELECT E'\\'';`,
+    `DO $x$ BEGIN EXECUTE 'DROP TABLE eigos.objects'; END $x$;`,
+    `DO $$ BEGIN EXECUTE 'DROP/*comment*/TABLE eigos.objects'; END $$;`,
+    `DO $$ BEGIN EXECUTE 'DROP '\n'TABLE eigos.objects'; END $$;`,
+    `DO LANGUAGE plpgsql E'BEGIN DROP TABLE eigos.objects; END';`,
+    `CREATE FUNCTION eigos.bad() RETURNS void LANGUAGE plpgsql AS 'BEGIN DROP TABLE eigos.objects; END';`,
+  ]) {
+    assert.throws(
+      () => assertOnlineSafeDdl(forbiddenDrop),
+      /DROP TABLE is a contract-phase operation forbidden in online mode/i,
+      `Must reject DROP TABLE bypass: ${forbiddenDrop}`,
     );
   }
 });
@@ -607,4 +653,413 @@ test('Item #109.4 — Gateway ComputeRegistry resolves ComponentSourceSecrets ev
   assert.equal(invoked.result.score, 0.91);
   assert.equal(mockCompute.receivedHeaders.length, 1);
   assert.equal(mockCompute.receivedHeaders[0]!.authorization, 'Bearer sealed-secret-xyz-109');
+});
+
+test('Item #109.5 — Default maintenance-mode upgradePublicationStorage propagates RLS, FORCE RLS, and non-owner grants before recording migrations', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const s = f.db.schema;
+
+  await installOwnerIsolation(f.db);
+  await f.db.query(`ALTER TABLE ${s}.compute_endpoints FORCE ROW LEVEL SECURITY`);
+  const { role, rlsDb, cleanup } = await createIsolatedRoleDb(f.db, f.schema);
+  t.after(cleanup);
+
+  // Drop PR #77 & PR #78 objects to simulate a pre-PR #77 RLS-enabled DB upgrading via default maintenance mode
+  await f.db.query(`
+    DROP TABLE IF EXISTS ${s}.aifde_apply_outbox CASCADE;
+    ALTER TABLE ${s}.candidate_bundle_evaluations DROP COLUMN IF EXISTS evaluator_provenance;
+    ALTER TABLE ${s}.bundle_evaluation_policy DROP COLUMN IF EXISTS policy_config;
+    DROP TABLE IF EXISTS ${s}.ml_prediction_outcomes CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_endpoint_model_bindings CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_model_artifacts CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_training_runs CASCADE;
+    DROP FUNCTION IF EXISTS ${s}.reject_ml_model_artifact_mutation();
+    DROP INDEX IF EXISTS ${s}.compute_invocations_model_artifact_idx;
+    ALTER TABLE ${s}.compute_invocations
+      DROP COLUMN IF EXISTS model_artifact_digest,
+      DROP COLUMN IF EXISTS model_name,
+      DROP COLUMN IF EXISTS model_version,
+      DROP COLUMN IF EXISTS model_binding_id;
+    DELETE FROM ${s}.schema_migrations
+     WHERE id IN (
+       '0.20.0-aifde-outbox-and-bundle-provenance',
+       '0.20.0-ml-model-lifecycle-registry',
+       '0.20.1-ml-lifecycle-truncate-trigger-rls-grants'
+     );
+  `);
+
+  // Invoke default maintenance-mode upgradePublicationStorage(db) — identical to `manage-installation upgrade`
+  const upgraded = await upgradePublicationStorage(f.db);
+  assert.equal(upgraded.freshDatabase, false);
+
+  // 1. assertOwnerIsolation MUST pass immediately on non-owner runtime DB role
+  await assertOwnerIsolation(rlsDb);
+
+  // 2. Verify FORCE ROW LEVEL SECURITY propagated to all 4 ML lifecycle tables
+  for (const tbl of ['ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes']) {
+    const flags = (await f.db.query<{ rls: boolean; force_rls: boolean }>(
+      `SELECT relrowsecurity AS rls, relforcerowsecurity AS force_rls
+         FROM pg_class WHERE oid = to_regclass($1)`,
+      [`${s}.${tbl}`],
+    )).rows[0];
+    assert.equal(flags?.rls, true, `${tbl} must have RLS enabled after maintenance upgrade`);
+    assert.equal(flags?.force_rls, true, `${tbl} must inherit FORCE ROW LEVEL SECURITY after maintenance upgrade`);
+  }
+
+  // 3. Non-owner runtime role MUST execute PgAiFdeApplyOutboxStore cleanly (no 42501 permission denied)
+  const outbox = new PgAiFdeApplyOutboxStore(rlsDb);
+  const propDigest = sha256('maint-outbox-artifact-v1');
+  const rec = await outbox.recordApplied({
+    proposalId: 'prop-maint-rls-1',
+    artifactDigest: propDigest,
+    artifactKind: 'wasm_function',
+    appliedBy: 'alice',
+    applyResult: { ok: true },
+    receiptPayload: { proposalId: 'prop-maint-rls-1', outcome: 'applied' },
+  });
+  assert.equal(rec.created, true);
+  assert.equal((await outbox.summary()).pending, 1);
+
+  // 4. Non-owner runtime role MUST exercise ML tables + identity sequence + immutability trigger without 42501
+  const alicePrincipal: Principal = { owner: 'user:maint-alice', scopes: ['ontology:read', 'ontology:write'] };
+  const bobPrincipal: Principal = { owner: 'user:maint-bob', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.db, alicePrincipal.owner, [
+    ...businessGrants(f.model),
+    { resource: f.model.document.id, permission: 'edit_definition' },
+  ]);
+  await setGrants(f.db, bobPrincipal.owner, [
+    ...businessGrants(f.model),
+    { resource: f.model.document.id, permission: 'edit_definition' },
+  ]);
+  const aliceAccess = await Access.load(rlsDb, alicePrincipal);
+  const bobAccess = await Access.load(rlsDb, bobPrincipal);
+
+  const mockServer = await startMockComputeServer();
+  t.after(() => mockServer.close());
+  const compute = new ComputeRegistry(rlsDb, { allowLocalHttp: true });
+
+  const endpoint = await compute.register(aliceAccess, f.model, {
+    name: 'maint_fraud_scorer',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: mockServer.url,
+  });
+  const run = await compute.registerTrainingRun(aliceAccess, f.model, {
+    modelName: 'maint_xgb',
+    targetVersion: '1.0.0',
+    status: 'running',
+  });
+  const artifact = await compute.registerModelArtifact(aliceAccess, f.model, {
+    artifactDigest: sha256('maint-xgb-weights-v1'),
+    modelName: 'maint_xgb',
+    modelVersion: '1.0.0',
+    artifactKind: 'weights_bundle',
+    artifactUri: 's3://models/maint_xgb/1.0.0.bin',
+    trainingRunId: run.id,
+  });
+  const binding = await compute.bindEndpointModel(aliceAccess, f.model, {
+    endpointId: endpoint.id,
+    artifactDigest: artifact.artifactDigest,
+    transition: 'bind',
+  });
+  assert.ok(binding.binding.sequence >= 1);
+  const inv = await compute.invoke(aliceAccess, f.model, { endpointId: endpoint.id, input: { amount: 100 } });
+  const outcome = await compute.recordComputeOutcome(aliceAccess, f.model, {
+    invocationId: inv.id,
+    actualValue: { fraud: false },
+    outcomeLabel: 'legit',
+  });
+  assert.equal(outcome.modelArtifactDigest, artifact.artifactDigest);
+
+  // Tenant RLS isolation holds after maintenance upgrade
+  assert.deepEqual(await compute.listTrainingRuns(bobAccess, f.model, {}), []);
+  assert.deepEqual(await compute.listModelArtifacts(bobAccess, f.model, {}), []);
+  assert.deepEqual(await compute.listEndpointModelBindings(bobAccess, f.model, {}), []);
+  assert.deepEqual(await compute.listComputeOutcomes(bobAccess, f.model, {}), []);
+
+  // Immutability trigger blocks TRUNCATE as owner and UPDATE/DELETE as non-owner
+  await assert.rejects(() => f.db.query(`TRUNCATE ${s}.ml_model_artifacts CASCADE`), /immutable/i);
+  const outboxRoleCanWrite = (await f.db.query<{ ok: boolean }>(
+    `SELECT (has_table_privilege($2, to_regclass($1), 'SELECT')
+             AND has_table_privilege($2, to_regclass($1), 'INSERT')
+             AND has_table_privilege($2, to_regclass($1), 'UPDATE')
+             AND has_table_privilege($2, to_regclass($1), 'DELETE')) AS ok`,
+    [`${s}.aifde_apply_outbox`, role],
+  )).rows[0];
+  assert.equal(outboxRoleCanWrite?.ok, true);
+});
+
+test('Item #109.6 — Peer grant propagation unions all sourceTables (no shadowing) and supports keyword-bearing role names like "svc-truncate-*"', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const s = f.db.schema;
+
+  await installOwnerIsolation(f.db);
+
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 10);
+  const appRole = `foundry_app_${suffix}`;
+  const roRole = `audit_ro_${suffix}`;
+  const keywordRole = `svc-truncate-${suffix}`;
+  const quotedApp = `"${appRole}"`;
+  const quotedRo = `"${roRole}"`;
+  const quotedKw = `"${keywordRole}"`;
+
+  await f.db.query(`
+    CREATE ROLE ${quotedApp} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE ${quotedRo} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE ${quotedKw} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${s} TO ${quotedApp}, ${quotedRo}, ${quotedKw};
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${s}.releases TO ${quotedApp};
+    GRANT SELECT ON TABLE ${s}.releases TO ${quotedKw};
+    REVOKE ALL ON TABLE ${s}.applied_component_packages FROM ${quotedApp};
+    REVOKE ALL ON TABLE ${s}.compute_endpoints FROM ${quotedApp};
+    GRANT SELECT ON TABLE ${s}.applied_component_packages TO ${quotedRo};
+    GRANT SELECT ON TABLE ${s}.compute_endpoints TO ${quotedRo};
+  `);
+  t.after(async () => {
+    for (const r of [quotedApp, quotedRo, quotedKw]) {
+      await f.db.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await f.db.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await f.db.query(`REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await f.db.query(`REVOKE USAGE ON SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await f.db.query(`DROP ROLE IF EXISTS ${r}`).catch(() => {});
+    }
+  });
+
+  // Drop PR #77 & PR #78 tables/functions/migration receipts so online upgrade recreates & propagates grants from scratch
+  await f.db.query(`
+    DROP TABLE IF EXISTS ${s}.aifde_apply_outbox CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_prediction_outcomes CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_endpoint_model_bindings CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_model_artifacts CASCADE;
+    DROP TABLE IF EXISTS ${s}.ml_training_runs CASCADE;
+    DROP FUNCTION IF EXISTS ${s}.reject_ml_model_artifact_mutation();
+    DELETE FROM ${s}.schema_migrations
+     WHERE id IN (
+       '0.20.0-aifde-outbox-and-bundle-provenance',
+       '0.20.0-ml-model-lifecycle-registry',
+       '0.20.1-ml-lifecycle-truncate-trigger-rls-grants'
+     );
+  `);
+
+  const upgraded = await upgradePublicationStorage(f.db, { mode: 'online', lockTimeoutMs: 500, maxLockAttempts: 3 });
+  assert.equal(upgraded.mode, 'online');
+  assert.ok(upgraded.applied.includes('0.20.0-aifde-outbox-and-bundle-provenance'));
+  assert.ok(upgraded.applied.includes('0.20.1-ml-lifecycle-truncate-trigger-rls-grants'));
+
+  // 1. aifde_apply_outbox MUST receive BOTH foundry_app CRUD (from releases) AND audit_ro SELECT (from applied_component_packages) AND svc-truncate-* SELECT!
+  const outboxChecks = (await f.db.query<{
+    app_crud: boolean;
+    ro_select: boolean;
+    ro_write: boolean;
+    kw_select: boolean;
+  }>(
+    `SELECT (has_table_privilege($2, to_regclass($1), 'SELECT')
+             AND has_table_privilege($2, to_regclass($1), 'INSERT')
+             AND has_table_privilege($2, to_regclass($1), 'UPDATE')
+             AND has_table_privilege($2, to_regclass($1), 'DELETE')) AS app_crud,
+            has_table_privilege($3, to_regclass($1), 'SELECT') AS ro_select,
+            (has_table_privilege($3, to_regclass($1), 'INSERT')
+             OR has_table_privilege($3, to_regclass($1), 'UPDATE')
+             OR has_table_privilege($3, to_regclass($1), 'DELETE')) AS ro_write,
+            has_table_privilege($4, to_regclass($1), 'SELECT') AS kw_select`,
+    [`${s}.aifde_apply_outbox`, appRole, roRole, keywordRole],
+  )).rows[0];
+  assert.equal(outboxChecks?.app_crud, true, 'foundry_app CRUD on releases must NOT be shadowed by audit_ro SELECT on applied_component_packages');
+  assert.equal(outboxChecks?.ro_select, true, 'audit_ro SELECT on applied_component_packages must also propagate to aifde_apply_outbox');
+  assert.equal(outboxChecks?.ro_write, false, 'audit_ro must NOT receive write privileges it never held');
+  assert.equal(outboxChecks?.kw_select, true, 'Role "svc-truncate-*" must receive SELECT without tripping assertOnlineSafeDdl');
+
+  // 2. All 4 ml_* tables MUST receive BOTH foundry_app CRUD (from releases) AND audit_ro SELECT (from compute_endpoints)
+  for (const tbl of ['ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes']) {
+    const mlChecks = (await f.db.query<{ app_crud: boolean; ro_select: boolean; kw_select: boolean }>(
+      `SELECT (has_table_privilege($2, to_regclass($1), 'SELECT')
+               AND has_table_privilege($2, to_regclass($1), 'INSERT')
+               AND has_table_privilege($2, to_regclass($1), 'UPDATE')
+               AND has_table_privilege($2, to_regclass($1), 'DELETE')) AS app_crud,
+              has_table_privilege($3, to_regclass($1), 'SELECT') AS ro_select,
+              has_table_privilege($4, to_regclass($1), 'SELECT') AS kw_select`,
+      [`${s}.${tbl}`, appRole, roRole, keywordRole],
+    )).rows[0];
+    assert.equal(mlChecks?.app_crud, true, `foundry_app CRUD must propagate to ${tbl}`);
+    assert.equal(mlChecks?.ro_select, true, `audit_ro SELECT must propagate to ${tbl}`);
+    assert.equal(mlChecks?.kw_select, true, `svc-truncate-* SELECT must propagate to ${tbl}`);
+  }
+
+  // 3. ml_endpoint_model_bindings identity sequence MUST grant USAGE, SELECT to foundry_app (from releases INSERT/UPDATE)
+  const seqName = (await f.db.query<{ seq: string }>(
+    `SELECT pg_get_serial_sequence($1, 'sequence') AS seq`,
+    [`${s}.ml_endpoint_model_bindings`],
+  )).rows[0]!.seq;
+  const seqChecks = (await f.db.query<{ app_seq: boolean; ro_seq: boolean }>(
+    `SELECT (has_sequence_privilege($2, to_regclass($1), 'USAGE')
+             AND has_sequence_privilege($2, to_regclass($1), 'SELECT')) AS app_seq,
+            has_sequence_privilege($3, to_regclass($1), 'USAGE') AS ro_seq`,
+    [seqName, appRole, roRole],
+  )).rows[0];
+  assert.equal(seqChecks?.app_seq, true, 'foundry_app write privilege on releases must propagate sequence grants');
+  assert.equal(seqChecks?.ro_seq, false, 'read-only audit_ro must not receive sequence USAGE');
+
+  // 4. Function EXECUTE propagation under revoked PUBLIC unions ALL peer grantees (foundry_app + audit_ro + svc-truncate-*)
+  await f.db.query(`
+    REVOKE EXECUTE ON FUNCTION ${s}.reject_ml_model_artifact_mutation() FROM PUBLIC, ${quotedApp}, ${quotedRo}, ${quotedKw};
+    DELETE FROM ${s}.schema_migrations WHERE id = '0.20.1-ml-lifecycle-truncate-trigger-rls-grants';
+  `);
+  await upgradePublicationStorage(f.db, { mode: 'online', lockTimeoutMs: 500, maxLockAttempts: 3 });
+  const fnChecks = (await f.db.query<{ app_exec: boolean; ro_exec: boolean; kw_exec: boolean }>(
+    `SELECT has_function_privilege($2, to_regprocedure($1), 'EXECUTE') AS app_exec,
+            has_function_privilege($3, to_regprocedure($1), 'EXECUTE') AS ro_exec,
+            has_function_privilege($4, to_regprocedure($1), 'EXECUTE') AS kw_exec`,
+    [`${s}.reject_ml_model_artifact_mutation()`, appRole, roRole, keywordRole],
+  )).rows[0];
+  assert.equal(fnChecks?.app_exec, true, 'foundry_app must receive EXECUTE via source-table union');
+  assert.equal(fnChecks?.ro_exec, true, 'audit_ro must receive EXECUTE via source-table union');
+  assert.equal(fnChecks?.kw_exec, true, 'svc-truncate-* must receive EXECUTE via source-table union');
+});
+
+test('Item #109.7 — assembleRuntime and createWorker wire ComputeRegistry ComponentSourceSecrets when PIPELINE_SNAPSHOT_DIR is unset and fail closed on invalid config', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+
+  const dir = await mkdtemp(join(tmpdir(), 'mdn-pr109-assembly-secrets-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, 'secrets.key');
+  const bundleFile = join(dir, 'secrets.bundle.json');
+  const key = randomBytes(32);
+  await writeFile(keyFile, key);
+  await writeFile(bundleFile, JSON.stringify(sealSourceSecrets({ 'worker-ml-token': 'worker-secret-value-109' }, key)));
+
+  const savedEnv: Record<string, string | undefined> = {};
+  const envKeys = [
+    'FOUNDRY_PIPELINE_SNAPSHOT_DIR',
+    'MDN_FOUNDRY_PIPELINE_SNAPSHOT_DIR',
+    'EIGOS_PIPELINE_SNAPSHOT_DIR',
+    'FOUNDRY_COMPONENT_SOURCES_FILE',
+    'MDN_FOUNDRY_COMPONENT_SOURCES_FILE',
+    'EIGOS_COMPONENT_SOURCES_FILE',
+    'FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE',
+    'MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE',
+    'EIGOS_COMPONENT_SOURCE_SECRETS_FILE',
+    'FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE',
+    'MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE',
+    'EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE',
+  ];
+  for (const k of envKeys) {
+    savedEnv[k] = process.env[k];
+    delete process.env[k];
+  }
+  t.after(() => {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  });
+
+  const noopDriver = { model: 'test-noop', async run() {} };
+  const installedBase = { ...f.capabilities, projectTaskResult: (result: unknown) => result };
+
+  // 1. Half-configured secret env WITHOUT PIPELINE_SNAPSHOT_DIR MUST fail closed in both assembleRuntime and createWorker
+  process.env.FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE = bundleFile;
+  assert.throws(
+    () => assembleRuntime(f.db, f.model.resolvedDocument.functionTypes, new Map(), new Map()),
+    /Configure both FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE and FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE/,
+  );
+  assert.throws(
+    () =>
+      createWorker(f.db, f.metadata, installedBase, noopDriver, {
+        FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: bundleFile,
+      }),
+    /Configure both FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE and FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE/,
+  );
+
+  // 2. Both secret files configured WITHOUT PIPELINE_SNAPSHOT_DIR -> assembleRuntime populates ComputeRegistry secrets
+  process.env.FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE = keyFile;
+  const fnDefs = [
+    ...f.model.resolvedDocument.functionTypes,
+    {
+      apiName: 'CallSecretEndpoint',
+      description: 'Invoke secretRef-protected compute endpoint',
+      parameters: { type: 'object' as const, properties: { endpointId: { type: 'string' as const } }, required: ['endpointId'] },
+      returns: { type: 'object' as const },
+    },
+  ];
+  const handlers = new Map<string, FunctionHandler>([
+    ['ReadInventory', async () => ({})],
+    [
+      'CallSecretEndpoint',
+      async (input, context) => {
+        assert.ok(context.compute, 'FunctionContext.compute must be wired by assembleRuntime');
+        return context.compute.invoke({ endpointId: String(input.endpointId), input: { ping: true } });
+      },
+    ],
+  ]);
+  const assembled = assembleRuntime(
+    f.db,
+    fnDefs,
+    handlers,
+    new Map([['TestInventory', { async assertCurrent() {}, async apply() { throw new Error('Unexpected Source projection'); } }]]),
+  );
+
+  const attachedRegistry = (assembled.functions as unknown as {
+    computeRegistry?: { secrets?: ComponentSourceSecrets };
+  }).computeRegistry;
+  assert.ok(attachedRegistry?.secrets instanceof ComponentSourceSecrets, 'assembleRuntime must default ComputeRegistry secrets from env');
+  assert.equal(await attachedRegistry.secrets.get('worker-ml-token'), 'worker-secret-value-109');
+
+  // Publish real release containing CallSecretEndpoint and verify live Function invocation reaches ComponentSourceSecrets
+  const modelWithFn = await f.metadata.publish(
+    { ...f.model.document, version: '2', functionTypes: fnDefs },
+    assembled,
+    f.publisher,
+  );
+  const callerPrincipal: Principal = { owner: 'user:worker-caller', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.db, callerPrincipal.owner, [
+    ...businessGrants(modelWithFn),
+    { resource: modelWithFn.document.id, permission: 'edit_definition' },
+  ]);
+  const callerAccess = await Access.load(f.db, callerPrincipal);
+  const epMissingRef = await new ComputeRegistry(f.db, {
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  }).register(callerAccess, modelWithFn, {
+    name: 'worker_secret_probe',
+    version: '1.0.0',
+    kind: 'ml_model',
+    endpointUrl: 'https://ml.example.com/predict',
+    secretRef: 'missing-worker-ref',
+    boundFunctions: ['CallSecretEndpoint'],
+  });
+  const objects = new Objects(f.db, modelWithFn, callerAccess);
+  await assert.rejects(
+    () =>
+      assembled.functions.invoke(
+        modelWithFn,
+        'CallSecretEndpoint',
+        { endpointId: epMissingRef.id },
+        { principal: callerPrincipal, objects, signal: AbortSignal.timeout(5000) },
+      ),
+    /Source credential is unavailable/,
+    'Function compute bridge must resolve through ComponentSourceSecrets (failing closed on missing ref, NOT missing resolver)',
+  );
+
+  // 3. createWorker retains ComponentSourceSecrets from explicit env when PIPELINE_SNAPSHOT_DIR is unset
+  delete process.env.FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE;
+  delete process.env.FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE;
+  const freshCap = {
+    ...assembleRuntime(f.db, f.model.resolvedDocument.functionTypes, new Map(), new Map()),
+    projectTaskResult: (result: unknown) => result,
+  };
+  assert.equal(
+    (freshCap.functions as unknown as { computeRegistry?: { secrets?: ComponentSourceSecrets } }).computeRegistry?.secrets,
+    undefined,
+  );
+  createWorker(f.db, f.metadata, freshCap, noopDriver, {
+    FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: bundleFile,
+    FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: keyFile,
+  });
+  const workerSecrets = (freshCap.functions as unknown as {
+    computeRegistry?: { secrets?: ComponentSourceSecrets };
+  }).computeRegistry?.secrets;
+  assert.ok(workerSecrets instanceof ComponentSourceSecrets, 'createWorker must retain ComponentSourceSecrets without PIPELINE_SNAPSHOT_DIR');
+  assert.equal(await workerSecrets.get('worker-ml-token'), 'worker-secret-value-109');
 });

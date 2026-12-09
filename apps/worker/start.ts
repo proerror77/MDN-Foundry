@@ -6,6 +6,8 @@ import { configuredMdnAgentsSessionBridge, type MdnAgentsSessionBridge } from '.
 import { Worker } from './worker.js';
 import { ScheduledActions, ScheduledActionRunner } from '../../packages/runtime/scheduled-actions.js';
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
+import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
+import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
 import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
 import type { Database } from '../../packages/runtime/database.js';
@@ -21,6 +23,17 @@ export function createWorker(
 ): Worker {
   const tasks = new Tasks(db, metadata);
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
+  const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
+  if (computeSecrets || connOpts?.allowLocalHttp !== undefined || connOpts?.dnsLookup !== undefined) {
+    capabilities.functions.attachRuntime({
+      db,
+      computeRegistry: new ComputeRegistry(db, {
+        secrets: computeSecrets,
+        allowLocalHttp: connOpts?.allowLocalHttp,
+        dnsLookup: connOpts?.dnsLookup,
+      }),
+    });
+  }
   const pipelineSync = connOpts
     ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
     : undefined;

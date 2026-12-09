@@ -5,6 +5,7 @@ import { ComponentFunctions } from './component-functions.js';
 import { ComputeRegistry } from './compute-registry.js';
 import { ActionSourceWebhooks, effectHandlerName } from './action-webhooks.js';
 import { configuredComponentSources } from './component-source-egress.js';
+import { configuredComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database } from './database.js';
 import { DecisionLoopEngine, composeDecisionSupport } from './decision-loop.js';
 import { Effects } from './effects.js';
@@ -26,7 +27,9 @@ export function assembleRuntime(
   }
   const componentSources = extensions.componentSources ?? configuredComponentSources(db);
   const components = new ComponentFunctions(db, undefined, componentSources, extensions.componentModels?.(db));
-  const computeRegistry = extensions.computeRegistry ?? new ComputeRegistry(db);
+  const computeRegistry = extensions.computeRegistry ?? new ComputeRegistry(db, {
+    secrets: componentSources?.secrets ?? configuredComponentSourceSecrets(),
+  });
   const functions = new Functions(
     handlers,
     definitions,

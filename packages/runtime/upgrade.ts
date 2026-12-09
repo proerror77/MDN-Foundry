@@ -12,6 +12,7 @@ import {
   ensureColumnOnline,
   initializeSchemaMigrations,
   recordSchemaMigration,
+  resolveOnlineMigrationOptions,
   runLockSafeDdl,
   type OnlineMigrationOptions,
   type ResolvedOnlineMigrationOptions,
@@ -94,36 +95,9 @@ function formatGranteeSql(granteeName: string | null): string {
 }
 
 /**
- * Finds the first existing source table in `sourceTables` that has non-owner privileges in `relacl`.
- * Returns `null` when no non-owner role has explicit grants on any peer table.
- */
-async function resolveGrantSourceTable(
-  db: Database,
-  sourceTables: readonly string[],
-  privileges: readonly string[],
-): Promise<string | null> {
-  const s = db.schema;
-  for (const candidate of sourceTables) {
-    const safeName = assertSimpleIdent(candidate, 'source table');
-    const reg = `${s}.${safeName}`;
-    const hasGrants = (await db.query<{ found: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1
-           FROM pg_class c, aclexplode(c.relacl) a
-          WHERE c.oid = to_regclass($1)
-            AND a.grantee <> c.relowner
-            AND a.privilege_type = ANY($2::text[])
-       ) AS found`,
-      [reg, [...privileges]],
-    )).rows[0]?.found;
-    if (hasGrants) return safeName;
-  }
-  return null;
-}
-
-/**
- * Online-safe, zero-lock-when-present privilege propagation from an existing peer table
- * (matching `solutionInstallJobsDdl`'s `aclexplode(relacl)` contract for non-owner runtime DB roles).
+ * Online-safe, zero-lock-when-present privilege propagation computed as a `DISTINCT` union across
+ * all existing peer tables in `sourceTables` (so a partial/secondary grant on an earlier peer table
+ * never shadows primary runtime CRUD grants on `releases`).
  */
 async function propagateTableGrantsOnline(
   db: Database,
@@ -134,6 +108,7 @@ async function propagateTableGrantsOnline(
 ): Promise<void> {
   const s = db.schema;
   const safeTarget = assertSimpleIdent(targetTable, 'target table');
+  if (sourceTables.length === 0) return;
   for (const priv of privileges) {
     if (!ALLOWED_TABLE_GRANT_PRIVS.has(priv)) {
       throw new Error(`Unsupported table grant privilege: ${priv}`);
@@ -142,16 +117,26 @@ async function propagateTableGrantsOnline(
   const targetReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.${safeTarget}`])).rows[0]?.reg;
   if (!targetReg) return;
 
-  const sourceTable = await resolveGrantSourceTable(db, sourceTables, privileges);
-  if (!sourceTable) return;
+  const qualifiedSources = sourceTables.map(candidate => `${s}.${assertSimpleIdent(candidate, 'source table')}`);
 
   const missing = (await db.query<{ grantee_oid: string; grantee_name: string | null; privilege_type: string }>(
-    `WITH src AS (
-       SELECT a.grantee, a.privilege_type
-         FROM pg_class c, aclexplode(c.relacl) a
-        WHERE c.oid = to_regclass($1)
-          AND a.grantee <> c.relowner
+    `WITH src_tables AS (
+       SELECT DISTINCT to_regclass(t) AS oid
+         FROM unnest($1::text[]) AS t
+        WHERE to_regclass(t) IS NOT NULL
+     ),
+     src AS (
+       SELECT DISTINCT a.grantee, a.privilege_type
+         FROM pg_class c
+         JOIN src_tables st ON st.oid = c.oid,
+              aclexplode(c.relacl) a
+        WHERE a.grantee <> c.relowner
           AND a.privilege_type = ANY($3::text[])
+     ),
+     tgt_meta AS (
+       SELECT c.oid, c.relowner
+         FROM pg_class c
+        WHERE c.oid = to_regclass($2)
      ),
      tgt AS (
        SELECT a.grantee, a.privilege_type
@@ -166,8 +151,9 @@ async function propagateTableGrantsOnline(
        FROM src
        LEFT JOIN tgt ON tgt.grantee = src.grantee AND tgt.privilege_type = src.privilege_type
       WHERE tgt.grantee IS NULL
+        AND src.grantee <> (SELECT relowner FROM tgt_meta)
       ORDER BY src.grantee, src.privilege_type`,
-    [`${s}.${sourceTable}`, `${s}.${safeTarget}`, [...privileges]],
+    [qualifiedSources, `${s}.${safeTarget}`, [...privileges]],
   )).rows;
   if (missing.length === 0) return;
 
@@ -192,8 +178,8 @@ async function propagateTableGrantsOnline(
 }
 
 /**
- * Propagates `USAGE, SELECT` on a table's identity/serial sequence to non-owner grantees
- * that hold write (`INSERT`/`UPDATE`) privileges on a peer table.
+ * Propagates `USAGE, SELECT` on a table's identity/serial sequence to the `DISTINCT` union of
+ * non-owner grantees holding write (`INSERT`/`UPDATE`) privileges across all existing `sourceTables`.
  */
 async function propagateSequenceGrantsOnline(
   db: Database,
@@ -205,6 +191,7 @@ async function propagateSequenceGrantsOnline(
   const s = db.schema;
   const safeTarget = assertSimpleIdent(targetTable, 'target table');
   const safeCol = assertSimpleIdent(columnName, 'sequence column');
+  if (sourceTables.length === 0) return;
   const seq = (await db.query<{ schema_name: string; seq_name: string; seq_oid: string }>(
     `SELECT n.nspname AS schema_name, c.relname AS seq_name, c.oid::text AS seq_oid
        FROM pg_class c
@@ -214,21 +201,31 @@ async function propagateSequenceGrantsOnline(
   )).rows[0];
   if (!seq) return;
 
-  const sourceTable = await resolveGrantSourceTable(db, sourceTables, ['INSERT', 'UPDATE']);
-  if (!sourceTable) return;
+  const qualifiedSources = sourceTables.map(candidate => `${s}.${assertSimpleIdent(candidate, 'source table')}`);
 
   const missing = (await db.query<{ grantee_oid: string; grantee_name: string | null; privilege_type: string }>(
-    `WITH writers AS (
+    `WITH src_tables AS (
+       SELECT DISTINCT to_regclass(t) AS oid
+         FROM unnest($1::text[]) AS t
+        WHERE to_regclass(t) IS NOT NULL
+     ),
+     writers AS (
        SELECT DISTINCT a.grantee
-         FROM pg_class c, aclexplode(c.relacl) a
-        WHERE c.oid = to_regclass($1)
-          AND a.grantee <> c.relowner
+         FROM pg_class c
+         JOIN src_tables st ON st.oid = c.oid,
+              aclexplode(c.relacl) a
+        WHERE a.grantee <> c.relowner
           AND a.privilege_type IN ('INSERT', 'UPDATE')
      ),
      needed AS (
        SELECT w.grantee, p.priv AS privilege_type
          FROM writers w
          CROSS JOIN unnest(ARRAY['USAGE', 'SELECT']::text[]) AS p(priv)
+     ),
+     tgt_meta AS (
+       SELECT c.relowner
+         FROM pg_class c
+        WHERE c.oid = $2::oid
      ),
      tgt AS (
        SELECT a.grantee, a.privilege_type
@@ -243,8 +240,9 @@ async function propagateSequenceGrantsOnline(
        FROM needed n
        LEFT JOIN tgt ON tgt.grantee = n.grantee AND tgt.privilege_type = n.privilege_type
       WHERE tgt.grantee IS NULL
+        AND n.grantee <> (SELECT relowner FROM tgt_meta)
       ORDER BY n.grantee, n.privilege_type`,
-    [`${s}.${sourceTable}`, seq.seq_oid],
+    [qualifiedSources, seq.seq_oid],
   )).rows;
   if (missing.length === 0) return;
 
@@ -270,8 +268,9 @@ async function propagateSequenceGrantsOnline(
 }
 
 /**
- * Ensures non-owner grantees of peer tables have `EXECUTE` privilege on a trigger/helper function
- * (no-op under PostgreSQL default PUBLIC execute grants; repairs hardened DBs that revoked PUBLIC).
+ * Ensures the `DISTINCT` union of non-owner grantees across all existing `sourceTables` holds
+ * `EXECUTE` privilege on a trigger/helper function (no-op under PostgreSQL default PUBLIC execute
+ * grants; repairs hardened DBs that revoked PUBLIC).
  */
 async function propagateFunctionExecuteOnline(
   db: Database,
@@ -279,29 +278,41 @@ async function propagateFunctionExecuteOnline(
   sourceTables: readonly string[],
   opts: ResolvedOnlineMigrationOptions,
 ): Promise<void> {
+  if (sourceTables.length === 0) return;
   const fnRow = (await db.query<{ fn_oid: string | null }>(
     `SELECT to_regprocedure($1)::oid::text AS fn_oid`,
     [functionSignature],
   )).rows[0];
   if (!fnRow?.fn_oid) return;
 
-  const sourceTable = await resolveGrantSourceTable(db, sourceTables, ['SELECT', 'INSERT', 'UPDATE', 'DELETE']);
-  if (!sourceTable) return;
+  const s = db.schema;
+  const qualifiedSources = sourceTables.map(candidate => `${s}.${assertSimpleIdent(candidate, 'source table')}`);
 
-  const grantees = (await db.query<{ grantee_name: string | null }>(
-    `SELECT DISTINCT
+  const grantees = (await db.query<{ grantee_oid: string; grantee_name: string | null }>(
+    `WITH src_tables AS (
+       SELECT DISTINCT to_regclass(t) AS oid
+         FROM unnest($1::text[]) AS t
+        WHERE to_regclass(t) IS NOT NULL
+     )
+     SELECT DISTINCT
+            a.grantee::oid::text AS grantee_oid,
             CASE WHEN a.grantee = 0 THEN NULL ELSE pg_get_userbyid(a.grantee) END AS grantee_name
-       FROM pg_class c, aclexplode(c.relacl) a
-      WHERE c.oid = to_regclass($1)
-        AND a.grantee <> c.relowner
-        AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')`,
-    [`${db.schema}.${sourceTable}`],
+       FROM pg_class c
+       JOIN src_tables st ON st.oid = c.oid,
+            aclexplode(c.relacl) a
+      WHERE a.grantee <> c.relowner
+        AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
+      ORDER BY grantee_oid`,
+    [qualifiedSources],
   )).rows;
 
-  for (const { grantee_name } of grantees) {
+  for (const { grantee_oid, grantee_name } of grantees) {
     const allowed = (await db.query<{ ok: boolean }>(
-      `SELECT has_function_privilege($1, $2::oid, 'EXECUTE') AS ok`,
-      [grantee_name ?? 'public', fnRow.fn_oid],
+      `SELECT CASE
+                WHEN $1::oid = 0 THEN has_function_privilege('public', $2::oid, 'EXECUTE')
+                ELSE has_function_privilege($1::oid, $2::oid, 'EXECUTE')
+              END AS ok`,
+      [grantee_oid, fnRow.fn_oid],
     )).rows[0]?.ok;
     if (!allowed) {
       await runLockSafeDdl(
@@ -320,33 +331,40 @@ async function propagateFunctionExecuteOnline(
 async function propagateOwnerRlsOnline(
   db: Database,
   targetTable: string,
-  peerTable: string,
+  peerTables: readonly string[],
   opts: ResolvedOnlineMigrationOptions,
 ): Promise<void> {
   const s = db.schema;
   const schemaName = s.slice(1, -1);
   const safeTarget = assertSimpleIdent(targetTable, 'target table');
-  const safePeer = assertSimpleIdent(peerTable, 'peer table');
+  if (peerTables.length === 0) return;
+  const qualifiedPeers = peerTables.map(peer => `${s}.${assertSimpleIdent(peer, 'peer table')}`);
 
   const meta = (await db.query<{
-    peer_rls: boolean | null;
-    peer_force: boolean | null;
+    peer_rls: boolean;
+    peer_force: boolean;
     target_exists: boolean;
     target_rls: boolean | null;
     target_force: boolean | null;
     has_rls_fns: boolean;
   }>(
-    `SELECT peer.relrowsecurity AS peer_rls,
-            peer.relforcerowsecurity AS peer_force,
+    `WITH peers AS (
+       SELECT c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+        WHERE c.oid IN (
+          SELECT to_regclass(t) FROM unnest($1::text[]) AS t WHERE to_regclass(t) IS NOT NULL
+        )
+     )
+     SELECT coalesce((SELECT bool_or(relrowsecurity) FROM peers), false) AS peer_rls,
+            coalesce((SELECT bool_or(relforcerowsecurity) FROM peers), false) AS peer_force,
             (tgt.oid IS NOT NULL) AS target_exists,
             tgt.relrowsecurity AS target_rls,
             tgt.relforcerowsecurity AS target_force,
             (to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL) AS has_rls_fns
-       FROM (SELECT to_regclass($1) AS peer_oid, to_regclass($2) AS tgt_oid) refs
-       LEFT JOIN pg_class peer ON peer.oid = refs.peer_oid
+       FROM (SELECT to_regclass($2) AS tgt_oid) refs
        LEFT JOIN pg_class tgt ON tgt.oid = refs.tgt_oid`,
     [
-      `${s}.${safePeer}`,
+      qualifiedPeers,
       `${s}.${safeTarget}`,
       `${s}.rls_can_read_scope(text)`,
       `${s}.rls_can_write_scope(text)`,
@@ -470,6 +488,60 @@ async function ensureMlModelArtifactsImmutableTriggerOnline(
     `CREATE OR REPLACE TRIGGER ml_model_artifacts_immutable
        BEFORE UPDATE OR DELETE OR TRUNCATE ON ${s}.ml_model_artifacts
        FOR EACH STATEMENT EXECUTE FUNCTION ${s}.reject_ml_model_artifact_mutation()`,
+    opts,
+  );
+}
+
+/**
+ * Idempotently propagates non-owner CRUD grants to `aifde_apply_outbox` from peer control-plane
+ * tables (shared by both `online` step `0.20.0-aifde-outbox-and-bundle-provenance` and
+ * `maintenance`-mode `upgradePublicationStorage`).
+ */
+async function propagateAifdeOutboxGrantsOnline(
+  db: Database,
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  await propagateTableGrantsOnline(
+    db,
+    'aifde_apply_outbox',
+    ['applied_component_packages', 'releases'],
+    ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+    opts,
+  );
+}
+
+/**
+ * Idempotently propagates owner RLS (including `FORCE ROW LEVEL SECURITY` when set on peers)
+ * and non-owner table/sequence/function grants to the 4 ML lifecycle tables (shared by both
+ * `online` step `0.20.1-ml-lifecycle-truncate-trigger-rls-grants` and `maintenance`-mode
+ * `upgradePublicationStorage`).
+ */
+async function propagateMlLifecycleRlsAndGrantsOnline(
+  db: Database,
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const s = db.schema;
+  for (const table of ML_LIFECYCLE_RLS_TABLES) {
+    await propagateOwnerRlsOnline(db, table, ['compute_endpoints', 'objects'], opts);
+    await propagateTableGrantsOnline(
+      db,
+      table,
+      ['compute_endpoints', 'releases'],
+      ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+      opts,
+    );
+  }
+  await propagateSequenceGrantsOnline(
+    db,
+    'ml_endpoint_model_bindings',
+    'sequence',
+    ['compute_endpoints', 'releases'],
+    opts,
+  );
+  await propagateFunctionExecuteOnline(
+    db,
+    `${s}.reject_ml_model_artifact_mutation()`,
+    ['compute_endpoints', 'releases'],
     opts,
   );
 }
@@ -787,13 +859,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         },
         opts,
       );
-      await propagateTableGrantsOnline(
-        db,
-        'aifde_apply_outbox',
-        ['applied_component_packages', 'releases'],
-        ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
-        opts,
-      );
+      await propagateAifdeOutboxGrantsOnline(db, opts);
       const evalsReg = (await db.query<{ reg: string | null }>(
         `SELECT to_regclass($1) AS reg`,
         [`${s}.candidate_bundle_evaluations`],
@@ -1026,29 +1092,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     async apply(db, opts) {
       const s = db.schema;
       await ensureMlModelArtifactsImmutableTriggerOnline(db, opts);
-      for (const table of ML_LIFECYCLE_RLS_TABLES) {
-        await propagateOwnerRlsOnline(db, table, 'compute_endpoints', opts);
-        await propagateTableGrantsOnline(
-          db,
-          table,
-          ['compute_endpoints', 'releases'],
-          ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
-          opts,
-        );
-      }
-      await propagateSequenceGrantsOnline(
-        db,
-        'ml_endpoint_model_bindings',
-        'sequence',
-        ['compute_endpoints', 'releases'],
-        opts,
-      );
-      await propagateFunctionExecuteOnline(
-        db,
-        `${s}.reject_ml_model_artifact_mutation()`,
-        ['compute_endpoints', 'releases'],
-        opts,
-      );
+      await propagateMlLifecycleRlsAndGrantsOnline(db, opts);
       const outcomesReg = (await db.query<{ reg: string | null }>(
         `SELECT to_regclass($1) AS reg`,
         [`${s}.ml_prediction_outcomes`],
@@ -1232,6 +1276,9 @@ export async function upgradePublicationStorage(
       DROP INDEX IF EXISTS ${db.schema}.links_single_to;`, [], client);
   });
   await db.initialize();
+  const maintenanceOpts = resolveOnlineMigrationOptions(options);
+  await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
+  await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;
