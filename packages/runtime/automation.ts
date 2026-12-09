@@ -274,7 +274,22 @@ const revisionMatches = (id: string | undefined, revision: number) => {
     throw new Conflict('Updates require the current revision; creates use revision zero');
 };
 type ProcessTrigger = z.output<typeof processTriggerSchema>;
-type RuleIdleCheck = { revision: number; checkedMonoMs: number; notifiedAt: string | null };
+type RuleIdleCheck = {
+  revision: number;
+  checkedMonoMs: number;
+  notifiedAt: string | null;
+  securityEpoch: string | null;
+};
+type RuleScanCas = {
+  revision: number;
+  lastScanUs: string | null;
+  process: boolean;
+  processCommit: string;
+  processCursor: string | null;
+  matchCommit: string | null;
+  matchRelease: string | null;
+  matchReconciledAtUs: string | null;
+};
 type MatchUpsertIntent = {
   type: string;
   id: string;
@@ -322,6 +337,7 @@ type RuleScanPlan = RuleScanMutations & {
   release: string;
   visibilityDigest: string;
   requirements: Requirement[];
+  requiresWriteScope: boolean;
   access: Access;
 };
 export class Automation {
@@ -496,7 +512,7 @@ export class Automation {
       if (!result.rowCount) throw new Conflict('Rule changed or is unavailable');
       if (input.id)
         await this.db.query(`DELETE FROM ${this.db.schema}.rule_matches WHERE rule_id=$1`, [id], client);
-      if ('effect' in input) await this.db.query(`UPDATE ${this.db.schema}.object_rules SET effect_release=$2 WHERE id=$1`,
+      if ('effect' in input) await this.db.query(`UPDATE ${this.db.schema}.object_rules SET effect_release=$2,match_release=$2 WHERE id=$1`,
         [id,model.release],client);
       if (target) {
         await this.db.setOwner(client, access.actorOwner);
@@ -958,58 +974,75 @@ export class Automation {
   }
   private async recordRuleScanFailure(
     ruleId: string,
-    revision: number,
+    cas: RuleScanCas,
     owner: string,
     ontology: string,
-    process: boolean,
     consecutiveFailures: number,
     error: unknown,
-  ): Promise<void> {
+  ): Promise<{ retryableConflict: boolean; updated: boolean }> {
     const diag = errorDiagnostic(error);
     const code = (error as { code?: string })?.code;
     const retryableConflict = code === '55P03' || code === '40001' || code === '40P01';
     console.error(JSON.stringify({
       event: 'rule_scan_error', ruleId, owner,
-      ontology, process, retryableConflict,
+      ontology, process: cas.process, retryableConflict,
       consecutiveFailures,
       errorName: diag.name, errorCode: diag.code, message: diag.message,
     }));
-    if (retryableConflict) return;
+    if (retryableConflict) return { retryableConflict: true, updated: false };
     const permanent = error instanceof PermissionDenied || error instanceof Conflict || error instanceof NotFound
       || error instanceof InvalidInput || error instanceof z.ZodError;
     const storedError = `Rule scan failed; review permissions, publication and trigger before enabling it again [${diag.summary}]`;
-    await this.db.transaction(async (tx) => {
+    const updated = await this.db.transaction(async (tx) => {
+      const casWhere = cas.process
+        ? `AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
+           AND process_commit=$6::bigint
+           AND process_cursor IS NOT DISTINCT FROM $7::bigint
+           AND match_release IS NOT DISTINCT FROM $8`
+        : `AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
+           AND match_commit IS NOT DISTINCT FROM $6::bigint
+           AND to_char(match_reconciled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $7
+           AND match_release IS NOT DISTINCT FROM $8`;
+      const casParams = cas.process
+        ? [cas.lastScanUs, cas.processCommit, cas.processCursor, cas.matchRelease]
+        : [cas.lastScanUs, cas.matchCommit, cas.matchReconciledAtUs, cas.matchRelease];
       if (permanent) {
-        await this.db.query(
+        const res = await this.db.query(
           `UPDATE ${this.db.schema}.object_rules
             SET last_scan=now(),enabled=false,consecutive_failures=consecutive_failures+1,error=$2
-            WHERE id=$1 AND revision=$3 AND enabled`,
-          [ruleId, storedError, revision],
+            WHERE id=$1 AND revision=$3 AND enabled AND $4::boolean
+              ${casWhere}`,
+          [ruleId, storedError, cas.revision, true, ...casParams],
           tx,
         );
-      } else {
-        await this.db.query(
-          `UPDATE ${this.db.schema}.object_rules
-            SET last_scan=now(),
-                consecutive_failures=consecutive_failures+1,
-                enabled=CASE WHEN consecutive_failures+1>=$3 THEN false ELSE enabled END,
-                error=$2
-            WHERE id=$1 AND revision=$4 AND enabled`,
-          [ruleId, storedError, RULE_FAILURE_THRESHOLD, revision],
-          tx,
-        );
+        return (res.rowCount ?? 0) > 0;
       }
+      const res = await this.db.query(
+        `UPDATE ${this.db.schema}.object_rules
+          SET last_scan=now(),
+              consecutive_failures=consecutive_failures+1,
+              enabled=CASE WHEN consecutive_failures+1>=$4 THEN false ELSE enabled END,
+              error=$2
+          WHERE id=$1 AND revision=$3 AND enabled
+            ${casWhere}`,
+        [ruleId, storedError, cas.revision, RULE_FAILURE_THRESHOLD, ...casParams],
+        tx,
+      );
+      return (res.rowCount ?? 0) > 0;
     });
+    return { retryableConflict: false, updated };
   }
   /**
    * Two-phase commit-aware rule scan:
    * - Phase 0 (read-only, no locks): discovers enabled rules and skips idle rules whose owner's `change_commits`
-   *   watermark (checked inside `db.withOwner(actorOwner)` under RLS) has not advanced, avoiding idle UPDATE churn.
-   * - Phase 1 (read-only transaction, 0ms advisory lock): evaluates matches or process transitions in a consistent
-   *   snapshot without holding `pg_advisory_xact_lock_shared('publication', ontology)` or row locks.
-   * - Phase 2 (short write transaction): locks `object_rules` (`FOR UPDATE SKIP LOCKED`) with revision & cursor CAS,
-   *   takes `pg_advisory_xact_lock_shared('publication', ontology)` briefly to verify release and permissions, applies
-   *   batched writes, and emits at most one coalesced conditional `UPDATE object_rules`.
+   *   watermark (checked inside `db.withOwner(actorOwner)` under RLS) has not advanced and `security_epoch` has
+   *   not changed, avoiding idle UPDATE churn.
+   * - Phase 1 (REPEATABLE READ, READ ONLY transaction, 0ms advisory lock): evaluates matches or process transitions
+   *   in a consistent snapshot without holding `pg_advisory_xact_lock_shared('publication', ontology)` or row locks.
+   * - Phase 2 (short write transaction): locks `object_rules` (`FOR UPDATE SKIP LOCKED`) with revision, cursor,
+   *   release, and microsecond timestamp CAS, takes `pg_advisory_xact_lock_shared('publication', ontology)` briefly
+   *   to verify release and full read/write authorization, applies batched writes, and emits at most one coalesced
+   *   conditional `UPDATE object_rules`.
    */
   private async scanRule(process: boolean, wake?: Date | string | boolean): Promise<boolean> {
     const force = wake === true;
@@ -1024,6 +1057,7 @@ export class Automation {
             to_char(rule.last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_scan_us,
             to_char(rule.match_reconciled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS match_reconciled_at_us,
             o.release AS active_release,
+            (SELECT epoch::text FROM ${this.db.schema}.security_epoch WHERE singleton=true) AS security_epoch,
             (rule.match_reconciled_at IS NULL OR rule.match_reconciled_at<=now()-$2*interval '1 second') AS reconcile_due,
             ($3 > 0 AND (rule.last_scan IS NULL OR rule.last_scan<=now()-$3*interval '1 second')) AS heartbeat_due,
             (rule.last_scan IS NULL OR rule.last_scan<=now()-(CASE WHEN rule.body ? 'onModified' THEN 5 ELSE $4 END)*interval '1 second') AS retry_due
@@ -1052,6 +1086,9 @@ export class Automation {
       const hasFailures = Number(rule.consecutive_failures ?? 0) > 0 || rule.error !== null;
       const bodyObj = rule.body && typeof rule.body === 'object' ? (rule.body as Record<string, unknown>) : null;
       const intervalMs = (process ? 1 : (bodyObj && 'onModified' in bodyObj ? 5 : objectRuleSeconds)) * 1000;
+      const securityEpoch = rule.security_epoch === null || rule.security_epoch === undefined ? null : String(rule.security_epoch);
+      const cached = idleMap.get(ruleId);
+      const securityEpochChanged = !cached || cached.revision !== revision || cached.securityEpoch !== securityEpoch;
 
       // Transient failures obey retry_due pacing so temporary errors don't exhaust all 5 strikes in milliseconds.
       if (hasFailures && !force && !rule.retry_due) {
@@ -1059,6 +1096,9 @@ export class Automation {
       }
 
       const activeRelease = rule.active_release === null || rule.active_release === undefined ? null : String(rule.active_release);
+      const verifiedEffectRelease = rule.match_release === null || rule.match_release === undefined
+        ? (rule.effect_release === null || rule.effect_release === undefined ? null : String(rule.effect_release))
+        : String(rule.match_release);
       const mustRun = rule.last_scan === null
         || hasFailures
         || Boolean(rule.heartbeat_due)
@@ -1070,15 +1110,13 @@ export class Automation {
         ))
         || (process && (
           String(rule.process_cursor) !== WHOLE_PROCESS_COMMIT
-          || Boolean(bodyObj && 'effect' in bodyObj && rule.effect_release !== activeRelease)
+          || Boolean(bodyObj && 'effect' in bodyObj && verifiedEffectRelease !== activeRelease)
         ));
 
-      if (!mustRun) {
-        const cached = idleMap.get(ruleId);
+      if (!mustRun && !force && !securityEpochChanged) {
         const nowMono = performance.now();
         if (
-          !force
-          && cached
+          cached
           && cached.revision === revision
           && notifiedAt !== null
           && cached.notifiedAt === notifiedAt
@@ -1094,26 +1132,32 @@ export class Automation {
         }
         const cursor = process ? String(rule.process_commit) : String(rule.match_commit);
         if (BigInt(latest) <= BigInt(cursor)) {
-          idleMap.set(ruleId, { revision, checkedMonoMs: nowMono, notifiedAt });
+          idleMap.set(ruleId, { revision, checkedMonoMs: nowMono, notifiedAt, securityEpoch });
           continue;
         }
       }
 
-      // Phase 1: Read-only evaluation outside any publication advisory lock or row lock.
+      const cas: RuleScanCas = {
+        revision,
+        lastScanUs: rule.last_scan_us === null || rule.last_scan_us === undefined ? null : String(rule.last_scan_us),
+        process,
+        processCommit: String(rule.process_commit),
+        processCursor: rule.process_cursor === null || rule.process_cursor === undefined ? null : String(rule.process_cursor),
+        matchCommit: rule.match_commit === null || rule.match_commit === undefined ? null : String(rule.match_commit),
+        matchRelease: rule.match_release === null || rule.match_release === undefined ? null : String(rule.match_release),
+        matchReconciledAtUs: rule.match_reconciled_at_us === null || rule.match_reconciled_at_us === undefined ? null : String(rule.match_reconciled_at_us),
+      };
+      // Phase 1: Read-only evaluation in REPEATABLE READ outside any publication advisory lock or row lock.
+      let phase1Release: string | null = activeRelease;
       let plan: RuleScanPlan;
       try {
         plan = await this.db.transaction(async (client) => {
-          await this.db.query(
-            process
-              ? 'SET TRANSACTION READ ONLY'
-              : 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY',
-            [],
-            client,
-          );
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
           await this.db.setOwner(client, actorOwner);
           const principal = decodePrincipal(owner, rule.scopes, actorOwner);
           requireScope(principal, 'ontology:write');
           const model = await this.metadata.active(String(rule.ontology), client, false);
+          phase1Release = model.release;
           const access = await Access.load(this.db, principal, client);
           const input = ruleSchema.parse(rule.body);
           if ('effect' in input) {
@@ -1121,6 +1165,8 @@ export class Automation {
           }
           const { definition: body } = await this.ruleDefinition(input, principal.owner, model.document.id, client);
           this.authorize(access, model, body.steps);
+          const requiresWriteScope = body.steps.length > 0 || Boolean(body.proposal);
+          if (requiresWriteScope) access.requireWriteScope(owner);
           const graph = new Objects(this.db, model, access, client);
           const mutations = 'process' in input
             ? await this.planProcessScan(
@@ -1135,30 +1181,79 @@ export class Automation {
             release: model.release,
             visibilityDigest: access.visibilityDigest,
             requirements: access.dataRequirements(),
+            requiresWriteScope,
             access,
           };
         });
       } catch (error) {
-        await this.recordRuleScanFailure(
-          ruleId, revision, owner, String(rule.ontology), process,
+        // Guard against mid-scan publication or security-epoch switches so concurrent mutations do not count as a strike.
+        if (error instanceof PermissionDenied || error instanceof Conflict || error instanceof NotFound) {
+          let drifted = false;
+          try {
+            if (phase1Release !== null && (await this.metadata.active(String(rule.ontology))).release !== phase1Release) {
+              drifted = true;
+            }
+          } catch { /* fall through */ }
+          if (!drifted && error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+            try {
+              const currentEpoch = (await this.db.query<{ epoch: string }>(
+                `SELECT epoch::text AS epoch FROM ${this.db.schema}.security_epoch WHERE singleton=true`,
+              )).rows[0]?.epoch ?? null;
+              if (currentEpoch !== securityEpoch) drifted = true;
+            } catch { /* fall through */ }
+          }
+          if (drifted) {
+            idleMap.delete(ruleId);
+            return true;
+          }
+        }
+        const { retryableConflict, updated } = await this.recordRuleScanFailure(
+          ruleId, cas, owner, String(rule.ontology),
           Number(rule.consecutive_failures ?? 0), error,
         );
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt });
+        if (retryableConflict) {
+          idleMap.delete(ruleId);
+          return true;
+        }
+        if (!updated) {
+          idleMap.delete(ruleId);
+          continue;
+        }
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
         return true;
+      }
+
+      // Skip Phase 2 completely when Phase 1 produced zero mutations and zero object_rules column updates,
+      // preventing 0ms hot-spins and avoiding unnecessary row/advisory lock acquisitions.
+      const hasPlannedMutations = plan.matchesToUpsert.length > 0
+        || plan.matchesToUnmatch.length > 0
+        || plan.runsToInsert.length > 0
+        || plan.notificationsToInsert.length > 0
+        || plan.setLastScan !== 'keep'
+        || plan.matchCommit !== undefined
+        || plan.matchRelease !== undefined
+        || plan.matchVisibility !== undefined
+        || Boolean(plan.setReconciledAt)
+        || plan.processCommit !== undefined
+        || plan.processCursor !== undefined
+        || hasFailures;
+      if (!hasPlannedMutations) {
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        continue;
       }
 
       // Phase 2: Short atomic commit transaction.
       // Lock ordering is strictly object_rules (FOR UPDATE SKIP LOCKED) -> publication SHARED,
       // matching Automation.rule / verifyProcessTrigger and preventing 3-way deadlocks with Metadata.activate.
       let commitResult:
-        | { status: 'committed' }
+        | { status: 'committed'; mutated: boolean }
         | { status: 'skip_candidate' }
         | { status: 'retry_next' };
       try {
         commitResult = await this.db.transaction(async (tx) => {
           const locked = (
             await this.db.query(
-              `SELECT id,revision,enabled,last_scan,process_commit,process_cursor,match_commit,consecutive_failures,error,
+              `SELECT id,revision,enabled,last_scan,process_commit,process_cursor,match_commit,match_release,consecutive_failures,error,
                   to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_scan_us,
                   to_char(match_reconciled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS match_reconciled_at_us
                 FROM ${this.db.schema}.object_rules
@@ -1169,22 +1264,24 @@ export class Automation {
             )
           ).rows[0];
           if (!locked) return { status: 'skip_candidate' as const };
-          if ((locked.last_scan_us ?? null) !== (rule.last_scan_us ?? null)) {
+          if ((locked.last_scan_us ?? null) !== cas.lastScanUs) {
+            return { status: 'skip_candidate' as const };
+          }
+          if ((locked.match_release ?? null) !== cas.matchRelease) {
             return { status: 'skip_candidate' as const };
           }
           if (process) {
             if (
-              String(locked.process_commit) !== String(rule.process_commit)
-              || String(locked.process_cursor) !== String(rule.process_cursor)
+              String(locked.process_commit) !== cas.processCommit
+              || (locked.process_cursor === null || locked.process_cursor === undefined ? null : String(locked.process_cursor)) !== cas.processCursor
             ) {
               return { status: 'skip_candidate' as const };
             }
           } else {
             const lockedMatch = locked.match_commit === null ? null : String(locked.match_commit);
-            const expectedMatch = rule.match_commit === null ? null : String(rule.match_commit);
             if (
-              lockedMatch !== expectedMatch
-              || (locked.match_reconciled_at_us ?? null) !== (rule.match_reconciled_at_us ?? null)
+              lockedMatch !== cas.matchCommit
+              || (locked.match_reconciled_at_us ?? null) !== cas.matchReconciledAtUs
             ) {
               return { status: 'skip_candidate' as const };
             }
@@ -1201,6 +1298,8 @@ export class Automation {
             if (
               !(await plan.access.canReturn(plan.requirements, tx))
               || plan.access.visibilityDigest !== plan.visibilityDigest
+              || !plan.access.canReadScope(owner)
+              || (plan.requiresWriteScope && !plan.access.canWriteScope(owner))
             ) {
               return { status: 'retry_next' as const };
             }
@@ -1354,14 +1453,27 @@ export class Automation {
             );
           }
 
-          return { status: 'committed' as const };
+          const mutated = sets.length > 0
+            || plan.matchesToUpsert.length > 0
+            || plan.matchesToUnmatch.length > 0
+            || plan.runsToInsert.length > 0
+            || plan.notificationsToInsert.length > 0;
+          return { status: 'committed' as const, mutated };
         });
       } catch (error) {
-        await this.recordRuleScanFailure(
-          ruleId, revision, owner, String(rule.ontology), process,
+        const { retryableConflict, updated } = await this.recordRuleScanFailure(
+          ruleId, cas, owner, String(rule.ontology),
           Number(rule.consecutive_failures ?? 0), error,
         );
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt });
+        if (retryableConflict) {
+          idleMap.delete(ruleId);
+          return true;
+        }
+        if (!updated) {
+          idleMap.delete(ruleId);
+          continue;
+        }
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
         return true;
       }
 
@@ -1373,10 +1485,14 @@ export class Automation {
         idleMap.delete(ruleId);
         return true;
       }
+      if (!commitResult.mutated) {
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        continue;
+      }
       if (plan.setLastScan === 'null' || plan.moreBacklog) {
         idleMap.delete(ruleId);
       } else {
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt });
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
       }
       return true;
     }
@@ -1675,8 +1791,12 @@ export class Automation {
       }
     }
     const cursorMoved = next.commit !== position.commit || next.sequence !== position.sequence;
+    const verifiedEffectRelease = rule.match_release === null || rule.match_release === undefined
+      ? (rule.effect_release === null || rule.effect_release === undefined ? null : String(rule.effect_release))
+      : String(rule.match_release);
+    const verifiedReleaseChanged = 'effect' in input && verifiedEffectRelease !== model.release;
     const moreBacklog = next.sequence !== WHOLE_PROCESS_COMMIT || BigInt(next.commit) < BigInt(latest);
-    const needsTimestamp = cursorMoved || rule.last_scan === null || Boolean(rule.heartbeat_due)
+    const needsTimestamp = cursorMoved || verifiedReleaseChanged || rule.last_scan === null || Boolean(rule.heartbeat_due)
       || Number(rule.consecutive_failures ?? 0) !== 0 || rule.error !== null;
     return {
       matchesToUpsert: [],
@@ -1684,6 +1804,7 @@ export class Automation {
       runsToInsert,
       notificationsToInsert,
       ...(cursorMoved ? { processCommit: next.commit, processCursor: next.sequence } : {}),
+      ...(verifiedReleaseChanged ? { matchRelease: model.release } : {}),
       setLastScan: needsTimestamp ? 'now' : 'keep',
       moreBacklog,
     };

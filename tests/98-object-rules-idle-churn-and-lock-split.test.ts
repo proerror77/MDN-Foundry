@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dispatchAutomation } from '../apps/indexer/dispatch.js';
+import { Conflict } from '../packages/core/identity.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -10,14 +11,18 @@ import { Actions } from '../packages/runtime/actions.js';
 import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
+import { latestCommit } from '../packages/runtime/change-feed.js';
 import { Database } from '../packages/runtime/database.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
+import { Functions, withScenarioEvaluation, type FunctionHandler } from '../packages/runtime/functions.js';
 import { MachineryReviews } from '../packages/runtime/machinery-reviews.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
-import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { ScenarioEvaluations, initializeScenarioEvaluations, trialScenariosSchema } from '../packages/runtime/scenario-evaluation.js';
 import { initializeScenarioLifecycle } from '../packages/runtime/scenarios.js';
+import { objectPolicySchema } from '../packages/runtime/security.js';
 import { fixture, principal } from './platform-fixture.js';
 
 function buildProcessDocument(base: OntologyDocument, version = '1'): OntologyDocument {
@@ -49,6 +54,78 @@ function buildProcessDocument(base: OntologyDocument, version = '1'): OntologyDo
   });
   addProcessLogs(doc, [{ type: 'TestRecord', property: 'status' }]);
   return doc;
+}
+
+function buildRelatedProcessDocument(base: OntologyDocument, version = '1'): OntologyDocument {
+  const doc = buildProcessDocument(base, version);
+  doc.objectTypes.push({
+    apiName: 'RelatedItem',
+    displayName: 'Related Item',
+    description: 'Related target object for process rules and policy isolation tests',
+    primaryKey: 'id',
+    titleProperty: 'label',
+    properties: {
+      id: { description: 'ID', schema: { type: 'string' }, required: true },
+      label: { description: 'Label', schema: { type: 'string' }, required: true },
+    },
+    interfaces: {},
+  });
+  doc.linkTypes.push({
+    apiName: 'RecordRelated',
+    description: 'Links TestRecord to RelatedItem',
+    from: { type: 'TestRecord', name: 'relatedItems', cardinality: 'many' },
+    to: { type: 'RelatedItem', name: 'records', cardinality: 'many' },
+  });
+  doc.actionTypes.push({
+    apiName: 'TagRelated',
+    description: 'Internal related-object action for direct-effect process rules',
+    parameters: {
+      type: 'object',
+      properties: {
+        source: { type: 'object', properties: { type: { const: 'TestRecord' }, id: { type: 'string' } }, required: ['type', 'id'] },
+        transition: { type: 'object', properties: { type: { const: 'TestRecordStatusLog' }, id: { type: 'string' } }, required: ['type', 'id'] },
+        target: { type: 'object', properties: { type: { const: 'RelatedItem' }, id: { type: 'string' } }, required: ['type', 'id'] },
+      },
+      required: ['source', 'transition', 'target'],
+      additionalProperties: false,
+    },
+    objectParameters: { source: 'TestRecord', transition: 'TestRecordStatusLog', target: 'RelatedItem' },
+    submissionCriteria: [],
+    rules: [{
+      op: 'editObject',
+      object: { parameter: 'target' },
+      expectedRevision: { literal: 1 },
+      properties: { label: { literal: 'tagged' } },
+    }],
+    result: { type: 'RelatedItem', id: { parameter: 'target', path: ['id'] } },
+  });
+  return doc;
+}
+
+async function openRlsRoleDatabase(adminDb: Database) {
+  const rlsRole = 'eigos_rls_98_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const schemaName = adminDb.schema.slice(1, -1);
+  await adminDb.query(`
+    CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${adminDb.schema} TO "${rlsRole}";
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${rlsRole}";
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${rlsRole}";
+  `);
+  const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  rlsUrl.username = rlsRole;
+  rlsUrl.password = 'synthetic-only';
+  const rlsDb = new Database(rlsUrl.toString(), schemaName, adminDb.runtimeId, undefined, true);
+  await assertOwnerIsolation(rlsDb);
+  return {
+    rlsDb,
+    close: async () => {
+      await rlsDb.close().catch(() => {});
+      await adminDb.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} FROM "${rlsRole}"`).catch(() => {});
+      await adminDb.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ${adminDb.schema} FROM "${rlsRole}"`).catch(() => {});
+      await adminDb.query(`REVOKE USAGE ON SCHEMA ${adminDb.schema} FROM "${rlsRole}"`).catch(() => {});
+      await adminDb.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
+    },
+  };
 }
 
 async function setupProcessFixture() {
@@ -215,13 +292,26 @@ test('2. eigos_changes LISTEN wakeup + multi-page partial commit (process_cursor
     await f.objects.create({ type: 'TestRecord', id: 'wake-2' }, { id: 'wake-2', name: 'wake-obj', status: 'closed' });
 
     const deadline = Date.now() + 5000;
+    const targetCommit = BigInt(await latestCommit(f.db, principal.owner, f.db.pool));
     let runs = 0;
+    let drained = false;
     while (Date.now() < deadline) {
       runs = Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n);
-      if (runs >= 2) break;
+      const cursors = (await f.db.query<{ id: string; match_commit: string | null; process_commit: string }>(
+        `SELECT id, match_commit::text AS match_commit, process_commit::text AS process_commit
+         FROM ${f.db.schema}.object_rules WHERE id = ANY($1::uuid[])`,
+        [[objRule.id, procRule.id]],
+      )).rows;
+      const objCursor = BigInt(cursors.find(r => r.id === objRule.id)?.match_commit ?? '0');
+      const procCursor = BigInt(cursors.find(r => r.id === procRule.id)?.process_commit ?? '0');
+      if (runs >= 2 && objCursor >= targetCommit && procCursor >= targetCommit) {
+        drained = true;
+        break;
+      }
       await delay(50);
     }
     assert.equal(runs, 2, 'eigos_changes must wake both process and object-set rules immediately');
+    assert.equal(drained, true, 'Both object-set and process rule cursors must catch up to targetCommit');
 
     // Confirm zero idle churn while dispatchAutomation stays running with no further commits.
     const tracker = instrumentObjectRuleUpdates(f.db);
@@ -418,16 +508,18 @@ test('3. Concurrent Metadata.activate({online:true, lockTimeoutMs:500}) succeeds
   }
 });
 
-test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org scopes): 0 duplicate triggers, 0 RLS regressions, 0 idle churn', async () => {
+test('4. Multi-indexer concurrent CAS + real NOSUPERUSER NOBYPASSRLS (private + org scopes): 0 duplicate triggers, 0 RLS regressions, 0 idle churn', async () => {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   const schema = 'eigos_rls_cas_' + randomUUID().replaceAll('-', '');
-  const db = new Database(url, schema, undefined, undefined, true);
+  const adminDb = new Database(url, schema, undefined, undefined, true);
+  let rlsHandle: Awaited<ReturnType<typeof openRlsRoleDatabase>> | undefined;
   try {
-    await db.initialize();
-    await initializeActionUndo(db);
-    await initializeScenarioLifecycle(db);
-    await initializeAutomation(db);
-    await initializeEffects(db);
+    await adminDb.initialize();
+    await initializeActionUndo(adminDb);
+    await initializeScenarioLifecycle(adminDb);
+    await initializeScenarioEvaluations(adminDb);
+    await initializeAutomation(adminDb);
+    await initializeEffects(adminDb);
 
     const baseDoc: OntologyDocument = {
       id: 'RlsCasOntology',
@@ -462,6 +554,28 @@ test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org sc
       }],
     };
     const doc = buildProcessDocument(baseDoc, '1');
+    const adminCaps = assembleRuntime(
+      adminDb,
+      doc.functionTypes,
+      new Map([['ReadInventory', async () => ({})]]),
+      new Map([['TestInventory', { async assertCurrent() {}, async apply() { throw new Error('unused'); } }]]),
+    );
+    const adminMeta = new Metadata(adminDb, doc.id);
+    const alice = { owner: 'user:rls-alice', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(adminDb, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(adminDb, { owner: 'publisher', scopes: [] });
+    const model = await adminMeta.publish(doc, adminCaps, publisher);
+    await setGrants(adminDb, alice.owner, businessGrants(model));
+    const adminAliceAccess = await Access.load(adminDb, alice);
+
+    const orgs = new Organizations(adminDb);
+    await orgs.create(adminAliceAccess, { id: 'rls-cas-org', displayName: 'RLS CAS Org', members: [] });
+
+    // Install PostgreSQL restrictive owner RLS and switch to a real NOSUPERUSER NOBYPASSRLS role!
+    await installOwnerIsolation(adminDb);
+    rlsHandle = await openRlsRoleDatabase(adminDb);
+    const db = rlsHandle.rlsDb;
+
     const capabilities = assembleRuntime(
       db,
       doc.functionTypes,
@@ -469,20 +583,8 @@ test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org sc
       new Map([['TestInventory', { async assertCurrent() {}, async apply() { throw new Error('unused'); } }]]),
     );
     const metadata = new Metadata(db, doc.id);
-    const alice = { owner: 'user:rls-alice', scopes: ['ontology:read', 'ontology:write'] };
-    await setGrants(db, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
-    const publisher = await Access.load(db, { owner: 'publisher', scopes: [] });
-    const model = await metadata.publish(doc, capabilities, publisher);
-    await setGrants(db, alice.owner, businessGrants(model));
     const aliceAccess = await Access.load(db, alice);
-
-    const orgs = new Organizations(db);
-    await orgs.create(aliceAccess, { id: 'rls-cas-org', displayName: 'RLS CAS Org', members: [] });
-    await aliceAccess.refresh();
     const aliceOrg = aliceAccess.forOrganization('rls-cas-org');
-
-    // Enforce PostgreSQL restrictive owner RLS!
-    await installOwnerIsolation(db);
 
     const indexerA = new Automation(db, metadata, capabilities.actions);
     const indexerB = new Automation(db, metadata, capabilities.actions);
@@ -533,7 +635,7 @@ test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org sc
       }),
     );
 
-    // Initial scans under active RLS.
+    // Initial scans under active NOSUPERUSER NOBYPASSRLS enforcement.
     while (await indexerA.scanOne()) { /* drain */ }
 
     // Commit objects in BOTH private and org scopes under RLS.
@@ -548,7 +650,7 @@ test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org sc
       );
     });
 
-    // Two concurrent indexers race on the exact same rules under ENFORCE_OWNER_RLS=true!
+    // Two concurrent indexers race on the exact same rules under real NOSUPERUSER NOBYPASSRLS!
     for (let round = 0; round < 6; round++) {
       const [aObj, bObj, aProc, bProc] = await Promise.all([
         indexerA.scanObjectRules(),
@@ -559,15 +661,15 @@ test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org sc
       if (!aObj && !bObj && !aProc && !bProc) break;
     }
 
-    const runs = (await db.query<{ owner: string; actor_owner: string | null; process_trigger: unknown }>(
-      `SELECT owner, actor_owner, process_trigger FROM ${db.schema}.workflow_runs ORDER BY owner, (process_trigger IS NOT NULL)`,
+    const runs = (await adminDb.query<{ owner: string; actor_owner: string | null; process_trigger: unknown }>(
+      `SELECT owner, actor_owner, process_trigger FROM ${adminDb.schema}.workflow_runs ORDER BY owner, (process_trigger IS NOT NULL)`,
     )).rows;
     assert.equal(runs.length, 4, 'Exactly 4 runs (private obj+proc and org obj+proc) with 0 duplicates');
     assert.equal(runs.filter(r => r.owner === alice.owner).length, 2);
     assert.equal(runs.filter(r => r.owner === 'org:rls-cas-org' && r.actor_owner === alice.owner).length, 2);
 
-    const rules = (await db.query<{ id: string; enabled: boolean; consecutive_failures: number; error: string | null }>(
-      `SELECT id, enabled, consecutive_failures, error FROM ${db.schema}.object_rules WHERE id = ANY($1::uuid[])`,
+    const rules = (await adminDb.query<{ id: string; enabled: boolean; consecutive_failures: number; error: string | null }>(
+      `SELECT id, enabled, consecutive_failures, error FROM ${adminDb.schema}.object_rules WHERE id = ANY($1::uuid[])`,
       [[privObjRule.id, orgObjRule.id, privProcRule.id, orgProcRule.id]],
     )).rows;
     assert.equal(rules.length, 4);
@@ -577,18 +679,908 @@ test('4. Multi-indexer concurrent CAS + ENFORCE_OWNER_RLS=true (private + org sc
       assert.equal(r.error, null);
     }
 
-    // Subsequent 10 idle polls from BOTH indexers under RLS must produce 0 UPDATE object_rules.
+    // Subsequent 10 idle polls from BOTH indexers under real RLS must produce 0 UPDATE object_rules.
     const tracker = instrumentObjectRuleUpdates(db);
     try {
       for (let i = 0; i < 10; i++) {
         assert.equal(await indexerA.scanOne(), false);
         assert.equal(await indexerB.scanOne(), false);
       }
-      assert.equal(tracker.count(), 0, 'Idle polls under ENFORCE_OWNER_RLS=true must emit 0 UPDATE object_rules');
+      assert.equal(tracker.count(), 0, 'Idle polls under NOSUPERUSER NOBYPASSRLS must emit 0 UPDATE object_rules');
     } finally {
       tracker.restore();
     }
   } finally {
-    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+    if (rlsHandle) await rlsHandle.close();
+    try { await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`); } finally { await adminDb.close(); }
+  }
+});
+
+test('5. [P0 #1] Compatible online upgrade v1->v2 with direct-effect process rule does not hot-spin or starve other tenants', async () => {
+  const f = await setupProcessFixture();
+  try {
+    const tenantB = { owner: 'tenant-b', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(f.db, tenantB.owner, businessGrants(f.model));
+    const accessB = await Access.load(f.db, tenantB);
+    const wfB = await f.automation.workflow(accessB, f.model, {
+      name: 'Tenant B Copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'TenantBCopied' } } }],
+    });
+
+    // Tenant A saves a direct-effect process rule on v1.
+    const directRule = await f.automation.rule(f.access, f.model, {
+      name: 'Tenant A direct effect',
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      effect: { action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'DirectCopied' } } },
+      enabled: true,
+    });
+    // Tenant B saves a standard workflow process rule on v1.
+    await f.automation.rule(accessB, f.model, {
+      name: 'Tenant B closed rule',
+      workflow: wfB.id,
+      process: { type: 'TestRecordStatusLog', to: 'closed' },
+      enabled: true,
+    });
+
+    // Initial drain on v1.
+    while (await f.automation.scanProcessRules()) { /* drain */ }
+
+    // Compatible online upgrade v1 -> v2.
+    const docV2 = structuredClone(f.model.document);
+    docV2.version = '2';
+    docV2.objectTypes.find(t => t.apiName === 'TestRecord')!.description = 'Compatible v2 description';
+    const preparedV2 = await f.metadata.prepare(docV2, f.capabilities, f.publisher, undefined, undefined, { stageCandidate: false });
+    const modelV2 = await f.metadata.activate(preparedV2.release, f.capabilities, f.publisher, undefined, { online: true, lockTimeoutMs: 500 });
+
+    // Tenant B commits a matching 'closed' transition after upgrade.
+    await new Objects(f.db, modelV2, accessB).create(
+      { type: 'TestRecord', id: 'tb-1' },
+      { id: 'tb-1', name: 'tb-closed', status: 'closed' },
+    );
+
+    // Process scans must converge quickly (no 0ms hot-spin) and execute Tenant B (no starvation!).
+    let trueCount = 0;
+    for (let i = 0; i < 15; i++) {
+      if (await f.automation.scanProcessRules()) trueCount++;
+      else break;
+    }
+    assert.ok(trueCount <= 3, `Direct-effect rule must not hot-spin after v1->v2 upgrade (trueCount=${trueCount})`);
+
+    const tenantBRuns = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [tenantB.owner],
+    )).rows[0]!.n);
+    assert.equal(tenantBRuns, 1, 'Tenant B process rule must not be starved after compatible upgrade');
+
+    const directRow = (await f.db.query<{ effect_release: string | null; match_release: string | null; enabled: boolean; error: string | null }>(
+      `SELECT effect_release, match_release, enabled, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [directRule.id],
+    )).rows[0]!;
+    assert.equal(directRow.enabled, true);
+    assert.equal(directRow.error, null);
+    assert.equal(directRow.effect_release, f.model.release, 'effect_release must preserve original v1 contract baseline');
+    assert.equal(directRow.match_release, modelV2.release, 'match_release must persist verified active v2 release');
+
+    // Subsequent 10 idle polls must return false with 0 UPDATE object_rules.
+    const tracker = instrumentObjectRuleUpdates(f.db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        assert.equal(await f.automation.scanProcessRules(), false);
+      }
+      assert.equal(tracker.count(), 0, 'Post-upgrade idle polls must emit 0 UPDATE object_rules');
+    } finally {
+      tracker.restore();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('6. [P0 #2] MachineryReviews WITH scheduled evaluation suite does NOT hold publication lock during Phase 1 trial', async () => {
+  const f = await fixture();
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeScenarioEvaluations(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildProcessDocument(f.model.document, '1');
+    doc.functionTypes.push({
+      apiName: 'ScoreRecord',
+      description: 'Slow read-only metric function for scheduled evaluation',
+      parameters: {
+        type: 'object',
+        properties: { item: { type: 'object', properties: { type: { const: 'TestRecord' }, id: { type: 'string' } }, required: ['type', 'id'] } },
+        required: ['item'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object', properties: { score: { type: 'number' } }, required: ['score'], additionalProperties: false },
+    });
+
+    let evalEnteredResolve!: () => void;
+    const evalEntered = new Promise<void>(resolve => { evalEnteredResolve = resolve; });
+    let slowArmed = true;
+
+    const handlers = new Map<string, FunctionHandler>([
+      ['ReadInventory', async () => ({})],
+      ['ScoreRecord', withScenarioEvaluation(async (input, ctx) => {
+        await ctx.objects.read(input.item as { type: string; id: string });
+        if (slowArmed) {
+          slowArmed = false;
+          evalEnteredResolve();
+          await delay(1100);
+        }
+        return { score: 42 };
+      })],
+    ]);
+    const fns = new Functions(handlers, doc.functionTypes);
+    const capabilities = {
+      functions: fns,
+      describe: (m: Parameters<Functions['bindings']>[0]) => ({ functions: fns.bindings(m), sources: { TestInventory: 'stub' } }),
+    };
+    const model = await f.metadata.publish(doc, capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const access = await Access.load(f.db, principal);
+    const graph = new Objects(f.db, model, access);
+    const ref = { type: 'TestRecord', id: 'eval-rec-1' };
+    await graph.create(ref, { id: ref.id, name: 'eval-one', status: 'draft' });
+    await graph.edit(ref, 1, { status: 'active' });
+
+    const actions = new Actions(f.db, fns);
+    const evaluations = new ScenarioEvaluations(f.db, actions, fns);
+    const machinery = new MachineryReviews(f.db, f.metadata, evaluations);
+
+    const trial = trialScenariosSchema.parse({
+      cases: [{ name: 'Case1', inputs: { item: ref }, evidence: [{ object: ref, revision: 2 }] }],
+      variants: [
+        { name: 'V1', steps: [{ kind: 'check', name: 'c1', function: 'ScoreRecord', input: { item: { input: 'item' } }, path: ['score'], equals: 42 }] },
+        { name: 'V2', steps: [] },
+      ],
+      metrics: [{ name: 'm1', function: 'ScoreRecord', input: { item: { input: 'item' } }, path: ['score'] }],
+    });
+    const suite = await evaluations.saveSuite(access, model, {
+      requestId: 'eval-suite-1',
+      name: 'Scheduled eval suite',
+      trial,
+    });
+    const review = await machinery.save(access, model, {
+      revision: 0,
+      name: 'Review with eval suite',
+      type: 'TestRecordStatusLog',
+      periodDays: 7,
+      durationClock: 'recordedAt',
+      minCases: 1,
+      enabled: true,
+      evaluation: { id: suite.id, revision: suite.revision },
+    });
+
+    const docV2 = structuredClone(model.document);
+    docV2.version = '2';
+    docV2.objectTypes.find(t => t.apiName === 'TestRecord')!.description = 'V2 online activation during eval suite';
+    const preparedV2 = await f.metadata.prepare(docV2, capabilities, f.publisher, undefined, undefined, { stageCandidate: false });
+
+    const scanPromise = machinery.scanOne();
+    await evalEntered;
+
+    const activateStart = performance.now();
+    const modelV2 = await f.metadata.activate(preparedV2.release, capabilities, f.publisher, undefined, {
+      online: true,
+      lockTimeoutMs: 500,
+    });
+    const activateElapsed = performance.now() - activateStart;
+    assert.equal(modelV2.release, preparedV2.release);
+    assert.ok(activateElapsed < 500, `Metadata.activate must not block on MachineryReviews eval Phase 1 (took ${Math.round(activateElapsed)}ms)`);
+
+    assert.equal(await scanPromise, true);
+
+    // Phase 2 must have aborted cleanly on release mismatch: 0 error, 0 stale checkpoint, 0 stale evaluation_runs!
+    const afterMismatch = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
+      `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [review.id],
+    )).rows[0]!;
+    assert.equal(afterMismatch.error, null);
+    assert.equal(afterMismatch.body.checkpoint, undefined);
+    const staleEvalRuns = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.scenario_evaluation_runs`,
+    )).rows[0]!.n);
+    assert.equal(staleEvalRuns, 0, 'Stale v1 evaluation receipt must not be committed after v2 activation');
+
+    // Follow-up scan commits v2 checkpoint and v2 evaluation run cleanly.
+    assert.equal(await machinery.scanOne(), true);
+    const afterV2 = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string; evaluation?: { run: string } } } }>(
+      `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [review.id],
+    )).rows[0]!;
+    assert.equal(afterV2.error, null);
+    assert.equal(afterV2.body.checkpoint?.release, modelV2.release);
+    assert.ok(afterV2.body.checkpoint?.evaluation?.run);
+    const v2EvalRuns = (await f.db.query<{ id: string; release: string }>(
+      `SELECT id, release FROM ${f.db.schema}.scenario_evaluation_runs`,
+    )).rows;
+    assert.equal(v2EvalRuns.length, 1);
+    assert.equal(v2EvalRuns[0]!.release, modelV2.release);
+  } finally {
+    await f.close();
+  }
+});
+
+test('7. [P1 #3] Retryable PG conflicts (55P03/40001) clear idleMap so immediate retry with same notifiedAt executes', async () => {
+  const f = await setupProcessFixture();
+  try {
+    const objRule = await f.automation.rule(f.access, f.model, {
+      name: 'Retryable conflict rule',
+      workflow: f.workflow.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+    assert.equal(await f.automation.scanObjectRules(), true);
+    assert.equal(await f.automation.scanObjectRules(), false);
+
+    // Commit a matching record and pass notifiedAt, injecting 55P03 on Phase 2 advisory lock.
+    await f.objects.create({ type: 'TestRecord', id: 'retry-1' }, { id: 'retry-1', name: 'retry-one', status: 'active' });
+    const notifiedAt1 = new Date().toISOString();
+
+    const originalQuery = f.db.query.bind(f.db);
+    let failOnceCode: string | null = '55P03';
+    f.db.query = (async (text: string, values?: unknown[], client?: any) => {
+      if (failOnceCode && typeof text === 'string' && text.includes('pg_advisory_xact_lock_shared')) {
+        const code = failOnceCode;
+        failOnceCode = null;
+        const err = Object.assign(new Error(`injected ${code}`), { code });
+        throw err;
+      }
+      return originalQuery(text, values, client);
+    }) as typeof f.db.query;
+
+    try {
+      assert.equal(await f.automation.scanObjectRules(notifiedAt1), true);
+      const runsAfter55P03 = Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n);
+      assert.equal(runsAfter55P03, 0);
+
+      // Immediate retry with the EXACT SAME notifiedAt must NOT be suppressed by idleMap!
+      assert.equal(await f.automation.scanObjectRules(notifiedAt1), true);
+      const runsAfterRetry1 = Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n);
+      assert.equal(runsAfterRetry1, 1);
+
+      // Also verify 40001 serialization conflict clears idleMap.
+      await f.objects.create({ type: 'TestRecord', id: 'retry-2' }, { id: 'retry-2', name: 'retry-two', status: 'active' });
+      const notifiedAt2 = new Date(Date.now() + 1000).toISOString();
+      failOnceCode = '40001';
+      assert.equal(await f.automation.scanObjectRules(notifiedAt2), true);
+      assert.equal(await f.automation.scanObjectRules(notifiedAt2), true);
+      const runsAfterRetry2 = Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n);
+      assert.equal(runsAfterRetry2, 2);
+
+      const ruleRow = (await f.db.query<{ enabled: boolean; consecutive_failures: number; error: string | null }>(
+        `SELECT enabled, consecutive_failures, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+        [objRule.id],
+      )).rows[0]!;
+      assert.equal(ruleRow.enabled, true);
+      assert.equal(Number(ruleRow.consecutive_failures), 0);
+      assert.equal(ruleRow.error, null);
+    } finally {
+      f.db.query = originalQuery;
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('8. [P1 #4] Related-object process rule with replayFrom on empty change_commits converges cleanly without starving other rules', async () => {
+  const f = await fixture();
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildRelatedProcessDocument(f.model.document, '1');
+    const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
+
+    const ownerEmpty = { owner: 'empty-commits-owner', scopes: ['ontology:read', 'ontology:write'] };
+    const ownerActive = { owner: 'active-commits-owner', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(f.db, ownerEmpty.owner, businessGrants(model));
+    await setGrants(f.db, ownerActive.owner, businessGrants(model));
+    const accessEmpty = await Access.load(f.db, ownerEmpty);
+    const accessActive = await Access.load(f.db, ownerActive);
+
+    const actions = new Actions(f.db, f.capabilities.functions);
+    const automation = new Automation(f.db, f.metadata, actions);
+
+    const wfActive = await automation.workflow(accessActive, model, {
+      name: 'Active owner copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'CopiedActive' } } }],
+    });
+
+    // Owner with ZERO rows in change_commits creates a related-object process rule with replayFrom: '0'.
+    const replayRule = await automation.rule(accessEmpty, model, {
+      name: 'Empty owner replayFrom rule',
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      effect: {
+        action: 'TagRelated',
+        input: {},
+        related: {
+          path: ['relatedItems'],
+          sourceParameter: 'source',
+          transitionParameter: 'transition',
+          targetParameter: 'target',
+        },
+      },
+      replayFrom: '0',
+      enabled: true,
+    });
+
+    // Second owner creates a normal process rule and commits a matching transition.
+    await automation.rule(accessActive, model, {
+      name: 'Other owner process rule',
+      workflow: wfActive.id,
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      enabled: true,
+    });
+    await new Objects(f.db, model, accessActive).create(
+      { type: 'TestRecord', id: 'act-1' },
+      { id: 'act-1', name: 'act-one', status: 'active' },
+    );
+
+    // Must converge in <= 3 scans without hot-spinning or starving ownerActive!
+    let trueCount = 0;
+    for (let i = 0; i < 10; i++) {
+      if (await automation.scanProcessRules()) trueCount++;
+      else break;
+    }
+    assert.ok(trueCount <= 3, `replayFrom on empty change_commits must converge without hot-spin (trueCount=${trueCount})`);
+
+    const replayRow = (await f.db.query<{ process_commit: string; process_cursor: string }>(
+      `SELECT process_commit::text AS process_commit, process_cursor::text AS process_cursor
+       FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [replayRule.id],
+    )).rows[0]!;
+    assert.equal(replayRow.process_commit, '0');
+    assert.equal(replayRow.process_cursor, '9223372036854775807');
+
+    const activeRuns = Number((await f.db.query(
+      `SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs WHERE owner=$1`,
+      [ownerActive.owner],
+    )).rows[0]!.n);
+    assert.equal(activeRuns, 1, 'Other owner process rule must not be starved');
+
+    // Subsequent idle polls must emit 0 UPDATE object_rules.
+    const tracker = instrumentObjectRuleUpdates(f.db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        assert.equal(await automation.scanProcessRules(), false);
+      }
+      assert.equal(tracker.count(), 0);
+    } finally {
+      tracker.restore();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('9. [P1 #5] Stale multi-indexer losers fail CAS on error UPDATE and do NOT clobber succeeded Automation rules or MachineryReviews', async () => {
+  const f = await setupProcessFixture();
+  try {
+    // 9a: Automation stale loser error CAS.
+    const objRule = await f.automation.rule(f.access, f.model, {
+      name: 'CAS error guard rule',
+      workflow: f.workflow.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+    assert.equal(await f.automation.scanObjectRules(), true);
+
+    await f.objects.create({ type: 'TestRecord', id: 'cas-1' }, { id: 'cas-1', name: 'cas-one', status: 'active' });
+
+    const loserDb = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.db.schema.slice(1, -1), f.db.runtimeId);
+    const loserMeta = new Metadata(loserDb, f.model.document.id);
+    const loserAutomation = new Automation(loserDb, loserMeta, new Actions(loserDb, f.capabilities.functions));
+    const loserMachinery = new MachineryReviews(loserDb, loserMeta);
+    try {
+      let loserEnteredPhase1!: () => void;
+      let releaseLoser!: () => void;
+      const loserPhase1Entered = new Promise<void>(resolve => { loserEnteredPhase1 = resolve; });
+      const loserGate = new Promise<void>(resolve => { releaseLoser = resolve; });
+      const origLoserQuery = loserDb.query.bind(loserDb);
+      let injectAutoError = true;
+      loserDb.query = (async (text: string, values?: unknown[], client?: any) => {
+        if (injectAutoError && typeof text === 'string' && text.includes('.objects') && text.includes('SELECT')) {
+          injectAutoError = false;
+          loserEnteredPhase1();
+          await loserGate;
+          throw new Conflict('stale loser permanent failure');
+        }
+        return origLoserQuery(text, values, client);
+      }) as typeof loserDb.query;
+
+      const loserPromise = loserAutomation.scanObjectRules();
+      await loserPhase1Entered;
+
+      // Indexer A succeeds cleanly and advances match_commit + last_scan.
+      assert.equal(await f.automation.scanObjectRules(), true);
+      const afterWinner = (await f.db.query<{ enabled: boolean; consecutive_failures: number; error: string | null; match_commit: string }>(
+        `SELECT enabled, consecutive_failures, error, match_commit::text AS match_commit FROM ${f.db.schema}.object_rules WHERE id=$1`,
+        [objRule.id],
+      )).rows[0]!;
+      assert.equal(afterWinner.enabled, true);
+      assert.equal(Number(afterWinner.consecutive_failures), 0);
+      assert.equal(afterWinner.error, null);
+
+      // Release stale loser B; its permanent Conflict error UPDATE must match 0 rows and leave A's success intact!
+      releaseLoser();
+      assert.equal(await loserPromise, false, 'Stale loser whose error CAS updated 0 rows must not report work');
+      loserDb.query = origLoserQuery;
+
+      const afterLoser = (await f.db.query<{ enabled: boolean; consecutive_failures: number; error: string | null; match_commit: string }>(
+        `SELECT enabled, consecutive_failures, error, match_commit::text AS match_commit FROM ${f.db.schema}.object_rules WHERE id=$1`,
+        [objRule.id],
+      )).rows[0]!;
+      assert.equal(afterLoser.enabled, true, 'Stale loser must not disable succeeded rule');
+      assert.equal(Number(afterLoser.consecutive_failures), 0, 'Stale loser must not increment consecutive_failures');
+      assert.equal(afterLoser.error, null, 'Stale loser must not clobber error column');
+      assert.equal(afterLoser.match_commit, afterWinner.match_commit);
+
+      // 9b: MachineryReviews stale loser error CAS.
+      const review = await f.machinery.save(f.access, f.model, {
+        revision: 0,
+        name: 'CAS error guard review',
+        type: 'TestRecordStatusLog',
+        periodDays: 7,
+        durationClock: 'recordedAt',
+        minCases: 1,
+        enabled: true,
+      });
+
+      let machLoserEntered!: () => void;
+      let releaseMachLoser!: () => void;
+      const machPhase1Entered = new Promise<void>(resolve => { machLoserEntered = resolve; });
+      const machGate = new Promise<void>(resolve => { releaseMachLoser = resolve; });
+      let injectMachError = true;
+      loserDb.query = (async (text: string, values?: unknown[], client?: any) => {
+        if (injectMachError && typeof text === 'string' && text.includes('.edit_history') && text.includes('SELECT')) {
+          injectMachError = false;
+          machLoserEntered();
+          await machGate;
+          throw new Conflict('stale machinery loser error');
+        }
+        return origLoserQuery(text, values, client);
+      }) as typeof loserDb.query;
+
+      const machLoserPromise = loserMachinery.scanOne();
+      await machPhase1Entered;
+
+      // Reviewer A succeeds cleanly and commits checkpoint + last_scan + attemptedRelease.
+      assert.equal(await f.machinery.scanOne(), true);
+      const reviewAfterA = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
+        `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
+        [review.id],
+      )).rows[0]!;
+      assert.equal(reviewAfterA.error, null);
+      assert.equal(reviewAfterA.body.checkpoint?.release, f.model.release);
+
+      // Release stale machinery loser B; its failure UPDATE must match 0 rows and preserve A's clean state!
+      releaseMachLoser();
+      assert.equal(await machLoserPromise, false, 'Stale machinery loser whose error CAS updated 0 rows must return false');
+      loserDb.query = origLoserQuery;
+
+      const reviewAfterB = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
+        `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
+        [review.id],
+      )).rows[0]!;
+      assert.equal(reviewAfterB.error, null, 'Stale machinery loser must not overwrite succeeded review error');
+      assert.equal(reviewAfterB.body.checkpoint?.release, f.model.release);
+    } finally {
+      await loserDb.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('10. [P1 #6] Unrelated object_policies change during process rule Phase 1 does NOT disable or strike healthy rule', async () => {
+  const f = await fixture();
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildRelatedProcessDocument(f.model.document, '1');
+    const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const access = await Access.load(f.db, principal);
+    const objects = new Objects(f.db, model, access);
+    const actions = new Actions(f.db, f.capabilities.functions);
+    const automation = new Automation(f.db, f.metadata, actions);
+
+    const wf = await automation.workflow(access, model, {
+      name: 'Healthy process copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'HealthyCopied' } } }],
+    });
+    const procRule = await automation.rule(access, model, {
+      name: 'Healthy process rule',
+      workflow: wf.id,
+      process: { type: 'TestRecordStatusLog', to: 'active' },
+      enabled: true,
+    });
+    assert.equal(await automation.scanProcessRules(), true);
+
+    await objects.create({ type: 'TestRecord', id: 'pol-1' }, { id: 'pol-1', name: 'pol-one', status: 'active' });
+
+    // Inject an unrelated permissive object_policies write on RelatedItem mid-Phase-1 (after edit_history read, before access.refresh).
+    const originalQuery = f.db.query.bind(f.db);
+    let injectedPolicy = false;
+    f.db.query = (async (text: string, values?: unknown[], client?: any) => {
+      const res = await originalQuery(text, values, client);
+      if (!injectedPolicy && typeof text === 'string' && text.includes('.edit_history') && text.includes('SELECT')) {
+        injectedPolicy = true;
+        await originalQuery(
+          `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'RelatedItem', $2)
+           ON CONFLICT (ontology, type) DO UPDATE SET policy = EXCLUDED.policy`,
+          [model.document.id, objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'label', value: 'public' }] } })],
+        );
+      }
+      return res;
+    }) as typeof f.db.query;
+
+    try {
+      assert.equal(await automation.scanProcessRules(), true);
+      assert.equal(injectedPolicy, true);
+    } finally {
+      f.db.query = originalQuery;
+    }
+
+    // Rule must remain enabled with 0 strikes!
+    const midRow = (await f.db.query<{ enabled: boolean; consecutive_failures: number; error: string | null }>(
+      `SELECT enabled, consecutive_failures, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [procRule.id],
+    )).rows[0]!;
+    assert.equal(midRow.enabled, true, 'Unrelated policy change during Phase 1 must not disable healthy process rule');
+    assert.equal(Number(midRow.consecutive_failures), 0, 'Unrelated policy change must not record a failure strike');
+    assert.equal(midRow.error, null);
+
+    // Drain any retry_next so the transition is committed cleanly.
+    while (await automation.scanProcessRules()) { /* drain */ }
+    const runs = Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n);
+    assert.equal(runs, 1, 'Healthy process rule must still enqueue its workflow run cleanly');
+    const finalRow = (await f.db.query<{ enabled: boolean; consecutive_failures: number; error: string | null }>(
+      `SELECT enabled, consecutive_failures, error FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [procRule.id],
+    )).rows[0]!;
+    assert.equal(finalRow.enabled, true);
+    assert.equal(Number(finalRow.consecutive_failures), 0);
+    assert.equal(finalRow.error, null);
+  } finally {
+    await f.close();
+  }
+});
+
+test('11. [P1 #7] Mid-scan org editor->viewer demotion under real NOSUPERUSER NOBYPASSRLS fails closed in Phase 2 for Automation and MachineryReviews', async () => {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  const schema = 'eigos_demote_' + randomUUID().replaceAll('-', '');
+  const adminDb = new Database(url, schema, undefined, undefined, true);
+  let rlsHandle: Awaited<ReturnType<typeof openRlsRoleDatabase>> | undefined;
+  try {
+    await adminDb.initialize();
+    await initializeActionUndo(adminDb);
+    await initializeScenarioLifecycle(adminDb);
+    await initializeScenarioEvaluations(adminDb);
+    await initializeAutomation(adminDb);
+    await initializeEffects(adminDb);
+
+    const baseDoc: OntologyDocument = {
+      id: 'OrgDemoteOntology',
+      version: '1',
+      objectTypes: [{
+        apiName: 'TestRecord',
+        displayName: 'Record',
+        description: 'Test record',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          name: { description: 'Name', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {},
+      }],
+      interfaceTypes: [],
+      linkTypes: [],
+      actionTypes: [],
+      functionTypes: [
+        {
+          apiName: 'ReadInventory',
+          description: 'Synthetic inventory',
+          parameters: { type: 'object' },
+          returns: { type: 'object' },
+          source: 'TestInventory',
+        },
+        {
+          apiName: 'ScoreRecord',
+          description: 'Read-only evaluation metric',
+          parameters: {
+            type: 'object',
+            properties: { item: { type: 'object', properties: { type: { const: 'TestRecord' }, id: { type: 'string' } }, required: ['type', 'id'] } },
+            required: ['item'],
+            additionalProperties: false,
+          },
+          returns: { type: 'object', properties: { score: { type: 'number' } }, required: ['score'], additionalProperties: false },
+        },
+      ],
+      dataSources: [{
+        apiName: 'TestInventory',
+        objectType: 'TestRecord',
+        function: 'ReadInventory',
+        properties: { id: 'id', name: 'name' },
+      }],
+    };
+    const doc = buildProcessDocument(baseDoc, '1');
+    const scoreHandler = withScenarioEvaluation(async (input, ctx) => {
+      await ctx.objects.read(input.item as { type: string; id: string });
+      return { score: 10 };
+    });
+    const adminFns = new Functions(new Map<string, FunctionHandler>([['ReadInventory', async () => ({})], ['ScoreRecord', scoreHandler]]), doc.functionTypes);
+    const adminCaps = {
+      functions: adminFns,
+      describe: (m: Parameters<Functions['bindings']>[0]) => ({ functions: adminFns.bindings(m), sources: { TestInventory: 'stub' } }),
+    };
+    const adminMeta = new Metadata(adminDb, doc.id);
+    await setGrants(adminDb, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(adminDb, { owner: 'publisher', scopes: [] });
+    const model = await adminMeta.publish(doc, adminCaps, publisher);
+
+    const adminUser = { owner: 'user:demote-admin', scopes: ['ontology:read', 'ontology:write'] };
+    const bob = { owner: 'user:demote-bob', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(adminDb, adminUser.owner, businessGrants(model));
+    await setGrants(adminDb, bob.owner, businessGrants(model));
+    const adminAccess = await Access.load(adminDb, adminUser);
+
+    const orgs = new Organizations(adminDb);
+    await orgs.create(adminAccess, {
+      id: 'demote-org',
+      displayName: 'Demote Org',
+      members: [{ memberOwner: bob.owner, role: 'editor' }],
+    });
+
+    await installOwnerIsolation(adminDb);
+    rlsHandle = await openRlsRoleDatabase(adminDb);
+    const rlsDb = rlsHandle.rlsDb;
+
+    const rlsFns = new Functions(new Map<string, FunctionHandler>([['ReadInventory', async () => ({})], ['ScoreRecord', scoreHandler]]), doc.functionTypes);
+    const rlsActions = new Actions(rlsDb, rlsFns);
+    const rlsMeta = new Metadata(rlsDb, doc.id);
+    const rlsAutomation = new Automation(rlsDb, rlsMeta, rlsActions);
+    const rlsEvaluations = new ScenarioEvaluations(rlsDb, rlsActions, rlsFns);
+    const rlsMachinery = new MachineryReviews(rlsDb, rlsMeta, rlsEvaluations);
+
+    const bobAccess = await Access.load(rlsDb, bob);
+    const bobOrg = bobAccess.forOrganization('demote-org');
+
+    const orgWf = await rlsDb.withOwner(bob.owner, () =>
+      rlsAutomation.workflow(bobOrg, model, {
+        name: 'Org demote copy',
+        steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'DemoteCopied' } } }],
+      }),
+    );
+    const orgObjRule = await rlsDb.withOwner(bob.owner, () =>
+      rlsAutomation.rule(bobOrg, model, {
+        name: 'Org demote object rule',
+        workflow: orgWf.id,
+        query: { type: 'TestRecord', where: { status: 'active' } },
+        enabled: true,
+      }),
+    );
+
+    // Seed baseline object & drain initial scan while bob is editor.
+    await rlsDb.withOwner(bob.owner, async () => {
+      const objs = new Objects(rlsDb, model, bobOrg);
+      await objs.create({ type: 'TestRecord', id: 'org-seed' }, { id: 'org-seed', name: 'seed', status: 'draft' });
+    });
+    assert.equal(await rlsAutomation.scanObjectRules(), true);
+    const commitBefore = (await adminDb.query<{ match_commit: string }>(
+      `SELECT match_commit::text AS match_commit FROM ${adminDb.schema}.object_rules WHERE id=$1`,
+      [orgObjRule.id],
+    )).rows[0]!.match_commit;
+
+    // Triggering edit in org scope while bob is still editor.
+    await rlsDb.withOwner(bob.owner, async () => {
+      await new Objects(rlsDb, model, bobOrg).edit({ type: 'TestRecord', id: 'org-seed' }, 1, { status: 'active' });
+    });
+
+    // 11a: Demote bob editor -> viewer right before Phase 2 locks object_rules!
+    const origRlsQuery = rlsDb.query.bind(rlsDb);
+    let demoteOnPhase2 = true;
+    rlsDb.query = (async (text: string, values?: unknown[], client?: any) => {
+      if (demoteOnPhase2 && typeof text === 'string' && text.includes('FOR UPDATE SKIP LOCKED') && text.includes('.object_rules')) {
+        demoteOnPhase2 = false;
+        await orgs.setMember(adminAccess, { organizationId: 'demote-org', memberOwner: bob.owner, role: 'viewer' });
+      }
+      return origRlsQuery(text, values, client);
+    }) as typeof rlsDb.query;
+
+    try {
+      assert.equal(await rlsAutomation.scanObjectRules(), true);
+    } finally {
+      rlsDb.query = origRlsQuery;
+    }
+
+    // Phase 2 must have failed closed (retry_next): 0 workflow_runs, cursor unadvanced!
+    const runsAfterDemote = Number((await adminDb.query(`SELECT count(*)::int AS n FROM ${adminDb.schema}.workflow_runs`)).rows[0]!.n);
+    assert.equal(runsAfterDemote, 0, 'Demoted viewer must commit 0 workflow_runs in Phase 2');
+    const ruleAfterPhase2Abort = (await adminDb.query<{ match_commit: string; enabled: boolean }>(
+      `SELECT match_commit::text AS match_commit, enabled FROM ${adminDb.schema}.object_rules WHERE id=$1`,
+      [orgObjRule.id],
+    )).rows[0]!;
+    assert.equal(ruleAfterPhase2Abort.match_commit, commitBefore, 'Cursor must not advance when Phase 2 rejects demoted viewer');
+
+    // Follow-up scan sees viewer role in Phase 1 and permanently disables the rule with 0 workflow_runs.
+    assert.equal(await rlsAutomation.scanObjectRules(), true);
+    const ruleAfterDisable = (await adminDb.query<{ enabled: boolean; error: string | null }>(
+      `SELECT enabled, error FROM ${adminDb.schema}.object_rules WHERE id=$1`,
+      [orgObjRule.id],
+    )).rows[0]!;
+    assert.equal(ruleAfterDisable.enabled, false, 'Demoted org rule must be disabled on follow-up scan');
+    assert.ok(ruleAfterDisable.error !== null);
+    assert.equal(
+      Number((await adminDb.query(`SELECT count(*)::int AS n FROM ${adminDb.schema}.workflow_runs`)).rows[0]!.n),
+      0,
+    );
+
+    // 11b: MachineryReviews with evaluation suite — mid-scan editor -> viewer demotion under real RLS!
+    await orgs.setMember(adminAccess, { organizationId: 'demote-org', memberOwner: bob.owner, role: 'editor' });
+    await bobOrg.refresh();
+    const ref = { type: 'TestRecord', id: 'org-seed' };
+    const suite = await rlsEvaluations.saveSuite(bobOrg, model, {
+      requestId: 'org-demote-suite-1',
+      name: 'Org demote eval suite',
+      trial: trialScenariosSchema.parse({
+        cases: [{ name: 'Case1', inputs: { item: ref }, evidence: [{ object: ref, revision: 2 }] }],
+        variants: [
+          { name: 'V1', steps: [{ kind: 'check', name: 'c1', function: 'ScoreRecord', input: { item: { input: 'item' } }, path: ['score'], equals: 10 }] },
+          { name: 'V2', steps: [] },
+        ],
+        metrics: [{ name: 'm1', function: 'ScoreRecord', input: { item: { input: 'item' } }, path: ['score'] }],
+      }),
+    });
+    const review = await rlsMachinery.save(bobOrg, model, {
+      revision: 0,
+      name: 'Org demote review',
+      type: 'TestRecordStatusLog',
+      periodDays: 7,
+      durationClock: 'recordedAt',
+      minCases: 1,
+      enabled: true,
+      evaluation: { id: suite.id, revision: suite.revision },
+    });
+
+    let demoteBeforeMachPhase2 = true;
+    rlsDb.query = (async (text: string, values?: unknown[], client?: any) => {
+      if (demoteBeforeMachPhase2 && typeof text === 'string' && text.includes('FOR UPDATE SKIP LOCKED') && text.includes('.object_rules')) {
+        demoteBeforeMachPhase2 = false;
+        await orgs.setMember(adminAccess, { organizationId: 'demote-org', memberOwner: bob.owner, role: 'viewer' });
+      }
+      return origRlsQuery(text, values, client);
+    }) as typeof rlsDb.query;
+
+    try {
+      assert.equal(await rlsMachinery.scanOne(), true);
+    } finally {
+      rlsDb.query = origRlsQuery;
+    }
+
+    const evalRunsAfterDemote = Number((await adminDb.query(
+      `SELECT count(*)::int AS n FROM ${adminDb.schema}.scenario_evaluation_runs`,
+    )).rows[0]!.n);
+    assert.equal(evalRunsAfterDemote, 0, 'Demoted viewer must persist 0 scenario_evaluation_runs in Phase 2');
+    const reviewAfterDemote = (await adminDb.query<{ error: string | null; body: { checkpoint?: unknown } }>(
+      `SELECT error, body FROM ${adminDb.schema}.object_rules WHERE id=$1`,
+      [review.id],
+    )).rows[0]!;
+    assert.equal(reviewAfterDemote.body.checkpoint, undefined, 'Demoted viewer must not persist review checkpoint');
+    assert.ok(reviewAfterDemote.error !== null, 'Demoted viewer review must record permission failure');
+
+    // Re-promoting bob back to editor proves the exact same org review + evaluation suite succeeds under real NOSUPERUSER NOBYPASSRLS.
+    await orgs.setMember(adminAccess, { organizationId: 'demote-org', memberOwner: bob.owner, role: 'editor' });
+    await adminDb.query(`UPDATE ${adminDb.schema}.object_rules SET last_scan=NULL, error=NULL WHERE id=$1`, [review.id]);
+    assert.equal(await rlsMachinery.scanOne(), true);
+    const evalRunsAfterRestore = Number((await adminDb.query(
+      `SELECT count(*)::int AS n FROM ${adminDb.schema}.scenario_evaluation_runs`,
+    )).rows[0]!.n);
+    assert.equal(evalRunsAfterRestore, 1, 'Restored org editor must persist 1 scenario_evaluation_runs row under real RLS');
+    const reviewAfterRestore = (await adminDb.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
+      `SELECT error, body FROM ${adminDb.schema}.object_rules WHERE id=$1`,
+      [review.id],
+    )).rows[0]!;
+    assert.equal(reviewAfterRestore.error, null);
+    assert.equal(reviewAfterRestore.body.checkpoint?.release, model.release);
+  } finally {
+    if (rlsHandle) await rlsHandle.close();
+    try { await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`); } finally { await adminDb.close(); }
+  }
+});
+
+test('12. [P2 #8] security_epoch change and force=true bypass Phase 0 idle skip promptly with 0 writes on unrelated policy bumps', async () => {
+  const f = await fixture();
+  try {
+    await initializeActionUndo(f.db);
+    await initializeScenarioLifecycle(f.db);
+    await initializeAutomation(f.db);
+    await initializeEffects(f.db);
+
+    const doc = buildRelatedProcessDocument(f.model.document, '1');
+    const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const access = await Access.load(f.db, principal);
+    const objects = new Objects(f.db, model, access);
+    const actions = new Actions(f.db, f.capabilities.functions);
+    const automation = new Automation(f.db, f.metadata, actions);
+
+    // Seed two active TestRecords before applying a restrictive read policy.
+    await objects.create({ type: 'TestRecord', id: 'vis-1' }, { id: 'vis-1', name: 'visible-only', status: 'active' });
+    await objects.create({ type: 'TestRecord', id: 'vis-2' }, { id: 'vis-2', name: 'hidden-initially', status: 'active' });
+
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'TestRecord', $2)`,
+      [model.document.id, objectPolicySchema.parse({ read: { all: [{ op: 'equals', property: 'name', value: 'visible-only' }] } })],
+    );
+
+    const accessWithPolicy = await Access.load(f.db, principal);
+    const wf = await automation.workflow(accessWithPolicy, model, {
+      name: 'Visibility copy',
+      steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' }, name: { literal: 'VisCopied' } } }],
+    });
+    const objRule = await automation.rule(accessWithPolicy, model, {
+      name: 'Visibility object rule',
+      workflow: wf.id,
+      query: { type: 'TestRecord', where: { status: 'active' } },
+      enabled: true,
+    });
+
+    // Initial scan sees only vis-1.
+    assert.equal(await automation.scanObjectRules(), true);
+    assert.equal(await automation.scanObjectRules(), false);
+    assert.equal(
+      Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n),
+      1,
+    );
+
+    // Unrelated security_epoch bump (grant for another user; principal's visibilityDigest unchanged)
+    // must bypass Phase 0 read-only, skip Phase 2, and emit 0 UPDATE object_rules.
+    const tracker = instrumentObjectRuleUpdates(f.db);
+    try {
+      await setGrants(f.db, 'unrelated-user-epoch-bump', [{ resource: model.document.id, permission: 'view_definition' }]);
+      assert.equal(await automation.scanObjectRules(), false, 'Unrelated security_epoch bump must return false when visibility digest is unchanged');
+      assert.equal(tracker.count(), 0, 'Unrelated security_epoch bump must emit 0 UPDATE object_rules');
+    } finally {
+      tracker.restore();
+    }
+
+    // Loosen TestRecord policy WITHOUT any new change_commits row: default scanObjectRules() must react immediately!
+    await f.db.query(
+      `DELETE FROM ${f.db.schema}.object_policies WHERE ontology=$1 AND type='TestRecord'`,
+      [model.document.id],
+    );
+    assert.equal(await automation.scanObjectRules(), true, 'Policy loosening must bypass Phase 0 idle skip immediately via security_epoch');
+    assert.equal(
+      Number((await f.db.query(`SELECT count(*)::int AS n FROM ${f.db.schema}.workflow_runs`)).rows[0]!.n),
+      2,
+      'Newly visible vis-2 must trigger immediately without waiting for reconcile_due',
+    );
+    assert.equal(await automation.scanObjectRules(), false);
+
+    // force=true must bypass Phase 0 latest<=cursor even when security_epoch and change_commits did not change.
+    await f.db.query(
+      `UPDATE ${f.db.schema}.object_rules SET match_visibility='stale-forced-digest' WHERE id=$1`,
+      [objRule.id],
+    );
+    assert.equal(await automation.scanObjectRules(true), true, 'force=true must bypass Phase 0 and reconcile stale match_visibility');
+    const reconciledVis = (await f.db.query<{ match_visibility: string | null }>(
+      `SELECT match_visibility FROM ${f.db.schema}.object_rules WHERE id=$1`,
+      [objRule.id],
+    )).rows[0]!.match_visibility;
+    assert.notEqual(reconciledVis, 'stale-forced-digest');
+  } finally {
+    await f.close();
   }
 });

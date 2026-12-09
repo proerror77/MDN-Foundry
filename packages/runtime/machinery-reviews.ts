@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, requireScope } from '../core/identity.js';
 import { ontologyName } from '../ontology/schema.js';
-import { Access, type ScopedPrincipal } from './access.js';
+import { Access, PermissionDenied, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
@@ -114,6 +114,7 @@ export class MachineryReviews {
     let preparedEval: Awaited<ReturnType<ScenarioEvaluations['prepareSuiteRun']>> | undefined;
     if (definition.evaluation && !refreshOnly) {
       requireScope(access.principal, 'ontology:write');
+      access.requireWriteScope(access.principal.owner);
       if (!this.evaluations) throw new Conflict('Scheduled evaluation is unavailable');
       preparedEval = await this.evaluations.prepareSuiteRun(access, model, definition.evaluation);
       checkpoint.evaluation = {
@@ -170,10 +171,29 @@ export class MachineryReviews {
         if (skipLocked) return { status: 'release_changed' as const };
         throw new Conflict('The process publication changed');
       }
+      let securityDrifted = false;
       await this.db.withTransactionOwner(client, access.actorOwner, async () => {
-        if (!await access.canReturn(access.dataRequirements(), client))
+        try {
+          await access.refresh(client);
+        } catch (error) {
+          if (skipLocked && error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+            securityDrifted = true;
+            return;
+          }
+          throw error;
+        }
+        // Exclude temporary trial-variant scenario row requirements (rolled back at SAVEPOINT scenario_variant)
+        // while still re-verifying all live row, security-digest, grant, and org read/write scope requirements.
+        const liveRequirements = access.dataRequirements().filter(req => !req.row?.scenario);
+        if (
+          !await access.canReturn(liveRequirements, client)
+          || !access.canReadScope(access.principal.owner)
+          || (prepared.preparedEval && !access.canWriteScope(access.principal.owner))
+        ) {
           throw new Conflict('Machinery review permissions changed');
+        }
       });
+      if (securityDrifted) return { status: 'release_changed' as const };
       if (prepared.preparedEval) {
         if (!this.evaluations) throw new Conflict('Scheduled evaluation is unavailable');
         await this.evaluations.persistSuiteRun(access, model, prepared.preparedEval, client);
@@ -243,18 +263,24 @@ export class MachineryReviews {
       } catch (error) {
         const code = (error as { code?: string }).code;
         if (code === '55P03' || code === '40001' || code === '40P01') return true;
-        // If publication changed mid-computation, abort cleanly without stamping an error.
+        // If publication or security epoch drifted mid-computation, abort cleanly without stamping an error.
         try {
           if ((await this.metadata.active(row.ontology)).release !== releaseAtStart) return true;
         } catch { /* fall through to error recording */ }
-        if (!(error instanceof NotFound || error instanceof Conflict || error instanceof z.ZodError) && !code)
+        if (error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+          return true;
+        }
+        if (!(error instanceof NotFound || error instanceof Conflict || error instanceof PermissionDenied || error instanceof z.ZodError) && !code)
           process.stderr.write('Machinery review scan failed\n');
-        await this.db.query(`UPDATE ${this.db.schema}.object_rules
+        const updated = await this.db.query(`UPDATE ${this.db.schema}.object_rules
           SET last_scan=CASE WHEN $2 THEN clock_timestamp() ELSE last_scan END,
           body=jsonb_set(body,'{attemptedRelease}',to_jsonb($3::text)),
           error='Review failed; verify process permissions, publication and analysis window'
-          WHERE id=$1 AND revision=$4 AND enabled`,
-          [row.id, row.periodic_due, releaseAtStart, row.revision]);
+          WHERE id=$1 AND revision=$4 AND enabled
+            AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
+            AND (body->>'attemptedRelease') IS NOT DISTINCT FROM $6`,
+          [row.id, row.periodic_due, releaseAtStart, row.revision, row.last_scan_us ?? null, row.body.attemptedRelease ?? null]);
+        if (!updated.rowCount) continue;
         return true;
       }
     }
