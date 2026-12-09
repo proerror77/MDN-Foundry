@@ -63,8 +63,8 @@ export async function startIndexer(installation: Installation) {
     scans: [
       (since) => observations.scanCommittedChanges(since),
       () => observations.scanOne(),
-      () => automation.scanObjectRules(),
-      () => automation.scanProcessRules(),
+      (since) => automation.scanObjectRules(since),
+      (since) => automation.scanProcessRules(since),
       (since) => subscriptions.scanOne(since),
       (since) => semanticIndexer.scanOne(since),
       () => notifications.deliverOne(),
