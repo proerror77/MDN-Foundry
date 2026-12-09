@@ -157,6 +157,9 @@ export class Access {
   get organizations(): ReadonlyMap<string, OrganizationRole> {
     return this.orgMemberships;
   }
+  get securityGroups(): readonly string[] {
+    return this.security.groups;
+  }
   organizationRole(organizationId: string): OrganizationRole | undefined {
     return this.orgMemberships.get(organizationId);
   }

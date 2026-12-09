@@ -42,6 +42,18 @@ const events = z.discriminatedUnion('kind', [
     pipelineId: z.uuid(),
     inputSnapshotIds: z.array(z.uuid()).max(32).optional(),
   }),
+  z.strictObject({
+    kind: z.literal('compute'),
+    invocationId: z.uuid(),
+    endpointRid: name,
+    endpointName: name,
+    endpointKind: z.enum(['ml_model', 'llm_model', 'optimizer', 'gpu_compute', 'vector_service']),
+    functionName: name.optional(),
+    status: z.enum(['pending', 'queued', 'running', 'succeeded', 'failed', 'unknown']),
+    inputDigest: sha256,
+    outputDigest: sha256.optional(),
+    durationMs: z.number().int().nonnegative(),
+  }),
 ]);
 export type TraceEvent = z.infer<typeof events>;
 

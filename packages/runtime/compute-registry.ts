@@ -14,6 +14,7 @@ import {
   type Classification,
 } from '../ontology/classification.js';
 import { Access } from './access.js';
+import { listAppliedFunctionNames } from './component-packages.js';
 import {
   type DataConnectionDnsLookup,
   type DataConnectionSecretResolver,
@@ -22,6 +23,8 @@ import {
   validateHttpJsonUrlBase,
 } from './data-connections.js';
 import type { Database, Sql } from './database.js';
+import { appendTrace } from './execution-trace.js';
+import type { FunctionInvocationMetrics } from './function-invocations.js';
 import type { PublishedOntology } from './metadata.js';
 
 /**
@@ -94,12 +97,44 @@ export const setComputeEndpointStatusSchema = z.strictObject({
   status: computeEndpointStatusSchema,
 });
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const invokeComputeEndpointSchema = z.strictObject({
-  endpointId: z.uuid(),
+  endpointId: z.uuid().optional(),
+  name: endpointNameSchema.optional(),
+  version: versionSchema.optional(),
   functionName: z.string().min(1).max(120).optional(),
   input: z.record(z.string(), z.unknown()),
   idempotencyKey: z.string().min(1).max(128).optional(),
-});
+}).refine(
+  v => Boolean(v.endpointId || v.name),
+  { message: 'Invoke compute endpoint requires either endpointId or name' },
+);
+
+export interface FunctionComputeInvokeRequest {
+  endpointId?: string;
+  name?: string;
+  version?: string;
+  input: Record<string, unknown>;
+  idempotencyKey?: string;
+}
+
+export interface FunctionComputeBridge {
+  invoke(request: FunctionComputeInvokeRequest): Promise<ComputeInvocationRecord>;
+  invoke(
+    endpointNameOrId: string,
+    input: Record<string, unknown>,
+    options?: { version?: string; idempotencyKey?: string },
+  ): Promise<ComputeInvocationRecord>;
+}
+
+export interface ComputeInvokeAuditOptions {
+  taskId?: string;
+  scenarioId?: string;
+  requestId?: string;
+  metrics?: FunctionInvocationMetrics;
+  recordTrace?: boolean;
+}
 
 export const getComputeInvocationSchema = z.strictObject({
   invocationId: z.uuid(),
@@ -826,7 +861,11 @@ export class ComputeRegistry {
       await resolveValidatedAddresses(parsedUrl.hostname, this.allowLocalHttp, this.dnsLookup);
     }
 
-    const knownFunctions = new Set(model.resolvedDocument.functionTypes.map(fn => fn.apiName));
+    const appliedFunctionNames = await listAppliedFunctionNames(this.db, model.document.id, client);
+    const knownFunctions = new Set([
+      ...model.resolvedDocument.functionTypes.map(fn => fn.apiName),
+      ...appliedFunctionNames,
+    ]);
     const boundFunctions = [...new Set(input.boundFunctions)].sort();
     for (const fn of boundFunctions) {
       if (!knownFunctions.has(fn)) {
@@ -973,6 +1012,102 @@ export class ComputeRegistry {
     return ep;
   }
 
+  async resolveEndpoint(
+    access: Access,
+    model: PublishedOntology,
+    target: { endpointId?: string; name?: string; version?: string },
+    client?: Sql,
+  ): Promise<ComputeEndpointRecord> {
+    if (target.endpointId) {
+      const ep = await this.get(access, model, target.endpointId, client);
+      if (target.name && ep.name !== target.name) {
+        throw new InvalidInput(`Compute endpoint ${target.endpointId} name "${ep.name}" does not match requested "${target.name}"`);
+      }
+      if (target.version && ep.version !== target.version) {
+        throw new InvalidInput(`Compute endpoint ${target.endpointId} version "${ep.version}" does not match requested "${target.version}"`);
+      }
+      return ep;
+    }
+    if (!target.name) {
+      throw new InvalidInput('Compute endpoint lookup requires endpointId or name');
+    }
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const params: unknown[] = [scopeOwner, model.document.id, target.name];
+    let sql = `SELECT * FROM ${this.db.schema}.compute_endpoints WHERE owner=$1 AND ontology=$2 AND name=$3`;
+    if (target.version) {
+      params.push(target.version);
+      sql += ` AND version=$${params.length}`;
+    } else {
+      sql += ` ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC, version DESC`;
+    }
+    sql += ' LIMIT 1';
+    const { rows: [row] } = await this.db.withOwner(access.actorOwner, () => this.db.query(sql, params, client));
+    if (!row) {
+      throw new NotFound(
+        target.version
+          ? `Compute endpoint "${target.name}@${target.version}" not found`
+          : `Compute endpoint "${target.name}" not found`,
+      );
+    }
+    const ep = mapEndpointRow(row);
+    access.requireDataClassification(ep.classification);
+    return ep;
+  }
+
+  /**
+   * Builds a governed `context.compute` bridge scoped to a single Ontology Function invocation,
+   * enforcing RLS, classification, `boundFunctions`, secretRef auth, SSRF protection, and audit-trace emission.
+   */
+  createFunctionComputeBridge(
+    access: Access,
+    model: PublishedOntology,
+    functionName: string,
+    audit?: ComputeInvokeAuditOptions,
+  ): FunctionComputeBridge {
+    const invokeImpl = async (
+      arg0: FunctionComputeInvokeRequest | string,
+      arg1?: Record<string, unknown>,
+      arg2?: { version?: string; idempotencyKey?: string },
+    ): Promise<ComputeInvocationRecord> => {
+      let request: FunctionComputeInvokeRequest;
+      if (typeof arg0 === 'string') {
+        const trimmed = arg0.trim();
+        if (!trimmed) {
+          throw new InvalidInput('Compute endpoint name or ID must be a non-empty string');
+        }
+        if (!arg1 || typeof arg1 !== 'object' || Array.isArray(arg1)) {
+          throw new InvalidInput('Compute endpoint input must be a JSON object');
+        }
+        request = UUID_RE.test(trimmed)
+          ? { endpointId: trimmed, input: arg1, ...(arg2?.version ? { version: arg2.version } : {}), ...(arg2?.idempotencyKey ? { idempotencyKey: arg2.idempotencyKey } : {}) }
+          : { name: trimmed, input: arg1, ...(arg2?.version ? { version: arg2.version } : {}), ...(arg2?.idempotencyKey ? { idempotencyKey: arg2.idempotencyKey } : {}) };
+      } else if (arg0 && typeof arg0 === 'object' && !Array.isArray(arg0)) {
+        request = arg0;
+      } else {
+        throw new InvalidInput('compute.invoke requires a request object or (endpointName, input)');
+      }
+      return this.invoke(
+        access,
+        model,
+        {
+          ...(request.endpointId ? { endpointId: request.endpointId } : {}),
+          ...(request.name ? { name: request.name } : {}),
+          ...(request.version ? { version: request.version } : {}),
+          functionName,
+          input: request.input,
+          ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
+        },
+        undefined,
+        { ...audit, recordTrace: true },
+      );
+    };
+    return Object.freeze({
+      invoke: invokeImpl as FunctionComputeBridge['invoke'],
+    });
+  }
+
   async setStatus(
     access: Access,
     model: PublishedOntology,
@@ -1012,12 +1147,18 @@ export class ComputeRegistry {
     model: PublishedOntology,
     raw: unknown,
     client?: Sql,
+    audit?: ComputeInvokeAuditOptions,
   ): Promise<ComputeInvocationRecord> {
     const input = invokeComputeEndpointSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
 
-    const ep = await this.get(access, model, input.endpointId, client);
+    const ep = await this.resolveEndpoint(
+      access,
+      model,
+      { endpointId: input.endpointId, name: input.name, version: input.version },
+      client,
+    );
     if (ep.status !== 'active') {
       throw new Conflict(`Compute endpoint "${ep.name}@${ep.version}" is ${ep.status} and cannot be invoked`);
     }
@@ -1026,7 +1167,17 @@ export class ComputeRegistry {
       if (!ep.boundFunctions.includes(input.functionName)) {
         throw new Conflict(`Compute endpoint "${ep.name}" is not bound to function "${input.functionName}"`);
       }
-      access.require(model.document.id, 'execute_function', `${model.document.id}/function/${input.functionName}`);
+      const hasExecGrant = access.allows({
+        ontology: model.document.id,
+        permission: 'execute_function',
+        resource: `${model.document.id}/function/${input.functionName}`,
+      });
+      if (model.functions.has(input.functionName) || hasExecGrant) {
+        access.require(model.document.id, 'execute_function', `${model.document.id}/function/${input.functionName}`);
+      } else {
+        // Dynamically applied FDE component functions may be executed by authorized editors/admins or explicit grantees.
+        access.require(model.document.id, 'edit_definition', model.document.id);
+      }
     } else {
       access.require(model.document.id, 'edit_definition', model.document.id);
     }
@@ -1296,6 +1447,44 @@ export class ComputeRegistry {
     const settledRecord = await this.db.withOwner(access.actorOwner, () =>
       client ? settleInvocation(client) : this.db.transaction(settleInvocation),
     );
+    if (audit?.metrics) {
+      const cbKey = `compute:${ep.name}`;
+      const prev = audit.metrics.callbacks[cbKey] ?? { count: 0, durationMs: 0 };
+      audit.metrics.callbacks[cbKey] = {
+        count: prev.count + 1,
+        durationMs: prev.durationMs + settledRecord.durationMs,
+      };
+    }
+    if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId) {
+      const scenarioId = audit?.scenarioId ?? model.scenario;
+      const taskId = audit?.taskId;
+      const requestId = !taskId && !scenarioId ? (audit?.requestId ?? `compute:${settledRecord.id}`) : undefined;
+      await appendTrace(
+        this.db,
+        {
+          owner: scopeOwner,
+          release: model.release,
+          projection: model.projection,
+          ...(taskId ? { taskId } : {}),
+          ...(scenarioId ? { scenarioId } : {}),
+          ...(requestId ? { requestId } : {}),
+        },
+        {
+          kind: 'compute',
+          invocationId: settledRecord.id,
+          endpointRid: ep.rid,
+          endpointName: ep.name,
+          endpointKind: ep.kind,
+          ...(input.functionName ? { functionName: input.functionName } : {}),
+          status: settledRecord.status,
+          inputDigest: settledRecord.inputDigest,
+          ...(settledRecord.outputDigest ? { outputDigest: settledRecord.outputDigest } : {}),
+          durationMs: settledRecord.durationMs,
+        },
+        client,
+        access.dataRequirements(),
+      );
+    }
     if (outputSchemaError) {
       throw outputSchemaError;
     }

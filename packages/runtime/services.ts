@@ -185,6 +185,7 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
 
 export interface OntologyServicesOptions {
   dataConnections?: DataConnectionOptions;
+  computeRegistry?: ComputeRegistry;
 }
 
 export type OntologyService = {
@@ -488,7 +489,7 @@ export function ontologyServices(
     ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
     : undefined;
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
-  const computeRegistry = new ComputeRegistry(db, {
+  const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
     secrets: connOpts?.secrets,
     allowLocalHttp: connOpts?.allowLocalHttp,
     dnsLookup: connOpts?.dnsLookup,
@@ -1610,10 +1611,10 @@ export function ontologyServices(
   );
   register(
     'get_bundle_policy',
-    'Read required evaluation policies configured for the active Ontology.',
+    'Read required evaluation policies and trusted evaluator provenance configuration for the active Ontology.',
     emptyObjectSchema,
     false,
-    async a => ({ ontology: ontologyId, requiredPolicies: await candidateBundles.getPolicy(a, await active()) }),
+    async a => candidateBundles.getFullPolicy(a, await active()),
   );
   register(
     'create_candidate_bundle',
@@ -1853,10 +1854,13 @@ export function ontologyServices(
   );
   register(
     'register_function_component',
-    'Register a sandbox-verified Foundry Function component in the active Ontology component ledger.',
+    'Register a sandbox-verified Foundry Function component in the active Ontology component ledger and bind it as a callable Ontology Function.',
     registerFunctionComponentSchema,
     true,
-    async (a, input) => registerFunctionComponent(db, a, await active(), input),
+    async (a, input) => registerFunctionComponent(db, a, await active(), input, {
+      onRegistered: binding => functions.registerAppliedComponent(binding),
+      componentFunctions: functions.componentHost,
+    }),
   );
   register(
     'list_schema_migrations',

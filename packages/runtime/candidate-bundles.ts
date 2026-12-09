@@ -53,9 +53,94 @@ const bundleNameSchema = z.string().min(1).max(120);
 export const evaluatorKindSchema = z.enum(['pipeline_diff', 'agent_eval', 'static_check', 'human_signoff']);
 export type EvaluatorKind = z.infer<typeof evaluatorKindSchema>;
 
+export const evaluatorRoleSchema = z.enum(['admin', 'editor', 'member']);
+export type EvaluatorRole = z.infer<typeof evaluatorRoleSchema>;
+
+export const bundleArtifactKindSchema = z.enum([
+  'ontology_release',
+  'pipeline',
+  'wasm_component',
+  'agent_config',
+  'solution_config',
+  'agent_release',
+  'agent_version',
+  'policy_revision',
+  'compute_endpoint',
+  'solution_overlay',
+]);
+export type BundleArtifactKind = z.infer<typeof bundleArtifactKindSchema>;
+
+export const bundleChangeClassSchema = z.enum([
+  'schema_breaking',
+  'schema_additive',
+  'projection_change',
+  'pipeline_change',
+  'function_change',
+  'agent_change',
+  'solution_change',
+  'external_artifact_change',
+]);
+export type BundleChangeClass = z.infer<typeof bundleChangeClassSchema>;
+
+export const trustedEvaluatorRuleSchema = z.strictObject({
+  principals: z.array(z.string().min(1).max(200)).max(100).optional(),
+  roles: z.array(evaluatorRoleSchema).max(8).optional(),
+  groups: z.array(z.string().min(1).max(120)).max(50).optional(),
+  clientIds: z.array(z.string().min(1).max(120)).max(50).optional(),
+  requireDistinctFromCreator: z.boolean().optional(),
+});
+export type TrustedEvaluatorRule = z.infer<typeof trustedEvaluatorRuleSchema>;
+
+export const trustedEvaluatorEntrySchema = z.union([
+  z.array(z.string().min(1).max(200)).max(100).transform((principals): TrustedEvaluatorRule => ({ principals })),
+  trustedEvaluatorRuleSchema,
+]);
+
+export const trustedEvaluatorsByKindSchema = z.strictObject({
+  pipeline_diff: trustedEvaluatorEntrySchema.optional(),
+  agent_eval: trustedEvaluatorEntrySchema.optional(),
+  static_check: trustedEvaluatorEntrySchema.optional(),
+  human_signoff: trustedEvaluatorEntrySchema.optional(),
+});
+export type TrustedEvaluatorsByKind = {
+  pipeline_diff?: TrustedEvaluatorRule;
+  agent_eval?: TrustedEvaluatorRule;
+  static_check?: TrustedEvaluatorRule;
+  human_signoff?: TrustedEvaluatorRule;
+};
+
+export interface BundleEvaluationPolicyConfig {
+  trustedEvaluators?: TrustedEvaluatorsByKind;
+  requireDistinctFromCreator?: boolean;
+  enforcedArtifactKinds?: BundleArtifactKind[];
+  enforcedChangeClasses?: BundleChangeClass[];
+}
+
+export interface EvaluatorProvenance {
+  principal: string;
+  role?: EvaluatorRole;
+  groups?: string[];
+  clientId?: string | null;
+}
+
+export type PolicyGateStatus =
+  | 'passed'
+  | 'failed'
+  | 'missing'
+  | 'expired'
+  | 'evaluator_mismatch'
+  | 'untrusted_evaluator'
+  | 'self_signoff_rejected'
+  | 'not_applicable';
+
 export interface RequiredPolicySpec {
   policy: string;
   evaluatorKind?: EvaluatorKind;
+  trustedEvaluators?: TrustedEvaluatorRule;
+  requireDistinctFromCreator?: boolean;
+  maxAgeSeconds?: number;
+  enforcedArtifactKinds?: BundleArtifactKind[];
+  enforcedChangeClasses?: BundleChangeClass[];
 }
 
 /** A pending Solution upgrade may add requirements or specify a previously untyped evaluator. */
@@ -66,7 +151,17 @@ export function mergeBundlePolicies(current: readonly RequiredPolicySpec[], requ
     if (prior?.evaluatorKind && spec.evaluatorKind && prior.evaluatorKind !== spec.evaluatorKind) {
       throw new Conflict(`Solution requires a conflicting evaluator kind for policy "${spec.policy}"`);
     }
-    if (!prior?.evaluatorKind) merged.set(spec.policy, spec);
+    if (!prior) {
+      merged.set(spec.policy, spec);
+    } else {
+      merged.set(spec.policy, {
+        ...prior,
+        ...(spec.evaluatorKind ? { evaluatorKind: spec.evaluatorKind } : {}),
+        ...(spec.trustedEvaluators && !prior.trustedEvaluators ? { trustedEvaluators: spec.trustedEvaluators } : {}),
+        ...(spec.requireDistinctFromCreator ? { requireDistinctFromCreator: true } : {}),
+        ...(spec.maxAgeSeconds !== undefined && prior.maxAgeSeconds === undefined ? { maxAgeSeconds: spec.maxAgeSeconds } : {}),
+      });
+    }
   }
   return [...merged.values()];
 }
@@ -76,6 +171,11 @@ export const policyRequirementInputSchema = z.union([
   z.strictObject({
     policy: policyNameSchema,
     evaluatorKind: evaluatorKindSchema.optional(),
+    trustedEvaluators: trustedEvaluatorEntrySchema.optional(),
+    requireDistinctFromCreator: z.boolean().optional(),
+    maxAgeSeconds: z.number().int().min(1).max(365 * 86_400).optional(),
+    enforcedArtifactKinds: z.array(bundleArtifactKindSchema).max(16).optional(),
+    enforcedChangeClasses: z.array(bundleChangeClassSchema).max(16).optional(),
   }),
 ]);
 
@@ -138,6 +238,10 @@ export const recordBundleEvaluationSchema = z.strictObject({
 
 export const setBundlePolicySchema = z.strictObject({
   requiredPolicies: z.array(policyRequirementInputSchema).max(32),
+  trustedEvaluators: trustedEvaluatorsByKindSchema.optional(),
+  requireDistinctFromCreator: z.boolean().optional(),
+  enforcedArtifactKinds: z.array(bundleArtifactKindSchema).max(16).optional(),
+  enforcedChangeClasses: z.array(bundleChangeClassSchema).max(16).optional(),
 });
 
 export const analyzeImpactSchema = z.strictObject({
@@ -215,6 +319,7 @@ export interface BundleEvaluationRecord {
   checks: z.output<typeof evaluationCheckSchema>[];
   summary: Record<string, unknown>;
   recordedBy: string;
+  evaluatorProvenance?: EvaluatorProvenance;
   recordedAt: string;
   expiresAt: string | null;
 }
@@ -293,17 +398,23 @@ export async function initializeCandidateBundles(db: Database): Promise<void> {
       checks jsonb NOT NULL,
       summary jsonb NOT NULL DEFAULT '{}'::jsonb,
       recorded_by text NOT NULL,
+      evaluator_provenance jsonb NOT NULL DEFAULT '{}'::jsonb,
       recorded_at timestamptz NOT NULL DEFAULT now(),
       expires_at timestamptz
     );
+    ALTER TABLE ${s}.candidate_bundle_evaluations
+      ADD COLUMN IF NOT EXISTS evaluator_provenance jsonb NOT NULL DEFAULT '{}'::jsonb;
     CREATE INDEX IF NOT EXISTS candidate_bundle_evaluations_lookup
       ON ${s}.candidate_bundle_evaluations (bundle_digest, policy, sequence DESC);
     CREATE TABLE IF NOT EXISTS ${s}.bundle_evaluation_policy (
       ontology text PRIMARY KEY,
       required_policies jsonb NOT NULL,
+      policy_config jsonb NOT NULL DEFAULT '{}'::jsonb,
       updated_by text NOT NULL,
       updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE ${s}.bundle_evaluation_policy
+      ADD COLUMN IF NOT EXISTS policy_config jsonb NOT NULL DEFAULT '{}'::jsonb;
     CREATE TABLE IF NOT EXISTS ${s}.bundle_activation_receipts (
       release text PRIMARY KEY REFERENCES ${s}.releases(digest),
       bundle_digest text NOT NULL REFERENCES ${s}.candidate_bundles(bundle_digest),
@@ -312,6 +423,48 @@ export async function initializeCandidateBundles(db: Database): Promise<void> {
       activated_at timestamptz NOT NULL DEFAULT clock_timestamp()
     );
   `);
+}
+
+function normalizeTrustedEvaluatorRule(raw: unknown): TrustedEvaluatorRule | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const parsed = trustedEvaluatorEntrySchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  const rule = parsed.data;
+  const normalized: TrustedEvaluatorRule = {
+    ...(rule.principals !== undefined ? { principals: [...new Set(rule.principals)] } : {}),
+    ...(rule.roles !== undefined ? { roles: [...new Set(rule.roles)] } : {}),
+    ...(rule.groups !== undefined ? { groups: [...new Set(rule.groups)] } : {}),
+    ...(rule.clientIds !== undefined ? { clientIds: [...new Set(rule.clientIds)] } : {}),
+    ...(rule.requireDistinctFromCreator !== undefined ? { requireDistinctFromCreator: rule.requireDistinctFromCreator } : {}),
+  };
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function normalizePolicyConfig(raw: unknown): BundleEvaluationPolicyConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const rec = raw as Record<string, unknown>;
+  const config: BundleEvaluationPolicyConfig = {};
+  if (rec.trustedEvaluators && typeof rec.trustedEvaluators === 'object' && !Array.isArray(rec.trustedEvaluators)) {
+    const teRec = rec.trustedEvaluators as Record<string, unknown>;
+    const byKind: TrustedEvaluatorsByKind = {};
+    for (const kind of ['pipeline_diff', 'agent_eval', 'static_check', 'human_signoff'] as const) {
+      const rule = normalizeTrustedEvaluatorRule(teRec[kind]);
+      if (rule) byKind[kind] = rule;
+    }
+    if (Object.keys(byKind).length > 0) config.trustedEvaluators = byKind;
+  }
+  if (typeof rec.requireDistinctFromCreator === 'boolean') {
+    config.requireDistinctFromCreator = rec.requireDistinctFromCreator;
+  }
+  if (Array.isArray(rec.enforcedArtifactKinds)) {
+    const kinds = [...new Set(rec.enforcedArtifactKinds.map(k => bundleArtifactKindSchema.parse(k)))];
+    if (kinds.length > 0) config.enforcedArtifactKinds = kinds;
+  }
+  if (Array.isArray(rec.enforcedChangeClasses)) {
+    const classes = [...new Set(rec.enforcedChangeClasses.map(c => bundleChangeClassSchema.parse(c)))];
+    if (classes.length > 0) config.enforcedChangeClasses = classes;
+  }
+  return config;
 }
 
 function normalizeRequiredPolicies(raw: unknown): RequiredPolicySpec[] {
@@ -330,11 +483,215 @@ function normalizeRequiredPolicies(raw: unknown): RequiredPolicySpec[] {
       if (!seen.has(pol)) {
         seen.add(pol);
         const kind = rec.evaluatorKind !== undefined ? evaluatorKindSchema.parse(rec.evaluatorKind) : undefined;
-        out.push(kind ? { policy: pol, evaluatorKind: kind } : { policy: pol });
+        const trustedEvaluators = normalizeTrustedEvaluatorRule(rec.trustedEvaluators);
+        const requireDistinctFromCreator =
+          typeof rec.requireDistinctFromCreator === 'boolean' ? rec.requireDistinctFromCreator : undefined;
+        const maxAgeSeconds =
+          typeof rec.maxAgeSeconds === 'number' && Number.isInteger(rec.maxAgeSeconds) && rec.maxAgeSeconds > 0
+            ? rec.maxAgeSeconds
+            : undefined;
+        const enforcedArtifactKinds = Array.isArray(rec.enforcedArtifactKinds)
+          ? [...new Set(rec.enforcedArtifactKinds.map(k => bundleArtifactKindSchema.parse(k)))]
+          : undefined;
+        const enforcedChangeClasses = Array.isArray(rec.enforcedChangeClasses)
+          ? [...new Set(rec.enforcedChangeClasses.map(c => bundleChangeClassSchema.parse(c)))]
+          : undefined;
+        out.push({
+          policy: pol,
+          ...(kind ? { evaluatorKind: kind } : {}),
+          ...(trustedEvaluators ? { trustedEvaluators } : {}),
+          ...(requireDistinctFromCreator !== undefined ? { requireDistinctFromCreator } : {}),
+          ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
+          ...(enforcedArtifactKinds?.length ? { enforcedArtifactKinds } : {}),
+          ...(enforcedChangeClasses?.length ? { enforcedChangeClasses } : {}),
+        });
       }
     }
   }
   return out;
+}
+
+function parseEvaluatorProvenance(raw: unknown, recordedBy: string): EvaluatorProvenance {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { principal: recordedBy };
+  }
+  const rec = raw as Record<string, unknown>;
+  const principal = typeof rec.principal === 'string' && rec.principal ? rec.principal : recordedBy;
+  const roleParsed = evaluatorRoleSchema.safeParse(rec.role);
+  const groups = Array.isArray(rec.groups)
+    ? rec.groups.filter((g): g is string => typeof g === 'string' && g.length > 0)
+    : undefined;
+  const clientId = typeof rec.clientId === 'string' ? rec.clientId : null;
+  return {
+    principal,
+    ...(roleParsed.success ? { role: roleParsed.data } : {}),
+    ...(groups ? { groups } : {}),
+    ...(clientId !== null ? { clientId } : {}),
+  };
+}
+
+function evaluatorMatchesRule(provenance: EvaluatorProvenance, rule: TrustedEvaluatorRule): boolean {
+  const hasIdentityMatcher =
+    rule.principals !== undefined || rule.roles !== undefined || rule.groups !== undefined;
+  const hasClientMatcher = rule.clientIds !== undefined;
+  if (!hasIdentityMatcher && !hasClientMatcher) {
+    return true;
+  }
+
+  let identityOk = !hasIdentityMatcher;
+  if (hasIdentityMatcher) {
+    if (rule.principals?.some(entry => {
+      if (entry.startsWith('role:')) return provenance.role === entry.slice('role:'.length);
+      if (entry.startsWith('group:')) return Boolean(provenance.groups?.includes(entry.slice('group:'.length)));
+      return entry === provenance.principal;
+    })) {
+      identityOk = true;
+    }
+    if (!identityOk && provenance.role && rule.roles?.includes(provenance.role)) {
+      identityOk = true;
+    }
+    if (!identityOk && provenance.groups?.some(g => rule.groups?.includes(g))) {
+      identityOk = true;
+    }
+  }
+  if (!identityOk) return false;
+
+  if (hasClientMatcher) {
+    if (!provenance.clientId || !rule.clientIds?.includes(provenance.clientId)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectTrustedRules(
+  policySpec: RequiredPolicySpec | undefined,
+  evaluatorKind: EvaluatorKind,
+  policyConfig: BundleEvaluationPolicyConfig,
+): TrustedEvaluatorRule[] {
+  const rules: TrustedEvaluatorRule[] = [];
+  const byKind = policyConfig.trustedEvaluators?.[evaluatorKind];
+  if (byKind) rules.push(byKind);
+  if (policySpec?.trustedEvaluators) rules.push(policySpec.trustedEvaluators);
+  return rules;
+}
+
+function requiresDistinctFromCreator(
+  policySpec: RequiredPolicySpec | undefined,
+  evaluatorKind: EvaluatorKind,
+  policyConfig: BundleEvaluationPolicyConfig,
+): boolean {
+  if (policySpec?.requireDistinctFromCreator === true) return true;
+  if (policySpec?.trustedEvaluators?.requireDistinctFromCreator === true) return true;
+  if (policyConfig.trustedEvaluators?.[evaluatorKind]?.requireDistinctFromCreator === true) return true;
+  if (evaluatorKind === 'human_signoff' && policyConfig.requireDistinctFromCreator === true) return true;
+  return false;
+}
+
+function deriveBundleArtifactKinds(bundle: CandidateBundleRecord): Set<BundleArtifactKind> {
+  const kinds = new Set<BundleArtifactKind>(['ontology_release']);
+  if (Object.keys(bundle.manifest.pipelines ?? {}).length > 0) kinds.add('pipeline');
+  if (Object.keys(bundle.manifest.componentDigests ?? {}).length > 0) kinds.add('wasm_component');
+  if (bundle.manifest.agentConfigDigest) kinds.add('agent_config');
+  if (bundle.manifest.solutionConfigDigest) kinds.add('solution_config');
+  for (const ext of Object.values(bundle.manifest.externalArtifacts ?? {})) {
+    kinds.add(ext.kind);
+  }
+  return kinds;
+}
+
+function deriveBundleChangeClasses(
+  bundle: CandidateBundleRecord,
+  baseBundle?: CandidateBundleRecord | null,
+): Set<BundleChangeClass> {
+  const classes = new Set<BundleChangeClass>();
+  if (baseBundle) {
+    if (bundle.manifest.projectionFingerprint !== baseBundle.manifest.projectionFingerprint) {
+      classes.add('projection_change');
+      classes.add('schema_breaking');
+    } else if (bundle.manifest.ontologyRelease !== baseBundle.manifest.ontologyRelease) {
+      classes.add('schema_additive');
+    }
+    if (digest(bundle.manifest.pipelines ?? {}) !== digest(baseBundle.manifest.pipelines ?? {})) {
+      classes.add('pipeline_change');
+    }
+    if (digest(bundle.manifest.componentDigests ?? {}) !== digest(baseBundle.manifest.componentDigests ?? {})) {
+      classes.add('function_change');
+    }
+    if (bundle.manifest.agentConfigDigest !== baseBundle.manifest.agentConfigDigest) {
+      classes.add('agent_change');
+    }
+    if (bundle.manifest.solutionConfigDigest !== baseBundle.manifest.solutionConfigDigest) {
+      classes.add('solution_change');
+    }
+    if (digest(bundle.manifest.externalArtifacts ?? {}) !== digest(baseBundle.manifest.externalArtifacts ?? {})) {
+      classes.add('external_artifact_change');
+    }
+  } else {
+    classes.add('schema_additive');
+    if (Object.keys(bundle.manifest.pipelines ?? {}).length > 0) classes.add('pipeline_change');
+    if (Object.keys(bundle.manifest.componentDigests ?? {}).length > 0) classes.add('function_change');
+    if (bundle.manifest.agentConfigDigest) classes.add('agent_change');
+    if (bundle.manifest.solutionConfigDigest) classes.add('solution_change');
+    if (Object.keys(bundle.manifest.externalArtifacts ?? {}).length > 0) classes.add('external_artifact_change');
+  }
+  return classes;
+}
+
+function policyAppliesToBundle(
+  req: RequiredPolicySpec,
+  policyConfig: BundleEvaluationPolicyConfig,
+  artifactKinds: ReadonlySet<BundleArtifactKind>,
+  changeClasses: ReadonlySet<BundleChangeClass>,
+): boolean {
+  const enforcedKinds = req.enforcedArtifactKinds ?? policyConfig.enforcedArtifactKinds;
+  const enforcedClasses = req.enforcedChangeClasses ?? policyConfig.enforcedChangeClasses;
+  if (!enforcedKinds?.length && !enforcedClasses?.length) {
+    return true;
+  }
+  const matchesKind = Boolean(enforcedKinds?.some(k => artifactKinds.has(k)));
+  const matchesClass = Boolean(enforcedClasses?.some(c => changeClasses.has(c)));
+  return matchesKind || matchesClass;
+}
+
+function evaluatePolicyStatus(
+  req: RequiredPolicySpec,
+  latest: BundleEvaluationRecord | undefined,
+  bundle: CandidateBundleRecord,
+  policyConfig: BundleEvaluationPolicyConfig,
+  artifactKinds: ReadonlySet<BundleArtifactKind>,
+  changeClasses: ReadonlySet<BundleChangeClass>,
+  now: number,
+): PolicyGateStatus {
+  if (!policyAppliesToBundle(req, policyConfig, artifactKinds, changeClasses)) {
+    return 'not_applicable';
+  }
+  if (!latest || latest.bundleDigest !== bundle.bundleDigest) {
+    return 'missing';
+  }
+  if (req.evaluatorKind && latest.evaluatorKind !== req.evaluatorKind) {
+    return 'evaluator_mismatch';
+  }
+  if (requiresDistinctFromCreator(req, latest.evaluatorKind, policyConfig) && latest.recordedBy === bundle.createdBy) {
+    return 'self_signoff_rejected';
+  }
+  const trustedRules = collectTrustedRules(req, latest.evaluatorKind, policyConfig);
+  if (trustedRules.length > 0) {
+    const provenance = latest.evaluatorProvenance ?? { principal: latest.recordedBy };
+    if (!trustedRules.every(rule => evaluatorMatchesRule(provenance, rule))) {
+      return 'untrusted_evaluator';
+    }
+  }
+  if (!latest.passed) {
+    return 'failed';
+  }
+  if (latest.expiresAt && Date.parse(latest.expiresAt) <= now) {
+    return 'expired';
+  }
+  if (req.maxAgeSeconds !== undefined && (now - Date.parse(latest.recordedAt)) > req.maxAgeSeconds * 1000) {
+    return 'expired';
+  }
+  return 'passed';
 }
 
 function canonicalManifest(manifest: CandidateBundleManifest): CandidateBundleManifest {
@@ -380,6 +737,10 @@ function mapBundleRow(row: Record<string, unknown>, duplicate = false): Candidat
 }
 
 function mapEvalRow(row: Record<string, unknown>): BundleEvaluationRecord {
+  const recordedBy = String(row.recorded_by);
+  const provenance = row.evaluator_provenance && typeof row.evaluator_provenance === 'object' && Object.keys(row.evaluator_provenance as Record<string, unknown>).length > 0
+    ? parseEvaluatorProvenance(row.evaluator_provenance, recordedBy)
+    : undefined;
   return {
     id: String(row.id),
     sequence: Number(row.sequence),
@@ -392,7 +753,8 @@ function mapEvalRow(row: Record<string, unknown>): BundleEvaluationRecord {
     passed: Boolean(row.passed),
     checks: row.checks as z.output<typeof evaluationCheckSchema>[],
     summary: (row.summary as Record<string, unknown>) ?? {},
-    recordedBy: String(row.recorded_by),
+    recordedBy,
+    ...(provenance ? { evaluatorProvenance: provenance } : {}),
     recordedAt: new Date(String(row.recorded_at)).toISOString(),
     expiresAt: row.expires_at ? new Date(String(row.expires_at)).toISOString() : null,
   };
@@ -562,12 +924,13 @@ export async function requireBundleEvaluation(
     ? expectedBundleDigestOrOptions.requiredComponent
     : undefined;
 
-  const { rows: [policyRow] } = await db.query<{ required_policies: unknown }>(
-    `SELECT required_policies FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
+  const { rows: [policyRow] } = await db.query<{ required_policies: unknown; policy_config?: unknown }>(
+    `SELECT required_policies, policy_config FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
     [model.document.id],
     client,
   );
   const requiredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
+  const policyConfig = normalizePolicyConfig(policyRow?.policy_config);
   if (requiredPolicies.length === 0 && !expectedBundleDigest) {
     return undefined;
   }
@@ -654,28 +1017,46 @@ export async function requireBundleEvaluation(
     }
   }
 
+  // Load base bundle (when referenced) to evaluate change-class enforcement scope
+  let baseBundle: CandidateBundleRecord | null = null;
+  if (bundle.baseBundleDigest) {
+    const { rows: [baseRow] } = await db.query<Record<string, unknown>>(
+      `SELECT * FROM ${db.schema}.candidate_bundles WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
+      [bundle.baseBundleDigest, bundle.owner, model.document.id],
+      client,
+    );
+    if (baseRow) baseBundle = mapBundleRow(baseRow);
+  }
+  const artifactKinds = deriveBundleArtifactKinds(bundle);
+  const changeClasses = deriveBundleChangeClasses(bundle, baseBundle);
+
   // Fetch latest evaluation attestation per policy for this exact bundle_digest & owner
   const { rows: evalRows } = await db.query<Record<string, unknown>>(
-    `SELECT DISTINCT ON (policy) policy, evaluator_kind, passed, expires_at, sequence
+    `SELECT DISTINCT ON (policy) *
      FROM ${db.schema}.candidate_bundle_evaluations
      WHERE bundle_digest=$1 AND owner=$2
      ORDER BY policy, sequence DESC`,
     [bundle.bundleDigest, bundle.owner],
     client,
   );
-  const latestByPolicy = new Map(evalRows.map(r => [String(r.policy), r]));
+  const latestByPolicy = new Map(evalRows.map(r => [String(r.policy), mapEvalRow(r)]));
   const now = Date.now();
   const missingOrFailed: string[] = [];
+  const verifiedPolicyNames: string[] = [];
   for (const req of requiredPolicies) {
-    const latest = latestByPolicy.get(req.policy);
-    if (!latest) {
-      missingOrFailed.push(`${req.policy}:missing`);
-    } else if (req.evaluatorKind && String(latest.evaluator_kind) !== req.evaluatorKind) {
-      missingOrFailed.push(`${req.policy}:evaluator_mismatch`);
-    } else if (latest.passed !== true) {
-      missingOrFailed.push(`${req.policy}:failed`);
-    } else if (latest.expires_at && Date.parse(String(latest.expires_at)) <= now) {
-      missingOrFailed.push(`${req.policy}:expired`);
+    const status = evaluatePolicyStatus(
+      req,
+      latestByPolicy.get(req.policy),
+      bundle,
+      policyConfig,
+      artifactKinds,
+      changeClasses,
+      now,
+    );
+    if (status === 'passed') {
+      verifiedPolicyNames.push(req.policy);
+    } else if (status !== 'not_applicable') {
+      missingOrFailed.push(`${req.policy}:${status}`);
     }
   }
   if (missingOrFailed.length > 0) {
@@ -692,7 +1073,7 @@ export async function requireBundleEvaluation(
        projection_fingerprint = excluded.projection_fingerprint,
        verified_policies = excluded.verified_policies,
        activated_at = clock_timestamp()`,
-    [model.release, bundle.bundleDigest, projectionFingerprint, JSON.stringify(requiredPolicies.map(r => r.policy))],
+    [model.release, bundle.bundleDigest, projectionFingerprint, JSON.stringify(verifiedPolicyNames)],
     client,
   );
   return bundle;
@@ -708,6 +1089,10 @@ export class CandidateBundles {
   async setPolicy(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
     ontology: string;
     requiredPolicies: RequiredPolicySpec[];
+    trustedEvaluators?: TrustedEvaluatorsByKind;
+    requireDistinctFromCreator?: boolean;
+    enforcedArtifactKinds?: BundleArtifactKind[];
+    enforcedChangeClasses?: BundleChangeClass[];
   }> {
     const input = setBundlePolicySchema.parse(raw);
     access.require(model.document.id, 'manage_definition', model.document.id);
@@ -718,39 +1103,100 @@ export class CandidateBundles {
         throw new InvalidInput(`Duplicate policy name "${req.policy}" in requiredPolicies`);
       }
       seen.add(req.policy);
-      normalized.push(req.evaluatorKind ? { policy: req.policy, evaluatorKind: req.evaluatorKind } : { policy: req.policy });
+      const trustedRule = normalizeTrustedEvaluatorRule(req.trustedEvaluators);
+      normalized.push({
+        policy: req.policy,
+        ...(req.evaluatorKind ? { evaluatorKind: req.evaluatorKind } : {}),
+        ...(trustedRule ? { trustedEvaluators: trustedRule } : {}),
+        ...(req.requireDistinctFromCreator !== undefined ? { requireDistinctFromCreator: req.requireDistinctFromCreator } : {}),
+        ...(req.maxAgeSeconds !== undefined ? { maxAgeSeconds: req.maxAgeSeconds } : {}),
+        ...(req.enforcedArtifactKinds?.length ? { enforcedArtifactKinds: [...new Set(req.enforcedArtifactKinds)] } : {}),
+        ...(req.enforcedChangeClasses?.length ? { enforcedChangeClasses: [...new Set(req.enforcedChangeClasses)] } : {}),
+      });
     }
+    const policyConfig = normalizePolicyConfig({
+      trustedEvaluators: input.trustedEvaluators,
+      requireDistinctFromCreator: input.requireDistinctFromCreator,
+      enforcedArtifactKinds: input.enforcedArtifactKinds,
+      enforcedChangeClasses: input.enforcedChangeClasses,
+    });
     await this.db.query(
-      `INSERT INTO ${this.db.schema}.bundle_evaluation_policy (ontology, required_policies, updated_by, updated_at)
-       VALUES ($1,$2,$3,now())
+      `INSERT INTO ${this.db.schema}.bundle_evaluation_policy (ontology, required_policies, policy_config, updated_by, updated_at)
+       VALUES ($1,$2,$3,$4,now())
        ON CONFLICT (ontology) DO UPDATE SET
          required_policies = excluded.required_policies,
+         policy_config = excluded.policy_config,
          updated_by = excluded.updated_by,
          updated_at = now()`,
-      [model.document.id, JSON.stringify(normalized), access.actorOwner],
+      [model.document.id, JSON.stringify(normalized), JSON.stringify(policyConfig), access.actorOwner],
       client,
     );
-    return { ontology: model.document.id, requiredPolicies: normalized };
+    return {
+      ontology: model.document.id,
+      requiredPolicies: normalized,
+      ...(policyConfig.trustedEvaluators ? { trustedEvaluators: policyConfig.trustedEvaluators } : {}),
+      ...(policyConfig.requireDistinctFromCreator !== undefined
+        ? { requireDistinctFromCreator: policyConfig.requireDistinctFromCreator }
+        : {}),
+      ...(policyConfig.enforcedArtifactKinds ? { enforcedArtifactKinds: policyConfig.enforcedArtifactKinds } : {}),
+      ...(policyConfig.enforcedChangeClasses ? { enforcedChangeClasses: policyConfig.enforcedChangeClasses } : {}),
+    };
   }
 
   async getPolicy(access: Access, model: PublishedOntology, client?: Sql): Promise<RequiredPolicySpec[]> {
+    const full = await this.getFullPolicy(access, model, client);
+    return full.requiredPolicies;
+  }
+
+  async getFullPolicy(access: Access, model: PublishedOntology, client?: Sql): Promise<{
+    ontology: string;
+    requiredPolicies: RequiredPolicySpec[];
+    trustedEvaluators?: TrustedEvaluatorsByKind;
+    requireDistinctFromCreator?: boolean;
+    enforcedArtifactKinds?: BundleArtifactKind[];
+    enforcedChangeClasses?: BundleChangeClass[];
+  }> {
     access.require(model.document.id, 'view_definition', model.document.id);
-    const { rows: [row] } = await this.db.query<{ required_policies: unknown }>(
-      `SELECT required_policies FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
+    const { rows: [row] } = await this.db.query<{ required_policies: unknown; policy_config?: unknown }>(
+      `SELECT required_policies, policy_config FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
       [model.document.id],
       client,
     );
-    return normalizeRequiredPolicies(row?.required_policies);
+    const requiredPolicies = normalizeRequiredPolicies(row?.required_policies);
+    const policyConfig = normalizePolicyConfig(row?.policy_config);
+    return {
+      ontology: model.document.id,
+      requiredPolicies,
+      ...(policyConfig.trustedEvaluators ? { trustedEvaluators: policyConfig.trustedEvaluators } : {}),
+      ...(policyConfig.requireDistinctFromCreator !== undefined
+        ? { requireDistinctFromCreator: policyConfig.requireDistinctFromCreator }
+        : {}),
+      ...(policyConfig.enforcedArtifactKinds ? { enforcedArtifactKinds: policyConfig.enforcedArtifactKinds } : {}),
+      ...(policyConfig.enforcedChangeClasses ? { enforcedChangeClasses: policyConfig.enforcedChangeClasses } : {}),
+    };
   }
 
-  private async candidatePolicies(access: Access, model: PublishedOntology, bundleDigest: string, client?: Sql) {
-    const current = await this.getPolicy(access, model, client);
+  private async candidatePoliciesWithConfig(access: Access, model: PublishedOntology, bundleDigest: string, client?: Sql): Promise<{
+    requiredPolicies: RequiredPolicySpec[];
+    policyConfig: BundleEvaluationPolicyConfig;
+  }> {
+    const full = await this.getFullPolicy(access, model, client);
     const { rows: [pending] } = await this.db.withOwner(access.actorOwner, () => this.db.query(
       `SELECT details->'requiredPolicies' AS policies FROM ${this.db.schema}.solution_installations
        WHERE owner=$1 AND ontology=$2 AND bundle_digest=$3 AND state='upgrade_prepared' ORDER BY sequence DESC LIMIT 1`,
       [access.principal.owner, model.document.id, bundleDigest], client,
     ));
-    return mergeBundlePolicies(current, normalizeRequiredPolicies(pending?.policies));
+    return {
+      requiredPolicies: mergeBundlePolicies(full.requiredPolicies, normalizeRequiredPolicies(pending?.policies)),
+      policyConfig: {
+        ...(full.trustedEvaluators ? { trustedEvaluators: full.trustedEvaluators } : {}),
+        ...(full.requireDistinctFromCreator !== undefined
+          ? { requireDistinctFromCreator: full.requireDistinctFromCreator }
+          : {}),
+        ...(full.enforcedArtifactKinds ? { enforcedArtifactKinds: full.enforcedArtifactKinds } : {}),
+        ...(full.enforcedChangeClasses ? { enforcedChangeClasses: full.enforcedChangeClasses } : {}),
+      },
+    };
   }
 
   async create(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<CandidateBundleRecord> {
@@ -966,8 +1412,13 @@ export class CandidateBundles {
         throw new Conflict('Cannot record evaluations on a superseded candidate bundle');
       }
 
-      // Enforce required policy's configured evaluatorKind (and manage_definition for human_signoff)
-      const requiredPolicies = await this.candidatePolicies(access, model, bundle.bundleDigest, tx);
+      // Enforce required policy's configured evaluatorKind, trustedEvaluators provenance, and four-eyes separation
+      const { requiredPolicies, policyConfig } = await this.candidatePoliciesWithConfig(
+        access,
+        model,
+        bundle.bundleDigest,
+        tx,
+      );
       const policySpec = requiredPolicies.find(p => p.policy === input.policy);
       if (policySpec?.evaluatorKind) {
         if (policySpec.evaluatorKind === 'human_signoff') {
@@ -980,10 +1431,32 @@ export class CandidateBundles {
         }
       }
 
+      const provenance: EvaluatorProvenance = {
+        principal: access.actorOwner,
+        role: access.workbenchRole(model.document.id),
+        groups: [...access.securityGroups],
+        ...(access.principal.clientId ? { clientId: access.principal.clientId } : {}),
+      };
+
+      // Fail-closed four-eyes check (distinct from bundle creator)
+      if (requiresDistinctFromCreator(policySpec, input.evaluatorKind, policyConfig) && access.actorOwner === bundle.createdBy) {
+        throw new PermissionDenied(
+          `Four-eyes separation violation: ${input.evaluatorKind} for policy "${input.policy}" cannot be recorded by bundle creator "${bundle.createdBy}"`,
+        );
+      }
+
+      // Fail-closed trusted evaluator allowlist check (per evaluatorKind and/or per policy)
+      const trustedRules = collectTrustedRules(policySpec, input.evaluatorKind, policyConfig);
+      if (trustedRules.length > 0 && !trustedRules.every(rule => evaluatorMatchesRule(provenance, rule))) {
+        throw new PermissionDenied(
+          `Principal "${access.actorOwner}" is not a trusted evaluator for policy "${input.policy}" (${input.evaluatorKind})`,
+        );
+      }
+
       const { rows: [evalRow] } = await this.db.query(
         `INSERT INTO ${this.db.schema}.candidate_bundle_evaluations
-          (id, bundle_digest, owner, ontology, policy, evaluator_kind, eval_suite_digest, passed, checks, summary, recorded_by, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+          (id, bundle_digest, owner, ontology, policy, evaluator_kind, eval_suite_digest, passed, checks, summary, recorded_by, evaluator_provenance, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          RETURNING *`,
         [
           id,
@@ -997,6 +1470,7 @@ export class CandidateBundles {
           JSON.stringify(input.checks),
           JSON.stringify(input.summary),
           access.actorOwner,
+          JSON.stringify(provenance),
           input.expiresAt ?? null,
         ],
         tx,
@@ -1005,7 +1479,7 @@ export class CandidateBundles {
       // Recompute bundle state against ontology bundle_evaluation_policy
       let nextState: CandidateBundleRecord['state'] = input.passed ? 'evaluated' : 'draft';
       if (requiredPolicies.length > 0) {
-        const gate = await this.evaluateGateInternal(bundle.bundleDigest, scopeOwner, requiredPolicies, tx);
+        const gate = await this.evaluateGateInternal(bundle, requiredPolicies, policyConfig, tx);
         nextState = gate.passed ? 'approved' : (input.passed ? 'evaluated' : 'draft');
       } else if (input.passed && input.evaluatorKind === 'human_signoff') {
         nextState = 'approved';
@@ -1028,42 +1502,50 @@ export class CandidateBundles {
   }
 
   private async evaluateGateInternal(
-    bundleDigest: string,
-    owner: string,
+    bundle: CandidateBundleRecord,
     requiredPolicies: readonly RequiredPolicySpec[],
+    policyConfig: BundleEvaluationPolicyConfig,
     client?: Sql,
   ): Promise<{
     passed: boolean;
     policies: {
       policy: string;
-      status: 'passed' | 'failed' | 'missing' | 'expired' | 'evaluator_mismatch';
+      status: PolicyGateStatus;
       evaluation?: BundleEvaluationRecord;
     }[];
   }> {
+    let baseBundle: CandidateBundleRecord | null = null;
+    if (bundle.baseBundleDigest) {
+      const { rows: [baseRow] } = await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.candidate_bundles
+         WHERE bundle_digest=$1 AND owner=$2 AND ontology=$3`,
+        [bundle.baseBundleDigest, bundle.owner, bundle.ontology],
+        client,
+      );
+      if (baseRow) baseBundle = mapBundleRow(baseRow, false);
+    }
+    const artifactKinds = deriveBundleArtifactKinds(bundle);
+    const changeClasses = deriveBundleChangeClasses(bundle, baseBundle);
+
     const { rows } = await this.db.query<Record<string, unknown>>(
       `SELECT DISTINCT ON (policy) *
        FROM ${this.db.schema}.candidate_bundle_evaluations
        WHERE bundle_digest=$1 AND owner=$2
        ORDER BY policy, sequence DESC`,
-      [bundleDigest, owner],
+      [bundle.bundleDigest, bundle.owner],
       client,
     );
     const latestByPolicy = new Map(rows.map(r => [String(r.policy), mapEvalRow(r)]));
     const now = Date.now();
     const policies = requiredPolicies.map(req => {
       const latest = latestByPolicy.get(req.policy);
-      if (!latest) return { policy: req.policy, status: 'missing' as const };
-      if (req.evaluatorKind && latest.evaluatorKind !== req.evaluatorKind) {
-        return { policy: req.policy, status: 'evaluator_mismatch' as const, evaluation: latest };
-      }
-      if (!latest.passed) return { policy: req.policy, status: 'failed' as const, evaluation: latest };
-      if (latest.expiresAt && Date.parse(latest.expiresAt) <= now) {
-        return { policy: req.policy, status: 'expired' as const, evaluation: latest };
-      }
-      return { policy: req.policy, status: 'passed' as const, evaluation: latest };
+      const status = evaluatePolicyStatus(req, latest, bundle, policyConfig, artifactKinds, changeClasses, now);
+      return latest && status !== 'not_applicable' && status !== 'missing'
+        ? { policy: req.policy, status, evaluation: latest }
+        : { policy: req.policy, status };
     });
     return {
-      passed: policies.every(p => p.status === 'passed'),
+      passed: policies.every(p => p.status === 'passed' || p.status === 'not_applicable'),
       policies,
     };
   }
@@ -1079,16 +1561,22 @@ export class CandidateBundles {
     passed: boolean;
     policies: {
       policy: string;
-      status: 'passed' | 'failed' | 'missing' | 'expired' | 'evaluator_mismatch';
+      status: PolicyGateStatus;
       evaluation?: BundleEvaluationRecord;
     }[];
   }> {
     const bundle = await this.get(access, model, bundleDigest, client);
+    const { requiredPolicies, policyConfig } = await this.candidatePoliciesWithConfig(
+      access,
+      model,
+      bundleDigest,
+      client,
+    );
     const required = overrideRequiredPolicies
       ? normalizeRequiredPolicies(overrideRequiredPolicies)
-      : await this.candidatePolicies(access, model, bundleDigest, client);
+      : requiredPolicies;
     const result = await this.db.withOwner(access.actorOwner, () =>
-      this.evaluateGateInternal(bundle.bundleDigest, bundle.owner, required, client),
+      this.evaluateGateInternal(bundle, required, policyConfig, client),
     );
     return { bundleDigest: bundle.bundleDigest, ...result };
   }

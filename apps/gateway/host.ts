@@ -3,6 +3,7 @@ import { mountWorkbenchAiFdeProxy, type WorkbenchAiFdeProxyOptions } from './wor
 import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
+import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
 import {Applications} from '../../packages/runtime/applications.js';
 import { ontologyServices, OntologyServiceCache, principalScopeFingerprint } from '../../packages/runtime/services.js';
 import { unprofiled } from '../../packages/core/database-profile.js';
@@ -422,6 +423,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation)));
   }
   mountWorkbenchAiFdeProxy(app, principal, {
+    db,
     defaultOntology: ontologyId,
     ...options?.aiFde,
   });
@@ -432,6 +434,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
       FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
     });
+  const computeRegistry = new ComputeRegistry(db, {
+    secrets: configuredDataConnections?.secrets,
+    allowLocalHttp: configuredDataConnections?.allowLocalHttp,
+    dnsLookup: configuredDataConnections?.dnsLookup,
+  });
+  capabilities.functions.attachRuntime({ db, computeRegistry });
   const serviceCache = new OntologyServiceCache(
     ontologyId,
     name => ontologyServices(
@@ -442,7 +450,10 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       capabilities.effects,
       capabilities.actions,
       name,
-      configuredDataConnections ? { dataConnections: configuredDataConnections } : undefined,
+      {
+        ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
+        computeRegistry,
+      },
     ),
     options?.maxCachedOntologies,
   );
@@ -597,11 +608,30 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (input.organization !== undefined) access = access.forOrganization(input.organization);
       model = await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
     }
-    access.function(model,input.function);
-    const fnImpl = model.functions.get(input.function)?.implementation;
-    if (stream && (fnImpl?.kind !== 'component' || !fnImpl.stream)) throw new InvalidInput('This Function has no published stream');
-    const result = await capabilities.functions.invoke(model, input.function, input.input, { principal: access.principal, objects: new Objects(db, model, access),
-      signal: stream?.signal ?? AbortSignal.timeout(30000), onChunk:stream?.send }, { accessFresh: direct, deferPostRefresh: true });
+    const hasDeclaredFunction = model.functions.has(input.function);
+    const hasAppliedComponent = !hasDeclaredFunction
+      && await capabilities.functions.hasAppliedComponent(model.document.id, input.function);
+    if (hasAppliedComponent) {
+      capabilities.functions.authorizeAppliedComponent(access, model, input.function);
+      if (stream) throw new InvalidInput('This Function has no published stream');
+    } else {
+      access.function(model, input.function);
+      const fnImpl = model.functions.get(input.function)?.implementation;
+      if (stream && (fnImpl?.kind !== 'component' || !fnImpl.stream)) throw new InvalidInput('This Function has no published stream');
+    }
+    const result = await capabilities.functions.invoke(
+      model,
+      input.function,
+      input.input,
+      {
+        principal: access.principal,
+        objects: new Objects(db, model, access),
+        signal: stream?.signal ?? AbortSignal.timeout(30000),
+        onChunk: stream?.send,
+        ...(input.taskId ? { taskId: input.taskId } : {}),
+      },
+      { accessFresh: direct, deferPostRefresh: true, computeRegistry },
+    );
     await confirmReadAccess(access);
     return result;
   };
