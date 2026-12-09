@@ -1,5 +1,15 @@
 import { Conflict, FunctionFailed, InvalidInput, NotFound, ServiceUnavailable, SourceReadFailure, digest, type Principal, type ExecutionActor } from '../core/identity.js';
 import type { ComponentFunctions } from './component-functions.js';
+import {
+  loadVerifiedAppliedFunctionComponent,
+  type AppliedFunctionRuntimeKind,
+  type VerifiedAppliedFunctionComponent,
+} from './component-packages.js';
+import type {
+  ComputeRegistry,
+  FunctionComputeBridge,
+  FunctionComputeInvokeRequest,
+} from './compute-registry.js';
 import { ProviderResilience, type ProviderBudgets } from './provider-budgets.js';
 import { activeProviderResilienceScope, isObservingExternalOperations } from './external-operations.js';
 import { timeOperation } from '../core/operation-timing.js';
@@ -7,13 +17,39 @@ import type { FunctionInvocationMetrics, FunctionInvocations } from './function-
 import { validator, type Ontology, type SqlParamValue } from '../ontology/model.js';
 import { executeOntologySql } from './ontology-sql.js';
 import { Objects } from './objects.js';
+import { executeSandboxedFunction } from './sandbox-function-runner.js';
 import type { Tasks, Task } from './tasks.js';
 import { objectRefSchema, type FunctionDependencies, type ObjectRef, type OntologyDocument } from '../ontology/schema.js';
 import { legacySourceEvidence } from '../ontology/source-evidence.js';
 import type { PublishedOntology } from './metadata.js';
-import type { Sql } from './database.js';
+import type { Database, Sql } from './database.js';
 import type { Access } from './access.js';
 import type { ActionEffect } from './effects.js';
+
+export type { FunctionComputeBridge, FunctionComputeInvokeRequest };
+
+export interface AppliedFunctionInvocationResult {
+  output: unknown;
+  function: string;
+  version: string;
+  runtimeKind: AppliedFunctionRuntimeKind;
+  functionDigest: string;
+  sourceDigest: string | null;
+  wasmSha256: string | null;
+  packageDigest: string;
+  provenance: {
+    ontology: string;
+    product: string;
+    function: string;
+    version: string;
+    runtimeKind: AppliedFunctionRuntimeKind;
+    functionDigest: string;
+    sourceDigest?: string;
+    wasmSha256?: string;
+    packageDigest: string;
+    proposalId?: string;
+  };
+}
 
 export type ScenarioEvaluation = { client: Sql; evaluatedAt: number };
 
@@ -24,6 +60,8 @@ export interface InvokeOptions {
   deferPostRefresh?: boolean;
   /** Exempts a read-only reconciliation call from an open provider circuit when allowed by resilience policy. */
   allowReadReconcile?: boolean;
+  /** Optional request-scoped ComputeRegistry override for `context.compute` (inherits attached runtime registry when omitted). */
+  computeRegistry?: ComputeRegistry;
 }
 
 export interface FunctionContext {
@@ -40,6 +78,8 @@ export interface FunctionContext {
   assertDispatch?: (client: Sql) => Promise<void>;
   /** Queue a declared effect with the Action's eventual atomic commit. */
   deferEffect?: (effect: ActionEffect) => void;
+  /** Governed ML / optimizer / GPU / vector compute endpoint bridge attached when ComputeRegistry is configured. */
+  compute?: FunctionComputeBridge;
   /**
    * Stages the edits of an Action's edit Function, which `write` applies in the Action's commit. A `write` that returns
    * a reference decides the Action's result there, as a component Function does once it has run.
@@ -294,10 +334,16 @@ const sqlFunctionBinding = (definition: Definition) =>
   digest({ contract: contract(definition), version: definition.version, implementation: definition.implementation });
 export class Functions {
   private readonly registered = new Map<string, { contract: string; binding: string; handler: FunctionHandler; legacy?: string }>();
+  private readonly appliedComponents = new Map<string, VerifiedAppliedFunctionComponent>();
+  private db?: Database;
+  private computeRegistry?: ComputeRegistry;
   constructor(handlers: ReadonlyMap<string, FunctionHandler>, definitions: OntologyDocument['functionTypes'], versions: readonly VersionedFunction[] = [],
     private readonly components?: ComponentFunctions, private readonly budgets?: ProviderBudgets,
     private readonly invocations?: FunctionInvocations,
-    private readonly resilience: ProviderResilience = new ProviderResilience()) {
+    private readonly resilience: ProviderResilience = new ProviderResilience(),
+    runtime?: { db?: Database; computeRegistry?: ComputeRegistry }) {
+    this.db = runtime?.db;
+    this.computeRegistry = runtime?.computeRegistry;
     for (const definition of definitions) {
       if (definition.version) continue;
       const handler = handlers.get(definition.apiName);
@@ -311,6 +357,50 @@ export class Functions {
       const identity = key(entry.definition);
       if (!entry.implementationId || this.registered.has(identity)) throw new Error('Function versions require unique immutable implementation identities');
       this.registered.set(identity, { contract: contract(entry.definition), binding: digest({ contract: contract(entry.definition), version: entry.definition.version, implementation: entry.implementationId }), handler: entry.handler });
+    }
+  }
+  /** Attaches or updates runtime dependencies (DB for durable applied component resolution, ComputeRegistry for `context.compute`). */
+  attachRuntime(runtime: { db?: Database; computeRegistry?: ComputeRegistry }): void {
+    if (runtime.db) this.db = runtime.db;
+    if (runtime.computeRegistry) this.computeRegistry = runtime.computeRegistry;
+  }
+  /** Returns the attached ComponentFunctions host, if any. */
+  get componentHost(): ComponentFunctions | undefined {
+    return this.components;
+  }
+  /** Binds a verified applied FDE/component Function into this runtime registry. */
+  registerAppliedComponent(binding: VerifiedAppliedFunctionComponent): void {
+    this.appliedComponents.set(`${binding.ontology}:${binding.name}`, binding);
+  }
+  /** Resolves and cryptographically verifies an applied component Function (preferring durable DB verification). */
+  async resolveAppliedComponent(ontology: string, name: string): Promise<VerifiedAppliedFunctionComponent | null> {
+    if (this.db) {
+      const verified = await loadVerifiedAppliedFunctionComponent(this.db, ontology, name);
+      if (verified) {
+        this.appliedComponents.set(`${ontology}:${name}`, verified);
+        return verified;
+      }
+      this.appliedComponents.delete(`${ontology}:${name}`);
+      return null;
+    }
+    return this.appliedComponents.get(`${ontology}:${name}`) ?? null;
+  }
+  /** Returns true if an applied component Function exists for `(ontology, name)`. */
+  async hasAppliedComponent(ontology: string, name: string): Promise<boolean> {
+    return (await this.resolveAppliedComponent(ontology, name)) !== null;
+  }
+  /** Enforces authorization for invoking a dynamically registered applied component Function. */
+  authorizeAppliedComponent(access: Access, model: PublishedOntology, name: string): void {
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const hasExecGrant = access.allows({
+      ontology: model.document.id,
+      permission: 'execute_function',
+      resource: `${model.document.id}/function/${name}`,
+    });
+    if (hasExecGrant) {
+      access.require(model.document.id, 'execute_function', `${model.document.id}/function/${name}`);
+    } else {
+      access.require(model.document.id, 'edit_definition', model.document.id);
     }
   }
   versions() {
@@ -366,9 +456,17 @@ export class Functions {
   }
   async invoke(model: PublishedOntology, name: string, input: Record<string, unknown>, context: FunctionContext, options?: InvokeOptions) {
     const access = context.objects.access;
+    const definition = model.functions.get(name);
+    if (!definition) {
+      const applied = await this.resolveAppliedComponent(model.document.id, name);
+      if (applied) {
+        return await this.invokeAppliedComponent(model, applied, input, context, options);
+      }
+      access.function(model, name);
+      throw new NotFound(`Function is unavailable: ${name}`);
+    }
     access.function(model, name);
-    const definition = model.functions.get(name), entry = definition && this.registered.get(key(definition));
-    if (!definition) throw new NotFound(`Function is unavailable: ${name}`);
+    const entry = this.registered.get(key(definition));
     if (definition.implementation?.kind === 'ontology_sql') return await this.invokeOntologySql(model, definition, input, context, options);
     if (definition.implementation?.kind === 'component') return await this.invokeComponent(model, definition, input, context, options);
     if (!entry) throw new Error(`Published Function implementation is unavailable: ${name}`);
@@ -391,9 +489,24 @@ export class Functions {
         await this.budgets.take(access.principal.owner, definition.source);
         context.signal.throwIfAborted();
       }
-      return this.measure(model, definition, context, async () => {
+      return this.measure(model, definition, context, async metrics => {
         const readScope = createBoundedReadsScope(context.objects);
-        const handlerContext = { ...context, objects: readScope.objects };
+        const activeComputeRegistry = options?.computeRegistry ?? this.computeRegistry;
+        const computeBridge =
+          context.compute
+          ?? (activeComputeRegistry
+            ? activeComputeRegistry.createFunctionComputeBridge(access, model, name, {
+                taskId: context.taskId,
+                scenarioId: model.scenario,
+                requestId: context.operationId,
+                metrics,
+              })
+            : undefined);
+        const handlerContext: FunctionContext = {
+          ...context,
+          objects: readScope.objects,
+          ...(computeBridge ? { compute: computeBridge } : {}),
+        };
         let output: unknown;
         try {
           output = await timeOperation('function', async () => entry.handler(parameters, definition.edits ? handlerContext : {
@@ -432,6 +545,115 @@ export class Functions {
       ),
       context.signal,
     );
+  }
+
+  private async invokeAppliedComponent(
+    model: PublishedOntology,
+    component: VerifiedAppliedFunctionComponent,
+    input: Record<string, unknown>,
+    context: FunctionContext,
+    options?: InvokeOptions,
+  ): Promise<AppliedFunctionInvocationResult> {
+    const access = context.objects.access;
+    this.authorizeAppliedComponent(access, model, component.name);
+    context.signal.throwIfAborted();
+
+    const syntheticDef: Definition = {
+      apiName: component.name,
+      description: component.description || component.name,
+      version: component.version,
+      parameters: { type: 'object' },
+      returns: { type: 'object' },
+    };
+
+    return this.measure(model, syntheticDef, context, async metrics => {
+      const activeComputeRegistry = options?.computeRegistry ?? this.computeRegistry;
+      const computeBridge =
+        context.compute
+        ?? (activeComputeRegistry
+          ? activeComputeRegistry.createFunctionComputeBridge(access, model, component.name, {
+              taskId: context.taskId,
+              scenarioId: model.scenario,
+              requestId: context.operationId,
+              metrics,
+            })
+          : undefined);
+
+      let output: unknown;
+      if (component.runtimeKind === 'wasm_component') {
+        if (!this.components) {
+          throw new ServiceUnavailable(`Component Functions are unavailable in this runtime: ${component.name}`);
+        }
+        output = await timeOperation(
+          'function',
+          () =>
+            this.components!.invoke(
+              component.name,
+              {
+                kind: 'component',
+                sha256: component.wasmSha256!,
+                limits: component.wasmLimits ?? { fuel: 100_000_000, memoryMb: 64, deadlineMs: 5_000 },
+              },
+              input,
+              context.signal,
+              { ...context, ...(computeBridge ? { compute: computeBridge } : {}) },
+              { metrics },
+            ),
+          component.name,
+        );
+      } else {
+        output = await timeOperation(
+          'function',
+          () =>
+            executeSandboxedFunction({
+              name: component.name,
+              language: component.language,
+              source: component.source!,
+              expectedSourceDigest: component.sourceDigest!,
+              input,
+              signal: context.signal,
+              timeoutMs: component.timeoutMs,
+              computeInvoke: computeBridge
+                ? (arg0, arg1, arg2) =>
+                    (computeBridge.invoke as (a: unknown, b?: unknown, c?: unknown) => Promise<unknown>)(
+                      arg0,
+                      arg1,
+                      arg2,
+                    )
+                : undefined,
+            }),
+          component.name,
+        );
+      }
+
+      context.signal.throwIfAborted();
+      if (!options?.deferPostRefresh) {
+        await access.refresh(context.scenarioEvaluation?.client);
+      }
+
+      return {
+        output,
+        function: component.name,
+        version: component.version,
+        runtimeKind: component.runtimeKind,
+        functionDigest: component.functionDigest,
+        sourceDigest: component.sourceDigest ?? null,
+        wasmSha256: component.wasmSha256 ?? null,
+        packageDigest: component.packageDigest,
+        provenance: {
+          ontology: model.document.id,
+          product: component.product,
+          function: component.name,
+          version: component.version,
+          runtimeKind: component.runtimeKind,
+          functionDigest: component.functionDigest,
+          ...(component.sourceDigest ? { sourceDigest: component.sourceDigest } : {}),
+          ...(component.wasmSha256 ? { wasmSha256: component.wasmSha256 } : {}),
+          packageDigest: component.packageDigest,
+          ...(component.proposalId ? { proposalId: component.proposalId } : {}),
+        },
+      };
+    });
   }
 
   private measure<T>(model: PublishedOntology, definition: Definition, context: FunctionContext,

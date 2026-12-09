@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, digest } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import {
   componentImplementationSchema,
@@ -14,10 +14,17 @@ import {
   type RequiredComponentBinding,
   type RequiredPolicySpec,
 } from './candidate-bundles.js';
-import { ComponentFunctions, componentWorld } from './component-functions.js';
+import { ComponentFunctions, componentWorld, initializeFunctionArtifacts } from './component-functions.js';
 import { DataConnections, type DataConnectionOptions } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import { canReuseProjectionInPlace, type Bindings, type Metadata, type PublishedOntology } from './metadata.js';
+import {
+  checkFunctionSourceSafety,
+  computeFunctionSourceDigest,
+  RUNTIME_SANDBOX_DEFAULT_TIMEOUT_MS,
+  RUNTIME_SANDBOX_MAX_TIMEOUT_MS,
+  verifyFunctionInQuickJsSandbox,
+} from './sandbox-function-runner.js';
 import { solutionOverlaySchema, type SolutionOverlay } from './solution-packages.js';
 
 /**
@@ -318,7 +325,14 @@ const functionTestCaseSchema = z.strictObject({
   name: z.string().min(1).max(120),
   input: z.unknown(),
   expectedOutput: z.unknown(),
+  mockCompute: z.record(z.string(), z.unknown()).optional(),
 });
+
+const defaultWasmLimits = {
+  fuel: 100_000_000,
+  memoryMb: 64,
+  deadlineMs: 5_000,
+} as const;
 
 export const registerFunctionComponentSchema = z.strictObject({
   name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,79}$/),
@@ -326,51 +340,215 @@ export const registerFunctionComponentSchema = z.strictObject({
   language: z.enum(['typescript', 'javascript']).default('javascript'),
   version: semverSchema.default('1.0.0'),
   description: z.string().min(1).max(1000).default('AI FDE verified Foundry function'),
-  source: z.string().min(1).max(32_768),
-  sourceDigest: sha256Schema,
-  testCases: z.array(functionTestCaseSchema).min(1).max(20),
+  source: z.string().min(1).max(32_768).optional(),
+  sourceDigest: sha256Schema.optional(),
+  testCases: z.array(functionTestCaseSchema).min(1).max(20).optional(),
+  wasmBase64: z.string().min(1).max(24 * 1024 * 1024).optional(),
+  wasmSha256: sha256Schema.optional(),
+  wasmLimits: componentImplementationSchema.shape.limits.optional(),
+  timeoutMs: z.number().int().min(50).max(RUNTIME_SANDBOX_MAX_TIMEOUT_MS).optional(),
   targetObjectType: ontologyName.optional(),
   proposalId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
-});
+}).refine(
+  val => Boolean(val.wasmBase64 && val.wasmSha256) || Boolean(val.source && val.sourceDigest && val.testCases?.length),
+  { message: 'Function component requires either verified JS/TS (source, sourceDigest, testCases) or Wasm (wasmBase64, wasmSha256)' },
+);
 
 export type RegisterFunctionComponentInput = z.infer<typeof registerFunctionComponentSchema>;
 
+export type AppliedFunctionRuntimeKind = 'sandbox_js' | 'wasm_component';
+
+export interface VerifiedAppliedFunctionComponent {
+  ontology: string;
+  product: string;
+  name: string;
+  version: string;
+  functionKind: 'row_transform' | 'query_function';
+  language: 'typescript' | 'javascript';
+  runtimeKind: AppliedFunctionRuntimeKind;
+  description: string;
+  functionDigest: string;
+  packageDigest: string;
+  source?: string;
+  sourceDigest?: string;
+  wasmSha256?: string;
+  wasmLimits?: z.output<typeof componentImplementationSchema.shape.limits>;
+  timeoutMs: number;
+  targetObjectType?: string;
+  proposalId?: string;
+  appliedBy: string;
+  appliedAt: string;
+}
+
+export interface RegisterFunctionComponentOptions {
+  onRegistered?: (binding: VerifiedAppliedFunctionComponent) => void;
+  componentFunctions?: ComponentFunctions;
+}
+
+export function computeFunctionComponentDigest(spec: {
+  ontology: string;
+  name: string;
+  version: string;
+  functionKind: 'row_transform' | 'query_function';
+  runtimeKind: AppliedFunctionRuntimeKind;
+  language?: 'typescript' | 'javascript';
+  sourceDigest?: string;
+  wasmSha256?: string;
+  targetObjectType?: string;
+}): string {
+  return digest({
+    ontology: spec.ontology,
+    name: spec.name,
+    version: spec.version,
+    functionKind: spec.functionKind,
+    runtimeKind: spec.runtimeKind,
+    ...(spec.language ? { language: spec.language } : {}),
+    ...(spec.sourceDigest ? { sourceDigest: spec.sourceDigest.toLowerCase() } : {}),
+    ...(spec.wasmSha256 ? { wasmSha256: spec.wasmSha256.toLowerCase() } : {}),
+    ...(spec.targetObjectType ? { targetObjectType: spec.targetObjectType } : {}),
+  });
+}
+
+function functionComponentProductSlug(name: string): string {
+  const slugBase = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .toLowerCase()
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56) || 'function';
+  return `fn-${slugBase}`;
+}
+
 /**
- * Registers a sandbox-verified Foundry Function component (e.g. Row Transform or Query Function)
- * into Foundry's governed `applied_component_packages` and append-only `applied_component_history`
- * ledger without mutating active Ontology projections.
+ * Registers a sandbox-verified Foundry Function component (JS/TS sandboxed component and/or
+ * Wasm component artifact) into Foundry's governed `applied_component_packages` and append-only
+ * `applied_component_history` ledger, and binds it as a callable Ontology Function without
+ * mutating active Ontology projections.
  */
 export async function registerFunctionComponent(
   db: Database,
   access: Access,
   model: PublishedOntology,
   raw: unknown,
+  options?: RegisterFunctionComponentOptions,
 ): Promise<AppliedComponentPackageRecord & {
   name: string;
   functionKind: 'row_transform' | 'query_function';
   language: 'typescript' | 'javascript';
-  sourceDigest: string;
+  runtimeKind: AppliedFunctionRuntimeKind;
+  callable: true;
+  functionDigest: string;
+  sourceDigest: string | null;
+  wasmSha256: string | null;
   testCount: number;
 }> {
   const input = registerFunctionComponentSchema.parse(raw);
   access.require(model.document.id, 'edit_definition', model.document.id);
-  const actualSourceDigest = createHash('sha256').update(input.source, 'utf8').digest('hex');
-  if (actualSourceDigest !== input.sourceDigest.toLowerCase()) {
-    throw new Conflict('Function sourceDigest does not match source bytes');
-  }
   if (input.targetObjectType && !model.objects.has(input.targetObjectType)) {
     throw new InvalidInput(`Unknown targetObjectType "${input.targetObjectType}"`);
   }
-  const slugBase = input.name
-    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .toLowerCase()
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 56) || 'function';
-  const product = `fn-${slugBase}`;
+
+  let actualSourceDigest: string | undefined;
+  let actualWasmSha256: string | undefined;
+  let wasmBytes: Buffer | undefined;
+
+  if (input.wasmBase64 || input.wasmSha256) {
+    if (!input.wasmBase64 || !input.wasmSha256) {
+      throw new InvalidInput('Both wasmBase64 and wasmSha256 are required when registering a Wasm component artifact');
+    }
+    wasmBytes = Buffer.from(input.wasmBase64, 'base64');
+    if (wasmBytes.length === 0 || wasmBytes.length > (16 << 20)) {
+      throw new InvalidInput('Wasm component artifact must be between 1 byte and 16 MiB');
+    }
+    actualWasmSha256 = createHash('sha256').update(wasmBytes).digest('hex');
+    if (actualWasmSha256 !== input.wasmSha256.toLowerCase()) {
+      throw new Conflict('Function wasmSha256 does not match decoded Wasm bytes');
+    }
+  }
+
+  if (input.source !== undefined) {
+    if (!input.sourceDigest) {
+      throw new InvalidInput('Function source requires sourceDigest');
+    }
+    actualSourceDigest = computeFunctionSourceDigest(input.source);
+    if (actualSourceDigest !== input.sourceDigest.toLowerCase()) {
+      throw new Conflict('Function sourceDigest does not match source bytes');
+    }
+    const safetyViolations = checkFunctionSourceSafety(input.source);
+    if (safetyViolations.length > 0) {
+      throw new PermissionDenied(safetyViolations[0]!);
+    }
+    if (!input.testCases || input.testCases.length === 0) {
+      throw new InvalidInput('Verified JS/TS function component requires at least 1 passing unit test');
+    }
+    const verification = await verifyFunctionInQuickJsSandbox({
+      name: input.name,
+      kind: input.functionKind,
+      language: input.language,
+      source: input.source,
+      testCases: input.testCases,
+    });
+    if (verification.securityRejected) {
+      throw new PermissionDenied(verification.diagnostics[0]?.error ?? 'Function source rejected by sandbox security policy');
+    }
+    if (!verification.ok) {
+      throw new Conflict(
+        verification.diagnostics[0]?.error
+        ?? `Function sandbox verification failed (${verification.passedCount}/${verification.totalCount})`,
+      );
+    }
+  }
+
+  const runtimeKind: AppliedFunctionRuntimeKind = actualWasmSha256 ? 'wasm_component' : 'sandbox_js';
+  const wasmLimits = actualWasmSha256 ? (input.wasmLimits ?? { ...defaultWasmLimits }) : undefined;
+  const timeoutMs = input.timeoutMs ?? RUNTIME_SANDBOX_DEFAULT_TIMEOUT_MS;
+  const product = functionComponentProductSlug(input.name);
+  const functionDigest = computeFunctionComponentDigest({
+    ontology: model.document.id,
+    name: input.name,
+    version: input.version,
+    functionKind: input.functionKind,
+    runtimeKind,
+    language: input.language,
+    sourceDigest: actualSourceDigest,
+    wasmSha256: actualWasmSha256,
+    targetObjectType: input.targetObjectType,
+  });
+
+  if (wasmBytes && actualWasmSha256) {
+    if (options?.componentFunctions) {
+      try {
+        await options.componentFunctions.upload(wasmBytes, access.principal);
+      } catch (err) {
+        // If no external function-host is configured, persist verified artifact bytes in DB so digest verification still holds.
+        await initializeFunctionArtifacts(db);
+        await db.query(
+          `INSERT INTO ${db.schema}.function_artifacts(sha256, bytes, size, world, uploaded_by)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (sha256) DO NOTHING`,
+          [actualWasmSha256, wasmBytes, wasmBytes.length, componentWorld, access.actorOwner],
+        );
+        if (err instanceof InvalidInput || err instanceof Conflict || err instanceof PermissionDenied) {
+          throw err;
+        }
+      }
+    } else {
+      await initializeFunctionArtifacts(db);
+      await db.query(
+        `INSERT INTO ${db.schema}.function_artifacts(sha256, bytes, size, world, uploaded_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (sha256) DO NOTHING`,
+        [actualWasmSha256, wasmBytes, wasmBytes.length, componentWorld, access.actorOwner],
+      );
+    }
+  }
+
+  const archiveDigest = actualWasmSha256 ?? actualSourceDigest ?? functionDigest;
   const manifest: Record<string, unknown> = {
-    format: 'mdn-function-source-v1',
+    format: runtimeKind === 'wasm_component' ? 'mdn-function-wasm-v1' : 'mdn-function-source-v1',
     kind: 'function',
+    runtimeKind,
+    callable: true,
     product,
     name: input.name,
     functionKind: input.functionKind,
@@ -378,9 +556,11 @@ export async function registerFunctionComponent(
     version: input.version,
     description: input.description,
     ontology: model.document.id,
-    source: input.source,
-    sourceDigest: actualSourceDigest,
-    testCases: input.testCases,
+    functionDigest,
+    timeoutMs,
+    ...(input.source !== undefined ? { source: input.source, sourceDigest: actualSourceDigest } : {}),
+    ...(input.testCases ? { testCases: input.testCases } : {}),
+    ...(actualWasmSha256 ? { wasmSha256: actualWasmSha256, wasmLimits } : {}),
     ...(input.targetObjectType ? { targetObjectType: input.targetObjectType } : {}),
     ...(input.proposalId ? { proposalId: input.proposalId } : {}),
   };
@@ -415,7 +595,7 @@ export async function registerFunctionComponent(
         product,
         input.version,
         packageDigest,
-        actualSourceDigest,
+        archiveDigest,
         model.release,
         previousRelease,
         JSON.stringify(manifest),
@@ -432,7 +612,7 @@ export async function registerFunctionComponent(
         product,
         input.version,
         packageDigest,
-        actualSourceDigest,
+        archiveDigest,
         model.release,
         previousRelease,
         access.actorOwner,
@@ -442,14 +622,230 @@ export async function registerFunctionComponent(
     return mapAppliedComponentRow(rows[0]!);
   });
 
+  const binding: VerifiedAppliedFunctionComponent = {
+    ontology: model.document.id,
+    product,
+    name: input.name,
+    version: input.version,
+    functionKind: input.functionKind,
+    language: input.language,
+    runtimeKind,
+    description: input.description,
+    functionDigest,
+    packageDigest,
+    ...(input.source !== undefined ? { source: input.source, sourceDigest: actualSourceDigest } : {}),
+    ...(actualWasmSha256 ? { wasmSha256: actualWasmSha256, wasmLimits } : {}),
+    timeoutMs,
+    ...(input.targetObjectType ? { targetObjectType: input.targetObjectType } : {}),
+    ...(input.proposalId ? { proposalId: input.proposalId } : {}),
+    appliedBy: saved.appliedBy,
+    appliedAt: saved.appliedAt,
+  };
+  options?.onRegistered?.(binding);
+
   return {
     ...saved,
     name: input.name,
     functionKind: input.functionKind,
     language: input.language,
-    sourceDigest: actualSourceDigest,
-    testCount: input.testCases.length,
+    runtimeKind,
+    callable: true,
+    functionDigest,
+    sourceDigest: actualSourceDigest ?? null,
+    wasmSha256: actualWasmSha256 ?? null,
+    testCount: input.testCases?.length ?? 0,
   };
+}
+
+/**
+ * Loads and cryptographically verifies a registered FDE/component Function from PostgreSQL
+ * `applied_component_packages`. Fails closed with `Conflict` on ANY manifest, packageDigest,
+ * sourceDigest, wasmSha256, or functionDigest mismatch!
+ */
+export async function loadVerifiedAppliedFunctionComponent(
+  db: Database,
+  ontology: string,
+  name: string,
+  client?: Sql,
+): Promise<VerifiedAppliedFunctionComponent | null> {
+  const reg = (
+    await db.query<{ reg: string | null }>(
+      `SELECT to_regclass($1) AS reg`,
+      [`${db.schema}.applied_component_packages`],
+      client,
+    )
+  ).rows[0]?.reg;
+  if (!reg) return null;
+
+  const expectedProduct = functionComponentProductSlug(name);
+  const { rows } = await db.query<Record<string, unknown>>(
+    `SELECT * FROM ${db.schema}.applied_component_packages
+     WHERE ontology = $1 AND kind = 'function'
+       AND (manifest->>'name' = $2 OR product = $3)
+     ORDER BY applied_at DESC
+     LIMIT 1`,
+    [ontology, name, expectedProduct],
+    client,
+  );
+  const row = rows[0];
+  if (!row) return null;
+
+  const record = mapAppliedComponentRow(row);
+  const manifest = record.manifest;
+  const format = typeof manifest.format === 'string' ? manifest.format : '';
+  if (format !== 'mdn-function-source-v1' && format !== 'mdn-function-wasm-v1') {
+    return null;
+  }
+
+  // Fail-closed manifest packageDigest integrity check
+  const recomputedPackageDigest = digest(manifest);
+  if (recomputedPackageDigest !== record.packageDigest) {
+    throw new Conflict(
+      `Applied function component "${name}" failed packageDigest integrity check (expected ${record.packageDigest}, computed ${recomputedPackageDigest})`,
+    );
+  }
+
+  const storedName = typeof manifest.name === 'string' ? manifest.name : '';
+  if (storedName !== name) {
+    return null;
+  }
+
+  const runtimeKind: AppliedFunctionRuntimeKind =
+    manifest.runtimeKind === 'wasm_component' || format === 'mdn-function-wasm-v1'
+      ? 'wasm_component'
+      : 'sandbox_js';
+  const functionKind = manifest.functionKind === 'query_function' ? 'query_function' : 'row_transform';
+  const language = manifest.language === 'typescript' ? 'typescript' : 'javascript';
+  const version = typeof manifest.version === 'string' ? manifest.version : record.version;
+  const description = typeof manifest.description === 'string' ? manifest.description : '';
+  const targetObjectType = typeof manifest.targetObjectType === 'string' ? manifest.targetObjectType : undefined;
+  const proposalId = typeof manifest.proposalId === 'string' ? manifest.proposalId : undefined;
+  const timeoutMs =
+    typeof manifest.timeoutMs === 'number' && Number.isFinite(manifest.timeoutMs)
+      ? Math.max(50, Math.min(RUNTIME_SANDBOX_MAX_TIMEOUT_MS, Math.trunc(manifest.timeoutMs)))
+      : RUNTIME_SANDBOX_DEFAULT_TIMEOUT_MS;
+
+  let source: string | undefined;
+  let sourceDigest: string | undefined;
+  let wasmSha256: string | undefined;
+  let wasmLimits: z.output<typeof componentImplementationSchema.shape.limits> | undefined;
+
+  if (runtimeKind === 'sandbox_js') {
+    if (typeof manifest.source !== 'string' || typeof manifest.sourceDigest !== 'string') {
+      throw new Conflict(`Applied function component "${name}" is missing source or sourceDigest`);
+    }
+    const recomputedSourceDigest = computeFunctionSourceDigest(manifest.source);
+    if (recomputedSourceDigest !== manifest.sourceDigest.toLowerCase()) {
+      throw new Conflict(
+        `Applied function component "${name}" sourceDigest mismatch: stored ${manifest.sourceDigest}, computed ${recomputedSourceDigest}`,
+      );
+    }
+    if (record.archiveDigest && record.archiveDigest.toLowerCase() !== recomputedSourceDigest) {
+      throw new Conflict(
+        `Applied function component "${name}" archiveDigest mismatch: stored ${record.archiveDigest}, computed ${recomputedSourceDigest}`,
+      );
+    }
+    source = manifest.source;
+    sourceDigest = recomputedSourceDigest;
+  } else {
+    if (typeof manifest.wasmSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(manifest.wasmSha256)) {
+      throw new Conflict(`Applied Wasm function component "${name}" is missing valid wasmSha256`);
+    }
+    wasmSha256 = manifest.wasmSha256.toLowerCase();
+    if (record.archiveDigest && record.archiveDigest.toLowerCase() !== wasmSha256) {
+      throw new Conflict(`Applied Wasm function component "${name}" archiveDigest mismatch`);
+    }
+    const artifactRow = (
+      await db.query<{ bytes: Buffer }>(
+        `SELECT bytes FROM ${db.schema}.function_artifacts WHERE sha256 = $1`,
+        [wasmSha256],
+        client,
+      )
+    ).rows[0];
+    if (!artifactRow) {
+      throw new Conflict(`Applied Wasm function component "${name}" artifact ${wasmSha256} is missing from function_artifacts`);
+    }
+    const actualWasmDigest = createHash('sha256').update(artifactRow.bytes).digest('hex');
+    if (actualWasmDigest !== wasmSha256) {
+      throw new Conflict(`Applied Wasm function component "${name}" artifact bytes failed SHA-256 verification`);
+    }
+    wasmLimits = manifest.wasmLimits
+      ? componentImplementationSchema.shape.limits.parse(manifest.wasmLimits)
+      : { ...defaultWasmLimits };
+    if (typeof manifest.source === 'string' && typeof manifest.sourceDigest === 'string') {
+      const recomputedSourceDigest = computeFunctionSourceDigest(manifest.source);
+      if (recomputedSourceDigest !== manifest.sourceDigest.toLowerCase()) {
+        throw new Conflict(`Applied function component "${name}" sourceDigest mismatch`);
+      }
+      source = manifest.source;
+      sourceDigest = recomputedSourceDigest;
+    }
+  }
+
+  const expectedFunctionDigest = computeFunctionComponentDigest({
+    ontology,
+    name,
+    version,
+    functionKind,
+    runtimeKind,
+    language,
+    sourceDigest,
+    wasmSha256,
+    targetObjectType,
+  });
+  const storedFunctionDigest = typeof manifest.functionDigest === 'string' ? manifest.functionDigest.toLowerCase() : undefined;
+  if (storedFunctionDigest && storedFunctionDigest !== expectedFunctionDigest) {
+    throw new Conflict(
+      `Applied function component "${name}" functionDigest mismatch: stored ${storedFunctionDigest}, computed ${expectedFunctionDigest}`,
+    );
+  }
+
+  return {
+    ontology,
+    product: record.product,
+    name,
+    version,
+    functionKind,
+    language,
+    runtimeKind,
+    description,
+    functionDigest: expectedFunctionDigest,
+    packageDigest: record.packageDigest,
+    ...(source !== undefined ? { source, sourceDigest } : {}),
+    ...(wasmSha256 ? { wasmSha256, wasmLimits } : {}),
+    timeoutMs,
+    ...(targetObjectType ? { targetObjectType } : {}),
+    ...(proposalId ? { proposalId } : {}),
+    appliedBy: record.appliedBy,
+    appliedAt: record.appliedAt,
+  };
+}
+
+/**
+ * Lists names of all registered callable FDE/component functions for an ontology
+ * (used by ComputeRegistry to validate `boundFunctions` for FDE-authored functions).
+ */
+export async function listAppliedFunctionNames(
+  db: Database,
+  ontology: string,
+  client?: Sql,
+): Promise<string[]> {
+  const reg = (
+    await db.query<{ reg: string | null }>(
+      `SELECT to_regclass($1) AS reg`,
+      [`${db.schema}.applied_component_packages`],
+      client,
+    )
+  ).rows[0]?.reg;
+  if (!reg) return [];
+  const { rows } = await db.query<{ name: string | null }>(
+    `SELECT manifest->>'name' AS name
+     FROM ${db.schema}.applied_component_packages
+     WHERE ontology = $1 AND kind = 'function' AND manifest->>'name' IS NOT NULL`,
+    [ontology],
+    client,
+  );
+  return rows.map(r => r.name).filter((n): n is string => typeof n === 'string' && n.length > 0);
 }
 
 export type FunctionRollbackState = {
@@ -1090,15 +1486,16 @@ export class ComponentPackageApplier {
               client,
             )
           ).rows[0];
-          const currentPolicies = await bundles.getPolicy(access, targetModel, client);
+          const fullPolicy = await bundles.getFullPolicy(access, targetModel, client);
+          const currentPolicies = fullPolicy.requiredPolicies;
           const currentByName = new Map(currentPolicies.map(p => [p.policy, p]));
           const previousPolicyMap: Record<string, RequiredPolicySpec | null> = {};
           const appliedRequiredPolicies: Record<string, RequiredPolicySpec> = {};
           const addedPolicies: string[] = [];
 
-          const merged = new Map<string, string | { policy: string; evaluatorKind: 'pipeline_diff' | 'agent_eval' | 'static_check' | 'human_signoff' }>();
+          const merged = new Map<string, RequiredPolicySpec>();
           for (const p of currentPolicies) {
-            merged.set(p.policy, p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy);
+            merged.set(p.policy, p);
           }
           for (const extra of overlayManifest.overlay.extraRequiredPolicies) {
             const prior = currentByName.get(extra.policy) ?? null;
@@ -1108,9 +1505,22 @@ export class ComponentPackageApplier {
               ? { policy: extra.policy, evaluatorKind: extra.evaluatorKind }
               : { policy: extra.policy };
             appliedRequiredPolicies[extra.policy] = appliedSpec;
-            merged.set(extra.policy, extra.evaluatorKind ? { policy: extra.policy, evaluatorKind: extra.evaluatorKind } : extra.policy);
+            merged.set(extra.policy, appliedSpec);
           }
-          await bundles.setPolicy(access, targetModel, { requiredPolicies: [...merged.values()] }, client);
+          await bundles.setPolicy(
+            access,
+            targetModel,
+            {
+              requiredPolicies: [...merged.values()],
+              ...(fullPolicy.trustedEvaluators ? { trustedEvaluators: fullPolicy.trustedEvaluators } : {}),
+              ...(fullPolicy.requireDistinctFromCreator !== undefined
+                ? { requireDistinctFromCreator: fullPolicy.requireDistinctFromCreator }
+                : {}),
+              ...(fullPolicy.enforcedArtifactKinds ? { enforcedArtifactKinds: fullPolicy.enforcedArtifactKinds } : {}),
+              ...(fullPolicy.enforcedChangeClasses ? { enforcedChangeClasses: fullPolicy.enforcedChangeClasses } : {}),
+            },
+            client,
+          );
           overlayRollback.previousRequiredPolicies = existingPolicyRow ? currentPolicies : null;
           overlayRollback.previousPolicyMap = previousPolicyMap;
           overlayRollback.appliedRequiredPolicies = appliedRequiredPolicies;
@@ -1345,8 +1755,17 @@ export class ComponentPackageApplier {
               client,
             );
             const bundles = new CandidateBundles(this.db);
-            const currentPolicies = await bundles.getPolicy(access, current, client);
+            const fullPolicy = await bundles.getFullPolicy(access, current, client);
+            const currentPolicies = fullPolicy.requiredPolicies;
             const currentByName = new Map<string, RequiredPolicySpec>(currentPolicies.map(p => [p.policy, p]));
+            const preservedConfig = {
+              ...(fullPolicy.trustedEvaluators ? { trustedEvaluators: fullPolicy.trustedEvaluators } : {}),
+              ...(fullPolicy.requireDistinctFromCreator !== undefined
+                ? { requireDistinctFromCreator: fullPolicy.requireDistinctFromCreator }
+                : {}),
+              ...(fullPolicy.enforcedArtifactKinds ? { enforcedArtifactKinds: fullPolicy.enforcedArtifactKinds } : {}),
+              ...(fullPolicy.enforcedChangeClasses ? { enforcedChangeClasses: fullPolicy.enforcedChangeClasses } : {}),
+            };
 
             for (const [polName, appliedSpec] of Object.entries(rollbackState.appliedRequiredPolicies ?? {})) {
               const currentSpec = currentByName.get(polName);
@@ -1362,29 +1781,25 @@ export class ComponentPackageApplier {
                 if (prevSpec === null) currentByName.delete(polName);
                 else currentByName.set(polName, prevSpec);
               }
-              const restored = [...currentByName.values()].map(p =>
-                p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy,
-              );
-              if (rollbackState.previousRequiredPolicies === null && restored.length === 0) {
+              const restored = [...currentByName.values()];
+              if (rollbackState.previousRequiredPolicies === null && restored.length === 0 && Object.keys(preservedConfig).length === 0) {
                 await this.db.query(
                   `DELETE FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology = $1`,
                   [input.ontology],
                   client,
                 );
               } else {
-                await bundles.setPolicy(access, current, { requiredPolicies: restored }, client);
+                await bundles.setPolicy(access, current, { requiredPolicies: restored, ...preservedConfig }, client);
               }
-            } else if (rollbackState.previousRequiredPolicies === null) {
+            } else if (rollbackState.previousRequiredPolicies === null && Object.keys(preservedConfig).length === 0) {
               await this.db.query(
                 `DELETE FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology = $1`,
                 [input.ontology],
                 client,
               );
             } else {
-              const restored = rollbackState.previousRequiredPolicies.map(p =>
-                p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy,
-              );
-              await bundles.setPolicy(access, current, { requiredPolicies: restored }, client);
+              const restored = rollbackState.previousRequiredPolicies ?? [];
+              await bundles.setPolicy(access, current, { requiredPolicies: restored, ...preservedConfig }, client);
             }
           }
         }

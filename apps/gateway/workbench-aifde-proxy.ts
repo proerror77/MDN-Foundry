@@ -1,11 +1,37 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import { stripTypeScriptTypes } from 'node:module';
-import vm from 'node:vm';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 import type { Principal } from '../../packages/core/identity.js';
+import {
+  buildApplyReceiptIdempotencyKey,
+  InMemoryAiFdeApplyOutboxStore,
+  PgAiFdeApplyOutboxStore,
+  SqliteAiFdeApplyOutboxStore,
+  type AiFdeApplyOutboxStore,
+  type AiFdeApplyReceiptStatus,
+} from '../../packages/runtime/aifde-apply-outbox.js';
+import type { Database } from '../../packages/runtime/database.js';
+import {
+  checkFunctionSourceSafety,
+  functionSandboxTestCaseSchema,
+  functionSandboxTestSchema,
+  runIsolatedFunctionSandbox,
+  verifyFunctionInQuickJsSandbox,
+  type FunctionSandboxDiagnostic,
+  type FunctionSandboxResult,
+} from '../../packages/runtime/sandbox-function-runner.js';
+
+export {
+  checkFunctionSourceSafety,
+  functionSandboxTestCaseSchema,
+  functionSandboxTestSchema,
+  runIsolatedFunctionSandbox,
+  verifyFunctionInQuickJsSandbox,
+  type FunctionSandboxDiagnostic,
+  type FunctionSandboxResult,
+};
 
 export type GovernedOntologyServiceOperation =
   | 'workbench_access'
@@ -55,6 +81,20 @@ export interface WorkbenchAiFdeProxyOptions {
     req: Request,
     ontology?: string,
   ) => Promise<OntologyServiceInvocationResult>;
+  /** Foundry PostgreSQL Database used to persist durable `aifde_apply_outbox` rows across restarts. */
+  db?: Database;
+  /** Optional explicit durable outbox store override (PostgreSQL, SQLite, or custom). */
+  outboxStore?: AiFdeApplyOutboxStore;
+  /** Optional SQLite database file path for durable `aifde_apply_outbox` persistence when PG `db` is not supplied. */
+  outboxSqlitePath?: string;
+  /** Background periodic reconciler interval in milliseconds (default 30000; set 0 to disable timer). */
+  outboxReconcileIntervalMs?: number;
+  /** Base exponential backoff delay in milliseconds after an upstream receipt failure (default 2000). */
+  outboxBaseBackoffMs?: number;
+  /** Maximum exponential backoff delay in milliseconds (default 300000). */
+  outboxMaxBackoffMs?: number;
+  /** Number of failed attempts before transitioning receipt_status from `pending` to `failed_retryable` (default 5). */
+  outboxMaxAttemptsBeforeFailedRetryable?: number;
 }
 
 export interface ResolvedAiFdeConfig {
@@ -666,281 +706,15 @@ const applyProposalBodySchema = z.strictObject({
   note: z.string().max(1000).optional(),
 });
 
-const SAFE_FUNCTION_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,79}$/;
 const SAFE_VIEW_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$/;
-const SANDBOX_TIMEOUT_MS = 250;
-const MAX_FUNCTION_SOURCE_BYTES = 32_768;
+const ALLOWED_OUTBOX_STATUSES = new Set<AiFdeApplyReceiptStatus>(['pending', 'recorded', 'failed_retryable']);
 
-export const functionSandboxTestCaseSchema = z.strictObject({
-  name: z.string().min(1).max(120),
-  input: z.unknown(),
-  expectedOutput: z.unknown(),
+const reconcileOutboxBodySchema = z.strictObject({
+  proposalId: z.string().regex(SAFE_RESOURCE_ID, '无效的 proposalId。').optional(),
+  dueOnly: z.boolean().default(false),
+  limit: z.number().int().min(1).max(200).default(50),
 });
-
-export const functionSandboxTestSchema = z.strictObject({
-  name: z.string().regex(SAFE_FUNCTION_NAME_RE, '函数名必须以字母开头，仅含字母、数字或下划线（≤ 80 字符）。'),
-  kind: z.enum(['row_transform', 'query_function']).default('row_transform'),
-  language: z.enum(['typescript', 'javascript']).default('javascript'),
-  source: z
-    .string()
-    .min(1, '函数源码不能为空。')
-    .refine((val) => Buffer.byteLength(val, 'utf8') <= MAX_FUNCTION_SOURCE_BYTES, '函数源码不能超过 32KB。'),
-  testCases: z.array(functionSandboxTestCaseSchema).min(1, '至少需要提供 1 条单元测试用例。').max(20, '单次最多支持 20 条单元测试用例。'),
-});
-
-export interface FunctionSandboxDiagnostic {
-  stage: 'security' | 'compile' | 'runtime' | 'assertion';
-  testName?: string;
-  error: string;
-  actual?: unknown;
-  expected?: unknown;
-}
-
-export interface FunctionSandboxResult {
-  ok: boolean;
-  compiled: boolean;
-  securityRejected?: boolean;
-  passedCount: number;
-  failedCount: number;
-  totalCount: number;
-  diagnostics: FunctionSandboxDiagnostic[];
-  sourceDigest: string;
-}
-
-const DISALLOWED_SANDBOX_PATTERNS: readonly { pattern: RegExp; label: string }[] = [
-  { pattern: /\bprocess\b/, label: 'process' },
-  { pattern: /\brequire\b/, label: 'require' },
-  { pattern: /\bimport\s*(?:\(|[\w*{'"`])/, label: 'import' },
-  { pattern: /['"`]node:/, label: 'node:* import' },
-  { pattern: /\b(?:fs|child_process|worker_threads|vm|os|net|http|https|dgram|tls|dns|cluster|module)\b/, label: 'Node built-in module identifier' },
-  { pattern: /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/, label: 'network global' },
-  { pattern: /\b(?:globalThis|global|self|window)\b/, label: 'global scope access' },
-  { pattern: /\b(?:Function|eval|AsyncFunction|GeneratorFunction)\b/, label: 'dynamic code evaluation (Function/eval)' },
-  { pattern: /\b(?:constructor|__proto__|prototype|Reflect|Proxy)\b/, label: 'prototype/metaprogramming escape' },
-  { pattern: /\b(?:setTimeout|setInterval|setImmediate|queueMicrotask|Buffer|WebAssembly|SharedArrayBuffer|Atomics|Deno|Bun|Worker)\b/, label: 'host runtime primitive' },
-];
-
-function stripCommentsPreserveLines(source: string): string {
-  // Remove block and line comments outside of simple scanning; also check raw source for node: / child_process.
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1 ');
-}
-
-export function checkFunctionSourceSafety(source: string): string[] {
-  const violations: string[] = [];
-  const stripped = stripCommentsPreserveLines(source);
-  for (const rule of DISALLOWED_SANDBOX_PATTERNS) {
-    if (rule.pattern.test(stripped)) {
-      violations.push(`禁止在沙箱函数中使用受限标识符或全局能力：${rule.label}`);
-    }
-  }
-  return violations;
-}
-
-function normalizeSandboxEntrySource(rawSource: string, language: 'typescript' | 'javascript'): string {
-  let code = rawSource;
-  if (language === 'typescript') {
-    code = stripTypeScriptTypes(code, { mode: 'strip' });
-  }
-  code = code
-    .replace(/^\s*export\s+default\s+function\b/gm, 'function')
-    .replace(/^\s*export\s+function\b/gm, 'function')
-    .replace(/^\s*export\s+(?:const|let|var)\b/gm, 'const');
-  return code;
-}
-
-/**
- * Strictly isolated pure-function compilation and unit test harness executed inside
- * a clean null-prototype `node:vm` context with `codeGeneration: { strings: false, wasm: false }`
- * and a hard 250ms per-test CPU timeout. Zero host I/O, zero network, zero production writes.
- */
-export function runIsolatedFunctionSandbox(rawInput: z.output<typeof functionSandboxTestSchema>): FunctionSandboxResult {
-  const { name, language, source, testCases } = rawInput;
-  const sourceDigest = createHash('sha256').update(source, 'utf8').digest('hex');
-  const totalCount = testCases.length;
-
-  const violations = checkFunctionSourceSafety(source);
-  if (violations.length > 0) {
-    return {
-      ok: false,
-      compiled: false,
-      securityRejected: true,
-      passedCount: 0,
-      failedCount: totalCount,
-      totalCount,
-      diagnostics: violations.map((error) => ({ stage: 'security', error })),
-      sourceDigest,
-    };
-  }
-
-  let runnableSource: string;
-  try {
-    runnableSource = normalizeSandboxEntrySource(source, language);
-  } catch (error) {
-    return {
-      ok: false,
-      compiled: false,
-      passedCount: 0,
-      failedCount: totalCount,
-      totalCount,
-      diagnostics: [
-        {
-          stage: 'compile',
-          error: `TypeScript/JavaScript 语法转译失败：${error instanceof Error ? error.message : String(error)}`,
-        },
-      ],
-      sourceDigest,
-    };
-  }
-
-  const sandbox = Object.create(null) as Record<string, unknown>;
-  const context = vm.createContext(sandbox, {
-    codeGeneration: { strings: false, wasm: false },
-  });
-
-  try {
-    vm.runInContext(
-      `'use strict';
-       Object.freeze(Object.prototype);
-       Object.freeze(Array.prototype);
-       Object.freeze(Function.prototype);
-       Object.freeze(String.prototype);
-       Object.freeze(Number.prototype);`,
-      context,
-      { timeout: 100, breakOnSigint: true },
-    );
-  } catch {
-    // Best-effort prototype freeze inside fresh VM realm
-  }
-
-  const entryWrapper = `
-    (function () {
-      'use strict';
-      ${runnableSource}
-      if (typeof ${name} === 'function') return ${name};
-      if (typeof transform === 'function') return transform;
-      if (typeof run === 'function') return run;
-      if (typeof handler === 'function') return handler;
-      if (typeof main === 'function') return main;
-      return null;
-    })();
-  `;
-
-  try {
-    const script = new vm.Script(entryWrapper, { filename: `${name}.sandbox.js` });
-    const entry = script.runInContext(context, { timeout: SANDBOX_TIMEOUT_MS, breakOnSigint: true });
-    if (typeof entry !== 'function') {
-      return {
-        ok: false,
-        compiled: false,
-        passedCount: 0,
-        failedCount: totalCount,
-        totalCount,
-        diagnostics: [
-          {
-            stage: 'compile',
-            error: `未找到可调用入口函数：请定义 function ${name}(input) 或 function transform(row)。`,
-          },
-        ],
-        sourceDigest,
-      };
-    }
-    sandbox.__aifde_entry__ = entry;
-  } catch (error) {
-    return {
-      ok: false,
-      compiled: false,
-      passedCount: 0,
-      failedCount: totalCount,
-      totalCount,
-      diagnostics: [
-        {
-          stage: 'compile',
-          error: error instanceof Error ? error.message : String(error),
-        },
-      ],
-      sourceDigest,
-    };
-  }
-
-  const diagnostics: FunctionSandboxDiagnostic[] = [];
-  let passedCount = 0;
-  let failedCount = 0;
-  const invokeScript = new vm.Script(
-    `JSON.stringify(__aifde_entry__(JSON.parse(__aifde_input_json__)))`,
-    { filename: `${name}.test.js` },
-  );
-
-  for (const tc of testCases) {
-    let serializedInput: string;
-    try {
-      serializedInput = JSON.stringify(tc.input === undefined ? null : tc.input);
-    } catch (error) {
-      failedCount += 1;
-      diagnostics.push({
-        stage: 'runtime',
-        testName: tc.name,
-        error: `测试用例输入无法序列化为 JSON：${error instanceof Error ? error.message : String(error)}`,
-        expected: tc.expectedOutput,
-      });
-      continue;
-    }
-
-    sandbox.__aifde_input_json__ = serializedInput;
-    try {
-      const outputJson = invokeScript.runInContext(context, {
-        timeout: SANDBOX_TIMEOUT_MS,
-        breakOnSigint: true,
-      });
-      if (typeof outputJson !== 'string') {
-        failedCount += 1;
-        diagnostics.push({
-          stage: 'assertion',
-          testName: tc.name,
-          error: `用例「${tc.name}」返回了 undefined 或非 JSON 值。`,
-          actual: null,
-          expected: tc.expectedOutput,
-        });
-        continue;
-      }
-      const actual = JSON.parse(outputJson) as unknown;
-      const expectedCanonical = canonicalizeArtifactJson(tc.expectedOutput === undefined ? null : tc.expectedOutput);
-      const actualCanonical = canonicalizeArtifactJson(actual);
-      if (actualCanonical === expectedCanonical) {
-        passedCount += 1;
-      } else {
-        failedCount += 1;
-        diagnostics.push({
-          stage: 'assertion',
-          testName: tc.name,
-          error: `用例「${tc.name}」输出不匹配：期望 ${expectedCanonical}，实际 ${actualCanonical}`,
-          actual,
-          expected: tc.expectedOutput,
-        });
-      }
-    } catch (error) {
-      failedCount += 1;
-      diagnostics.push({
-        stage: 'runtime',
-        testName: tc.name,
-        error: error instanceof Error ? error.message : String(error),
-        expected: tc.expectedOutput,
-      });
-    }
-  }
-
-  return {
-    ok: failedCount === 0,
-    compiled: true,
-    passedCount,
-    failedCount,
-    totalCount,
-    diagnostics,
-    sourceDigest,
-  };
-}
 
 export interface WorkshopValidationError {
   path: string;
@@ -1734,8 +1508,14 @@ export function mountWorkbenchAiFdeProxy(
 ) {
   const router = express.Router();
   const proposalCreators = new Map<string, string>();
-  const appliedProposalReceipts = new Map<string, Record<string, unknown>>();
   const inFlightApplies = new Set<string>();
+  const reconcilingKeys = new Set<string>();
+
+  const outboxStore: AiFdeApplyOutboxStore =
+    options?.outboxStore
+    ?? (options?.db ? new PgAiFdeApplyOutboxStore(options.db) : undefined)
+    ?? (options?.outboxSqlitePath ? new SqliteAiFdeApplyOutboxStore(options.outboxSqlitePath) : undefined)
+    ?? new InMemoryAiFdeApplyOutboxStore();
 
   const recordProposalCreator = (proposalId: string, owner: string) => {
     if (proposalCreators.size >= MAX_CREATOR_TRACKING) {
@@ -1743,14 +1523,6 @@ export function mountWorkbenchAiFdeProxy(
       if (oldest !== undefined) proposalCreators.delete(oldest);
     }
     proposalCreators.set(proposalId, owner);
-  };
-
-  const recordLocalAppliedReceipt = (proposalId: string, receipt: Record<string, unknown>) => {
-    if (appliedProposalReceipts.size >= MAX_CREATOR_TRACKING) {
-      const oldest = appliedProposalReceipts.keys().next().value;
-      if (oldest !== undefined) appliedProposalReceipts.delete(oldest);
-    }
-    appliedProposalReceipts.set(proposalId, receipt);
   };
 
   const callFoundryService = (
@@ -2137,7 +1909,7 @@ export function mountWorkbenchAiFdeProxy(
   /**
    * Isolated pure-function compilation & unit test sandbox (zero host I/O, zero production write).
    */
-  router.post('/functions/sandbox-test', (req, res) => {
+  router.post('/functions/sandbox-test', async (req, res) => {
     const parsed = functionSandboxTestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -2149,7 +1921,11 @@ export function mountWorkbenchAiFdeProxy(
       });
       return;
     }
-    const result = runIsolatedFunctionSandbox(parsed.data);
+    const needsAsyncSandbox =
+      /\basync\b/.test(parsed.data.source) || parsed.data.testCases.some((tc) => tc.mockCompute !== undefined);
+    const result = needsAsyncSandbox
+      ? await verifyFunctionInQuickJsSandbox(parsed.data)
+      : runIsolatedFunctionSandbox(parsed.data);
     if (result.securityRejected) {
       res.status(400).json({
         ok: false,
@@ -2391,6 +2167,7 @@ export function mountWorkbenchAiFdeProxy(
       body?: unknown;
       authHeader?: string;
       actor: Principal;
+      extraHeaders?: Record<string, string>;
     },
   ): Promise<
     | { ok: true; status: number; data: unknown }
@@ -2413,6 +2190,7 @@ export function mountWorkbenchAiFdeProxy(
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
+      ...(opts.extraHeaders ?? {}),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;
@@ -2478,16 +2256,21 @@ export function mountWorkbenchAiFdeProxy(
     receiptPayload: Record<string, unknown>,
     authHeader: string | undefined,
     actor: Principal,
-  ): Promise<{ recorded: boolean; endpoint: 'apply-receipt' | 'continue' | null }> => {
+    idempotencyKey?: string,
+  ): Promise<{ recorded: boolean; endpoint: 'apply-receipt' | 'continue' | null; status?: number; error?: string }> => {
+    const extraHeaders = idempotencyKey
+      ? { 'Idempotency-Key': idempotencyKey, 'X-Idempotency-Key': idempotencyKey }
+      : undefined;
     const primary = await fetchUpstreamJson(config, {
       method: 'POST',
       apiPath: `/api/fde/proposals/${proposalId}/apply-receipt`,
       body: receiptPayload,
       authHeader,
       actor,
+      extraHeaders,
     });
     if (primary.ok) {
-      return { recorded: true, endpoint: 'apply-receipt' };
+      return { recorded: true, endpoint: 'apply-receipt', status: primary.status };
     }
     if (primary.status === 404 || primary.status === 405 || primary.status === 501) {
       const fallback = await fetchUpstreamJson(config, {
@@ -2502,13 +2285,327 @@ export function mountWorkbenchAiFdeProxy(
         },
         authHeader,
         actor,
+        extraHeaders,
       });
       if (fallback.ok) {
-        return { recorded: true, endpoint: 'continue' };
+        return { recorded: true, endpoint: 'continue', status: fallback.status };
+      }
+      return {
+        recorded: false,
+        endpoint: null,
+        status: fallback.status,
+        error: `HTTP ${fallback.status}: ${fallback.error}`,
+      };
+    }
+    return {
+      recorded: false,
+      endpoint: null,
+      status: primary.status,
+      error: `HTTP ${primary.status}: ${primary.error}`,
+    };
+  };
+
+  const finalizeAppliedProposal = async (params: {
+    proposalId: string;
+    artifactKind: 'wasm_function' | 'workshop_view' | 'pipeline_draft' | 'ontology_branch';
+    artifactDigest: string;
+    baseReleaseDigest: string;
+    appliedBy: string;
+    approvedBy: string;
+    appliedAt: string;
+    resultObj: Record<string, unknown>;
+    receiptPayload: Record<string, unknown>;
+    config: ResolvedAiFdeConfig;
+    operatorAuth: string | undefined;
+    actor: Principal;
+  }) => {
+    const idempotencyKey = buildApplyReceiptIdempotencyKey(params.proposalId, params.artifactDigest);
+
+    // 1. Durably persist outbox row immediately after local apply success BEFORE returning or delivering upstream!
+    await outboxStore.recordApplied({
+      proposalId: params.proposalId,
+      artifactDigest: params.artifactDigest,
+      artifactKind: params.artifactKind,
+      appliedBy: params.appliedBy,
+      applyResult: params.resultObj,
+      receiptPayload: params.receiptPayload,
+      idempotencyKey,
+      appliedAt: params.appliedAt,
+    });
+
+    // 2. Attempt immediate upstream receipt delivery with deterministic idempotency key.
+    const rec = await recordApplyReceiptUpstream(
+      params.config,
+      params.proposalId,
+      params.receiptPayload,
+      params.operatorAuth,
+      params.actor,
+      idempotencyKey,
+    );
+
+    if (rec.recorded) {
+      const updated = await outboxStore.markRecorded(params.proposalId, params.artifactDigest, rec.endpoint);
+      return {
+        ok: true,
+        proposalId: params.proposalId,
+        outcome: 'applied' as const,
+        artifactKind: params.artifactKind,
+        artifactDigest: params.artifactDigest,
+        baseReleaseDigest: params.baseReleaseDigest,
+        appliedBy: params.appliedBy,
+        approvedBy: params.approvedBy,
+        appliedAt: params.appliedAt,
+        result: params.resultObj,
+        receipt: params.receiptPayload,
+        receiptRecorded: true,
+        receiptStatus: updated?.receiptStatus ?? ('recorded' as const),
+        receiptEndpoint: rec.endpoint,
+        receiptIdempotencyKey: idempotencyKey,
+        outboxPersisted: true,
+        outboxBackend: outboxStore.backend,
+      };
+    }
+
+    const failed = await outboxStore.markAttemptFailed(
+      params.proposalId,
+      params.artifactDigest,
+      rec.error ?? `Upstream apply-receipt delivery failed (HTTP ${rec.status ?? 502})`,
+      {
+        baseBackoffMs: options?.outboxBaseBackoffMs,
+        maxBackoffMs: options?.outboxMaxBackoffMs,
+        maxAttemptsBeforeFailedRetryable: options?.outboxMaxAttemptsBeforeFailedRetryable,
+      },
+    );
+    return {
+      ok: true,
+      proposalId: params.proposalId,
+      outcome: 'applied' as const,
+      artifactKind: params.artifactKind,
+      artifactDigest: params.artifactDigest,
+      baseReleaseDigest: params.baseReleaseDigest,
+      appliedBy: params.appliedBy,
+      approvedBy: params.approvedBy,
+      appliedAt: params.appliedAt,
+      result: params.resultObj,
+      receipt: params.receiptPayload,
+      receiptRecorded: false,
+      receiptStatus: failed?.receiptStatus ?? ('pending' as const),
+      receiptEndpoint: null,
+      receiptIdempotencyKey: idempotencyKey,
+      attemptCount: failed?.attemptCount ?? 1,
+      nextRetryAt: failed?.nextRetryAt ?? null,
+      lastError: failed?.lastError ?? rec.error ?? null,
+      outboxPersisted: true,
+      outboxBackend: outboxStore.backend,
+    };
+  };
+
+  const reconcileApplyOutbox = async (params: {
+    config: ResolvedAiFdeConfig;
+    authHeader: string | undefined;
+    actor: Principal;
+    dueOnly: boolean;
+    proposalId?: string;
+    limit?: number;
+  }) => {
+    const candidates = await outboxStore.listRetryable({
+      dueOnly: params.dueOnly,
+      proposalId: params.proposalId,
+      limit: params.limit ?? 50,
+    });
+    let attempted = 0;
+    let recorded = 0;
+    let failed = 0;
+    const results: Array<{
+      proposalId: string;
+      artifactDigest: string;
+      receiptStatus: AiFdeApplyReceiptStatus;
+      attemptCount: number;
+      receiptEndpoint: 'apply-receipt' | 'continue' | null;
+      nextRetryAt: string | null;
+      lastError: string | null;
+    }> = [];
+
+    for (const row of candidates) {
+      const lockKey = `${row.proposalId}:${row.artifactDigest}`;
+      if (reconcilingKeys.has(lockKey)) continue;
+      reconcilingKeys.add(lockKey);
+      attempted += 1;
+      try {
+        const rec = await recordApplyReceiptUpstream(
+          params.config,
+          row.proposalId,
+          row.receiptPayload,
+          params.authHeader,
+          params.actor,
+          row.idempotencyKey,
+        );
+        if (rec.recorded) {
+          const updated = await outboxStore.markRecorded(row.proposalId, row.artifactDigest, rec.endpoint);
+          recorded += 1;
+          results.push({
+            proposalId: row.proposalId,
+            artifactDigest: row.artifactDigest,
+            receiptStatus: updated?.receiptStatus ?? 'recorded',
+            attemptCount: updated?.attemptCount ?? row.attemptCount + 1,
+            receiptEndpoint: updated?.receiptEndpoint ?? rec.endpoint,
+            nextRetryAt: null,
+            lastError: null,
+          });
+        } else {
+          const updated = await outboxStore.markAttemptFailed(
+            row.proposalId,
+            row.artifactDigest,
+            rec.error ?? `Upstream apply-receipt delivery failed (HTTP ${rec.status ?? 502})`,
+            {
+              baseBackoffMs: options?.outboxBaseBackoffMs,
+              maxBackoffMs: options?.outboxMaxBackoffMs,
+              maxAttemptsBeforeFailedRetryable: options?.outboxMaxAttemptsBeforeFailedRetryable,
+            },
+          );
+          failed += 1;
+          results.push({
+            proposalId: row.proposalId,
+            artifactDigest: row.artifactDigest,
+            receiptStatus: updated?.receiptStatus ?? 'pending',
+            attemptCount: updated?.attemptCount ?? row.attemptCount + 1,
+            receiptEndpoint: null,
+            nextRetryAt: updated?.nextRetryAt ?? null,
+            lastError: updated?.lastError ?? rec.error ?? null,
+          });
+        }
+      } finally {
+        reconcilingKeys.delete(lockKey);
       }
     }
-    return { recorded: false, endpoint: null };
+
+    const summary = await outboxStore.summary();
+    return {
+      attempted,
+      recorded,
+      failed,
+      summary,
+      results,
+    };
   };
+
+  // Lightweight periodic background reconciler for pending/failed_retryable apply receipts (unref'd).
+  const reconcileIntervalMs = options?.outboxReconcileIntervalMs ?? 30_000;
+  if (reconcileIntervalMs > 0) {
+    let periodicInFlight = false;
+    const timer = setInterval(() => {
+      if (periodicInFlight) return;
+      const cfg = getConfig();
+      if (!cfg.configured || !cfg.baseUrl || !cfg.operatorToken) return;
+      periodicInFlight = true;
+      void reconcileApplyOutbox({
+        config: cfg,
+        authHeader: normalizeBearerHeader(cfg.operatorToken),
+        actor: { owner: 'system:aifde-outbox-reconciler', scopes: ['ontology:write'] },
+        dueOnly: true,
+        limit: 20,
+      })
+        .catch(() => {
+          // Best-effort background reconciliation; transient DB/shutdown/network errors retry next tick.
+        })
+        .finally(() => {
+          periodicInFlight = false;
+        });
+    }, Math.max(200, reconcileIntervalMs));
+    timer.unref();
+  }
+
+  /**
+   * Read-only inspection endpoint for the durable cross-repo apply receipt outbox.
+   * Operators and automated release gates use this to verify `pendingCount === 0`.
+   */
+  router.get('/apply-outbox', async (req, res) => {
+    const rawStatus = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
+    let statusFilter: AiFdeApplyReceiptStatus | undefined;
+    if (rawStatus !== undefined) {
+      if (!ALLOWED_OUTBOX_STATUSES.has(rawStatus as AiFdeApplyReceiptStatus)) {
+        res.status(400).json({ error: '无效的 outbox 状态过滤参数（仅允许 pending / recorded / failed_retryable）。' });
+        return;
+      }
+      statusFilter = rawStatus as AiFdeApplyReceiptStatus;
+    }
+    let proposalId: string | undefined;
+    if (typeof req.query.proposal_id === 'string' && req.query.proposal_id.trim()) {
+      const validId = assertValidResourceId(req.query.proposal_id.trim());
+      if (!validId) {
+        res.status(400).json({ error: '无效的 proposal_id 参数。' });
+        return;
+      }
+      proposalId = validId;
+    }
+    const rawLimit = typeof req.query.limit === 'string' && req.query.limit.trim() ? Number(req.query.limit) : 100;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
+      res.status(400).json({ error: 'limit 必须是 1 到 200 之间的整数。' });
+      return;
+    }
+    const [summary, items] = await Promise.all([
+      outboxStore.summary(),
+      outboxStore.list({ status: statusFilter, proposalId, limit: rawLimit }),
+    ]);
+    res.status(200).json({
+      ok: true,
+      durable: outboxStore.durable,
+      backend: outboxStore.backend,
+      pendingCount: summary.unrecorded,
+      recordedCount: summary.recorded,
+      failedRetryableCount: summary.failedRetryable,
+      summary,
+      items,
+    });
+  });
+
+  /**
+   * On-demand reconciler endpoint to flush pending/retryable cross-repo apply receipts to MDN-Agents.
+   */
+  router.post('/apply-outbox/reconcile', async (req, res) => {
+    const config = getConfig();
+    if (!config.configured || !config.baseUrl) {
+      res.status(503).json({
+        ok: false,
+        error: config.configError ?? 'AI FDE 桥接未配置（未设置 FOUNDRY_AIFDE_URL）。',
+        code: 'aifde_not_configured',
+        configured: false,
+      });
+      return;
+    }
+    const rawBody = req.body === undefined || req.body === '' ? {} : req.body;
+    const parsed = reconcileOutboxBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        error: parsed.error.issues[0]?.message ?? 'reconcile 请求参数无效。',
+        code: 'invalid_reconcile_request',
+      });
+      return;
+    }
+    const actor = principal(req);
+    const outcome = await reconcileApplyOutbox({
+      config,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor,
+      dueOnly: parsed.data.dueOnly,
+      proposalId: parsed.data.proposalId,
+      limit: parsed.data.limit,
+    });
+    res.status(200).json({
+      ok: true,
+      durable: outboxStore.durable,
+      backend: outboxStore.backend,
+      attempted: outcome.attempted,
+      recorded: outcome.recorded,
+      failed: outcome.failed,
+      pendingCount: outcome.summary.unrecorded,
+      recordedCount: outcome.summary.recorded,
+      failedRetryableCount: outcome.summary.failedRetryable,
+      summary: outcome.summary,
+      results: outcome.results,
+    });
+  });
 
   router.post('/proposals/:id/apply', async (req, res) => {
     const config = getConfig();
@@ -2551,6 +2648,26 @@ export function mountWorkbenchAiFdeProxy(
 
     inFlightApplies.add(id);
     try {
+      // Pre-Flight 0 (Durable Replay Protection): Check durable `aifde_apply_outbox` FIRST before any
+      // upstream fetch or local mutation so replays are deterministically rejected even across restarts!
+      const existingOutbox = await outboxStore.findExisting(id, expectedArtifactDigest);
+      if (existingOutbox) {
+        res.status(409).json({
+          error: '该提案已完成受控落地，禁止重复执行（持久化防重放保护）。',
+          code: 'proposal_already_applied',
+          status: existingOutbox.receiptStatus === 'recorded' ? 'applied' : 'applied_pending_receipt',
+          proposalId: existingOutbox.proposalId,
+          artifactDigest: existingOutbox.artifactDigest,
+          receiptStatus: existingOutbox.receiptStatus,
+          appliedAt: existingOutbox.appliedAt,
+          recordedAt: existingOutbox.recordedAt,
+          attemptCount: existingOutbox.attemptCount,
+          outboxDurable: outboxStore.durable,
+          outboxBackend: outboxStore.backend,
+        });
+        return;
+      }
+
       // Pre-Flight 1: Fetch authoritative proposal from upstream MDN-Agents (fail-closed on unreachable/404).
       const upstreamFetch = await fetchUpstreamJson(config, {
         method: 'GET',
@@ -2586,8 +2703,7 @@ export function mountWorkbenchAiFdeProxy(
       if (
         proposalStatus === 'applied' ||
         proposalStatus === 'completed' ||
-        existingReceipt?.outcome === 'applied' ||
-        appliedProposalReceipts.has(id)
+        existingReceipt?.outcome === 'applied'
       ) {
         res.status(409).json({
           error: '该提案已完成受控落地，禁止重复执行（防重放保护）。',
@@ -2783,6 +2899,12 @@ export function mountWorkbenchAiFdeProxy(
           ? specObj.description.trim().slice(0, 1000)
           : `AI FDE 沙箱校验通过的函数 ${fnName}`;
         const fnSource = typeof specObj.source === 'string' ? specObj.source : '';
+        const wasmBase64Raw = specObj.wasmBase64 ?? specObj.wasm_base64;
+        const wasmBase64 = typeof wasmBase64Raw === 'string' && wasmBase64Raw.trim() ? wasmBase64Raw.trim() : undefined;
+        const wasmSha256 = extractOptionalSha256(specObj.wasmSha256 ?? specObj.wasm_sha256);
+        const wasmLimits = isPlainObject(specObj.wasmLimits ?? specObj.wasm_limits)
+          ? ((specObj.wasmLimits ?? specObj.wasm_limits) as Record<string, unknown>)
+          : undefined;
         const rawTestCases = (
           Array.isArray(specObj.testCases)
             ? specObj.testCases
@@ -2791,10 +2913,16 @@ export function mountWorkbenchAiFdeProxy(
               : []
         ).map((tc) => {
           if (!isPlainObject(tc)) return tc;
+          const mockCompute = isPlainObject(tc.mockCompute)
+            ? tc.mockCompute
+            : isPlainObject(tc.mock_compute)
+              ? tc.mock_compute
+              : undefined;
           return {
             name: tc.name,
             input: tc.input,
             expectedOutput: tc.expectedOutput !== undefined ? tc.expectedOutput : tc.expected_output,
+            ...(mockCompute ? { mockCompute } : {}),
           };
         });
         const targetObjectTypeRaw = specObj.targetObjectType ?? specObj.target_object_type;
@@ -2803,47 +2931,83 @@ export function mountWorkbenchAiFdeProxy(
             ? targetObjectTypeRaw.trim()
             : undefined;
 
-        const sandboxParsed = functionSandboxTestSchema.safeParse({
-          name: fnName,
-          kind: fnKind,
-          language: fnLang,
-          source: fnSource,
-          testCases: rawTestCases,
-        });
-        if (!sandboxParsed.success) {
-          res.status(400).json({
-            error: `函数产物缺少合法字段：${sandboxParsed.error.issues[0]?.message ?? '无效函数定义'}`,
-            code: 'invalid_function_artifact',
-          });
-          return;
+        let verifiedSourceDigest: string | undefined;
+        let testsPassed = 0;
+        let testsTotal = 0;
+
+        if (wasmBase64) {
+          if (!wasmSha256) {
+            res.status(400).json({
+              error: 'Wasm 函数产物缺少合法的 64 位 SHA-256 wasm_sha256 摘要。',
+              code: 'invalid_function_artifact',
+            });
+            return;
+          }
+          const wasmBytes = Buffer.from(wasmBase64, 'base64');
+          const computedWasmSha = createHash('sha256').update(wasmBytes).digest('hex');
+          if (!constantTimeEqualStrings(computedWasmSha, wasmSha256)) {
+            res.status(409).json({
+              ok: false,
+              proposalId: id,
+              outcome: 'blocked',
+              code: 'artifact_digest_mismatch',
+              error: 'Wasm 函数二进制摘要（wasm_sha256）与字节内容不一致，已中止落地。',
+            });
+            return;
+          }
         }
 
-        // Fail-closed re-verification: re-run static safety check + isolated sandbox unit tests prior to applying!
-        const sandboxVerification = runIsolatedFunctionSandbox(sandboxParsed.data);
-        if (!sandboxVerification.ok) {
-          res.status(409).json({
-            ok: false,
-            proposalId: id,
-            outcome: 'blocked',
-            code: sandboxVerification.securityRejected ? 'unsafe_function_source' : 'function_sandbox_verification_failed',
-            error:
-              sandboxVerification.diagnostics[0]?.error ??
-              `函数沙箱复检未通过（${sandboxVerification.passedCount}/${sandboxVerification.totalCount}），已中止落地。`,
-            diagnostics: sandboxVerification.diagnostics,
+        if (!wasmBase64 || fnSource) {
+          const sandboxParsed = functionSandboxTestSchema.safeParse({
+            name: fnName,
+            kind: fnKind,
+            language: fnLang,
+            source: fnSource,
+            testCases: rawTestCases,
           });
-          return;
-        }
+          if (!sandboxParsed.success) {
+            res.status(400).json({
+              error: `函数产物缺少合法字段：${sandboxParsed.error.issues[0]?.message ?? '无效函数定义'}`,
+              code: 'invalid_function_artifact',
+            });
+            return;
+          }
 
-        const expectedSourceDigest = extractOptionalSha256(specObj.sourceDigest ?? specObj.source_digest);
-        if (expectedSourceDigest && !constantTimeEqualStrings(expectedSourceDigest, sandboxVerification.sourceDigest)) {
-          res.status(409).json({
-            ok: false,
-            proposalId: id,
-            outcome: 'blocked',
-            code: 'artifact_digest_mismatch',
-            error: '函数源码摘要（source_digest）与源码内容不一致，已中止落地。',
-          });
-          return;
+          // Fail-closed re-verification: re-run static safety check + isolated sandbox unit tests prior to applying!
+          const needsAsyncSandbox =
+            /\basync\b/.test(sandboxParsed.data.source)
+            || sandboxParsed.data.testCases.some((tc) => tc.mockCompute !== undefined);
+          const sandboxVerification = needsAsyncSandbox
+            ? await verifyFunctionInQuickJsSandbox(sandboxParsed.data)
+            : runIsolatedFunctionSandbox(sandboxParsed.data);
+          if (!sandboxVerification.ok) {
+            res.status(409).json({
+              ok: false,
+              proposalId: id,
+              outcome: 'blocked',
+              code: sandboxVerification.securityRejected ? 'unsafe_function_source' : 'function_sandbox_verification_failed',
+              error:
+                sandboxVerification.diagnostics[0]?.error ??
+                `函数沙箱复检未通过（${sandboxVerification.passedCount}/${sandboxVerification.totalCount}），已中止落地。`,
+              diagnostics: sandboxVerification.diagnostics,
+            });
+            return;
+          }
+
+          const expectedSourceDigest = extractOptionalSha256(specObj.sourceDigest ?? specObj.source_digest);
+          if (expectedSourceDigest && !constantTimeEqualStrings(expectedSourceDigest, sandboxVerification.sourceDigest)) {
+            res.status(409).json({
+              ok: false,
+              proposalId: id,
+              outcome: 'blocked',
+              code: 'artifact_digest_mismatch',
+              error: '函数源码摘要（source_digest）与源码内容不一致，已中止落地。',
+            });
+            return;
+          }
+          verifiedSourceDigest = sandboxVerification.sourceDigest;
+          testsPassed = sandboxVerification.passedCount;
+          testsTotal = sandboxVerification.totalCount;
         }
 
         const regFnRes = await callFoundryService(
@@ -2852,14 +3016,25 @@ export function mountWorkbenchAiFdeProxy(
           {
             ...(targetOntology ? { _ontology: targetOntology } : {}),
             ...(targetOrganization ? { _organization: targetOrganization } : {}),
-            name: sandboxParsed.data.name,
-            functionKind: sandboxParsed.data.kind,
-            language: sandboxParsed.data.language,
+            name: fnName,
+            functionKind: fnKind,
+            language: fnLang,
             version: fnVersion,
             description: fnDesc,
-            source: sandboxParsed.data.source,
-            sourceDigest: sandboxVerification.sourceDigest,
-            testCases: sandboxParsed.data.testCases,
+            ...(fnSource && verifiedSourceDigest
+              ? {
+                  source: fnSource,
+                  sourceDigest: verifiedSourceDigest,
+                  testCases: rawTestCases,
+                }
+              : {}),
+            ...(wasmBase64 && wasmSha256
+              ? {
+                  wasmBase64,
+                  wasmSha256,
+                  ...(wasmLimits ? { wasmLimits } : {}),
+                }
+              : {}),
             ...(targetObjectType ? { targetObjectType } : {}),
             proposalId: id,
           },
@@ -2878,7 +3053,7 @@ export function mountWorkbenchAiFdeProxy(
             approved_by: approvedBy,
             applied_at: appliedAt,
             ...(parsed.data.note ? { note: parsed.data.note } : {}),
-            result: { name: sandboxParsed.data.name },
+            result: { name: fnName },
             error: errMsg,
           };
           const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
@@ -2894,16 +3069,24 @@ export function mountWorkbenchAiFdeProxy(
           return;
         }
 
-        const resultObj = {
-          name: sandboxParsed.data.name,
-          product: typeof regFnRes.data.product === 'string' ? regFnRes.data.product : `fn-${sandboxParsed.data.name.toLowerCase()}`,
+        const functionDigest =
+          typeof regFnRes.data.functionDigest === 'string' ? regFnRes.data.functionDigest : undefined;
+        const runtimeKind =
+          typeof regFnRes.data.runtimeKind === 'string' ? regFnRes.data.runtimeKind : 'sandbox_js';
+        const resultObj: Record<string, unknown> = {
+          name: fnName,
+          product: typeof regFnRes.data.product === 'string' ? regFnRes.data.product : `fn-${fnName.toLowerCase()}`,
           version: typeof regFnRes.data.version === 'string' ? regFnRes.data.version : fnVersion,
-          function_kind: sandboxParsed.data.kind,
-          language: sandboxParsed.data.language,
-          source_digest: sandboxVerification.sourceDigest,
+          function_kind: fnKind,
+          language: fnLang,
+          runtime_kind: runtimeKind,
+          callable: regFnRes.data.callable !== false,
+          ...(verifiedSourceDigest ? { source_digest: verifiedSourceDigest } : {}),
+          ...(wasmSha256 ? { wasm_sha256: wasmSha256 } : {}),
+          ...(functionDigest ? { function_digest: functionDigest, functionDigest } : {}),
           package_digest: typeof regFnRes.data.packageDigest === 'string' ? regFnRes.data.packageDigest : undefined,
-          tests_passed: sandboxVerification.passedCount,
-          tests_total: sandboxVerification.totalCount,
+          tests_passed: testsPassed,
+          tests_total: testsTotal,
         };
         const successReceipt = {
           outcome: 'applied' as const,
@@ -2915,23 +3098,21 @@ export function mountWorkbenchAiFdeProxy(
           ...(parsed.data.note ? { note: parsed.data.note } : {}),
           result: resultObj,
         };
-        recordLocalAppliedReceipt(id, successReceipt);
-        const rec = await recordApplyReceiptUpstream(config, id, successReceipt, operatorAuth, actor);
-        res.status(200).json({
-          ok: true,
+        const responseBody = await finalizeAppliedProposal({
           proposalId: id,
-          outcome: 'applied',
           artifactKind: 'wasm_function',
           artifactDigest: recomputedDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
           appliedAt,
-          result: resultObj,
-          receipt: successReceipt,
-          receiptRecorded: rec.recorded,
-          receiptEndpoint: rec.endpoint,
+          resultObj,
+          receiptPayload: successReceipt,
+          config,
+          operatorAuth,
+          actor,
         });
+        res.status(200).json(responseBody);
         return;
       }
 
@@ -3076,23 +3257,21 @@ export function mountWorkbenchAiFdeProxy(
           ...(parsed.data.note ? { note: parsed.data.note } : {}),
           result: resultObj,
         };
-        recordLocalAppliedReceipt(id, successReceipt);
-        const rec = await recordApplyReceiptUpstream(config, id, successReceipt, operatorAuth, actor);
-        res.status(200).json({
-          ok: true,
+        const responseBody = await finalizeAppliedProposal({
           proposalId: id,
-          outcome: 'applied',
           artifactKind: 'workshop_view',
           artifactDigest: recomputedDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
           appliedAt,
-          result: resultObj,
-          receipt: successReceipt,
-          receiptRecorded: rec.recorded,
-          receiptEndpoint: rec.endpoint,
+          resultObj,
+          receiptPayload: successReceipt,
+          config,
+          operatorAuth,
+          actor,
         });
+        res.status(200).json(responseBody);
         return;
       }
 
@@ -3173,23 +3352,21 @@ export function mountWorkbenchAiFdeProxy(
           ...(parsed.data.note ? { note: parsed.data.note } : {}),
           result: resultObj,
         };
-        recordLocalAppliedReceipt(id, successReceipt);
-        const rec = await recordApplyReceiptUpstream(config, id, successReceipt, operatorAuth, actor);
-        res.status(200).json({
-          ok: true,
+        const responseBody = await finalizeAppliedProposal({
           proposalId: id,
-          outcome: 'applied',
           artifactKind: 'pipeline_draft',
           artifactDigest: recomputedDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
           appliedAt,
-          result: resultObj,
-          receipt: successReceipt,
-          receiptRecorded: rec.recorded,
-          receiptEndpoint: rec.endpoint,
+          resultObj,
+          receiptPayload: successReceipt,
+          config,
+          operatorAuth,
+          actor,
         });
+        res.status(200).json(responseBody);
         return;
       }
 
@@ -3382,23 +3559,21 @@ export function mountWorkbenchAiFdeProxy(
         ...(parsed.data.note ? { note: parsed.data.note } : {}),
         result: resultObj,
       };
-      recordLocalAppliedReceipt(id, successReceipt);
-      const rec = await recordApplyReceiptUpstream(config, id, successReceipt, operatorAuth, actor);
-      res.status(200).json({
-        ok: true,
+      const responseBody = await finalizeAppliedProposal({
         proposalId: id,
-        outcome: 'applied',
         artifactKind: 'ontology_branch',
         artifactDigest: recomputedDigest,
         baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
         appliedBy: actor.owner,
         approvedBy,
         appliedAt,
-        result: resultObj,
-        receipt: successReceipt,
-        receiptRecorded: rec.recorded,
-        receiptEndpoint: rec.endpoint,
+        resultObj,
+        receiptPayload: successReceipt,
+        config,
+        operatorAuth,
+        actor,
       });
+      res.status(200).json(responseBody);
     } finally {
       inFlightApplies.delete(id);
     }

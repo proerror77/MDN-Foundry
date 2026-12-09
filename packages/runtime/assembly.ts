@@ -2,6 +2,7 @@ import type { Ontology } from '../ontology/model.js';
 import type { OntologyDocument } from '../ontology/schema.js';
 import { Actions, type CommittedEffects } from './actions.js';
 import { ComponentFunctions } from './component-functions.js';
+import { ComputeRegistry } from './compute-registry.js';
 import { ActionSourceWebhooks, effectHandlerName } from './action-webhooks.js';
 import { configuredComponentSources } from './component-source-egress.js';
 import type { Database } from './database.js';
@@ -25,7 +26,17 @@ export function assembleRuntime(
   }
   const componentSources = extensions.componentSources ?? configuredComponentSources(db);
   const components = new ComponentFunctions(db, undefined, componentSources, extensions.componentModels?.(db));
-  const functions = new Functions(handlers, definitions, extensions.functions, components, new ProviderBudgets(db), new FunctionInvocations(db));
+  const computeRegistry = extensions.computeRegistry ?? new ComputeRegistry(db);
+  const functions = new Functions(
+    handlers,
+    definitions,
+    extensions.functions,
+    components,
+    new ProviderBudgets(db),
+    new FunctionInvocations(db),
+    undefined,
+    { db, computeRegistry },
+  );
   const sources = new Sources(db, functions, registered);
   const webhooks = componentSources && new ActionSourceWebhooks(componentSources, functions);
   const effects = new Effects(db, extensions.effects ?? new Map(), webhooks);

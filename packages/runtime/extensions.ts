@@ -1,5 +1,6 @@
 import type { Database } from './database.js';
 import type { ComponentModels } from './component-models.js';
+import type { ComputeRegistry } from './compute-registry.js';
 import type { ScenarioDecisionSupport } from './scenarios.js';
 import type { ConfiguredComponentSources } from './component-source-egress.js';
 import { isAbsolute } from 'node:path';
@@ -15,6 +16,7 @@ export interface RuntimeExtensions {
   sources?: ReadonlyMap<string, SourceProjection>;
   componentSources?: ConfiguredComponentSources;
   componentModels?: (db: Database) => ComponentModels;
+  computeRegistry?: ComputeRegistry;
 }
 /** Operator-configured, trusted deployment code. Never accepts a request-supplied module path. */
 export async function loadExtensions(path?: string): Promise<RuntimeExtensions> {
