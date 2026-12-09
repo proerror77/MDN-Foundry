@@ -639,7 +639,8 @@ export interface ConcurrentIndexSpec {
 
 /**
  * Ensures an index exists without blocking concurrent reads or writes (`CREATE INDEX CONCURRENTLY`),
- * repairing any invalid index left behind by an interrupted prior build.
+ * repairing any invalid index left behind by an interrupted prior build or an in-flight `55P03`
+ * (`lock_not_available`) retry. Never returns success unless `pg_index.indisvalid` is verified `true`.
  */
 export async function createIndexConcurrently(
   db: Database,
@@ -648,36 +649,88 @@ export async function createIndexConcurrently(
 ): Promise<{ created: boolean; repaired: boolean }> {
   const name = assertPgIdent(spec.name, 'index name');
   const table = assertPgIdent(spec.table, 'table name');
+  const opts = resolveOnlineMigrationOptions(options);
   const schemaName = rawSchemaName(db);
-  const existing = (await db.query<{ indisvalid: boolean }>(
-    `SELECT i.indisvalid
-       FROM pg_class c
-       JOIN pg_namespace n ON n.oid = c.relnamespace
-       JOIN pg_index i ON i.indexrelid = c.oid
-      WHERE n.nspname = $1 AND c.relname = $2`,
-    [schemaName, name],
-  )).rows[0];
+  const uniqueSql = spec.unique ? 'UNIQUE ' : '';
+  const dropSql = `DROP INDEX CONCURRENTLY IF EXISTS ${db.schema}.${name}`;
+  const createSql = `CREATE ${uniqueSql}INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${db.schema}.${table} ${spec.definition}`;
+  assertOnlineSafeDdl(dropSql);
+  assertOnlineSafeDdl(createSql);
 
-  if (existing?.indisvalid) {
-    return { created: false, repaired: false };
-  }
+  const readIndexState = async (): Promise<{ indisvalid: boolean } | undefined> =>
+    (await db.query<{ indisvalid: boolean }>(
+      `SELECT i.indisvalid
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_index i ON i.indexrelid = c.oid
+        WHERE n.nspname = $1 AND c.relname = $2`,
+      [schemaName, name.toLowerCase()],
+    )).rows[0];
+
+  const singleAttemptOpts: OnlineMigrationOptions & { enforceOnlineSafe: true } = {
+    ...opts,
+    maxLockAttempts: 1,
+    enforceOnlineSafe: true,
+  };
 
   let repaired = false;
-  if (existing && !existing.indisvalid) {
-    await runLockSafeDdl(db, `DROP INDEX CONCURRENTLY IF EXISTS ${db.schema}.${name}`, {
-      ...options,
-      enforceOnlineSafe: true,
-    });
-    repaired = true;
+  let lastLockError: unknown;
+
+  for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
+    const existing = await readIndexState();
+    if (existing?.indisvalid) {
+      return { created: false, repaired };
+    }
+
+    try {
+      if (existing && !existing.indisvalid) {
+        await runLockSafeDdl(db, dropSql, singleAttemptOpts);
+        repaired = true;
+      }
+
+      await runLockSafeDdl(db, createSql, singleAttemptOpts);
+
+      // PostgreSQL's `CREATE INDEX CONCURRENTLY IF NOT EXISTS` silently skips an existing
+      // invalid (`indisvalid = false`) index with a NOTICE. Verify `indisvalid = true`
+      // after every attempt before reporting success.
+      const after = await readIndexState();
+      if (after?.indisvalid) {
+        return { created: true, repaired };
+      }
+    } catch (error) {
+      const pgErr = error as { code?: string; constraint?: string };
+      const code = pgErr?.code;
+      const isRetryableConflict =
+        error instanceof Conflict
+        || code === '55P03'
+        || code === '40P01'
+        || code === '42P07'
+        || (code === '23505' && pgErr?.constraint === 'pg_class_relname_nsp_index');
+      if (!isRetryableConflict) {
+        throw error;
+      }
+      lastLockError = error;
+
+      const afterErr = await readIndexState();
+      if (afterErr?.indisvalid) {
+        return { created: false, repaired };
+      }
+    }
+
+    if (attempt < opts.maxLockAttempts) {
+      await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
+    }
   }
 
-  const uniqueSql = spec.unique ? 'UNIQUE ' : '';
-  await runLockSafeDdl(
-    db,
-    `CREATE ${uniqueSql}INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${db.schema}.${table} ${spec.definition}`,
-    { ...options, enforceOnlineSafe: true },
+  const finalState = await readIndexState();
+  if (finalState?.indisvalid) {
+    return { created: false, repaired };
+  }
+
+  throw new Conflict(
+    `Concurrent index "${name}" on "${table}" is ${finalState ? 'invalid (indisvalid=false)' : 'missing'} after ${opts.maxLockAttempts} attempts (lockTimeoutMs=${opts.lockTimeoutMs}); retry during lower write load or use maintenance mode`,
+    lastLockError instanceof Error ? { cause: lastLockError } : undefined,
   );
-  return { created: true, repaired };
 }
 
 /**

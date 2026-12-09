@@ -20,7 +20,7 @@ import { ComputeRegistry } from '../packages/runtime/compute-registry.js';
 import { Database } from '../packages/runtime/database.js';
 import type { FunctionHandler } from '../packages/runtime/functions.js';
 import { Objects } from '../packages/runtime/objects.js';
-import { assertOnlineSafeDdl, listAppliedSchemaMigrations, recordSchemaMigration } from '../packages/runtime/online-migration.js';
+import { assertOnlineSafeDdl, createIndexConcurrently, listAppliedSchemaMigrations, recordSchemaMigration } from '../packages/runtime/online-migration.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { solutionInstallJobsDdl } from '../packages/runtime/solution-packages.js';
@@ -1100,4 +1100,169 @@ test('Item #109.7 — assembleRuntime and createWorker wire ComputeRegistry Comp
   }).computeRegistry?.secrets;
   assert.ok(workerSecrets instanceof ComponentSourceSecrets, 'createWorker must retain ComponentSourceSecrets without PIPELINE_SNAPSHOT_DIR');
   assert.equal(await workerSecrets.get('worker-ml-token'), 'worker-secret-value-109');
+});
+
+test('Item #109.8 — createIndexConcurrently recovers from mid-flight 55P03 invalid index retries and never returns with indisvalid=false', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const s = f.db.schema;
+  const idxName = 'ml_prediction_outcomes_endpoint_idx';
+  const idxSpec = {
+    name: idxName,
+    table: 'ml_prediction_outcomes',
+    definition: '(owner, ontology, endpoint_id, observed_at DESC)',
+  };
+
+  const readIndex = async () =>
+    (await f.db.query<{ indisvalid: boolean }>(
+      `SELECT i.indisvalid
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_index i ON i.indexrelid = c.oid
+        WHERE n.nspname = $1 AND c.relname = $2`,
+      [f.schema, idxName],
+    )).rows[0];
+
+  const countTableBuildLocks = async () =>
+    Number(
+      (await f.db.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt
+           FROM pg_locks
+          WHERE relation = to_regclass($1)
+            AND mode = 'ShareUpdateExclusiveLock'
+            AND granted`,
+        [`${s}.ml_prediction_outcomes`],
+      )).rows[0]?.cnt ?? '0',
+    );
+
+  // 1. Fail-closed on single-attempt 55P03 leaving an invalid PG 17 index (indisvalid=false)
+  await f.db.query(`DROP INDEX IF EXISTS ${s}.${idxName}`);
+  const blocker1 = await f.db.pool.connect();
+  try {
+    await blocker1.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    await blocker1.query('SELECT pg_current_xact_id()');
+    await blocker1.query(`SELECT count(*) FROM ${s}.ml_prediction_outcomes`);
+
+    await assert.rejects(
+      () =>
+        createIndexConcurrently(f.db, idxSpec, {
+          lockTimeoutMs: 100,
+          maxLockAttempts: 1,
+          retryDelayMs: 20,
+        }),
+      /invalid \(indisvalid=false\)|could not acquire lock/,
+      'createIndexConcurrently must fail closed when lock_timeout aborts Phase 1/2 leaving an invalid index',
+    );
+
+    const invalidAfterAttempt1 = await readIndex();
+    assert.equal(
+      invalidAfterAttempt1?.indisvalid,
+      false,
+      'Precondition: PG 17 CREATE INDEX CONCURRENTLY timeout must leave an invalid index (indisvalid=false)',
+    );
+  } finally {
+    await blocker1.query('ROLLBACK').catch(() => {});
+    blocker1.release();
+  }
+
+  // 2. Subsequent call cleanly repairs the pre-existing invalid index to indisvalid=true
+  const repairedRes = await createIndexConcurrently(f.db, idxSpec, {
+    lockTimeoutMs: 500,
+    maxLockAttempts: 3,
+    retryDelayMs: 20,
+  });
+  assert.deepEqual(repairedRes, { created: true, repaired: true });
+  assert.equal((await readIndex())?.indisvalid, true);
+
+  // Idempotent no-op when already valid
+  const noopRes = await createIndexConcurrently(f.db, idxSpec, {
+    lockTimeoutMs: 500,
+    maxLockAttempts: 2,
+    retryDelayMs: 20,
+  });
+  assert.deepEqual(noopRes, { created: false, repaired: false });
+
+  // 3. Deterministic in-flight 55P03 retry recovery within a SINGLE createIndexConcurrently call:
+  //    Attempt 1 times out on blocker2 leaving indisvalid=false; after Attempt 1 aborts and
+  //    releases ShareUpdateExclusiveLock, blocker2 commits and Attempt 2+ MUST drop the invalid
+  //    index via DROP INDEX CONCURRENTLY IF EXISTS and rebuild to indisvalid=true (never
+  //    silently returning via PG's `IF NOT EXISTS` skip!).
+  await f.db.query(`DROP INDEX IF EXISTS ${s}.${idxName}`);
+  const blocker2 = await f.db.pool.connect();
+  let blocker2Open = false;
+  try {
+    await blocker2.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    blocker2Open = true;
+    await blocker2.query('SELECT pg_current_xact_id()');
+    await blocker2.query(`SELECT count(*) FROM ${s}.ml_prediction_outcomes`);
+
+    const buildPromise = createIndexConcurrently(f.db, idxSpec, {
+      lockTimeoutMs: 120,
+      maxLockAttempts: 12,
+      retryDelayMs: 120,
+    });
+    let buildSettled = false;
+    buildPromise.then(
+      () => {
+        buildSettled = true;
+      },
+      () => {
+        buildSettled = true;
+      },
+    );
+
+    // Wait deterministically until Attempt 1 has committed Phase 1 (indisvalid=false) AND
+    // aborted on lock_timeout (ShareUpdateExclusiveLock released), then release blocker2.
+    const deadline = Date.now() + 5_000;
+    let observedInvalidAfterAbort = false;
+    while (Date.now() < deadline && !buildSettled) {
+      const state = await readIndex();
+      if (state && !state.indisvalid && (await countTableBuildLocks()) === 0) {
+        observedInvalidAfterAbort = true;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(
+      observedInvalidAfterAbort,
+      true,
+      'Deterministic check: Attempt 1 must abort on 55P03 leaving an invalid index before blocker2 releases',
+    );
+
+    await blocker2.query('COMMIT');
+    blocker2Open = false;
+
+    const retryRes = await buildPromise;
+    assert.deepEqual(retryRes, { created: true, repaired: true });
+    assert.equal(
+      (await readIndex())?.indisvalid,
+      true,
+      'createIndexConcurrently MUST drop and rebuild any invalid leftover index during 55P03 retries',
+    );
+  } finally {
+    if (blocker2Open) {
+      await blocker2.query('ROLLBACK').catch(() => {});
+    }
+    blocker2.release();
+  }
+
+  // 4. Online DDL safety protections remain strict (even when the index already exists as valid)
+  await assert.rejects(
+    () =>
+      createIndexConcurrently(f.db, {
+        ...idxSpec,
+        definition: `(owner); DROP INDEX ${s}.${idxName}`,
+      }),
+    /DROP INDEX must use CONCURRENTLY/,
+  );
+  await assert.rejects(
+    () =>
+      createIndexConcurrently(f.db, {
+        ...idxSpec,
+        definition: `(owner); DROP TABLE ${s}.ml_prediction_outcomes`,
+      }),
+    /DROP TABLE/,
+  );
+  assert.throws(() => assertOnlineSafeDdl(`DROP INDEX ${s}.${idxName}`), /DROP INDEX must use CONCURRENTLY/);
+  assert.doesNotThrow(() => assertOnlineSafeDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${s}.${idxName}`));
 });

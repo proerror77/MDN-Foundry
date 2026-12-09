@@ -26,6 +26,7 @@ MDN Foundry（当前稳定版本 **`v0.20.0`**）是 **MDN 平台**的数据面 
   - 修复 `Access.cellSql` 及邻近属性策略查询在 `object_policies` 缺省 `properties` / `all` / `any` 时的空值异常，并支持多本体共宿时的按本体 `runtimeId` 解耦。
 - **后端 200× 性能引擎、DataFusion Rust Query Kernel 与商业交付保护**：
   - 批量图遍历 `Objects.followBatch` / `Applications.graph`（`links_type_from` / `links_type_to` 复合索引）、零依赖原生 `br`/`gzip` 压缩、安全绑定 `ETag`/`304` 与 5 秒 TTL 热点读缓存；
+  - 消除 `object_rules` 空闲轮询 `UPDATE` 抖动并拆分两阶段发布锁（零阻塞 `Metadata.activate({ online: true })`），同时加固在线 `createIndexConcurrently` 的 `55P03` 重试与无效索引（`indisvalid = false`）自动重建校验；
   - `eigos-kernel`（Apache DataFusion 56，已拆分 `eigos-kernel-core`）升级 R-tree 直接空间采样、计划驱动 SQL `read_stats`、单遍 `/query` 与 O(B) 时序聚合，保持每请求隔离、预查询行列 Marking 脱敏与双层内存池（`LayeredMemoryPool`）；
   - `npm run pack:commercial` 三层商业交付保护（单文件 / V8 字节码 / Node SEA、distroless `deploy/Dockerfile.commercial`、离线 Ed25519 License Gate 与内存态 WASM 优先 Solution 加载器，详见 [商业封装、离线授权与制品保护](docs/commercial-packaging.md)）；一等支持 `FOUNDRY_* > MDN_FOUNDRY_* > EIGOS_*` 环境变量与 `foundry*` / `eigos*` PostgreSQL Schema。
 
