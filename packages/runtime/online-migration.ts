@@ -672,7 +672,23 @@ export async function createIndexConcurrently(
                                 EXISTS (
                                   SELECT 1
                                     FROM pg_stat_progress_create_index p
-                                   WHERE p.index_relid = c.oid
+                                   WHERE p.datname = current_database()
+                                     AND (
+                                       p.index_relid = c.oid
+                                       OR (
+                                         p.index_relid IS NULL
+                                         AND EXISTS (
+                                           SELECT 1
+                                             FROM pg_locks l
+                                            WHERE l.pid = p.pid
+                                              AND l.granted
+                                              AND (
+                                                l.relation = c.oid
+                                                OR (l.relation = t.oid AND l.mode = 'ShareUpdateExclusiveLock')
+                                              )
+                                         )
+                                       )
+                                     )
                                 ) AS in_progress
                            FROM pg_class c
                            JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -706,6 +722,12 @@ export async function createIndexConcurrently(
   const client = await db.pool.connect();
   let lockAcquired = false;
   let connectionPoisoned = false;
+  let clientError: Error | undefined;
+  const onClientError = (err: Error) => {
+    connectionPoisoned = true;
+    clientError ??= err;
+  };
+  client.on('error', onClientError);
 
   const runBoundedOnClient = async (sql: string, params?: unknown[]): Promise<void> => {
     await client.query(`SET lock_timeout = '${opts.lockTimeoutMs}ms'`);
@@ -814,7 +836,7 @@ export async function createIndexConcurrently(
     );
   } finally {
     let releaseError: Error | undefined = connectionPoisoned
-      ? new Error(`Pooled connection reset failed during createIndexConcurrently(${schemaName}.${name})`)
+      ? (clientError ?? new Error(`Pooled connection reset failed during createIndexConcurrently(${schemaName}.${name})`))
       : undefined;
     if (!releaseError) {
       try {
@@ -835,6 +857,7 @@ export async function createIndexConcurrently(
         releaseError = cleanupErr instanceof Error ? cleanupErr : new Error(String(cleanupErr));
       }
     }
+    client.off('error', onClientError);
     if (releaseError) {
       client.release(releaseError);
     } else {

@@ -1434,6 +1434,94 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
     externalClient.release();
   }
 
+  // 3c. Cross-role non-superuser table-owner vs external superuser/DBA CREATE INDEX CONCURRENTLY:
+  //     PG 17 masks pg_stat_progress_create_index.index_relid to NULL for the non-superuser table owner;
+  //     the pg_locks fallback MUST still detect in_progress=true, avoid 40P01 deadlocks, preserve the
+  //     superuser build's OID untouched, and converge cleanly to indisvalid=true.
+  const crossRole = `eigos_idx_owner_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const crossPassword = 'idx-owner-secret-password';
+  const crossTable = 'ml_cross_role_idx_tbl';
+  const crossIdxName = 'ml_cross_role_active_idx';
+  await f.db.query(`CREATE ROLE "${crossRole}" LOGIN PASSWORD '${crossPassword}' NOSUPERUSER NOBYPASSRLS`);
+  await f.db.query(`GRANT USAGE, CREATE ON SCHEMA ${s} TO "${crossRole}"`);
+  await f.db.query(`CREATE TABLE ${s}.${crossTable} (id integer NOT NULL, tag text NOT NULL)`);
+  await f.db.query(`ALTER TABLE ${s}.${crossTable} OWNER TO "${crossRole}"`);
+  const crossUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  crossUrl.username = crossRole;
+  crossUrl.password = crossPassword;
+  const ownerDb = new Database(crossUrl.toString(), f.schema, f.db.runtimeId, undefined, false);
+  t.after(async () => {
+    await ownerDb.close().catch(() => {});
+    await f.db.query(`DROP TABLE IF EXISTS ${s}.${crossTable}`).catch(() => {});
+    await f.db.query(`REVOKE ALL ON SCHEMA ${s} FROM "${crossRole}"`).catch(() => {});
+    await f.db.query(`DROP ROLE IF EXISTS "${crossRole}"`).catch(() => {});
+  });
+
+  const blocker3 = await f.db.pool.connect();
+  const superClient = await f.db.pool.connect();
+  let blocker3Open = false;
+  let superBuild: Promise<unknown> | undefined;
+  try {
+    await blocker3.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    blocker3Open = true;
+    await blocker3.query('SELECT pg_current_xact_id()');
+    await blocker3.query(`SELECT count(*) FROM ${s}.${crossTable}`);
+
+    superBuild = superClient.query(
+      `CREATE INDEX CONCURRENTLY ${crossIdxName} ON ${s}.${crossTable} (tag)`,
+    );
+    const inFlightSuper = await waitForInProgress(crossIdxName);
+
+    // Prove PG 17 masks index_relid to NULL for the non-superuser table owner
+    const maskedProgress = (await ownerDb.query<{ index_relid: string | null }>(
+      `SELECT index_relid::text AS index_relid
+         FROM pg_stat_progress_create_index
+        WHERE datname = current_database()`,
+    )).rows;
+    assert.ok(
+      maskedProgress.some(r => r.index_relid === null),
+      'Precondition: PG 17 must mask superuser pg_stat_progress_create_index.index_relid to NULL for non-superuser role',
+    );
+
+    // Retry exhaustion detects in_progress=true via pg_locks fallback without dropping or deadlocking
+    await assert.rejects(
+      () =>
+        createIndexConcurrently(
+          ownerDb,
+          { name: crossIdxName, table: crossTable, definition: '(tag)' },
+          { lockTimeoutMs: 100, maxLockAttempts: 2, retryDelayMs: 30 },
+        ),
+      /still building \(in_progress=true, indisvalid=false\)/,
+      'Non-superuser table owner must detect superuser active build via pg_locks fallback',
+    );
+    const stillSuper = await readIndexMeta(crossIdxName);
+    assert.equal(stillSuper?.oid, inFlightSuper.oid, 'Superuser external build OID must not be dropped');
+    assert.equal(stillSuper?.in_progress, true);
+
+    // Waiting non-superuser caller converges cleanly once superuser build commits
+    const ownerWaiter = createIndexConcurrently(
+      ownerDb,
+      { name: crossIdxName, table: crossTable, definition: '(tag)' },
+      { lockTimeoutMs: 500, maxLockAttempts: 15, retryDelayMs: 40 },
+    );
+    await new Promise(resolve => setTimeout(resolve, 90));
+    await blocker3.query('COMMIT');
+    blocker3Open = false;
+
+    const [, ownerWaiterRes] = await Promise.all([superBuild, ownerWaiter]);
+    assert.deepEqual(ownerWaiterRes, { created: false, repaired: false });
+    const finalSuper = await readIndexMeta(crossIdxName);
+    assert.equal(finalSuper?.indisvalid, true);
+    assert.equal(finalSuper?.oid, inFlightSuper.oid, 'Superuser external build OID must remain intact after convergence');
+  } finally {
+    if (blocker3Open) {
+      await blocker3.query('ROLLBACK').catch(() => {});
+    }
+    blocker3.release();
+    await superBuild?.catch(() => {});
+    superClient.release();
+  }
+
   // 4. Cross-table index name collision in the same schema fails closed with Conflict on Attempt 1
   const collisionName = 'ml_cross_table_collision_idx';
   await f.db.query(`CREATE INDEX ${collisionName} ON ${s}.ml_training_runs (owner, ontology)`);
