@@ -57,6 +57,7 @@ export function buildCacheKey({
 const CACHEABLE_SERVICE_BUCKETS = new Map([
   ['raw_definition', { bucket: 'model', ttlMs: 30_000, staleTtlMs: 300_000 }],
   ['object_view', { bucket: 'objects', ttlMs: 30_000, staleTtlMs: 180_000 }],
+  ['follow_links', { bucket: 'objects', ttlMs: 15_000, staleTtlMs: 90_000 }],
   ['installed_solution_views', { bucket: 'views', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['machinery_processes', { bucket: 'machinery', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['machinery_reviews', { bucket: 'machinery', ttlMs: 15_000, staleTtlMs: 120_000 }],
@@ -72,6 +73,7 @@ const CACHEABLE_SERVICE_BUCKETS = new Map([
   ['workflows', { bucket: 'rules', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['rules', { bucket: 'rules', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['observation_interests', { bucket: 'rules', ttlMs: 15_000, staleTtlMs: 120_000 }],
+  ['get_bundle_policy', { bucket: 'governance', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['list_candidate_bundles', { bucket: 'governance', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['list_solution_installations', { bucket: 'governance', ttlMs: 15_000, staleTtlMs: 120_000 }],
   ['list_resources', { bucket: 'governance', ttlMs: 15_000, staleTtlMs: 120_000 }],

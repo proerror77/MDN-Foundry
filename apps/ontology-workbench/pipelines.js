@@ -1,7 +1,13 @@
 import { syncStateLabel, syncTime } from './sync-status.js';
 import { openFdeImportWizard, openNewConnectionModal } from './import-wizard.js';
 import { renderPipelineBuilder } from './pipeline-builder.js';
-import { renderStatusPill, renderSyncPill, renderTime } from './format.js';
+import {
+  renderDigestChip,
+  renderHumanTime,
+  renderOverflowMenu,
+  renderStatusPill,
+  renderSyncPill,
+} from './format.js';
 
 export async function loadDraftIntoPipelineBuilder(container, ctx, draftSpec, previewResult = null, stagedInputs = null) {
   return renderPipelines(container, ctx, {
@@ -195,7 +201,11 @@ export async function renderPipelines(container, ctx, viewState = {}) {
   const openLineageModal = () => {
     const objectTypes = (state.model?.objectTypes ?? []).map((t) => t.apiName);
     const typeSelect = select(objectTypes.length ? objectTypes : ['Object'], objectTypes[0] ?? 'Object');
-    const propInput = element('input', { placeholder: '属性名，例如：etaHours' });
+    const firstModelType = state.model?.objectTypes?.[0];
+    const firstProp = Object.keys(firstModelType?.properties ?? {}).find((k) => k !== firstModelType?.primaryKey);
+    const propInput = element('input', {
+      placeholder: firstProp ? `属性名，例如：${firstProp}` : '输入要追溯的属性名称',
+    });
     const out = element('div', { class: 'section' });
     modal(
       '属性血缘追溯（Lineage）',
@@ -315,7 +325,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
     ...[
       heading(
         'D1 数据连接、管道与隔离行',
-        scopeBanner,
+        `${scopeBanner} · 统一管理外部数据源接入、可视化管道编排、增量自动同步排程与隔离行修补重放。`,
         button(
           '一键导入数据',
           () =>
@@ -374,44 +384,57 @@ export async function renderPipelines(container, ctx, viewState = {}) {
                 element(
                   'div',
                   { class: 'actions-row' },
-                  button('探测 Schema', async () => {
-                    const probed = await service('probe_data_connection', { connectionName: c.name });
-                    const cols = probed.schema?.columns ?? [];
-                    const sampleRows = (probed.sampleRows ?? []).slice(0, 10);
-                    modal(
-                      `Schema 探测 · ${c.name}`,
-                      element(
-                        'div',
-                        {},
-                        element('p', { class: 'subtle' }, `格式：${probed.schema?.format ?? '-'} · 总行数：${probed.rowCount ?? 0}`),
-                        table(
-                          ['列名', '推断类型', '可空'],
-                          cols.map((col) => [col.name, col.type, col.nullable ? '是' : '否']),
-                        ),
-                        sampleRows.length > 0 &&
-                          element(
-                            'div',
-                            { class: 'section' },
-                            element('h3', {}, `样本预览（前 ${sampleRows.length} 行）`),
-                            table(
-                              cols.map((col) => col.name),
-                              sampleRows.map((row) =>
-                                cols.map((col) => {
-                                  const v = row[col.name];
-                                  return v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-                                }),
+                  button(
+                    '探测 Schema',
+                    async () => {
+                      const probed = await service('probe_data_connection', { connectionName: c.name });
+                      const cols = probed.schema?.columns ?? [];
+                      const sampleRows = (probed.sampleRows ?? []).slice(0, 10);
+                      modal(
+                        `Schema 探测 · ${c.name}`,
+                        element(
+                          'div',
+                          {},
+                          element('p', { class: 'subtle' }, `格式：${probed.schema?.format ?? '-'} · 总行数：${probed.rowCount ?? 0}`),
+                          table(
+                            ['列名', '推断类型', '可空'],
+                            cols.map((col) => [col.name, col.type, col.nullable ? '是' : '否']),
+                          ),
+                          sampleRows.length > 0 &&
+                            element(
+                              'div',
+                              { class: 'section' },
+                              element('h3', {}, `样本预览（前 ${sampleRows.length} 行）`),
+                              table(
+                                cols.map((col) => col.name),
+                                sampleRows.map((row) =>
+                                  cols.map((col) => {
+                                    const v = row[col.name];
+                                    return v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+                                  }),
+                                ),
                               ),
                             ),
-                          ),
-                      ),
-                      { wide: sampleRows.length > 0 },
-                    );
-                  }),
-                  button('抓取快照', async () => {
-                    const snap = await service('capture_input_snapshot', { connectionName: c.name });
-                    notice(`快照已抓取：${snap.rowCount} 行（${String(snap?.id ?? '').slice(0, 8)}）。`);
-                    await renderPipelines(container, ctx);
-                  }),
+                        ),
+                        { wide: sampleRows.length > 0 },
+                      );
+                    },
+                    'btn-compact',
+                  ),
+                  renderOverflowMenu(
+                    element,
+                    [
+                      {
+                        label: '抓取快照',
+                        onClick: async () => {
+                          const snap = await service('capture_input_snapshot', { connectionName: c.name });
+                          notice(`快照已抓取：${snap.rowCount} 行（${String(snap?.id ?? '').slice(0, 8)}）。`);
+                          await renderPipelines(container, ctx);
+                        },
+                      },
+                    ],
+                    { ariaLabel: `连接 ${c.name} 更多操作` },
+                  ),
                 ),
               ]),
             )
@@ -447,15 +470,23 @@ export async function renderPipelines(container, ctx, viewState = {}) {
                   element(
                     'div',
                     { class: 'actions-row' },
-                    button('可视化编辑', () => switchToBuilder({ pipelineId: p.id }), 'primary'),
-                    button('运行', () => openRunModal(p)),
-                    button('排程', () => openScheduleModal(p)),
-                    s &&
-                      button(s.enabled ? '暂停' : '恢复', async () => {
-                        await service('set_pipeline_sync_schedule_enabled', { pipelineId: p.id, enabled: !s.enabled });
-                        notice(s.enabled ? '已暂停排程。' : '已恢复排程。');
-                        await renderPipelines(container, ctx);
-                      }),
+                    button('可视化编辑', () => switchToBuilder({ pipelineId: p.id }), 'primary btn-compact'),
+                    renderOverflowMenu(
+                      element,
+                      [
+                        { label: '立即运行', onClick: () => openRunModal(p) },
+                        { label: '配置同步排程', onClick: () => openScheduleModal(p) },
+                        s && {
+                          label: s.enabled ? '暂停排程' : '恢复排程',
+                          onClick: async () => {
+                            await service('set_pipeline_sync_schedule_enabled', { pipelineId: p.id, enabled: !s.enabled });
+                            notice(s.enabled ? '已暂停排程。' : '已恢复排程。');
+                            await renderPipelines(container, ctx);
+                          },
+                        },
+                      ],
+                      { ariaLabel: `管道 ${p.name} 更多操作` },
+                    ),
                   ),
                 ];
               }),
@@ -475,7 +506,10 @@ export async function renderPipelines(container, ctx, viewState = {}) {
                 const bInfo = buildLabels[b.state] ?? { label: b.state, tone: 'neutral' };
                 const syncLabel = syncStateLabel(b.visibility?.state);
                 return [
-                  element('span', { class: 'code' }, String(b?.id ?? '').slice(0, 8)),
+                  renderDigestChip(element, b?.id, {
+                    length: 8,
+                    onCopied: (_v, failed) => notice(failed ? '无法访问剪贴板' : `已复制构建 ID`, Boolean(failed)),
+                  }),
                   renderStatusPill(element, b.mode === 'incremental' ? '增量' : b.mode === 'full' ? '全量' : b.mode, 'neutral', b.mode),
                   renderStatusPill(element, bInfo.label, bInfo.tone, b.state),
                   renderSyncPill(element, b.visibility?.state, syncLabel),
@@ -498,13 +532,16 @@ export async function renderPipelines(container, ctx, viewState = {}) {
           ? table(
               ['快照 ID', '连接名', '行数', '水位范围', '观测时间'],
               snapRes.items.slice(0, 20).map((s) => [
-                element('span', { class: 'code' }, String(s?.id ?? '').slice(0, 8)),
+                renderDigestChip(element, s?.id, {
+                  length: 8,
+                  onCopied: (_v, failed) => notice(failed ? '无法访问剪贴板' : `已复制快照 ID`, Boolean(failed)),
+                }),
                 element('span', { class: 'obj-title' }, s.connectionName),
                 element('span', { class: 'val-num' }, String(s.rowCount)),
                 s.watermarkFrom || s.watermarkTo
                   ? element('span', { class: 'code' }, `${s.watermarkFrom ?? '*'} → ${s.watermarkTo ?? '*'}`)
                   : element('span', { class: 'val-null' }, '—'),
-                renderTime(element, s.observedAt),
+                renderHumanTime(element, s.observedAt),
               ]),
             )
           : empty('暂无输入快照。'),

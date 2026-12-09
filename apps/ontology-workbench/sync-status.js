@@ -1,4 +1,4 @@
-import { formatTimestamp } from './format.js';
+import { formatHumanTimestamp, toExactUtcIso } from './format.js';
 
 const labels = {
   unknown: '暂无可确认的同步记录',
@@ -20,5 +20,6 @@ export function syncStateLabel(state) {
 
 export function syncTime(element, value) {
   if (!value) return '—';
-  return element('time', { class: 'val-time', datetime: value, title: value }, formatTimestamp(value));
+  const utc = toExactUtcIso(value) || value;
+  return element('time', { class: 'val-time col-nowrap', datetime: utc, title: utc }, formatHumanTimestamp(value));
 }

@@ -202,6 +202,7 @@ export async function renderSolutionViews(container, ctx) {
                   element('h2', { class: 'app-card-title' }, item.title || item.solution),
                   element('span', { class: 'badge' }, `v${item.version}`),
                 ),
+                item.description && element('p', { class: 'subtle' }, item.description),
                 element(
                   'div',
                   { class: 'app-card-stats' },
@@ -273,16 +274,68 @@ export async function renderSolutionViews(container, ctx) {
     const receipt = element('div', { class: 'workshop-receipt', role: 'status' });
     const content = element('div');
 
+    const appSwitcherBar =
+      !readOnlyPreview && items.length > 0
+        ? element(
+            'div',
+            { class: 'app-switcher-bar', 'data-testid': 'workshop-app-switcher', role: 'navigation', 'aria-label': '已安装业务应用切换' },
+            element(
+              'div',
+              { class: 'app-pills' },
+              items.map((item) => {
+                const count = Array.isArray(item?.views) ? item.views.length : 0;
+                const isActive = item.id === installation.id;
+                const pill = button(
+                  '',
+                  () => {
+                    if (!isActive) return open(item);
+                  },
+                  `app-pill${isActive ? ' active' : ''}`,
+                );
+                pill.type = 'button';
+                pill.setAttribute('aria-current', isActive ? 'page' : 'false');
+                pill.replaceChildren(
+                  element('span', {}, item.title || item.solution),
+                  element('span', { class: 'app-pill-meta' }, `v${item.version} · ${count} 视图`),
+                );
+                return pill;
+              }),
+            ),
+            element(
+              'div',
+              { class: 'app-switcher-right' },
+              element(
+                'span',
+                { class: 'status-pill tone-success' },
+                element('span', { class: 'status-dot', 'aria-hidden': 'true' }),
+                'Workshop 实时应用',
+              ),
+              button('应用列表', home, 'btn-compact'),
+            ),
+          )
+        : null;
+
+    const appSummaryText = readOnlyPreview
+      ? `只读预览 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`
+      : installation.description
+        ? `${installation.description} · v${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`
+        : `版本 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`;
+
+    const appHeader = heading(
+      installation.title || installation.solution,
+      appSummaryText,
+      readOnlyPreview ? null : (!appSwitcherBar ? button('应用列表', home) : null),
+    );
+    const appTitleNode = appHeader.querySelector('h1');
+    if (appTitleNode && installation.version) {
+      appTitleNode.append(element('span', { class: 'badge' }, `v${installation.version}`));
+    }
+
     container.replaceChildren(
       ...[
         previewBanner,
-        heading(
-          installation.title || installation.solution,
-          readOnlyPreview
-            ? `只读预览 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`
-            : `版本 ${installation.version} · ${classified.worklists.length} 个工作列表 · ${classified.metrics.length} 项实时指标`,
-          readOnlyPreview ? null : button('应用列表', home),
-        ),
+        appSwitcherBar,
+        appHeader,
         kpiStrip,
         nav,
         receipt,
