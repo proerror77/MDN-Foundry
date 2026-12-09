@@ -68,11 +68,90 @@ function rawSchemaName(db: Database): string {
   return db.schema.replace(/^"|"$/g, '').replaceAll('""', '"');
 }
 
+/**
+ * Single-pass PostgreSQL-aware comment and single-quoted string stripper.
+ * Handles string-embedded comment delimiters and nested PostgreSQL block comments
+ * without allowing string/comment smuggling to hide unsafe DDL, while deliberately
+ * preserving dollar-quoted bodies (`DO $$ ... $$`) so unsafe DDL inside `DO` blocks
+ * or functions is still rejected.
+ */
 function stripSqlCommentsAndStrings(sql: string): string {
-  return sql
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/'(?:''|[^'])*'/g, "''");
+  let out = '';
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i]!;
+    if (ch === "'") {
+      out += "''";
+      i++;
+      while (i < n) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      out += ' ';
+      i += 2;
+      while (i < n && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < n && depth > 0) {
+        if (sql[j] === '/' && sql[j + 1] === '*') {
+          depth++;
+          j += 2;
+        } else if (sql[j] === '*' && sql[j + 1] === '/') {
+          depth--;
+          j += 2;
+        } else {
+          j++;
+        }
+      }
+      if (depth === 0) {
+        out += ' ';
+        i = j;
+      } else {
+        // Unclosed block comment: fail closed by leaving remainder visible to DDL rules.
+        out += '/*';
+        i += 2;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const TRIGGER_IDENT = `(?:"[^"\\n;]+"|[a-z_][a-z0-9_$]*)`;
+const TRIGGER_EVENT = `(?:INSERT|DELETE|TRUNCATE|UPDATE(?:\\s+OF\\s+${TRIGGER_IDENT}(?:\\s*,\\s*${TRIGGER_IDENT})*)?)`;
+const TRIGGER_EVENT_HEADER_RE = new RegExp(
+  `(\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?TRIGGER\\s+${TRIGGER_IDENT}\\s+(?:BEFORE|AFTER)\\s+)(${TRIGGER_EVENT}(?:\\s+OR\\s+${TRIGGER_EVENT}){0,6})(\\s+ON\\b)`,
+  'gi',
+);
+
+/**
+ * Masks the `TRUNCATE` event keyword strictly inside a syntactically matched
+ * `CREATE [OR REPLACE] TRIGGER <name> BEFORE|AFTER <events> ON` clause so immutability
+ * triggers (`BEFORE UPDATE OR DELETE OR TRUNCATE`) pass online DDL validation while
+ * every statement-level `TRUNCATE` (including multi-statement or `DO` blocks) remains blocked.
+ */
+function maskTriggerEventTruncate(cleanedSql: string): string {
+  return cleanedSql.replace(
+    TRIGGER_EVENT_HEADER_RE,
+    (_full, prefix: string, events: string, suffix: string) =>
+      `${prefix}${events.replace(/\bTRUNCATE\b/gi, '__TRIGGER_EVENT_TRUNCATE__')}${suffix}`,
+  );
 }
 
 const UNSAFE_ONLINE_DDL_RULES: readonly { pattern: RegExp; reason: string }[] = [
@@ -92,7 +171,7 @@ const UNSAFE_ONLINE_DDL_RULES: readonly { pattern: RegExp; reason: string }[] = 
 
 /** Statically validates that a DDL statement is safe to execute while live traffic is running. */
 export function assertOnlineSafeDdl(sql: string): void {
-  const cleaned = stripSqlCommentsAndStrings(sql);
+  const cleaned = maskTriggerEventTruncate(stripSqlCommentsAndStrings(sql));
   for (const rule of UNSAFE_ONLINE_DDL_RULES) {
     if (rule.pattern.test(cleaned)) {
       throw new InvalidInput(rule.reason);

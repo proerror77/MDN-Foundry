@@ -14,6 +14,7 @@ import {
   recordSchemaMigration,
   runLockSafeDdl,
   type OnlineMigrationOptions,
+  type ResolvedOnlineMigrationOptions,
   type SchemaMigrationStep,
 } from './online-migration.js';
 
@@ -67,6 +68,411 @@ const REQUIRED_CORE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   external_operations: ['owner', 'operation_key', 'requirements'],
   function_artifacts: ['sha256', 'bytes', 'size', 'world'],
 };
+
+const PG_SIMPLE_IDENT = /^[a-z_][a-z0-9_]{0,62}$/i;
+const ALLOWED_TABLE_GRANT_PRIVS = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE']);
+const ML_LIFECYCLE_RLS_TABLES = [
+  'ml_training_runs',
+  'ml_model_artifacts',
+  'ml_endpoint_model_bindings',
+  'ml_prediction_outcomes',
+] as const;
+
+function quotePgIdent(ident: string): string {
+  return `"${ident.replaceAll('"', '""')}"`;
+}
+
+function assertSimpleIdent(name: string, label: string): string {
+  if (!PG_SIMPLE_IDENT.test(name)) {
+    throw new Error(`Invalid PostgreSQL ${label}: ${name}`);
+  }
+  return name;
+}
+
+function formatGranteeSql(granteeName: string | null): string {
+  return granteeName === null ? 'PUBLIC' : quotePgIdent(granteeName);
+}
+
+/**
+ * Finds the first existing source table in `sourceTables` that has non-owner privileges in `relacl`.
+ * Returns `null` when no non-owner role has explicit grants on any peer table.
+ */
+async function resolveGrantSourceTable(
+  db: Database,
+  sourceTables: readonly string[],
+  privileges: readonly string[],
+): Promise<string | null> {
+  const s = db.schema;
+  for (const candidate of sourceTables) {
+    const safeName = assertSimpleIdent(candidate, 'source table');
+    const reg = `${s}.${safeName}`;
+    const hasGrants = (await db.query<{ found: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM pg_class c, aclexplode(c.relacl) a
+          WHERE c.oid = to_regclass($1)
+            AND a.grantee <> c.relowner
+            AND a.privilege_type = ANY($2::text[])
+       ) AS found`,
+      [reg, [...privileges]],
+    )).rows[0]?.found;
+    if (hasGrants) return safeName;
+  }
+  return null;
+}
+
+/**
+ * Online-safe, zero-lock-when-present privilege propagation from an existing peer table
+ * (matching `solutionInstallJobsDdl`'s `aclexplode(relacl)` contract for non-owner runtime DB roles).
+ */
+async function propagateTableGrantsOnline(
+  db: Database,
+  targetTable: string,
+  sourceTables: readonly string[],
+  privileges: readonly ('SELECT' | 'INSERT' | 'UPDATE' | 'DELETE')[],
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const s = db.schema;
+  const safeTarget = assertSimpleIdent(targetTable, 'target table');
+  for (const priv of privileges) {
+    if (!ALLOWED_TABLE_GRANT_PRIVS.has(priv)) {
+      throw new Error(`Unsupported table grant privilege: ${priv}`);
+    }
+  }
+  const targetReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.${safeTarget}`])).rows[0]?.reg;
+  if (!targetReg) return;
+
+  const sourceTable = await resolveGrantSourceTable(db, sourceTables, privileges);
+  if (!sourceTable) return;
+
+  const missing = (await db.query<{ grantee_oid: string; grantee_name: string | null; privilege_type: string }>(
+    `WITH src AS (
+       SELECT a.grantee, a.privilege_type
+         FROM pg_class c, aclexplode(c.relacl) a
+        WHERE c.oid = to_regclass($1)
+          AND a.grantee <> c.relowner
+          AND a.privilege_type = ANY($3::text[])
+     ),
+     tgt AS (
+       SELECT a.grantee, a.privilege_type
+         FROM pg_class c, aclexplode(c.relacl) a
+        WHERE c.oid = to_regclass($2)
+          AND a.grantee <> c.relowner
+          AND a.privilege_type = ANY($3::text[])
+     )
+     SELECT src.grantee::oid::text AS grantee_oid,
+            CASE WHEN src.grantee = 0 THEN NULL ELSE pg_get_userbyid(src.grantee) END AS grantee_name,
+            src.privilege_type
+       FROM src
+       LEFT JOIN tgt ON tgt.grantee = src.grantee AND tgt.privilege_type = src.privilege_type
+      WHERE tgt.grantee IS NULL
+      ORDER BY src.grantee, src.privilege_type`,
+    [`${s}.${sourceTable}`, `${s}.${safeTarget}`, [...privileges]],
+  )).rows;
+  if (missing.length === 0) return;
+
+  const byGrantee = new Map<string, { granteeName: string | null; privs: string[] }>();
+  for (const row of missing) {
+    if (!ALLOWED_TABLE_GRANT_PRIVS.has(row.privilege_type)) continue;
+    let entry = byGrantee.get(row.grantee_oid);
+    if (!entry) {
+      entry = { granteeName: row.grantee_name, privs: [] };
+      byGrantee.set(row.grantee_oid, entry);
+    }
+    entry.privs.push(row.privilege_type);
+  }
+  for (const { granteeName, privs } of byGrantee.values()) {
+    if (privs.length === 0) continue;
+    await runLockSafeDdl(
+      db,
+      `GRANT ${privs.join(', ')} ON TABLE ${s}.${safeTarget} TO ${formatGranteeSql(granteeName)}`,
+      opts,
+    );
+  }
+}
+
+/**
+ * Propagates `USAGE, SELECT` on a table's identity/serial sequence to non-owner grantees
+ * that hold write (`INSERT`/`UPDATE`) privileges on a peer table.
+ */
+async function propagateSequenceGrantsOnline(
+  db: Database,
+  targetTable: string,
+  columnName: string,
+  sourceTables: readonly string[],
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const s = db.schema;
+  const safeTarget = assertSimpleIdent(targetTable, 'target table');
+  const safeCol = assertSimpleIdent(columnName, 'sequence column');
+  const seq = (await db.query<{ schema_name: string; seq_name: string; seq_oid: string }>(
+    `SELECT n.nspname AS schema_name, c.relname AS seq_name, c.oid::text AS seq_oid
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.oid = to_regclass(pg_get_serial_sequence($1, $2))`,
+    [`${s}.${safeTarget}`, safeCol],
+  )).rows[0];
+  if (!seq) return;
+
+  const sourceTable = await resolveGrantSourceTable(db, sourceTables, ['INSERT', 'UPDATE']);
+  if (!sourceTable) return;
+
+  const missing = (await db.query<{ grantee_oid: string; grantee_name: string | null; privilege_type: string }>(
+    `WITH writers AS (
+       SELECT DISTINCT a.grantee
+         FROM pg_class c, aclexplode(c.relacl) a
+        WHERE c.oid = to_regclass($1)
+          AND a.grantee <> c.relowner
+          AND a.privilege_type IN ('INSERT', 'UPDATE')
+     ),
+     needed AS (
+       SELECT w.grantee, p.priv AS privilege_type
+         FROM writers w
+         CROSS JOIN unnest(ARRAY['USAGE', 'SELECT']::text[]) AS p(priv)
+     ),
+     tgt AS (
+       SELECT a.grantee, a.privilege_type
+         FROM pg_class c, aclexplode(c.relacl) a
+        WHERE c.oid = $2::oid
+          AND a.grantee <> c.relowner
+          AND a.privilege_type IN ('USAGE', 'SELECT')
+     )
+     SELECT n.grantee::oid::text AS grantee_oid,
+            CASE WHEN n.grantee = 0 THEN NULL ELSE pg_get_userbyid(n.grantee) END AS grantee_name,
+            n.privilege_type
+       FROM needed n
+       LEFT JOIN tgt ON tgt.grantee = n.grantee AND tgt.privilege_type = n.privilege_type
+      WHERE tgt.grantee IS NULL
+      ORDER BY n.grantee, n.privilege_type`,
+    [`${s}.${sourceTable}`, seq.seq_oid],
+  )).rows;
+  if (missing.length === 0) return;
+
+  const qualifiedSeq = `${quotePgIdent(seq.schema_name)}.${quotePgIdent(seq.seq_name)}`;
+  const byGrantee = new Map<string, { granteeName: string | null; privs: string[] }>();
+  for (const row of missing) {
+    if (row.privilege_type !== 'USAGE' && row.privilege_type !== 'SELECT') continue;
+    let entry = byGrantee.get(row.grantee_oid);
+    if (!entry) {
+      entry = { granteeName: row.grantee_name, privs: [] };
+      byGrantee.set(row.grantee_oid, entry);
+    }
+    entry.privs.push(row.privilege_type);
+  }
+  for (const { granteeName, privs } of byGrantee.values()) {
+    if (privs.length === 0) continue;
+    await runLockSafeDdl(
+      db,
+      `GRANT ${privs.join(', ')} ON SEQUENCE ${qualifiedSeq} TO ${formatGranteeSql(granteeName)}`,
+      opts,
+    );
+  }
+}
+
+/**
+ * Ensures non-owner grantees of peer tables have `EXECUTE` privilege on a trigger/helper function
+ * (no-op under PostgreSQL default PUBLIC execute grants; repairs hardened DBs that revoked PUBLIC).
+ */
+async function propagateFunctionExecuteOnline(
+  db: Database,
+  functionSignature: string,
+  sourceTables: readonly string[],
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const fnRow = (await db.query<{ fn_oid: string | null }>(
+    `SELECT to_regprocedure($1)::oid::text AS fn_oid`,
+    [functionSignature],
+  )).rows[0];
+  if (!fnRow?.fn_oid) return;
+
+  const sourceTable = await resolveGrantSourceTable(db, sourceTables, ['SELECT', 'INSERT', 'UPDATE', 'DELETE']);
+  if (!sourceTable) return;
+
+  const grantees = (await db.query<{ grantee_name: string | null }>(
+    `SELECT DISTINCT
+            CASE WHEN a.grantee = 0 THEN NULL ELSE pg_get_userbyid(a.grantee) END AS grantee_name
+       FROM pg_class c, aclexplode(c.relacl) a
+      WHERE c.oid = to_regclass($1)
+        AND a.grantee <> c.relowner
+        AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')`,
+    [`${db.schema}.${sourceTable}`],
+  )).rows;
+
+  for (const { grantee_name } of grantees) {
+    const allowed = (await db.query<{ ok: boolean }>(
+      `SELECT has_function_privilege($1, $2::oid, 'EXECUTE') AS ok`,
+      [grantee_name ?? 'public', fnRow.fn_oid],
+    )).rows[0]?.ok;
+    if (!allowed) {
+      await runLockSafeDdl(
+        db,
+        `GRANT EXECUTE ON FUNCTION ${functionSignature} TO ${formatGranteeSql(grantee_name)}`,
+        opts,
+      );
+    }
+  }
+}
+
+/**
+ * Online-safe, zero-lock-when-present owner RLS propagation for new tenant-scoped tables,
+ * mirroring `installOwnerIsolation(..., { mode: 'online' })` and `solutionInstallJobsDdl`.
+ */
+async function propagateOwnerRlsOnline(
+  db: Database,
+  targetTable: string,
+  peerTable: string,
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const s = db.schema;
+  const schemaName = s.slice(1, -1);
+  const safeTarget = assertSimpleIdent(targetTable, 'target table');
+  const safePeer = assertSimpleIdent(peerTable, 'peer table');
+
+  const meta = (await db.query<{
+    peer_rls: boolean | null;
+    peer_force: boolean | null;
+    target_exists: boolean;
+    target_rls: boolean | null;
+    target_force: boolean | null;
+    has_rls_fns: boolean;
+  }>(
+    `SELECT peer.relrowsecurity AS peer_rls,
+            peer.relforcerowsecurity AS peer_force,
+            (tgt.oid IS NOT NULL) AS target_exists,
+            tgt.relrowsecurity AS target_rls,
+            tgt.relforcerowsecurity AS target_force,
+            (to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL) AS has_rls_fns
+       FROM (SELECT to_regclass($1) AS peer_oid, to_regclass($2) AS tgt_oid) refs
+       LEFT JOIN pg_class peer ON peer.oid = refs.peer_oid
+       LEFT JOIN pg_class tgt ON tgt.oid = refs.tgt_oid`,
+    [
+      `${s}.${safePeer}`,
+      `${s}.${safeTarget}`,
+      `${s}.rls_can_read_scope(text)`,
+      `${s}.rls_can_write_scope(text)`,
+    ],
+  )).rows[0];
+  if (!meta?.target_exists || !meta.peer_rls || !meta.has_rls_fns) return;
+
+  const polRows = (await db.query<{ policyname: string; permissive: string }>(
+    `SELECT policyname, permissive
+       FROM pg_policies
+      WHERE schemaname = $1 AND tablename = $2`,
+    [schemaName, safeTarget],
+  )).rows;
+  const present = new Set(polRows.map(p => `${p.policyname}:${p.permissive}`));
+  const expected = [
+    'eigos_owner_isolation:RESTRICTIVE',
+    'eigos_owner_isolation_write:RESTRICTIVE',
+    'eigos_owner_isolation_delete:RESTRICTIVE',
+    'eigos_owner_isolation_access:PERMISSIVE',
+  ];
+  const forceSatisfied = !meta.peer_force || Boolean(meta.target_force);
+  if (meta.target_rls && forceSatisfied && expected.every(key => present.has(key))) {
+    return;
+  }
+
+  const relation = `${s}.${safeTarget}`;
+  let applied = false;
+  for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
+    try {
+      await db.transaction(async client => {
+        await db.query(`SET LOCAL lock_timeout = '${opts.lockTimeoutMs}ms'`, [], client);
+        await db.query(`SET LOCAL statement_timeout = '${opts.statementTimeoutMs}ms'`, [], client);
+        await db.query(`DROP POLICY IF EXISTS eigos_owner_isolation ON ${relation}`, [], client);
+        await db.query(`DROP POLICY IF EXISTS eigos_owner_isolation_write ON ${relation}`, [], client);
+        await db.query(`DROP POLICY IF EXISTS eigos_owner_isolation_delete ON ${relation}`, [], client);
+        await db.query(
+          `CREATE POLICY eigos_owner_isolation ON ${relation} AS RESTRICTIVE
+             USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner))`,
+          [],
+          client,
+        );
+        await db.query(
+          `CREATE POLICY eigos_owner_isolation_write ON ${relation} AS RESTRICTIVE FOR UPDATE
+             USING (${s}.rls_can_write_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner))`,
+          [],
+          client,
+        );
+        await db.query(
+          `CREATE POLICY eigos_owner_isolation_delete ON ${relation} AS RESTRICTIVE FOR DELETE
+             USING (${s}.rls_can_write_scope(owner))`,
+          [],
+          client,
+        );
+        await db.query(`DROP POLICY IF EXISTS eigos_owner_isolation_access ON ${relation}`, [], client);
+        await db.query(
+          `CREATE POLICY eigos_owner_isolation_access ON ${relation} USING (true) WITH CHECK (true)`,
+          [],
+          client,
+        );
+        await db.query(`ALTER TABLE ${relation} ENABLE ROW LEVEL SECURITY`, [], client);
+        if (meta.peer_force) {
+          await db.query(`ALTER TABLE ${relation} FORCE ROW LEVEL SECURITY`, [], client);
+        }
+      });
+      applied = true;
+      break;
+    } catch (error) {
+      if ((error as { code?: string })?.code === '55P03' && attempt < opts.maxLockAttempts) {
+        await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
+        continue;
+      }
+      if ((error as { code?: string })?.code === '55P03') {
+        throw new Conflict(`Online RLS propagation could not acquire lock on ${safeTarget} within ${opts.lockTimeoutMs}ms`);
+      }
+      throw error;
+    }
+  }
+  if (!applied) {
+    throw new Conflict(`Failed to propagate online RLS on ${safeTarget}`);
+  }
+}
+
+/**
+ * Ensures `ml_model_artifacts_immutable` covers `BEFORE UPDATE OR DELETE OR TRUNCATE`,
+ * upgrading any legacy trigger that omitted `OR TRUNCATE` with zero locks when already compliant.
+ */
+async function ensureMlModelArtifactsImmutableTriggerOnline(
+  db: Database,
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const s = db.schema;
+  const reg = (await db.query<{ reg: string | null }>(
+    `SELECT to_regclass($1) AS reg`,
+    [`${s}.ml_model_artifacts`],
+  )).rows[0]?.reg;
+  if (!reg) return;
+
+  const existing = (await db.query<{ def: string }>(
+    `SELECT pg_get_triggerdef(t.oid) AS def
+       FROM pg_trigger t
+      WHERE t.tgrelid = to_regclass($1)
+        AND t.tgname = 'ml_model_artifacts_immutable'
+        AND NOT t.tgisinternal
+      LIMIT 1`,
+    [`${s}.ml_model_artifacts`],
+  )).rows[0];
+  if (existing && /\bTRUNCATE\b/i.test(existing.def)) {
+    return;
+  }
+
+  await runLockSafeDdl(
+    db,
+    `CREATE OR REPLACE FUNCTION ${s}.reject_ml_model_artifact_mutation() RETURNS trigger LANGUAGE plpgsql AS $ml_immut$
+     BEGIN
+       RAISE EXCEPTION 'ml_model_artifacts records are immutable and cannot be updated or deleted';
+     END $ml_immut$`,
+    opts,
+  );
+  await runLockSafeDdl(
+    db,
+    `CREATE OR REPLACE TRIGGER ml_model_artifacts_immutable
+       BEFORE UPDATE OR DELETE OR TRUNCATE ON ${s}.ml_model_artifacts
+       FOR EACH STATEMENT EXECUTE FUNCTION ${s}.reject_ml_model_artifact_mutation()`,
+    opts,
+  );
+}
 
 const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
   {
@@ -336,6 +742,91 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   {
+    id: '0.20.0-aifde-outbox-and-bundle-provenance',
+    phase: 'expand',
+    description: 'Create durable aifde_apply_outbox table/indexes with non-owner grants and expand CandidateBundle evaluator_provenance/policy_config columns',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.aifde_apply_outbox (
+           proposal_id text NOT NULL,
+           artifact_digest text NOT NULL,
+           artifact_kind text NOT NULL,
+           applied_by text NOT NULL,
+           apply_result_json jsonb NOT NULL,
+           receipt_payload_json jsonb NOT NULL,
+           receipt_status text NOT NULL CHECK (receipt_status IN ('pending', 'recorded', 'failed_retryable')) DEFAULT 'pending',
+           receipt_endpoint text,
+           idempotency_key text NOT NULL,
+           attempt_count integer NOT NULL DEFAULT 0,
+           next_retry_at timestamptz,
+           last_error text,
+           applied_at timestamptz NOT NULL DEFAULT now(),
+           recorded_at timestamptz,
+           PRIMARY KEY (proposal_id, artifact_digest)
+         )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'aifde_apply_outbox_status_retry_idx',
+          table: 'aifde_apply_outbox',
+          definition: '(receipt_status, next_retry_at)',
+        },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'aifde_apply_outbox_proposal_idx',
+          table: 'aifde_apply_outbox',
+          definition: '(proposal_id)',
+        },
+        opts,
+      );
+      await propagateTableGrantsOnline(
+        db,
+        'aifde_apply_outbox',
+        ['applied_component_packages', 'releases'],
+        ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+        opts,
+      );
+      const evalsReg = (await db.query<{ reg: string | null }>(
+        `SELECT to_regclass($1) AS reg`,
+        [`${s}.candidate_bundle_evaluations`],
+      )).rows[0]?.reg;
+      if (evalsReg) {
+        await ensureColumnOnline(
+          db,
+          {
+            table: 'candidate_bundle_evaluations',
+            column: 'evaluator_provenance',
+            definition: `jsonb NOT NULL DEFAULT '{}'::jsonb`,
+          },
+          opts,
+        );
+      }
+      const policyReg = (await db.query<{ reg: string | null }>(
+        `SELECT to_regclass($1) AS reg`,
+        [`${s}.bundle_evaluation_policy`],
+      )).rows[0]?.reg;
+      if (policyReg) {
+        await ensureColumnOnline(
+          db,
+          {
+            table: 'bundle_evaluation_policy',
+            column: 'policy_config',
+            definition: `jsonb NOT NULL DEFAULT '{}'::jsonb`,
+          },
+          opts,
+        );
+      }
+    },
+  },
+  {
     id: '0.20.0-ml-model-lifecycle-registry',
     phase: 'expand',
     description: 'Expand compute_invocations with immutable model artifact provenance columns and create ML model lifecycle tables (training runs, immutable model artifacts, endpoint bindings, prediction outcomes)',
@@ -434,30 +925,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         { name: 'ml_model_artifacts_training_run_idx', table: 'ml_model_artifacts', definition: '(owner, ontology, training_run_id) WHERE training_run_id IS NOT NULL' },
         opts,
       );
-      const hasTrigger = (await db.query<{ exists: boolean }>(
-        `SELECT EXISTS (
-           SELECT 1 FROM pg_trigger t
-           WHERE t.tgrelid = to_regclass($1) AND t.tgname = 'ml_model_artifacts_immutable' AND NOT t.tgisinternal
-         ) AS exists`,
-        [`${s}.ml_model_artifacts`],
-      )).rows[0]?.exists;
-      if (!hasTrigger) {
-        await runLockSafeDdl(
-          db,
-          `CREATE OR REPLACE FUNCTION ${s}.reject_ml_model_artifact_mutation() RETURNS trigger LANGUAGE plpgsql AS $ml_immut$
-           BEGIN
-             RAISE EXCEPTION 'ml_model_artifacts records are immutable and cannot be updated or deleted';
-           END $ml_immut$`,
-          opts,
-        );
-        await runLockSafeDdl(
-          db,
-          `CREATE OR REPLACE TRIGGER ml_model_artifacts_immutable
-             BEFORE UPDATE OR DELETE ON ${s}.ml_model_artifacts
-             FOR EACH STATEMENT EXECUTE FUNCTION ${s}.reject_ml_model_artifact_mutation()`,
-          opts,
-        );
-      }
+      await ensureMlModelArtifactsImmutableTriggerOnline(db, opts);
       await runLockSafeDdl(
         db,
         `CREATE TABLE IF NOT EXISTS ${s}.ml_endpoint_model_bindings (
@@ -548,6 +1016,54 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         { name: 'ml_prediction_outcomes_object_idx', table: 'ml_prediction_outcomes', definition: '(owner, ontology, linked_object_type, linked_object_id) WHERE linked_object_type IS NOT NULL AND linked_object_id IS NOT NULL' },
         opts,
       );
+    },
+  },
+  {
+    id: '0.20.1-ml-lifecycle-truncate-trigger-rls-grants',
+    phase: 'expand',
+    description: 'Repair ml_model_artifacts immutability trigger (OR TRUNCATE), propagate RLS and non-owner grants to ML lifecycle tables/sequence/function, and add concurrent ml_prediction_outcomes_endpoint_idx',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await ensureMlModelArtifactsImmutableTriggerOnline(db, opts);
+      for (const table of ML_LIFECYCLE_RLS_TABLES) {
+        await propagateOwnerRlsOnline(db, table, 'compute_endpoints', opts);
+        await propagateTableGrantsOnline(
+          db,
+          table,
+          ['compute_endpoints', 'releases'],
+          ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+          opts,
+        );
+      }
+      await propagateSequenceGrantsOnline(
+        db,
+        'ml_endpoint_model_bindings',
+        'sequence',
+        ['compute_endpoints', 'releases'],
+        opts,
+      );
+      await propagateFunctionExecuteOnline(
+        db,
+        `${s}.reject_ml_model_artifact_mutation()`,
+        ['compute_endpoints', 'releases'],
+        opts,
+      );
+      const outcomesReg = (await db.query<{ reg: string | null }>(
+        `SELECT to_regclass($1) AS reg`,
+        [`${s}.ml_prediction_outcomes`],
+      )).rows[0]?.reg;
+      if (outcomesReg) {
+        await createIndexConcurrently(
+          db,
+          {
+            name: 'ml_prediction_outcomes_endpoint_idx',
+            table: 'ml_prediction_outcomes',
+            definition: '(owner, ontology, endpoint_id, observed_at DESC)',
+          },
+          opts,
+        );
+      }
     },
   },
   ASYNC_ACTOR_OWNER_MIGRATION,

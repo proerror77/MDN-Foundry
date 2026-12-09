@@ -3,7 +3,8 @@ import { mountWorkbenchAiFdeProxy, type WorkbenchAiFdeProxyOptions } from './wor
 import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
-import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
+import { ComputeRegistry, type ComputeRegistryOptions } from '../../packages/runtime/compute-registry.js';
+import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import {Applications} from '../../packages/runtime/applications.js';
 import { ontologyServices, OntologyServiceCache, principalScopeFingerprint } from '../../packages/runtime/services.js';
 import { unprofiled } from '../../packages/core/database-profile.js';
@@ -202,6 +203,8 @@ export interface HostAppOptions {
   maxCachedOntologies?: number;
   /** Optional D1/D2 DataConnections & Pipelines runtime options (allowedInputRoots, snapshotStorageRoot, secrets). */
   dataConnections?: DataConnectionOptions;
+  /** Optional ComputeRegistry runtime overrides (secrets, allowLocalHttp, dnsLookup), independent of pipeline snapshots. */
+  compute?: Pick<ComputeRegistryOptions, 'secrets' | 'allowLocalHttp' | 'dnsLookup'>;
   /** Optional governed AI FDE same-origin proxy configuration (defaults to FOUNDRY_AIFDE_* env vars). */
   aiFde?: WorkbenchAiFdeProxyOptions;
   /** Optional offline Ed25519 commercial license gate (defaults to FOUNDRY_LICENSE_* env vars; pass false to disable). */
@@ -434,10 +437,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
       FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
     });
+  const computeSecrets =
+    options?.compute?.secrets
+    ?? configuredDataConnections?.secrets
+    ?? configuredComponentSourceSecrets();
   const computeRegistry = new ComputeRegistry(db, {
-    secrets: configuredDataConnections?.secrets,
-    allowLocalHttp: configuredDataConnections?.allowLocalHttp,
-    dnsLookup: configuredDataConnections?.dnsLookup,
+    secrets: computeSecrets,
+    allowLocalHttp: options?.compute?.allowLocalHttp ?? configuredDataConnections?.allowLocalHttp,
+    dnsLookup: options?.compute?.dnsLookup ?? configuredDataConnections?.dnsLookup,
   });
   capabilities.functions.attachRuntime({ db, computeRegistry });
   const serviceCache = new OntologyServiceCache(
