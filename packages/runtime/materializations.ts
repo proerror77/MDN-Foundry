@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, NotFound, digest } from '../core/identity.js';
+import { Conflict, LimitExceededError, NotFound, digest } from '../core/identity.js';
 import type { ObjectData, ObjectRef } from '../ontology/schema.js';
 import type { Database } from './database.js';
 import type { Access } from './access.js';
@@ -70,7 +70,7 @@ export class Materializations {
         do{
           const page=await graph.query({type,limit:100,cursor});
           for(const object of page.items){
-            if(included.size>=10000)throw new Conflict('Materialization exceeds 10000 objects; narrow the selected types');
+            if(included.size>=10000)throw new LimitExceededError('Materialization exceeds 10000 objects; narrow the selected types', { details: { limit: 10000 } });
             included.add(referenceKey(object.ref));
           }
           // Retain original policy fields even when hidden. Exports evaluate the complete historical row.
@@ -110,7 +110,7 @@ export class Materializations {
         JOIN ${this.db.schema}.materialized_objects mt ON mt.materialization_id=$4 AND mt.type=l.to_type AND mt.id=l.to_id
         WHERE l.projection=$1 AND l.owner=$2 AND l.from_type=ANY($3::text[]) AND l.to_type=ANY($3::text[])
         LIMIT 100001`,args,client)).rows;
-      if(links.length>100000)throw new Conflict('Materialization exceeds 100000 relationships; narrow the selected types');
+      if(links.length>100000)throw new LimitExceededError('Materialization exceeds 100000 relationships; narrow the selected types', { details: { limit: 100000 } });
       const checkedLinkTypes=new Set<string>();
       for(const link of links){
         if(!checkedLinkTypes.has(link.type)){

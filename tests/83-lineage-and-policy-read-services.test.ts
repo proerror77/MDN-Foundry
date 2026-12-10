@@ -743,7 +743,8 @@ test('Sibling read-only HTTP services succeed (200) on policy-bound ObjectTypes 
       asOf: { knowledgeAt: new Date(Date.now() + 60_000).toISOString() },
     });
     assert.equal(followEmpty.status, 200, `follow_as_of with 0 results must return 200, got ${JSON.stringify(followEmpty.data)}`);
-    assert.deepEqual(followEmpty.data, []);
+    assert.deepEqual(followEmpty.data.items, []);
+    assert.equal(followEmpty.data.truncated, false);
   });
 
   // 5. query with asOf returning 0 policy-bound PolicyOrder rows

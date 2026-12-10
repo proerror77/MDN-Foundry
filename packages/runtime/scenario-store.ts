@@ -1,4 +1,4 @@
-import { Conflict, NotFound, digest } from '../core/identity.js';
+import { Conflict, LimitExceededError, NotFound, digest } from '../core/identity.js';
 import type { ObjectRef, LinkData } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
@@ -107,7 +107,7 @@ function incidentLinks(schema: string, type: string, id: string) {
 }
 export async function objectLinks(db: Database, model: PublishedOntology, owner: string, ref: ObjectRef, client: Sql) {
   const { rows } = await db.query(incidentLinks(db.schema, '$3', '$4'), [model.projection, owner, ref.type, ref.id], client);
-  if (rows.length > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+  if (rows.length > 10000) throw new LimitExceededError('Object relationships exceed the complete snapshot limit', { details: { limit: 10000 } });
   return rows;
 }
 /** Preserve the same per-object relationship snapshot in one query for the Action journal. */
@@ -131,7 +131,7 @@ export async function objectLinksBatch(db: Database, model: PublishedOntology, o
         FROM counted WHERE ordinal<=10001 GROUP BY object_type,object_id`,
     [model.projection, owner, JSON.stringify(refs)], client);
   for (const row of rows) {
-    if (row.links.length > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+    if (row.links.length > 10000) throw new LimitExceededError('Object relationships exceed the complete snapshot limit', { details: { limit: 10000 } });
     edges.set(digest({ type: row.object_type, id: row.object_id }), row.links);
   }
   return edges;
