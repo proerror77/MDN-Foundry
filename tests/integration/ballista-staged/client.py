@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -20,7 +21,7 @@ import ballista_pb2_grpc as rpc
 from datafusion_pb2 import LogicalPlanNode
 
 SCHEDULER = 'scheduler:50050'
-EXECUTORS = {'executor-1', 'executor-2', 'executor-3'}
+EXECUTORS = set(os.environ.get('FOUNDRY_FIXTURE_EXECUTORS', 'executor-1,executor-2,executor-3').split(','))
 METADATA = (('ballista-version', '56.0.0'),)
 PLAN = 'SELECT id FROM orders WHERE "property.units" >= 3 ORDER BY id ASC'
 SETTINGS = [
@@ -154,6 +155,10 @@ def ready():
 
 def main():
     action, *args = sys.argv[1:]
+    if action == 'version' and not args:
+        with urllib.request.urlopen('http://' + SCHEDULER + '/api/version', timeout=2) as response:
+            emit(json.load(response))
+        return
     if action == 'ready' and not args:
         ready()
         return
