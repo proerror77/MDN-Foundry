@@ -604,10 +604,9 @@ test('P4C: Opt-in bitemporal: true isolates late-arriving Fliggy hotel confirmat
       object: bookingRef,
       link: 'notes',
       asOf: { knowledgeAt: k2 },
-    })) as { items: { ref: { id: string } }[]; truncated: boolean; limit: number };
-    assert.equal(notesAtK2.items.length, 1);
-    assert.equal(notesAtK2.items[0]!.ref.id, 'note-1');
-    assert.equal(notesAtK2.truncated, false);
+    })) as { ref: { id: string } }[];
+    assert.equal(notesAtK2.length, 1);
+    assert.equal(notesAtK2[0]!.ref.id, 'note-1');
 
     // Security check: applying a restrictive row policy TODAY immediately blocks reading historical state via asOf!
     await f.db.query(`INSERT INTO ${f.db.schema}.object_policies VALUES('WaveThree','HotelBooking',$1)`, [

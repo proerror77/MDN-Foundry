@@ -9,6 +9,7 @@ import { scenarioMetadataType } from './scenario-metadata.js';
 export const DEFAULT_FOLLOW_LINKS_LIMIT = 50;
 export const DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT = 100;
 export const MAX_FOLLOW_LINKS_LIMIT = 500;
+export const MAX_FOLLOW_CURSOR_BYTES = 2048;
 
 export type FollowOrderSpec = z.output<typeof orderSchema>;
 export type FollowOrderKind = 'ref_id' | 'string' | 'number' | 'boolean';
@@ -98,7 +99,11 @@ export function encodeFollowCursor(
   const payload = vals && vals.length
     ? { v: 1 as const, b: binding, id, vals }
     : { v: 1 as const, b: binding, id };
-  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const token = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  if (token.length > MAX_FOLLOW_CURSOR_BYTES) {
+    throw new InvalidInput(`Follow cursor exceeds ${MAX_FOLLOW_CURSOR_BYTES} bytes. Use a different sort order or page size.`);
+  }
+  return token;
 }
 
 export function decodeFollowCursor(
@@ -106,7 +111,7 @@ export function decodeFollowCursor(
   expectedBinding: string,
   keys: readonly ResolvedFollowOrderKey[],
 ): DecodedFollowCursor {
-  if (!token || token.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(token)) {
+  if (!token || token.length > MAX_FOLLOW_CURSOR_BYTES || !/^[A-Za-z0-9_-]+$/.test(token)) {
     throw new InvalidInput('Invalid follow_links cursor');
   }
   let raw: unknown;
