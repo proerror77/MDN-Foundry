@@ -24,7 +24,7 @@ import { foundryEngineVersion } from '../packages/core/version.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import type { InstalledRuntime } from '../packages/runtime/installation.js';
-import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { Access, businessGrants, setGrants, TaskResult } from '../packages/runtime/access.js';
 import { OntologyAgent, type AgentDriver } from '../packages/runtime/agent.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
@@ -32,14 +32,16 @@ import { Database } from '../packages/runtime/database.js';
 import { MAX_FOLLOW_CURSOR_BYTES } from '../packages/runtime/follow-cursor.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
-import { Organizations } from '../packages/runtime/organizations.js';
+import { Organizations, orgScopeOwner } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { PARequests } from '../packages/runtime/pa.js';
 import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { Tasks } from '../packages/runtime/tasks.js';
 import { createHostApp } from '../apps/gateway/host.js';
 import { MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
 import { publicError } from '../apps/gateway/public-error.js';
+import { Worker } from '../apps/worker/worker.js';
 import { fixture } from './platform-fixture.js';
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync('package.json', 'utf8')) as { version: string }).version;
@@ -118,6 +120,28 @@ function buildWave1Ontology(): OntologyDocument {
       },
     ],
     actionTypes: [
+      {
+        apiName: 'UpdatePrivateNote',
+        description: 'Update a private note after confirmation',
+        parameters: {
+          type: 'object',
+          properties: {
+            note: { type: 'object', properties: { type: { const: 'PrivateNote' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            summary: { type: 'string' },
+          },
+          required: ['note', 'summary'],
+          additionalProperties: false,
+        },
+        objectParameters: { note: 'PrivateNote' },
+        submissionCriteria: [],
+        rules: [{
+          op: 'editObject',
+          object: { parameter: 'note' },
+          expectedRevision: { literal: 1 },
+          properties: { summary: { parameter: 'summary' } },
+        }],
+        result: { type: 'PrivateNote', id: { parameter: 'note', path: ['id'] } },
+      },
       {
         apiName: 'CreateHub',
         description: 'Create a Hub',
@@ -632,6 +656,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       ['tok-carol', carolPrincipal],
       ['tok-bob', bobPrincipal],
       ['tok-agent-core', restrictedAgentPrincipal],
+      ['tok-agent-core-no-tasks', { ...restrictedAgentPrincipal, scopes: ['ontology:read'] }],
       ['tok-scope-ingest', scopeRestrictedPrincipal],
     ]);
     const host = createHostApp(
@@ -667,25 +692,33 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       return { status: res.status, headers: res.headers, body: (await res.json()) as Record<string, unknown> };
     };
 
-    await t.test('HTTP and MCP preserve legacy arrays and support explicit pagination', async () => {
-      const client = new McpClient({ name: 'follow-compat-test', version: '1.0.0' });
-      await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
-        requestInit: { headers: { Authorization: 'Bearer tok-alice' } },
+    const connectMcp = async (token: string, profile = '') => {
+      const client = new McpClient({ name: 'wave1-regression-test', version: '1.0.0' });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp${profile}`), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
       }));
-      const http = async (operation: string, input: Record<string, unknown>) => {
-        const result = await postService('tok-alice', operation, input);
-        return { status: result.status, body: result.body };
-      };
-      const mcp = async (operation: string, input: Record<string, unknown>) => {
-        const result = await client.callTool({ name: `ontology_${operation}`, arguments: input });
-        if (result.isError) {
-          const error = result.structuredContent as Record<string, unknown>;
-          return { status: error.status, body: error };
-        }
-        const [content] = result.content as Array<{ type: string; text: string }>;
-        assert.equal(content?.type, 'text');
-        return { status: 200, body: JSON.parse(content!.text) as Record<string, unknown> };
-      };
+      return client;
+    };
+    const callTool = async (client: McpClient, name: string, input: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: input });
+      if (result.isError) {
+        const error = result.structuredContent as Record<string, unknown>;
+        return { status: error.status, body: error };
+      }
+      const [content] = result.content as Array<{ type: string; text: string }>;
+      assert.equal(content?.type, 'text');
+      return { status: 200, body: JSON.parse(content!.text) as Record<string, unknown> };
+    };
+    const http = async (operation: string, input: Record<string, unknown>) => {
+      const result = await postService('tok-alice', operation, input);
+      return { status: result.status, body: result.body };
+    };
+    const mcpService = (client: McpClient) => (operation: string, input: Record<string, unknown>) =>
+      callTool(client, `ontology_${operation}`, input);
+
+    await t.test('HTTP and MCP preserve legacy arrays and support explicit pagination', async () => {
+      const client = await connectMcp('tok-alice');
+      const mcp = mcpService(client);
       const live = { _organization: 'org-alpha', object: btHubRef, link: 'items' };
       const historical = { ...live, as: 'Hub', asOf: { knowledgeAt: k1Timestamp } };
       type RelatedObject = { ref: { id: string } };
@@ -1409,6 +1442,76 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       assert.equal(mcpBudgetResult.structuredContent.retryable, false);
     });
 
+    await t.test('agent-core can submit, follow and answer its original Action task, with task scopes and ownership enforced', async () => {
+      const client = await connectMcp('tok-agent-core', '/agent-core');
+      const otherOwner = await connectMcp('tok-bob', '/agent-core');
+      const missingScopes = await connectMcp('tok-agent-core-no-tasks', '/agent-core');
+      try {
+        const listed = new Set((await client.listTools()).tools.map(tool => tool.name));
+        assert.ok(listed.has('get_task') && listed.has('respond_to_task'));
+        assert.ok(!listed.has('submit_task') && !listed.has('list_pa_requests'));
+
+        const note = { type: 'PrivateNote', id: 'priv-01' };
+        const action = { action: 'UpdatePrivateNote', input: { note, summary: 'Approved agent-core summary' } };
+        const queued = await callTool(client, 'execute_ontology_action', {
+          requestId: 'agent-core-task-lifecycle',
+          code: `async ({ applyAction }) => { await applyAction(${JSON.stringify(action)}); return null; }`,
+        });
+        assert.equal(queued.status, 200, JSON.stringify(queued.body));
+        const taskId = (queued.body.task as { id: string }).id;
+        const submitted = await callTool(client, 'get_task', { taskId });
+        assert.equal(submitted.status, 200);
+        assert.equal(submitted.body.id, taskId);
+        assert.equal(submitted.body.state, 'submitted');
+
+        const pa = new PARequests(host.tasks);
+        const worker = new Worker(host.tasks, {
+          async run(task, signal) {
+            assert.equal(task.id, taskId);
+            const answer = await pa.request(task, 'approve-note', 'synthetic.confirm', {}, {
+              type: 'object', properties: { approved: { const: true } }, required: ['approved'], additionalProperties: false,
+            });
+            assert.deepEqual(answer, { approved: true });
+            const access = await Access.load(host.tasks.db, { owner: task.owner, scopes: task.scopes });
+            const invocation = task.input.actionInvocation!.action;
+            const result = await rlsRuntime.actions.apply(
+              access, await rlsMetadata.get(task.release), invocation.action!, invocation.input,
+              task.request_id, undefined, undefined, signal,
+            );
+            return new TaskResult(result, access.dataRequirements());
+          },
+        });
+        assert.equal(await worker.runOne('interactive'), true);
+        const pending = await callTool(client, 'get_task', { taskId });
+        assert.equal(pending.status, 200);
+        assert.equal(pending.body.state, 'input-required');
+        const request = pending.body.result as { kind: string; requestId: string };
+        assert.equal(request.kind, 'pa-request');
+        const response = { taskId, requestId: request.requestId, response: { approved: true } };
+        for (const [blocked, status, code] of [[otherOwner, 404, 'NOT_FOUND'], [missingScopes, 403, 'FORBIDDEN']] as const) {
+          for (const [tool, input] of [['get_task', { taskId }], ['respond_to_task', response]] as const) {
+            const denied = await callTool(blocked, tool, input);
+            assert.equal(denied.status, status);
+            assert.equal(denied.body.code, code);
+          }
+        }
+        const resumed = await callTool(client, 'respond_to_task', response);
+        assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+        assert.equal(resumed.body.id, taskId);
+        assert.equal(resumed.body.state, 'submitted');
+        assert.equal(await worker.runOne('interactive'), true);
+        const completed = await callTool(client, 'get_task', { taskId });
+        assert.equal(completed.status, 200);
+        assert.equal(completed.body.id, taskId);
+        assert.equal(completed.body.state, 'completed', JSON.stringify(completed.body));
+        const edited = await http('read_object', { object: note });
+        assert.equal(edited.status, 200);
+        assert.equal((edited.body.properties as { summary: string }).summary, action.input.summary);
+      } finally {
+        await Promise.all([client.close(), otherOwner.close(), missingScopes.close()]);
+      }
+    });
+
     // ------------------------------------------------------------------
     // 7. /mcp Role-Based Profile Tool Pruning, Fail-Closed tools/call Enforcement, Principal Restriction, & Version Sync
     // ------------------------------------------------------------------
@@ -1569,6 +1672,97 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         assert.equal(((listRes.json as { result: { tools: unknown[] } }).result.tools).length, MCP_AGENT_CORE_TOOLS.size);
       } finally {
         await new Promise<void>(resolve => serverDefault.close(() => resolve()));
+      }
+    });
+
+    await t.test('historical HTTP and MCP enforce replay and ordering caps and preserve the per-target event allowance', async () => {
+      const s = f.db.schema;
+      const seed = [model.projection, model.release, orgScopeOwner('org-alpha'), alice];
+      // Insert compact histories at fixed coordinates to exercise the production caps under real PostgreSQL RLS.
+      await f.db.transaction(async client => {
+        // Imported snapshots use fixed knowledge times and do not need per-row commit journal entries.
+        await f.db.query('SET LOCAL session_replication_role = replica', [], client);
+        await f.db.query("SET LOCAL statement_timeout = '90s'", [], client);
+        await f.db.query(
+          `INSERT INTO ${s}.edit_history (projection,release,owner,type,id,operation,actor,happened_at,after_values)
+           SELECT $1,$2,$3,'Hub',id,'create',$4,'2020-01-01 00:00:00Z'::timestamptz,jsonb_build_object('id',id,'title',id)
+           FROM unnest(ARRAY['cap-replay','cap-order','cap-batch']) AS hubs(id)
+           UNION ALL
+           SELECT $1,$2,$3,'HubItem',id,'create',$4,'2020-01-01 00:00:00Z'::timestamptz,
+             jsonb_build_object('id',id,'title',id,'visibility','public','priority',priority)
+           FROM (
+             SELECT 'cap-item-' || lpad(i::text,5,'0') AS id, i AS priority FROM generate_series(1,10001) AS i
+             UNION ALL SELECT 'cap-item-heavy', 0 FROM generate_series(1,50000)
+           ) AS targets`, seed, client);
+        await f.db.query(
+          `INSERT INTO ${s}.link_history (projection,release,owner,type,from_type,from_id,to_type,to_id,operation,actor,happened_at)
+           SELECT $1,$2,$3,'HubItems','Hub',source,'HubItem',target,'link',$4,event_at::timestamptz
+           FROM (
+             SELECT 'cap-replay' AS source,'cap-item-00001' AS target,'2020-01-01 00:00:00Z' AS event_at FROM generate_series(1,250000)
+             UNION ALL SELECT 'cap-order','cap-item-' || lpad(i::text,5,'0'),
+               CASE WHEN i=10001 THEN '2020-01-02 00:00:00Z' ELSE '2020-01-01 00:00:00Z' END FROM generate_series(1,10001) AS i
+             UNION ALL SELECT 'cap-batch','cap-item-00001','2020-01-01 00:00:00Z'
+             UNION ALL SELECT 'cap-batch','cap-item-heavy','2020-01-01 00:00:00Z'
+           ) AS links`, seed, client);
+        await f.db.query(
+          `INSERT INTO ${s}.link_history (projection,release,owner,type,from_type,from_id,to_type,to_id,operation,actor,happened_at)
+           VALUES ($1,$2,$3,'HubItems','Hub','cap-replay','HubItem','cap-item-00001','unlink',$4,'2020-01-02 00:00:00Z')`, seed, client);
+        await f.db.query(
+          `INSERT INTO ${s}.edit_history (projection,release,owner,type,id,operation,actor,happened_at,after_values)
+           VALUES ($1,$2,$3,'HubItem','cap-item-heavy','edit',$4,'2020-01-02 00:00:00Z',
+             '{"id":"cap-item-heavy","title":"cap-item-heavy","visibility":"public","priority":0}')`, seed, client);
+      });
+
+      const at = (id: string, day: 1 | 2) => ({
+        object: { type: 'Hub', id }, link: 'items', _organization: 'org-alpha',
+        asOf: { knowledgeAt: `2020-01-0${day}T12:00:00Z` },
+      });
+      type Snapshot = { ref: { id: string }; revision: number };
+      const atReplayCap = await http('follow_as_of', { ...at('cap-replay', 1), limit: 1 });
+      assert.equal(atReplayCap.status, 200);
+      assert.equal((atReplayCap.body.items as Snapshot[])[0]?.ref.id, 'cap-item-00001');
+      assert.equal(atReplayCap.body.truncated, false);
+      const orderBy = [{ property: 'priority', direction: 'desc' }];
+      const ordered = { ...at('cap-order', 1), limit: 1, orderBy };
+      const first = await http('follow_as_of', ordered);
+      assert.equal(first.status, 200);
+      assert.equal((first.body.items as Snapshot[])[0]?.ref.id, 'cap-item-10000');
+      assert.equal(first.body.totalHint, 10000);
+      assert.equal(typeof first.body.cursor, 'string');
+      const next = await http('follow_as_of', { ...ordered, cursor: first.body.cursor });
+      assert.equal(next.status, 200);
+      assert.equal((next.body.items as Snapshot[])[0]?.ref.id, 'cap-item-09999');
+
+      const client = await connectMcp('tok-alice');
+      try {
+        for (const call of [http, mcpService(client)]) {
+          for (const { input, limit, status } of [
+            { input: { ...at('cap-replay', 2), limit: 1 }, limit: 250000, status: 409 },
+            { input: { ...at('cap-order', 2), limit: 1, orderBy }, limit: 10000, status: 409 },
+            { input: at('cap-batch', 2), limit: 50000, status: 400 },
+            { input: { ...at('cap-batch', 2), limit: 2 }, limit: 50000, status: 400 },
+          ]) {
+            const rejected = await call('follow_as_of', input);
+            assert.equal(rejected.status, status, JSON.stringify(rejected.body));
+            assert.equal(rejected.body.code, 'LIMIT_EXCEEDED');
+            assert.equal(rejected.body.retryable, false);
+            assert.equal((rejected.body.details as { limit: number }).limit, limit);
+            assert.equal(rejected.body.items, undefined);
+            assert.equal(rejected.body.cursor, undefined);
+          }
+          const legacy = await call('follow_as_of', at('cap-batch', 1));
+          assert.equal(legacy.status, 200);
+          assert.ok(Array.isArray(legacy.body));
+          assert.deepEqual((legacy.body as Snapshot[]).map(item => [item.ref.id, item.revision]), [
+            ['cap-item-00001', 1], ['cap-item-heavy', 50000],
+          ]);
+          const page = await call('follow_as_of', { ...at('cap-batch', 1), limit: 2 });
+          assert.equal(page.status, 200);
+          assert.deepEqual(page.body.items, legacy.body);
+          assert.equal(page.body.truncated, false);
+        }
+      } finally {
+        await client.close();
       }
     });
   } finally {

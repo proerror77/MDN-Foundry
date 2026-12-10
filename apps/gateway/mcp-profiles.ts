@@ -5,9 +5,9 @@ import { InvalidInput, PermissionDenied, type McpProfileName, type Principal } f
 export type McpProfileInput = McpProfileName | 'full';
 
 /**
- * Core daily Agent profile (~15 tools): ontology discovery, query, SQL, read,
+ * Core daily Agent profile: ontology discovery, query, SQL, read,
  * paginated link traversal, graph exploration, semantic search, object view,
- * governed actions, Code Mode, and Scenario what-if simulation.
+ * governed actions and their task lifecycle, Code Mode, and Scenario what-if simulation.
  */
 export const MCP_AGENT_CORE_TOOLS: ReadonlySet<string> = new Set([
   'describe_ontology',
@@ -16,6 +16,8 @@ export const MCP_AGENT_CORE_TOOLS: ReadonlySet<string> = new Set([
   'apply_ontology_action',
   'execute_ontology',
   'execute_ontology_action',
+  'get_task',
+  'respond_to_task',
   'ontology_read_object',
   'ontology_follow_links',
   'ontology_explore_graph',

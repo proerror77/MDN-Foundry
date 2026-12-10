@@ -35,6 +35,16 @@ const BITEMPORAL_LINK_CHUNK_SIZE = 10_000;
 const MAX_BITEMPORAL_LINK_STREAM = 250_000;
 const MAX_BITEMPORAL_ORDERED_CANDIDATES = 10_000;
 
+class ObjectHistoryScanLimitExceeded extends InvalidInput {
+  constructor() {
+    super(`Bi-temporal history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows; narrow type, object, or knowledgeAt`, {
+      code: 'LIMIT_EXCEEDED',
+      retryable: false,
+      details: { limit: MAX_BITEMPORAL_HISTORY_SCAN },
+    });
+  }
+}
+
 export const asOfSchema = z
   .strictObject({
     knowledgeAt: z.iso.datetime({ offset: true }).optional(),
@@ -292,11 +302,7 @@ async function fetchObjectHistory(
     client,
   );
   if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
-    throw new InvalidInput(`Bi-temporal history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows; narrow type, object, or knowledgeAt`, {
-      code: 'LIMIT_EXCEEDED',
-      retryable: false,
-      details: { limit: MAX_BITEMPORAL_HISTORY_SCAN },
-    });
+    throw new ObjectHistoryScanLimitExceeded();
   }
 
   const releaseSet = new Set(lineage.releases);
@@ -426,7 +432,17 @@ async function readObjectsAsOfBatch(
   lineage: { entries: LineageEntry[]; releases: string[]; projections: string[] },
 ): Promise<ObjectData[]> {
   if (!ids.length) return [];
-  const grouped = await fetchObjectHistory(graph, [type], asOf, lineage, ids);
+  let grouped: Map<string, RawHistoryRow[]>;
+  try {
+    grouped = await fetchObjectHistory(graph, [type], asOf, lineage, ids);
+  } catch (error) {
+    if (!(error instanceof ObjectHistoryScanLimitExceeded) || ids.length === 1) throw error;
+    // Keep the per-target allowance when several valid histories exceed the batch budget together.
+    const midpoint = Math.floor(ids.length / 2);
+    const left = await readObjectsAsOfBatch(graph, type, ids.slice(0, midpoint), asOf, lineage);
+    const right = await readObjectsAsOfBatch(graph, type, ids.slice(midpoint), asOf, lineage);
+    return [...left, ...right];
+  }
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
   const visible: ObjectData[] = [];
   for (const id of ids) {
@@ -449,11 +465,11 @@ async function resolveActiveHistoricalTargets(
   nav: { link: string; target: string; forward: boolean },
   asOf: AsOf,
   lineage: { entries: LineageEntry[]; releases: string[]; projections: string[] },
-  failOnScanCap: boolean,
-): Promise<{ targets: ObjectRef[]; historyTruncated: boolean }> {
+  scanCap: number,
+): Promise<ObjectRef[]> {
   const { db, client } = graph;
   const linkScopes = graph.effectiveReadScopes;
-  if (!linkScopes.length) return { targets: [], historyTruncated: false };
+  if (!linkScopes.length) return [];
   const releaseSet = new Set(lineage.releases);
   const projectionSet = new Set(lineage.projections);
   const s = db.schema;
@@ -478,7 +494,6 @@ async function resolveActiveHistoricalTargets(
     baseClauses.push(`(l.xact IS NULL OR c.commit_seq<=$${baseValues.length}::bigint)`);
   }
 
-  const scanCap = failOnScanCap ? MAX_BITEMPORAL_HISTORY_SCAN : MAX_BITEMPORAL_LINK_STREAM;
   const combined: RawLinkHistoryRow[] = [];
   const seenLinkSeq = new Set<string>();
   const pushLink = (row: RawLinkHistoryRow) => {
@@ -490,7 +505,6 @@ async function resolveActiveHistoricalTargets(
 
   let afterSeq: string | null = null;
   let scannedDbRows = 0;
-  let historyTruncated = false;
   for (;;) {
     const remaining = scanCap - scannedDbRows;
     const chunkSize = Math.min(BITEMPORAL_LINK_CHUNK_SIZE, remaining);
@@ -523,6 +537,11 @@ async function resolveActiveHistoricalTargets(
       client,
     );
     const hitChunkMore = rows.length > chunkSize;
+    if (hitChunkMore && remaining === chunkSize) {
+      throw new LimitExceededError(`Bi-temporal link history scan exceeds ${scanCap} rows`, {
+        details: { limit: scanCap, truncated: true },
+      });
+    }
     const pageRows = hitChunkMore ? rows.slice(0, chunkSize) : rows;
     for (const r of pageRows) {
       pushLink({
@@ -541,15 +560,6 @@ async function resolveActiveHistoricalTargets(
     }
     scannedDbRows += pageRows.length;
     if (!hitChunkMore) break;
-    if (scannedDbRows >= scanCap) {
-      if (failOnScanCap) {
-        throw new LimitExceededError(`Bi-temporal link history scan exceeds ${scanCap} rows`, {
-          details: { limit: scanCap, truncated: true },
-        });
-      }
-      historyTruncated = true;
-      break;
-    }
     afterSeq = pageRows.at(-1)!.sequence;
   }
 
@@ -618,8 +628,7 @@ async function resolveActiveHistoricalTargets(
   for (const targetRef of activeScopedTargets.values()) {
     activeTargets.set(JSON.stringify([targetRef.type, targetRef.id]), targetRef);
   }
-  const targets = [...activeTargets.values()].sort((a, b) => compareUtf8(a.id, b.id));
-  return { targets, historyTruncated };
+  return [...activeTargets.values()].sort((a, b) => compareUtf8(a.id, b.id));
 }
 
 export async function followLinksAsOfPage(
@@ -670,16 +679,16 @@ export async function followLinksAsOfPage(
   }
 
   const lineage = await fetchReleaseLineage(graph);
-  const { targets: sortedTargets, historyTruncated } = await resolveActiveHistoricalTargets(
+  const sortedTargets = await resolveActiveHistoricalTargets(
     graph,
     ref,
     nav,
     asOf,
     lineage,
-    isComplete,
+    isComplete ? MAX_BITEMPORAL_HISTORY_SCAN : MAX_BITEMPORAL_LINK_STREAM,
   );
   if (!sortedTargets.length) {
-    return { items: [], truncated: historyTruncated, limit, ...(!historyTruncated && !cursor ? { totalHint: 0 } : {}) };
+    return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
   }
 
   // Fast batched path when ordering by default id ASC: skip target IDs <= cursor.id BEFORE fetching edit_history!
@@ -704,26 +713,24 @@ export async function followLinksAsOfPage(
       }
     }
     const hasMore = collected.length > limit;
-    if (isComplete && (hasMore || historyTruncated)) {
+    if (isComplete && hasMore) {
       throw new LimitExceededError('Historical relationship exceeds the complete read limit. Use paginated follow_as_of with limit and cursor.', {
         details: { limit, returned: Math.min(collected.length, limit), truncated: true },
       });
     }
     const items = collected.slice(0, limit);
     const nextCursor = hasMore && items.length ? encodeFollowCursor(binding, items.at(-1)!.ref.id) : undefined;
-    const truncated = hasMore || historyTruncated;
     return {
       items,
       ...(nextCursor ? { cursor: nextCursor } : {}),
-      truncated,
+      truncated: hasMore,
       limit,
-      ...(!truncated && !cursor ? { totalHint: items.length } : {}),
+      ...(!hasMore && !cursor ? { totalHint: items.length } : {}),
     };
   }
 
   // Ordered path: batch-load target snapshots, sort deterministically with NULLS LAST + id ASC tie-breaker, then keyset slice.
   const visible: ObjectData[] = [];
-  let poolTruncated = false;
   const batchSize = 500;
   for (let offset = 0; offset < sortedTargets.length; offset += batchSize) {
     const slice = sortedTargets.slice(offset, offset + batchSize);
@@ -734,23 +741,15 @@ export async function followLinksAsOfPage(
       asOf,
       lineage,
     );
-    for (const item of batch) {
-      visible.push(item);
-      if (visible.length > MAX_BITEMPORAL_ORDERED_CANDIDATES) {
-        if (isComplete) {
-          throw new LimitExceededError(`Ordered historical traversal exceeds ${MAX_BITEMPORAL_ORDERED_CANDIDATES} objects`, {
-            details: { limit: MAX_BITEMPORAL_ORDERED_CANDIDATES, truncated: true },
-          });
-        }
-        visible.pop();
-        poolTruncated = true;
-        break;
-      }
+    if (visible.length + batch.length > MAX_BITEMPORAL_ORDERED_CANDIDATES) {
+      throw new LimitExceededError(`Ordered historical traversal exceeds ${MAX_BITEMPORAL_ORDERED_CANDIDATES} objects`, {
+        details: { limit: MAX_BITEMPORAL_ORDERED_CANDIDATES, truncated: true },
+      });
     }
-    if (poolTruncated) break;
+    visible.push(...batch);
   }
   visible.sort((left, right) => compareFollowObjects(left, right, orderKeys));
-  if (isComplete && (visible.length > limit || historyTruncated)) {
+  if (isComplete && visible.length > limit) {
     throw new LimitExceededError('Historical relationship exceeds the complete read limit. Use paginated follow_as_of with limit and cursor.', {
       details: { limit, returned: Math.min(visible.length, limit), truncated: true },
     });
@@ -764,13 +763,12 @@ export async function followLinksAsOfPage(
   const nextCursor = hasMore && last
     ? encodeFollowCursor(binding, last.ref.id, extractFollowOrderValues(last, orderKeys))
     : undefined;
-  const truncated = hasMore || historyTruncated || poolTruncated;
   return {
     items,
     ...(nextCursor ? { cursor: nextCursor } : {}),
-    truncated,
+    truncated: hasMore,
     limit,
-    ...(!historyTruncated && !poolTruncated ? { totalHint: visible.length } : {}),
+    totalHint: visible.length,
   };
 }
 
@@ -797,7 +795,7 @@ export async function followLinksAsOf(
   if (!graph.effectiveReadScopes.length) return [];
 
   const lineage = await fetchReleaseLineage(graph);
-  const { targets: sortedTargets } = await resolveActiveHistoricalTargets(graph, ref, nav, asOf, lineage, true);
+  const sortedTargets = await resolveActiveHistoricalTargets(graph, ref, nav, asOf, lineage, MAX_BITEMPORAL_HISTORY_SCAN);
   const results: ObjectData[] = [];
   for (let offset = 0; offset < sortedTargets.length; offset += 500) {
     const slice = sortedTargets.slice(offset, offset + 500);
