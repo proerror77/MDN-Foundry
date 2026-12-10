@@ -7,6 +7,7 @@ const modelIdentifier = z.string().min(1).max(160).regex(/^[A-Za-z0-9_.:/-]+$/);
 export const workflowLlmSchema = z.strictObject({
   model: z.strictObject({ provider: modelIdentifier, name: modelIdentifier }),
   systemPrompt: z.string().refine(prompt => prompt.trim().length > 0, 'System prompt must contain text'),
+  noToolReminder: z.string().regex(/\S/, 'No-tool reminder must contain text').optional(),
 });
 
 export type WorkflowLlm = z.output<typeof workflowLlmSchema>;

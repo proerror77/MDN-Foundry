@@ -1,6 +1,6 @@
 # Evolve workflow LLM configuration
 
-A cognitive proposal step can declare `llm: { model: { provider, name }, systemPrompt }`. The system prompt is preserved exactly. The proposal's `goal` supplies the task prompt in the existing Scenario instructions and context.
+A cognitive proposal step can declare `llm: { model: { provider, name }, systemPrompt, noToolReminder? }`. The optional `noToolReminder` accepts a nonblank string. Omit the field to leave it absent. Both text fields preserve their original characters, including leading and trailing whitespace. The proposal's `goal` supplies the task prompt in the existing Scenario instructions and context.
 
 ## Staged installation
 
@@ -12,9 +12,9 @@ On save, publication and dispatch, admission requires an active `model_clearance
 
 Rules pin the accepted immutable workflow revision, exact body and original Ontology release. A durable digest links the workflow run and its original cognitive task. The worker re-resolves the pinned revision, compares the queued body and step identity, and checks the task goal and assigned Scenario. A later draft or publication leaves already queued work on its accepted revision. A missing or mismatched pin, unavailable model capability or revoked clearance fails before an unauthorized send.
 
-A configured attempt records a `workflow-model` event alongside its runtime `model` events. The provenance event records the workflow ID, revision and step, the effective provider and model, and the configuration digest. Existing runtime model events still record model lifecycle. The result includes the configured provenance, and the legacy result retains its existing model report. Raw system prompt text stays in the saved workflow body and the configured driver call.
+A configured attempt records a `workflow-model` event alongside its runtime `model` events. The provenance event records the workflow ID, revision and step, the effective provider and model, and the configuration digest. Existing runtime model events still record model lifecycle. The result includes the configured provenance, and the legacy result retains its existing model report. The configured driver receives the reminder as `configuration.noToolReminder` when present. Execution traces omit the raw system prompt and reminder and carry the digest as evidence of the configuration used.
 
-The configuration digest covers `{ model: { provider, name }, systemPrompt }`. It uses Foundry's existing `digest` in `packages/core/identity.ts`, SHA-256 over its canonical UTF-8 representation. Receivers treat this digest as opaque. Independently verified Evolve artifacts and receipts use the separately specified `mdn-jcs-v1` algorithm.
+The configuration digest covers `{ model: { provider, name }, systemPrompt, noToolReminder? }`. It uses Foundry's existing `digest` in `packages/core/identity.ts`, SHA-256 over its canonical UTF-8 representation. A supplied reminder participates in the workflow body digest and the configuration digest. Revisions saved without a reminder retain the same canonical bytes and digests. Receivers treat these digests as opaque. Independently verified Evolve artifacts and receipts use the separately specified `mdn-jcs-v1` algorithm.
 
 ## Restore a published revision
 
