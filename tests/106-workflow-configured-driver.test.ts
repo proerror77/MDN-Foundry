@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -7,10 +8,11 @@ import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { readConfig } from '../packages/core/config.js';
 import { ontologySchema } from '../packages/ontology/schema.js';
-import { digest } from '../packages/core/identity.js';
+import { canonical, digest } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation } from '../packages/runtime/automation.js';
+import { pinWorkflowLlm } from '../packages/runtime/configured-workflow.js';
 import { ModelEgress, setModelClearance } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js';
@@ -27,8 +29,17 @@ const objectParameter = {
 } as const;
 const destination = { provider: 'synthetic-provider', name: 'fixture-configured-model' };
 const legacyModel = { provider: 'synthetic-legacy-provider', name: 'fixture-default-model' };
-const baseline: WorkflowLlm = { model: destination, systemPrompt: '  Isolated baseline système.\n' };
-const revised: WorkflowLlm = { model: { ...destination, name: 'fixture-revised-model' }, systemPrompt: 'Isolated revised system.\n\n' };
+const legacyEquivalent: WorkflowLlm = { model: legacyModel, systemPrompt: '  Synthetic legacy defaults.\n' };
+const baselineReminder = ' \tSynthetic baseline reminder 🚦 e\u0301\r\n ';
+const revisedReminder = '\r\nSynthetic revised reminder 🧭 é\t ';
+const baseline: WorkflowLlm = {
+  model: destination, systemPrompt: '  Isolated baseline système.\n', noToolReminder: baselineReminder,
+};
+const revised: WorkflowLlm = {
+  model: { ...destination, name: 'fixture-revised-model' }, systemPrompt: 'Isolated revised system.\n\n',
+  noToolReminder: revisedReminder,
+};
+const reminderEdit: WorkflowLlm = { ...baseline, noToolReminder: revisedReminder };
 const goal = 'Propose one Scenario-only edit.';
 const ownerClassification = { sensitivity: 'CONFIDENTIAL', compartments: ['fixture-workflow'] } as const;
 const body = (llm?: WorkflowLlm) => ({
@@ -42,12 +53,20 @@ const body = (llm?: WorkflowLlm) => ({
   },
 });
 
-type Send = { configuration?: WorkflowLlmDriverConfiguration; context: { goal: string; scenarioId: string; object: { id: string; type: string }; revision: number }; prompt: string };
+function assertReminderRedacted(value: unknown) {
+  const serialized = JSON.stringify(value);
+  for (const reminder of [baselineReminder, revisedReminder])
+    assert.equal(serialized.includes(reminder.trim()), false);
+}
+
+type Send = { configuration?: WorkflowLlmDriverConfiguration; effective: WorkflowLlm;
+  context: { goal: string; scenarioId: string; object: { id: string; type: string }; revision: number }; prompt: string };
 async function modelFixture(t: TestContext) {
   const sends: Send[] = [];
   let configuredInvocations = 0;
   let beforeSend: (() => Promise<void>) | undefined;
   let deferNext = false;
+  let beforeRetry: (() => Promise<void>) | undefined;
   let afterSend: (() => Promise<void>) | undefined;
   const server = createServer(async (request, response) => {
     try {
@@ -55,10 +74,10 @@ async function modelFixture(t: TestContext) {
       assert.equal(request.method, 'POST');
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
-      const { prompt, configuration } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const { prompt, configuration, effective } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const context = JSON.parse(prompt.split('\n').at(-1)!);
       assert.equal(context.goal, goal);
-      sends.push({ prompt, configuration, context });
+      sends.push({ prompt, configuration, effective, context });
       const { object, scenarioId, revision } = context;
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify([
@@ -79,12 +98,24 @@ async function modelFixture(t: TestContext) {
     await complete(prompt, tools);
   };
   async function complete(prompt: string, tools: Parameters<WorkflowLlmDriver['run']>[1],
-    configuration?: WorkflowLlmDriverConfiguration) {
+    configuration?: WorkflowLlmDriverConfiguration, authorizeSend?: () => Promise<void>) {
     assert.deepEqual([...tools.keys()].sort(), ['apply_action', 'evaluate_function', 'submit_workflow_proposal']);
-    const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ configuration, prompt }) });
-    assert.equal(response.status, 200);
-    const calls = await response.json() as { tool: string; input: unknown }[];
+    const effective = configuration ? {
+      model: configuration.model, systemPrompt: configuration.systemPrompt,
+      ...(configuration.noToolReminder !== undefined ? { noToolReminder: configuration.noToolReminder } : {}),
+    } : legacyEquivalent;
+    const send = async () => {
+      await authorizeSend?.();
+      const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ configuration, effective, prompt }) });
+      assert.equal(response.status, 200);
+      return await response.json() as { tool: string; input: unknown }[];
+    };
+    let calls = await send();
+    if (beforeRetry) {
+      await beforeRetry();
+      calls = await send();
+    }
     await afterSend?.();
     for (const { tool, input } of calls) {
       const output = await tools.get(tool)!.invoke(input);
@@ -92,7 +123,7 @@ async function modelFixture(t: TestContext) {
     }
   }
   const driver: WorkflowLlmDriver = {
-    model: legacyModel.name, provider: legacyModel.provider, supportedModels: [baseline.model, revised.model], run,
+    model: legacyModel.name, provider: legacyModel.provider, supportedModels: [baseline.model, revised.model, legacyModel], run,
     async runConfigured(prompt, tools, _signal, configuration, authorizeSend) {
       configuredInvocations++;
       if (deferNext) {
@@ -100,13 +131,13 @@ async function modelFixture(t: TestContext) {
         throw new ProviderBudgetExceeded(destination.provider, new Date(Date.now() + 60_000).toISOString());
       }
       await beforeSend?.();
-      await authorizeSend();
-      await complete(prompt, tools, configuration);
+      await complete(prompt, tools, configuration, authorizeSend);
     },
   };
   return {
     driver, sends, invocations: () => configuredInvocations,
     beforeSend(hook?: () => Promise<void>) { beforeSend = hook; },
+    beforeRetry(hook?: () => Promise<void>) { beforeRetry = hook; },
     afterSend(hook?: () => Promise<void>) { afterSend = hook; },
     defer() { deferNext = true; },
   };
@@ -216,7 +247,56 @@ async function dispatch(f: Fixture, automation: Automation, run: string) {
   return current;
 }
 
-test('configured Rules keep their immutable revision through worker deferral, publication and recovery', async t => {
+test('Gateway history requires definition privileges before returning configured prompts or reminders', async t => {
+  staged(t);
+  const f = await installation(t);
+  const local = await modelFixture(t);
+  const call = await gateway(t, f, local.driver);
+  await f.grant(baseline.model);
+  await f.grant(revised.model);
+  const { id } = await call('save_workflow', body(baseline));
+  await call('publish_workflow', publish(id, 1));
+  await call('save_workflow', { ...body(revised), id, revision: 1 });
+  const selection = { id, release: f.model.release };
+  const exact = { ...selection, revision: 1 };
+  const comparison = { ...selection, fromRevision: 1, toRevision: 2 };
+  const baselineRead = await call('get_workflow_revision', exact);
+  assert.equal(baselineRead.body.proposal.llm.systemPrompt, baseline.systemPrompt);
+  assert.equal(baselineRead.body.proposal.llm.noToolReminder, baselineReminder);
+  assert.equal(baselineRead.bodyDigest, digest(baselineRead.body));
+  const changes = (await call('diff_workflow_revisions', comparison)).changes;
+  assert.deepEqual(changes.find((change: {path: string}) => change.path === '/proposal/llm/systemPrompt'), {
+    path: '/proposal/llm/systemPrompt', before: baseline.systemPrompt, after: revised.systemPrompt,
+  });
+  assert.deepEqual(changes.find((change: {path: string}) => change.path === '/proposal/llm/noToolReminder'), {
+    path: '/proposal/llm/noToolReminder', before: baselineReminder, after: revisedReminder,
+  });
+  const page = await call('list_workflow_revisions', selection);
+  assert.deepEqual([page.draftRevision, page.publishedRevision], [2, 1]);
+  assert.ok(!JSON.stringify(page).includes(baseline.systemPrompt.trim()));
+  assert.ok(!JSON.stringify(page).includes(revised.systemPrompt.trim()));
+  assertReminderRedacted(page);
+
+  const grants = businessGrants(f.model);
+  await setGrants(f.db, principal.owner, grants);
+  for (const [operation, input] of [
+    ['list_workflow_revisions', selection], ['get_workflow_revision', exact],
+    ['diff_workflow_revisions', comparison], ['list_workflow_publications', selection],
+  ] as const) {
+    for (const denial of [await call(operation, input, 403), await call(operation, input, 404, token + '-other')]) {
+      assert.ok(!JSON.stringify(denial).includes(baseline.systemPrompt.trim()));
+      assert.ok(!JSON.stringify(denial).includes(revised.systemPrompt.trim()));
+      assertReminderRedacted(denial);
+    }
+  }
+  await setGrants(f.db, principal.owner, [...grants, { resource: f.model.document.id, permission: 'edit_definition' }]);
+  assert.deepEqual(await call('get_workflow_revision', exact), baselineRead);
+  await call('list_workflow_publications', selection, 403);
+  assert.equal(local.invocations(), 0);
+  assert.deepEqual(local.sends, []);
+});
+
+test('configured Rules pin exact reminders through draft edits, worker deferral, publication and recovery', async t => {
   staged(t);
   const log = t.mock.method(console, 'info', () => {});
   const errors = t.mock.method(console, 'error', () => {});
@@ -226,14 +306,28 @@ test('configured Rules keep their immutable revision through worker deferral, pu
   const automation = new Automation(f.db, f.metadata, f.capabilities.actions, local.driver);
   const worker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {}, { configuredWorkflows: true });
   await f.grant(baseline.model);
-  await f.grant(revised.model);
-  const original = await call('save_workflow', body(baseline));
+  const validBody = body(baseline);
+  for (const invalid of [null, '', ' \t\u00A0']) {
+    const denial = await call('save_workflow', {
+      ...validBody, proposal: { ...validBody.proposal, llm: { ...baseline, noToolReminder: invalid } },
+    }, 400);
+    assert.deepEqual(denial, { error: 'Invalid request' });
+  }
+  const original = await call('save_workflow', validBody);
+  assert.deepEqual(original.proposal.llm, baseline);
   await call('publish_workflow', publish(original.id, 1));
   const binding = await call('save_rule', rule(original.id));
-  const draft = await call('save_workflow', { ...body(revised), id: original.id, revision: 1 });
+  const previouslyQueued = await enqueue(f, automation, 'queued-before-draft');
+  const draft = await call('save_workflow', { ...body(reminderEdit), id: original.id, revision: 1 });
+  assert.deepEqual(draft.proposal.llm, reminderEdit);
+  assert.equal(local.invocations(), 0);
   const queued = await enqueue(f, automation, 'deferred');
   assert.equal(queued.workflow_revision, 1);
-  const initial = await dispatch(f, automation, queued.id);
+  assert.deepEqual(queued.body, previouslyQueued.body);
+  assert.deepEqual(queued.body.proposal.llm, baseline);
+  assert.equal(queued.workflow_llm_digest, previouslyQueued.workflow_llm_digest);
+  // Move the first queued run into a task after the draft-only edit.
+  const initial = await dispatch(f, automation, previouslyQueued.id);
   local.defer();
   assert.equal(await worker.runOne(), true);
   let [task] = await rows(f, 'tasks', 'id', initial.proposal_task);
@@ -242,11 +336,22 @@ test('configured Rules keep their immutable revision through worker deferral, pu
   assert.equal(task.cognitive_context.workflowLlmDigest, queued.workflow_llm_digest);
   assert.equal(task.input.message, goal);
   assert.equal(JSON.stringify(task.cognitive_context).includes(baseline.systemPrompt.trim()), false);
+  assertReminderRedacted(task.cognitive_context);
+  assertReminderRedacted(task.input);
   assert.equal(local.sends.length, 0);
 
   await call('publish_workflow', publish(original.id, draft.revision));
+  const second = await dispatch(f, automation, queued.id);
+  assert.equal(await worker.runOne(), true);
+  assert.equal(await automation.runOne(), true);
   const next = await enqueue(f, automation, 'new-publication');
   assert.equal(next.workflow_revision, 2);
+  assert.deepEqual(next.body.proposal.llm, reminderEdit);
+  const originalBodyWithDraftMetadata = { ...next.body, proposal: { ...next.body.proposal, llm: baseline } };
+  assert.notEqual(digest(next.body), digest(originalBodyWithDraftMetadata));
+  assert.notEqual(digest(baseline), digest(reminderEdit));
+  assert.equal(next.workflow_llm_digest, pinWorkflowLlm(original.id, 2, f.model.release, next.body));
+  assert.notEqual(next.workflow_llm_digest, pinWorkflowLlm(original.id, 2, f.model.release, originalBodyWithDraftMetadata));
   const nextRun = await dispatch(f, automation, next.id);
   assert.equal(await worker.runOne(), true);
   assert.equal(await automation.runOne(), true);
@@ -255,14 +360,16 @@ test('configured Rules keep their immutable revision through worker deferral, pu
   assert.equal(await automation.runOne(), true);
 
   const evidence = [];
-  for (const [run, llm, revision] of [[nextRun, revised, 2], [initial, baseline, 1]] as const) {
+  for (const [run, llm, revision] of [[nextRun, reminderEdit, 2], [initial, baseline, 1], [second, baseline, 1]] as const) {
     [task] = await rows(f, 'tasks', 'id', run.proposal_task);
     assert.equal(task?.state, 'completed', task?.error);
     const send = local.sends.find(({ context }) => context.scenarioId === run.proposal_scenario);
     assert.ok(send);
     const identity = { id: original.id, revision, step: body().proposal.name };
     assert.deepEqual(send.configuration, { ...llm, workflow: identity });
+    assert.deepEqual(send.effective, llm);
     assert.equal(send.prompt.includes(llm.systemPrompt.trim()), false);
+    assertReminderRedacted(send.prompt);
     assert.equal(task.result.execution.model, llm.model.name);
     assert.deepEqual(task.result.execution.effectiveModel, llm.model);
     assert.equal(task.result.execution.configurationDigest, digest(llm));
@@ -278,28 +385,132 @@ test('configured Rules keep their immutable revision through worker deferral, pu
       .decide({ ...ownerClassification, compartments: [...ownerClassification.compartments] }, true);
     assert.ok(trace.some(event => event.kind === 'egress' && event.state === 'allowed' && event.policyDigest === decision.policyDigest));
     assert.equal(JSON.stringify(trace).includes(llm.systemPrompt.trim()), false);
+    assertReminderRedacted(trace);
     const readback = await call('execution_trace', { taskId: task.id });
     assert.ok(readback.events.some((event: Record<string, unknown>) => event.kind === 'workflow-model'
       && event.configurationDigest === digest(llm) && event.attempt === completed.attempt));
     assert.equal(JSON.stringify(readback).includes(llm.systemPrompt.trim()), false);
+    assertReminderRedacted(readback);
+    assertReminderRedacted(task.result);
     const [settled] = await rows(f, 'workflow_runs', 'id', run.id);
     assert.equal(settled?.state, 'waiting-approval');
     assert.equal((await f.objects.read(run.object_ref)).properties.name, 'trigger');
-    evidence.push({ run: run.id, task: task.id, scenario: run.proposal_scenario, ...provenance });
+    evidence.push({ run: run.id, task: task.id, scenario: run.proposal_scenario,
+      bodyDigest: digest(run.body), pinDigest: run.workflow_llm_digest, ...provenance });
   }
-  assert.equal(local.sends.length, 2);
+  assert.equal(local.sends.length, 3);
   assert.equal(await worker.runOne(), false);
   assert.equal(await automation.runOne(), false);
   for (const message of [...log.mock.calls, ...errors.mock.calls].flatMap(call => call.arguments).map(String)) {
     assert.equal(message.includes(baseline.systemPrompt.trim()) || message.includes(revised.systemPrompt.trim()), false);
+    assertReminderRedacted(message);
   }
   t.diagnostic(JSON.stringify({ binding: binding.id, release: f.model.release, evidence }));
+});
+
+test('rollback restores reminder absence and the exact prior reminder with legacy digests intact', async t => {
+  staged(t);
+  t.mock.method(console, 'info', () => {});
+  const f = await installation(t);
+  const local = await modelFixture(t);
+  const call = await gateway(t, f, local.driver);
+  const unsupported = await gateway(t, f, { ...local.driver, supportedModels: [revised.model] });
+  const automation = new Automation(f.db, f.metadata, f.capabilities.actions, local.driver);
+  const worker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {}, { configuredWorkflows: true });
+  for (const { model } of [legacyEquivalent, revised, baseline]) await f.grant(model);
+  const { id } = await call('save_workflow', body());
+  const save = (revision: number, llm: WorkflowLlm) => call('save_workflow', { ...body(llm), id, revision });
+  const restore = (revision: number, expectedGeneration: string) => ({
+    ...publish(id, revision), expectedGeneration, requestId: randomUUID(),
+  });
+  await call('publish_workflow', publish(id, 1));
+  const binding = await call('save_rule', rule(id));
+  const evidence = [];
+  async function execute(selected: Awaited<ReturnType<typeof enqueue>>, revision: number, llm: WorkflowLlm) {
+    assert.equal(selected.workflow_id, id);
+    assert.equal(selected.workflow_revision, revision);
+    const run = await dispatch(f, automation, selected.id);
+    assert.equal(await worker.runOne(), true);
+    assert.equal(await automation.runOne(), true);
+    const [task] = await rows(f, 'tasks', 'id', run.proposal_task);
+    assert.equal(task?.state, 'completed', task?.error);
+    const send = local.sends.find(({ context }) => context.scenarioId === run.proposal_scenario);
+    assert.ok(send);
+    assert.deepEqual(send.effective, llm);
+    assert.equal(task.result.execution.model, llm.model.name);
+    assert.equal(send.context.goal, goal);
+    if (revision === 1) {
+      assert.equal(send.configuration, undefined);
+    } else {
+      assert.deepEqual(send.configuration, { ...llm, workflow: { id, revision, step: body().proposal.name } });
+      assert.equal(task.result.execution.configurationDigest, digest(llm));
+      const trace = await call('execution_trace', { taskId: task.id });
+      assert.ok(trace.events.some((event: Record<string, unknown>) => event.kind === 'workflow-model' &&
+        event.configurationDigest === digest(llm) && digest(event.effectiveModel) === digest(llm.model)));
+      assertReminderRedacted(trace);
+    }
+    assert.equal((await rows(f, 'workflow_runs', 'id', run.id))[0]?.state, 'waiting-approval');
+    assert.equal((await f.objects.read(run.object_ref)).properties.name, 'trigger');
+    return { run: run.id, task: task.id, scenario: run.proposal_scenario, revision, bodyDigest: digest(run.body),
+      model: llm.model, promptDigest: digest(llm.systemPrompt), goalDigest: digest(send.context.goal) };
+  }
+  evidence.push(await execute(await enqueue(f, automation, 'legacy-defaults'), 1, legacyEquivalent));
+  await save(1, legacyEquivalent);
+  await call('publish_workflow', publish(id, 2));
+  const oldRevision = await call('get_workflow_revision', { id, revision: 2, release: f.model.release });
+  // Canonical body from the pre-reminder contract, with this fixture's generated ID.
+  const oldBodyBytes = `{"description":"","id":"${id}","name":"Isolated configured workflow","proposal":`
+    + '{"actions":["StageEdit"],"functions":["ValidateEdit"],"goal":"Propose one Scenario-only edit.",'
+    + '"llm":{"model":{"name":"fixture-default-model","provider":"synthetic-legacy-provider"},'
+    + '"systemPrompt":"  Synthetic legacy defaults.\\n"},"maxToolCalls":24,"mergeAction":"MergeEdit",'
+    + '"mergeObjectParameter":"object","name":"Propose record edit","reviewers":["independent-fixture-reviewer"],'
+    + '"timeoutSeconds":900,"validation":{"function":"ValidateEdit","objectParameter":"object"}},"revision":1,"steps":[]}';
+  assert.equal(canonical(oldRevision.body), oldBodyBytes);
+  assert.equal(oldRevision.bodyDigest, createHash('sha256').update(oldBodyBytes).digest('hex'));
+  assert.equal(digest(oldRevision.body.proposal.llm), '5f9008339c0950b205557e7cde231f71197246189c38eb60eabf59c16d77d802');
+  evidence.push(await execute(await enqueue(f, automation, 'configured-equivalent'), 2, legacyEquivalent));
+  assert.equal(evidence[1]!.bodyDigest, oldRevision.bodyDigest);
+  await save(2, revised);
+  await call('publish_workflow', publish(id, 3));
+  await save(3, baseline);
+  const pending = await enqueue(f, automation, 'queued-before-rollback');
+
+  const head = async () => (await f.db.query(
+    `SELECT revision,body,published_revision,published_body,publication_generation::text FROM ${f.db.schema}.workflows WHERE id=$1`, [id],
+  )).rows[0]!;
+  const before = await head();
+  const rollback = restore(2, '3');
+  await f.grant(legacyModel, false);
+  assert.match(JSON.stringify(await call('rollback_workflow', rollback, 409)), /owner clearance/i);
+  await f.grant(legacyModel);
+  assert.match(JSON.stringify(await unsupported('rollback_workflow', rollback, 409)), /does not support/i);
+  assert.deepEqual(await head(), before);
+  const restored = await call('rollback_workflow', rollback);
+  assert.equal(restored.generation, '4');
+  assert.equal(restored.bodyDigest, evidence[1]!.bodyDigest);
+  assert.equal(digest((await head()).published_body), restored.bodyDigest);
+  evidence.push(await execute(pending, 3, revised));
+  evidence.push(await execute(await enqueue(f, automation, 'after-rollback'), 2, legacyEquivalent));
+  assert.equal(evidence[3]!.bodyDigest, evidence[1]!.bodyDigest);
+
+  const forward = await call('rollback_workflow', restore(3, '4'));
+  assert.equal(forward.generation, '5');
+  evidence.push(await execute(await enqueue(f, automation, 'after-forward'), 3, revised));
+  assert.equal(evidence[4]!.bodyDigest, evidence[2]!.bodyDigest);
+  const final = await head();
+  assert.deepEqual([final.revision, final.body], [before.revision, before.body]);
+  assert.equal(final.published_revision, 3);
+  assert.equal(local.sends.length, evidence.length);
+  assert.equal(await worker.runOne(), false);
+  assert.equal(await automation.runOne(), false);
+  t.diagnostic(JSON.stringify({ binding: binding.id, release: f.model.release, restored, forward,
+    unchangedDraftDigest: digest(final.body), evidence }));
 });
 
 test('configured admission and dispatch fail closed while unconfigured Rules keep the legacy driver', async t => {
   staged(t);
   t.mock.method(console, 'info', () => {});
-  t.mock.method(console, 'error', () => {});
+  const errors = t.mock.method(console, 'error', () => {});
   const f = await installation(t);
   const local = await modelFixture(t);
   const closed = await gateway(t, f);
@@ -347,8 +558,8 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
   await f.grant(baseline.model);
   await failedRun('missing-immutable-revision', run => f.db.query(
     `UPDATE ${f.db.schema}.workflow_runs SET workflow_revision=99 WHERE id=$1`, [run]));
-  await failedRun('mismatched-body', run => f.db.query(
-    `UPDATE ${f.db.schema}.workflow_runs SET body=body #- '{proposal,llm}' WHERE id=$1`, [run]));
+  await failedRun('mismatched-reminder', run => f.db.query(
+    `UPDATE ${f.db.schema}.workflow_runs SET body=body #- '{proposal,llm,noToolReminder}' WHERE id=$1`, [run]));
 
   async function failedTask(id: string, selectedWorker: typeof worker, message: RegExp,
     patch?: (task: string) => Promise<unknown>) {
@@ -384,6 +595,39 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
   local.beforeSend();
   await f.grant(baseline.model);
 
+  const grants = [...businessGrants(f.model), { resource: f.model.document.id, permission: 'manage_definition' as const }];
+  local.beforeSend(() => setGrants(f.db, principal.owner, grants.filter(grant => grant.permission !== 'view_objects')));
+  const accessBlocked = await failedTask('read-revoked-at-provider-handoff', worker, /execution failed/i);
+  local.beforeSend();
+  await setGrants(f.db, principal.owner, grants);
+  const accessTrace = (await rows(f, 'execution_trace', 'task_id', accessBlocked.id)).map(row => row.event);
+  assert.equal(local.invocations(), priorCount + 2);
+  assert.ok(accessTrace.some(event => event.kind === 'model' && event.state === 'failed'));
+  assertReminderRedacted(accessTrace);
+
+  local.beforeSend(async () => { throw new Error(baselineReminder); });
+  const driverFailed = await failedTask('driver-error-with-reminder', worker, /execution failed/i);
+  local.beforeSend();
+  assertReminderRedacted(driverFailed);
+  assertReminderRedacted(await call('execution_trace', { taskId: driverFailed.id }));
+  assertReminderRedacted(errors.mock.calls.map(call => call.arguments));
+
+  const retryRun = await enqueue(f, automation, 'revoked-between-provider-sends');
+  const retryDispatch = await dispatch(f, automation, retryRun.id);
+  local.beforeRetry(() => f.grant(baseline.model, false));
+  assert.equal(await worker.runOne(), true);
+  local.beforeRetry();
+  const [retryDenied] = await rows(f, 'tasks', 'id', retryDispatch.proposal_task);
+  assert.equal(retryDenied?.state, 'failed');
+  assert.equal(local.sends.length, 1);
+  assert.equal(local.sends[0]?.configuration?.noToolReminder, baselineReminder);
+  const retryTrace = await call('execution_trace', { taskId: retryDenied.id });
+  assert.ok(retryTrace.events.some((event: { kind: string; state?: string }) =>
+    event.kind === 'egress' && event.state === 'blocked'));
+  assertReminderRedacted(retryTrace);
+  assert.equal(await automation.runOne(), true);
+  await f.grant(baseline.model);
+
   const firstSend = await enqueue(f, automation, 'revoked-at-tool');
   const firstDispatch = await dispatch(f, automation, firstSend.id);
   local.afterSend(() => f.grant(baseline.model, false));
@@ -391,7 +635,7 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
   local.afterSend();
   const [denied] = await rows(f, 'tasks', 'id', firstDispatch.proposal_task);
   assert.equal(denied?.state, 'failed');
-  assert.equal(local.sends.length, 1);
+  assert.equal(local.sends.length, 2);
   assert.equal((await f.objects.read(ref('revoked-at-tool'))).properties.name, 'trigger');
   assert.ok((await rows(f, 'execution_trace', 'task_id', denied.id)).some(
     row => row.event.kind === 'egress' && row.event.state === 'blocked'));
@@ -409,7 +653,7 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
   assert.equal(legacyTask?.state, 'completed', legacyTask?.error);
   assert.equal(legacyTask.result.execution.model, legacyModel.name);
   assert.equal(legacyTask.result.execution.effectiveModel, undefined);
-  assert.equal(local.sends[1]?.configuration, undefined);
+  assert.equal(local.sends[2]?.configuration, undefined);
   const legacyTrace = (await rows(f, 'execution_trace', 'task_id', legacyTask.id)).map(row => row.event);
   assert.equal(legacyTrace.some(event => event.kind === 'workflow-model'), false);
   assert.ok(legacyTrace.some(event => event.kind === 'model' && event.state === 'completed' && event.model === legacyModel.name));
@@ -431,8 +675,9 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
   const [rejected] = await rows(f, 'tasks', 'id', driftedTask.proposal_task);
   assert.equal(rejected?.state, 'failed');
   assert.match(rejected.error, /original active Ontology release/i);
-  assert.equal(local.sends.length, 2);
+  assert.equal(local.sends.length, 3);
   t.diagnostic(JSON.stringify({ configuredRule: binding.id, release: f.model.release, successorRelease: successor.release,
     blockedTask: blocked.id, releaseDriftTask: rejected.id, legacyTask: legacyTask.id,
-    legacyModel: legacyModel.name, failedCaseSends: 0, revokedAfterInitialSend: 1 }));
+    legacyModel: legacyModel.name, failedCaseSends: 0, revokedAfterInitialSend: 1,
+    accessBlockedTask: accessBlocked.id, retryDeniedTask: retryDenied.id, retryCaseSends: 1 }));
 });
