@@ -30,11 +30,12 @@ import {
   requireMdnRid,
 } from '../packages/core/rid.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
-import { businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Metadata } from '../packages/runtime/metadata.js';
+import { ResourceCatalog } from '../packages/runtime/resource-catalog.js';
 import { OntologyClient } from '../packages/sdk/client.js';
-import { fixture } from './platform-fixture.js';
+import { fixture, principal } from './platform-fixture.js';
 
 function catalogTestDoc(version = '1'): OntologyDocument {
   return {
@@ -488,4 +489,58 @@ test('ResourceCatalog, lineage traversal, and function-seeded analyze_change_imp
   assert.ok(trace.nodes.every(node => node.rid !== orgPipeRid && node.rid !== orgConnRid));
   await assert.rejects(bobOrg.resourceLineage({rid: orgPipeRid}), /not found/i);
 
+});
+
+test('ResourceCatalog reports the lifecycle status each definition declares', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const doc = catalogTestDoc('1');
+  const shipment = doc.objectTypes[0]!;
+  shipment.status = 'deprecated';
+  shipment.properties.etaHours!.status = 'experimental';
+  doc.interfaceTypes[0]!.status = 'experimental';
+  doc.functionTypes.find(fn => fn.apiName === 'ScoreDelayRisk')!.status = 'deprecated';
+  doc.actionTypes[0]!.status = 'experimental';
+  const capabilities = assembleRuntime(
+    f.db,
+    doc.functionTypes,
+    new Map<string, () => Promise<Record<string, unknown>>>([
+      ['LoadShipments', async () => ({ items: [] })],
+      ['ScoreDelayRisk', async () => ({ risk: 0.9 })],
+      ['RecommendReroute', async () => ({ reroute: true })],
+    ]),
+    new Map([['ShipmentFeed', { async assertCurrent() {}, async apply() { throw new Error('Unexpected'); } }]]),
+  );
+  await setGrants(f.db, 'publisher', [
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: doc.id, permission: 'manage_definition' },
+  ]);
+  await f.publisher.refresh();
+  const model = await new Metadata(f.db, doc.id).publish(doc, capabilities, f.publisher);
+  await setGrants(f.db, principal.owner, businessGrants(model));
+
+  const { items } = await new ResourceCatalog(f.db).listResources(await Access.load(f.db, principal), model, {
+    kinds: ['object-type', 'property', 'interface', 'function', 'action'],
+  });
+  const status = new Map(items.map(item => [item.rid, item.status]));
+  assert.deepEqual(
+    {
+      shipment: status.get(foundryObjectTypeRid(doc.id, 'Shipment')),
+      code: status.get(foundryPropertyRid(doc.id, 'Shipment', 'code')),
+      etaHours: status.get(foundryPropertyRid(doc.id, 'Shipment', 'etaHours')),
+      trackable: status.get(foundryInterfaceRid(doc.id, 'Trackable')),
+      scoreDelayRisk: status.get(foundryFunctionRid(doc.id, 'ScoreDelayRisk')),
+      recommendReroute: status.get(foundryFunctionRid(doc.id, 'RecommendReroute')),
+      approveReroute: status.get(foundryActionRid(doc.id, 'ApproveReroute')),
+    },
+    {
+      shipment: 'deprecated',
+      code: 'active',
+      etaHours: 'experimental',
+      trackable: 'experimental',
+      scoreDelayRisk: 'deprecated',
+      recommendReroute: 'active',
+      approveReroute: 'experimental',
+    },
+  );
 });
