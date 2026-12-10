@@ -220,6 +220,49 @@ async function dispatch(f: Fixture, automation: Automation, run: string) {
   return current;
 }
 
+test('Gateway history requires definition privileges before returning configured prompts or their diff', async t => {
+  staged(t);
+  const f = await installation(t);
+  const local = await modelFixture(t);
+  const call = await gateway(t, f, local.driver);
+  await f.grant(baseline.model);
+  await f.grant(revised.model);
+  const { id } = await call('save_workflow', body(baseline));
+  await call('publish_workflow', publish(id, 1));
+  await call('save_workflow', { ...body(revised), id, revision: 1 });
+  const selection = { id, release: f.model.release };
+  const exact = { ...selection, revision: 1 };
+  const comparison = { ...selection, fromRevision: 1, toRevision: 2 };
+  const baselineRead = await call('get_workflow_revision', exact);
+  assert.equal(baselineRead.body.proposal.llm.systemPrompt, baseline.systemPrompt);
+  assert.equal(baselineRead.bodyDigest, digest(baselineRead.body));
+  const changes = (await call('diff_workflow_revisions', comparison)).changes;
+  assert.deepEqual(changes.find((change: {path: string}) => change.path === '/proposal/llm/systemPrompt'), {
+    path: '/proposal/llm/systemPrompt', before: baseline.systemPrompt, after: revised.systemPrompt,
+  });
+  const page = await call('list_workflow_revisions', selection);
+  assert.deepEqual([page.draftRevision, page.publishedRevision], [2, 1]);
+  assert.ok(!JSON.stringify(page).includes(baseline.systemPrompt.trim()));
+  assert.ok(!JSON.stringify(page).includes(revised.systemPrompt.trim()));
+
+  const grants = businessGrants(f.model);
+  await setGrants(f.db, principal.owner, grants);
+  for (const [operation, input] of [
+    ['list_workflow_revisions', selection], ['get_workflow_revision', exact],
+    ['diff_workflow_revisions', comparison], ['list_workflow_publications', selection],
+  ] as const) {
+    for (const denial of [await call(operation, input, 403), await call(operation, input, 404, token + '-other')]) {
+      assert.ok(!JSON.stringify(denial).includes(baseline.systemPrompt.trim()));
+      assert.ok(!JSON.stringify(denial).includes(revised.systemPrompt.trim()));
+    }
+  }
+  await setGrants(f.db, principal.owner, [...grants, { resource: f.model.document.id, permission: 'edit_definition' }]);
+  assert.deepEqual(await call('get_workflow_revision', exact), baselineRead);
+  await call('list_workflow_publications', selection, 403);
+  assert.equal(local.invocations(), 0);
+  assert.deepEqual(local.sends, []);
+});
+
 test('configured Rules keep their immutable revision through worker deferral, publication and recovery', async t => {
   staged(t);
   const log = t.mock.method(console, 'info', () => {});

@@ -88,6 +88,7 @@ async function gateway(t: TestContext, f: Awaited<ReturnType<typeof installation
     [token, principal], [token + '-reader', f.reader], [token + '-member', f.member],
     [token + '-manager', f.manager],
     [token + '-read-only', { ...principal, scopes: ['ontology:read'] }],
+    [token + '-write-only', { ...principal, scopes: ['ontology:write'] }],
   ]);
   const host = createHostApp(config, f.db, { ...f.capabilities, projectTaskResult: result => result },
     f.model.document.id, async supplied => {
@@ -98,18 +99,25 @@ async function gateway(t: TestContext, f: Awaited<ReturnType<typeof installation
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
-  return async <T = any>(operation: string, input: unknown, expected = 200, credential = token): Promise<T> => {
-    const endpoint = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const endpoint = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const call = async <T = any>(operation: string, input: unknown, expected = 200, credential = token): Promise<T> => {
     const response = await fetch(endpoint + '/ontology/services/' + operation, {
       method: 'POST', headers: { authorization: 'Bearer ' + credential, 'content-type': 'application/json' },
       body: JSON.stringify(input),
     });
     const result = await response.json();
     assert.equal(response.status, expected, JSON.stringify(result));
+    if (expected === 200 && historyOperations.includes(operation)) {
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    }
     return result as T;
   };
+  return Object.assign(call, { endpoint });
 }
 
+const historyOperations = [
+  'list_workflow_revisions', 'get_workflow_revision', 'diff_workflow_revisions', 'list_workflow_publications',
+];
 type Fixture = Awaited<ReturnType<typeof installation>>;
 const indexer = (f: Fixture) => new Automation(f.db, f.metadata, f.capabilities.actions);
 const publish = (id: string, revision: number) => ({ id, revision, targetType });
@@ -500,4 +508,160 @@ test('rollback checks historical dependencies against the active Ontology releas
     [{ count: 3 }]);
   t.diagnostic(JSON.stringify({ workflow: id, originalRelease: f.model.release, compatibleRelease: successor.release,
     incompatibleRelease: drifted.release, restored }));
+});
+
+test('Gateway history reads exact persisted revisions and rollback provenance with stable continuation', async t => {
+  setMode(t, 'published-v1');
+  const f = await installation(t);
+  const call = await gateway(t, f);
+  const { release } = f.model;
+  const { id } = await call('save_workflow', body('first'));
+  const selection = { id, release };
+  const save = (marker: string, revision: number) => call('save_workflow', { ...body(marker), id, revision });
+  await call('publish_workflow', publish(id, 1));
+  await save('second', 1);
+  await call('publish_workflow', publish(id, 2));
+  await save('third', 2);
+  const request = rollback(id, 1, '2');
+  const receipt = await call('rollback_workflow', request);
+  assert.deepEqual(await call('rollback_workflow', request), receipt);
+
+  const revisions = await call('list_workflow_revisions', { ...selection, limit: 1 });
+  assert.deepEqual([revisions.draftRevision, revisions.publishedRevision, revisions.publishedRelease], [3, 1, release]);
+  assert.deepEqual(revisions.items.map((item: { revision: number }) => item.revision), [3]);
+  assert.ok(revisions.cursor);
+  const publications = await call('list_workflow_publications', { ...selection, limit: 1 });
+  assert.deepEqual([publications.draftRevision, publications.publishedRevision, publications.publicationGeneration], [3, 1, '3']);
+  assert.equal(publications.items[0].requestId, request.requestId);
+  assert.equal(publications.items[0].sourceGeneration, '1');
+  assert.ok(publications.cursor);
+
+  await save('fourth', 3);
+  await call('withdraw_workflow', { id, revision: 1 });
+  const remainder = await call('list_workflow_revisions', { ...selection, limit: 2, cursor: revisions.cursor });
+  assert.equal(remainder.draftRevision, 4);
+  assert.equal(remainder.publishedRevision, null);
+  assert.equal(remainder.cursor, null);
+  const { rows: snapshots } = await f.db.query(`SELECT revision,body,body_digest,saved_by
+    FROM ${f.db.schema}.workflow_revisions WHERE workflow_id=$1 AND revision <= 3 ORDER BY revision DESC`, [id]);
+  assert.deepEqual([...revisions.items, ...remainder.items], snapshots.map(row => ({
+    revision: row.revision, bodyDigest: row.body_digest, savedBy: row.saved_by,
+  })));
+  assert.deepEqual(await call('get_workflow_revision', { ...selection, revision: 1 }), {
+    ...selection, revision: 1, body: snapshots[2]!.body, bodyDigest: digest(snapshots[2]!.body), savedBy: principal.owner,
+  });
+  const comparison = await call('diff_workflow_revisions', { ...selection, fromRevision: 1, toRevision: 3 });
+  assert.equal(comparison.fromDigest, snapshots[2]!.body_digest);
+  assert.equal(comparison.toDigest, snapshots[0]!.body_digest);
+  assert.deepEqual(comparison.changes.find((entry: {path: string}) => entry.path.endsWith('/marker/literal')),
+    { path: '/steps/0/input/marker/literal', before: 'first', after: 'third' });
+  assert.deepEqual((await call('diff_workflow_revisions', { ...selection, fromRevision: 1, toRevision: 1 })).changes, []);
+  await call('diff_workflow_revisions', { ...selection, fromRevision: 1, toRevision: 99 }, 404);
+  await call('get_workflow_revision', { ...selection, revision: 99 }, 404);
+
+  const continuation = await call('list_workflow_publications', { ...selection, cursor: publications.cursor });
+  assert.equal(continuation.publicationGeneration, '4');
+  assert.equal(continuation.cursor, null);
+  const { rows: events } = await f.db.query(`SELECT generation::text, kind, actor,
+    previous_revision, revision, body_digest, release, target_type, source_generation::text, request_id,
+    extract(epoch FROM recorded_at)::text AS recorded_epoch
+    FROM ${f.db.schema}.workflow_publications WHERE workflow_id=$1 ORDER BY workflow_publications.generation DESC`, [id]);
+  const latest = await call('list_workflow_publications', selection);
+  assert.deepEqual(latest.items.slice(1), [...publications.items, ...continuation.items]);
+  assert.deepEqual(latest.items, events.map(row => ({
+    generation: row.generation, kind: row.kind, actor: row.actor, previousRevision: row.previous_revision,
+    revision: row.revision, bodyDigest: row.body_digest, release: row.release, targetType: row.target_type,
+    sourceGeneration: row.source_generation, requestId: row.request_id,
+    recordedAt: new Date(Number(row.recorded_epoch.split('.')[0]) * 1000).toISOString()
+      .replace(/\d{3}Z$/, row.recorded_epoch.split('.')[1] + 'Z'),
+  })));
+  await call('list_workflow_publications', { ...selection, cursor: revisions.cursor }, 400);
+  await call('list_workflow_revisions', { ...selection, limit: 101 }, 400);
+  await call('list_workflow_revisions', { ...selection, cursor: 'bad-cursor' }, 400);
+  for (const [operation, input] of [
+    ['list_workflow_revisions', selection],
+    ['get_workflow_revision', { ...selection, revision: 1 }],
+    ['diff_workflow_revisions', { ...selection, fromRevision: 1, toRevision: 3 }],
+    ['list_workflow_publications', selection],
+  ] as const) {
+    await call(operation, input, 404, token + '-manager');
+    await call(operation, input, 403, token + '-write-only');
+  }
+  assert.equal((await call('get_workflow_revision', { ...selection, revision: 1 }, 200, token + '-read-only')).savedBy, principal.owner);
+  const other = await call('save_workflow', body('other owner'), 200, token + '-manager');
+  await call('list_workflow_revisions', { id: other.id, release, cursor: revisions.cursor }, 400, token + '-manager');
+  const mcp = await fetch(call.endpoint + '/mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list', params: {} }),
+  });
+  assert.equal(mcp.status, 200);
+  const { result } = await mcp.json() as { result: { tools: {name: string}[] } };
+  const tools = new Set(result.tools.map(tool => tool.name));
+  assert.ok(tools.has('ontology_publish_workflow'));
+  for (const operation of historyOperations) assert.ok(!tools.has('ontology_' + operation));
+
+  const compatible = structuredClone(f.model.document);
+  compatible.version = '3';
+  const successor = await f.metadata.publish(compatible, f.capabilities, f.publisher);
+  const newSelection = { id, release: successor.release };
+  await call('list_workflow_revisions', selection, 409);
+  await call('get_workflow_revision', { ...selection, revision: 1 }, 409);
+  await call('diff_workflow_revisions', { ...selection, fromRevision: 1, toRevision: 2 }, 409);
+  await call('list_workflow_publications', selection, 409);
+  await call('list_workflow_publications', { ...newSelection, cursor: publications.cursor }, 400);
+  const restored = await call('rollback_workflow', rollback(id, 1, '4'));
+  const final = await call('list_workflow_publications', newSelection);
+  assert.equal(final.items[0].generation, restored.generation);
+  assert.equal(final.items[0].release, successor.release);
+  assert.equal(final.items.find((event: {generation: string}) => event.generation === restored.sourceGeneration).release, release);
+
+  const otherOntology = { ...compatible, id: 'OtherWorkflowHistory', version: '1' };
+  const managementGrant = { resource: otherOntology.id, permission: 'manage_definition' as const };
+  await setGrants(f.db, f.publisher.principal.owner, [
+    { resource: compatible.id, permission: 'manage_definition' }, managementGrant,
+  ]);
+  const alternate = await f.metadata.publish(otherOntology, f.capabilities, f.publisher);
+  await setGrants(f.db, principal.owner, [...f.grants, managementGrant]);
+  await call('get_workflow_revision', { _ontology: otherOntology.id, id, release: alternate.release, revision: 1 }, 404);
+  await call('get_workflow_revision', { _ontology: otherOntology.id, id, release: successor.release, revision: 1 }, 409);
+});
+
+test('Gateway history keeps missing and retained legacy records distinct and bounds comparisons', async t => {
+  setMode(t, 'legacy');
+  const f = await installation(t);
+  const legacy = await gateway(t, f);
+  const id = randomUUID();
+  const selection = { id, release: f.model.release };
+  await legacy('list_workflow_revisions', selection, 404);
+  await f.db.query(`INSERT INTO ${f.db.schema}.workflows
+    (id,owner,ontology,name,body,revision,published_body,published_revision,published_release,published_target)
+    VALUES ($1,$2,$3,$4,$5,4,$6,2,$7,$8)`,
+    [id, principal.owner, f.model.document.id, body('draft').name, body('draft'), body('published'), f.model.release, targetType]);
+  setMode(t, 'published-v1');
+  const call = await gateway(t, f);
+  assert.deepEqual(await call('list_workflow_revisions', selection), {
+    ...selection, draftRevision: 4, publishedRevision: 2, publishedRelease: f.model.release, items: [], cursor: null,
+  });
+  assert.deepEqual((await call('list_workflow_publications', selection)).items, []);
+  await call('get_workflow_revision', { ...selection, revision: 2 }, 404);
+  await call('save_workflow', { ...body('next'), id, revision: 4 });
+  const retained = await call('get_workflow_revision', { ...selection, revision: 2 });
+  assert.deepEqual(retained, { ...selection, revision: 2, body: body('published'),
+    bodyDigest: digest(body('published')), savedBy: null });
+  assert.deepEqual((await call('list_workflow_publications', selection)).items, []);
+  await call('get_workflow_revision', { ...selection, revision: 3 }, 404);
+
+  const largeBody = (literal: unknown) => ({
+    ...body('ordinary'), steps: [{ ...body('ordinary').steps[0], input: { id: { property: 'id' }, marker: { literal } } }],
+  });
+  await call('save_workflow', { ...largeBody('b'.repeat(70_000)), id, revision: 5 });
+  await call('save_workflow', { ...largeBody('c'.repeat(140_000)), id, revision: 6 });
+  await call('save_workflow', { ...largeBody(Object.fromEntries(Array.from({ length: 65 }, (_, i) => [i, 0]))), id, revision: 7 });
+  await call('save_workflow', { ...largeBody(Object.fromEntries(Array.from({ length: 65 }, (_, i) => [i, 1]))), id, revision: 8 });
+  for (const [fromRevision, toRevision] of [[5, 6], [6, 7], [8, 9]]) {
+    const rejected = await call('diff_workflow_revisions', { ...selection, fromRevision, toRevision }, 409);
+    assert.match(JSON.stringify(rejected), /size or complexity limit/);
+    assert.ok(JSON.stringify(rejected).length < 200);
+  }
 });
