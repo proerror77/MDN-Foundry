@@ -89,7 +89,7 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   const catalog = new LocalInputSnapshotCatalog(catalogRoot);
   const codec = new InputSnapshotParquetCodec(codecPath);
   const context = { access: await Access.load(db, principal, undefined, [model.document.id]), model };
-  const exporter = new QueryInputSnapshotExporter(db, installation, catalog, { pageRows: 2 }, codec);
+  const exporter = new QueryInputSnapshotExporter(db, installation, catalog, { pageRows: 1 }, codec);
   const request = {
     requestId: 'approved-orders', kind: 'owner-projection', format: 'foundry-input-parquet-v1',
     objects: [{ type: 'Order', fields: ['units'] }], links: [],
@@ -117,7 +117,7 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   const snapshot = await verifyInputSnapshot(catalog, scope, request.requestId, input.manifest, signal, codec);
   const snapshotId = snapshotCatalogId(scope, request.requestId);
   assert.equal(snapshot.rows, 8);
-  assert.equal(snapshot.partitions.length, 4);
+  assert.equal(snapshot.partitions.length, 8);
   t.diagnostic(JSON.stringify({ snapshot: input.manifest.sha256, cut: before.cut, inputPartitions: snapshot.partitions,
     referenceHash: digest(before.rows) }));
 
@@ -173,15 +173,16 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   });
   const start = (jobId: string) => adapter.start(context, { jobId, requestId: request.requestId, plan: approvedPlan }, signal);
   const runJob = async () => start((await accept()).id);
-  async function waitForSuccess(id: string) {
+  async function waitForStatus(id: string, expected: 'running' | 'successful' | 'cancelled') {
     const deadline = Date.now() + 15_000;
     for (;;) {
       const status = await transport.status(id);
-      if (status === 'successful') return;
+      if (status === expected) return;
       assert.ok((status === 'queued' || status === 'running') && Date.now() < deadline, `unexpected native status: ${status}`);
       await delay(100);
     }
   }
+  const waitForSuccess = (id: string) => waitForStatus(id, 'successful');
   async function outstanding(jobId: string, expectedState: string) {
     const job = await store.getJob(context, jobId);
     assert.equal(job.state, expectedState);
@@ -312,6 +313,26 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
     });
   });
 
+  await t.test('scheduler Cancelled leaves the attempt outstanding before executors resume', async () => {
+    const executors = [1, 2, 3].map(index => `${fixture}-executor-${index}`);
+    await run('docker', ['pause', ...executors], { timeout: 10_000 });
+    try {
+      const receipt = await runJob();
+      await waitForStatus(receipt.executorJobId, 'running');
+      assert.equal((await store.cancel(context, receipt.jobId)).state, 'cancelling');
+      assert.equal((await adapter.forwardCancellation(context, receipt)).acknowledged, true);
+      await waitForStatus(receipt.executorJobId, 'cancelled');
+      assert.deepEqual(await adapter.observe(context, receipt), { status: 'cancelled' });
+      const { stdout } = await run('docker', ['inspect', '--format', '{{.State.Paused}}', ...executors]);
+      assert.deepEqual(stdout.trim().split('\n'), ['true', 'true', 'true']);
+      const attempt = await outstanding(receipt.jobId, 'cancelling');
+      t.diagnostic(JSON.stringify({ schedulerCancelled: receipt.executorJobId, executorsPaused: executors.length,
+        attemptState: attempt.state, finishedAt: attempt.finishedAt, usage: attempt.usage }));
+    } finally {
+      await run('docker', ['unpause', ...executors], { timeout: 10_000 });
+    }
+  });
+
   await t.test('scheduler restart loses status and cancellation acknowledgement does not settle it', async () => {
     const receipt = await runJob();
     await waitForSuccess(receipt.executorJobId);
@@ -333,6 +354,6 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
     assert.deepEqual(await adapter.observe(context, receipt), { status: 'unknown' });
     assert.deepEqual(await native('status', receipt.executorJobId), { status: 'unknown', present: false, reachable: true });
     await outstanding(receipt.jobId, 'cancelling');
-    assert.equal(submissions, 4);
+    assert.equal(submissions, 5);
   });
 });

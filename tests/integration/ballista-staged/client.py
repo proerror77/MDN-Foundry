@@ -20,14 +20,14 @@ import ballista_pb2_grpc as rpc
 from datafusion_pb2 import LogicalPlanNode
 
 SCHEDULER = 'scheduler:50050'
-EXECUTORS = {'executor-1', 'executor-2'}
+EXECUTORS = {'executor-1', 'executor-2', 'executor-3'}
 METADATA = (('ballista-version', '56.0.0'),)
 PLAN = 'SELECT id FROM orders WHERE "property.units" >= 3 ORDER BY id ASC'
 SETTINGS = [
     proto.KeyValuePair(key=key, value=value) for key, value in {
         'ballista.execution.mode': 'staged',
         'ballista.planner.adaptive.enabled': 'false',
-        'datafusion.execution.target_partitions': '4',
+        'datafusion.execution.target_partitions': '8',
     }.items()
 ]
 MAX_ROWS = 1_000
@@ -58,7 +58,7 @@ def submit(stub, attempt):
     if session.session_id != attempt:
         raise ValueError('session identity differs')
     # PyPI v55 supplies the fixture plan serializer. Check its bytes against the pinned v56 schema.
-    context = SessionContext(SessionConfig().with_target_partitions(4))
+    context = SessionContext(SessionConfig().with_target_partitions(8))
     context.register_parquet('orders', str(directory) + '/')
     optimized = context.sql(PLAN).optimized_logical_plan()
     plan = LogicalPlanNode.FromString(optimized.to_bytes(context))

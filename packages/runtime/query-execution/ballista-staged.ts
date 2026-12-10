@@ -123,7 +123,8 @@ export class BallistaStagedAdapter {
       return { status, resultId };
     }
     if (status === 'failed' || status === 'cancelled') {
-      await this.control.settle(target, { settlementId: target.fence.id, outcome: status, retry: false, usage: null });
+      // Scheduler status alone does not certify that the executors stopped.
+      await this.control.requestStop(target);
     }
     return { status };
   }

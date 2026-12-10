@@ -19,12 +19,16 @@ executor=ghcr.io/apache/datafusion-ballista-executor@sha256:d18f72d1bc3db301eeb9
 postgres=postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1
 client="$prefix-client"
 dependencies="$prefix-dependencies"
+executors=(executor-1 executor-2 executor-3)
 cleanup() {
   local outcome=$? cleanup_failed=0
   trap - EXIT
-  for role in dependencies client executor-1 executor-2 scheduler pg; do
+  for role in dependencies client "${executors[@]}" scheduler pg; do
     if [[ "$(docker inspect --format '{{index .Config.Labels "mdn.fixture"}}' "$prefix-$role" 2>/dev/null || true)" == "$prefix" ]]; then
       docker logs "$prefix-$role" > "$evidence/$role.log" 2>&1 || true
+      if [[ "$(docker inspect --format '{{.State.Paused}}' "$prefix-$role")" == true ]]; then
+        docker unpause "$prefix-$role" || cleanup_failed=1
+      fi
       docker rm -fv "$prefix-$role" || cleanup_failed=1
     fi
   done
@@ -73,12 +77,12 @@ docker network create --internal --driver bridge --label "mdn.fixture=$prefix" "
 mount=(--mount "type=bind,src=$scratch/inputs,dst=/inputs,readonly")
 docker run -d --platform linux/amd64 --name "$prefix-scheduler" --network "$prefix" --network-alias scheduler \
   "${security[@]}" "${mount[@]}" --cpus 1 --memory 768m --memory-swap 768m --pids-limit 128 "$scheduler" \
-  --external-host scheduler --scheduler-policy push-staged --task-distribution round-robin --min-ready-executors 2 \
+  --external-host scheduler --scheduler-policy push-staged --task-distribution round-robin --min-ready-executors 3 \
   --finished-job-data-clean-up-interval-seconds 0 --finished-job-state-clean-up-interval-seconds 0
-for i in 1 2; do
-  docker run -d --platform linux/amd64 --name "$prefix-executor-$i" --network "$prefix" --network-alias "executor-$i" \
+for role in "${executors[@]}"; do
+  docker run -d --platform linux/amd64 --name "$prefix-$role" --network "$prefix" --network-alias "$role" \
     "${security[@]}" "${mount[@]}" --cpus 1 --memory 1152m --memory-swap 1152m --pids-limit 128 "$executor" \
-    --id "executor-$i" --external-host "executor-$i" --scheduler-host scheduler --vcores 1 \
+    --id "$role" --external-host "$role" --scheduler-host scheduler --vcores 1 \
     --task-scheduling-policy push-staged --scheduler-connect-timeout-seconds 30 --executor-heartbeat-interval-seconds 2 \
     --memory-pool-size 384MiB --max-temp-directory-size 256MiB
 done
@@ -97,7 +101,7 @@ done
 # The raw Ballista scheduler, Flight and the CLI bridge have no published ports.
 docker network inspect --format '{{.Internal}}' "$prefix" > "$evidence/internal-network.txt"
 [[ "$(cat "$evidence/internal-network.txt")" == true ]]
-for role in scheduler executor-1 executor-2 client; do
+for role in scheduler "${executors[@]}" client; do
   docker inspect --format '{{.Name}} {{.Config.Image}} {{json .HostConfig.PortBindings}} {{.HostConfig.Privileged}} {{json .Mounts}}' \
     "$prefix-$role" >> "$evidence/runtime.txt"
   [[ -z "$(docker port "$prefix-$role")" ]]
@@ -111,6 +115,21 @@ export EIGOS_INPUT_SNAPSHOT_BIN="$PWD/kernel/target/debug/eigos-input-snapshot"
 export FOUNDRY_BALLISTA_FIXTURE="$prefix"
 export FOUNDRY_BALLISTA_INPUTS="$scratch/inputs"
 node --import tsx --test "$harness/integration.ts" | tee "$evidence/integration.tap"
+job=$(node -e '
+  const lines = require("node:fs").readFileSync(process.argv[1], "utf8").split("\n");
+  const receipts = lines.filter(line => line.startsWith("# {") && line.includes("\"observedHash\":"));
+  if (receipts.length !== 1) throw new Error("Expected one verified result receipt");
+  const { executorJobId } = JSON.parse(receipts[0].slice(2));
+  if (!/^[A-Za-z0-9]{1,64}$/.test(executorJobId)) throw new Error("Invalid job ID");
+  console.log(executorJobId);
+' "$evidence/integration.tap")
+for role in "${executors[@]}"; do
+  docker logs "$prefix-$role" 2>&1 |
+    awk -v role="$role" -v tid="[TID $job/" '
+      /Finished task/ && index($0, tid) { print role "\t" $0; completed++ }
+      END { if (!completed) exit 1 }
+    '
+done > "$evidence/task-activity.tsv"
 node --import tsx --test tests/query-input-snapshot.test.ts | tee "$evidence/dependencies-snapshot.tap"
 # These upstream tests compare Date.now() to PostgreSQL at 1 ms precision.
 # Share the Docker VM clock and PostgreSQL loopback without publishing a new port.

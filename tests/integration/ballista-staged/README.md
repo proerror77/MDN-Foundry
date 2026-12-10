@@ -14,7 +14,7 @@ npm run check
 tests/integration/ballista-staged/replay.sh "/absolute/path/to/new-evidence-directory"
 ```
 
-Give the script a new directory outside the checkout. It starts its own synthetic PostgreSQL bound to loopback and runs the Ballista scheduler, two executors and the CLI bridge on a private Docker network with zero published ports for those four processes. The scheduler and executor image digests reuse Item 144. The harness verifies the upstream protobuf files against their SHA-256 values and builds the Foundry snapshot binary from the committed lockfile. Runtime version and network readback are included in the evidence.
+Give the script a new directory outside the checkout. It starts synthetic PostgreSQL on loopback and runs one Ballista scheduler, three executors and the CLI bridge on a private Docker network with zero published ports. The scheduler and executor image digests reuse Item 144. The harness verifies the upstream protobuf files against their SHA-256 values and builds the Foundry snapshot binary from the committed lockfile. Runtime version and network readback are included in the evidence.
 
 | Pin | Version or commit |
 | --- | --- |
@@ -31,13 +31,14 @@ The gRPC bridge uses generated v56 bindings. The plan serializer is DataFusion P
 
 | File | Verification |
 | --- | --- |
-| `integration.tap` | Snapshot hashes and PostgreSQL cut, plan and upstream job receipt, native statuses, Flight readback, and published Foundry result. Eight authorized input rows in four snapshot shards produce five ordered IDs on three pages, sized `[2, 2, 1]`. The ordered result and the PostgreSQL reference both hash to `d59681c955dc81f0312373a858a28ee377ffbb36c1fe33ad29b1f160874b8b00`. |
+| `integration.tap` | Snapshot hashes and PostgreSQL cut, plan and upstream job receipt, native statuses, Flight readback, and published Foundry result. Eight authorized input rows in eight snapshot shards produce five ordered IDs on three pages, sized `[2, 2, 1]`. The ordered result and the PostgreSQL reference both hash to `d59681c955dc81f0312373a858a28ee377ffbb36c1fe33ad29b1f160874b8b00`. |
+| `task-activity.tsv` | Task completion lines for the exact verified result job from all three executor logs. The global sort publishes one final partition. |
 | `integration.tap` | Unsupported plans and snapshots, mismatched scope and provenance, altered input, unauthorized and revoked reads, partial output, cancellation during result staging, and lease expiry during the Flight handoff. |
-| `integration.tap` | A real scheduler restart loses the upstream job record. A reachable scheduler responds with no job status both before and after its cancel acknowledgement. PostgreSQL preserves the outstanding attempt, blocks a replacement and retains null usage. |
+| `integration.tap` | The scheduler reports `Cancelled` while all executor processes are still paused. The attempt remains outstanding with no replacement, result or measured usage. A separate scheduler restart returns no job status before or after its cancel acknowledgement and preserves the same guarantees. |
 | `dependencies-snapshot.tap`, `dependencies-runtime.tap` | The upstream Query Input Snapshot, Query Execution and Query Result suites on the same disposable PostgreSQL. Query Execution and Query Result use a disposable Node container to share PostgreSQL's clock for millisecond deadline assertions. |
 | `head.txt`, `worktree.txt`, `protos.txt`, `ready.json`, `runtime.txt`, `cleanup.txt` | Exact checkout, protobuf checksums, installed image and version evidence, and label-scoped removal of disposable containers, the network, local fixture images and temporary inputs and results. |
 
-The adapter is internal. The consumer has to use the same adapter instance to observe its receipt. Production packaging needs a maintained native v56 transport and durable storage for upstream receipt reconciliation across process restarts. The fixture caps inbound copies at 1,000 rows, 32 files and 2 MiB, and guards publication with the existing lease and result limits. The per-process Docker caps are local fixture limits. Agent budget enforcement and cluster-wide budget accounting are outside the integration.
+The adapter is internal. The consumer has to use the same adapter instance to observe its receipt. Production packaging needs a maintained native v56 transport, durable storage for upstream receipt reconciliation across process restarts and a trusted check for physical stop before settling failed or cancelled attempts. The fixture caps inbound copies at 1,000 rows, 32 files and 2 MiB, and guards publication with the existing lease and result limits. The per-process Docker caps are local fixture limits. Agent budget enforcement and cluster-wide budget accounting are outside the integration.
 
 ## Restack
 
