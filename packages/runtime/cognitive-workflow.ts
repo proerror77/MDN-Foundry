@@ -7,7 +7,7 @@ import type { PublishedOntology } from './metadata.js';
 import type { Database, Sql } from './database.js';
 import type { Functions, FunctionContext } from './functions.js';
 import { actionEffects } from './action-values.js';
-import { workflowLlmSchema } from './workflow-llm.js';
+import { workflowLlmDigestSchema, workflowLlmSchema } from './workflow-llm.js';
 
 const name = z.string().min(1).max(80);
 const reviewer = z.string().min(1).max(200);
@@ -30,9 +30,15 @@ export const cognitiveContextSchema = legacyCognitiveStepSchema.omit({ reviewers
   object: objectRefSchema,
   revision: z.number().int().positive(),
   evidenceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  workflowLlmDigest: workflowLlmDigestSchema.optional(),
 });
 export type CognitiveStep = z.output<typeof cognitiveStepSchema>;
 export type CognitiveContext = z.output<typeof cognitiveContextSchema>;
+
+export function cognitiveManifest({ reviewers: _reviewers, timeoutSeconds: _timeoutSeconds,
+  mergeAction: _mergeAction, mergeObjectParameter: _mergeObjectParameter, llm: _llm, ...manifest }: CognitiveStep) {
+  return manifest;
+}
 
 export function authorizeCognitive(access: Access, model: PublishedOntology, step: CognitiveStep) {
   requireScope(access.principal, 'tasks:write');
@@ -41,17 +47,28 @@ export function authorizeCognitive(access: Access, model: PublishedOntology, ste
   access.action(model, step.mergeAction);
   if (['scenarioId', 'revision'].includes(step.mergeObjectParameter) || !model.action(step.mergeAction).objectParameters[step.mergeObjectParameter])
     throw new Conflict('Workflow merge needs a published object parameter');
+  const configuredFunctions = new Set([...step.functions, step.validation.function]);
   for (const name of step.actions) {
     access.action(model, name);
     const action = model.action(name);
     if (action.effects?.length || action.rules?.some(rule => rule.op === 'applyScenario'))
       throw new Conflict('A proposal step cannot stage an external effect or merge a Scenario');
+    if (step.llm) {
+      if (action.function) configuredFunctions.add(action.function);
+      for (const criterion of action.submissionCriteria) configuredFunctions.add(criterion.function);
+    }
   }
   for (const name of [...step.functions, step.validation.function]) {
     const definition = model.functions.get(name);
     if (!definition || definition.edits || definition.source)
       throw new Conflict('A proposal step requires read-only Ontology Functions');
     access.function(model, name);
+  }
+  if (step.llm) for (const name of configuredFunctions) {
+    const fn = model.functions.get(name);
+    if (!fn || fn.source || fn.kind === 'model' || fn.implementation?.kind === 'component' && fn.implementation.models?.length)
+      throw new Conflict('Configured Workflow proposal tools cannot use a separate Model or Source route');
+    for (const dependency of fn.dependencies?.functions ?? []) configuredFunctions.add(dependency);
   }
 }
 

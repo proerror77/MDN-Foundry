@@ -32,13 +32,23 @@ export class ModelEgressDenied extends Error {
   constructor() { super('Data is unavailable to the selected model'); }
 }
 
+async function modelClearanceRow(db: Database, owner: string, provider: string, model: string, client?: Sql) {
+  const { rows: [row] } = await db.query(`SELECT active,clearance FROM ${db.schema}.model_clearances
+    WHERE owner=$1 AND provider=$2 AND model=$3`, [owner, provider, model], client);
+  return row;
+}
+
+export async function readModelClearance(db: Database, owner: string, provider: string, model: string, client?: Sql) {
+  const row = await modelClearanceRow(db, owner, provider, model, client);
+  return row?.active === true ? modelClearanceSchema.parse({ owner, provider, model, ...row }) : undefined;
+}
+
 export class ModelEgress {
   constructor(private readonly db: Database, private readonly owner: string,
     private readonly model: string, private readonly provider?: string) {}
   async decide(required: Classification, requireExplicit = false) {
     const provider = this.provider;
-    const row = provider ? (await this.db.query(`SELECT active,clearance FROM ${this.db.schema}.model_clearances
-      WHERE owner=$1 AND provider=$2 AND model=$3`, [this.owner, provider, this.model])).rows[0] : undefined;
+    const row = provider ? await modelClearanceRow(this.db, this.owner, provider, this.model) : undefined;
     // The built-in transport has a pinned provider. Other external destinations require an exact grant.
     const clearance = row ? (row.active === true ? classificationSchema.parse(row.clearance) : undefined)
       : !requireExplicit && (!provider || provider === harnessProvider) ? internalClassification : undefined;

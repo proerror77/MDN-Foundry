@@ -21,17 +21,32 @@ import { withoutExternalDispatch } from './external-operations.js';
 import { processStart, readCommittedTransitions, readProcessTransitions, type ProcessPosition } from './process-logs.js';
 import { notifySchema, queueNotifications, type QueuedNotification } from './process-notifications.js';
 import { changedObjects, footprintChanged, latestCommit, queryFootprint } from './change-feed.js';
-import { authorizeCognitive, cognitiveContextSchema, cognitiveResultSchema, cognitiveStepSchema, workflowMerge, type CognitiveStep } from './cognitive-workflow.js';
+import { authorizeCognitive, cognitiveContextSchema, cognitiveManifest, cognitiveResultSchema, cognitiveStepSchema, workflowMerge, type CognitiveStep } from './cognitive-workflow.js';
+import { admitWorkflowLlm, ConfiguredWorkflowRejected, pinWorkflowLlm, resolveQueuedWorkflowLlm } from './configured-workflow.js';
+import type { WorkflowLlmDriver } from './workflow-llm.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
 import { appendTrace } from './execution-trace.js';
-import { initializeWorkflowRevisions, lockWorkflowHead, readWorkflowRecord, readWorkflowRevision, retainWorkflowHead, saveWorkflowRevision } from './workflow-records.js';
+import { initializeWorkflowRevisions, lockWorkflowHead, readRuleWorkflowPublication, readWorkflowPublicationSource,
+  readWorkflowRecord, readWorkflowRevision, readWorkflowRollback, recordWorkflowPublication, retainWorkflowHead,
+  rollbackReceipt, saveWorkflowRevision } from './workflow-records.js';
 import { errorDiagnostic, isTransientError, retryBackoffSeconds } from './effects.js';
 
 const MAX_TRIGGER_DEPTH = 8;
 const RULE_FAILURE_THRESHOLD = 5;
 const WHOLE_PROCESS_COMMIT = '9223372036854775807';
 const DEFAULT_IDLE_HEARTBEAT_SECONDS = 600;
+const missingRulePublication = 'Rule workflow has no published revision. Ask a definition manager to publish an exact draft revision for this Rule target.';
+class RulePublicationRequired extends Conflict {
+  constructor() { super(missingRulePublication); }
+}
+
+function ruleWorkflowResolution() {
+  const mode = foundryEnv('RULE_WORKFLOW_RESOLUTION') ?? 'legacy';
+  if (mode !== 'legacy' && mode !== 'published-v1')
+    throw new Error('FOUNDRY_RULE_WORKFLOW_RESOLUTION must be legacy or published-v1');
+  return mode;
+}
 function idleRuleHeartbeatSeconds(): number {
   const raw = foundryEnv('RULE_IDLE_HEARTBEAT_SECONDS');
   if (raw === undefined || raw.trim() === '') return DEFAULT_IDLE_HEARTBEAT_SECONDS;
@@ -74,7 +89,7 @@ const step = z.strictObject({
   action: z.string().min(1).max(80),
   input: z.record(z.string(), binding),
 });
-export const workflowSchema = z.strictObject({
+export const configuredWorkflowSchema = z.strictObject({
   id: z.uuid().optional(),
   revision: z.number().int().min(0).default(0),
   name: z.string().min(1).max(200),
@@ -82,9 +97,6 @@ export const workflowSchema = z.strictObject({
   steps: z.array(step).max(20),
   proposal: cognitiveStepSchema.optional(),
 }).superRefine((workflow, context) => {
-  // Drafts can already feed legacy Rules. Reject configured steps on save, exact-revision publication, and stored-body reads.
-  if (workflow.proposal?.llm !== undefined)
-    context.addIssue({ code: 'custom', message: 'Workflow step llm configuration is unsupported by this runtime', path: ['proposal', 'llm'] });
   if (!workflow.steps.length && !workflow.proposal)
     context.addIssue({ code: 'custom', message: 'Workflow requires at least one step', path: ['steps'] });
   const previous = new Set<string>();
@@ -102,6 +114,10 @@ export const workflowSchema = z.strictObject({
     }
     previous.add(item.name);
   });
+});
+export const workflowSchema = configuredWorkflowSchema.superRefine((workflow, context) => {
+  if (workflow.proposal?.llm !== undefined)
+    context.addIssue({ code: 'custom', message: 'Workflow step llm configuration is unsupported by this runtime', path: ['proposal', 'llm'] });
 });
 const baseRule = z.strictObject({
   id: z.uuid().optional(),
@@ -154,11 +170,16 @@ export const runWorkflowSchema = z.strictObject({
 export const publishWorkflowSchema = z.strictObject({
   id:z.uuid(), revision:z.number().int().positive(), targetType:ontologyName,
 });
+export const rollbackWorkflowSchema = publishWorkflowSchema.extend({
+  expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/),
+  requestId: z.uuid().transform(id => id.toLowerCase()),
+});
 export const withdrawWorkflowSchema = z.strictObject({id:z.uuid(), revision:z.number().int().positive()});
 export const runPublishedWorkflowSchema = runWorkflowSchema.extend({revision:z.number().int().positive()});
 type PublishedWorkflowRow = {
-  id: string; published_body: unknown; published_revision: string; published_release: string; published_target: string;
+  id: string; published_body: unknown; published_revision: number; published_release: string; published_target: string;
 };
+type RuleWorkflowPublication = PublishedWorkflowRow & { publication_generation: string };
 export const automationPreviewSchema = z.strictObject({
   rule: z.uuid(), revision: z.number().int().positive(),
   scenarios: z.array(z.strictObject({id:z.uuid(), revision:z.number().int().positive()})).min(1).max(6),
@@ -250,6 +271,8 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS trigger_depth integer NOT NULL DEFAULT 0;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS actor_owner text;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS workflow_revision integer;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS workflow_llm_digest text;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_context jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_evidence jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_tool_calls integer NOT NULL DEFAULT 0;
@@ -343,15 +366,24 @@ type RuleScanPlan = RuleScanMutations & {
   requirements: Requirement[];
   requiresWriteScope: boolean;
   access: Access;
+  publication?: RuleWorkflowPublication;
 };
 export class Automation {
+  private readonly ruleWorkflowResolution = ruleWorkflowResolution();
   private readonly objectRuleIdleChecks = new Map<string, RuleIdleCheck>();
   private readonly processRuleIdleChecks = new Map<string, RuleIdleCheck>();
   constructor(
     private readonly db: Database,
     private readonly metadata: Metadata,
     private readonly actions: Actions,
+    private readonly workflowLlmDriver?: WorkflowLlmDriver,
   ) {}
+  get workflowInputSchema() {
+    return this.workflowLlmDriver && this.ruleWorkflowResolution === 'published-v1' ? configuredWorkflowSchema : workflowSchema;
+  }
+  get workflowHistoryEnabled() {
+    return this.ruleWorkflowResolution === 'published-v1';
+  }
   private authorize(access: Access, model: PublishedOntology, steps: z.infer<typeof step>[]) {
     for (const item of steps) {
       model.action(item.action);
@@ -367,7 +399,7 @@ export class Automation {
   }
   async workflow(access: Access, model: PublishedOntology, raw: unknown, transaction?: Sql) {
     requireScope(access.principal, 'ontology:write');
-    const input = workflowSchema.parse(raw);
+    const input = this.workflowInputSchema.parse(raw);
     revisionMatches(input.id, input.revision);
     await access.refresh(transaction);
     access.require(model.document.id, 'view_definition', model.document.id);
@@ -378,6 +410,8 @@ export class Automation {
     const id = input.id ?? randomUUID();
     const save = async (client: Sql) => {
       await this.active(model, client);
+      if (input.proposal?.llm)
+        await admitWorkflowLlm(this.db, model, access.principal.owner, input.proposal.llm, this.workflowLlmDriver, client);
       const revision = await saveWorkflowRevision(this.db, client, {
         id, owner: access.principal.owner, ontology: model.document.id,
         name: input.name, body: input, revision: input.revision, savedBy: access.actorOwner,
@@ -387,14 +421,39 @@ export class Automation {
     };
     return transaction ? save(transaction) : this.db.transaction(save);
   }
-  private async ruleDefinition(rule: z.output<typeof ruleSchema>, owner: string, ontology: string, client: Sql, lock = false) {
+  private async ruleDefinition(rule: z.output<typeof ruleSchema>, graph: Objects, lock = false): Promise<{
+    definition: z.output<typeof workflowSchema>; revision: number | null; publication?: RuleWorkflowPublication;
+  }> {
     // A notification runs no steps; its scan queues the message instead of a workflow run.
     if ('notify' in rule) return { definition: { name: rule.name, description: '', revision: 0, steps: [] } as z.output<typeof workflowSchema>, revision: null };
     if ('effect' in rule) {
       const definition = workflowSchema.parse({ name:rule.name, steps:[{ name:'Action', action:rule.effect.action, input:rule.effect.input }] });
       return { definition, revision:null };
     }
-    const record = await readWorkflowRecord(this.db, { id:rule.workflow, owner, ontology }, client, null, lock);
+    const { access, model, owner, client } = graph;
+    const identity = { id: rule.workflow, owner, ontology: model.document.id };
+    if (this.ruleWorkflowResolution === 'published-v1') {
+      const row = await readRuleWorkflowPublication(this.db, identity, client, lock);
+      if (!row) throw new NotFound('Rule workflow is unavailable');
+      const { published_revision, published_body, published_release, published_target } = row;
+      if (!published_revision || published_body == null || !published_release || !published_target)
+        throw new RulePublicationRequired();
+      const publication = { id: row.id, published_revision, published_body, published_release, published_target,
+        publication_generation: row.publication_generation };
+      const targets = 'query' in rule ? model.concreteTypes(rule.query.type) : [processTarget(graph, rule.process).objectType];
+      if (targets.some(type => type !== published_target))
+        throw new Conflict('Rule trigger object type must match the published workflow target type');
+      const definition = await this.checkPublishedWorkflow(access, model, publication, client);
+      if (definition.proposal?.llm) {
+        const revision = await readWorkflowRevision(this.db, identity, published_revision, client);
+        if (!revision || revision.body_digest !== digest(revision.body) || revision.body_digest !== digest(published_body))
+          throw new Conflict('Configured Workflow publication does not match its immutable revision');
+        if (rule.enabled)
+          await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, published_target);
+      }
+      return { definition, revision: published_revision, publication };
+    }
+    const record = await readWorkflowRecord(this.db, identity, client, null, lock);
     if (!record) throw new NotFound('Rule workflow is unavailable');
     return { definition:workflowSchema.parse(record.body), revision:Number(record.revision) };
   }
@@ -451,10 +510,15 @@ export class Automation {
         [id, access.principal.owner, input.revision, model.document.id], client)).rowCount)
         throw new Conflict('Rule changed or is unavailable');
       await this.active(model, client);
-      const { definition } = await this.ruleDefinition(input, access.principal.owner, model.document.id, client);
-      this.authorize(access, model, definition.steps);
-      if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
       const graph = new Objects(this.db, model, access, client);
+      try {
+        const { definition } = await this.ruleDefinition(input, graph, this.ruleWorkflowResolution === 'published-v1');
+        this.authorize(access, model, definition.steps);
+        if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
+      } catch (error) {
+        // Operators can still disable an owned binding after its publication is withdrawn.
+        if (input.enabled || !(error instanceof RulePublicationRequired)) throw error;
+      }
       const target = 'process' in input ? processTarget(graph, input.process) : undefined;
       if ('effect' in input && target) {
         const action = model.action(input.effect.action);
@@ -562,6 +626,7 @@ export class Automation {
         const visibleRun = trigger && await this.visibleProcessRun(graph, objectRefSchema.parse(row.object_ref), trigger);
         items.push({id:String(row.id),revision:Number(row.revision),name:String(row.name),process:rule.process,
           enabled:Boolean(row.enabled),error:row.error,lastScan:row.last_scan,
+          ...(row.error === missingRulePublication ? { status: 'blocked' } : {}),
           effect:'effect' in rule ? {action:rule.effect.action} : 'notify' in rule ? {notify:true} : {workflow:rule.workflow},
           latestRun:visibleRun ? {id:String(row.run_id),state:String(row.state),updatedAt:row.updated_at} : null});
       }
@@ -630,6 +695,7 @@ export class Automation {
           name: row.body.name,
           object,
           state: row.state,
+          ...(row.workflow_revision != null ? { workflowRevision: row.workflow_revision } : {}),
           step: row.step,
           stepCount: row.body.steps.length + Number(Boolean(row.body.proposal)),
           ...(object && row.proposal_task && access.principal.scopes.includes('tasks:read') ? {
@@ -648,12 +714,14 @@ export class Automation {
           name: row.name,
           id: row.id,
           revision: row.revision,
+          ...(kind==='workflows' && row.body.kind === undefined ? { publicationGeneration: String(row.publication_generation) } : {}),
           ...(kind==='workflows'&&row.published_revision?{publication:{
             revision:Number(row.published_revision),targetType:row.published_target,
           }}:{}),
           enabled: row.enabled,
           lastScan: row.last_scan,
           error: row.error,
+          ...(kind === 'object_rules' && row.error === missingRulePublication ? { status: 'blocked' } : {}),
         });
     }
     await access.refresh();
@@ -674,7 +742,8 @@ export class Automation {
       if ('effect' in configuration && configuration.effect.related)
         throw new Conflict('Preview a related rule with a committed synthetic ProcessLog in an isolated database');
       if ('effect' in configuration) await this.checkDirectEffect(model,configuration,rule.effect_release,client);
-      const { definition, revision:workflowRevision } = await this.ruleDefinition(configuration, owner, model.document.id, client, true);
+      const live=new Objects(this.db,model,access,client);
+      const { definition, revision:workflowRevision } = await this.ruleDefinition(configuration, live, true);
       await lockEdits(this.db,model,owner,client);
       await access.refresh(client);
       this.authorize(access,model,definition.steps);
@@ -682,7 +751,6 @@ export class Automation {
         ...(savedIdentity.memberAccess || access.principal.memberAccess ? { memberAccess: true as const } : {})};
       const evaluatedAt=Date.now()+input.elapsedSeconds*1000, signal=AbortSignal.timeout(15_000);
       const scenarios=new Scenarios(this.db), reports=[];
-      const live=new Objects(this.db,model,access,client);
       const match=async(graph:Objects,query:z.output<typeof ruleQuerySchema>)=>{
         const page=await graph.query({...query,limit:100});
         if(page.cursor||page.items.length>100)throw new Conflict('Narrow conditions to at most 100 matching objects before previewing');
@@ -781,33 +849,32 @@ export class Automation {
     model.object(input.targetType);
     return this.db.transaction(async client => {
       await this.active(model, client);
-      await access.refresh(client);
       const key = { id: input.id, ontology };
       const draft = await lockWorkflowHead(this.db, client, key);
+      await access.refresh(client);
       if (!draft || draft.revision !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
       const identity = { ...key, owner: draft.owner };
       await retainWorkflowHead(this.db, client, identity, draft);
       const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
       if (!snapshot) throw new Conflict('Workflow draft changed or is unavailable');
-      const definition = workflowSchema.parse(snapshot.body);
-      this.authorize(access,model,definition.steps);
-      for (const step of definition.steps) {
-        const parameters=model.action(step.action).objectParameters;
-        for (const [key,binding] of Object.entries(step.input)) {
-          const required=parameters[key];
-          if ('object' in binding && required && !model.concreteTypes(required).includes(input.targetType))
-            throw new Conflict('The workflow target cannot bind to '+step.name+'/'+key);
-        }
-      }
-      if (definition.proposal) authorizeCognitive(access,model,definition.proposal);
-      const publication = await this.db.query(
+      if (snapshot.body_digest !== digest(snapshot.body))
+        throw new Conflict('Workflow publication does not match its immutable revision');
+      const definition = this.workflowInputSchema.parse(snapshot.body);
+      await this.admitWorkflowPublication(access, model, client, draft.owner, input.targetType, definition);
+      const {rows:[publication]} = await this.db.query<{ publication_generation: string }>(
         `UPDATE ${this.db.schema}.workflows w
          SET published_body=r.body,published_revision=r.revision,published_release=$4,published_target=$5
          FROM ${this.db.schema}.workflow_revisions r
          WHERE w.id=$1 AND w.ontology=$2 AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
-           AND r.revision=$3 AND r.revision=w.revision AND r.body=w.body`,
+           AND r.revision=$3 AND r.revision=w.revision AND r.body=w.body
+         RETURNING w.publication_generation::text`,
         [input.id,ontology,input.revision,model.release,input.targetType],client);
-      if (!publication.rowCount) throw new Conflict('Workflow draft changed or is unavailable');
+      if (!publication) throw new Conflict('Workflow draft changed or is unavailable');
+      await recordWorkflowPublication(this.db, client, identity, {
+        kind: 'publish', actor: access.actorOwner, generation: publication.publication_generation,
+        previousRevision: draft.published_revision, revision: input.revision, release: model.release,
+        targetType: input.targetType, bodyDigest: snapshot.body_digest,
+      });
       return {id:input.id,revision:input.revision,release:model.release,targetType:input.targetType};
     });
   }
@@ -817,38 +884,113 @@ export class Automation {
     access.require(ontology, 'manage_definition', ontology);
     return this.db.transaction(async client => {
       await this.active(model,client);
-      await access.refresh(client);
       const key = { id: input.id, ontology };
       const head = await lockWorkflowHead(this.db, client, key);
+      await access.refresh(client);
       if (!head || head.published_revision !== input.revision)
         throw new Conflict('Published workflow changed or is unavailable');
-      await retainWorkflowHead(this.db, client, { ...key, owner: head.owner }, head);
-      const result=await this.db.query(`UPDATE ${this.db.schema}.workflows SET published_body=NULL,published_revision=NULL,
-          published_release=NULL,published_target=NULL WHERE id=$1 AND ontology=$2 AND published_revision=$3`,
+      const identity = { ...key, owner: head.owner };
+      await retainWorkflowHead(this.db, client, identity, head);
+      const {rows:[withdrawal]}=await this.db.query<{ publication_generation: string }>(`UPDATE ${this.db.schema}.workflows
+          SET published_body=NULL,published_revision=NULL,published_release=NULL,published_target=NULL
+          WHERE id=$1 AND ontology=$2 AND published_revision=$3 RETURNING publication_generation::text`,
         [input.id,ontology,input.revision],client);
-      if (!result.rowCount) throw new Conflict('Published workflow changed or is unavailable');
+      if (!withdrawal) throw new Conflict('Published workflow changed or is unavailable');
+      await recordWorkflowPublication(this.db, client, identity, {
+        kind: 'withdraw', actor: access.actorOwner, generation: withdrawal.publication_generation,
+        previousRevision: input.revision, release: model.release,
+      });
       return {id:input.id,withdrawn:true};
     });
   }
 
+  async rollbackWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
+    const input = rollbackWorkflowSchema.parse(raw), ontology = model.document.id;
+    requireScope(access.principal, 'ontology:write');
+    access.require(ontology, 'manage_definition', ontology);
+    const identity = { id: input.id, owner: access.principal.owner, ontology };
+    const requestDigest = digest(input);
+    return this.db.transaction(async client => {
+      await this.active(model, client);
+      const head = await lockWorkflowHead(this.db, client, identity, identity.owner);
+      await access.refresh(client);
+      access.requireWriteScope(identity.owner);
+      if (!head) throw new NotFound('Workflow is unavailable');
+      const recorded = await readWorkflowRollback(this.db, client, identity, input.requestId);
+      if (recorded) {
+        if (recorded.actor !== access.actorOwner || recorded.request_digest !== requestDigest)
+          throw new Conflict('Workflow rollback request ID already belongs to a different request');
+        return rollbackReceipt(input.id, recorded);
+      }
+      if (head.publication_generation !== input.expectedGeneration)
+        throw new Conflict('Workflow publication generation changed');
+      if (head.published_revision === input.revision)
+        throw new Conflict('Workflow revision is already published');
+      const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
+      if (!snapshot || snapshot.body_digest !== digest(snapshot.body))
+        throw new Conflict('Workflow revision is unavailable or does not match immutable history');
+      const source = await readWorkflowPublicationSource(this.db, client, identity, input.revision, input.targetType, snapshot.body_digest);
+      if (!source)
+        throw new Conflict('Workflow revision has no recorded publication for this target');
+      const definition = this.workflowInputSchema.parse(snapshot.body);
+      access.readMetadata(model, input.targetType);
+      await this.checkWorkflowRelease(model, source.release, input.targetType, definition, client);
+      await this.admitWorkflowPublication(access, model, client, identity.owner, input.targetType, definition);
+      await access.refresh(client);
+      access.requireWriteScope(identity.owner);
+      const {rows:[publication]} = await this.db.query<{ publication_generation: string }>(
+        `UPDATE ${this.db.schema}.workflows SET published_body=$4,published_revision=$5,published_release=$6,published_target=$7
+         WHERE id=$1 AND owner=$2 AND ontology=$3 RETURNING publication_generation::text`,
+        [identity.id, identity.owner, ontology, snapshot.body, snapshot.revision, model.release, input.targetType], client);
+      if (!publication) throw new Conflict('Workflow publication changed or is unavailable');
+      await recordWorkflowPublication(this.db, client, identity, {
+        kind: 'rollback', actor: access.actorOwner, generation: publication.publication_generation,
+        previousRevision: head.published_revision, revision: input.revision, release: model.release,
+        targetType: input.targetType, bodyDigest: snapshot.body_digest, sourceGeneration: source.generation,
+        requestId: input.requestId, requestDigest,
+      });
+      return rollbackReceipt(input.id, (await readWorkflowRollback(this.db, client, identity, input.requestId))!);
+    });
+  }
+
+  private async admitWorkflowPublication(access: Access, model: PublishedOntology, client: Sql, owner: string,
+    targetType: string, definition: z.output<typeof workflowSchema>) {
+    if (definition.proposal?.llm)
+      await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, targetType);
+    this.authorize(access, model, definition.steps);
+    for (const step of definition.steps) {
+      const parameters = model.action(step.action).objectParameters;
+      for (const [key, binding] of Object.entries(step.input)) {
+        const required = parameters[key];
+        if ('object' in binding && required && !model.concreteTypes(required).includes(targetType))
+          throw new Conflict('The workflow target cannot bind to '+step.name+'/'+key);
+      }
+    }
+    if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
+  }
+
   private async checkPublishedWorkflow(access: Access, model: PublishedOntology, row: PublishedWorkflowRow, client?: Sql) {
-    const definition=workflowSchema.parse(row.published_body);
+    const definition=this.workflowInputSchema.parse(row.published_body);
     const ontology=model.document.id;
     access.require(ontology,'view_definition',ontology);
     access.readMetadata(model,row.published_target);
     this.authorize(access,model,definition.steps);
     if (definition.proposal) authorizeCognitive(access,model,definition.proposal);
-    if (row.published_release !== model.release) {
-      const prior=await this.metadata.findAncestor(model,row.published_release,client,'release');
-      if (!prior) throw new Conflict('Published workflow requires review for this Ontology release');
-      const proposal=definition.proposal;
-      checkWorkflowDependencies(prior,model,{
-        objectTypes:[row.published_target],
-        actions:[...definition.steps.map(step=>step.action),...(proposal?[...proposal.actions,proposal.mergeAction]:[])],
-        functions:proposal?[...proposal.functions,proposal.validation.function]:[],
-      },new Set());
-    }
+    await this.checkWorkflowRelease(model, row.published_release, row.published_target, definition, client);
     return definition;
+  }
+
+  private async checkWorkflowRelease(model: PublishedOntology, release: string, targetType: string,
+    definition: z.output<typeof workflowSchema>, client?: Sql) {
+    if (release === model.release) return;
+    const prior = await this.metadata.findAncestor(model, release, client, 'release');
+    if (!prior) throw new Conflict('Published workflow requires review for this Ontology release');
+    const proposal = definition.proposal;
+    checkWorkflowDependencies(prior, model, {
+      objectTypes: [targetType],
+      actions: [...definition.steps.map(step => step.action), ...(proposal ? [...proposal.actions, proposal.mergeAction] : [])],
+      functions: proposal ? [...proposal.functions, proposal.validation.function] : [],
+    }, new Set());
   }
 
   async listPublishedWorkflows(access: Access, model: PublishedOntology) {
@@ -891,7 +1033,8 @@ export class Automation {
           [input.workflow,model.document.id,publishedRevision],client);
         if (!published) throw new NotFound('Published workflow revision is unavailable');
         if (published.published_target !== input.object.type) throw new Conflict('Select an object of the published workflow target type');
-        await this.checkPublishedWorkflow(access,model,published,client);
+        const definition = await this.checkPublishedWorkflow(access,model,published,client);
+        if (definition.proposal?.llm) throw new Conflict('Configured Workflows require a published Rule trigger');
         workflow={body:published.published_body,revision:published.published_revision};
       } else {
         workflow=await readWorkflowRecord(this.db,{
@@ -1017,6 +1160,14 @@ export class Automation {
       const casParams = cas.process
         ? [cas.lastScanUs, cas.processCommit, cas.processCursor, cas.matchRelease]
         : [cas.lastScanUs, cas.matchCommit, cas.matchReconciledAtUs, cas.matchRelease];
+      if (error instanceof RulePublicationRequired) {
+        const res = await this.db.query(
+          `UPDATE ${this.db.schema}.object_rules SET last_scan=now(),error=$2
+           WHERE id=$1 AND revision=$3 AND enabled AND $4::boolean ${casWhere}`,
+          [ruleId, missingRulePublication, cas.revision, true, ...casParams], tx,
+        );
+        return (res.rowCount ?? 0) > 0;
+      }
       if (permanent) {
         const res = await this.db.query(
           `UPDATE ${this.db.schema}.object_rules
@@ -1174,11 +1325,11 @@ export class Automation {
           if ('effect' in input) {
             await this.checkDirectEffect(model, input, rule.effect_release ? String(rule.effect_release) : null, client);
           }
-          const { definition: body } = await this.ruleDefinition(input, principal.owner, model.document.id, client);
+          const graph = new Objects(this.db, model, access, client);
+          const { definition: body, publication } = await this.ruleDefinition(input, graph);
           this.authorize(access, model, body.steps);
           const requiresWriteScope = body.steps.length > 0 || Boolean(body.proposal);
           if (requiresWriteScope) access.requireWriteScope(owner);
-          const graph = new Objects(this.db, model, access, client);
           const mutations = 'process' in input
             ? await this.planProcessScan(
                 graph, rule,
@@ -1194,6 +1345,7 @@ export class Automation {
             requirements: access.dataRequirements(),
             requiresWriteScope,
             access,
+            publication,
           };
         });
       } catch (error) {
@@ -1319,6 +1471,22 @@ export class Automation {
             throw error;
           }
 
+          if (plan.publication) {
+            // Do not advance a cursor or queue a run if publication changed while the scan was planning.
+            const publication = plan.publication;
+            const current = await readRuleWorkflowPublication(this.db, {
+              id: publication.id, owner, ontology: live.document.id,
+            }, tx, true);
+            if (!current || current.publication_generation !== publication.publication_generation
+                || current.published_revision !== publication.published_revision
+                || current.published_release !== publication.published_release
+                || current.published_target !== publication.published_target
+                || (plan.runsToInsert.some(run => run.body.proposal?.llm)
+                  && digest(current.published_body) !== digest(publication.published_body))) {
+              return { status: 'retry_next' as const };
+            }
+          }
+
           if (plan.matchesToUpsert.length) {
             await this.db.query(
               `INSERT INTO ${this.db.schema}.rule_matches(rule_id,type,id,matched,revision,generation,observed_digest)
@@ -1387,12 +1555,15 @@ export class Automation {
           }
 
           if (plan.runsToInsert.length) {
+            const publication = plan.publication;
+            const configured = publication && plan.runsToInsert.some(run => run.body.proposal?.llm);
+            const pin = configured ? pinWorkflowLlm(publication.id, publication.published_revision, plan.release, publication.published_body) : null;
             const inserted = await this.db.query(
               `INSERT INTO ${this.db.schema}.workflow_runs(
-                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth
+                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest
                )
                SELECT u.id,u.owner,u.actor_owner,u.ontology,u.release,u.request_id,u.digest,u.workflow_id,
-                      u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth
+                      u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth,$15,$16
                FROM unnest(
                  $1::uuid[],$2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::uuid[],
                  $9::jsonb[],$10::jsonb[],$11::jsonb[],$12::timestamptz[],$13::jsonb[],$14::integer[]
@@ -1408,12 +1579,14 @@ export class Automation {
                 plan.runsToInsert.map(r => r.requestId),
                 plan.runsToInsert.map(r => r.fingerprint),
                 plan.runsToInsert.map(r => r.workflowId),
-                plan.runsToInsert.map(r => JSON.stringify(r.body)),
+                plan.runsToInsert.map(r => JSON.stringify(configured ? publication.published_body : r.body)),
                 plan.runsToInsert.map(r => JSON.stringify(r.objectRef)),
                 plan.runsToInsert.map(r => r.scopes),
                 plan.runsToInsert.map(r => r.availableAt),
                 plan.runsToInsert.map(r => (r.processTrigger ? JSON.stringify(r.processTrigger) : null)),
                 plan.runsToInsert.map(r => r.triggerDepth),
+                publication?.published_revision ?? null,
+                pin,
               ],
               tx,
             );
@@ -1915,6 +2088,7 @@ export class Automation {
     const availableAt = row.available_at instanceof Date ? row.available_at : undefined;
     console.info(JSON.stringify({
       event: 'workflow_claim', ...correlation, runCreatedAt: new Date(row.created_at).toISOString(),
+      ...(row.workflow_revision != null ? { workflowId: row.workflow_id, workflowRevision: row.workflow_revision } : {}),
       runAvailableAt: availableAt?.toISOString(), claimedAt: claimedAt.toISOString(),
       queuedMs: availableAt ? claimedAt.getTime() - availableAt.getTime() : undefined,
     }));
@@ -1955,9 +2129,16 @@ export class Automation {
       const model = await this.metadata.get(row.release),
         access = await Access.load(this.db, decodePrincipal(String(row.owner), row.scopes, actorOwner));
       requireScope(access.principal, 'ontology:write');
-      const { steps, proposal } = workflowSchema.parse(row.body);
+      const { steps, proposal } = this.workflowInputSchema.parse(row.body);
+      const configured = await resolveQueuedWorkflowLlm(this.db, row as Parameters<typeof resolveQueuedWorkflowLlm>[1]);
       const trigger = row.process_trigger ? processTriggerSchema.parse(row.process_trigger) : undefined;
       const triggeringObject = objectRefSchema.parse(row.object_ref);
+      if (configured) await this.db.transaction(async client => {
+        await guard(client);
+        await this.active(model, client);
+        await admitWorkflowLlm(this.db, model, access.principal.owner, configured.configuration,
+          this.workflowLlmDriver, client, triggeringObject.type);
+      });
       for (let position = Number(row.step); position < steps.length; position++) {
         const item = steps[position]!,
           requestId = 'workflow:' + row.id + ':' + position;
@@ -2155,7 +2336,7 @@ export class Automation {
         });
       }
       if (proposal) {
-        await this.runProposal(row, token, model, access, proposal, triggeringObject, trigger, guard);
+        await this.runProposal(row, token, model, access, configured?.step ?? proposal, triggeringObject, trigger, guard);
         return;
       }
       await this.db.transaction(async (client) => {
@@ -2181,7 +2362,7 @@ export class Automation {
         attempts, maxAttempts, transient, willRetry,
         errorName: diag.name, errorCode: diag.code, message: diag.message,
       }));
-      const storedError = error instanceof ProcessTriggerInactive || error instanceof MissingFrozenSecurityContext
+      const storedError = error instanceof ProcessTriggerInactive || error instanceof MissingFrozenSecurityContext || error instanceof ConfiguredWorkflowRejected
         ? error.message : `${failureMessage} [${diag.summary}]`;
       await this.db.transaction(async client => {
         if (willRetry) {
@@ -2230,14 +2411,17 @@ export class Automation {
       if (!status) {
         if (trigger) await this.verifyProcessTrigger(graph, object, trigger, row.body.steps.length === 0);
         const taskId = randomUUID(), requestId = 'workflow-proposal:' + row.id;
-        const { reviewers, timeoutSeconds, mergeAction: _mergeAction, mergeObjectParameter: _mergeObjectParameter, ...manifest } = proposal;
+        const { reviewers, timeoutSeconds } = proposal;
+        if (proposal.llm)
+          await admitWorkflowLlm(this.db, model, owner, proposal.llm, this.workflowLlmDriver, client, object.type);
         const scenario = await new Scenarios(this.db).create(access, model, {
           requestId, name: proposal.name, ttlSeconds: timeoutSeconds,
         }, undefined, { client, runId: row.id, reviewers });
         workflowMerge(model, proposal, object, scenario.id, scenario.revision);
         const input = await graph.read(object);
         const context = cognitiveContextSchema.parse({
-          ...manifest, runId: row.id, scenarioId: scenario.id, object, revision: input.revision,
+          ...cognitiveManifest(proposal), runId: row.id, scenarioId: scenario.id, object, revision: input.revision,
+          ...(row.workflow_llm_digest ? { workflowLlmDigest: row.workflow_llm_digest } : {}),
         });
         const taskInput = { requestId, message: proposal.goal, ...(access.principal.memberAccess ? { memberAccess: true } : {}) };
         await this.db.query(
@@ -2300,7 +2484,7 @@ export class Automation {
       if (!row) throw new NotFound('Failed workflow is unavailable');
       if (row.release !== model.release)
         throw new Conflict('Workflow retry requires its original active publication');
-      this.authorize(access, model, workflowSchema.parse(row.body).steps.slice(Number(row.step)));
+      this.authorize(access, model, this.workflowInputSchema.parse(row.body).steps.slice(Number(row.step)));
       await access.refresh(client);
       await this.db.query(
         `UPDATE ${this.db.schema}.workflow_runs SET state='pending',attempts=0,available_at=now(),error=NULL,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
