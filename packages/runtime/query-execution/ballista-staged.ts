@@ -64,6 +64,7 @@ export class BallistaStagedAdapter {
       context.access.actorOwner !== context.access.principal.owner) {
       throw new InvalidInput('The accepted job is outside the reviewed staged query');
     }
+    if (job.state !== 'accepted') throw new Conflict('Query job is terminal or awaits settlement of an active attempt');
     const verification = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     const snapshot = await verifyInputSnapshot(this.catalog, job.scope, requestId, job.input.manifest, verification, this.parquet);
     const { rows: [storage] } = await this.db.query<{ id: string }>(
@@ -125,9 +126,9 @@ export class BallistaStagedAdapter {
   /** Scoped result handoff rechecks current read authority and the original publication fence. */
   async observe(context: Context, jobId: string): Promise<Observation> {
     const { status, dispatch } = await this.#observe(await this.getDispatch(context, jobId));
-    if (status !== 'successful') return { status };
     const current = await this.getDispatch(context, jobId);
     if (current.fence.id !== dispatch.fence.id) throw new Conflict('Staged query attempt no longer holds the job');
+    if (status !== 'successful') return { status };
     if (current.resultId) {
       await this.store.getResult(context, jobId, current.resultId);
       return { status, resultId: current.resultId };
