@@ -15,7 +15,9 @@ import {
   entityHistorySchema,
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
-import { Automation, processBindingsSchema, workflowSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
+import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
+import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema } from './workflow-history.js';
+import type { WorkflowLlmDriver } from './workflow-llm.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
@@ -201,6 +203,7 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
 export interface OntologyServicesOptions {
   dataConnections?: DataConnectionOptions;
   computeRegistry?: ComputeRegistry;
+  workflowLlmDriver?: WorkflowLlmDriver;
 }
 
 export type OntologyService = {
@@ -208,6 +211,7 @@ export type OntologyService = {
   mcpInputSchema: McpServiceInputSchema;
   description: string;
   write: boolean;
+  httpOnly?: true;
   invoke: (principal: Principal, input: unknown, organizationId?: string) => Promise<unknown>;
   invokeForMcpOperator?: (principal: Principal, input: unknown, organizationId?: string) => Promise<unknown>;
 };
@@ -473,7 +477,7 @@ export function ontologyServices(
   };
   const evaluations = new ScenarioEvaluations(db, actions, functions);
   const applications = new Applications(db),
-    automation = new Automation(db, metadata, actions),
+    automation = new Automation(db, metadata, actions, serviceOptions?.workflowLlmDriver),
     machinery = new MachineryReviews(db, metadata, evaluations),
     notifications = new ProcessNotifications(db, metadata),
     semantic = new SemanticSearch(db, functions),
@@ -542,7 +546,7 @@ export function ontologyServices(
     schema: S,
     write: boolean,
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
-    options?: { mcpOperatorRead: true },
+    options?: { mcpOperatorRead?: true; httpOnly?: true },
   ) => {
     const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
@@ -617,6 +621,7 @@ export function ontologyServices(
       mcpInputSchema: extendMcpServiceSchema(schema),
       description,
       write,
+      ...(options?.httpOnly && { httpOnly: true }),
       invoke: (principal, raw, organizationId) => invoke(principal, raw, false, organizationId),
       ...(!write && options?.mcpOperatorRead && ontologyId === 'Eigos' && {
         invokeForMcpOperator: (principal, raw, organizationId) => invoke(principal, raw, true, organizationId),
@@ -648,8 +653,22 @@ export function ontologyServices(
     emptyObjectSchema,false,async a=>automation.listPublishedWorkflows(a,await active()));
   register('publish_workflow','Publish an exact Workflow draft revision for authorized users.',
     publishWorkflowSchema,true,async(a,input)=>automation.publishWorkflow(a,await active(),input));
+  register('rollback_workflow','Restore a previously published Workflow revision in this scope without editing the draft.',
+    rollbackWorkflowSchema,true,async(a,input)=>automation.rollbackWorkflow(a,await active(),input));
   register('withdraw_workflow','Withdraw an exact published Workflow revision.',
     withdrawWorkflowSchema,true,async(a,input)=>automation.withdrawWorkflow(a,await active(),input));
+  if (automation.workflowHistoryEnabled) {
+    const history = new WorkflowHistory(db, metadata, ontologyId);
+    const httpOnly = { httpOnly: true } as const;
+    register('list_workflow_revisions', 'List recorded revision metadata and the current draft and publication pointers.',
+      workflowHistoryPageSchema, false, (a, input) => history.listRevisions(a, input), httpOnly);
+    register('get_workflow_revision', 'Read an exact recorded Workflow snapshot.',
+      workflowRevisionSchema, false, (a, input) => history.getRevision(a, input), httpOnly);
+    register('diff_workflow_revisions', 'Compare two recorded Workflow snapshots within bounded limits.',
+      workflowRevisionDiffSchema, false, (a, input) => history.diffRevisions(a, input), httpOnly);
+    register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
+      workflowHistoryPageSchema, false, (a, input) => history.listPublications(a, input), httpOnly);
+  }
   register('run_published_workflow','Execute an exact published Workflow revision against the caller’s authorized object.',
     runPublishedWorkflowSchema,true,async(a,input)=>automation.runPublishedWorkflow(a,await active(),input));
   const view = async (access: Access, scenarioId?: string) => {
@@ -1247,7 +1266,7 @@ export function ontologyServices(
   register(
     'save_workflow',
     'Save an authorized sequence of Actions with an optional reviewed Scenario proposal.',
-    workflowSchema,
+    automation.workflowInputSchema,
     true,
     async (a, input) => automation.workflow(a, await define(a), input),
   );
