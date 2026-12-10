@@ -5,7 +5,9 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, diges
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
 import { PublishedOntology } from '../packages/runtime/metadata.js';
-import { type AcceptQuery, type QueryAttempt, type QueryBudgetRef, type ResultManifest } from '../packages/runtime/query-execution/contracts.js';
+import type {
+  AcceptQuery, QueryAttempt, QueryAttemptControl, QueryAttemptSettlement, QueryBudgetRef, QueryJob, ResultManifest,
+} from '../packages/runtime/query-execution/contracts.js';
 import { initializeQueryExecution, QueryExecutionStore } from '../packages/runtime/query-execution/store.js';
 
 const scope = { installationId: 'installation-1', tenantId: randomUUID() };
@@ -13,6 +15,12 @@ const principal: Principal = { owner: 'user:query-owner', scopes: ['ontology:rea
 const future = (milliseconds = 60_000) => new Date(Date.now() + milliseconds).toISOString();
 const checked = (ref: string) => ({ ref, sha256: digest(ref) });
 const fence = ({ id, generation }: QueryAttempt) => ({ id, generation });
+const target = (job: QueryJob, attempt: QueryAttempt) => ({
+  jobId: job.id, scope: job.scope, dataOwner: principal.owner, fence: fence(attempt),
+});
+const settlement = (outcome: QueryAttemptSettlement['outcome'] = 'cancelled', retry = false): QueryAttemptSettlement => ({
+  settlementId: randomUUID(), outcome, retry, usage: null,
+});
 
 function ontology(id: string) {
   return new PublishedOntology({
@@ -32,7 +40,7 @@ function manifest(): ResultManifest {
   };
 }
 
-test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
+test('internal query execution on PostgreSQL', { timeout: 60_000 }, async t => {
   const connection = process.env.EIGOS_TEST_DATABASE_URL;
   assert.ok(connection, 'Use the repository PostgreSQL test runner');
   const endpoint = new URL(connection);
@@ -47,7 +55,9 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
   const existing = await db.query('SELECT to_regclass($1) AS relation', [schema + '.query_jobs']);
   assert.equal(existing.rows[0]?.relation, null);
   await Promise.all([initializeQueryExecution(db), initializeQueryExecution(db)]);
-  let store = new QueryExecutionStore(db, scope);
+  let control!: QueryAttemptControl;
+  const openStore = () => new QueryExecutionStore(db, scope, authority => { control = authority; });
+  let store = openStore();
   const model = ontology('QueryJobs');
   const contextFor = async (actor: Principal = principal, publication = model) => ({
     access: await Access.load(db, actor, undefined, [publication.document.id]), model: publication,
@@ -86,9 +96,9 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
     const scenario = { id: 'scenario-1', revision: 1 };
     const scenarioInput = input();
     const scenarioContext = await contextFor(principal, model.scoped(scenario.id, undefined));
-    const scoped = await store.accept(scenarioContext, { ...scenarioInput, input: { ...scenarioInput.input, scenario } });
-    assert.deepEqual(scoped.input.scenario, scenario);
-    await assert.rejects(store.getJob(context, scoped.id), Conflict);
+    await assert.rejects(store.accept(scenarioContext, { ...scenarioInput, input: { ...scenarioInput.input, scenario } }), /verified Scenario/);
+    await assert.rejects(store.accept(scenarioContext, scenarioInput), /verified Scenario/);
+    await assert.rejects(store.getJob(scenarioContext, accepted[0]!.id), /verified Scenario/);
   });
 
   await t.test('Agents budget ref is scoped, leased and replayed independently of the Foundry attempt UUID', async () => {
@@ -112,7 +122,7 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
     assert.equal(Date.parse(attempt.leaseExpiresAt), ref.lease_expires_at_unix_ms);
     assert.deepEqual(await store.claimAttempt(context, job.id, 20_000, ref), attempt);
     await assert.rejects(store.claimAttempt(context, job.id, 20_000, { ...ref, lease_id: randomUUID() }), Conflict);
-    await store.failAttempt(context, job.id, fence(attempt), true, null);
+    await control.settle(target(job, attempt), settlement('failed', true));
     await assert.rejects(store.claimAttempt(context, job.id, 20_000, ref), Conflict);
     const nextRef = { ...ref, attempt_id: randomUUID(), lease_id: randomUUID(), reservation_generation: 2 };
     const next = await store.claimAttempt(context, job.id, 20_000, nextRef);
@@ -145,28 +155,40 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
     await assert.rejects(store.publish(context, job.id, fence(attempt), { ...output, checksum: digest('other') }, usage), Conflict);
   });
 
-  await t.test('lease expiry, retry and cancellation fence late workers', async () => {
+  await t.test('lease expiry blocks replacement until trusted settlement and rejects late results', async () => {
     const job = await store.accept(context, input());
     const old = await store.claimAttempt(context, job.id, 1, null);
     await db.query('SELECT pg_sleep(0.02)');
     await assert.rejects(store.publish(context, job.id, fence(old), manifest(), null), Conflict);
+    await assert.rejects(store.claimAttempt(context, job.id, 5000, null), /awaits settlement/);
+    const state = await db.query(`SELECT state FROM ${db.schema}.query_jobs WHERE id=$1`, [job.id]);
+    assert.equal(state.rows[0]?.state, 'reconciling');
+    const pending = await store.getAttempt(context, job.id, old.generation);
+    assert.equal(pending.state, 'running');
+    assert.equal(pending.finishedAt, null);
+    assert.equal(pending.usage, null);
+    await assert.rejects(db.query(`
+      UPDATE ${db.schema}.query_attempts SET state='cancelled',finished_at=clock_timestamp()
+      WHERE id=$1
+    `, [old.id]), { code: '23514' });
+    const proof = settlement('cancelled', true);
+    const [stopped, replay] = await Promise.all([control.settle(target(job, old), proof), control.settle(target(job, old), proof)]);
+    assert.deepEqual(stopped, replay);
+    assert.equal(stopped.state, 'cancelled');
+    assert.equal(stopped.usage, null);
     const next = await store.claimAttempt(context, job.id, 5000, null);
     assert.equal(next.generation, old.generation + 1);
-    assert.equal((await store.getAttempt(context, job.id, old.generation)).state, 'superseded');
+    assert.deepEqual(await control.settle(target(job, old), proof), stopped);
+    await control.requestStop(target(job, old));
+    assert.equal((await store.getJob(context, job.id)).state, 'running');
+    await assert.rejects(control.settle(target(job, old), { ...proof, retry: false }), Conflict);
+    await assert.rejects(control.settle(target(job, old), settlement('failed')), Conflict);
     await assert.rejects(store.publish(context, job.id, fence(old), manifest(), null), Conflict);
-    const failure = await store.failAttempt(context, job.id, fence(next), true, null);
-    assert.equal(failure.state, 'failed');
-    const latest = await store.claimAttempt(context, job.id, 5000, null);
-    const cancelled = await store.cancel(context, job.id);
-    assert.equal(cancelled.state, 'cancelled');
-    assert.ok(cancelled.cancellationRequestedAt);
-    assert.deepEqual(await store.cancel(context, job.id), cancelled);
-    assert.equal((await store.getAttempt(context, job.id, latest.generation)).state, 'cancelled');
-    await assert.rejects(store.publish(context, job.id, fence(latest), manifest(), null), Conflict);
-    assert.equal((await store.getJob(context, job.id)).resultId, null);
   });
 
   await t.test('cancellation versus publication has one winner and deadlines apply after acquiring the lock', async () => {
+    const unstarted = await store.accept(context, input());
+    assert.equal((await store.cancel(context, unstarted.id)).state, 'cancelled');
     const racing = await store.accept(context, input());
     const active = await store.claimAttempt(context, racing.id, 5000, null);
     const publisher = await contextFor();
@@ -175,9 +197,32 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
     ]);
     assert.equal(cancellation.status, 'fulfilled');
     const settled = await store.getJob(context, racing.id);
-    assert.equal(settled.state, publication.status === 'fulfilled' ? 'succeeded' : 'cancelled');
+    assert.equal(settled.state, publication.status === 'fulfilled' ? 'succeeded' : 'cancelling');
     assert.equal(settled.resultId, publication.status === 'fulfilled' ? publication.value : null);
-    assert.equal((await store.getAttempt(context, racing.id, active.generation)).state, settled.state);
+    assert.equal((await store.getAttempt(context, racing.id, active.generation)).state,
+      publication.status === 'fulfilled' ? 'succeeded' : 'running');
+
+    const cancelled = await store.accept(context, input());
+    const stopping = await store.claimAttempt(context, cancelled.id, 5000, null);
+    const cancelling = await store.cancel(context, cancelled.id);
+    assert.equal(cancelling.state, 'cancelling');
+    assert.ok(cancelling.cancellationRequestedAt);
+    assert.deepEqual(await store.cancel(context, cancelled.id), cancelling);
+    assert.equal((await store.getAttempt(context, cancelled.id, stopping.generation)).finishedAt, null);
+    await assert.rejects(store.claimAttempt(context, cancelled.id, 5000, null), Conflict);
+    const usage = { scannedBytes: null, shuffleBytes: null, spillBytes: null, resultRows: null, resultBytes: null,
+      cpuMilliseconds: 0, wallMilliseconds: null };
+    const [verified, late] = await Promise.allSettled([
+      control.settle(target(cancelled, stopping), { ...settlement('cancelled', true), usage }),
+      store.publish(publisher, cancelled.id, fence(stopping), manifest(), null),
+    ]);
+    assert.equal(verified.status, 'fulfilled');
+    assert.equal(late.status, 'rejected');
+    const finalAttempt = await store.getAttempt(context, cancelled.id, stopping.generation);
+    assert.equal(finalAttempt.state, 'cancelled');
+    assert.ok(finalAttempt.finishedAt);
+    assert.deepEqual(finalAttempt.usage, usage);
+    assert.equal((await store.getJob(context, cancelled.id)).state, 'cancelled');
 
     const expiring = await store.accept(context, { ...input(), expiresAt: future(1150) });
     const attempt = await store.claimAttempt(context, expiring.id, 5000, null);
@@ -188,8 +233,11 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
       return { settledPublish };
     });
     await settledPublish;
+    assert.equal((await store.getJob(context, expiring.id)).state, 'reconciling');
+    assert.equal((await store.getAttempt(context, expiring.id, attempt.generation)).state, 'running');
+    await control.settle(target(expiring, attempt), settlement('failed', true));
     assert.equal((await store.getJob(context, expiring.id)).state, 'expired');
-    assert.equal((await store.getAttempt(context, expiring.id, attempt.generation)).state, 'expired');
+    await assert.rejects(store.claimAttempt(context, expiring.id, 5000, null), Conflict);
   });
 
   await t.test('scope, grants, restart readback, and result expiry', async () => {
@@ -211,14 +259,29 @@ test('internal query execution on PostgreSQL', { timeout: 30_000 }, async t => {
     await assert.rejects(store.getResult(await contextFor(principal, ontology('DifferentOntology')), job.id, resultId), NotFound);
     await assert.rejects(new QueryExecutionStore(db, { ...scope, tenantId: randomUUID() }).getJob(context, job.id), NotFound);
     await assert.rejects(new QueryExecutionStore(db, { ...scope, installationId: 'installation-2' }).getJob(context, job.id), NotFound);
+    const revoked = await store.accept(context, input());
+    const outstanding = await store.claimAttempt(context, revoked.id, 5000, null);
+    const stopTarget = target(revoked, outstanding);
     await setGrants(db, principal.owner, []);
     await assert.rejects(store.getResult(await contextFor(), job.id, resultId), PermissionDenied);
+    await assert.rejects(store.cancel(await contextFor(), revoked.id), PermissionDenied);
+    await assert.rejects(control.requestStop({ ...stopTarget, scope: { ...stopTarget.scope, actorId: other.owner } }), NotFound);
+    await assert.rejects(control.settle({ ...stopTarget, dataOwner: other.owner }, settlement()), NotFound);
+    await control.requestStop(stopTarget);
+    await control.requestStop(stopTarget);
     await setGrants(db, principal.owner, businessGrants(model));
 
     await db.close();
     db = new Database(connection, schema);
-    store = new QueryExecutionStore(db, scope);
+    store = openStore();
     context = await contextFor();
+    assert.equal((await store.getJob(context, revoked.id)).state, 'reconciling');
+    assert.equal((await store.getAttempt(context, revoked.id, outstanding.generation)).usage, null);
+    await setGrants(db, principal.owner, []);
+    const stopped = await control.settle(stopTarget, settlement('failed'));
+    assert.equal(stopped.state, 'failed');
+    await assert.rejects(store.getResult(await contextFor(), job.id, resultId), PermissionDenied);
+    await setGrants(db, principal.owner, businessGrants(model));
     assert.equal((await store.accept(context, request)).resultId, resultId);
     assert.equal((await store.getAttempt(context, job.id, attempt.generation)).state, 'succeeded');
     assert.deepEqual(await store.getResult(context, job.id, resultId), output);

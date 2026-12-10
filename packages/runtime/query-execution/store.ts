@@ -5,8 +5,10 @@ import { Access } from '../access.js';
 import type { Database, Sql } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import {
-  acceptQuerySchema, queryAttemptFenceSchema, queryBudgetRefSchema, queryIdentity, queryScopeSchema, queryUsageSchema, queryUuid,
+  acceptQuerySchema, queryAttemptFenceSchema, queryAttemptSettlementSchema, queryAttemptTargetSchema,
+  queryBudgetRefSchema, queryIdentity, queryScopeSchema, queryUsageSchema, queryUuid,
   resultManifestSchema, type AcceptQuery, type QueryAttempt, type QueryAttemptFence, type QueryAttemptState,
+  type QueryAttemptControl, type QueryAttemptSettlement, type QueryAttemptTarget,
   type QueryBudgetRef, type QueryInputSnapshot, type QueryJob, type QueryJobState, type QueryScope, type QueryUsage, type ResultManifest,
 } from './contracts.js';
 
@@ -22,11 +24,12 @@ export async function initializeQueryExecution(db: Database): Promise<void> {
         idempotency_key text NOT NULL, logical_operation_id uuid NOT NULL, fingerprint text NOT NULL,
         acceptance jsonb NOT NULL, accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
         expires_at timestamptz NOT NULL,
-        state text NOT NULL DEFAULT 'accepted' CHECK (state IN ('accepted','running','succeeded','failed','cancelled','expired')),
+        state text NOT NULL DEFAULT 'accepted' CHECK (state IN ('accepted','running','cancelling','reconciling','succeeded','failed','cancelled','expired')),
         generation integer NOT NULL DEFAULT 0 CHECK (generation >= 0),
         cancellation_requested_at timestamptz,
         result_id uuid UNIQUE, result_manifest jsonb, result_expires_at timestamptz,
-        CHECK ((state = 'cancelled') = (cancellation_requested_at IS NOT NULL)),
+        CHECK ((state IN ('cancelling','cancelled')) = (cancellation_requested_at IS NOT NULL)),
+        CHECK (state IN ('accepted','cancelled','expired') OR generation > 0),
         CHECK ((state = 'succeeded') = (result_id IS NOT NULL)),
         CHECK ((result_id IS NULL) = (result_manifest IS NULL)),
         CHECK ((result_id IS NULL) = (result_expires_at IS NULL)),
@@ -37,10 +40,14 @@ export async function initializeQueryExecution(db: Database): Promise<void> {
       CREATE TABLE IF NOT EXISTS ${db.schema}.query_attempts (
         job_id uuid NOT NULL REFERENCES ${db.schema}.query_jobs(id), generation integer NOT NULL CHECK (generation > 0),
         id uuid NOT NULL UNIQUE, version smallint NOT NULL DEFAULT 1 CHECK (version = 1),
-        state text NOT NULL CHECK (state IN ('running','succeeded','failed','cancelled','expired','superseded')),
+        state text NOT NULL CHECK (state IN ('running','succeeded','failed','cancelled')),
         started_at timestamptz NOT NULL DEFAULT clock_timestamp(), lease_expires_at timestamptz NOT NULL,
         finished_at timestamptz, budget_ref jsonb, usage jsonb,
+        settlement_id uuid UNIQUE, settlement_fingerprint text,
         CHECK ((state = 'running') = (finished_at IS NULL)),
+        CHECK (state <> 'running' OR (usage IS NULL AND settlement_id IS NULL)),
+        CHECK ((settlement_id IS NULL) = (settlement_fingerprint IS NULL)),
+        CHECK (state NOT IN ('failed','cancelled') OR settlement_id IS NOT NULL),
         PRIMARY KEY (job_id, generation)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS query_attempts_one_running ON ${db.schema}.query_attempts(job_id) WHERE state='running';
@@ -72,6 +79,8 @@ type AttemptRow = {
   finished_at: Date | null;
   budget_ref: QueryBudgetRef | null;
   usage: QueryUsage | null;
+  settlement_id: string | null;
+  settlement_fingerprint: string | null;
 };
 type QueryContext = { access: Access; model: PublishedOntology };
 type InstallationScope = Pick<QueryScope, 'installationId' | 'tenantId'>;
@@ -86,8 +95,14 @@ const jobFields = 'id, version, fingerprint, acceptance, accepted_at, expires_at
 export class QueryExecutionStore {
   private readonly installation: InstallationScope;
 
-  constructor(private readonly db: Database, installation: InstallationScope) {
+  constructor(private readonly db: Database, installation: InstallationScope,
+    bindAttemptControl?: (control: Readonly<QueryAttemptControl>) => void) {
     this.installation = installationSchema.parse(installation);
+    // Server composition gives these closures only to its executor reconciliation component.
+    bindAttemptControl?.(Object.freeze({
+      requestStop: (target: QueryAttemptTarget) => this.#requestAttemptStop(target),
+      settle: (target: QueryAttemptTarget, evidence: QueryAttemptSettlement) => this.#settleAttempt(target, evidence),
+    }));
   }
 
   private scope(context: QueryContext): QueryScope {
@@ -98,15 +113,18 @@ export class QueryExecutionStore {
     });
   }
 
-  private scopeValues(context: QueryContext, scope: QueryScope): string[] {
-    return [scope.installationId, scope.tenantId, scope.ontologyId, scope.actorId, queryIdentity.parse(context.access.principal.owner)];
+  private scopeValues(scope: QueryScope, dataOwner: string): string[] {
+    return [scope.installationId, scope.tenantId, scope.ontologyId, scope.actorId, queryIdentity.parse(dataOwner)];
   }
 
   private async authorizeSnapshot(context: QueryContext, input: QueryInputSnapshot, client: Sql) {
     const { access, model } = context;
+    if (input.scenario !== null || model.scenario !== undefined) {
+      throw new Conflict('Query execution requires a verified Scenario overlay revision');
+    }
     if (model.evaluation || input.release !== model.release || input.schemaDigest !== model.digest ||
-        input.projection !== model.projection || (input.scenario?.id ?? null) !== (model.scenario ?? null)) {
-      throw new Conflict('Query snapshot does not match the authorized publication and Scenario');
+        input.projection !== model.projection) {
+      throw new Conflict('Query snapshot does not match the authorized publication');
     }
     await access.refresh(client, [model.document.id]);
     const { objectTypes, linkTypes } = input.dependencies;
@@ -148,7 +166,7 @@ export class QueryExecutionStore {
     const scope = this.scope(context);
     const input = acceptQuerySchema.parse(raw);
     const fingerprint = digest(input);
-    const scopeValues = this.scopeValues(context, scope);
+    const scopeValues = this.scopeValues(scope, context.access.principal.owner);
     return this.db.withOwner(context.access.principal.owner, () => this.db.transaction(async client => {
       await this.authorizeSnapshot(context, input.input, client);
       const { rows: [inserted] } = await this.db.query<JobRow>(`
@@ -165,7 +183,7 @@ export class QueryExecutionStore {
         SELECT ${jobFields} FROM ${this.db.schema}.query_jobs
         WHERE (installation,tenant,ontology,actor,data_owner,idempotency_key)=($1,$2,$3,$4,$5,$6) FOR UPDATE
       `, [...scopeValues, input.idempotencyKey], client);
-      if (previous?.fingerprint === fingerprint) return this.job(scope, await this.expireJob(previous, client));
+      if (previous?.fingerprint === fingerprint) return this.job(scope, await this.observeDeadlines(previous, client));
       throw new Conflict(previous ? 'Query idempotency key has different input' : 'Query operation is already accepted or expired');
     }));
   }
@@ -173,38 +191,43 @@ export class QueryExecutionStore {
   /** Every subsequent operation first locks the scoped job row, before looking at its attempts or result. */
   private async withJob<T>(context: QueryContext, jobId: string, action: (job: JobRow, scope: QueryScope, client: Sql) => Promise<T>) {
     const scope = this.scope(context);
-    return this.db.withOwner(context.access.principal.owner, () => this.db.transaction(async client => {
+    return this.#withLockedJob(scope, context.access.principal.owner, jobId, async (job, client) => {
+      await this.authorizeSnapshot(context, job.acceptance.input, client);
+      return action(job, scope, client);
+    });
+  }
+
+  async #withLockedJob<T>(scope: QueryScope, dataOwner: string, jobId: string, action: (job: JobRow, client: Sql) => Promise<T>) {
+    return this.db.withOwner(dataOwner, () => this.db.transaction(async client => {
       const { rows: [job] } = await this.db.query<JobRow>(`
         SELECT ${jobFields} FROM ${this.db.schema}.query_jobs
         WHERE (installation,tenant,ontology,actor,data_owner,id)=($1,$2,$3,$4,$5,$6) FOR UPDATE
-      `, [...this.scopeValues(context, scope), queryUuid.parse(jobId)], client);
-      if (!job) {
-        await context.access.refresh(client, [scope.ontologyId]);
-        throw new NotFound('Query job is unavailable');
-      }
-      await this.authorizeSnapshot(context, job.acceptance.input, client);
-      return action(job, scope, client);
+      `, [...this.scopeValues(scope, dataOwner), queryUuid.parse(jobId)], client);
+      if (!job) throw new NotFound('Query job is unavailable');
+      return action(job, client);
     }));
   }
 
-  private async expireJob(job: JobRow, client: Sql): Promise<JobRow> {
+  private async observeDeadlines(job: JobRow, client: Sql): Promise<JobRow> {
     if (job.state !== 'accepted' && job.state !== 'running') return job;
-    const { rows: [expired] } = await this.db.query<JobRow>(`
-      UPDATE ${this.db.schema}.query_jobs SET state='expired'
-      WHERE id=$1 AND expires_at <= clock_timestamp() RETURNING ${jobFields}
+    const { rows: [updated] } = await this.db.query<JobRow>(`
+      UPDATE ${this.db.schema}.query_jobs j
+      SET state=CASE WHEN j.state='accepted' THEN 'expired' ELSE 'reconciling' END
+      WHERE j.id=$1 AND (j.expires_at <= clock_timestamp() OR (j.state='running' AND EXISTS (
+        SELECT 1 FROM ${this.db.schema}.query_attempts a WHERE a.job_id=j.id AND a.generation=j.generation
+          AND a.state='running' AND a.lease_expires_at <= clock_timestamp()
+      ))) RETURNING ${jobFields}
     `, [job.id], client);
-    if (!expired) return job;
-    if (job.state === 'running') await this.finishAttempt(job, 'expired', null, client);
-    return expired;
+    return updated ?? job;
   }
 
   getJob(context: QueryContext, jobId: string): Promise<QueryJob> {
-    return this.withJob(context, jobId, async (job, scope, client) => this.job(scope, await this.expireJob(job, client)));
+    return this.withJob(context, jobId, async (job, scope, client) => this.job(scope, await this.observeDeadlines(job, client)));
   }
 
   getAttempt(context: QueryContext, jobId: string, generation: number): Promise<QueryAttempt> {
     return this.withJob(context, jobId, async (job, _scope, client) => {
-      await this.expireJob(job, client);
+      await this.observeDeadlines(job, client);
       const { rows: [row] } = await this.db.query<AttemptRow>(`
         SELECT * FROM ${this.db.schema}.query_attempts WHERE job_id=$1 AND generation=$2
       `, [job.id, z.int().min(1).max(2_147_483_647).parse(generation)], client);
@@ -217,9 +240,9 @@ export class QueryExecutionStore {
     budgetRef: QueryBudgetRef | null): Promise<QueryAttempt> {
     const lease = leaseSchema.parse(leaseMilliseconds);
     const budget = queryBudgetRefSchema.nullable().parse(budgetRef);
-    return this.withJob(context, jobId, async (job, scope, client) => {
+    const claimed = await this.withJob(context, jobId, async (locked, scope, client) => {
+      const job = await this.observeDeadlines(locked, client);
       this.checkBudget(job, scope, budget);
-      if (job.state !== 'accepted' && job.state !== 'running') throw new Conflict('Query job is terminal');
       if (job.state === 'running') {
         if (budget) {
           const { rows: [previous] } = await this.db.query<AttemptRow>(`
@@ -232,12 +255,8 @@ export class QueryExecutionStore {
             return this.attempt(job, previous);
           }
         }
-        const { rowCount } = await this.db.query(`
-          UPDATE ${this.db.schema}.query_attempts SET state='superseded', finished_at=clock_timestamp()
-          WHERE job_id=$1 AND generation=$2 AND state='running' AND lease_expires_at <= clock_timestamp()
-        `, [job.id, job.generation], client);
-        if (!rowCount) throw new Conflict('Query job still has an active attempt');
       }
+      if (job.state !== 'accepted') return null;
       const { rows: [attempt] } = await this.db.query<AttemptRow>(`
         INSERT INTO ${this.db.schema}.query_attempts(job_id,generation,id,state,started_at,lease_expires_at,budget_ref)
         SELECT id,generation+1,$2,'running',timer.now,
@@ -251,6 +270,8 @@ export class QueryExecutionStore {
         [job.id, attempt.generation], client);
       return this.attempt(job, attempt);
     });
+    if (!claimed) throw new Conflict('Query job is terminal or awaits settlement of an active attempt');
+    return claimed;
   }
 
   private checkBudget(job: JobRow, scope: QueryScope, ref: QueryBudgetRef | null): void {
@@ -265,44 +286,80 @@ export class QueryExecutionStore {
     }
   }
 
-  private async finishAttempt(job: JobRow, state: Exclude<QueryAttemptState, 'running' | 'superseded'>,
-    usage: QueryUsage | null, client: Sql, fence?: QueryAttemptFence): Promise<AttemptRow> {
-    if (fence && (job.state !== 'running' || job.generation !== fence.generation)) {
+  private async finishSuccessfulAttempt(job: JobRow, usage: QueryUsage | null, client: Sql, fence: QueryAttemptFence): Promise<void> {
+    if (job.state !== 'running' || job.generation !== fence.generation) {
       throw new Conflict('Query attempt no longer holds the job');
     }
-    const { rows: [row] } = await this.db.query<AttemptRow>(`
+    const { rowCount } = await this.db.query(`
       UPDATE ${this.db.schema}.query_attempts
-      SET state=$3, finished_at=clock_timestamp(), usage=$4
-      WHERE job_id=$1 AND generation=$2 AND state='running'
-        AND ($5::uuid IS NULL OR (id=$5 AND lease_expires_at > clock_timestamp()))
-      RETURNING *
-    `, [job.id, job.generation, state, usage && JSON.stringify(usage), fence?.id ?? null], client);
-    if (!row) throw new Conflict('Query attempt no longer holds a valid lease');
-    return row;
+      SET state='succeeded', finished_at=clock_timestamp(), usage=$3
+      WHERE job_id=$1 AND generation=$2 AND state='running' AND id=$4 AND lease_expires_at > clock_timestamp()
+    `, [job.id, job.generation, usage && JSON.stringify(usage), fence.id], client);
+    if (!rowCount) throw new Conflict('Query attempt no longer holds a valid lease');
   }
 
-  async failAttempt(context: QueryContext, jobId: string, rawFence: QueryAttemptFence, retry: boolean, usage: QueryUsage | null): Promise<QueryAttempt> {
-    const fence = queryAttemptFenceSchema.parse(rawFence);
-    const measurements = queryUsageSchema.nullable().parse(usage);
-    const nextState = z.boolean().parse(retry) ? 'accepted' : 'failed';
-    return this.withJob(context, jobId, async (job, _scope, client) => {
-      const attempt = await this.finishAttempt(job, 'failed', measurements, client, fence);
-      await this.db.query(`UPDATE ${this.db.schema}.query_jobs SET state=$2 WHERE id=$1`, [job.id, nextState], client);
-      return this.attempt(job, attempt);
+  async #withSettlementTarget<T>(rawTarget: QueryAttemptTarget, action: (job: JobRow, attempt: AttemptRow, client: Sql) => Promise<T>) {
+    const { scope, dataOwner, jobId, fence } = queryAttemptTargetSchema.parse(rawTarget);
+    if (scope.installationId !== this.installation.installationId || scope.tenantId !== this.installation.tenantId) {
+      throw new NotFound('Query job is unavailable');
+    }
+    return this.#withLockedJob(scope, dataOwner, jobId, async (job, client) => {
+      const { rows: [attempt] } = await this.db.query<AttemptRow>(`
+        SELECT * FROM ${this.db.schema}.query_attempts WHERE job_id=$1 AND generation=$2 AND id=$3
+      `, [job.id, fence.generation, fence.id], client);
+      if (!attempt) throw new NotFound('Query attempt is unavailable');
+      return action(job, attempt, client);
+    });
+  }
+
+  async #requestAttemptStop(target: QueryAttemptTarget): Promise<void> {
+    await this.#withSettlementTarget(target, async (job, attempt, client) => {
+      if (job.state === 'running' && job.generation === attempt.generation && attempt.state === 'running') {
+        await this.db.query(`UPDATE ${this.db.schema}.query_jobs SET state='reconciling' WHERE id=$1`, [job.id], client);
+      }
+    });
+  }
+
+  async #settleAttempt(target: QueryAttemptTarget, rawEvidence: QueryAttemptSettlement): Promise<QueryAttempt> {
+    const evidence = queryAttemptSettlementSchema.parse(rawEvidence);
+    const fingerprint = digest(evidence);
+    return this.#withSettlementTarget(target, async (job, attempt, client) => {
+      if (attempt.state !== 'running') {
+        if (attempt.settlement_id === evidence.settlementId && attempt.settlement_fingerprint === fingerprint) {
+          return this.attempt(job, attempt);
+        }
+        throw new Conflict('Query attempt already has a different terminal outcome');
+      }
+      if (job.generation !== attempt.generation || !['running', 'cancelling', 'reconciling'].includes(job.state)) {
+        throw new Conflict('Query attempt does not match the outstanding generation');
+      }
+      const { rows: [settled] } = await this.db.query<AttemptRow>(`
+        UPDATE ${this.db.schema}.query_attempts
+        SET state=$3, finished_at=clock_timestamp(), usage=$4, settlement_id=$5, settlement_fingerprint=$6
+        WHERE job_id=$1 AND generation=$2 RETURNING *
+      `, [job.id, attempt.generation, evidence.outcome, evidence.usage && JSON.stringify(evidence.usage), evidence.settlementId, fingerprint], client);
+      await this.db.query(`
+        UPDATE ${this.db.schema}.query_jobs SET state=CASE
+          WHEN state='cancelling' THEN 'cancelled'
+          WHEN expires_at <= clock_timestamp() THEN 'expired'
+          WHEN $2::boolean THEN 'accepted'
+          ELSE 'failed'
+        END WHERE id=$1
+      `, [job.id, evidence.retry], client);
+      return this.attempt(job, settled!);
     });
   }
 
   cancel(context: QueryContext, jobId: string): Promise<QueryJob> {
     return this.withJob(context, jobId, async (locked, scope, client) => {
-      const job = await this.expireJob(locked, client);
-      if (job.state !== 'accepted' && job.state !== 'running') return this.job(scope, job);
+      const job = await this.observeDeadlines(locked, client);
+      if (!['accepted', 'running', 'reconciling'].includes(job.state)) return this.job(scope, job);
       const { rows: [cancelled] } = await this.db.query<JobRow>(`
-        UPDATE ${this.db.schema}.query_jobs SET state='cancelled',cancellation_requested_at=clock_timestamp()
+        UPDATE ${this.db.schema}.query_jobs
+        SET state=CASE WHEN state='accepted' THEN 'cancelled' ELSE 'cancelling' END,cancellation_requested_at=clock_timestamp()
         WHERE id=$1 AND expires_at > clock_timestamp() RETURNING ${jobFields}
       `, [job.id], client);
-      if (!cancelled) return this.job(scope, await this.expireJob(job, client));
-      if (job.state === 'running') await this.finishAttempt(job, 'cancelled', null, client);
-      return this.job(scope, cancelled);
+      return this.job(scope, cancelled ?? await this.observeDeadlines(job, client));
     });
   }
 
@@ -329,7 +386,7 @@ export class QueryExecutionStore {
         throw new Conflict('Query result already published with different input');
       }
       const resultId = randomUUID();
-      await this.finishAttempt(job, 'succeeded', measurements, client, fence);
+      await this.finishSuccessfulAttempt(job, measurements, client, fence);
       const { rowCount } = await this.db.query(`
         UPDATE ${this.db.schema}.query_jobs SET state='succeeded',result_id=$2,result_manifest=$3,result_expires_at=$4
         WHERE id=$1 AND expires_at > clock_timestamp() AND $4::timestamptz > clock_timestamp()

@@ -112,7 +112,7 @@ export const acceptQuerySchema = z.strictObject({
 });
 export type AcceptQuery = z.input<typeof acceptQuerySchema>;
 
-export type QueryJobState = 'accepted' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'expired';
+export type QueryJobState = 'accepted' | 'running' | 'cancelling' | 'reconciling' | 'succeeded' | 'failed' | 'cancelled' | 'expired';
 export interface QueryJob {
   version: 1;
   id: string;
@@ -130,9 +130,9 @@ export interface QueryJob {
   resultId: string | null;
 }
 
-export const queryAttemptFenceSchema = z.strictObject({ id: queryUuid, generation: z.int().positive() });
+export const queryAttemptFenceSchema = z.strictObject({ id: queryUuid, generation: z.int().min(1).max(2_147_483_647) });
 export type QueryAttemptFence = z.infer<typeof queryAttemptFenceSchema>;
-export type QueryAttemptState = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'expired' | 'superseded';
+export type QueryAttemptState = 'running' | 'succeeded' | 'failed' | 'cancelled';
 export interface QueryAttempt extends QueryAttemptFence {
   version: 1;
   jobId: string;
@@ -142,4 +142,27 @@ export interface QueryAttempt extends QueryAttemptFence {
   leaseExpiresAt: string;
   finishedAt: string | null;
   usage: QueryUsage | null;
+}
+
+export const queryAttemptTargetSchema = z.strictObject({
+  scope: queryScopeSchema,
+  dataOwner: queryIdentity,
+  jobId: queryUuid,
+  fence: queryAttemptFenceSchema,
+});
+export type QueryAttemptTarget = z.infer<typeof queryAttemptTargetSchema>;
+
+/** Trusted executor evidence captured after the physical attempt reached a terminal outcome. */
+export const queryAttemptSettlementSchema = z.strictObject({
+  settlementId: queryUuid,
+  outcome: z.enum(['succeeded', 'failed', 'cancelled']),
+  retry: z.boolean(),
+  usage: queryUsageSchema.nullable(),
+});
+export type QueryAttemptSettlement = z.infer<typeof queryAttemptSettlementSchema>;
+
+/** Injected only into the server component that can verify executor stops and completions. */
+export interface QueryAttemptControl {
+  requestStop(target: QueryAttemptTarget): Promise<void>;
+  settle(target: QueryAttemptTarget, evidence: QueryAttemptSettlement): Promise<QueryAttempt>;
 }
