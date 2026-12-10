@@ -926,13 +926,16 @@ export class Objects {
     } while (cursor);
     return items;
   }
-  async queryAll(input: Query): Promise<ObjectData[]> {
+  async queryAll(input: Query, maximum?: number): Promise<ObjectData[]> {
     this.requireExclusive('set query');
     const args = querySchema.parse({ ...input, limit: 100, cursor: undefined });
     const items: ObjectData[] = [];
     let cursor: string | undefined;
     do {
       const page = await this.queryObjects({ ...args, cursor }, true);
+      if (maximum !== undefined && items.length + page.items.length > maximum) {
+        throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit: maximum } });
+      }
       items.push(...page.items);
       cursor = page.cursor;
     } while (cursor);

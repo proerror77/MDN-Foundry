@@ -29,6 +29,9 @@ pub const OVERLAYS: usize = 64;
 /// Maximum row IDs reported for a tracked type (matches the reference complete-evaluation limit).
 pub const TRACKED: usize = 10000;
 
+pub const COMPLETE_SET_LIMIT: usize = 10_000;
+pub const AGGREGATE_GROUP_LIMIT: usize = 10_000;
+
 /// Maximum objects one step of a derived relationship may reach from one object.
 pub const DERIVED_REACH: i64 = 10000;
 
@@ -256,6 +259,15 @@ pub struct DerivedSpec {
   pub exclusive_maximum: Option<f64>,
 }
 
+/// The bounds of the corresponding PostgreSQL Object Set evaluation.
+#[derive(Clone, Copy, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum SetBounds {
+  Complete,
+  StoredPage,
+  StoredAggregate,
+}
+
 /// Unknown fields are refused (422, so the client answers from the reference).
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +279,8 @@ pub struct QueryRequest {
   pub type_scopes: HashMap<String, Vec<String>>,
   pub set: SetNode,
   pub output: Output,
+  #[serde(rename = "setBounds")]
+  pub set_bounds: Option<SetBounds>,
   #[serde(default)]
   pub members: Vec<MemberSpec>,
   #[serde(default)]
