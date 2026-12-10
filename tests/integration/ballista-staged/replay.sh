@@ -72,6 +72,8 @@ docker build --tag "$client" "$scratch/build" > "$evidence/client-build.log" 2>&
 docker build --tag "$dependencies" "$scratch/node" > "$evidence/dependencies-build.log" 2>&1
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 \
   cargo build --locked --manifest-path kernel/Cargo.toml --bin eigos-input-snapshot > "$evidence/native-build.log" 2>&1
+# Cargo wrappers may put target/debug in an evictable cache. Keep this fixture's binary until cleanup.
+cp "$PWD/kernel/target/debug/eigos-input-snapshot" "$scratch/eigos-input-snapshot"
 
 docker network create --internal --driver bridge --label "mdn.fixture=$prefix" "$prefix"
 mount=(--mount "type=bind,src=$scratch/inputs,dst=/inputs,readonly")
@@ -111,7 +113,7 @@ done
 
 address=$(docker port "$prefix-pg" 5432/tcp)
 export EIGOS_TEST_DATABASE_URL="postgres://postgres:synthetic-only@$address/postgres"
-export EIGOS_INPUT_SNAPSHOT_BIN="$PWD/kernel/target/debug/eigos-input-snapshot"
+export EIGOS_INPUT_SNAPSHOT_BIN="$scratch/eigos-input-snapshot"
 export FOUNDRY_BALLISTA_FIXTURE="$prefix"
 export FOUNDRY_BALLISTA_INPUTS="$scratch/inputs"
 node --import tsx --test "$harness/integration.ts" | tee "$evidence/integration.tap"
