@@ -7,10 +7,11 @@ import type { PublishedOntology } from './metadata.js';
 import type { Database, Sql } from './database.js';
 import type { Functions, FunctionContext } from './functions.js';
 import { actionEffects } from './action-values.js';
+import { workflowLlmSchema } from './workflow-llm.js';
 
 const name = z.string().min(1).max(80);
 const reviewer = z.string().min(1).max(200);
-export const cognitiveStepSchema = z.strictObject({
+const legacyCognitiveStepSchema = z.strictObject({
   name,
   mergeAction: name,
   mergeObjectParameter: name,
@@ -22,7 +23,8 @@ export const cognitiveStepSchema = z.strictObject({
   timeoutSeconds: z.number().int().min(30).max(86400).default(900),
   maxToolCalls: z.number().int().min(1).max(60).default(24),
 });
-export const cognitiveContextSchema = cognitiveStepSchema.omit({ reviewers: true, timeoutSeconds: true, mergeAction: true, mergeObjectParameter: true }).extend({
+export const cognitiveStepSchema = legacyCognitiveStepSchema.extend({ llm: workflowLlmSchema.optional() });
+export const cognitiveContextSchema = legacyCognitiveStepSchema.omit({ reviewers: true, timeoutSeconds: true, mergeAction: true, mergeObjectParameter: true }).extend({
   runId: z.uuid(),
   scenarioId: z.uuid(),
   object: objectRefSchema,

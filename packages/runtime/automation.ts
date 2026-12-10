@@ -82,6 +82,9 @@ export const workflowSchema = z.strictObject({
   steps: z.array(step).max(20),
   proposal: cognitiveStepSchema.optional(),
 }).superRefine((workflow, context) => {
+  // Drafts can already feed legacy Rules. Reject configured steps on save, exact-revision publication, and stored-body reads.
+  if (workflow.proposal?.llm !== undefined)
+    context.addIssue({ code: 'custom', message: 'Workflow step llm configuration is unsupported by this runtime', path: ['proposal', 'llm'] });
   if (!workflow.steps.length && !workflow.proposal)
     context.addIssue({ code: 'custom', message: 'Workflow requires at least one step', path: ['steps'] });
   const previous = new Set<string>();
