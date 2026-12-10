@@ -2,7 +2,7 @@ import { analyzeProposal, visibleProposalEvidence, type ProposalEvidence } from 
 import {resourceGroups} from '../ontology/resource-mapping.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { InvalidInput, Conflict, NotFound, PermissionDenied, digest } from '../core/identity.js';
+import { InvalidInput, Conflict, NotFound, OptimisticLockConflict, PermissionDenied, digest } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { ontologySchema, type OntologyDocument } from '../ontology/schema.js';
 import { Access, resource, type Permission } from './access.js';
@@ -234,7 +234,7 @@ export class Governance {
     const input = branchUpdateSchema.parse(raw);
     return this.db.transaction(async client => {
       const row = await this.row(input.id,client,true);
-      if (row.state === 'merged' || row.revision !== input.revision) throw new Conflict('Branch is merged or its revision changed');
+      if (row.state === 'merged' || row.revision !== input.revision) throw new OptimisticLockConflict('Branch is merged or its revision changed');
       if (this.bindings.independentDefinitionReview && row.author !== access.principal.owner)
         throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const base = await this.metadata.get(row.base_release,client);
@@ -245,7 +245,7 @@ export class Governance {
   }
   async prepare(access: Access, raw: unknown, transform?: ProjectionTransform, options?: PrepareOptions) {
     const input = branchRevisionSchema.parse(raw), row = await this.read(access,input.id);
-    if (row.state === 'merged' || row.revision !== input.revision) throw new Conflict('Branch is merged or its revision changed');
+    if (row.state === 'merged' || row.revision !== input.revision) throw new OptimisticLockConflict('Branch is merged or its revision changed');
     const active = await this.metadata.active(row.ontology);
     if (active.release !== row.base_release) throw new Conflict('Ontology changed; rebase the branch before preparing');
     await this.validateChanges(access,row,active.document,row.body);
@@ -253,7 +253,7 @@ export class Governance {
     const candidate = await this.metadata.prepare(row.body,this.bindings,access,transform,target,options);
     return this.db.transaction(async client => {
       const current = await this.row(row.id,client,true);
-      if (current.revision !== row.revision || current.state === 'merged') throw new Conflict('Branch changed while preparing');
+      if (current.revision !== row.revision || current.state === 'merged') throw new OptimisticLockConflict('Branch changed while preparing');
       await access.refresh(client);
       await this.db.query(`UPDATE ${this.db.schema}.ontology_branches SET candidate=$2,revision=revision+1,state='submitted',reviewer=NULL,reviewed_digest=NULL,updated_at=now() WHERE id=$1`, [row.id,candidate.release], client);
       return {id:row.id,revision:row.revision+1,state:'submitted',release:candidate.release,projection:candidate.projection};
@@ -276,7 +276,7 @@ export class Governance {
     const input = branchRevisionSchema.parse(raw);
     return this.db.transaction(async client => {
       const row = await this.row(input.id,client,true);
-      if (row.state === 'merged' || row.revision !== input.revision) throw new Conflict('Branch is merged or its revision changed');
+      if (row.state === 'merged' || row.revision !== input.revision) throw new OptimisticLockConflict('Branch is merged or its revision changed');
       if (this.bindings.independentDefinitionReview && row.author !== access.principal.owner)
         throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const old = await this.metadata.get(row.base_release,client), current = await this.metadata.active(row.ontology,client);

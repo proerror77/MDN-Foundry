@@ -9,7 +9,8 @@ execFileSync('node_modules/.bin/tsc', ['-p', 'tsconfig.engine.json'], { stdio: '
 for (const path of ['packages/capabilities', 'packages/solutions', 'packages/ontology/definition.js', 'apps/gateway/app.js', 'apps/gateway/account-portal.js']) {
   if (existsSync(join(out, path))) throw new Error('Engine imports a business implementation: ' + path);
 }
-writeFileSync(join(out, 'package.json'), JSON.stringify({ private: true, type: 'module' }) + '\n');
+const rootPkg = JSON.parse(readFileSync('package.json', 'utf8'));
+writeFileSync(join(out, 'package.json'), JSON.stringify({ name: rootPkg.name, version: rootPkg.version, private: true, type: 'module' }) + '\n');
 for (const target of ['dist', out]) cpSync('apps/ontology-workbench', join(target, 'apps/ontology-workbench'), { recursive: true });
 const hash = createHash('sha256').update(readFileSync('package-lock.json'));
 for (const file of readdirSync(out, { recursive: true }).sort()) {

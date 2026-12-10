@@ -4,12 +4,25 @@ import type { CognitiveStep } from './cognitive-workflow.js';
 import { scenarioMetadataRead, scenarioMetadataQuery, scenarioMetadataType } from './scenario-metadata.js';
 import { capturingDecisionReads, observeDecisionRead, observedObject, observedObjects, observedPage } from './decision-evidence.js';
 import { DerivedProperties } from './derived.js';
-import { asOfSchema, followLinksAsOf, queryObjectsAsOf, readObjectAsOf, type AsOf } from './bitemporal.js';
+import { asOfSchema, followLinksAsOf, followLinksAsOfPage, queryObjectsAsOf, readObjectAsOf, type AsOf } from './bitemporal.js';
+import {
+  compareFollowObjects,
+  decodeFollowCursor,
+  encodeFollowCursor,
+  extractFollowOrderValues,
+  isAfterFollowCursor,
+  resolveFollowOrderKeys,
+  resolveFollowPageControls,
+  type DecodedFollowCursor,
+  type FollowLinksPage,
+  type FollowLinksPageOptions,
+  type ResolvedFollowOrderKey,
+} from './follow-cursor.js';
 import { TimeSeriesSync, type TimeSeriesQueryOptions } from './time-series-sync.js';
 import { compareValues, matchesPredicate, nestedValue, orderSchema, predicateFields, predicateSchema, regexMatches, propertyPathSchema } from './query-filter.js';
 import { journalLinks, recordObjectEdit, recordObjectEdits, resolveSourceEdits } from './edit-history.js';
 import { z } from 'zod';
-import { Conflict, NotFound, PermissionDenied, InvalidInput, digest, type ExecutionActor } from '../core/identity.js';
+import { Conflict, LimitExceededError, NotFound, OptimisticLockConflict, PermissionDenied, InvalidInput, digest, type ExecutionActor } from '../core/identity.js';
 import { PublishedOntology } from './metadata.js';
 import { Access } from './access.js';
 import { objectRefSchema, type ObjectData, type ObjectRef, type LinkData } from '../ontology/schema.js';
@@ -31,7 +44,10 @@ import { followWithKernel, queryWithKernel, type KernelClient } from './kernel/c
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
 
+export type { FollowLinksPage, FollowLinksPageOptions } from './follow-cursor.js';
+export { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, DEFAULT_FOLLOW_LINKS_LIMIT, MAX_FOLLOW_LINKS_LIMIT } from './follow-cursor.js';
 const maxCompleteRelationships = 1_000;
+const maxDerivedOrderedFollowCandidates = 10_000;
 
 const instant = z.iso.datetime({ offset: true });
 const intervalOverlapSchema = z.strictObject({
@@ -967,7 +983,7 @@ export class Objects {
         const page = await this.queryStored({ type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor }, among);
         for (const item of page.items) {
           candidates.push(args.type === item.ref.type ? item : await this.readStored(item.ref));
-          if (candidates.length > 10000) throw new Conflict('Extended query exceeds 10000 complete candidate objects');
+          if (candidates.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 complete candidate objects', { details: { limit: 10000 } });
         }
         cursor = page.cursor;
       } while (cursor);
@@ -1138,7 +1154,7 @@ export class Objects {
     order.push('to_json(o.type)::text COLLATE "C"', 'to_json(o.id)::text COLLATE "C"');
     const result = await this.db.readQuery(`${tables.prefix}SELECT o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
       WHERE ${clauses.join(' AND ')} ORDER BY ${order.join(', ')} LIMIT 10001`, values, this.client);
-    if (result.rows.length > 10000) throw new Conflict('Extended query exceeds 10000 matching objects');
+    if (result.rows.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 matching objects', { details: { limit: 10000 } });
     const records = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(records);
     return { objects: records.map(record => this.visible(record)), ordered };
@@ -1259,7 +1275,7 @@ export class Objects {
     const { prefix, relation, filter, values, bind } = selection;
     const result = await this.readSetQuery(`${prefix}SELECT o.type,o.id,o.revision,o.properties FROM ${relation} o
       ${filter} LIMIT ${bind(limit + 1)}`, values, path.length > 0);
-    if (result.rows.length > limit) throw new Conflict('Object set exceeds the complete evaluation limit');
+    if (result.rows.length > limit) throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit } });
     this.recordSetRead();
     return result.rows.map(row => this.visible(this.row(row)));
   }
@@ -1292,7 +1308,7 @@ export class Objects {
         if (error?.code === '22003') throw new Conflict('Numeric aggregation overflow');
         throw error;
       });
-    if (rows.rows.length > groupLimit) throw new Conflict('Object set exceeds the aggregate group limit');
+    if (rows.rows.length > groupLimit) throw new LimitExceededError('Object set exceeds the aggregate group limit', { details: { limit: groupLimit } });
     this.recordSetRead();
     return {
       count: rows.rows.reduce((total, row) => total + Number(row.count), 0),
@@ -1336,7 +1352,7 @@ export class Objects {
       WHERE l.owner=ANY($1::text[]) AND l.projection=$2 AND l.type=$5 AND l.${from}_type=$3 AND l.${from}_id=ANY($4::text[])
         AND s.type=$3 AND ${sourcePolicy} AND o.type=$6 AND ${targetPolicy}
       ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT $7`, values, this.client);
-    if (result.rows.length > maximum) throw new Conflict(explicitFrontier ? 'Traversal exceeds the selected frontier limit' : 'Object set exceeds the complete evaluation limit');
+    if (result.rows.length > maximum) throw new LimitExceededError(explicitFrontier ? 'Traversal exceeds the selected frontier limit' : 'Object set exceeds the complete evaluation limit', { details: { limit: maximum } });
     const records = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(records);
     return records.map(record => this.visible(record));
@@ -1347,6 +1363,34 @@ export class Objects {
       throw new InvalidInput('Relationship read limit is out of range');
     return observeDecisionRead(this, { kind: 'follow', ref, link, as: view, ...(maximum === undefined ? {} : { maximum }) },
       () => this.followTargets(ref, link, view, maximum ?? maxCompleteRelationships), observedObjects);
+  }
+  /**
+   * Paginated, RLS-safe relationship traversal with keyset cursors, optional validated `orderBy`,
+   * deterministic `id ASC` tie-breaking, and fail-closed `LIMIT_EXCEEDED` only when `complete: true` or `truncate: false`.
+   */
+  async followPage(
+    ref: ObjectRef,
+    link: string,
+    view = ref.type,
+    options: FollowLinksPageOptions = {},
+    asOf?: AsOf,
+  ): Promise<FollowLinksPage> {
+    const parsedRef = objectRefSchema.parse(ref);
+    if (asOf) return followLinksAsOfPage(this, parsedRef, link, view, asOf, options);
+    const controls = resolveFollowPageControls(options);
+    const decisionOptions: Record<string, unknown> = {
+      limit: controls.limit,
+      ...(controls.cursor !== undefined ? { cursor: controls.cursor } : {}),
+      ...(controls.orderBy !== undefined ? { orderBy: controls.orderBy } : {}),
+      truncate: !controls.isComplete,
+      ...(options.complete !== undefined ? { complete: options.complete } : {}),
+    };
+    return observeDecisionRead(
+      this,
+      { kind: 'follow_page', ref: parsedRef, link, as: view, options: decisionOptions },
+      () => this.followPageObjects(parsedRef, link, view, controls),
+      observedPage,
+    );
   }
   /** Reads authorized relationship targets alongside any published link properties. */
   async readLinks(ref: ObjectRef, link: string, view = ref.type, maximum = maxCompleteRelationships): Promise<{ target: ObjectData; properties: Record<string, unknown> }[]> {
@@ -1478,7 +1522,7 @@ export class Objects {
         values,
         this.client,
       );
-      if (result.rows.length > maximum) throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
+      if (result.rows.length > maximum) throw new LimitExceededError('Relationship exceeds the complete read limit. Use a paginated query through the Link.', { details: { limit: maximum, returned: maximum, truncated: true } });
       const items: ObjectData[] = [];
       for (const row of result.rows) {
         try {
@@ -1501,11 +1545,424 @@ export class Objects {
       JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.owner=ANY($6::text[]) AND o.type=l.${to}_type AND o.id=l.${to}_id
       WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause} AND l.projection=$5 AND ${policy}
       ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT $${limit}`, values, this.client);
-    if (result.rows.length > maximum) throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
+    if (result.rows.length > maximum) throw new LimitExceededError('Relationship exceeds the complete read limit. Use a paginated query through the Link.', { details: { limit: maximum, returned: maximum, truncated: true } });
     await this.linkedSecurityReads(result.rows.map(row=>this.row(row)));
     const evaluator=new DerivedProperties(this), targets=result.rows.map(row=>this.visible(this.row(row)));
     await evaluator.prefetch(targets);
     return Promise.all(targets.map(object=>evaluator.enrich(object)));
+  }
+
+  private async followPageObjects(
+    ref: ObjectRef,
+    link: string,
+    view: string,
+    controls: ReturnType<typeof resolveFollowPageControls>,
+  ): Promise<FollowLinksPage> {
+    if (view !== ref.type) this.access.definition(this.model, 'interface', view);
+    const nav = this.model.navigation(ref.type, link, view);
+    const orderKeys = resolveFollowOrderKeys(this.model, nav.target, controls.orderBy);
+    const normalizedOrderBy = orderKeys.map(k => ({ property: k.property, direction: k.direction }));
+    const binding = digest({
+      v: 1,
+      kind: 'follow_links',
+      actorOwner: this.access.actorOwner,
+      owner: this.owner,
+      scopes: this.effectiveReadScopes,
+      visibilityDigest: this.access.visibilityDigest,
+      release: this.model.release,
+      scenarioId: this.model.scenario ?? null,
+      object: { type: ref.type, id: ref.id },
+      link: nav.link,
+      navName: link,
+      view,
+      orderBy: normalizedOrderBy,
+    });
+    const decodedCursor = controls.cursor !== undefined
+      ? decodeFollowCursor(controls.cursor, binding, orderKeys)
+      : undefined;
+
+    if (
+      this.client === this.db.pool
+      && [ref.type, nav.target].some(
+        type => type !== scenarioMetadataType && Object.values(this.model.object(type).properties).some(property => property.derived),
+      )
+    ) {
+      const access = await this.access.fork();
+      const result = await this.db.transaction(async client => {
+        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+        const child = new Objects(this.db, this.model, access, client);
+        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+        return child.followPageObjects(ref, link, view, controls);
+      });
+      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+      this.access.adoptReads(access);
+      return result;
+    }
+
+    this.lastReadOwner = undefined;
+    await this.read(ref);
+    this.access.read(this.model, nav.target);
+    this.access.rowRule(this.model, nav.target);
+    this.access.definition(this.model, 'link', nav.link);
+    await this.lockRelationshipTargets(ref, link, view);
+    const label = this.model.links.get(nav.link)?.classification;
+    if (!this.access.canSeeModelData(label)) {
+      return { items: [], truncated: false, limit: controls.limit, ...(!controls.cursor ? { totalHint: 0 } : {}) };
+    }
+    this.access.observeClassification(label);
+    const from = nav.forward ? 'from' : 'to', to = nav.forward ? 'to' : 'from';
+    await checkScopedScenario(this.db, this.model, this.access, this.client);
+    const linkScopes = this.effectiveReadScopes;
+    if (!linkScopes.length) {
+      return { items: [], truncated: false, limit: controls.limit, ...(!controls.cursor ? { totalHint: 0 } : {}) };
+    }
+
+    // Special path for OntologyScenario metadata targets (visibility checked per scenario).
+    if (nav.target === scenarioMetadataType) {
+      return this.followScenarioMetadataPage(ref, nav, from, to, linkScopes, controls, orderKeys, binding, decodedCursor);
+    }
+
+    const targetScopes = this.scopesForType(nav.target);
+    if (!targetScopes.length) {
+      return { items: [], truncated: false, limit: controls.limit, ...(!controls.cursor ? { totalHint: 0 } : {}) };
+    }
+    const sourceOwner = await this.sourceOwnerFor(ref);
+
+    // Check whether all requested orderBy keys can be pushed into PostgreSQL keyset pagination.
+    const orderProps = orderKeys.filter(k => k.kind !== 'ref_id').map(k => k.property);
+    const canSqlOrder = orderKeys.every(k => !k.derived)
+      && (orderProps.length === 0 || this.mayUseStoredFields(nav.target, [nav.target], orderProps));
+
+    if (!canSqlOrder) {
+      return this.followDerivedOrderedPage(ref, nav, from, to, linkScopes, targetScopes, sourceOwner, controls, orderKeys, binding, decodedCursor);
+    }
+
+    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes];
+    const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
+    const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=${bind(sourceOwner)}` : '';
+    const targetTypeParam = bind(nav.target);
+    const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+
+    let resultRows: Record<string, unknown>[];
+    if (!orderKeys.length) {
+      const cursorClause = decodedCursor
+        ? ` AND (o.id COLLATE "C") > ${bind(decodedCursor.id)}::text COLLATE "C"`
+        : '';
+      const limitParam = bind(controls.limit + 1);
+      const res = await this.db.readQuery(
+        `${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties
+         FROM ${tables.links} l
+         JOIN ${tables.objects} o
+           ON o.projection=l.projection
+          AND o.owner=COALESCE(l.${to}_scope, l.owner)
+          AND o.owner=ANY($6::text[])
+          AND o.type=l.${to}_type
+          AND o.id=l.${to}_id
+         WHERE l.owner=ANY($1::text[])
+           AND l.type=$2
+           AND l.${from}_type=$3
+           AND l.${from}_id=$4${sourceScopeClause}
+           AND l.projection=$5
+           AND o.type=${targetTypeParam}
+           AND ${policy}${cursorClause}
+         ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner)
+         LIMIT ${limitParam}`,
+        values,
+        this.client,
+      );
+      resultRows = res.rows;
+    } else {
+      const storedField = this.storedFields([nav.target], values, nav.target);
+      const keySelects = orderKeys.map((key, idx) => {
+        if (key.kind === 'ref_id') return `, (o.id COLLATE "C") AS k${idx}`;
+        const propExpr = storedField(key.property);
+        if (key.kind === 'string') {
+          return `, (CASE WHEN jsonb_typeof(${propExpr})='string' THEN (${propExpr}#>>'{}') END) COLLATE "C" AS k${idx}`;
+        }
+        if (key.kind === 'number') {
+          return `, (CASE WHEN jsonb_typeof(${propExpr})='number' THEN ${propExpr} END) AS k${idx}`;
+        }
+        return `, (CASE WHEN jsonb_typeof(${propExpr})='boolean' THEN ${propExpr} END) AS k${idx}`;
+      }).join('');
+      const orderClauses = orderKeys
+        .map((key, idx) => `d.k${idx} ${key.direction.toUpperCase()} NULLS LAST`)
+        .join(', ');
+      let cursorWhere = '';
+      if (decodedCursor) {
+        const disjuncts: string[] = [];
+        const eqParts: string[] = [];
+        for (let i = 0; i < orderKeys.length; i++) {
+          const key = orderKeys[i]!;
+          const cVal = decodedCursor.vals[i]!;
+          const col = `d.k${i}`;
+          let afterExpr: string;
+          let eqExpr: string;
+          if (cVal === null) {
+            // NULLS LAST: nothing sorts strictly after NULL on this key.
+            afterExpr = 'FALSE';
+            eqExpr = `${col} IS NULL`;
+          } else if (key.kind === 'ref_id' || key.kind === 'string') {
+            const p = `${bind(cVal)}::text COLLATE "C"`;
+            const op = key.direction === 'asc' ? '>' : '<';
+            afterExpr = key.kind === 'ref_id' ? `(${col} ${op} ${p})` : `(${col} IS NULL OR ${col} ${op} ${p})`;
+            eqExpr = `(${col} = ${p})`;
+          } else {
+            const p = `${bind(JSON.stringify(cVal))}::jsonb`;
+            const op = key.direction === 'asc' ? '>' : '<';
+            afterExpr = `(${col} IS NULL OR ${col} ${op} ${p})`;
+            eqExpr = `(${col} = ${p})`;
+          }
+          if (afterExpr !== 'FALSE') {
+            disjuncts.push(eqParts.length ? `(${eqParts.join(' AND ')} AND ${afterExpr})` : afterExpr);
+          }
+          eqParts.push(eqExpr);
+        }
+        const idAfter = `(d.id COLLATE "C") > ${bind(decodedCursor.id)}::text COLLATE "C"`;
+        disjuncts.push(eqParts.length ? `(${eqParts.join(' AND ')} AND ${idAfter})` : idAfter);
+        cursorWhere = `WHERE (${disjuncts.join(' OR ')})`;
+      }
+      const limitParam = bind(controls.limit + 1);
+      const withPrefix = tables.prefix ? tables.prefix.trimEnd() + ', ' : 'WITH ';
+      const res = await this.db.readQuery(
+        `${withPrefix}deduped AS (
+           SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties${keySelects}
+           FROM ${tables.links} l
+           JOIN ${tables.objects} o
+             ON o.projection=l.projection
+            AND o.owner=COALESCE(l.${to}_scope, l.owner)
+            AND o.owner=ANY($6::text[])
+            AND o.type=l.${to}_type
+            AND o.id=l.${to}_id
+           WHERE l.owner=ANY($1::text[])
+             AND l.type=$2
+             AND l.${from}_type=$3
+             AND l.${from}_id=$4${sourceScopeClause}
+             AND l.projection=$5
+             AND o.type=${targetTypeParam}
+             AND ${policy}
+           ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner)
+         )
+         SELECT d.type,d.id,d.revision,d.properties
+         FROM deduped d
+         ${cursorWhere}
+         ORDER BY ${orderClauses}, d.id COLLATE "C" ASC
+         LIMIT ${limitParam}`,
+        values,
+        this.client,
+      );
+      resultRows = res.rows;
+    }
+
+    const hasMore = resultRows.length > controls.limit;
+    if (controls.isComplete && hasMore) {
+      throw new LimitExceededError('Relationship exceeds the complete read limit. Use paginated follow_links with limit and cursor.', {
+        details: { limit: controls.limit, returned: controls.limit, truncated: true },
+      });
+    }
+    const pageRows = resultRows.slice(0, controls.limit);
+    const rawRecords = pageRows.map(row => this.row(row));
+    await this.linkedSecurityReads(rawRecords);
+    const visibleTargets = rawRecords.map(record => this.visible(record));
+    let items = visibleTargets;
+    const hasDerived = Object.values(this.model.object(nav.target).properties).some(property => property.derived);
+    if (hasDerived && visibleTargets.length) {
+      const evaluator = new DerivedProperties(this);
+      await evaluator.prefetch(visibleTargets);
+      items = await Promise.all(visibleTargets.map(object => evaluator.enrich(object)));
+    }
+    const last = items.at(-1);
+    const nextCursor = hasMore && last
+      ? encodeFollowCursor(
+          binding,
+          last.ref.id,
+          orderKeys.length ? extractFollowOrderValues(last, orderKeys) : undefined,
+        )
+      : undefined;
+    return {
+      items,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
+      truncated: hasMore,
+      limit: controls.limit,
+      ...(!hasMore && !controls.cursor ? { totalHint: items.length } : {}),
+    };
+  }
+
+  private async followScenarioMetadataPage(
+    ref: ObjectRef,
+    nav: { link: string; target: string; forward: boolean },
+    from: 'from' | 'to',
+    to: 'from' | 'to',
+    linkScopes: readonly string[],
+    controls: ReturnType<typeof resolveFollowPageControls>,
+    orderKeys: readonly ResolvedFollowOrderKey[],
+    binding: string,
+    decodedCursor?: DecodedFollowCursor,
+  ): Promise<FollowLinksPage> {
+    if (!orderKeys.length) {
+      const collected: ObjectData[] = [];
+      let afterId = decodedCursor?.id;
+      const chunkSize = Math.min(200, Math.max(controls.limit + 1, 50));
+      for (;;) {
+        const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection];
+        const bind = (v: unknown) => { values.push(v); return '$' + values.length; };
+        const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+        const cursorClause = afterId !== undefined ? ` AND (l.${to}_id COLLATE "C") > ${bind(afterId)}::text COLLATE "C"` : '';
+        const limitParam = bind(chunkSize);
+        const result = await this.db.readQuery<{ id: string }>(
+          `${tables.prefix}SELECT DISTINCT (l.${to}_id COLLATE "C") AS id FROM ${tables.links} l
+           WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4
+             AND l.${to}_type='OntologyScenario' AND l.projection=$5${cursorClause}
+           ORDER BY id LIMIT ${limitParam}`,
+          values,
+          this.client,
+        );
+        for (const row of result.rows) {
+          const id = String(row.id);
+          afterId = id;
+          try {
+            collected.push(await scenarioMetadataRead(this, { type: scenarioMetadataType, id }));
+            if (collected.length > controls.limit) break;
+          } catch (error) {
+            if (!(error instanceof NotFound)) throw error;
+          }
+        }
+        if (collected.length > controls.limit || result.rows.length < chunkSize) break;
+      }
+      const hasMore = collected.length > controls.limit;
+      if (controls.isComplete && hasMore) {
+        throw new LimitExceededError('Relationship exceeds the complete read limit. Use paginated follow_links with limit and cursor.', {
+          details: { limit: controls.limit, returned: controls.limit, truncated: true },
+        });
+      }
+      const items = collected.slice(0, controls.limit);
+      const nextCursor = hasMore && items.length ? encodeFollowCursor(binding, items.at(-1)!.ref.id) : undefined;
+      return {
+        items,
+        ...(nextCursor ? { cursor: nextCursor } : {}),
+        truncated: hasMore,
+        limit: controls.limit,
+        ...(!hasMore && !controls.cursor ? { totalHint: items.length } : {}),
+      };
+    }
+
+    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, maxDerivedOrderedFollowCandidates + 1];
+    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const result = await this.db.readQuery<{ id: string }>(
+      `${tables.prefix}SELECT DISTINCT (l.${to}_id COLLATE "C") AS id FROM ${tables.links} l
+       WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4
+         AND l.${to}_type='OntologyScenario' AND l.projection=$5
+       ORDER BY id LIMIT $6`,
+      values,
+      this.client,
+    );
+    if (result.rows.length > maxDerivedOrderedFollowCandidates) {
+      throw new LimitExceededError(`Ordered scenario link traversal exceeds ${maxDerivedOrderedFollowCandidates} candidates`, {
+        details: { limit: maxDerivedOrderedFollowCandidates, truncated: true },
+      });
+    }
+    const visible: ObjectData[] = [];
+    for (const row of result.rows) {
+      try {
+        visible.push(await scenarioMetadataRead(this, { type: scenarioMetadataType, id: String(row.id) }));
+      } catch (error) {
+        if (!(error instanceof NotFound)) throw error;
+      }
+    }
+    visible.sort((left, right) => compareFollowObjects(left, right, orderKeys));
+    if (controls.isComplete && visible.length > controls.limit) {
+      throw new LimitExceededError('Relationship exceeds the complete read limit. Use paginated follow_links with limit and cursor.', {
+        details: { limit: controls.limit, returned: controls.limit, truncated: true },
+      });
+    }
+    const after = decodedCursor ? visible.filter(item => isAfterFollowCursor(item, decodedCursor, orderKeys)) : visible;
+    const hasMore = after.length > controls.limit;
+    const items = after.slice(0, controls.limit);
+    const last = items.at(-1);
+    const nextCursor = hasMore && last
+      ? encodeFollowCursor(binding, last.ref.id, extractFollowOrderValues(last, orderKeys))
+      : undefined;
+    return {
+      items,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
+      truncated: hasMore,
+      limit: controls.limit,
+      totalHint: visible.length,
+    };
+  }
+
+  private async followDerivedOrderedPage(
+    ref: ObjectRef,
+    nav: { link: string; target: string; forward: boolean },
+    from: 'from' | 'to',
+    to: 'from' | 'to',
+    linkScopes: readonly string[],
+    targetScopes: readonly string[],
+    sourceOwner: string | undefined,
+    controls: ReturnType<typeof resolveFollowPageControls>,
+    orderKeys: readonly ResolvedFollowOrderKey[],
+    binding: string,
+    decodedCursor?: DecodedFollowCursor,
+  ): Promise<FollowLinksPage> {
+    const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes];
+    const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
+    const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=${bind(sourceOwner)}` : '';
+    const targetTypeParam = bind(nav.target);
+    const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const limitParam = bind(maxDerivedOrderedFollowCandidates + 1);
+    const result = await this.db.readQuery(
+      `${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties
+       FROM ${tables.links} l
+       JOIN ${tables.objects} o
+         ON o.projection=l.projection
+        AND o.owner=COALESCE(l.${to}_scope, l.owner)
+        AND o.owner=ANY($6::text[])
+        AND o.type=l.${to}_type
+        AND o.id=l.${to}_id
+       WHERE l.owner=ANY($1::text[])
+         AND l.type=$2
+         AND l.${from}_type=$3
+         AND l.${from}_id=$4${sourceScopeClause}
+         AND l.projection=$5
+         AND o.type=${targetTypeParam}
+         AND ${policy}
+       ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner)
+       LIMIT ${limitParam}`,
+      values,
+      this.client,
+    );
+    if (result.rows.length > maxDerivedOrderedFollowCandidates) {
+      throw new LimitExceededError(`Derived-property ordered follow_links exceeds ${maxDerivedOrderedFollowCandidates} candidates`, {
+        details: { limit: maxDerivedOrderedFollowCandidates, truncated: true },
+      });
+    }
+    const rawRecords = result.rows.map(row => this.row(row));
+    await this.linkedSecurityReads(rawRecords);
+    const evaluator = new DerivedProperties(this);
+    const visibleTargets = rawRecords.map(record => this.visible(record));
+    await evaluator.prefetch(visibleTargets);
+    const enriched = await Promise.all(visibleTargets.map(object => evaluator.enrich(object)));
+    enriched.sort((left, right) => compareFollowObjects(left, right, orderKeys));
+    if (controls.isComplete && enriched.length > controls.limit) {
+      throw new LimitExceededError('Relationship exceeds the complete read limit. Use paginated follow_links with limit and cursor.', {
+        details: { limit: controls.limit, returned: controls.limit, truncated: true },
+      });
+    }
+    const after = decodedCursor ? enriched.filter(item => isAfterFollowCursor(item, decodedCursor, orderKeys)) : enriched;
+    const hasMore = after.length > controls.limit;
+    const items = after.slice(0, controls.limit);
+    const last = items.at(-1);
+    const nextCursor = hasMore && last
+      ? encodeFollowCursor(binding, last.ref.id, extractFollowOrderValues(last, orderKeys))
+      : undefined;
+    return {
+      items,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
+      truncated: hasMore,
+      limit: controls.limit,
+      totalHint: enriched.length,
+    };
   }
   /**
    * Batch multi-source relationship expansion: traverses one `(sourceType, link)` across many source refs
@@ -1660,7 +2117,7 @@ export class Objects {
       for (const row of result.rows) {
         if (Number(row.rn) > maximum) {
           if (!options.truncate) {
-            throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
+            throw new LimitExceededError('Relationship exceeds the complete read limit. Use a paginated query through the Link.', { details: { limit: maximum, returned: maximum, truncated: true } });
           }
           truncated = true;
           continue;
@@ -1750,7 +2207,7 @@ export class Objects {
     for (const row of result.rows) {
       if (Number(row.rn) > maximum) {
         if (!options.truncate) {
-          throw new Conflict('Relationship exceeds the complete read limit. Use a paginated query through the Link.');
+          throw new LimitExceededError('Relationship exceeds the complete read limit. Use a paginated query through the Link.', { details: { limit: maximum, returned: maximum, truncated: true } });
         }
         truncated = true;
         continue;
@@ -1975,7 +2432,7 @@ export class Objects {
         for (const field of Object.keys(fields))
           if (!this.access.cell(this.model, ref.type, field, before)) throw new PermissionDenied('Cannot edit a hidden property');
         this.access.writeRow(this.model, ref.type, after);
-        if (row.revision !== revision) throw new Conflict('Object revision changed');
+        if (row.revision !== revision) throw new OptimisticLockConflict('Object revision changed');
         updated.push({ ...ref, revision, properties: after });
         journal.push({ ref, before, after, changedFields: fields, kind: 'edit' });
       }
@@ -1992,7 +2449,7 @@ export class Objects {
         FROM jsonb_to_recordset($3::jsonb) AS r(type text,id text,properties jsonb,revision bigint)
         WHERE o.projection=$1 AND o.owner=$2 AND o.type=r.type AND o.id=r.id AND o.revision=r.revision`,
       [...scope, JSON.stringify(updated)], this.client);
-      if (result.rowCount !== updated.length) throw new Conflict('Object revision changed');
+      if (result.rowCount !== updated.length) throw new OptimisticLockConflict('Object revision changed');
     }
     await recordObjectEdits(this, journal);
   }
@@ -2081,16 +2538,16 @@ export class Objects {
       const fieldsMatch = Object.keys(fields).every(name => Object.hasOwn(expected, name) &&
         digest({ value: old.properties[name] }) === digest({ value: expected[name] }));
       if (!Number.isSafeInteger(revision) || revision < 1 || revision > old.revision || !fieldsMatch)
-        throw new Conflict('Compared object properties changed');
+        throw new OptimisticLockConflict('Compared object properties changed');
       revision = old.revision;
-    } else if (old.revision !== revision) throw new Conflict('Object revision changed');
+    } else if (old.revision !== revision) throw new OptimisticLockConflict('Object revision changed');
     if (this.model.scenario) {
       await stageObject(this.db, this.model, targetOwner, ref, revision + 1, properties, this.client, Object.keys(fields), { op: 'edit', journal: this.change?.scenarioEdits }); return;
     }
     const buffered=HotEditBuffer.for(this.client,this.model,targetOwner,ref);
     if (buffered) { buffered.edit(revision,properties,fields); return; }
     const result = await this.db.query(`UPDATE ${this.db.schema}.objects SET properties=$4,revision=revision+1 WHERE owner=$1 AND type=$2 AND id=$3 AND revision=$5 AND projection=$6`, [targetOwner, ref.type, ref.id, properties, revision, this.model.projection], this.client);
-    if (!result.rowCount) throw new Conflict('Object revision changed');
+    if (!result.rowCount) throw new OptimisticLockConflict('Object revision changed');
     await recordObjectEdit(this.scopeGraph(targetOwner),ref,old.properties,properties,fields,'edit');
   }
   async link(edge: LinkData) {
@@ -2439,7 +2896,7 @@ export class Objects {
     this.db.recordTouchedScope(this.client, targetOwner);
     this.access.readRow(this.model,ref.type,old.properties);
     for (const field of Object.keys(old.properties)) if (!this.access.cell(this.model,ref.type,field,old.properties)) throw new PermissionDenied('Cannot delete an object with hidden properties');
-    if (old.revision !== revision) throw new Conflict('Object revision changed');
+    if (old.revision !== revision) throw new OptimisticLockConflict('Object revision changed');
     const edges = new Map<string, LinkData>();
     const deletionScopes = parseOrgScopeOwner(targetOwner)
       ? [targetOwner, SHARED_PUBLIC_SCOPE]
@@ -2454,7 +2911,7 @@ export class Objects {
         for (const other of await sameScopeGraph.follow(ref, link[side].name)) {
           const edge = { type: link.apiName, from: side === 'from' ? ref : other.ref, to: side === 'to' ? ref : other.ref };
           edges.set(digest(edge), edge);
-          if (edges.size > maxCompleteRelationships) throw new Conflict('Unlink relationships in smaller groups before deleting this object');
+          if (edges.size > maxCompleteRelationships) throw new LimitExceededError('Unlink relationships in smaller groups before deleting this object', { details: { limit: maxCompleteRelationships } });
         }
       }
     }
