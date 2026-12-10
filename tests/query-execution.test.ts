@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest, type Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -8,6 +9,7 @@ import { PublishedOntology } from '../packages/runtime/metadata.js';
 import type {
   AcceptQuery, QueryAttempt, QueryAttemptControl, QueryAttemptSettlement, QueryBudgetRef, QueryJob, ResultManifest,
 } from '../packages/runtime/query-execution/contracts.js';
+import { queryAttemptSettlementSchema, queryBudgetIntentSchema, queryBudgetRefSchema } from '../packages/runtime/query-execution/contracts.js';
 import { initializeQueryExecution, QueryExecutionStore } from '../packages/runtime/query-execution/store.js';
 
 const scope = { installationId: 'installation-1', tenantId: randomUUID() };
@@ -39,6 +41,54 @@ function manifest(): ResultManifest {
     checksum: digest(partitions), partitions, expiresAt: future(), complete: true,
   };
 }
+
+test('Agents #129 shared budget receipt v1 vector and reservation rejection parity', () => {
+  // Copied from MDN-Agents crates/mdn-agents-types/src/query_budget/receipt-v1.json.
+  const receipt = JSON.parse(readFileSync('tests/fixtures/query-budget-receipt-v1.json', 'utf8'));
+  const ref = queryBudgetRefSchema.parse(receipt.budget_ref);
+  assert.deepEqual(ref, receipt.budget_ref);
+  const { original_run_id, root_grant_id, child_grant_id, deadline_unix_ms, intent_fingerprint } = ref;
+  const intent = { original_run_id, root_grant_id, child_grant_id, deadline_unix_ms, intent_fingerprint };
+  assert.deepEqual(queryBudgetIntentSchema.parse(intent), intent);
+  const { child_grant_id: _child, ...rootOnly } = ref;
+  assert.deepEqual(queryBudgetRefSchema.parse(rootOnly), rootOnly);
+  assert.deepEqual(queryBudgetRefSchema.parse({ ...ref, actor_id: 'é'.repeat(100) }).actor_id, 'é'.repeat(100));
+  const { usage } = queryAttemptSettlementSchema.parse({
+    settlementId: receipt.receipt_id, outcome: receipt.outcome, retry: false,
+    usage: {
+      cpuMilliseconds: receipt.usage.cpu_ms ?? null, scannedBytes: receipt.usage.scanned_bytes ?? null,
+      spillBytes: receipt.usage.spill_bytes ?? null, shuffleBytes: receipt.usage.shuffle_bytes ?? null,
+      resultBytes: receipt.usage.output_bytes ?? null, resultRows: null, wallMilliseconds: null,
+    },
+  });
+  assert.deepEqual(usage, {
+    cpuMilliseconds: 0, scannedBytes: 4096, spillBytes: 5, shuffleBytes: null,
+    resultBytes: null, resultRows: null, wallMilliseconds: null,
+  });
+
+  for (const key of ['actor_id', 'installation_id', 'ontology_id'] as const) {
+    for (const bad of ['', ' leading', 'trailing\t', '\u0085unicode', 'nul\0inside', 'é'.repeat(101)]) {
+      assert.equal(queryBudgetRefSchema.safeParse({ ...ref, [key]: bad }).success, false, key);
+    }
+  }
+  const nil = '00000000-0000-0000-0000-000000000000';
+  for (const key of ['tenant_id', 'operation_id', 'attempt_id', 'lease_id']) {
+    assert.equal(queryBudgetRefSchema.safeParse({ ...ref, [key]: nil }).success, false, key);
+  }
+  for (const invalid of [
+    { original_run_id: nil }, { root_grant_id: nil }, { child_grant_id: nil },
+    { child_grant_id: ref.root_grant_id }, { deadline_unix_ms: 0 },
+    { intent_fingerprint: 'A'.repeat(64) }, { intent_fingerprint: 'a'.repeat(63) },
+  ]) {
+    assert.equal(queryBudgetIntentSchema.safeParse({ ...intent, ...invalid }).success, false);
+    assert.equal(queryBudgetRefSchema.safeParse({ ...ref, ...invalid }).success, false);
+  }
+  for (const key of ['reservation_generation', 'lease_expires_at_unix_ms', 'deadline_unix_ms']) {
+    for (const bad of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal(queryBudgetRefSchema.safeParse({ ...ref, [key]: bad }).success, false, key);
+    }
+  }
+});
 
 test('internal query execution on PostgreSQL', { timeout: 60_000 }, async t => {
   const connection = process.env.EIGOS_TEST_DATABASE_URL;

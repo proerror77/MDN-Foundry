@@ -29,30 +29,37 @@ export const queryUsageSchema = z.strictObject({
 export type QueryUsage = z.infer<typeof queryUsageSchema>;
 
 const unixMilliseconds = z.int().positive();
+const budgetIdentity = queryIdentity.refine(value =>
+  value.trim() === value && !/^\p{White_Space}|\p{White_Space}$/u.test(value),
+'Budget identity must have no surrounding whitespace');
+const budgetUuid = queryUuid.refine(value => value !== '00000000-0000-0000-0000-000000000000', 'Budget UUID must be nonnil');
 const budgetIntentFields = {
-  original_run_id: queryUuid,
-  root_grant_id: queryUuid,
-  child_grant_id: queryUuid.optional(),
+  original_run_id: budgetUuid,
+  root_grant_id: budgetUuid,
+  child_grant_id: budgetUuid.optional(),
   deadline_unix_ms: unixMilliseconds,
   intent_fingerprint: sha256,
 };
-export const queryBudgetIntentSchema = z.strictObject(budgetIntentFields);
+const distinctBudgetGrants = (value: { root_grant_id: string; child_grant_id?: string }) =>
+  value.child_grant_id !== value.root_grant_id;
+const childGrantIssue = { path: ['child_grant_id'], message: 'Child grant must differ from root grant' };
+export const queryBudgetIntentSchema = z.strictObject(budgetIntentFields).refine(distinctBudgetGrants, childGrantIssue);
 export type QueryBudgetIntent = z.infer<typeof queryBudgetIntentSchema>;
 
 /** Agents issues this wire reference for one physical dispatch. The Foundry attempt fence is separate. */
 export const queryBudgetRefSchema = z.strictObject({
   version: z.literal(1),
-  tenant_id: queryUuid,
-  actor_id: queryIdentity,
-  installation_id: queryIdentity,
-  ontology_id: queryIdentity,
+  tenant_id: budgetUuid,
+  actor_id: budgetIdentity,
+  installation_id: budgetIdentity,
+  ontology_id: budgetIdentity,
   ...budgetIntentFields,
-  operation_id: queryUuid,
-  attempt_id: queryUuid,
+  operation_id: budgetUuid,
+  attempt_id: budgetUuid,
   reservation_generation: z.int().positive(),
-  lease_id: queryUuid,
+  lease_id: budgetUuid,
   lease_expires_at_unix_ms: unixMilliseconds,
-});
+}).refine(distinctBudgetGrants, childGrantIssue);
 export type QueryBudgetRef = z.infer<typeof queryBudgetRefSchema>;
 
 const checkedRef = z.strictObject({ ref: opaqueRef, sha256 });
