@@ -139,16 +139,18 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
       struct: { type: struct.apiName },
     });
   for (const sharedProperty of shared.values()) compileProperty(sharedProperty, [sharedProperty.apiName]);
-  for (const type of [...document.objectTypes, ...document.interfaceTypes])
-    type.properties = Object.fromEntries(
+  // Link properties compile like object properties, so their Value Type, Shared Property and Struct references resolve.
+  for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes]) {
+    if (!type.properties) continue;
+    const properties = (type.properties = Object.fromEntries(
       Object.entries(type.properties).map(([name, property]) => [name, compileProperty(property)]),
-    );
-  for (const type of [...document.objectTypes, ...document.interfaceTypes])
-    for (const [name, property] of Object.entries(type.properties)) {
+    ));
+    for (const [name, property] of Object.entries(properties)) {
       const source = property.format?.currencyProperty;
-      if (source !== undefined && type.properties[source]?.schema.type !== 'string')
+      if (source !== undefined && properties[source]?.schema.type !== 'string')
         throw new Error(`Currency property ${source} of ${type.apiName}.${name} must be a string property of the same type`);
     }
+  }
   for (const fn of document.functionTypes) {
     fn.parameters = schema(fn.parameters);
     fn.returns = schema(fn.returns);

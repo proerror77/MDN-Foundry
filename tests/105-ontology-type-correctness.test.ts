@@ -76,3 +76,70 @@ test('the Workbench shows a currency amount in the currency its object records',
   assert.equal(fmt.formatCurrencyValue(1000, perObject, { currency: 'RMB¥' }), '1,000');
   assert.equal(fmt.formatCurrencyValue(1000, { kind: 'currency', currency: 'USD' }, { currency: 'CNY' }), 'US$1,000.00');
 });
+
+function membershipDocument(linkProperties: Record<string, Property>): OntologyDocument {
+  return {
+    id: 'LinkPropertyTypes',
+    version: '1',
+    valueTypes: [
+      { apiName: 'Email', version: '1', description: 'Email address', schema: { type: 'string', pattern: '^[^@\\s]+@[^@\\s]+$' } },
+    ],
+    sharedProperties: [
+      { apiName: 'confidence', description: 'Confidence from 0 to 1', schema: { type: 'number', minimum: 0, maximum: 1 }, required: false },
+    ],
+    structTypes: [
+      { apiName: 'Window', description: 'Time window', fields: { start: { type: 'string' }, end: { type: 'string' } }, required: ['start'] },
+    ],
+    objectTypes: ['Person', 'Team'].map(apiName => ({
+      apiName,
+      displayName: apiName,
+      description: apiName,
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: { id: { description: 'ID', schema: { type: 'string' }, required: true } },
+      interfaces: {},
+    })),
+    interfaceTypes: [],
+    linkTypes: [
+      {
+        apiName: 'Membership',
+        description: 'Person in a team',
+        from: { type: 'Person', name: 'teams', cardinality: 'many' },
+        to: { type: 'Team', name: 'members', cardinality: 'many' },
+        properties: linkProperties,
+      },
+    ],
+    actionTypes: [],
+    functionTypes: [],
+    dataSources: [],
+  };
+}
+
+test('a Link property is validated by the Value Type, Shared Property or Struct it references', () => {
+  const model = new Ontology(membershipDocument({
+    contact: { description: 'Contact email', schema: {}, required: false, valueType: { name: 'Email', version: '1' } },
+    confidence: { description: 'Shared property', schema: {}, required: false, sharedProperty: 'confidence' },
+    window: { description: 'Membership window', schema: {}, required: false, struct: { type: 'Window' } },
+  }));
+  const valid = { contact: 'ana@example.com', confidence: 0.5, window: { start: '2026-01-01', end: '2026-06-30' } };
+  assert.deepEqual(model.parseLinkProperties('Membership', valid), valid);
+  const invalid: [string, unknown][] = [
+    ['contact', 42],
+    ['contact', 'not an email'],
+    ['confidence', 2],
+    ['window', { end: '2026-06-30' }],
+  ];
+  for (const [name, value] of invalid)
+    assert.throws(() => model.parseLinkProperties('Membership', { [name]: value }), Error, `${name}: ${JSON.stringify(value)}`);
+});
+
+test('a Link property that references an unknown reusable type or a missing currency property fails to compile', () => {
+  const link = (property: Property) => () => new Ontology(membershipDocument({ value: property }));
+  assert.throws(link({ description: 'Email', schema: {}, required: false, valueType: { name: 'Missing', version: '1' } }), /Unknown pinned Value Type Missing@1/);
+  assert.throws(link({ description: 'Score', schema: {}, required: false, sharedProperty: 'missing' }), /Unknown Shared Property missing/);
+  assert.throws(link({ description: 'Window', schema: {}, required: false, struct: { type: 'Missing' } }), /Unknown Struct Type Missing/);
+  assert.throws(
+    link({ description: 'Fee', schema: { type: 'number' }, required: false, format: { kind: 'currency', currencyProperty: 'feeCurrency' } }),
+    /currency property/i,
+  );
+});
