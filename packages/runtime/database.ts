@@ -36,6 +36,7 @@ import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeTimeSeries } from './time-series-sync.js';
 import { initializeEditHistory } from './edit-history.js';
 import { initializeMaterializations } from './materializations.js';
+import { initializeQueryUsage } from './query-usage.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { activeProfiles, chargeProfiles, profileDatabase, type DatabaseProfile } from '../core/database-profile.js';
@@ -1140,6 +1141,7 @@ export class Database {
     await initializeComponentOAuthGrants(this);
     await initializeFunctionInvocations(this);
     await initializeExecutionTrace(this);
+    await initializeQueryUsage(this);
     await initializeIndexing(this);
     await initializeDataConnections(this);
     await initializePipelines(this);

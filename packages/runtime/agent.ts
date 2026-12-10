@@ -2,7 +2,8 @@ import { ObjectSets, evaluateSetViewSchema, aggregateSetViewSchema, saveSetSchem
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, digest, InvalidInput, requireScope } from '../core/identity.js';
-import { bindOperationTiming, timeOperation } from '../core/operation-timing.js';
+import { bindOperationTiming, currentWorkerRun, timeOperation } from '../core/operation-timing.js';
+import { foundryEnv } from '../core/env-compat.js';
 import { combineClassification, internalClassification, isProtected } from '../ontology/classification.js';
 import { appendTrace, type TraceEvent } from './execution-trace.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
@@ -29,6 +30,7 @@ import type { Classification } from '../ontology/classification.js';
 import { cognitiveContextSchema, requireDecisionVersion, validateCognitive } from './cognitive-workflow.js';
 import type { AgentTaskPrompt, AgentTaskWorkflow } from './agent-task.js';
 import { catalogue, checkAgentCapability, describeAgentResources, taskCatalogueScope } from './agent-catalogue.js';
+import { measureQueryUsage } from './query-usage.js';
 export { Clarification } from './clarification.js';
 export interface AgentTool { description: string; schema: z.ZodType; invoke(input: unknown): Promise<unknown> }
 export interface AgentDriver {
@@ -334,7 +336,16 @@ export class OntologyAgent {
       z.strictObject({ names: z.array(z.string()).min(1).max(16).optional() }),
       async ({ names }) => names ? describeAgentResources(model, access, sandbox, names) : catalogue(model, access, sandbox, undefined, true));
     add('query_ontology', 'Query Object or Interface sets, optionally reached through a Link. Independent queries run together. Read cursor before assuming completeness.',
-      z.strictObject({ scenarioId:z.uuid().optional(), queries: z.array(querySchema).min(1).max(20) }), async ({ queries,scenarioId }) => { const graph = new Objects(this.db,await view(scenarioId),access); return Promise.all(queries.map((query: z.input<typeof querySchema>) => graph.query(query))); });
+      z.strictObject({ scenarioId:z.uuid().optional(), queries: z.array(querySchema).min(1).max(20) }), async ({ queries, scenarioId }) => {
+        const graph = new Objects(this.db, await view(scenarioId), access);
+        const query = queries.length === 1 ? queries[0] : undefined;
+        const workerRunId = currentWorkerRun(task.id);
+        if (workerRunId && foundryEnv('QUERY_USAGE_RECEIPTS') === 'true' && !workflow &&
+          !scenarioId && query && !query.asOf && !query.cursor) {
+          return [await measureQueryUsage(this.db, task, workerRunId, access, model, query, () => graph.query(query))];
+        }
+        return Promise.all(queries.map(query => graph.query(query)));
+      });
     add(
       'follow_links',
       'Read paginated objects related by published Links (default limit 50, max 200 per link). Returns { items, cursor, truncated, limit } per link; follow cursor for additional pages.',
