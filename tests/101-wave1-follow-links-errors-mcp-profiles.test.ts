@@ -29,6 +29,7 @@ import { OntologyAgent, type AgentDriver } from '../packages/runtime/agent.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
+import { MAX_FOLLOW_CURSOR_BYTES } from '../packages/runtime/follow-cursor.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
@@ -538,6 +539,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     const rlsMetadata = new Metadata(rlsDb, wave1Ontology.id);
     const hubRef = { type: 'Hub', id: 'hub-main' };
     const hubOtherRef = { type: 'Hub', id: 'hub-secondary' };
+    const btHubRef = { type: 'Hub', id: 'hub-bt' };
 
     // Seed 175 HubItems in org-alpha (125 public, 50 secret, mix of null & numeric priorities), plus 10 Alice private notes, plus 25 Bob org-beta items.
     let k1Timestamp = '';
@@ -557,7 +559,8 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
           ref: { type: 'HubItem', id },
           properties: {
             id,
-            title: `Title-${String((i * 13) % 100).padStart(2, '0')}-${id}`,
+            title: i === 1 ? `A${'é'.repeat(1200)}` : i === 2 ? `B${'é'.repeat(650)}`
+              : `Title-${String((i * 13) % 100).padStart(2, '0')}-${id}`,
             priority,
             visibility,
             ...(visibility === 'secret' ? { allowedGroup: 'alpha-elevated' } : {}),
@@ -588,7 +591,6 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       await new Promise(resolve => setTimeout(resolve, 25));
 
       // Unlink 25 items in a secondary historical hub? Keep hub-main at 175 for live tests and also create a dedicated bitemporal hub with 120->100 unlinks!
-      const btHubRef = { type: 'Hub', id: 'hub-bt' };
       await orgGraph.create(btHubRef, { id: 'hub-bt', title: 'Bitemporal Hub', status: 'draft' });
       const btLinks = [];
       for (let i = 1; i <= 120; i++) {
@@ -665,6 +667,80 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       return { status: res.status, headers: res.headers, body: (await res.json()) as Record<string, unknown> };
     };
 
+    await t.test('HTTP and MCP preserve legacy arrays and support explicit pagination', async () => {
+      const client = new McpClient({ name: 'follow-compat-test', version: '1.0.0' });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+        requestInit: { headers: { Authorization: 'Bearer tok-alice' } },
+      }));
+      const http = async (operation: string, input: Record<string, unknown>) => {
+        const result = await postService('tok-alice', operation, input);
+        return { status: result.status, body: result.body };
+      };
+      const mcp = async (operation: string, input: Record<string, unknown>) => {
+        const result = await client.callTool({ name: `ontology_${operation}`, arguments: input });
+        if (result.isError) {
+          const error = result.structuredContent as Record<string, unknown>;
+          return { status: error.status, body: error };
+        }
+        const [content] = result.content as Array<{ type: string; text: string }>;
+        assert.equal(content?.type, 'text');
+        return { status: 200, body: JSON.parse(content!.text) as Record<string, unknown> };
+      };
+      const live = { _organization: 'org-alpha', object: btHubRef, link: 'items' };
+      const historical = { ...live, as: 'Hub', asOf: { knowledgeAt: k1Timestamp } };
+      type RelatedObject = { ref: { id: string } };
+      const ids = (items: RelatedObject[]) => items.map(item => item.ref.id);
+      try {
+        for (const call of [http, mcp]) {
+          const overflow = await call('follow_links', { ...live, object: hubRef });
+          assert.equal(overflow.status, 409);
+          assert.equal(overflow.body.code, 'LIMIT_EXCEEDED');
+          for (const { operation, input, count } of [
+            { operation: 'follow_links', input: live, count: 100 },
+            { operation: 'follow_as_of', input: historical, count: 120 },
+          ]) {
+            const legacy = await call(operation, input);
+            assert.equal(legacy.status, 200);
+            assert.ok(Array.isArray(legacy.body));
+            const expected = Array.from({ length: count }, (_, i) => `item-${String(i + 1).padStart(3, '0')}`);
+            assert.deepEqual([...ids(legacy.body)].sort(), expected);
+
+            const first = await call(operation, { ...input, truncate: true });
+            assert.equal(first.status, 200);
+            assert.equal(first.body.limit, 50);
+            assert.equal(first.body.truncated, true);
+            assert.equal(typeof first.body.cursor, 'string');
+            assert.deepEqual(ids(first.body.items as RelatedObject[]), expected.slice(0, 50));
+
+            // The continuation field alone also opts in, with the existing default page size.
+            const next = await call(operation, { ...input, cursor: first.body.cursor });
+            assert.equal(next.status, 200);
+            assert.deepEqual(ids(next.body.items as RelatedObject[]), expected.slice(50, 100));
+            assert.equal(next.body.truncated, count > 100);
+
+            const orderBy = [{ property: 'title', direction: 'asc' }];
+            const oversized = await call(operation, { ...input, orderBy, limit: 1 });
+            assert.equal(oversized.status, 400);
+            assert.equal(oversized.body.code, 'INVALID_INPUT');
+            assert.equal(oversized.body.cursor, undefined);
+            assert.equal(oversized.body.items, undefined);
+
+            const bounded = await call(operation, { ...input, orderBy, limit: 2 });
+            assert.equal(bounded.status, 200);
+            assert.deepEqual(ids(bounded.body.items as RelatedObject[]), expected.slice(0, 2));
+            assert.equal(typeof bounded.body.cursor, 'string');
+            assert.ok(Buffer.byteLength(String(bounded.body.cursor)) <= MAX_FOLLOW_CURSOR_BYTES);
+            const resumed = await call(operation, { ...input, orderBy, limit: 2, cursor: bounded.body.cursor });
+            assert.equal(resumed.status, 200);
+            assert.equal((resumed.body.items as RelatedObject[]).length, 2);
+            assert.ok(ids(resumed.body.items as RelatedObject[]).every(id => !expected.slice(0, 2).includes(id)));
+          }
+        }
+      } finally {
+        await client.close();
+      }
+    });
+
     // ------------------------------------------------------------------
     // 1. ontology_follow_links: 175 links default pagination, full walk, orderBy, cursor rejection, complete:true 409 LIMIT_EXCEEDED
     // ------------------------------------------------------------------
@@ -674,6 +750,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         _organization: 'org-alpha',
         object: hubRef,
         link: 'items',
+        truncate: true,
       });
       assert.equal(first.status, 200);
       const firstItems = first.body.items as Array<{ ref: { id: string } }>;
@@ -691,6 +768,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
           _organization: 'org-alpha',
           object: hubRef,
           link: 'items',
+          truncate: true,
           ...(cursor ? { cursor } : {}),
         });
         assert.equal(page.status, 200);
@@ -772,7 +850,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         ['item-175', 'item-174', 'item-173', 'item-172', 'item-171'],
       );
 
-      // Tampered / malformed / cross-object / cross-link / cross-orderBy / cross-owner cursor rejected 400 INVALID_INPUT
+      // Malformed or mismatched query cursors are rejected with 400 INVALID_INPUT.
       const firstCursor = String(first.body.cursor);
       for (const badReq of [
         { _organization: 'org-alpha', object: hubRef, link: 'items', cursor: 'not-valid-base64!!!' },
@@ -886,6 +964,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         _organization: 'org-alpha',
         object: hubRef,
         link: 'privateNotes',
+        truncate: true,
       });
       assert.equal(carolPriv.status, 200);
       assert.deepEqual(carolPriv.body.items, []);
@@ -922,7 +1001,6 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     // 3. ontology_follow_as_of: batched pagination, orderBy, cursor validation, complete: true LIMIT_EXCEEDED
     // ------------------------------------------------------------------
     await t.test('ontology_follow_as_of supports batched pagination, orderBy, cursor validation, RLS/policy filtering, and complete:true LIMIT_EXCEEDED', async () => {
-      const btHubRef = { type: 'Hub', id: 'hub-bt' };
       // Live hub-bt currently has 100 items, but at k1Timestamp it had 120 items!
       const liveCheck = await postService('tok-alice', 'follow_links', {
         _organization: 'org-alpha',
@@ -943,6 +1021,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
           object: btHubRef,
           link: 'items',
           asOf: { knowledgeAt: k1Timestamp },
+          truncate: true,
           ...(cursor ? { cursor } : {}),
         });
         assert.equal(page.status, 200);

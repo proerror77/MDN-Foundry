@@ -15,6 +15,7 @@ import { Metadata, type Bindings } from './metadata.js';
 import { Access, PermissionDenied, TaskResult, type Requirement } from './access.js';
 import { Scenarios, createScenarioSchema } from './scenarios.js';
 import { Objects, querySchema } from './objects.js';
+import { MAX_FOLLOW_CURSOR_BYTES } from './follow-cursor.js';
 import { orderSchema } from './query-filter.js';
 import { Actions } from './actions.js';
 import { Functions } from './functions.js';
@@ -344,7 +345,7 @@ export class OntologyAgent {
           link: z.string().min(1),
           as: z.string().min(1).optional(),
           limit: z.number().int().min(1).max(200).optional(),
-          cursor: z.string().min(1).max(2048).optional(),
+          cursor: z.string().min(1).max(MAX_FOLLOW_CURSOR_BYTES).optional(),
           orderBy: orderSchema.optional(),
           truncate: z.boolean().optional(),
         })).min(1).max(20),

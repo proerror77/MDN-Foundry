@@ -73,7 +73,8 @@ import {
   markDecisionReadySchema,
 } from './decision-loop.js';
 import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
-import { asOfSchema, followLinksAsOfPage } from './bitemporal.js';
+import { asOfSchema } from './bitemporal.js';
+import { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, MAX_FOLLOW_CURSOR_BYTES, MAX_FOLLOW_LINKS_LIMIT } from './follow-cursor.js';
 import { orderSchema } from './query-filter.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
@@ -355,27 +356,26 @@ const editPolicySchema = z.strictObject({ type: z.string(), policy: conflictPoli
 const effectStatusSchema = z.strictObject({ requestId: z.string().min(1).max(128) });
 const retryEffectSchema = z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/) });
 const readObjectSchema = z.strictObject({ object: objectRefSchema, scenarioId: z.uuid().optional() });
-const followLinksSchema = z.strictObject({
-  object: objectRefSchema,
-  link: z.string().min(1),
-  as: z.string().min(1).optional(),
-  scenarioId: z.uuid().optional(),
-  limit: z.number().int().min(1).max(500).optional(),
-  cursor: z.string().min(1).max(2048).optional(),
+const followPageFields = {
+  limit: z.number().int().min(1).max(MAX_FOLLOW_LINKS_LIMIT).optional(),
+  cursor: z.string().min(1).max(MAX_FOLLOW_CURSOR_BYTES).optional(),
   orderBy: orderSchema.optional(),
   truncate: z.boolean().optional(),
   complete: z.boolean().optional(),
+};
+const followLinksSchema = z.strictObject({
+  object: objectRefSchema,
+  link: z.string(),
+  as: z.string().min(1).optional(),
+  scenarioId: z.uuid().optional(),
+  ...followPageFields,
 });
 const followAsOfSchema = z.strictObject({
   object: objectRefSchema,
   link: z.string().min(1),
   as: z.string().min(1).optional(),
   asOf: asOfSchema,
-  limit: z.number().int().min(1).max(500).optional(),
-  cursor: z.string().min(1).max(2048).optional(),
-  orderBy: orderSchema.optional(),
-  truncate: z.boolean().optional(),
-  complete: z.boolean().optional(),
+  ...followPageFields,
 });
 const objectViewInputSchema = z.strictObject({ type: z.string() });
 const exploreGraphSchema = graphSchema.extend({ scenarioId: z.uuid().optional() });
@@ -819,24 +819,15 @@ export function ontologyServices(
   );
   register(
     'follow_as_of',
-    'Traverse links of an object at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate with pagination (default limit 50, max 500) under current permissions.',
+    'Read an array of related objects at a bi-temporal coordinate under current permissions. Set limit, cursor, orderBy, truncate, or complete to request a page (default limit 50, max 500).',
     followAsOfSchema,
     false,
-    async (a, input) =>
-      followLinksAsOfPage(
-        new Objects(db, await active(), a),
-        input.object,
-        input.link,
-        input.as ?? input.object.type,
-        input.asOf,
-        {
-          limit: input.limit,
-          cursor: input.cursor,
-          orderBy: input.orderBy,
-          truncate: input.truncate,
-          complete: input.complete,
-        },
-      ),
+    async (a, { object, link, as = object.type, asOf, ...page }) => {
+      const graph = new Objects(db, await active(), a);
+      return Object.values(page).some(value => value !== undefined)
+        ? graph.followPage(object, link, as, page, asOf)
+        : graph.follow(object, link, as, undefined, asOf);
+    },
   );
   register(
     'materialize',
@@ -1026,22 +1017,15 @@ export function ontologyServices(
   );
   register(
     'follow_links',
-    'Read paginated objects related by a published Link (default limit 50, max 500, truncate: true). Follow cursor for additional pages, or pass complete: true to fail closed on overflow.',
+    'Read an array of up to 100 related objects, with an error on overflow. Set limit, cursor, orderBy, truncate, or complete to request a page (default limit 50, max 500).',
     followLinksSchema,
     false,
-    async (a, input) =>
-      new Objects(db, await view(a, input.scenarioId), a).followPage(
-        input.object,
-        input.link,
-        input.as ?? input.object.type,
-        {
-          limit: input.limit,
-          cursor: input.cursor,
-          orderBy: input.orderBy,
-          truncate: input.truncate,
-          complete: input.complete,
-        },
-      ),
+    async (a, { object, link, as = object.type, scenarioId, ...page }) => {
+      const graph = new Objects(db, await view(a, scenarioId), a);
+      return Object.values(page).some(value => value !== undefined)
+        ? graph.followPage(object, link, as, page)
+        : graph.follow(object, link, as, DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT);
+    },
   );
   register(
     'object_view',
