@@ -27,6 +27,7 @@ import type { Classification } from '../ontology/classification.js';
 import { cognitiveContextSchema, requireDecisionVersion, validateCognitive } from './cognitive-workflow.js';
 import type { AgentTaskPrompt, AgentTaskWorkflow } from './agent-task.js';
 import { catalogue, checkAgentCapability, describeAgentResources, taskCatalogueScope } from './agent-catalogue.js';
+import { resolveConfiguredTask, workflowLlmClassification } from './configured-workflow.js';
 export { Clarification } from './clarification.js';
 export interface AgentTool { description: string; schema: z.ZodType; invoke(input: unknown): Promise<unknown> }
 export interface AgentDriver {
@@ -86,7 +87,7 @@ function labelledReferences(value: unknown, access: Access, model: PublishedOnto
 export class OntologyAgent {
   constructor(private readonly db: Database, private readonly metadata: Metadata, private readonly tasks: Tasks,
     private readonly capabilities: Capabilities, private readonly driver: AgentDriver,
-    private readonly options: { sandbox?: boolean; onFunctionChunk?: (task: Task, functionName: string, chunk: string) => Promise<void> } = {}) {}
+    private readonly options: { sandbox?: boolean; configuredWorkflows?: boolean; onFunctionChunk?: (task: Task, functionName: string, chunk: string) => Promise<void> } = {}) {}
   run(task: Task, outerSignal: AbortSignal) {
     return currentTaskExecution.run({ task, tasks: this.tasks },
       () => this.db.measureQueries(queryCount => this.execute(task, outerSignal, queryCount)));
@@ -98,11 +99,15 @@ export class OntologyAgent {
     const model = await this.metadata.get(task.release), stopped = new AbortController();
     const signal = AbortSignal.any([outerSignal, stopped.signal, AbortSignal.timeout(120000)]);
     this.metadata.checkBindings(model, this.capabilities);
+    const configured = await resolveConfiguredTask(this.db, this.metadata, model, task,
+      this.options.configuredWorkflows ? this.driver : undefined);
+    const modelName = configured?.configuration.model.name ?? this.driver.model;
+    const provider = configured ? configured.configuration.model.provider : this.driver.provider;
     const access = await Access.load(this.db, principal, undefined, [model.document.id]);
     const sandbox = this.options.sandbox === true;
     const requireCapability = (kind: 'action' | 'function', name: string) =>
       checkAgentCapability(model, sandbox, kind, name);
-    const executionContext = { task, tasks: this.tasks, executor: { kind: 'agent' as const, id: 'eigos-ontology:' + this.driver.model } };
+    const executionContext = { task, tasks: this.tasks, executor: { kind: 'agent' as const, id: 'eigos-ontology:' + modelName } };
     if (task.input.placeContinuation) {
       const started = performance.now();
       try {
@@ -138,12 +143,17 @@ export class OntologyAgent {
         return new TaskResult(direct.result, []);
       }
     }
-    const egress = new ModelEgress(this.db, principal.owner, this.driver.model, this.driver.provider);
-    let disclosed = combineClassification(internalClassification, model.document.classification, task.input.classification);
+    const egress = new ModelEgress(this.db, principal.owner, modelName, provider);
+    const decideEgress = async (required: Classification) => {
+      await configured?.assertActive();
+      return egress.decide(required, Boolean(configured));
+    };
+    let disclosed = combineClassification(configured ? workflowLlmClassification(model, cognitive?.object.type)
+      : internalClassification, model.document.classification, task.input.classification);
     const objects = new Objects(this.db, model, access), context = { principal, objects, signal, taskId: task.id, execution: executionContext };
     const steps: { tool: string; startedAt: string; durationMs: number; outcome: string }[] = [];
     const scenarios = new Scenarios(this.db);
-    const workflow = this.capabilities.taskWorkflow?.({
+    const workflow = configured ? undefined : this.capabilities.taskWorkflow?.({
       task, tasks: this.tasks, metadata: this.metadata, actions: this.capabilities.actions, access, model, signal,
     });
     const anchor = { owner: task.owner, release: model.release, projection: model.projection, taskId: task.id };
@@ -171,7 +181,7 @@ export class OntologyAgent {
     };
     const functionContext = async (id?: string, functionName?:string) => ({ ...context, objects: new Objects(this.db,await view(id),access),
       ...(functionName && this.options.onFunctionChunk ? {onChunk: async (chunk:string) => {
-        if (!(await egress.decide(combineClassification(disclosed,access.exportedClassification()))).allowed) throw new ModelEgressDenied();
+        if (!(await decideEgress(combineClassification(disclosed,access.exportedClassification()))).allowed) throw new ModelEgressDenied();
         await this.tasks.current(task);
         await this.options.onFunctionChunk!(task,functionName,chunk);
       }} : {}) });
@@ -215,7 +225,7 @@ export class OntologyAgent {
           await access.refresh();
           await this.tasks.current(task);
           await checkLegacyEvidence();
-          const check = await egress.decide(disclosed);
+          const check = await decideEgress(disclosed);
           proof = check.policyDigest;
           if (!check.allowed) throw new ModelEgressDenied();
           const scoped = await captureEvidence(check.clearance, () => access.measureEgress(async () => {
@@ -235,7 +245,7 @@ export class OntologyAgent {
           }, check.clearance));
           await checkLegacyEvidence();
           const classification = combineClassification(disclosed, scoped.classification);
-          const decision = await egress.decide(classification);
+          const decision = await decideEgress(classification);
           proof = decision.policyDigest;
           if (!decision.allowed || workflow && isProtected(classification)) throw new ModelEgressDenied();
           if (!await access.canDisclose(scoped.requirements)) {
@@ -266,7 +276,7 @@ export class OntologyAgent {
           if (!completion || 'result' in completion.completion) await workflowSession?.recordEvent(name, input, output);
           // Trace storage and workflow capture can wait on PostgreSQL. Check the
           // current model grant again immediately before handing off the reply.
-          const delivery = await egress.decide(combineClassification(disclosed, classification));
+          const delivery = await decideEgress(combineClassification(disclosed, classification));
           proof = delivery.policyDigest;
           if (!delivery.allowed) throw new ModelEgressDenied();
           if (!await access.canDisclose(scoped.requirements)) {
@@ -296,12 +306,12 @@ export class OntologyAgent {
           } else {
             step.outcome = error instanceof ModelEgressDenied ? 'blocked' : 'failed';
           }
-          if (error instanceof ModelEgressDenied || error instanceof PermissionDenied && this.driver.provider) {
+          if (error instanceof ModelEgressDenied || error instanceof PermissionDenied && provider) {
             if (proof) await recordModelTrace({ kind: 'egress', state: 'blocked', policyDigest: proof,
               code: error instanceof PermissionDenied ? 'tool_permission_denied' : blockCode });
             throw new ModelEgressDenied();
           }
-          if (this.driver.provider) throw new Error('Model tool operation failed');
+          if (provider) throw new Error('Model tool operation failed');
           throw error;
         } finally {
           cognitiveBusy = false;
@@ -427,7 +437,7 @@ export class OntologyAgent {
       return completedResult({ proposal: { scenarioId, revision } });
     });
 
-    const initialDecision = await egress.decide(disclosed);
+    const initialDecision = await decideEgress(disclosed);
     let visibleCatalogue: ReturnType<typeof catalogue>;
     let profileInstructions: string[] = [];
     let initialRequirements: Requirement[];
@@ -467,7 +477,7 @@ export class OntologyAgent {
           .map(hint => hint.text)) };
       }, initialDecision.clearance));
       disclosed = combineClassification(disclosed, initial.classification);
-      if (!(await egress.decide(disclosed)).allowed || !await access.canDisclose(initial.requirements)
+      if (!(await decideEgress(disclosed)).allowed || !await access.canDisclose(initial.requirements)
         || workflow && isProtected(disclosed)) throw new ModelEgressDenied();
       visibleCatalogue = initial.result.catalogue;
       profileInstructions = initial.result.instructions;
@@ -508,27 +518,48 @@ export class OntologyAgent {
         userRequest: taskPrompt?.userRequest ?? userRequest, ...taskPrompt?.context, ontology: visibleCatalogue }),
     ].join('\n');
     const replay = await workflowSession?.prepareReplay?.();
-    await recordModelTrace({ kind: 'model', state: 'started', model: this.driver.model, attempt });
-    const execution = Promise.resolve().then(async () => {
-      const delivery = await egress.decide(disclosed);
-      if (!delivery.allowed || !await access.canDisclose(initialRequirements)) {
+    if (configured) await recordModelTrace({ kind: 'workflow-model', attempt, workflow: configured.configuration.workflow,
+      configurationDigest: configured.configurationDigest, effectiveModel: configured.configuration.model });
+    await recordModelTrace({ kind: 'model', state: 'started', model: modelName, attempt });
+    const authorizeSend = async () => {
+      if (configured) {
+        await access.refresh();
+        await this.tasks.current(task);
+      }
+      const delivery = await decideEgress(disclosed);
+      if (!delivery.allowed || !await access.canDisclose(configured ? access.dataRequirements() : initialRequirements)) {
         await recordModelTrace({ kind: 'egress', state: 'blocked', policyDigest: delivery.policyDigest,
           code: delivery.allowed ? 'access_revoked' : 'egress_policy_denied' });
         throw new ModelEgressDenied();
       }
       signal.throwIfAborted();
+      if (configured && closing) throw new ModelEgressDenied();
+    };
+    const execution = Promise.resolve().then(async () => {
+      await authorizeSend();
+      if (configured) return timeOperation('model_session', async () => {
+        try {
+          await configured.driver.runConfigured(prompt, tools, signal, configured.configuration, authorizeSend);
+        } catch (error) {
+          if (error instanceof ProviderBudgetExceeded || error instanceof ModelEgressDenied) throw error;
+          signal.throwIfAborted();
+          throw new Error('Configured Workflow model session failed');
+        }
+      });
       return replay ? replay(tools) : timeOperation('model_session', () => this.driver.run(prompt, tools, signal));
     });
     try {
       const output = await Promise.race([completed, execution.then(() => { throw new Error('Agent ended without returning a Function result or requesting clarification'); })]);
       const result = workflowSession ? await workflowSession.complete(output) : output;
       const durationMs = Math.round(performance.now() - started);
-      await recordModelTrace({ kind: 'model', state: 'completed', model: this.driver.model, attempt, durationMs });
+      await recordModelTrace({ kind: 'model', state: 'completed', model: modelName, attempt, durationMs });
       return new TaskResult({ ...(result && typeof result === 'object' && !Array.isArray(result) ? result : { value: result }), elapsedMs: Date.now() - task.created_at.getTime(),
-        execution: { model: this.driver.model, release: model.release, durationMs, sqlStatements: queryCount(), steps } }, await access.finalDataRequirements());
+        execution: { model: modelName, release: model.release, durationMs, sqlStatements: queryCount(), steps,
+          ...(configured ? { workflow: configured.configuration.workflow, configurationDigest: configured.configurationDigest,
+            effectiveModel: configured.configuration.model } : {}) } }, await access.finalDataRequirements());
     } catch (error) {
       const state = error instanceof Clarification || error instanceof ProviderBudgetExceeded ? 'paused' : outerSignal.aborted ? 'canceled' : 'failed';
-      await recordModelTrace({ kind: 'model', state, model: this.driver.model, attempt, durationMs: Math.round(performance.now() - started) });
+      await recordModelTrace({ kind: 'model', state, model: modelName, attempt, durationMs: Math.round(performance.now() - started) });
       throw error;
     } finally { stopped.abort(); await execution.catch(() => {}); }
   }

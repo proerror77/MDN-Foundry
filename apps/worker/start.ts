@@ -19,7 +19,7 @@ export function createWorker(
   capabilities: InstalledRuntime,
   driver: AgentDriver,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { dataConnections?: DataConnectionOptions; agentsSessionBridge?: MdnAgentsSessionBridge },
+  options?: { dataConnections?: DataConnectionOptions; agentsSessionBridge?: MdnAgentsSessionBridge; configuredWorkflows?: boolean },
 ): Worker {
   const tasks = new Tasks(db, metadata);
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
@@ -37,7 +37,9 @@ export function createWorker(
   const pipelineSync = connOpts
     ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
     : undefined;
-  const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, { sandbox: db.sandboxEnabled });
+  const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {
+    sandbox: db.sandboxEnabled, configuredWorkflows: options?.configuredWorkflows,
+  });
   const agentsBridge = options?.agentsSessionBridge ?? configuredMdnAgentsSessionBridge(env, db);
   const agent = agentsBridge ? agentsBridge.wrapAgent(ontologyAgent) : ontologyAgent;
   return new Worker(

@@ -457,6 +457,10 @@ export class Functions {
   async invoke(model: PublishedOntology, name: string, input: Record<string, unknown>, context: FunctionContext, options?: InvokeOptions) {
     const access = context.objects.access;
     const definition = model.functions.get(name);
+    const configuredProposal = Boolean(context.execution?.task.cognitive_context?.workflowLlmDigest);
+    if (configuredProposal && (!definition || definition.source || definition.kind === 'model'
+      || definition.implementation?.kind === 'component' && definition.implementation.models?.length))
+      throw new Conflict('Configured Workflow proposal tools cannot use a separate Model or Source route');
     if (!definition) {
       const applied = await this.resolveAppliedComponent(model.document.id, name);
       if (applied) {
@@ -492,7 +496,7 @@ export class Functions {
       return this.measure(model, definition, context, async metrics => {
         const readScope = createBoundedReadsScope(context.objects);
         const activeComputeRegistry = options?.computeRegistry ?? this.computeRegistry;
-        const computeBridge =
+        const computeBridge = configuredProposal ? undefined :
           context.compute
           ?? (activeComputeRegistry
             ? activeComputeRegistry.createFunctionComputeBridge(access, model, name, {
@@ -505,7 +509,7 @@ export class Functions {
         const handlerContext: FunctionContext = {
           ...context,
           objects: readScope.objects,
-          ...(computeBridge ? { compute: computeBridge } : {}),
+          ...(configuredProposal || computeBridge ? { compute: computeBridge } : {}),
         };
         let output: unknown;
         try {
