@@ -1,0 +1,438 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { test, type TestContext } from 'node:test';
+import { createHostApp } from '../apps/gateway/host.js';
+import { createWorker } from '../apps/worker/start.js';
+import { readConfig } from '../packages/core/config.js';
+import { ontologySchema } from '../packages/ontology/schema.js';
+import { digest } from '../packages/core/identity.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Automation } from '../packages/runtime/automation.js';
+import { ModelEgress, setModelClearance } from '../packages/runtime/model-egress.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js';
+import type { WorkflowLlm, WorkflowLlmDriver, WorkflowLlmDriverConfiguration } from '../packages/runtime/workflow-llm.js';
+import { fixture, principal } from './platform-fixture.js';
+
+const mode = 'FOUNDRY_RULE_WORKFLOW_RESOLUTION';
+const token = 'synthetic-configured-workflow-token'.repeat(2);
+const targetType = 'TestRecord';
+const ref = (id: string) => ({ type: targetType, id });
+const objectParameter = {
+  type: 'object', properties: { type: { const: targetType }, id: { type: 'string' } },
+  required: ['type', 'id'], additionalProperties: false,
+} as const;
+const destination = { provider: 'synthetic-provider', name: 'fixture-configured-model' };
+const legacyModel = { provider: 'synthetic-legacy-provider', name: 'fixture-default-model' };
+const baseline: WorkflowLlm = { model: destination, systemPrompt: '  Isolated baseline système.\n' };
+const revised: WorkflowLlm = { model: { ...destination, name: 'fixture-revised-model' }, systemPrompt: 'Isolated revised system.\n\n' };
+const goal = 'Propose one Scenario-only edit.';
+const ownerClassification = { sensitivity: 'CONFIDENTIAL', compartments: ['fixture-workflow'] } as const;
+const body = (llm?: WorkflowLlm) => ({
+  name: 'Isolated configured workflow',
+  steps: [],
+  proposal: {
+    name: 'Propose record edit', goal, actions: ['StageEdit'], functions: ['ValidateEdit'],
+    mergeAction: 'MergeEdit', mergeObjectParameter: 'object',
+    validation: { function: 'ValidateEdit', objectParameter: 'object' }, reviewers: ['independent-fixture-reviewer'],
+    ...(llm ? { llm } : {}),
+  },
+});
+
+type Send = { configuration?: WorkflowLlmDriverConfiguration; context: { goal: string; scenarioId: string; object: { id: string; type: string }; revision: number }; prompt: string };
+async function modelFixture(t: TestContext) {
+  const sends: Send[] = [];
+  let configuredInvocations = 0;
+  let beforeSend: (() => Promise<void>) | undefined;
+  let deferNext = false;
+  let afterSend: (() => Promise<void>) | undefined;
+  const server = createServer(async (request, response) => {
+    try {
+      assert.equal(request.url, '/model');
+      assert.equal(request.method, 'POST');
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { prompt, configuration } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const context = JSON.parse(prompt.split('\n').at(-1)!);
+      assert.equal(context.goal, goal);
+      sends.push({ prompt, configuration, context });
+      const { object, scenarioId, revision } = context;
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify([
+        { tool: 'apply_action', input: { action: 'StageEdit', scenarioId, input: { object, revision } } },
+        { tool: 'evaluate_function', input: { function: 'ValidateEdit', scenarioId, input: { object } } },
+        { tool: 'submit_workflow_proposal', input: {} },
+      ]));
+    } catch {
+      response.writeHead(400).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const endpoint = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/model';
+  const run = async (...[prompt, tools, , configuration]: Parameters<WorkflowLlmDriver['run']>) => {
+    assert.equal(configuration, undefined);
+    await complete(prompt, tools);
+  };
+  async function complete(prompt: string, tools: Parameters<WorkflowLlmDriver['run']>[1],
+    configuration?: WorkflowLlmDriverConfiguration) {
+    assert.deepEqual([...tools.keys()].sort(), ['apply_action', 'evaluate_function', 'submit_workflow_proposal']);
+    const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ configuration, prompt }) });
+    assert.equal(response.status, 200);
+    const calls = await response.json() as { tool: string; input: unknown }[];
+    await afterSend?.();
+    for (const { tool, input } of calls) {
+      const output = await tools.get(tool)!.invoke(input);
+      if (tool === 'evaluate_function') assert.equal(output, true);
+    }
+  }
+  const driver: WorkflowLlmDriver = {
+    model: legacyModel.name, provider: legacyModel.provider, supportedModels: [baseline.model, revised.model], run,
+    async runConfigured(prompt, tools, _signal, configuration, authorizeSend) {
+      configuredInvocations++;
+      if (deferNext) {
+        deferNext = false;
+        throw new ProviderBudgetExceeded(destination.provider, new Date(Date.now() + 60_000).toISOString());
+      }
+      await beforeSend?.();
+      await authorizeSend();
+      await complete(prompt, tools, configuration);
+    },
+  };
+  return {
+    driver, sends, invocations: () => configuredInvocations,
+    beforeSend(hook?: () => Promise<void>) { beforeSend = hook; },
+    afterSend(hook?: () => Promise<void>) { afterSend = hook; },
+    defer() { deferNext = true; },
+  };
+}
+
+function staged(t: TestContext) {
+  const previous = process.env[mode];
+  process.env[mode] = 'published-v1';
+  t.after(() => {
+    if (previous === undefined) delete process.env[mode];
+    else process.env[mode] = previous;
+  });
+}
+
+async function installation(t: TestContext) {
+  const f = await fixture();
+  t.after(f.close);
+  const document = structuredClone(f.model.document);
+  document.version = '2';
+  document.objectTypes[0]!.classification = { ...ownerClassification, compartments: [...ownerClassification.compartments] };
+  document.functionTypes = [{
+    apiName: 'ValidateEdit', description: 'Read back the isolated Scenario edit',
+    parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+    returns: { type: 'boolean' },
+  }];
+  document.dataSources = [];
+  document.actionTypes = [{
+    apiName: 'StageEdit', description: 'Stage a synthetic change only',
+    parameters: { type: 'object', properties: { object: objectParameter, revision: { type: 'integer' } },
+      required: ['object', 'revision'], additionalProperties: false },
+    objectParameters: { object: targetType }, submissionCriteria: [],
+    result: { type: targetType, id: { parameter: 'object', path: ['id'] } },
+    rules: [{ op: 'editObject', object: { parameter: 'object' }, expectedRevision: { parameter: 'revision' },
+      properties: { name: { literal: 'isolated edit' } } }],
+  }, {
+    apiName: 'MergeEdit', description: 'Governed Scenario merge contract for review',
+    parameters: { type: 'object', properties: { object: objectParameter, revision: { type: 'integer' }, scenarioId: { type: 'string' } },
+      required: ['object', 'revision', 'scenarioId'], additionalProperties: false },
+    objectParameters: { object: targetType }, submissionCriteria: [],
+    result: { type: targetType, id: { parameter: 'object', path: ['id'] } },
+    rules: [{ op: 'applyScenario', scenario: { parameter: 'scenarioId' }, expectedRevision: { parameter: 'revision' },
+      objectTypes: [targetType], linkTypes: [] }],
+  }];
+  const capabilities = { ...assembleRuntime(f.db, document.functionTypes, new Map([
+    ['ValidateEdit', async (input, context) => {
+      assert.ok(context.objects.model.scenario);
+      return (await context.objects.read(input.object as ReturnType<typeof ref>)).properties.name === 'isolated edit';
+    }],
+  ])), projectTaskResult: (result: unknown) => result };
+  const parsed = ontologySchema.safeParse(document);
+  assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  const model = await f.metadata.publish(document, capabilities, f.publisher);
+  await setGrants(f.db, principal.owner, [...businessGrants(model), { resource: document.id, permission: 'manage_definition' }]);
+  await setGrants(f.db, 'fixture-manager', [...businessGrants(model), { resource: document.id, permission: 'manage_definition' }]);
+  const access = await Access.load(f.db, principal);
+  const objects = new Objects(f.db, model, access);
+  return {
+    ...f, document, model, capabilities, objects,
+    grant: (model: WorkflowLlm['model'], active = true, owner = principal.owner, covers = true) =>
+      setModelClearance(f.db, { owner, provider: model.provider, model: model.name, active,
+        clearance: covers ? ownerClassification : { sensitivity: 'INTERNAL', compartments: [] } }),
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof installation>>;
+async function gateway(t: TestContext, f: Fixture, driver?: WorkflowLlmDriver) {
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token,
+  });
+  const host = createHostApp(config, f.db, f.capabilities, f.model.document.id,
+    async credential => credential === token ? principal : { ...principal, owner: 'fixture-manager' },
+    undefined, { licenseGate: false, warmKernel: false, workflowLlmDriver: driver });
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  return async (operation: string, input: unknown, expected = 200, credential = token) => {
+    const response = await fetch('http://127.0.0.1:' + (server.address() as AddressInfo).port + '/ontology/services/' + operation, {
+      method: 'POST', headers: { authorization: 'Bearer ' + credential, 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const result = await response.json();
+    assert.equal(response.status, expected, JSON.stringify(result));
+    return result;
+  };
+}
+
+const publish = (id: string, revision: number) => ({ id, revision, targetType });
+const rule = (workflow: string) => ({ name: 'Configured Rule', workflow,
+  query: { type: targetType, where: { name: 'trigger' } }, enabled: true });
+const rows = async (f: Fixture, table: 'workflow_runs' | 'tasks' | 'execution_trace', where: string, id: string) =>
+  (await f.db.query(`SELECT * FROM ${f.db.schema}.${table} WHERE ${where}=$1`, [id])).rows;
+
+async function enqueue(f: Fixture, automation: Automation, id: string) {
+  await f.objects.create(ref(id), { id, name: 'trigger' });
+  assert.equal(await automation.scanObjectRules(true), true);
+  const [run, duplicate] = await rows(f, 'workflow_runs', "object_ref->>'id'", id);
+  assert.ok(run);
+  assert.equal(duplicate, undefined);
+  return run;
+}
+
+async function dispatch(f: Fixture, automation: Automation, run: string) {
+  assert.equal(await automation.runOne(), true);
+  const [current] = await rows(f, 'workflow_runs', 'id', run);
+  assert.equal(current?.state, 'waiting-proposal', current?.error);
+  assert.ok(current.proposal_task);
+  return current;
+}
+
+test('configured Rules keep their immutable revision through worker deferral, publication and recovery', async t => {
+  staged(t);
+  const log = t.mock.method(console, 'info', () => {});
+  const errors = t.mock.method(console, 'error', () => {});
+  const f = await installation(t);
+  const local = await modelFixture(t);
+  const call = await gateway(t, f, local.driver);
+  const automation = new Automation(f.db, f.metadata, f.capabilities.actions, local.driver);
+  const worker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {}, { configuredWorkflows: true });
+  await f.grant(baseline.model);
+  await f.grant(revised.model);
+  const original = await call('save_workflow', body(baseline));
+  await call('publish_workflow', publish(original.id, 1));
+  const binding = await call('save_rule', rule(original.id));
+  const draft = await call('save_workflow', { ...body(revised), id: original.id, revision: 1 });
+  const queued = await enqueue(f, automation, 'deferred');
+  assert.equal(queued.workflow_revision, 1);
+  const initial = await dispatch(f, automation, queued.id);
+  local.defer();
+  assert.equal(await worker.runOne(), true);
+  let [task] = await rows(f, 'tasks', 'id', initial.proposal_task);
+  assert.equal(task?.state, 'submitted');
+  assert.ok(task.available_at.getTime() > Date.now());
+  assert.equal(task.cognitive_context.workflowLlmDigest, queued.workflow_llm_digest);
+  assert.equal(task.input.message, goal);
+  assert.equal(JSON.stringify(task.cognitive_context).includes(baseline.systemPrompt.trim()), false);
+  assert.equal(local.sends.length, 0);
+
+  await call('publish_workflow', publish(original.id, draft.revision));
+  const next = await enqueue(f, automation, 'new-publication');
+  assert.equal(next.workflow_revision, 2);
+  const nextRun = await dispatch(f, automation, next.id);
+  assert.equal(await worker.runOne(), true);
+  assert.equal(await automation.runOne(), true);
+  await f.db.query(`UPDATE ${f.db.schema}.tasks SET available_at=now() WHERE id=$1`, [initial.proposal_task]);
+  assert.equal(await worker.runOne(), true);
+  assert.equal(await automation.runOne(), true);
+
+  const evidence = [];
+  for (const [run, llm, revision] of [[nextRun, revised, 2], [initial, baseline, 1]] as const) {
+    [task] = await rows(f, 'tasks', 'id', run.proposal_task);
+    assert.equal(task?.state, 'completed', task?.error);
+    const send = local.sends.find(({ context }) => context.scenarioId === run.proposal_scenario);
+    assert.ok(send);
+    const identity = { id: original.id, revision, step: body().proposal.name };
+    assert.deepEqual(send.configuration, { ...llm, workflow: identity });
+    assert.equal(send.prompt.includes(llm.systemPrompt.trim()), false);
+    assert.equal(task.result.execution.model, llm.model.name);
+    assert.deepEqual(task.result.execution.effectiveModel, llm.model);
+    assert.equal(task.result.execution.configurationDigest, digest(llm));
+    const trace = (await rows(f, 'execution_trace', 'task_id', task.id)).map(row => row.event);
+    const completed = trace.find(event => event.kind === 'model' && event.state === 'completed');
+    assert.ok(completed);
+    const provenance = trace.find(event => event.kind === 'workflow-model' && event.attempt === completed.attempt);
+    assert.deepEqual(provenance, { kind: 'workflow-model', attempt: provenance.attempt,
+      workflow: identity, configurationDigest: digest(llm), effectiveModel: llm.model });
+    assert.ok(trace.some(event => event.kind === 'model' && event.state === 'completed' &&
+      event.model === llm.model.name && event.attempt === provenance.attempt));
+    const decision = await new ModelEgress(f.db, principal.owner, llm.model.name, llm.model.provider)
+      .decide({ ...ownerClassification, compartments: [...ownerClassification.compartments] }, true);
+    assert.ok(trace.some(event => event.kind === 'egress' && event.state === 'allowed' && event.policyDigest === decision.policyDigest));
+    assert.equal(JSON.stringify(trace).includes(llm.systemPrompt.trim()), false);
+    const readback = await call('execution_trace', { taskId: task.id });
+    assert.ok(readback.events.some((event: Record<string, unknown>) => event.kind === 'workflow-model'
+      && event.configurationDigest === digest(llm) && event.attempt === completed.attempt));
+    assert.equal(JSON.stringify(readback).includes(llm.systemPrompt.trim()), false);
+    const [settled] = await rows(f, 'workflow_runs', 'id', run.id);
+    assert.equal(settled?.state, 'waiting-approval');
+    assert.equal((await f.objects.read(run.object_ref)).properties.name, 'trigger');
+    evidence.push({ run: run.id, task: task.id, scenario: run.proposal_scenario, ...provenance });
+  }
+  assert.equal(local.sends.length, 2);
+  assert.equal(await worker.runOne(), false);
+  assert.equal(await automation.runOne(), false);
+  for (const message of [...log.mock.calls, ...errors.mock.calls].flatMap(call => call.arguments).map(String)) {
+    assert.equal(message.includes(baseline.systemPrompt.trim()) || message.includes(revised.systemPrompt.trim()), false);
+  }
+  t.diagnostic(JSON.stringify({ binding: binding.id, release: f.model.release, evidence }));
+});
+
+test('configured admission and dispatch fail closed while unconfigured Rules keep the legacy driver', async t => {
+  staged(t);
+  t.mock.method(console, 'info', () => {});
+  t.mock.method(console, 'error', () => {});
+  const f = await installation(t);
+  const local = await modelFixture(t);
+  const closed = await gateway(t, f);
+  const call = await gateway(t, f, local.driver);
+  const automation = new Automation(f.db, f.metadata, f.capabilities.actions, local.driver);
+  const worker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {}, { configuredWorkflows: true });
+  const closedWorker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {});
+  const legacyOnly = { ...local.driver, runConfigured: undefined };
+  const incapable = await gateway(t, f, legacyOnly);
+  const incapableWorker = createWorker(f.db, f.metadata, f.capabilities, legacyOnly, {}, { configuredWorkflows: true });
+  const unsupportedDriver: WorkflowLlmDriver = { ...local.driver, supportedModels: [] };
+  const unsupportedWorker = createWorker(f.db, f.metadata, f.capabilities, unsupportedDriver,
+    {}, { configuredWorkflows: true });
+
+  const noSends = () => assert.equal(local.sends.length, 0);
+  await closed('save_workflow', body(baseline), 400);
+  await f.grant(baseline.model, true, 'fixture-manager');
+  assert.match(JSON.stringify(await call('save_workflow', body(baseline), 409)), /owner clearance/i);
+  await f.grant(baseline.model, true, principal.owner, false);
+  assert.match(JSON.stringify(await incapable('save_workflow', body(baseline), 409)), /driver capability/i);
+  const low = await call('save_workflow', body(baseline));
+  assert.match(JSON.stringify(await call('publish_workflow', publish(low.id, 1), 409, token + '-manager')), /owner clearance/i);
+  await f.grant(baseline.model);
+  const unsupported = { ...baseline, model: { ...destination, name: 'unsupported-model' } };
+  await f.grant(unsupported.model);
+  assert.match(JSON.stringify(await call('save_workflow', body(unsupported), 409)), /does not support/i);
+  const configured = await call('save_workflow', body(baseline));
+  await f.grant(baseline.model, false);
+  assert.match(JSON.stringify(await call('publish_workflow', publish(configured.id, 1), 409)), /owner clearance/i);
+  await f.grant(baseline.model);
+  await call('publish_workflow', publish(configured.id, 1));
+  const binding = await call('save_rule', rule(configured.id));
+
+  async function failedRun(id: string, patch: (run: string) => Promise<unknown>) {
+    const run = await enqueue(f, automation, id);
+    await patch(run.id);
+    assert.equal(await automation.runOne(), true);
+    const [failed] = await rows(f, 'workflow_runs', 'id', run.id);
+    assert.equal(failed?.state, 'failed');
+    assert.equal(failed.proposal_task, null);
+    noSends();
+  }
+
+  await failedRun('revoked-before-queue-dispatch', () => f.grant(baseline.model, false));
+  await f.grant(baseline.model);
+  await failedRun('missing-immutable-revision', run => f.db.query(
+    `UPDATE ${f.db.schema}.workflow_runs SET workflow_revision=99 WHERE id=$1`, [run]));
+  await failedRun('mismatched-body', run => f.db.query(
+    `UPDATE ${f.db.schema}.workflow_runs SET body=body #- '{proposal,llm}' WHERE id=$1`, [run]));
+
+  async function failedTask(id: string, selectedWorker: typeof worker, message: RegExp,
+    patch?: (task: string) => Promise<unknown>) {
+    const run = await enqueue(f, automation, id);
+    const dispatched = await dispatch(f, automation, run.id);
+    await patch?.(dispatched.proposal_task);
+    assert.equal(await selectedWorker.runOne(), true);
+    const [task] = await rows(f, 'tasks', 'id', dispatched.proposal_task);
+    assert.equal(task?.state, 'failed');
+    assert.match(task.error, message);
+    noSends();
+    assert.equal(await automation.runOne(), true);
+    return task;
+  }
+
+  const priorCount = local.invocations();
+  await failedTask('disabled-worker', closedWorker, /driver capability/i);
+  await failedTask('incapable-worker', incapableWorker, /driver capability/i);
+  await failedTask('unsupported-worker', unsupportedWorker, /does not support/i);
+  await failedTask('revoked-before-model-dispatch', worker, /owner clearance/i, () => f.grant(baseline.model, false));
+  await f.grant(baseline.model);
+  await failedTask('missing-context', worker, /queued step does not match/i, task => f.db.query(
+    `UPDATE ${f.db.schema}.tasks SET cognitive_context=NULL WHERE id=$1`, [task]));
+  await failedTask('mismatched-context', worker, /queued step does not match/i, task => f.db.query(
+    `UPDATE ${f.db.schema}.tasks SET cognitive_context=jsonb_set(cognitive_context,'{name}','"Different step"') WHERE id=$1`, [task]));
+  assert.equal(local.invocations(), priorCount);
+
+  local.beforeSend(() => f.grant(baseline.model, false));
+  const blocked = await failedTask('revoked-at-provider-handoff', worker, /execution failed/i);
+  const events = (await rows(f, 'execution_trace', 'task_id', blocked.id)).map(row => row.event);
+  assert.ok(events.some(event => event.kind === 'egress' && event.state === 'blocked'));
+  assert.equal(local.invocations(), priorCount + 1);
+  local.beforeSend();
+  await f.grant(baseline.model);
+
+  const firstSend = await enqueue(f, automation, 'revoked-at-tool');
+  const firstDispatch = await dispatch(f, automation, firstSend.id);
+  local.afterSend(() => f.grant(baseline.model, false));
+  assert.equal(await worker.runOne(), true);
+  local.afterSend();
+  const [denied] = await rows(f, 'tasks', 'id', firstDispatch.proposal_task);
+  assert.equal(denied?.state, 'failed');
+  assert.equal(local.sends.length, 1);
+  assert.equal((await f.objects.read(ref('revoked-at-tool'))).properties.name, 'trigger');
+  assert.ok((await rows(f, 'execution_trace', 'task_id', denied.id)).some(
+    row => row.event.kind === 'egress' && row.event.state === 'blocked'));
+  assert.equal(await automation.runOne(), true);
+
+  await call('save_rule', { ...rule(configured.id), id: binding.id, revision: binding.revision, enabled: false });
+  await f.grant(legacyModel);
+  const legacy = await closed('save_workflow', body());
+  await closed('publish_workflow', publish(legacy.id, 1));
+  await closed('save_rule', { ...rule(legacy.id), query: { type: targetType, where: { id: 'legacy' } } });
+  const old = await enqueue(f, automation, 'legacy');
+  const legacyRun = await dispatch(f, automation, old.id);
+  assert.equal(await closedWorker.runOne(), true);
+  const [legacyTask] = await rows(f, 'tasks', 'id', legacyRun.proposal_task);
+  assert.equal(legacyTask?.state, 'completed', legacyTask?.error);
+  assert.equal(legacyTask.result.execution.model, legacyModel.name);
+  assert.equal(legacyTask.result.execution.effectiveModel, undefined);
+  assert.equal(local.sends[1]?.configuration, undefined);
+  const legacyTrace = (await rows(f, 'execution_trace', 'task_id', legacyTask.id)).map(row => row.event);
+  assert.equal(legacyTrace.some(event => event.kind === 'workflow-model'), false);
+  assert.ok(legacyTrace.some(event => event.kind === 'model' && event.state === 'completed' && event.model === legacyModel.name));
+  assert.equal(await automation.runOne(), true);
+
+  await f.grant(baseline.model);
+  const disabled = (await call('rules', {})).items.find((item: { id: string }) => item.id === binding.id);
+  await call('save_rule', { ...rule(configured.id), id: binding.id, revision: disabled.revision,
+    query: { type: targetType, where: { id: 'release-drift' } } });
+  const drifted = await enqueue(f, automation, 'release-drift');
+  const driftedTask = await dispatch(f, automation, drifted.id);
+  const successor = await f.metadata.prepare({ ...f.document, version: '3' }, f.capabilities, f.publisher);
+  assert.notEqual(successor.release, f.model.release);
+  await assert.rejects(f.metadata.activate(successor.release, f.capabilities, f.publisher, undefined, { online: true }),
+    /complete or cancel unfinished workflows/i);
+  // Fault-inject release drift behind the platform's normal activation guard.
+  await f.db.query(`UPDATE ${f.db.schema}.ontology SET release=$1 WHERE id=$2`, [successor.release, f.document.id]);
+  assert.equal(await worker.runOne(), true);
+  const [rejected] = await rows(f, 'tasks', 'id', driftedTask.proposal_task);
+  assert.equal(rejected?.state, 'failed');
+  assert.match(rejected.error, /original active Ontology release/i);
+  assert.equal(local.sends.length, 2);
+  t.diagnostic(JSON.stringify({ configuredRule: binding.id, release: f.model.release, successorRelease: successor.release,
+    blockedTask: blocked.id, releaseDriftTask: rejected.id, legacyTask: legacyTask.id,
+    legacyModel: legacyModel.name, failedCaseSends: 0, revokedAfterInitialSend: 1 }));
+});

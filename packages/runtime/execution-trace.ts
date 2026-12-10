@@ -6,6 +6,7 @@ import { Access, PermissionDenied, resource, type Requirement } from './access.j
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
+import { workflowLlmSchema } from './workflow-llm.js';
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const name = z.string().min(1).max(128);
@@ -16,7 +17,10 @@ const events = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('action-read'), function: name }),
   z.strictObject({ kind: z.literal('document'), ref: objectRefSchema, revision }),
   z.strictObject({ kind: z.literal('model'), state: z.enum(['started', 'completed', 'paused', 'failed', 'canceled']),
-    model: name, attempt: name.optional(), durationMs: z.number().int().nonnegative().optional() }),
+    model: name.max(160), attempt: name.optional(), durationMs: z.number().int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('workflow-model'), attempt: name,
+    workflow: z.strictObject({ id: z.uuid(), revision, step: name }),
+    configurationDigest: sha256, effectiveModel: workflowLlmSchema.shape.model }),
   z.strictObject({ kind: z.literal('egress'), state: z.enum(['allowed', 'blocked']), policyDigest: sha256,
     documentRefs: z.array(objectRefSchema).max(50).optional(),
     code: z.enum(['access_revoked', 'egress_policy_denied', 'invalid_context', 'tool_permission_denied']).optional() }),

@@ -15,7 +15,8 @@ import {
   entityHistorySchema,
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
-import { Automation, processBindingsSchema, workflowSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
+import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
+import type { WorkflowLlmDriver } from './workflow-llm.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
@@ -201,6 +202,7 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
 export interface OntologyServicesOptions {
   dataConnections?: DataConnectionOptions;
   computeRegistry?: ComputeRegistry;
+  workflowLlmDriver?: WorkflowLlmDriver;
 }
 
 export type OntologyService = {
@@ -473,7 +475,7 @@ export function ontologyServices(
   };
   const evaluations = new ScenarioEvaluations(db, actions, functions);
   const applications = new Applications(db),
-    automation = new Automation(db, metadata, actions),
+    automation = new Automation(db, metadata, actions, serviceOptions?.workflowLlmDriver),
     machinery = new MachineryReviews(db, metadata, evaluations),
     notifications = new ProcessNotifications(db, metadata),
     semantic = new SemanticSearch(db, functions),
@@ -1247,7 +1249,7 @@ export function ontologyServices(
   register(
     'save_workflow',
     'Save an authorized sequence of Actions with an optional reviewed Scenario proposal.',
-    workflowSchema,
+    automation.workflowInputSchema,
     true,
     async (a, input) => automation.workflow(a, await define(a), input),
   );

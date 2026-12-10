@@ -193,6 +193,8 @@ const describeOntologyToolConfig = {
 };
 
 export interface HostAppOptions {
+  /** Staged configured Workflow admission requires the installed driver. */
+  workflowLlmDriver?: import('../../packages/runtime/workflow-llm.js').WorkflowLlmDriver;
   /** Optional observability metrics handler (e.g. Prometheus text exposition). Unmounted when omitted. */
   metricsHandler?: express.RequestHandler;
   /** Mount path for `metricsHandler` (default: '/metrics'). Must start with '/'. */
@@ -460,6 +462,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       {
         ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
         computeRegistry,
+        workflowLlmDriver: options?.workflowLlmDriver,
       },
     ),
     options?.maxCachedOntologies,

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { allowsClassification, type Classification } from '../ontology/classification.js';
-import type { AgentDriver } from './agent.js';
+import type { AgentDriver, AgentTool } from './agent.js';
 import type { ModelClearance } from './model-egress.js';
 
 const modelIdentifier = z.string().min(1).max(160).regex(/^[A-Za-z0-9_.:/-]+$/);
@@ -17,7 +17,18 @@ export type WorkflowLlmDriverConfiguration = WorkflowLlm & {
 export interface WorkflowLlmDriver extends AgentDriver {
   readonly supportedModels?: readonly WorkflowLlm['model'][];
   run(...args: [...Parameters<AgentDriver['run']>, configuration?: WorkflowLlmDriverConfiguration]): Promise<void>;
+  /** Installed drivers must call authorizeSend immediately before every provider turn or retry. */
+  runConfigured?(prompt: string, tools: ReadonlyMap<string, AgentTool>, signal: AbortSignal,
+    configuration: WorkflowLlmDriverConfiguration, authorizeSend: () => Promise<void>): Promise<void>;
 }
+
+export function configuredDriver(driver?: WorkflowLlmDriver) {
+  return typeof driver?.runConfigured === 'function' ? driver as WorkflowLlmDriver & {
+    runConfigured: NonNullable<WorkflowLlmDriver['runConfigured']>;
+  } : undefined;
+}
+
+export const workflowLlmDigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
 /** Evaluate current, independently resolved clearance and installed driver declarations. */
 export function validateWorkflowLlmModel(model: WorkflowLlm['model'], context: {
