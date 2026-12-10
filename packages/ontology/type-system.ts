@@ -140,17 +140,11 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
     });
   for (const sharedProperty of shared.values()) compileProperty(sharedProperty, [sharedProperty.apiName]);
   // Link properties compile like object properties, so their Value Type, Shared Property and Struct references resolve.
-  for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes]) {
-    if (!type.properties) continue;
-    const properties = (type.properties = Object.fromEntries(
-      Object.entries(type.properties).map(([name, property]) => [name, compileProperty(property)]),
-    ));
-    for (const [name, property] of Object.entries(properties)) {
-      const source = property.format?.currencyProperty;
-      if (source !== undefined && properties[source]?.schema.type !== 'string')
-        throw new Error(`Currency property ${source} of ${type.apiName}.${name} must be a string property of the same type`);
-    }
-  }
+  for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes])
+    if (type.properties)
+      type.properties = Object.fromEntries(
+        Object.entries(type.properties).map(([name, property]) => [name, compileProperty(property)]),
+      );
   for (const fn of document.functionTypes) {
     fn.parameters = schema(fn.parameters);
     fn.returns = schema(fn.returns);
@@ -202,6 +196,13 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
     return result;
   };
   document.interfaceTypes = document.interfaceTypes.map((type) => expand(type.apiName));
+  // Checked once Interfaces carry their inherited properties, so an amount may name an inherited currency property.
+  for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes])
+    for (const [name, property] of Object.entries(type.properties ?? {})) {
+      const source = property.format?.currencyProperty;
+      if (source !== undefined && type.properties?.[source]?.schema.type !== 'string')
+        throw new Error(`Currency property ${source} of ${type.apiName}.${name} must be a string property of the same type`);
+    }
   for (const type of document.objectTypes) {
     for (const [name, mapping] of Object.entries({ ...type.interfaces })) {
       const visit = (interfaceName: string) => {

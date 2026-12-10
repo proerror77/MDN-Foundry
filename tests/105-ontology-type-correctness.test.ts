@@ -143,3 +143,49 @@ test('a Link property that references an unknown reusable type or a missing curr
     /currency property/i,
   );
 });
+
+test('an imported Link property keeps its references when the import renames the reusable types', () => {
+  const imported = membershipDocument({
+    contact: { description: 'Contact email', schema: {}, required: false, valueType: { name: 'Email', version: '1' } },
+    confidence: { description: 'Shared property', schema: {}, required: false, sharedProperty: 'confidence' },
+    window: { description: 'Membership window', schema: {}, required: false, struct: { type: 'Window' } },
+  });
+  const model = new Ontology({
+    id: 'Host',
+    version: '1',
+    imports: [{ ontology: imported.id, version: imported.version, digest: new Ontology(imported).digest, namespace: 'Crm', document: imported }],
+    objectTypes: [],
+    interfaceTypes: [],
+    linkTypes: [],
+    actionTypes: [],
+    functionTypes: [],
+    dataSources: [],
+  });
+  const valid = { contact: 'ana@example.com', confidence: 0.5, window: { start: '2026-01-01' } };
+  assert.deepEqual(model.parseLinkProperties('CrmMembership', valid), valid);
+  for (const [name, value] of [['contact', 42], ['confidence', 2], ['window', { end: '2026-06-30' }]] as const)
+    assert.throws(() => model.parseLinkProperties('CrmMembership', { [name]: value }), Error, `${name}: ${JSON.stringify(value)}`);
+});
+
+test('an Interface amount may name a currency property its Interface inherits', () => {
+  const amount: Property = {
+    description: 'Amount',
+    schema: { type: 'number' },
+    required: true,
+    format: { kind: 'currency', currencyProperty: 'currency' },
+  };
+  const contract = (apiName: string, properties: Record<string, Property>, parents?: string[]) => ({
+    apiName,
+    description: apiName,
+    properties,
+    ...(parents ? { extends: parents } : {}),
+    optionalProperties: [],
+    links: {},
+    actions: {},
+  });
+  const priced = contract('Priced', { currency: { description: 'ISO 4217 code', schema: { type: 'string' }, required: true } });
+  const withInterfaces = (interfaceTypes: OntologyDocument['interfaceTypes']) => () =>
+    new Ontology({ ...milestoneDocument({ kind: 'currency', currency: 'USD' }), interfaceTypes });
+  assert.doesNotThrow(withInterfaces([priced, contract('Billable', { amount }, ['Priced'])]));
+  assert.throws(withInterfaces([priced, contract('Unpriced', { amount })]), /Currency property currency of Unpriced\.amount/);
+});
