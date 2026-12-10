@@ -7,7 +7,7 @@ import { Actions } from '../packages/runtime/actions.js';
 import { Automation, workflowSchema } from '../packages/runtime/automation.js';
 import { cognitiveContextSchema, cognitiveStepSchema } from '../packages/runtime/cognitive-workflow.js';
 import { setModelClearance, type ModelClearance } from '../packages/runtime/model-egress.js';
-import { validateWorkflowLlmModel } from '../packages/runtime/workflow-llm.js';
+import { validateWorkflowLlmModel, workflowLlmSchema } from '../packages/runtime/workflow-llm.js';
 import { readWorkflowRevision } from '../packages/runtime/workflow-records.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -45,6 +45,20 @@ test('the cognitive step contract preserves the prompt and legacy defaults', () 
   };
   assert.equal(cognitiveContextSchema.safeParse(context).success, true);
   assert.equal(cognitiveContextSchema.safeParse({ ...context, llm }).success, false);
+});
+
+test('the public LLM schema accepts exact optional no-tool reminders', () => {
+  const schema = z.toJSONSchema(workflowLlmSchema);
+  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ['model', 'noToolReminder', 'systemPrompt']);
+  assert.deepEqual(schema.properties?.noToolReminder, { type: 'string', pattern: '\\S' });
+  assert.deepEqual(schema.required?.sort(), ['model', 'systemPrompt']);
+  const noToolReminder = ' \tSynthetic reminder 🚦 e\u0301\r\n ';
+  assert.deepEqual(cognitiveStepSchema.parse({ ...proposal, llm: { ...llm, noToolReminder } }).llm,
+    { ...llm, noToolReminder });
+  assert.equal(Object.hasOwn(workflowLlmSchema.parse(llm), 'noToolReminder'), false);
+  for (const invalid of [null, false, 17, '', ' \t\r\n\u00A0'])
+    assert.equal(workflowLlmSchema.safeParse({ ...llm, noToolReminder: invalid }).success, false);
+  assert.equal(workflowLlmSchema.safeParse({ ...llm, rules: { noToolReminder } }).success, false);
 });
 
 test('model admission requires an applicable clearance and an explicit installed driver declaration', () => {
