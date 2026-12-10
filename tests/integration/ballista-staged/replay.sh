@@ -18,10 +18,11 @@ scheduler=ghcr.io/apache/datafusion-ballista-scheduler@sha256:1e77b7a494f20f8f2d
 executor=ghcr.io/apache/datafusion-ballista-executor@sha256:d18f72d1bc3db301eeb9a69140f2dd28282a48e5bbcce8ad6235c3a4cc6b4e3e
 postgres=postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1
 client="$prefix-client"
+dependencies="$prefix-dependencies"
 cleanup() {
   local outcome=$? cleanup_failed=0
   trap - EXIT
-  for role in client executor-1 executor-2 scheduler pg; do
+  for role in dependencies client executor-1 executor-2 scheduler pg; do
     if [[ "$(docker inspect --format '{{index .Config.Labels "mdn.fixture"}}' "$prefix-$role" 2>/dev/null || true)" == "$prefix" ]]; then
       docker logs "$prefix-$role" > "$evidence/$role.log" 2>&1 || true
       docker rm -fv "$prefix-$role" || cleanup_failed=1
@@ -31,6 +32,7 @@ cleanup() {
     docker network rm "$prefix" || cleanup_failed=1
   fi
   if docker image inspect "$client" >/dev/null 2>&1; then docker image rm "$client" || cleanup_failed=1; fi
+  if docker image inspect "$dependencies" >/dev/null 2>&1; then docker image rm "$dependencies" || cleanup_failed=1; fi
   chmod -R u+w "$scratch" && rm -rf "$scratch" || cleanup_failed=1
   local containers networks
   containers=$(docker ps -a --filter "label=mdn.fixture=$prefix" --format '{{.Names}}') || cleanup_failed=1
@@ -43,8 +45,10 @@ trap 'cleanup > "$evidence/cleanup.txt" 2>&1' EXIT
 
 git rev-parse HEAD > "$evidence/head.txt"
 git status --short > "$evidence/worktree.txt"
-mkdir "$scratch/build" "$scratch/inputs"
+mkdir "$scratch/build" "$scratch/node" "$scratch/inputs"
 cp "$harness/"{Dockerfile,client.py,requirements.txt} "$scratch/build"
+cp package.json package-lock.json .npmrc "$scratch/node"
+cp "$harness/Dockerfile.dependencies" "$scratch/node/Dockerfile"
 ballista_source=https://raw.githubusercontent.com/apache/datafusion-ballista/40a6197aa10cc899f540b6160a6a8b46aff745a7
 datafusion_source=https://raw.githubusercontent.com/apache/datafusion/7e7ae72a820e2bf87da1205b96639fba334ed2f7
 curl -fsSL "$ballista_source/ballista/core/proto/ballista.proto" -o "$scratch/build/ballista.proto"
@@ -61,6 +65,7 @@ curl -fsSL "$datafusion_source/datafusion/proto-common/proto/datafusion_common.p
   rm upstream.proto
 ) > "$evidence/protos.txt"
 docker build --tag "$client" "$scratch/build" > "$evidence/client-build.log" 2>&1
+docker build --tag "$dependencies" "$scratch/node" > "$evidence/dependencies-build.log" 2>&1
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 \
   cargo build --locked --manifest-path kernel/Cargo.toml --bin eigos-input-snapshot > "$evidence/native-build.log" 2>&1
 
@@ -106,5 +111,13 @@ export EIGOS_INPUT_SNAPSHOT_BIN="$PWD/kernel/target/debug/eigos-input-snapshot"
 export FOUNDRY_BALLISTA_FIXTURE="$prefix"
 export FOUNDRY_BALLISTA_INPUTS="$scratch/inputs"
 node --import tsx --test "$harness/integration.ts" | tee "$evidence/integration.tap"
-node --import tsx --test tests/query-execution.test.ts tests/query-input-snapshot.test.ts tests/query-execution-result.test.ts |
-  tee "$evidence/dependencies.tap"
+node --import tsx --test tests/query-input-snapshot.test.ts | tee "$evidence/dependencies-snapshot.tap"
+# These upstream tests compare Date.now() to PostgreSQL at 1 ms precision.
+# Share the Docker VM clock and PostgreSQL loopback without publishing a new port.
+docker run --rm --name "$prefix-dependencies" --network "container:$prefix-pg" "${security[@]}" \
+  --mount "type=bind,src=$PWD/packages,dst=/foundry/packages,readonly" \
+  --mount "type=bind,src=$PWD/tests,dst=/foundry/tests,readonly" \
+  --mount "type=bind,src=$PWD/tsconfig.json,dst=/foundry/tsconfig.json,readonly" \
+  --env EIGOS_TEST_DATABASE_URL=postgres://postgres:synthetic-only@127.0.0.1:5432/postgres "$dependencies" \
+  node --import tsx --test tests/query-execution.test.ts tests/query-execution-result.test.ts |
+  tee "$evidence/dependencies-runtime.tap"
