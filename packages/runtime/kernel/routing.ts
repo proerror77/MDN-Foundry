@@ -6,6 +6,7 @@ import type { ObjectData } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
+import { recordQueryUsageRoute } from '../query-usage.js';
 import { KernelFailed, type KernelClient } from './client.js';
 import { defaultKernels, kernelMode, type KernelMode, type KernelRegistry } from './registry.js';
 
@@ -164,10 +165,15 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
 export async function kernelAnswer<T>(db: Database, registry: KernelSource, model: PublishedOntology, answer: () => Promise<T | undefined>): Promise<T | undefined> {
   try {
     const result = await answer();
+    recordQueryUsageRoute(result === undefined ? 'fallback' : 'served');
     if (result === undefined) recordOperationEvent('kernel_fallback', { reason: 'declined' }, { log: false });
     return result;
   } catch (error) {
-    if (!(error instanceof KernelFailed)) throw error;
+    if (!(error instanceof KernelFailed)) {
+      recordQueryUsageRoute('error');
+      throw error;
+    }
+    recordQueryUsageRoute('fallback');
     console.warn(`Query kernel failed, so the reference answers: ${error.message}`);
     recordOperationEvent('kernel_fallback', { reason: error.lost ? 'lost' : 'failed' });
     if (error.lost) registry.lost?.(db, model);
