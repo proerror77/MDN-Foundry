@@ -3,18 +3,17 @@ import { Conflict, InvalidInput, digest } from '../../core/identity.js';
 import type { Access } from '../access.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
-import { queryIdentity, queryScopeSchema, queryUuid, type QueryAttemptControl, type QueryAttemptTarget } from './contracts.js';
+import { queryIdentity, queryScopeSchema, queryUuid } from './contracts.js';
 import { snapshotCatalogId, verifyInputSnapshot, verifySnapshotFile, type InputSnapshotCatalog } from './input-snapshot-catalog.js';
 import type { InputSnapshotParquetCodec } from './input-snapshot-parquet.js';
 import { QueryResultService, type QueryResultOutput } from './result-service.js';
-import { QueryExecutionStore } from './store.js';
+import { ballistaStatus, QueryExecutionStore, type BallistaDispatchControl, type BallistaStatus } from './store.js';
 
 const plan = 'order-ids-with-at-least-three-units-v1';
 export const ballistaStagedPlanDigest = digest({
   plan, source: 'Order', predicate: ['units', '>=', 3], select: ['id'], order: ['id', 'asc'],
 });
 const selection = z.strictObject({ plan: z.literal(plan), jobId: queryUuid, requestId: queryIdentity });
-const executorId = z.string().regex(/^[A-Za-z0-9]{1,64}$/);
 const installationSchema = queryScopeSchema.pick({ installationId: true, tenantId: true });
 const inputShape = digest([{ kind: 'object', type: 'Order', columns: [{ name: 'units', type: 'integer', nullable: true }] }]);
 const maxRows = 1_000;
@@ -23,35 +22,45 @@ const maxFiles = 32;
 const leaseMs = 30_000;
 
 type Context = { access: Access; model: PublishedOntology };
-type NativeStatus = 'unknown' | 'queued' | 'running' | 'failed' | 'cancelled' | 'successful';
-type Receipt = Readonly<{ jobId: string; executorJobId: string }>;
+type Observation = { status: BallistaStatus; resultId?: string };
+
+export interface BallistaStagedReconciliation {
+  observe(attemptId: string): Promise<BallistaStatus>;
+  forwardCancellation(attemptId: string): Promise<{ acknowledged: boolean }>;
+}
 
 /** Server composition supplies a private transport for the single reviewed plan. */
 export interface BallistaStagedTransport {
   submitOrderFilter(attemptId: string, files: readonly Uint8Array[]): Promise<string>;
-  status(jobId: string): Promise<NativeStatus>;
+  status(jobId: string): Promise<BallistaStatus>;
   cancel(jobId: string): Promise<boolean>;
   collect(jobId: string): Promise<Pick<QueryResultOutput, 'schema' | 'partitions'>>;
 }
 
-/** Internal integration. Receipts are valid only in the adapter instance that submitted them. */
+/** The transport and scheduler identity come from server composition. */
 export class BallistaStagedAdapter {
   private readonly store: QueryExecutionStore;
-  private readonly control: Readonly<QueryAttemptControl>;
-  private readonly receipts = new WeakMap<Receipt, QueryAttemptTarget>();
+  readonly #control: Readonly<BallistaDispatchControl>;
 
   constructor(private readonly db: Database, installation: z.input<typeof installationSchema>,
     private readonly catalog: InputSnapshotCatalog, private readonly parquet: InputSnapshotParquetCodec,
-    private readonly results: QueryResultService, private readonly transport: BallistaStagedTransport) {
-    let control!: Readonly<QueryAttemptControl>;
-    this.store = new QueryExecutionStore(db, installationSchema.parse(installation), capability => { control = capability; });
-    this.control = control;
+    private readonly results: QueryResultService, private readonly transport: BallistaStagedTransport,
+    schedulerId: string, bindReconciliation?: (control: Readonly<BallistaStagedReconciliation>) => void) {
+    let control!: Readonly<BallistaDispatchControl>;
+    this.store = new QueryExecutionStore(db, installationSchema.parse(installation), undefined, {
+      schedulerId, bind: capability => { control = capability; },
+    });
+    this.#control = control;
+    bindReconciliation?.(Object.freeze({
+      observe: async (id: string) => (await this.#observe(await this.#control.load(id))).status,
+      forwardCancellation: (id: string) => this.#forwardCancellation(id),
+    }));
   }
 
-  async start(context: Context, raw: unknown, signal: AbortSignal): Promise<Receipt> {
+  async start(context: Context, raw: unknown, signal: AbortSignal) {
     const { jobId, requestId } = selection.parse(raw);
     const job = await this.store.getJob(context, jobId);
-    if (job.state !== 'accepted' || job.queryDigest !== ballistaStagedPlanDigest || job.resultKind !== 'table' || job.budget ||
+    if (job.queryDigest !== ballistaStagedPlanDigest || job.resultKind !== 'table' || job.budget ||
       context.access.actorOwner !== context.access.principal.owner) {
       throw new InvalidInput('The accepted job is outside the reviewed staged query');
     }
@@ -66,7 +75,7 @@ export class BallistaStagedAdapter {
       throw new InvalidInput('Snapshot is outside the reviewed staged query');
     }
     const snapshotId = snapshotCatalogId(job.scope, requestId);
-    const files = [];
+    const files: Uint8Array[] = [];
     for (const part of snapshot.partitions) {
       const bytes = await this.catalog.read(snapshotId, part.file, part.bytes, verification);
       // Send the bytes just checked, so the executor never reopens a mutable catalog path.
@@ -74,58 +83,62 @@ export class BallistaStagedAdapter {
       files.push(bytes);
     }
     verification.throwIfAborted();
-    const attempt = await this.store.claimAttempt(context, job.id, leaseMs, null);
-    const target = {
-      jobId, scope: job.scope, dataOwner: context.access.principal.owner,
-      fence: { id: attempt.id, generation: attempt.generation },
-    };
+    const dispatch = await this.store.claimBallistaDispatch(context, job.id, leaseMs, job.queryDigest, job.input);
+    const receipt = await dispatch(attemptId => {
+      verification.throwIfAborted();
+      return this.transport.submitOrderFilter(attemptId, files);
+    });
+    // The receipt remains durable even if the caller lost authorization during the native call.
+    const current = await this.getDispatch(context, jobId);
+    if (current.fence.id !== receipt.attemptId) throw new Conflict('Ballista dispatch no longer holds the job');
+    return receipt;
+  }
+
+  getDispatch(context: Context, jobId: string) {
+    return this.store.getBallistaDispatch(context, jobId);
+  }
+
+  async #forwardCancellation(attemptId: string): Promise<{ acknowledged: boolean }> {
+    const dispatch = await this.#control.load(attemptId);
+    if (dispatch.state !== 'cancelling' || dispatch.upstreamId === null) return { acknowledged: false };
+    const acknowledged = z.boolean().parse(await this.transport.cancel(dispatch.upstreamId));
+    if (acknowledged) await this.#control.record(attemptId, dispatch.upstreamId, 'cancelAcknowledged');
+    return { acknowledged };
+  }
+
+  async #observe(dispatch: Awaited<ReturnType<BallistaDispatchControl['load']>>) {
+    const { fence, upstreamId } = dispatch;
+    if (dispatch.state === 'succeeded') return { status: 'successful' as const, dispatch };
+    if (!['running', 'cancelling', 'reconciling'].includes(dispatch.state)) {
+      throw new Conflict('Ballista dispatch no longer holds the job');
+    }
+    let status: BallistaStatus;
     try {
-      signal.throwIfAborted();
-      const executorJobId = executorId.parse(await this.transport.submitOrderFilter(attempt.id, files));
-      const receipt = Object.freeze({ jobId, executorJobId });
-      this.receipts.set(receipt, target);
-      return receipt;
+      status = upstreamId === null ? 'unknown' : ballistaStatus.parse(await this.transport.status(upstreamId));
     } catch (error) {
-      // The dispatch may have reached the scheduler even if the reply was lost.
-      await this.control.requestStop(target);
+      await this.#control.record(fence.id, upstreamId, 'unknown');
       throw error;
     }
+    return { status, dispatch: await this.#control.record(fence.id, upstreamId, status) };
   }
 
-  private target(receipt: Receipt) {
-    const target = this.receipts.get(receipt);
-    if (!target) throw new InvalidInput('Unknown staged query receipt');
-    return target;
-  }
-
-  async forwardCancellation(context: Context, receipt: Receipt): Promise<{ acknowledged: boolean }> {
-    const target = this.target(receipt);
-    // A stale receipt must not cancel a replacement. The owning store accepts cancellation first.
-    const job = await this.store.getJob(context, target.jobId);
-    if (job.state !== 'cancelling' || job.generation !== target.fence.generation) return { acknowledged: false };
-    // An acknowledgement never settles the local attempt.
-    return { acknowledged: await this.transport.cancel(receipt.executorJobId) };
-  }
-
-  async observe(context: Context, receipt: Receipt): Promise<{ status: NativeStatus; resultId?: string }> {
-    const target = this.target(receipt);
-    const job = await this.store.getJob(context, target.jobId);
-    const status = await this.transport.status(receipt.executorJobId);
-    if (status === 'successful') {
-      if (job.generation === target.fence.generation && job.resultId) return { status, resultId: job.resultId };
-      if (job.state !== 'running' || job.generation !== target.fence.generation)
-        throw new Conflict('Staged query attempt no longer holds the job');
-      const output = await this.transport.collect(receipt.executorJobId);
-      // The staged global sort must produce exactly one final partition.
-      const resultId = await this.results.publish(context, target.jobId, target.fence, {
-        ...output, partitionCount: 1, expiresAt: job.expiresAt,
-      });
-      return { status, resultId };
+  /** Scoped result handoff rechecks current read authority and the original publication fence. */
+  async observe(context: Context, jobId: string): Promise<Observation> {
+    const { status, dispatch } = await this.#observe(await this.getDispatch(context, jobId));
+    if (status !== 'successful') return { status };
+    const current = await this.getDispatch(context, jobId);
+    if (current.fence.id !== dispatch.fence.id) throw new Conflict('Staged query attempt no longer holds the job');
+    if (current.resultId) {
+      await this.store.getResult(context, jobId, current.resultId);
+      return { status, resultId: current.resultId };
     }
-    if (status === 'failed' || status === 'cancelled') {
-      // Scheduler status alone does not certify that the executors stopped.
-      await this.control.requestStop(target);
+    if (current.state !== 'running' || current.upstreamId === null) {
+      throw new Conflict('Staged query attempt no longer holds the job');
     }
-    return { status };
+    const output = await this.transport.collect(current.upstreamId);
+    const resultId = await this.results.publish(context, jobId, current.fence, {
+      ...output, partitionCount: 1, expiresAt: current.expiresAt,
+    });
+    return { status, resultId };
   }
 }

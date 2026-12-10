@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -12,15 +13,15 @@ import { Database } from '../../../packages/runtime/database.js';
 import { PublishedOntology } from '../../../packages/runtime/metadata.js';
 import { objectPolicySchema } from '../../../packages/runtime/security.js';
 import {
-  BallistaStagedAdapter, ballistaStagedPlanDigest, type BallistaStagedTransport,
+  BallistaStagedAdapter, ballistaStagedPlanDigest, type BallistaStagedTransport, type BallistaStagedReconciliation,
 } from '../../../packages/runtime/query-execution/ballista-staged.js';
 import type { QueryInputSnapshot } from '../../../packages/runtime/query-execution/contracts.js';
 import {
-  hashSnapshotBytes, LocalInputSnapshotCatalog, snapshotCatalogId, verifyInputSnapshot,
+  LocalInputSnapshotCatalog, snapshotCatalogId, verifyInputSnapshot,
 } from '../../../packages/runtime/query-execution/input-snapshot-catalog.js';
 import { InputSnapshotParquetCodec } from '../../../packages/runtime/query-execution/input-snapshot-parquet.js';
 import { QueryInputSnapshotExporter } from '../../../packages/runtime/query-execution/input-snapshot.js';
-import { parquetQueryResultCodec } from '../../../packages/runtime/query-execution/result-codec.js';
+import { fixtureTransport } from './transport.js';
 import { QueryResultService } from '../../../packages/runtime/query-execution/result-service.js';
 import { initializeQueryExecution, QueryExecutionStore } from '../../../packages/runtime/query-execution/store.js';
 
@@ -42,7 +43,8 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   assert.equal(endpoint.hostname, '127.0.0.1');
   assert.equal(endpoint.password, 'synthetic-only');
   assert.match(fixture, /^foundry-p5-[a-z0-9]+$/);
-  const db = new Database(connection, 'eigos_ballista_' + randomUUID().replaceAll('-', ''));
+  const schema = 'eigos_ballista_' + randomUUID().replaceAll('-', '');
+  const db = new Database(connection, schema);
   t.after(() => db.close());
   await db.initialize();
   await initializeQueryExecution(db);
@@ -122,41 +124,24 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
     referenceHash: digest(before.rows) }));
 
   let submissions = 0;
+  let transportUnavailable = false;
+  let submitInterception: ((upstreamId: string) => Promise<string>) | undefined;
   let collectInterception: ((output: Awaited<ReturnType<BallistaStagedTransport['collect']>>) =>
     Promise<Awaited<ReturnType<BallistaStagedTransport['collect']>>>) | undefined;
-  async function native(action: string, id: string) {
-    const { stdout, stderr } = await run('docker', ['exec', fixture + '-client', 'python', 'client.py', action, id],
-      { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
-    if (stderr.trim()) t.diagnostic(stderr.trim());
-    return JSON.parse(stdout);
-  }
+  const { native, transport: bridge } = fixtureTransport(fixture, inputRoot, message => t.diagnostic(message));
   const transport: BallistaStagedTransport = {
+    ...bridge,
+    async status(id) {
+      if (transportUnavailable) throw new Error('fixture transport unavailable');
+      return bridge.status(id);
+    },
     async submitOrderFilter(attempt, files) {
       submissions++;
-      const candidate = await mkdtemp(join(dirname(inputRoot!), '.dispatch-'));
-      for (const [index, bytes] of files.entries()) {
-        await writeFile(join(candidate, `p${String(index).padStart(4, '0')}.parquet`), bytes, { mode: 0o444, flag: 'wx' });
-      }
-      const published = join(inputRoot!, attempt);
-      await rename(candidate, published);
-      await chmod(published, 0o555);
-      const result = await native('submit', attempt);
-      assert.deepEqual(result.inputHashes, files.map(bytes => hashSnapshotBytes(Buffer.from(bytes))));
-      t.diagnostic(JSON.stringify(result));
-      return result.jobId;
+      const id = await bridge.submitOrderFilter(attempt, files);
+      return submitInterception ? submitInterception(id) : id;
     },
-    async status(id) { return (await native('status', id)).status; },
-    async cancel(id) { return (await native('cancel', id)).acknowledged; },
     async collect(id) {
-      const result = await native('collect', id);
-      const bytes = Buffer.from(result.parquet, 'base64');
-      assert.equal(result.jobId, id);
-      assert.equal(result.ordinal, 0);
-      assert.equal(result.sha256, hashSnapshotBytes(bytes));
-      const { schema, rows } = await parquetQueryResultCodec.decode(bytes);
-      assert.equal(rows.length, result.rows);
-      t.diagnostic(JSON.stringify({ flightJobId: id, rows: rows.length, parquetSha256: result.sha256 }));
-      const output = { schema, partitions: (async function* () { yield { ordinal: 0, source: bytes }; })() };
+      const output = await bridge.collect(id);
       return collectInterception ? collectInterception(output) : output;
     },
   };
@@ -165,7 +150,19 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   await mkdir(resultRoot);
   const key = randomBytes(32);
   const results = new QueryResultService(db, installation, resultRoot, key);
-  const adapter = new BallistaStagedAdapter(db, installation, catalog, codec, results, transport);
+  let reconciliation!: BallistaStagedReconciliation;
+  const adapter = new BallistaStagedAdapter(db, installation, catalog, codec, results, transport, fixture,
+    capability => { reconciliation = capability; });
+  async function child(mode: 'submit' | 'observe', jobId: string) {
+    const { stdout, stderr } = await run(process.execPath, ['--import', 'tsx',
+      fileURLToPath(new URL('./restart.ts', import.meta.url)), mode, jobId], {
+      env: { ...process.env, FOUNDRY_FIXTURE_SCHEMA: schema, FOUNDRY_FIXTURE_TENANT: installation.tenantId,
+        FOUNDRY_FIXTURE_KEY: key.toString('hex') },
+      timeout: 25_000,
+    });
+    if (stderr.trim()) t.diagnostic(stderr.trim());
+    return JSON.parse(stdout);
+  }
   const accept = (snapshot: QueryInputSnapshot = input, queryDigest = ballistaStagedPlanDigest) => store.accept(context, {
     queryDigest, resultKind: 'table',
     idempotencyKey: randomUUID(), logicalOperationId: randomUUID(),
@@ -205,7 +202,7 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
     }
     await assert.rejects(adapter.start(context, { ...selection, requestId: 'another-scope' }, signal), /outside its scope/);
     const wrongTenant = { ...installation, tenantId: randomUUID() };
-    const other = new BallistaStagedAdapter(db, wrongTenant, catalog, codec, results, transport);
+    const other = new BallistaStagedAdapter(db, wrongTenant, catalog, codec, results, transport, fixture);
     await assert.rejects(other.start(context, selection, signal), NotFound);
     await assert.rejects(start((await accept(input, digest('unsupported'))).id), /outside the reviewed/);
     await assert.rejects(start((await accept({ ...input, actualTime: '2000-01-01T00:00:00.000Z' })).id),
@@ -232,16 +229,36 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   });
 
   await t.test('rejects missing output, then publishes and pages the complete same-job result', async () => {
-    const receipt = await runJob();
+    const job = await accept();
+    const producer = await child('submit', job.id);
+    const { receipt } = producer;
+    const persisted = await adapter.getDispatch(context, job.id);
+    assert.equal(persisted.upstreamId, receipt.executorJobId);
+    assert.equal(persisted.fence.id, receipt.attemptId);
     await waitForSuccess(receipt.executorJobId);
+    transportUnavailable = true;
+    try {
+      await assert.rejects(reconciliation.observe(persisted.fence.id), /transport unavailable/);
+      await outstanding(job.id, 'running');
+    } finally {
+      transportUnavailable = false;
+    }
     collectInterception = async output => ({ ...output, partitions: (async function* () {})() });
     try {
-      await assert.rejects(adapter.observe(context, receipt), /Missing query result partitions/);
+      await assert.rejects(adapter.observe(context, receipt.jobId), /Missing query result partitions/);
       await outstanding(receipt.jobId, 'running');
     } finally {
       collectInterception = undefined;
     }
-    const { status, resultId } = await adapter.observe(context, receipt);
+    const observer = await child('observe', job.id);
+    assert.notEqual(producer.pid, observer.pid);
+    assert.notEqual(producer.backend, observer.backend);
+    assert.notEqual(process.pid, observer.pid);
+    assert.equal(observer.upstreamId, receipt.executorJobId);
+    assert.equal(observer.fenceId, receipt.attemptId);
+    const { status, resultId } = observer.observation;
+    t.diagnostic(JSON.stringify({ producerPid: producer.pid, observerPid: observer.pid,
+      producerBackend: producer.backend, observerBackend: observer.backend, observedOriginal: observer.upstreamId }));
     assert.equal(status, 'successful');
     assert.ok(resultId);
     const observed = [];
@@ -269,7 +286,7 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   });
 
   async function racePublication(phase: 'handoff' | 'staging',
-    block: (receipt: Awaited<ReturnType<typeof start>>) => Promise<void>) {
+    block: (receipt: Awaited<ReturnType<typeof start>>) => Promise<void>, expected = /attempt no longer holds/) {
     const receipt = await runJob();
     await waitForSuccess(receipt.executorJobId);
     const entered = gate();
@@ -283,8 +300,8 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
       await hold();
       return output;
     };
-    const publishing = adapter.observe(context, receipt);
-    const publicationRefused = assert.rejects(publishing, /attempt no longer holds/);
+    const publishing = adapter.observe(context, receipt.jobId);
+    const publicationRefused = assert.rejects(publishing, expected);
     try {
       await Promise.race([entered.wait, publishing]);
       await block(receipt);
@@ -293,14 +310,28 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
       collectInterception = undefined;
       await publicationRefused;
     }
-    assert.equal((await store.getJob(context, receipt.jobId)).resultId, null);
+    const { rows: [row] } = await db.query(`SELECT result_id FROM ${db.schema}.query_jobs WHERE id=$1`, [receipt.jobId]);
+    assert.equal(row?.result_id, null);
   }
+
+  await t.test('blocks publication when reads are revoked during Flight handoff', async () => {
+    let jobId!: string;
+    try {
+      await racePublication('handoff', async receipt => {
+        jobId = receipt.jobId;
+        await setGrants(db, principal.owner, []);
+      }, /denied|changed/i);
+    } finally {
+      await setGrants(db, principal.owner, grants);
+    }
+    await outstanding(jobId, 'running');
+  });
 
   await t.test('blocks publication after cancellation and leaves a cancel acknowledgement unsettled', async () => {
     await racePublication('staging', async receipt => {
-      assert.equal((await adapter.forwardCancellation(context, receipt)).acknowledged, false);
+      assert.equal((await reconciliation.forwardCancellation(receipt.attemptId)).acknowledged, false);
       assert.equal((await store.cancel(context, receipt.jobId)).state, 'cancelling');
-      assert.equal((await adapter.forwardCancellation(context, receipt)).acknowledged, true);
+      assert.equal((await reconciliation.forwardCancellation(receipt.attemptId)).acknowledged, true);
       await outstanding(receipt.jobId, 'cancelling');
     });
   });
@@ -320,9 +351,9 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
       const receipt = await runJob();
       await waitForStatus(receipt.executorJobId, 'running');
       assert.equal((await store.cancel(context, receipt.jobId)).state, 'cancelling');
-      assert.equal((await adapter.forwardCancellation(context, receipt)).acknowledged, true);
+      assert.equal((await reconciliation.forwardCancellation(receipt.attemptId)).acknowledged, true);
       await waitForStatus(receipt.executorJobId, 'cancelled');
-      assert.deepEqual(await adapter.observe(context, receipt), { status: 'cancelled' });
+      assert.deepEqual(await adapter.observe(context, receipt.jobId), { status: 'cancelled' });
       const { stdout } = await run('docker', ['inspect', '--format', '{{.State.Paused}}', ...executors]);
       assert.deepEqual(stdout.trim().split('\n'), ['true', 'true', 'true']);
       const attempt = await outstanding(receipt.jobId, 'cancelling');
@@ -330,6 +361,81 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
         attemptState: attempt.state, finishedAt: attempt.finishedAt, usage: attempt.usage }));
     } finally {
       await run('docker', ['unpause', ...executors], { timeout: 10_000 });
+    }
+  });
+
+  await t.test('lost acknowledgement preserves an uncertain attempt after the real scheduler accepted the query', async () => {
+    const job = await accept();
+    let lostId!: string;
+    submitInterception = async id => {
+      lostId = id;
+      throw new Error('fixture dropped the acknowledgement');
+    };
+    try {
+      await assert.rejects(start(job.id), /dropped the acknowledgement/);
+    } finally {
+      submitInterception = undefined;
+    }
+    await waitForSuccess(lostId);
+    const dispatch = await adapter.getDispatch(context, job.id);
+    assert.equal(dispatch.upstreamId, null);
+    const beforeRetry = submissions;
+    await assert.rejects(start(job.id), Conflict);
+    assert.equal(submissions, beforeRetry);
+    assert.equal(await reconciliation.observe(dispatch.fence.id), 'unknown');
+    assert.deepEqual(await reconciliation.forwardCancellation(dispatch.fence.id), { acknowledged: false });
+    await outstanding(job.id, 'reconciling');
+    t.diagnostic(JSON.stringify({ lostNativeReceipt: lostId, persistedUpstreamId: dispatch.upstreamId, usage: null }));
+  });
+
+  await t.test('attaches a late native receipt after cancellation and revocation without exposing it to the caller', async () => {
+    const job = await accept();
+    const entered = gate();
+    const release = gate();
+    const peer = new Database(connection, schema);
+    const otherStore = new QueryExecutionStore(peer, installation);
+    let lateUpstreamId!: string;
+    submitInterception = async id => {
+      lateUpstreamId = id;
+      entered.release();
+      await release.wait;
+      return id;
+    };
+    const pending = start(job.id);
+    void pending.catch(() => {});
+    try {
+      await Promise.race([entered.wait, pending]);
+      const dispatch = await adapter.getDispatch(context, job.id);
+      assert.equal(dispatch.upstreamId, null);
+      const access = await Access.load(peer, principal, undefined, [model.document.id]);
+      assert.equal((await otherStore.cancel({ access, model }, job.id)).state, 'cancelling');
+      assert.deepEqual(await reconciliation.forwardCancellation(dispatch.fence.id), { acknowledged: false });
+
+      let foreign!: BallistaStagedReconciliation;
+      const capture = (control: BallistaStagedReconciliation) => { foreign = control; };
+      const wrongScheduler = new BallistaStagedAdapter(peer, installation, catalog, codec, results, transport, 'another-scheduler', capture);
+      await assert.rejects(wrongScheduler.getDispatch(context, job.id), NotFound);
+      await assert.rejects(foreign.observe(dispatch.fence.id), NotFound);
+      const tenant = { ...installation, tenantId: randomUUID() };
+      const wrongTenant = new BallistaStagedAdapter(peer, tenant, catalog, codec, results, transport, fixture, capture);
+      await assert.rejects(wrongTenant.getDispatch(context, job.id), NotFound);
+      await assert.rejects(foreign.forwardCancellation(dispatch.fence.id), NotFound);
+
+      await setGrants(peer, principal.owner, []);
+      release.release();
+      await assert.rejects(pending, PermissionDenied);
+      await assert.rejects(adapter.getDispatch(context, job.id), PermissionDenied);
+      await assert.rejects(adapter.observe(context, job.id), PermissionDenied);
+      assert.equal((await reconciliation.forwardCancellation(dispatch.fence.id)).acknowledged, true);
+      await setGrants(peer, principal.owner, grants);
+      assert.equal((await adapter.getDispatch(context, job.id)).upstreamId, lateUpstreamId);
+      await outstanding(job.id, 'cancelling');
+    } finally {
+      release.release();
+      submitInterception = undefined;
+      await pending.catch(() => {});
+      await setGrants(peer, principal.owner, grants);
+      await peer.close();
     }
   });
 
@@ -347,13 +453,13 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
       assert.ok(Date.now() < deadline, 'restarted scheduler is unavailable');
       await delay(100);
     }
-    assert.deepEqual(await adapter.observe(context, receipt), { status: 'unknown' });
+    assert.deepEqual(await adapter.observe(context, receipt.jobId), { status: 'unknown' });
     await outstanding(receipt.jobId, 'running');
     assert.equal((await store.cancel(context, receipt.jobId)).state, 'cancelling');
-    assert.equal((await adapter.forwardCancellation(context, receipt)).acknowledged, true);
-    assert.deepEqual(await adapter.observe(context, receipt), { status: 'unknown' });
+    assert.equal((await reconciliation.forwardCancellation(receipt.attemptId)).acknowledged, true);
+    assert.deepEqual(await adapter.observe(context, receipt.jobId), { status: 'unknown' });
     assert.deepEqual(await native('status', receipt.executorJobId), { status: 'unknown', present: false, reachable: true });
     await outstanding(receipt.jobId, 'cancelling');
-    assert.equal(submissions, 5);
+    assert.equal(submissions, 7);
   });
 });
