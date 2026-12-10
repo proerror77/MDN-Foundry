@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
+import { jcsCanonicalJson } from '../../packages/core/canonical-json.js';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 import type { Principal } from '../../packages/core/identity.js';
 import {
@@ -436,26 +437,11 @@ function constantTimeEqualStrings(a: string | undefined, b: string | undefined):
 }
 
 /**
- * Deterministic canonical JSON serialization with lexicographically sorted object keys
- * (matching MDN-Agents canonical artifact digest serialization).
+ * `mdn-jcs-v1` (RFC 8785) canonical JSON of a proposal artifact. MDN-Agents computes the upstream
+ * `artifact_digest` with the same contract, so the anti-TOCTOU check compares like with like.
  */
 export function canonicalizeArtifactJson(value: unknown): string {
-  const normalize = (item: unknown): unknown => {
-    if (Array.isArray(item)) return item.map(normalize);
-    if (item && typeof item === 'object') {
-      const record = item as Record<string, unknown>;
-      const sorted: Record<string, unknown> = {};
-      for (const key of Object.keys(record).sort()) {
-        const val = record[key];
-        if (val !== undefined) {
-          sorted[key] = normalize(val);
-        }
-      }
-      return sorted;
-    }
-    return item;
-  };
-  return JSON.stringify(normalize(value));
+  return jcsCanonicalJson(value);
 }
 
 /**
