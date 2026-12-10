@@ -75,7 +75,7 @@ import {
 import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
 import { asOfSchema } from './bitemporal.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
-import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
+import { EditHistory, conflictPolicySchema, propertyPoliciesSchema, setConflictPolicy, sourcePrioritiesSchema } from './edit-history.js';
 import { ExecutionTrace, executionTraceSchema, recordTraceCorrelationSchema } from './execution-trace.js';
 import {
   DataConnections,
@@ -350,7 +350,12 @@ const editHistorySchema = z.strictObject({
   after: z.string().optional(),
   limit: z.number().int().min(1).max(100).optional(),
 });
-const editPolicySchema = z.strictObject({ type: z.string(), policy: conflictPolicySchema });
+const editPolicySchema = z.strictObject({
+  type: z.string(),
+  policy: conflictPolicySchema,
+  propertyPolicies: propertyPoliciesSchema.optional(),
+  sourcePriorities: sourcePrioritiesSchema.optional(),
+});
 const effectStatusSchema = z.strictObject({ requestId: z.string().min(1).max(128) });
 const retryEffectSchema = z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/) });
 const readObjectSchema = z.strictObject({ object: objectRefSchema, scenarioId: z.uuid().optional() });
@@ -868,10 +873,10 @@ export function ontologyServices(
   );
   register(
     'edit_policy',
-    'Configure source and user edit conflict resolution.',
+    'Configure how source values and user edits resolve for one object type: a default policy, per-property policies, and per-property source priority lists. An omitted propertyPolicies or sourcePriorities keeps its stored value; {} clears it.',
     editPolicySchema,
     true,
-    async (a, input) => setConflictPolicy(db, a, await active(), input.type, input.policy),
+    async (a, { type, policy, ...options }) => setConflictPolicy(db, a, await active(), type, policy, options),
   );
   register(
     'project',

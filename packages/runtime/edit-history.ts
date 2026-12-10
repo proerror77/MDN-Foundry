@@ -207,23 +207,30 @@ export async function setConflictPolicy(
 ) {
   const objectDef = model.object(type);
   const parsedPolicy = conflictPolicySchema.parse(policy);
-  const parsedPropertyPolicies = options?.propertyPolicies ? propertyPoliciesSchema.parse(options.propertyPolicies) : {};
-  const parsedSourcePriorities = options?.sourcePriorities ? sourcePrioritiesSchema.parse(options.sourcePriorities) : {};
-  for (const prop of [...Object.keys(parsedPropertyPolicies), ...Object.keys(parsedSourcePriorities)]) {
+  // An omitted map keeps the stored one, so changing the default policy cannot erase field rules; {} clears a map.
+  const parsedPropertyPolicies = options?.propertyPolicies === undefined ? undefined : propertyPoliciesSchema.parse(options.propertyPolicies);
+  const parsedSourcePriorities = options?.sourcePriorities === undefined ? undefined : sourcePrioritiesSchema.parse(options.sourcePriorities);
+  for (const prop of [...Object.keys(parsedPropertyPolicies ?? {}), ...Object.keys(parsedSourcePriorities ?? {})]) {
     if (!objectDef.properties[prop]) throw new Conflict(`Unknown property "${prop}" on object type "${type}"`);
   }
   await access.refresh(undefined, [model.document.id]);
   access.require(model.document.id, 'manage_definition', model.document.id);
-  await db.transaction(async client => {
+  const stored = await db.transaction(async client => {
     await access.refresh(client, [model.document.id]);
-    await db.query(`INSERT INTO ${db.schema}.edit_policies(ontology,type,policy,property_policies,source_priorities) VALUES($1,$2,$3,$4,$5)
-      ON CONFLICT(ontology,type) DO UPDATE SET policy=excluded.policy,property_policies=excluded.property_policies,source_priorities=excluded.source_priorities`,
-      [model.document.id, type, parsedPolicy, JSON.stringify(parsedPropertyPolicies), JSON.stringify(parsedSourcePriorities)], client);
+    return (await db.query(`INSERT INTO ${db.schema}.edit_policies AS stored(ontology,type,policy,property_policies,source_priorities)
+      VALUES($1,$2,$3,COALESCE($4::jsonb,'{}'::jsonb),COALESCE($5::jsonb,'{}'::jsonb))
+      ON CONFLICT(ontology,type) DO UPDATE SET policy=excluded.policy,
+        property_policies=COALESCE($4::jsonb,stored.property_policies),source_priorities=COALESCE($5::jsonb,stored.source_priorities)
+      RETURNING property_policies,source_priorities`,
+      [model.document.id, type, parsedPolicy,
+        parsedPropertyPolicies === undefined ? null : JSON.stringify(parsedPropertyPolicies),
+        parsedSourcePriorities === undefined ? null : JSON.stringify(parsedSourcePriorities)], client)).rows[0]!;
   });
   return {
     type,
     policy: parsedPolicy,
-    ...(options ? { propertyPolicies: parsedPropertyPolicies, sourcePriorities: parsedSourcePriorities } : {}),
+    propertyPolicies: stored.property_policies as Record<string, ConflictPolicy>,
+    sourcePriorities: stored.source_priorities as Record<string, string[]>,
   };
 }
 
