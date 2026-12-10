@@ -469,7 +469,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   );
   const services = serviceCache.defaultServices;
   resolveServiceWrite = operation => services.get(operation)?.write;
-  const mcpServiceTools = [...services].map(([name, service]) => ({
+  const mcpServiceTools = [...services].filter(([, service]) => !service.httpOnly).map(([name, service]) => ({
     name,
     toolName: 'ontology_' + name,
     toolConfig: {
@@ -526,6 +526,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       });
       return;
     }
+    if (service.httpOnly) res.set('Cache-Control', 'private, no-store');
     res.json(await service.invoke(principal(req),input,org));
   });
   // Authenticated Stream Proxy: pushes batches without caller-managed monotonic offsets, idempotent by batchId.
@@ -1014,7 +1015,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         const selected = _ontology ? serviceCache.get(ontologyName.parse(_ontology)) : services;
         const org = _organization === undefined ? undefined : organizationIdSchema.parse(_organization);
         const operation = selected.get(name);
-        if (!operation) throw new NotFound('Ontology service is unavailable');
+        if (!operation || operation.httpOnly) throw new NotFound('Ontology service is unavailable');
         if (!readScope && operation.invokeForMcpOperator && matchesOperator(config.EIGOS_MCP_OPERATOR_MACHINERY))
           return operation.invokeForMcpOperator(p, args, org);
         return operation.invoke(p, args, org);

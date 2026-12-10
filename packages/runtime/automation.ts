@@ -381,6 +381,9 @@ export class Automation {
   get workflowInputSchema() {
     return this.workflowLlmDriver && this.ruleWorkflowResolution === 'published-v1' ? configuredWorkflowSchema : workflowSchema;
   }
+  get workflowHistoryEnabled() {
+    return this.ruleWorkflowResolution === 'published-v1';
+  }
   private authorize(access: Access, model: PublishedOntology, steps: z.infer<typeof step>[]) {
     for (const item of steps) {
       model.action(item.action);
