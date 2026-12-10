@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
@@ -70,11 +71,13 @@ async function installation(t: TestContext) {
   const grants = [...businessGrants(model), { resource: document.id, permission: 'edit_definition' as const }];
   const reader = { ...principal, owner: 'other-tenant' };
   const member = { ...principal, owner: 'author-without-publish' };
+  const manager = { ...principal, owner: 'other-tenant-manager' };
   await setGrants(f.db, principal.owner, [...grants, { resource: document.id, permission: 'manage_definition' }]);
   await setGrants(f.db, reader.owner, grants);
   await setGrants(f.db, member.owner, grants);
+  await setGrants(f.db, manager.owner, [...grants, { resource: document.id, permission: 'manage_definition' }]);
   const access = await Access.load(f.db, principal);
-  return { ...f, model, access, grants, reader, member, objects: new Objects(f.db, model, access) };
+  return { ...f, model, access, grants, reader, member, manager, objects: new Objects(f.db, model, access) };
 }
 
 async function gateway(t: TestContext, f: Awaited<ReturnType<typeof installation>>) {
@@ -83,6 +86,7 @@ async function gateway(t: TestContext, f: Awaited<ReturnType<typeof installation
   });
   const identities = new Map([
     [token, principal], [token + '-reader', f.reader], [token + '-member', f.member],
+    [token + '-manager', f.manager],
     [token + '-read-only', { ...principal, scopes: ['ontology:read'] }],
   ]);
   const host = createHostApp(config, f.db, { ...f.capabilities, projectTaskResult: result => result },
@@ -109,6 +113,9 @@ async function gateway(t: TestContext, f: Awaited<ReturnType<typeof installation
 type Fixture = Awaited<ReturnType<typeof installation>>;
 const indexer = (f: Fixture) => new Automation(f.db, f.metadata, f.capabilities.actions);
 const publish = (id: string, revision: number) => ({ id, revision, targetType });
+const rollback = (id: string, revision: number, expectedGeneration: string) => ({
+  ...publish(id, revision), expectedGeneration, requestId: randomUUID(),
+});
 const addTrigger = (f: Fixture, id: string, name = 'trigger', state?: 'open' | 'ready') =>
   f.objects.create({ type: targetType, id }, { id, name, ...(state ? { state } : {}) });
 const receipt = (f: Fixture, id: string) => f.objects.read({ type: 'RuleReceipt', id });
@@ -231,19 +238,23 @@ test('Gateway Rules preserve legacy effects, isolate drafts, block unpublished t
   assert.equal(await worker.scanObjectRules(), true);
   await runAndInspect(staged, worker, 'published-edit', equivalent.id, 2, 'edited');
 
-  const restore = await call('save_workflow', { ...body('baseline'), id: equivalent.id, revision: 2 });
-  await call('publish_workflow', publish(equivalent.id, restore.revision));
+  await call('save_workflow', { ...body('pending draft'), id: equivalent.id, revision: 2 });
+  const rollbackRequest = rollback(equivalent.id, 1, '2');
+  const restore = await call('rollback_workflow', rollbackRequest);
+  assert.deepEqual(restore, { id: equivalent.id, revision: 1, previousRevision: 2, generation: '3',
+    sourceGeneration: '1', requestId: rollbackRequest.requestId, targetType, release: staged.model.release,
+    bodyDigest: after.bodyDigest });
   await addTrigger(staged, 'restored');
   assert.equal(await worker.scanObjectRules(), true);
-  const restored = await runAndInspect(staged, worker, 'restored', equivalent.id, 3, 'baseline');
-  assert.notEqual(restored.bodyDigest, after.bodyDigest);
+  const restored = await runAndInspect(staged, worker, 'restored', equivalent.id, 1, 'baseline');
+  assert.equal(restored.bodyDigest, after.bodyDigest);
   assert.deepEqual((await staged.db.query(
     `SELECT revision,body->'steps'->0->'input'->'marker'->>'literal' AS marker FROM ${staged.db.schema}.workflow_revisions
      WHERE workflow_id=$1 ORDER BY revision`, [equivalent.id])).rows, [
-    { revision: 1, marker: 'baseline' }, { revision: 2, marker: 'edited' }, { revision: 3, marker: 'baseline' },
+    { revision: 1, marker: 'baseline' }, { revision: 2, marker: 'edited' }, { revision: 3, marker: 'pending draft' },
   ]);
   const runView = (await call('workflow_runs', {})).items.find((run: { object: { id: string } }) => run.object?.id === 'restored');
-  assert.equal(runView.workflowRevision, 3);
+  assert.equal(runView.workflowRevision, 1);
 
   await call('publish_workflow', publish(unpublished.id, 1));
   for (let scan = 0; scan < 2 && !(await storedRuns(staged, 'blocked')).length; scan++) {
@@ -257,10 +268,10 @@ test('Gateway Rules preserve legacy effects, isolate drafts, block unpublished t
   t.diagnostic(JSON.stringify({ pg: pg.version, bindings: { legacy: legacyRule.id, published: stagedRule.id, blocked: blockedRule.id },
     legacyRelease: legacy.model.release, stagedRelease: staged.model.release,
     definitionDigest: after.definitionDigest, pairedBodyDigest: after.bodyDigest,
-    pairedEffect: after.steps, publishedRevisions: [1, 2, 3], unpublishedEffectsBeforeRecovery: 0 }));
+    pairedEffect: after.steps, publishedRevisions: [1, 2, 1], rollback: restore, unpublishedEffectsBeforeRecovery: 0 }));
 });
 
-test('publication drift during a process scan retries before queueing and a dwell run keeps its selected revision', async t => {
+test('publication ABA during a process scan retries before queueing and a dwell run keeps its selected revision', async t => {
   t.mock.method(console, 'info', () => {});
   setMode(t, 'published-v1');
   const f = await installation(t);
@@ -285,6 +296,7 @@ test('publication drift during a process scan retries before queueing and a dwel
     if (!injected && sql.includes('.object_rules') && sql.includes('FOR UPDATE SKIP LOCKED')) {
       injected = true;
       await call('publish_workflow', publish(initial.id, draft.revision));
+      await call('rollback_workflow', rollback(initial.id, 1, '2'));
     }
     return query(sql, values, client);
   });
@@ -292,6 +304,7 @@ test('publication drift during a process scan retries before queueing and a dwel
   assert.equal(injected, true);
   assert.deepEqual(await storedRuns(f, 'dwell'), []);
   assert.deepEqual(await pointer(), cursorBefore);
+  await call('publish_workflow', publish(initial.id, draft.revision));
   assert.equal(await worker.scanProcessRules(true), true);
   const [queued] = await storedRuns(f, 'dwell');
   assert.equal(queued?.workflow_revision, 2);
@@ -305,4 +318,186 @@ test('publication drift during a process scan retries before queueing and a dwel
   await runAndInspect(f, worker, 'dwell', initial.id, 2, 'selected');
   assert.equal(await worker.runOne(), false);
   t.diagnostic(JSON.stringify({ rule: rule.id, queuedRevision: 2, currentPublication: 3, effect: 'selected' }));
+});
+
+test('Gateway rollback fences competing writes and preserves immutable receipts across aborts and retries', async t => {
+  setMode(t, 'published-v1');
+  const f = await installation(t);
+  const call = await gateway(t, f);
+  const { id } = await call('save_workflow', body('A'));
+  const save = (marker: string, revision: number) => call('save_workflow', { ...body(marker), id, revision });
+  await call('publish_workflow', publish(id, 1));
+  await save('never published', 1);
+  await save('B', 2);
+  await call('publish_workflow', publish(id, 3));
+  await save('current draft', 3);
+
+  const head = async () => (await f.db.query(`SELECT revision,body,published_revision,published_body,publication_generation::text
+    FROM ${f.db.schema}.workflows WHERE id=$1`, [id])).rows[0]!;
+  const history = async () => (await f.db.query(`SELECT kind,generation::text,actor,previous_revision,revision,
+    body_digest,source_generation::text FROM ${f.db.schema}.workflow_publications WHERE workflow_id=$1 ORDER BY generation`,
+    [id])).rows;
+  const before = await head();
+  const baselineAudit = await history();
+  const restoreA = rollback(id, 1, '2');
+  await call('rollback_workflow', restoreA, 403, token + '-member');
+  await call('rollback_workflow', restoreA, 403, token + '-read-only');
+  await call('rollback_workflow', restoreA, 404, token + '-manager');
+  await call('rollback_workflow', { ...restoreA, targetType: 'RuleReceipt' }, 409);
+  await call('rollback_workflow', rollback(id, 2, '2'), 409);
+  await call('publish_workflow', publish(id, 1), 409);
+  assert.deepEqual(await head(), before);
+  assert.deepEqual(await history(), baselineAudit);
+
+  await f.db.query(`CREATE FUNCTION ${f.db.schema}.abort_rollback_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'synthetic receipt failure'; END $$;
+    CREATE TRIGGER abort_rollback_receipt BEFORE INSERT ON ${f.db.schema}.workflow_publications
+    FOR EACH ROW WHEN (NEW.kind='rollback') EXECUTE FUNCTION ${f.db.schema}.abort_rollback_receipt()`);
+  await call('rollback_workflow', restoreA, 500);
+  assert.deepEqual(await head(), before);
+  assert.deepEqual(await history(), baselineAudit);
+  await f.db.query(`DROP TRIGGER abort_rollback_receipt ON ${f.db.schema}.workflow_publications`);
+
+  const query = f.db.query.bind(f.db);
+  function barrier() {
+    let release!: () => void;
+    const reached = new Promise<void>(resolve => { release = resolve; });
+    return { reached, release };
+  }
+  async function race(
+    first: () => Promise<unknown>, second: () => Promise<unknown>,
+  ) {
+    const firstAuditing = barrier();
+    const secondLocking = barrier();
+    let auditing = false;
+    let contenderReachedLock = false;
+    const hook = t.mock.method(f.db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+      if (!auditing && sql.includes('INSERT INTO') && sql.includes('.workflow_publications')) {
+        auditing = true;
+        firstAuditing.release();
+        await secondLocking.reached;
+      } else if (auditing && sql.includes('.workflows') && sql.includes('FOR UPDATE')) {
+        contenderReachedLock = true;
+        secondLocking.release();
+      }
+      return query(sql, values, client);
+    });
+    try {
+      const result = first();
+      await Promise.race([firstAuditing.reached, result.then(() => assert.fail('First write finished without recording an event'))]);
+      const both = await Promise.all([result, second().finally(secondLocking.release)]);
+      assert.ok(contenderReachedLock);
+      return both;
+    } finally {
+      secondLocking.release();
+      hook.mock.restore();
+    }
+  }
+  const [receipt] = await race(() => call('rollback_workflow', restoreA),
+    () => call('rollback_workflow', rollback(id, 1, '2'), 409));
+  // A -> B -> A restores the revision number while leaving its old generation stale.
+  await call('rollback_workflow', rollback(id, 3, '1'), 409);
+  await call('rollback_workflow', { ...restoreA, revision: 4 }, 409);
+  const sibling = await call('save_workflow', body('other Workflow'));
+  await call('publish_workflow', publish(sibling.id, 1));
+  assert.match(JSON.stringify(await call('rollback_workflow', { ...restoreA, id: sibling.id }, 409)), /different request/);
+
+  const forward = rollback(id, 3, '3');
+  const [forwardReceipt, replay] = await race(() => call('rollback_workflow', forward), () => call('rollback_workflow', forward));
+  assert.deepEqual(replay, forwardReceipt);
+  // Replaying a lost response after a later commit returns the historical receipt.
+  assert.deepEqual(await call('rollback_workflow', restoreA), receipt);
+  assert.equal((await head()).published_revision, 3);
+
+  await race(() => call('publish_workflow', publish(id, 4)),
+    () => call('rollback_workflow', rollback(id, 1, '4'), 409));
+  await race(() => call('withdraw_workflow', { id, revision: 4 }),
+    () => call('rollback_workflow', rollback(id, 1, '5'), 409));
+  assert.equal((await call('workflows', {})).items.find((item: { id: string }) => item.id === id).publicationGeneration, '6');
+  const restoreFromWithdrawal = rollback(id, 1, '6');
+  let receiptConnection: Parameters<typeof query>[2];
+  const loseCommitAck = t.mock.method(f.db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+    if (sql.includes('INSERT INTO') && sql.includes('.workflow_publications') && values?.includes(restoreFromWithdrawal.requestId))
+      receiptConnection = client;
+    const result = await query(sql, values, client);
+    if (client && client === receiptConnection && sql === 'COMMIT') throw new Error('synthetic lost commit acknowledgement');
+    return result;
+  });
+  await call('rollback_workflow', restoreFromWithdrawal, 500);
+  loseCommitAck.mock.restore();
+  const final = await head();
+  const recoveredReceipt = await call('rollback_workflow', restoreFromWithdrawal);
+  assert.equal(recoveredReceipt.generation, '7');
+  assert.equal(recoveredReceipt.requestId, restoreFromWithdrawal.requestId);
+  assert.deepEqual(await head(), final);
+  assert.equal(final.published_revision, 1);
+  assert.equal(final.publication_generation, '7');
+  assert.equal(final.revision, before.revision);
+  assert.deepEqual(final.body, before.body);
+  const audit = await history();
+  assert.deepEqual(audit.map(row => [row.kind, row.generation, row.previous_revision, row.revision, row.source_generation]), [
+    ['publish', '1', null, 1, null], ['publish', '2', 1, 3, null], ['rollback', '3', 3, 1, '1'],
+    ['rollback', '4', 1, 3, '2'], ['publish', '5', 3, 4, null], ['withdraw', '6', 4, null, null],
+    ['rollback', '7', null, 1, '1'],
+  ]);
+  assert.ok(audit.every(row => row.actor === principal.owner));
+  await assert.rejects(f.db.query(`UPDATE ${f.db.schema}.workflow_publications SET actor='changed' WHERE workflow_id=$1`, [id]),
+    /append-only/);
+  t.diagnostic(JSON.stringify({ workflow: id, release: f.model.release, rollback: receipt, forward: forwardReceipt, audit }));
+});
+
+test('historical snapshots without publication events do not establish rollback eligibility', async t => {
+  setMode(t, 'published-v1');
+  const f = await installation(t);
+  const call = await gateway(t, f);
+  const id = randomUUID();
+  await f.db.query(`INSERT INTO ${f.db.schema}.workflows
+    (id,owner,ontology,name,body,revision,published_body,published_revision,published_release,published_target)
+    VALUES ($1,$2,$3,$4,$5,2,$6,1,$7,$8)`,
+    [id, principal.owner, f.model.document.id, body('new').name, body('new'), body('old'), f.model.release, targetType]);
+  await initializeAutomation(f.db);
+  const worker = indexer(f);
+  await call('save_rule', binding(id));
+  await addTrigger(f, 'legacy-publication');
+  assert.equal(await worker.scanObjectRules(true), true);
+  assert.equal(await worker.runOne(), true);
+  const [run] = await storedRuns(f, 'legacy-publication');
+  assert.equal(run?.workflow_revision, 1);
+  assert.equal(run?.state, 'completed');
+  assert.equal((await receipt(f, 'legacy-publication')).properties.marker, 'old');
+  await call('publish_workflow', publish(id, 2));
+  assert.match(JSON.stringify(await call('rollback_workflow', rollback(id, 1, '1'), 409)), /no recorded publication/);
+  assert.deepEqual((await f.db.query(`SELECT published_revision,publication_generation::text FROM ${f.db.schema}.workflows WHERE id=$1`,
+    [id])).rows, [{ published_revision: 2, publication_generation: '1' }]);
+});
+
+test('rollback checks historical dependencies against the active Ontology release', async t => {
+  setMode(t, 'published-v1');
+  const f = await installation(t);
+  const call = await gateway(t, f);
+  const { id } = await call('save_workflow', body('A'));
+  await call('publish_workflow', publish(id, 1));
+  await call('save_workflow', { ...body('B'), id, revision: 1 });
+  await call('publish_workflow', publish(id, 2));
+
+  const compatible = structuredClone(f.model.document);
+  compatible.version = '3';
+  const successor = await f.metadata.publish(compatible, f.capabilities, f.publisher);
+  const restored = await call('rollback_workflow', rollback(id, 1, '2'));
+  assert.notEqual(successor.release, f.model.release);
+  assert.equal(restored.release, successor.release);
+  assert.equal(restored.generation, '3');
+  const before = await f.db.query(`SELECT * FROM ${f.db.schema}.workflows WHERE id=$1`, [id]);
+
+  const incompatible = structuredClone(compatible);
+  incompatible.version = '4';
+  incompatible.objectTypes[0]!.properties.name!.schema = { type: 'string', minLength: 2 };
+  const drifted = await f.metadata.publish(incompatible, f.capabilities, f.publisher);
+  const denied = await call('rollback_workflow', rollback(id, 2, '3'), 409);
+  assert.match(JSON.stringify(denied), /Ontology workflow dependency changed/);
+  assert.deepEqual((await f.db.query(`SELECT * FROM ${f.db.schema}.workflows WHERE id=$1`, [id])).rows, before.rows);
+  assert.deepEqual((await f.db.query(`SELECT count(*)::int FROM ${f.db.schema}.workflow_publications WHERE workflow_id=$1`, [id])).rows,
+    [{ count: 3 }]);
+  t.diagnostic(JSON.stringify({ workflow: id, originalRelease: f.model.release, compatibleRelease: successor.release,
+    incompatibleRelease: drifted.release, restored }));
 });

@@ -16,6 +16,14 @@ A configured attempt records a `workflow-model` event alongside its runtime `mod
 
 The configuration digest covers `{ model: { provider, name }, systemPrompt }`. It uses Foundry's existing `digest` in `packages/core/identity.ts`, SHA-256 over its canonical UTF-8 representation. Receivers treat this digest as opaque. Independently verified Evolve artifacts and receipts use the separately specified `mdn-jcs-v1` algorithm.
 
+## Restore a published revision
+
+A definition manager with `ontology:write` can call `POST /ontology/services/rollback_workflow` for a Workflow in their selected tenant and Ontology. Use `id`, the desired historical `revision` and its recorded `targetType`, the `publicationGeneration` string from the current `workflows` entry as `expectedGeneration`, and a fresh UUID as `requestId`. The current generation is available even after a withdrawal. Normal `publish_workflow` still requires the exact current draft.
+
+Rollback requires a recorded publication of the same immutable body and target. It checks dependency compatibility, permissions and configured model admission on the active release before storing the exact body and revision. The pointer and append-only receipt commit together. The draft and queued runs keep their original bodies. This operation can also restore a recorded revision from a withdrawn state or restore the later revision after a rollback.
+
+Keep the request ID and original input until the receipt arrives. Retrying with the same authorized actor and input returns the original receipt, including its revision, body digest, release, target and generation. A new operation with a stale generation fails, even after the pointer returns to the same revision. If a legacy pointer has no publication event, Rules can still resolve that pointer under the existing runtime checks. The immutable saved body alone gives no rollback eligibility. An authorized normal publication establishes an eligible checkpoint for its exact current draft.
+
 ## Rollout gates
 
 The local fixture proves admission, revision pinning, driver handoff, clearance enforcement and Scenario readback with a synthetic model. Production admission requires Forge driver integration, the deployed inventory and Section 9 parity and recovery evidence, and separately authorized rollout. Real provider sends also depend on Wave 1 item 132 / PR-W1-2 reservation and delivery gates and the Item 137 budget authority decision.

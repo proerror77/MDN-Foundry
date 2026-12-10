@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -27,6 +28,7 @@ const objectParameter = {
 } as const;
 const destination = { provider: 'synthetic-provider', name: 'fixture-configured-model' };
 const legacyModel = { provider: 'synthetic-legacy-provider', name: 'fixture-default-model' };
+const legacyEquivalent: WorkflowLlm = { model: legacyModel, systemPrompt: '  Synthetic legacy defaults.\n' };
 const baseline: WorkflowLlm = { model: destination, systemPrompt: '  Isolated baseline système.\n' };
 const revised: WorkflowLlm = { model: { ...destination, name: 'fixture-revised-model' }, systemPrompt: 'Isolated revised system.\n\n' };
 const goal = 'Propose one Scenario-only edit.';
@@ -42,7 +44,8 @@ const body = (llm?: WorkflowLlm) => ({
   },
 });
 
-type Send = { configuration?: WorkflowLlmDriverConfiguration; context: { goal: string; scenarioId: string; object: { id: string; type: string }; revision: number }; prompt: string };
+type Send = { configuration?: WorkflowLlmDriverConfiguration; effective: WorkflowLlm;
+  context: { goal: string; scenarioId: string; object: { id: string; type: string }; revision: number }; prompt: string };
 async function modelFixture(t: TestContext) {
   const sends: Send[] = [];
   let configuredInvocations = 0;
@@ -55,10 +58,10 @@ async function modelFixture(t: TestContext) {
       assert.equal(request.method, 'POST');
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk);
-      const { prompt, configuration } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const { prompt, configuration, effective } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const context = JSON.parse(prompt.split('\n').at(-1)!);
       assert.equal(context.goal, goal);
-      sends.push({ prompt, configuration, context });
+      sends.push({ prompt, configuration, effective, context });
       const { object, scenarioId, revision } = context;
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify([
@@ -81,8 +84,9 @@ async function modelFixture(t: TestContext) {
   async function complete(prompt: string, tools: Parameters<WorkflowLlmDriver['run']>[1],
     configuration?: WorkflowLlmDriverConfiguration) {
     assert.deepEqual([...tools.keys()].sort(), ['apply_action', 'evaluate_function', 'submit_workflow_proposal']);
+    const effective = configuration ? { model: configuration.model, systemPrompt: configuration.systemPrompt } : legacyEquivalent;
     const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ configuration, prompt }) });
+      body: JSON.stringify({ configuration, effective, prompt }) });
     assert.equal(response.status, 200);
     const calls = await response.json() as { tool: string; input: unknown }[];
     await afterSend?.();
@@ -92,7 +96,7 @@ async function modelFixture(t: TestContext) {
     }
   }
   const driver: WorkflowLlmDriver = {
-    model: legacyModel.name, provider: legacyModel.provider, supportedModels: [baseline.model, revised.model], run,
+    model: legacyModel.name, provider: legacyModel.provider, supportedModels: [baseline.model, revised.model, legacyModel], run,
     async runConfigured(prompt, tools, _signal, configuration, authorizeSend) {
       configuredInvocations++;
       if (deferNext) {
@@ -294,6 +298,92 @@ test('configured Rules keep their immutable revision through worker deferral, pu
     assert.equal(message.includes(baseline.systemPrompt.trim()) || message.includes(revised.systemPrompt.trim()), false);
   }
   t.diagnostic(JSON.stringify({ binding: binding.id, release: f.model.release, evidence }));
+});
+
+test('rollback restores configured legacy parity while queued work keeps its prior publication', async t => {
+  staged(t);
+  t.mock.method(console, 'info', () => {});
+  const f = await installation(t);
+  const local = await modelFixture(t);
+  const call = await gateway(t, f, local.driver);
+  const unsupported = await gateway(t, f, { ...local.driver, supportedModels: [revised.model] });
+  const automation = new Automation(f.db, f.metadata, f.capabilities.actions, local.driver);
+  const worker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {}, { configuredWorkflows: true });
+  for (const { model } of [legacyEquivalent, revised, baseline]) await f.grant(model);
+  const { id } = await call('save_workflow', body());
+  const save = (revision: number, llm: WorkflowLlm) => call('save_workflow', { ...body(llm), id, revision });
+  const restore = (revision: number, expectedGeneration: string) => ({
+    ...publish(id, revision), expectedGeneration, requestId: randomUUID(),
+  });
+  await call('publish_workflow', publish(id, 1));
+  const binding = await call('save_rule', rule(id));
+  const evidence = [];
+  async function execute(selected: Awaited<ReturnType<typeof enqueue>>, revision: number, llm: WorkflowLlm) {
+    assert.equal(selected.workflow_id, id);
+    assert.equal(selected.workflow_revision, revision);
+    const run = await dispatch(f, automation, selected.id);
+    assert.equal(await worker.runOne(), true);
+    assert.equal(await automation.runOne(), true);
+    const [task] = await rows(f, 'tasks', 'id', run.proposal_task);
+    assert.equal(task?.state, 'completed', task?.error);
+    const send = local.sends.find(({ context }) => context.scenarioId === run.proposal_scenario);
+    assert.ok(send);
+    assert.deepEqual(send.effective, llm);
+    assert.equal(task.result.execution.model, llm.model.name);
+    assert.equal(send.context.goal, goal);
+    if (revision === 1) {
+      assert.equal(send.configuration, undefined);
+    } else {
+      assert.deepEqual(send.configuration?.workflow, { id, revision, step: body().proposal.name });
+      assert.equal(task.result.execution.configurationDigest, digest(llm));
+      const trace = await call('execution_trace', { taskId: task.id });
+      assert.ok(trace.events.some((event: Record<string, unknown>) => event.kind === 'workflow-model' &&
+        event.configurationDigest === digest(llm) && digest(event.effectiveModel) === digest(llm.model)));
+    }
+    assert.equal((await rows(f, 'workflow_runs', 'id', run.id))[0]?.state, 'waiting-approval');
+    assert.equal((await f.objects.read(run.object_ref)).properties.name, 'trigger');
+    return { run: run.id, task: task.id, scenario: run.proposal_scenario, revision, bodyDigest: digest(run.body),
+      model: llm.model, promptDigest: digest(llm.systemPrompt), goalDigest: digest(send.context.goal) };
+  }
+  evidence.push(await execute(await enqueue(f, automation, 'legacy-defaults'), 1, legacyEquivalent));
+  await save(1, legacyEquivalent);
+  await call('publish_workflow', publish(id, 2));
+  evidence.push(await execute(await enqueue(f, automation, 'configured-equivalent'), 2, legacyEquivalent));
+  await save(2, revised);
+  await call('publish_workflow', publish(id, 3));
+  await save(3, baseline);
+  const pending = await enqueue(f, automation, 'queued-before-rollback');
+
+  const head = async () => (await f.db.query(
+    `SELECT revision,body,published_revision,published_body,publication_generation::text FROM ${f.db.schema}.workflows WHERE id=$1`, [id],
+  )).rows[0]!;
+  const before = await head();
+  const rollback = restore(2, '3');
+  await f.grant(legacyModel, false);
+  assert.match(JSON.stringify(await call('rollback_workflow', rollback, 409)), /owner clearance/i);
+  await f.grant(legacyModel);
+  assert.match(JSON.stringify(await unsupported('rollback_workflow', rollback, 409)), /does not support/i);
+  assert.deepEqual(await head(), before);
+  const restored = await call('rollback_workflow', rollback);
+  assert.equal(restored.generation, '4');
+  assert.equal(restored.bodyDigest, evidence[1]!.bodyDigest);
+  assert.equal(digest((await head()).published_body), restored.bodyDigest);
+  evidence.push(await execute(pending, 3, revised));
+  evidence.push(await execute(await enqueue(f, automation, 'after-rollback'), 2, legacyEquivalent));
+  assert.equal(evidence[3]!.bodyDigest, evidence[1]!.bodyDigest);
+
+  const forward = await call('rollback_workflow', restore(3, '4'));
+  assert.equal(forward.generation, '5');
+  evidence.push(await execute(await enqueue(f, automation, 'after-forward'), 3, revised));
+  assert.equal(evidence[4]!.bodyDigest, evidence[2]!.bodyDigest);
+  const final = await head();
+  assert.deepEqual([final.revision, final.body], [before.revision, before.body]);
+  assert.equal(final.published_revision, 3);
+  assert.equal(local.sends.length, evidence.length);
+  assert.equal(await worker.runOne(), false);
+  assert.equal(await automation.runOne(), false);
+  t.diagnostic(JSON.stringify({ binding: binding.id, release: f.model.release, restored, forward,
+    unchangedDraftDigest: digest(final.body), evidence }));
 });
 
 test('configured admission and dispatch fail closed while unconfigured Rules keep the legacy driver', async t => {

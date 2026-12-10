@@ -15,7 +15,7 @@ import {
   entityHistorySchema,
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
-import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
+import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
@@ -650,6 +650,8 @@ export function ontologyServices(
     emptyObjectSchema,false,async a=>automation.listPublishedWorkflows(a,await active()));
   register('publish_workflow','Publish an exact Workflow draft revision for authorized users.',
     publishWorkflowSchema,true,async(a,input)=>automation.publishWorkflow(a,await active(),input));
+  register('rollback_workflow','Restore a previously published Workflow revision in this scope without editing the draft.',
+    rollbackWorkflowSchema,true,async(a,input)=>automation.rollbackWorkflow(a,await active(),input));
   register('withdraw_workflow','Withdraw an exact published Workflow revision.',
     withdrawWorkflowSchema,true,async(a,input)=>automation.withdrawWorkflow(a,await active(),input));
   register('run_published_workflow','Execute an exact published Workflow revision against the caller’s authorized object.',
