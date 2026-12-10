@@ -38,6 +38,9 @@ type Reads = { type: string; count: number; rank?: number | null; compartments?:
 /** `membership` digests the members, so a cursor can tell whether they changed between pages. */
 type HydratedKernelRow = { type: string; id: string; revision: number; properties: Record<string, unknown>; derived?: Record<string, unknown> };
 type PageResponse = { total: number; refs: ObjectRef[]; hydrated?: HydratedKernelRow[]; types: string[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
+type SetBounds = 'complete' | 'storedPage' | 'storedAggregate';
+const completeSetLimit = 10_000;
+const aggregateGroupLimit = 10_000;
 type AggregateResponse = { count: number; items: { group: Record<string, unknown>; metrics: Record<string, number | null> }[]; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
 /** `membership` digests the members and the values they are ordered by. */
 type QueryResponse = { total: number; refs: ObjectRef[]; hydrated?: HydratedKernelRow[]; membership: string; reads: Reads; commit: number; commits?: Record<string, number>; elapsedMs: number };
@@ -277,7 +280,7 @@ export class KernelClient {
     if (!loaded) throw new Error('Kernel load failed');
     return loaded;
   }
-  private planBody(owner: string, plan: KernelPlan, output: unknown, version?: KernelVersion, hydrate?: boolean) {
+  private planBody(owner: string, plan: KernelPlan, output: unknown, version?: KernelVersion, hydrate?: boolean, setBounds?: SetBounds) {
     const parentFilters = Object.keys(plan.parentFilters).length ? { parentFilters: plan.parentFilters } : {};
     const typeScopes = plan.typeScopes && Object.keys(plan.typeScopes).length ? { typeScopes: plan.typeScopes } : {};
     return {
@@ -291,13 +294,14 @@ export class KernelClient {
       output,
       ...version,
       ...(hydrate ? { hydrate: true } : {}),
+      ...(setBounds ? { setBounds } : {}),
     };
   }
-  page(owner: string, plan: KernelPlan, offset: number, limit: number, version?: KernelVersion, hydrate = false) {
-    return this.post<PageResponse>('/query', this.planBody(owner, plan, { kind: 'page', offset, limit }, version, hydrate));
+  page(owner: string, plan: KernelPlan, offset: number, limit: number, version?: KernelVersion, hydrate = false, setBounds?: SetBounds) {
+    return this.post<PageResponse>('/query', this.planBody(owner, plan, { kind: 'page', offset, limit }, version, hydrate, setBounds));
   }
-  aggregate(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileAggregate>>, version?: KernelVersion) {
-    return this.post<AggregateResponse>('/query', this.planBody(owner, plan, output, version));
+  aggregate(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileAggregate>>, version?: KernelVersion, setBounds?: SetBounds) {
+    return this.post<AggregateResponse>('/query', this.planBody(owner, plan, output, version, false, setBounds));
   }
   query(owner: string, plan: KernelPlan, output: NonNullable<ReturnType<typeof compileQueryOrder>>, version?: KernelVersion, hydrate = false) {
     return this.post<QueryResponse>('/query', this.planBody(owner, plan, output, version, hydrate));
@@ -406,13 +410,16 @@ export async function evaluateWithKernel(kernel: KernelClient, model: PublishedO
   const plan = await compileSet(model, access, graph, input.set, undefined, {
     protocol,
     hydrateClassified,
+    boundCandidates: !pushdown?.readStored,
     baseScopes: graph.effectiveReadScopes,
   });
   if (!plan) return undefined;
   const actor = access.actorOwner;
   const inlineHydrate = await kernel.supportsHydrate();
-  const response = await kernel.page(actor, plan, input.offset ?? 0, input.limit, version, inlineHydrate);
-  if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
+  const response = await kernel.page(actor, plan, input.offset ?? 0, input.limit, version, inlineHydrate,
+    pushdown?.readStored ? 'storedPage' : 'complete');
+  // The reference reports the existing public error, including when an older kernel cannot read setBounds.
+  if (!response || response.total > completeSetLimit || !observeReads(access, model, plan, response.reads)) return undefined;
   // The reference shows every member in the view, and fails for a member of a type the view cannot show.
   if (input.view && response.types.some(type => !showsType(model, input.view!, type))) return undefined;
   if (protocol >= 3 && response.total > 0) observeInterfaceView(access, model, input.view);
@@ -700,13 +707,15 @@ export async function aggregateWithKernel(kernel: KernelClient, model: Published
     protocol,
     hydrateClassified: !aggregateStored,
     skipEnrich: aggregateStored,
+    boundCandidates: !aggregateStored,
     baseScopes: graph.effectiveReadScopes,
   });
   const output = plan && compileAggregate(model, access, plan, input, { recordFields: protocol < 3 || aggregateStored });
   if (!plan || !output) return undefined;
   const actor = access.actorOwner;
-  const response = await kernel.aggregate(actor, plan, output, version);
-  if (!response || !observeReads(access, model, plan, response.reads)) return undefined;
+  const response = await kernel.aggregate(actor, plan, output, version, aggregateStored ? 'storedAggregate' : 'complete');
+  if (!response || response.items.length > aggregateGroupLimit || !aggregateStored && response.count > completeSetLimit
+    || !observeReads(access, model, plan, response.reads)) return undefined;
   if (protocol >= 3 && !aggregateStored && response.count > 0) {
     observeInterfaceView(access, model, input.view);
     const readTypes = new Set(response.reads.filter(r => r.count > 0).map(r => r.type));

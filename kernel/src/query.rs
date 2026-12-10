@@ -32,8 +32,13 @@ use crate::spatial::{check_bbox, check_distance, check_polygon, decode_geopoint}
 use crate::store::{OwnerTypeStore, Snapshot};
 use crate::types::{
   cmp_json_str, column, data_type, fallback, internal, invalid, ref_key, strings_schema, DerivedSpec, Failure, Kind,
-  MemberSpec, Output, ParentFilter, Part, Predicate, QueryRequest, SetNode, TRACKED,
+  MemberSpec, Output, ParentFilter, Part, Predicate, QueryRequest, SetBounds, SetNode, AGGREGATE_GROUP_LIMIT,
+  COMPLETE_SET_LIMIT, TRACKED,
 };
+
+const COMPLETE_SET_OVERFLOW: &str = "object set exceeds the complete evaluation limit";
+const FRONTIER_OVERFLOW: &str = "traversal exceeds the selected frontier limit";
+const CANDIDATE_OVERFLOW: &str = "object set query exceeds the complete candidate limit";
 
 /// Backing source for a recorded read in `Ctx::reads`.
 #[derive(Clone)]
@@ -487,6 +492,7 @@ async fn objects_batches(
   kind: &str,
   filter: Option<&Predicate>,
   projected_cols: Option<&[String]>,
+  maximum: Option<usize>,
 ) -> Result<Arc<Vec<RecordBatch>>, Failure> {
   if let Some(p) = filter {
     let all_kinds = kinds_of(snapshot, owner, kind)?;
@@ -507,6 +513,7 @@ async fn objects_batches(
           && !owner.derived.contains_key(kind)
         {
           // Pure R-tree direct materialization: zero DataFusion planning or execution!
+          check_batch_size(&batches, maximum, COMPLETE_SET_OVERFLOW)?;
           return Ok(Arc::new(batches));
         }
         let type_store = snapshot.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
@@ -526,13 +533,7 @@ async fn objects_batches(
           let exprs: Vec<Expr> = cols.iter().map(|c| column(c)).collect();
           finished = finished.select(exprs).map_err(internal)?;
         }
-        let collected = finished
-          .collect()
-          .await
-          .map_err(internal)?
-          .into_iter()
-          .filter(|b| b.num_rows() > 0)
-          .collect();
+        let collected = collect_bounded(finished, maximum, COMPLETE_SET_OVERFLOW).await?;
         return Ok(Arc::new(collected));
       }
     }
@@ -546,6 +547,7 @@ async fn objects_batches(
       None => return Ok(Arc::new(Vec::new())),
       Some(store) if store.changed.is_empty() => {
         // Unfiltered clean single-scope scan: zero-copy Arc clone of base batches!
+        check_batch_size(&store.base_batches, maximum, COMPLETE_SET_OVERFLOW)?;
         return Ok(store.base_batches.clone());
       }
       _ => {}
@@ -556,14 +558,33 @@ async fn objects_batches(
     let exprs: Vec<Expr> = cols.iter().map(|c| column(c)).collect();
     frame = frame.select(exprs).map_err(internal)?;
   }
-  let collected = frame
-    .collect()
-    .await
-    .map_err(internal)?
-    .into_iter()
-    .filter(|b| b.num_rows() > 0)
-    .collect();
+  let collected = collect_bounded(frame, maximum, COMPLETE_SET_OVERFLOW).await?;
   Ok(Arc::new(collected))
+}
+
+fn check_batch_size(batches: &[RecordBatch], maximum: Option<usize>, reason: &str) -> Result<(), Failure> {
+  if maximum.is_some_and(|limit| batches.iter().map(RecordBatch::num_rows).sum::<usize>() > limit) {
+    return Err(fallback(reason));
+  }
+  Ok(())
+}
+
+/// One extra row proves overflow after visibility and matching. No truncated frame can escape.
+async fn collect_bounded(frame: DataFrame, maximum: Option<usize>, reason: &str) -> Result<Vec<RecordBatch>, Failure> {
+  let frame = match maximum {
+    Some(limit) => frame.limit(0, Some(limit.saturating_add(1))).map_err(internal)?,
+    None => frame,
+  };
+  let mut batches = frame.collect().await.map_err(internal)?;
+  check_batch_size(&batches, maximum, reason)?;
+  batches.retain(|b| b.num_rows() > 0);
+  Ok(batches)
+}
+
+async fn check_scan_candidates(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<(), Failure> {
+  let candidates = base(snapshot, owner, kind).await?.select(vec![column("$id")]).map_err(internal)?;
+  collect_bounded(candidates, Some(COMPLETE_SET_LIMIT), CANDIDATE_OVERFLOW).await?;
+  Ok(())
 }
 
 fn find_direct_spatial_take(
@@ -679,7 +700,7 @@ fn estimated_rows(snapshot: &Snapshot, ctx: &Ctx, node: &SetNode) -> usize {
 }
 
 /// Consume visible target batches only up to the first excess distinct identity. Never return a truncated complete set.
-async fn bounded_frontier(ctx: &SessionContext, frames: Vec<DataFrame>, limit: usize) -> Result<DataFrame, Failure> {
+async fn bounded_frontier(ctx: &SessionContext, frames: Vec<DataFrame>, limit: usize, reason: &str) -> Result<DataFrame, Failure> {
   let mut seen = HashSet::new();
   for frame in frames {
     let frame = frame.select(vec![cast(column("$type"), DataType::Utf8), cast(column("$id"), DataType::Utf8)]).map_err(internal)?;
@@ -689,7 +710,7 @@ async fn bounded_frontier(ctx: &SessionContext, frames: Vec<DataFrame>, limit: u
       let ids = batch.column(1).as_ref();
       for row in 0..batch.num_rows() {
         seen.insert((req_str_at(types, row)?.to_owned(), req_str_at(ids, row)?.to_owned()));
-        if seen.len() > limit { return Err(fallback("traversal exceeds the selected frontier limit")); }
+        if seen.len() > limit { return Err(fallback(reason)); }
       }
     }
   }
@@ -697,13 +718,17 @@ async fn bounded_frontier(ctx: &SessionContext, frames: Vec<DataFrame>, limit: u
 }
 
 /// Evaluates a set node and records the rows the reference reads for it.
-fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> BoxFuture<'a, Result<DataFrame, Failure>> {
+fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode, bounds: Option<SetBounds>) -> BoxFuture<'a, Result<DataFrame, Failure>> {
   Box::pin(async move {
     let ctx = &snapshot.ctx;
+    let complete = matches!(bounds, Some(SetBounds::Complete));
+    let child_bounds = bounds.filter(|_| complete);
+    let maximum = complete.then_some(COMPLETE_SET_LIMIT);
     match node {
       SetNode::Empty => refs_frame(ctx, &[]),
       SetNode::Scan { r#type, filter, candidates } => {
-        let matched = objects_batches(snapshot, owner, r#type, filter.as_ref(), None).await?;
+        if complete && *candidates { check_scan_candidates(snapshot, owner, r#type).await?; }
+        let matched = objects_batches(snapshot, owner, r#type, filter.as_ref(), None, maximum).await?;
         if *candidates {
           owner.read_full_base(r#type, true);
         } else {
@@ -742,18 +767,21 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
       }
       SetNode::Union { sets } => {
         let mut frames = Vec::new();
-        for s in sets { frames.push(set_frame(snapshot, owner, s).await?); }
-        distinct_union(ctx, frames)
+        for s in sets { frames.push(set_frame(snapshot, owner, s, child_bounds).await?); }
+        match maximum {
+          Some(limit) => bounded_frontier(ctx, frames, limit, COMPLETE_SET_OVERFLOW).await,
+          None => distinct_union(ctx, frames),
+        }
       }
       SetNode::Intersect { sets } => {
         let mut operands: Vec<_> = sets.iter().collect();
         operands.sort_by_cached_key(|s| estimated_rows(snapshot, owner, s));
         let mut iter = operands.into_iter();
         let first = iter.next().ok_or_else(|| invalid("Empty intersection"))?;
-        let mut frame = set_frame(snapshot, owner, first).await?;
+        let mut frame = set_frame(snapshot, owner, first, child_bounds).await?;
         for other in iter {
           frame = frame
-            .join(set_frame(snapshot, owner, other).await?, JoinType::LeftSemi, &["$key"], &["$key"], None)
+            .join(set_frame(snapshot, owner, other, child_bounds).await?, JoinType::LeftSemi, &["$key"], &["$key"], None)
             .map_err(internal)?;
         }
         Ok(frame)
@@ -761,22 +789,28 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
       SetNode::Except { left, right } => {
         let left_small = estimated_rows(snapshot, owner, left) <= estimated_rows(snapshot, owner, right);
         if left_small {
-          set_frame(snapshot, owner, left)
+          set_frame(snapshot, owner, left, child_bounds)
             .await?
-            .except(set_frame(snapshot, owner, right).await?)
+            .except(set_frame(snapshot, owner, right, child_bounds).await?)
             .map_err(internal)?
             .distinct()
             .map_err(internal)
         } else {
-          let exclusions = set_frame(snapshot, owner, right).await?;
+          let exclusions = set_frame(snapshot, owner, right, child_bounds).await?;
           exclusions
-            .join(set_frame(snapshot, owner, left).await?, JoinType::RightAnti, &["$key"], &["$key"], None)
+            .join(set_frame(snapshot, owner, left, child_bounds).await?, JoinType::RightAnti, &["$key"], &["$key"], None)
             .map_err(internal)
         }
       }
       SetNode::Traverse { set, steps } | SetNode::BoundedTraverse { set, steps, .. } => {
-        let mut current = set_frame(snapshot, owner, set).await?;
-        for step in steps {
+        let mut current = set_frame(snapshot, owner, set, child_bounds).await?;
+        for (index, step) in steps.iter().enumerate() {
+          let frontier = match node {
+            SetNode::BoundedTraverse { limit, .. } => Some((*limit, FRONTIER_OVERFLOW)),
+            _ if complete || matches!(bounds, Some(SetBounds::StoredPage)) && index + 1 == steps.len() =>
+              Some((COMPLETE_SET_LIMIT, COMPLETE_SET_OVERFLOW)),
+            _ => None,
+          };
           let mut frames = Vec::new();
           for m in step {
             if !snapshot.links.contains(&m.link) { return Err(invalid(format!("Link {} is not loaded", m.link))); }
@@ -797,15 +831,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
               .join(link_edges, JoinType::LeftSemi, &["$id"], &["target"], None)
               .map_err(internal)?;
             if m.candidates {
-              let reached_batches: Arc<Vec<RecordBatch>> = Arc::new(
-                reached
-                  .collect()
-                  .await
-                  .map_err(internal)?
-                  .into_iter()
-                  .filter(|b| b.num_rows() > 0)
-                  .collect(),
-              );
+              let reached_batches = Arc::new(collect_bounded(reached, maximum, CANDIDATE_OVERFLOW).await?);
               owner.read_materialized(&m.target, reached_batches.clone(), true);
               let targets_frame = if let Some(p) = &m.filter {
                 if reached_batches.is_empty() {
@@ -830,22 +856,15 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode) -> B
                 None => reached,
               };
               // Materialize target rows once so `read_stats` never re-executes the traversal join.
-              let target_batches: Arc<Vec<RecordBatch>> = Arc::new(
-                targets
-                  .collect()
-                  .await
-                  .map_err(internal)?
-                  .into_iter()
-                  .filter(|b| b.num_rows() > 0)
-                  .collect(),
-              );
+              let (max, reason) = frontier.map_or((None, COMPLETE_SET_OVERFLOW), |(limit, reason)| (Some(limit), reason));
+              let target_batches = Arc::new(collect_bounded(targets, max, reason).await?);
               owner.read_materialized(&m.target, target_batches.clone(), true);
               frames.push(refs_frame_from_batches(ctx, &m.target, &target_batches)?);
             }
           }
-          current = match node {
-            SetNode::BoundedTraverse { limit, .. } => bounded_frontier(ctx, frames, *limit).await?,
-            _ => distinct_union(ctx, frames)?,
+          current = match frontier {
+            Some((limit, reason)) => bounded_frontier(ctx, frames, limit, reason).await?,
+            None => distinct_union(ctx, frames)?,
           };
         }
         Ok(current)
@@ -2034,6 +2053,11 @@ fn hydrate_from_single_owner(
 
 pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<Overlay>>) -> Result<Value, Failure> {
   let started = Instant::now();
+  let maximum = match request.set_bounds {
+    Some(SetBounds::Complete | SetBounds::StoredPage) => Some(COMPLETE_SET_LIMIT),
+    _ => None,
+  };
+  let bound_groups = request.set_bounds.is_some();
   let want_hydrate = request.hydrate;
   let scopes = if request.scopes.is_empty() {
     vec![request.owner.clone()]
@@ -2056,7 +2080,10 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
   // reusing them across `read_stats`, `Output::Page`, `Output::Query` (sorting + hydration), and `Output::Aggregate`!
   if let SetNode::Scan { r#type: scan_type, filter, candidates } = &request.set {
     let projected_cols = scan_needed_columns(snapshot, &owner, scan_type, &request.members, &request.output, want_hydrate);
-    let matched_batches = objects_batches(snapshot, &owner, scan_type, filter.as_ref(), projected_cols.as_deref()).await?;
+    if matches!(request.set_bounds, Some(SetBounds::Complete)) && *candidates {
+      check_scan_candidates(snapshot, &owner, scan_type).await?;
+    }
+    let matched_batches = objects_batches(snapshot, &owner, scan_type, filter.as_ref(), projected_cols.as_deref(), maximum).await?;
     if *candidates {
       owner.read_full_base(scan_type, true);
     } else {
@@ -2073,12 +2100,14 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
       reads,
       want_hydrate,
       started,
+      bound_groups,
     )
     .await;
   }
 
   // General path for composite sets (`Traverse`, `Union`, `Intersect`, `Except`, `Refs`, `Empty`).
-  let set_batches = set_frame(snapshot, &owner, &request.set).await?.collect().await.map_err(internal)?;
+  let frame = set_frame(snapshot, &owner, &request.set, request.set_bounds).await?;
+  let set_batches = collect_bounded(frame, maximum, COMPLETE_SET_OVERFLOW).await?;
   enrich(snapshot, &owner).await?;
   let reads = read_stats(snapshot, &owner, &request.members).await?;
 
@@ -2322,7 +2351,7 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
         return Ok(empty_aggregate_response(&group_by, &metrics, reads, started));
       };
       let objects = iter.try_fold(first, |acc, next| acc.union(next)).map_err(internal)?;
-      finish_aggregate(objects, &group_by, &metrics, reads, started).await
+      finish_aggregate(objects, &group_by, &metrics, reads, started, bound_groups).await
     }
   }
 }
@@ -2339,6 +2368,7 @@ async fn execute_scan_output(
   reads: Vec<Value>,
   want_hydrate: bool,
   started: Instant,
+  bound_groups: bool,
 ) -> Result<Value, Failure> {
   let derived_cols: Vec<String> = owner
     .derived
@@ -2681,7 +2711,7 @@ async fn execute_scan_output(
       let schema = matched_batches[0].schema();
       let tbl = table_of(schema, matched_batches.as_ref().clone())?;
       let projected = snapshot.ctx.read_table(tbl).map_err(internal)?.select(scan_proj).map_err(internal)?;
-      finish_aggregate(projected, &group_by, &metrics, reads, started).await
+      finish_aggregate(projected, &group_by, &metrics, reads, started, bound_groups).await
     }
   }
 }
@@ -2741,6 +2771,7 @@ async fn finish_aggregate(
   metrics: &[crate::types::Metric],
   reads: Vec<Value>,
   started: Instant,
+  bound_groups: bool,
 ) -> Result<Value, Failure> {
   let mut aggregates = vec![min(column("$key")).alias("$first"), count(lit(1i64)).alias("$count")];
   for m in metrics {
@@ -2761,7 +2792,7 @@ async fn finish_aggregate(
     .sort(vec![column("$first").sort(true, false)])
     .map_err(internal)?;
 
-  let batches = grouped.collect().await.map_err(internal)?;
+  let batches = collect_bounded(grouped, bound_groups.then_some(AGGREGATE_GROUP_LIMIT), "object set exceeds the aggregate group limit").await?;
   let mut total = 0i64;
   let mut items = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
   for batch in &batches {

@@ -102,7 +102,8 @@ export type KernelPlan = {
   /** Per-type scope overrides when an ObjectType declares `scope` (`'owner'`, `'organization'`, or `'shared'`). */
   typeScopes?: Record<string, string[]>;
 };
-export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean; baseScopes?: readonly string[] };
+export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean;
+  boundCandidates?: boolean; baseScopes?: readonly string[] };
 /** The planning state of each plan, which an aggregation over the plan extends. */
 const scopes = new WeakMap<KernelPlan, Scope>();
 
@@ -164,11 +165,13 @@ class Scope {
   readonly enriched = new Map<string, string[]>();
   private readonly rules = new Map<string, RowRule>();
   readonly protocol: number;
+  readonly boundCandidates: boolean;
   private readonly hydrateClassified: boolean | Set<string>;
   private readonly skipEnrich: boolean;
   private readonly baseScopes: readonly string[];
   constructor(readonly model: Ontology, readonly access: Access, private readonly completePageType?: string, options?: PlanOptions) {
     this.protocol = options?.protocol ?? 2;
+    this.boundCandidates = options?.boundCandidates ?? false;
     this.hydrateClassified = options?.hydrateClassified ?? true;
     this.skipEnrich = options?.skipEnrich ?? false;
     this.baseScopes = options?.baseScopes ?? access.readableScopes;
@@ -788,6 +791,8 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
       const prepared = prepareQuery(scope, node.query);
       if (!prepared) return undefined;
       const { q, view, types, candidates } = prepared;
+      // The kernel checks candidate scans per concrete type. The reference uses a single candidate limit across an Interface.
+      if (scope.boundCandidates && candidates && !q.from && types.filter(type => access.canRead(model, type)).length > 1) return undefined;
       const flag = candidates ? { candidates: true as const } : {};
       if (!q.from) {
         // One scan per implementing type the principal may read, each with the view's fields read through its own.
