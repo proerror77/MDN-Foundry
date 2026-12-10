@@ -25,7 +25,7 @@ import { authorizeCognitive, cognitiveContextSchema, cognitiveResultSchema, cogn
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
 import { appendTrace } from './execution-trace.js';
-import { insertWorkflowRecord, readWorkflowRecord } from './workflow-records.js';
+import { initializeWorkflowRevisions, lockWorkflowHead, readWorkflowRecord, readWorkflowRevision, retainWorkflowHead, saveWorkflowRevision } from './workflow-records.js';
 import { errorDiagnostic, isTransientError, retryBackoffSeconds } from './effects.js';
 
 const MAX_TRIGGER_DEPTH = 8;
@@ -262,6 +262,7 @@ export async function initializeAutomation(db: Database) {
       (owner,ontology,(process_trigger->>'ruleId'),(process_trigger->>'revision'),created_at DESC,id DESC)
       WHERE process_trigger IS NOT NULL;
     CREATE INDEX IF NOT EXISTS workflow_runs_due ON ${db.schema}.workflow_runs(available_at) WHERE state='pending';`);
+  await initializeWorkflowRevisions(db);
 }
 const failureMessage =
   'Workflow execution failed; check current permissions, publication and Action input before retrying';
@@ -374,18 +375,12 @@ export class Automation {
     const id = input.id ?? randomUUID();
     const save = async (client: Sql) => {
       await this.active(model, client);
-      const result = input.id
-        ? await this.db.query(
-            `UPDATE ${this.db.schema}.workflows SET name=$3,body=$4,revision=revision+1 WHERE id=$1 AND owner=$2 AND revision=$5 AND ontology=$6 AND body->>'kind' IS NULL RETURNING revision`,
-            [id, access.principal.owner, input.name, input, input.revision, model.document.id],
-            client,
-          )
-        : await insertWorkflowRecord(this.db, client, {
-            id, owner: access.principal.owner, ontology: model.document.id, name: input.name, body: input,
-          });
-      if (!result.rowCount) throw new Conflict('Workflow changed or is unavailable');
+      const revision = await saveWorkflowRevision(this.db, client, {
+        id, owner: access.principal.owner, ontology: model.document.id,
+        name: input.name, body: input, revision: input.revision, savedBy: access.actorOwner,
+      });
       await access.refresh(client);
-      return { ...input, id, revision: Number(result.rows[0]!.revision) };
+      return { ...input, id, revision };
     };
     return transaction ? save(transaction) : this.db.transaction(save);
   }
@@ -784,11 +779,14 @@ export class Automation {
     return this.db.transaction(async client => {
       await this.active(model, client);
       await access.refresh(client);
-      const {rows:[draft]} = await this.db.query(
-        `SELECT body,revision FROM ${this.db.schema}.workflows
-         WHERE id=$1 AND ontology=$2 AND body->>'kind' IS NULL FOR UPDATE`, [input.id,ontology],client);
-      if (!draft || Number(draft.revision) !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
-      const definition = workflowSchema.parse(draft.body);
+      const key = { id: input.id, ontology };
+      const draft = await lockWorkflowHead(this.db, client, key);
+      if (!draft || draft.revision !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
+      const identity = { ...key, owner: draft.owner };
+      await retainWorkflowHead(this.db, client, identity, draft);
+      const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
+      if (!snapshot) throw new Conflict('Workflow draft changed or is unavailable');
+      const definition = workflowSchema.parse(snapshot.body);
       this.authorize(access,model,definition.steps);
       for (const step of definition.steps) {
         const parameters=model.action(step.action).objectParameters;
@@ -799,9 +797,14 @@ export class Automation {
         }
       }
       if (definition.proposal) authorizeCognitive(access,model,definition.proposal);
-      await this.db.query(
-        `UPDATE ${this.db.schema}.workflows SET published_body=body,published_revision=revision,published_release=$3,published_target=$4
-          WHERE id=$1 AND ontology=$2`, [input.id,ontology,model.release,input.targetType],client);
+      const publication = await this.db.query(
+        `UPDATE ${this.db.schema}.workflows w
+         SET published_body=r.body,published_revision=r.revision,published_release=$4,published_target=$5
+         FROM ${this.db.schema}.workflow_revisions r
+         WHERE w.id=$1 AND w.ontology=$2 AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
+           AND r.revision=$3 AND r.revision=w.revision AND r.body=w.body`,
+        [input.id,ontology,input.revision,model.release,input.targetType],client);
+      if (!publication.rowCount) throw new Conflict('Workflow draft changed or is unavailable');
       return {id:input.id,revision:input.revision,release:model.release,targetType:input.targetType};
     });
   }
@@ -812,6 +815,11 @@ export class Automation {
     return this.db.transaction(async client => {
       await this.active(model,client);
       await access.refresh(client);
+      const key = { id: input.id, ontology };
+      const head = await lockWorkflowHead(this.db, client, key);
+      if (!head || head.published_revision !== input.revision)
+        throw new Conflict('Published workflow changed or is unavailable');
+      await retainWorkflowHead(this.db, client, { ...key, owner: head.owner }, head);
       const result=await this.db.query(`UPDATE ${this.db.schema}.workflows SET published_body=NULL,published_revision=NULL,
           published_release=NULL,published_target=NULL WHERE id=$1 AND ontology=$2 AND published_revision=$3`,
         [input.id,ontology,input.revision],client);
