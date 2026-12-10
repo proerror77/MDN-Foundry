@@ -5282,7 +5282,7 @@ export function createAiFdeDrawer(ctx) {
       }
       const pid = String(p.id ?? p.proposal_id ?? p.proposalId ?? '');
       const localReceipt = drawerState.appliedReceiptsByProposal.get(pid) ?? null;
-      const rawUpstreamReceipt = p.apply_receipt ?? p.applyReceipt;
+      const rawUpstreamReceipt = p.execution_receipt ?? p.apply_receipt ?? p.applyReceipt;
       const upstreamReceipt = rawUpstreamReceipt && typeof rawUpstreamReceipt === 'object' ? rawUpstreamReceipt : null;
       const appliedReceipt =
         upstreamReceipt?.outcome === 'applied'
@@ -5462,6 +5462,8 @@ export function createAiFdeDrawer(ctx) {
             'div',
             { class: 'aifde-apply-receipt-head' },
             element('span', { class: 'aifde-badge success' }, '已受控落地'),
+            !upstreamReceipt && localReceipt?.receiptRecorded === false &&
+              element('span', { class: 'subtle' }, 'Agents 回执待补报'),
             appliedReceipt.applied_at &&
               element('span', { class: 'subtle aifde-apply-ts' }, String(appliedReceipt.applied_at).replace('T', ' ').slice(0, 19)),
           ),

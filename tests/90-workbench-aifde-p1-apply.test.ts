@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -166,6 +167,7 @@ async function startGovernedMockMdnAgents(
   const supportApplyReceipt = opts.supportApplyReceiptEndpoint !== false;
   const reviewerToken = opts.reviewerToken ?? 'mdn-agents-p1-reviewer-token';
   const proposals = new Map<string, Record<string, unknown>>();
+  const artifactJsonById = new Map<string, string>();
   const receiptCalls: RecordedReceiptCall[] = [];
 
   const readJson = async (req: IncomingMessage): Promise<Record<string, unknown> | undefined> => {
@@ -216,7 +218,14 @@ async function startGovernedMockMdnAgents(
         sendJson(res, 404, { error: 'proposal not found' });
         return;
       }
-      sendJson(res, 200, prop);
+      const artifactJson = artifactJsonById.get(detailMatch[1]!);
+      if (artifactJson !== undefined) {
+        const { artifact: _, ...metadata } = prop;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(`${JSON.stringify(metadata).slice(0, -1)},"artifact":${artifactJson}}`);
+      } else {
+        sendJson(res, 200, prop);
+      }
       return;
     }
 
@@ -261,10 +270,12 @@ async function startGovernedMockMdnAgents(
       }
       const body = (await readJson(req)) ?? {};
       receiptCalls.push({ proposalId: id, endpoint: 'apply-receipt', body, authorization: auth });
-      prop.apply_receipt = body;
-      if (body.outcome === 'applied') {
-        prop.status = 'applied';
+      if (body.expected_artifact_digest !== prop.artifact_digest) {
+        sendJson(res, 409, { error: 'artifact_digest_mismatch' });
+        return;
       }
+      prop.execution_receipt = { ...body, artifact_digest: prop.artifact_digest, digest_verified: true };
+      prop.status = body.outcome;
       const history = Array.isArray(prop.audit_history) ? prop.audit_history : [];
       history.push({
         id: `aud-apply-${Date.now()}`,
@@ -272,7 +283,7 @@ async function startGovernedMockMdnAgents(
         actor_type: 'operator',
       });
       prop.audit_history = history;
-      sendJson(res, 200, { ok: true, proposal: prop });
+      sendJson(res, 200, prop);
       return;
     }
 
@@ -302,7 +313,7 @@ async function startGovernedMockMdnAgents(
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  return { baseUrl, proposals, receiptCalls, reviewerToken };
+  return { baseUrl, proposals, artifactJsonById, receiptCalls, reviewerToken };
 }
 
 async function setupApplyLabHost(
@@ -457,7 +468,70 @@ test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/d
   assert.match(recSummary.headline, /0 隔离/);
 });
 
-test('Fail-Closed Security Matrix for POST /workbench/aifde/proposals/:id/apply (6-point Anti-TOCTOU + four-eyes + replay + fallback)', async (t) => {
+test('Governed apply verifies and preserves the stored legacy artifact digest', async (t) => {
+  const mock = await startGovernedMockMdnAgents(t);
+  const lab = await setupApplyLabHost(t, {
+    baseUrl: mock.baseUrl,
+    token: 'mdn-agents-p1-operator-token',
+    outboxReconcileIntervalMs: 0,
+  });
+  for (const [name, metadata] of [
+    ['control', '{}'],
+    ['integer-keys', '{"nested":{"10":"ten","2":"two"}}'],
+    ['legacy-floats', '{"floats":[1.0,1e+20]}'],
+  ]) {
+    const artifact = {
+      kind: 'pipeline_draft',
+      ontology: lab.doc.id,
+      base_release_digest: lab.liveRelease,
+      spec: samplePipelineSpec(name),
+    };
+    const artifactJson = `${canonicalizeArtifactJson(artifact).slice(0, -1)},"suffix":${metadata}}`;
+    const storedDigest = createHash('sha256').update(artifactJson).digest('hex');
+    const id = `prop-${name}`;
+    mock.proposals.set(id, {
+      id, status: 'approved', created_by: 'alice', approved_by: 'bob', artifact_digest: storedDigest,
+    });
+    const apply = (expectedArtifactDigest: string) => fetch(`${lab.origin}/workbench/aifde/proposals/${id}/apply`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${lab.adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedArtifactDigest, expectedBaseReleaseDigest: lab.liveRelease }),
+    });
+    const before = await lab.callService('list_pipelines');
+    mock.artifactJsonById.set(id, artifactJson.replace(`"name":"${name}"`, '"name":"tampered"'));
+    assert.equal((await apply(storedDigest)).status, 409);
+    assert.equal(mock.receiptCalls.some((call) => call.proposalId === id), false);
+    assert.deepEqual(await lab.callService('list_pipelines'), before);
+    if (name === 'legacy-floats') {
+      mock.artifactJsonById.set(id, artifactJson.replace('[1.0,1e+20]', '[1,1e+20]'));
+      assert.equal((await apply(storedDigest)).status, 409);
+      assert.deepEqual(await lab.callService('list_pipelines'), before);
+    }
+    mock.artifactJsonById.set(id, artifactJson);
+    assert.equal((await apply('a'.repeat(64))).status, 409);
+    const jcsDigest = computeCanonicalArtifactDigest(JSON.parse(artifactJson));
+    if (jcsDigest !== storedDigest) assert.equal((await apply(jcsDigest)).status, 409);
+    const applied = await apply(storedDigest);
+    const body = await applied.json();
+    assert.equal(applied.status, 200, `${name}: ${JSON.stringify(body)}`);
+    assert.equal(body.artifactDigest, storedDigest);
+    assert.equal(body.receiptRecorded, true);
+    const replay = await apply(storedDigest);
+    assert.equal(replay.status, 409);
+    assert.equal((await replay.json()).code, 'proposal_already_applied');
+    const calls = mock.receiptCalls.filter((call) => call.proposalId === id);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.body.expected_artifact_digest, storedDigest);
+    const stored = mock.proposals.get(id)!;
+    assert.equal(stored.status, 'applied');
+    assert.equal((stored.execution_receipt as Record<string, unknown>).digest_verified, true);
+  }
+  const after = await lab.callService('list_pipelines');
+  assert.deepEqual(after.data.items.map((row: { name: string }) => row.name).sort(),
+    ['control', 'integer-keys', 'legacy-floats']);
+});
+
+test('Fail-Closed Security Matrix for POST /workbench/aifde/proposals/:id/apply (anti-TOCTOU, four eyes, replay, and receipt outbox)', async (t) => {
   const mock = await startGovernedMockMdnAgents(t, { supportApplyReceiptEndpoint: true });
   const lab = await setupApplyLabHost(t, {
     baseUrl: mock.baseUrl,
@@ -711,7 +785,7 @@ test('Fail-Closed Security Matrix for POST /workbench/aifde/proposals/:id/apply 
   assert.equal(resReplay.status, 409);
   assert.equal(((await resReplay.json()) as { code: string }).code, 'proposal_already_applied');
 
-  // 8. Graceful fallback to /continue when upstream has not deployed /apply-receipt yet
+  // A missing receipt endpoint leaves the outbox pending and must not invoke /continue.
   const legacyMock = await startGovernedMockMdnAgents(t, { supportApplyReceiptEndpoint: false });
   const legacyLab = await setupApplyLabHost(t, {
     baseUrl: legacyMock.baseUrl,
@@ -739,12 +813,15 @@ test('Fail-Closed Security Matrix for POST /workbench/aifde/proposals/:id/apply 
     body: JSON.stringify({ expectedArtifactDigest: legacyDigest, expectedBaseReleaseDigest: legacyLab.liveRelease }),
   });
   assert.equal(resLegacy.status, 200);
-  const legacyPayload = (await resLegacy.json()) as { ok: boolean; receiptRecorded: boolean; receiptEndpoint: string };
+  const legacyPayload = (await resLegacy.json()) as {
+    ok: boolean; receiptRecorded: boolean; receiptEndpoint: string | null; receiptStatus: string;
+  };
   assert.equal(legacyPayload.ok, true);
-  assert.equal(legacyPayload.receiptRecorded, true);
-  assert.equal(legacyPayload.receiptEndpoint, 'continue');
-  assert.equal(legacyMock.receiptCalls.length, 1);
-  assert.equal(legacyMock.receiptCalls[0]!.endpoint, 'continue');
+  assert.equal(legacyPayload.receiptRecorded, false);
+  assert.equal(legacyPayload.receiptEndpoint, null);
+  assert.equal(legacyPayload.receiptStatus, 'pending');
+  assert.equal(legacyMock.receiptCalls.length, 0);
+  assert.equal(legacyMock.proposals.get('prop-legacy')?.status, 'approved');
 });
 
 test('Playwright Chrome E2E: Structured Diff Review + Four-Eyes Governed Apply for Pipeline Draft & Ontology Branch + 1440x900 screenshot', async (t) => {
@@ -1087,6 +1164,23 @@ test('Playwright Chrome E2E: Structured Diff Review + Four-Eyes Governed Apply f
   const screenshotDir = process.env.WORKBENCH_SCREENSHOT_DIR || join(process.cwd(), 'scratch', 'screenshots');
   mkdirSync(screenshotDir, { recursive: true });
   await page.screenshot({ path: join(screenshotDir, 'aifde-p1-diff-and-apply.png'), fullPage: false });
+
+  // A fresh Workbench page has no local apply state and must render the Agents receipt.
+  const freshPage = await context.newPage();
+  await freshPage.goto(`${lab.origin}/workbench/`, { waitUntil: 'networkidle' });
+  const connectButton = freshPage.locator('#welcome-connect');
+  if (await connectButton.isVisible()) {
+    await connectButton.click();
+    await freshPage.locator('#login input[type="password"]').fill(lab.adminToken);
+    await freshPage.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+  }
+  await freshPage.locator('#definition-status[data-release]').waitFor({ timeout: 10_000 });
+  await freshPage.locator('#ai-fde-toggle .aifde-dot.connected').waitFor({ state: 'visible', timeout: 10_000 });
+  await freshPage.locator('#ai-fde-toggle').click();
+  await freshPage.locator('[data-aifde-tab="proposals"]').click();
+  const persistedReceipt = freshPage.locator('[data-testid="aifde-apply-receipt-prop-pipe-1"]');
+  await persistedReceipt.waitFor({ state: 'visible', timeout: 10_000 });
+  assert.match(await persistedReceipt.textContent() ?? '', /deals-q4-etl/);
 
   assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
