@@ -226,7 +226,9 @@ export class ObjectSets {
       switch (node.op) {
         case 'query': {
           if (!capturingDecisionReads()) {
-            const matches = await objects.queryAll(node.query);
+            // Interface queries still read each match through its concrete type before counting it.
+            const maximum = model.objects.has(node.query.type) ? this.maximumObjects : undefined;
+            const matches = await objects.queryAll(node.query, maximum);
             for (let index = 0; index <= matches.length; index += 100) count();
             for (const object of matches) {
               if (node.query.type === object.ref.type) loaded.set(cacheKey(currentScopes, object.ref), object);
