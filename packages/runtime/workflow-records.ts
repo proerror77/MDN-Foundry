@@ -113,6 +113,20 @@ export async function readWorkflowRecord(db: Database, identity: WorkflowIdentit
   return rows[0];
 }
 
+export async function readRuleWorkflowPublication(db: Database, identity: WorkflowIdentity, client: Sql, lock = false) {
+  // Publication copies the exact immutable revision into this snapshot. Pre-history publications also have this snapshot.
+  const { rows: [row] } = await db.query<{
+    id: string; published_body: unknown; published_revision: number | null;
+    published_release: string | null; published_target: string | null;
+  }>(
+    `SELECT id,published_body,published_revision,published_release,published_target
+     FROM ${db.schema}.workflows
+     WHERE id=$1 AND owner=$2 AND ontology=$3 AND body->>'kind' IS NULL ${lock ? 'FOR SHARE' : ''}`,
+    [identity.id, identity.owner, identity.ontology], client,
+  );
+  return row;
+}
+
 export function insertWorkflowRecord(db: Database, client: Sql, record: WorkflowIdentity & { name: string; body: unknown }) {
   return db.query<{ revision: string }>(
     `INSERT INTO ${db.schema}.workflows(id,owner,ontology,name,body,revision) VALUES($1,$2,$3,$4,$5,1)
