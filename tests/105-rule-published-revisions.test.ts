@@ -279,6 +279,58 @@ test('Gateway Rules preserve legacy effects, isolate drafts, block unpublished t
     pairedEffect: after.steps, publishedRevisions: [1, 2, 1], rollback: restore, unpublishedEffectsBeforeRecovery: 0 }));
 });
 
+test('scoped published Rules use the resolved Ontology and preserve a co-hosted legacy binding', async t => {
+  t.mock.method(console, 'info', () => {});
+  setMode(t, 'legacy');
+  const f = await installation(t);
+  const cohostDocument = { ...f.model.document, id: 'CoHostedFixture' };
+  await setGrants(f.db, 'publisher', [f.model.document.id, cohostDocument.id].map(resource =>
+    ({ resource, permission: 'manage_definition' as const })));
+  const publisher = await Access.load(f.db, { owner: 'publisher', scopes: [] });
+  const cohostModel = await f.metadata.publish(cohostDocument, f.capabilities, publisher);
+  await setGrants(f.db, principal.owner, [...f.grants, ...businessGrants(cohostModel),
+    { resource: f.model.document.id, permission: 'manage_definition' },
+    { resource: cohostModel.document.id, permission: 'edit_definition' }]);
+  const access = await Access.load(f.db, principal);
+  const cohost = { ...f, model: cohostModel, access, objects: new Objects(f.db, cohostModel, access) };
+  const key = 'FOUNDRY_RULE_PUBLISHED_WORKFLOW_ONTOLOGIES';
+  const prior = process.env[key];
+  t.after(() => {
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
+  });
+  process.env[key] = f.model.document.id;
+  const company = await gateway(t, f);
+  const other = await gateway(t, cohost);
+  const worker = indexer(f);
+  const target = await company('save_workflow', body('published'));
+  await company('save_rule', binding(target.id), 409);
+  await company('publish_workflow', publish(target.id, 1));
+  await company('save_workflow', { ...body('unpublished draft'), id: target.id, revision: 1 });
+  await company('save_rule', binding(target.id));
+  const legacy = await other('save_workflow', body('legacy'));
+  await other('save_rule', binding(legacy.id));
+  await addTrigger(f, 'scoped');
+  await addTrigger(cohost, 'cohost');
+  assert.equal(await worker.scanObjectRules(true), true);
+  assert.equal(await worker.scanObjectRules(true), true);
+  assert.equal(await worker.runOne(), true);
+  assert.equal(await worker.runOne(), true);
+  assert.equal(await worker.runOne(), false);
+  const [selected] = await storedRuns(f, 'scoped');
+  const [untouched] = await storedRuns(cohost, 'cohost');
+  assert.ok(selected && untouched);
+  assert.deepEqual([selected.ontology, selected.workflow_revision], [f.model.document.id, 1]);
+  assert.deepEqual([untouched.ontology, untouched.workflow_revision], [cohostModel.document.id, null]);
+  assert.equal((await receipt(f, 'scoped')).properties.marker, 'published');
+  assert.equal((await receipt(cohost, 'cohost')).properties.marker, 'legacy');
+  process.env[key] = f.model.document.id + ',';
+  assert.throws(() => indexer(f));
+  process.env[key] = f.model.document.id;
+  process.env[mode] = 'published-v1';
+  assert.throws(() => indexer(f), /requires legacy process-wide resolution/);
+});
+
 test('publication ABA during a process scan retries before queueing and a dwell run keeps its selected revision', async t => {
   t.mock.method(console, 'info', () => {});
   setMode(t, 'published-v1');
