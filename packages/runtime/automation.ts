@@ -47,6 +47,13 @@ function ruleWorkflowResolution() {
     throw new Error('FOUNDRY_RULE_WORKFLOW_RESOLUTION must be legacy or published-v1');
   return mode;
 }
+function publishedRuleOntologies(mode: ReturnType<typeof ruleWorkflowResolution>) {
+  const raw = foundryEnv('RULE_PUBLISHED_WORKFLOW_ONTOLOGIES');
+  if (raw === undefined) return new Set<string>();
+  if (mode === 'published-v1')
+    throw new Error('FOUNDRY_RULE_PUBLISHED_WORKFLOW_ONTOLOGIES requires legacy process-wide resolution');
+  return new Set(ontologyName.array().parse(raw.split(',').map(value => value.trim())));
+}
 function idleRuleHeartbeatSeconds(): number {
   const raw = foundryEnv('RULE_IDLE_HEARTBEAT_SECONDS');
   if (raw === undefined || raw.trim() === '') return DEFAULT_IDLE_HEARTBEAT_SECONDS;
@@ -370,6 +377,7 @@ type RuleScanPlan = RuleScanMutations & {
 };
 export class Automation {
   private readonly ruleWorkflowResolution = ruleWorkflowResolution();
+  private readonly publishedRuleOntologies = publishedRuleOntologies(this.ruleWorkflowResolution);
   private readonly objectRuleIdleChecks = new Map<string, RuleIdleCheck>();
   private readonly processRuleIdleChecks = new Map<string, RuleIdleCheck>();
   constructor(
@@ -383,6 +391,9 @@ export class Automation {
   }
   get workflowHistoryEnabled() {
     return this.ruleWorkflowResolution === 'published-v1';
+  }
+  private usesPublishedRuleWorkflow(ontology: string) {
+    return this.ruleWorkflowResolution === 'published-v1' || this.publishedRuleOntologies.has(ontology);
   }
   private authorize(access: Access, model: PublishedOntology, steps: z.infer<typeof step>[]) {
     for (const item of steps) {
@@ -432,7 +443,7 @@ export class Automation {
     }
     const { access, model, owner, client } = graph;
     const identity = { id: rule.workflow, owner, ontology: model.document.id };
-    if (this.ruleWorkflowResolution === 'published-v1') {
+    if (this.usesPublishedRuleWorkflow(identity.ontology)) {
       const row = await readRuleWorkflowPublication(this.db, identity, client, lock);
       if (!row) throw new NotFound('Rule workflow is unavailable');
       const { published_revision, published_body, published_release, published_target } = row;
@@ -512,7 +523,7 @@ export class Automation {
       await this.active(model, client);
       const graph = new Objects(this.db, model, access, client);
       try {
-        const { definition } = await this.ruleDefinition(input, graph, this.ruleWorkflowResolution === 'published-v1');
+        const { definition } = await this.ruleDefinition(input, graph, this.usesPublishedRuleWorkflow(model.document.id));
         this.authorize(access, model, definition.steps);
         if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
       } catch (error) {
