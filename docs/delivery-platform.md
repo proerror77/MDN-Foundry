@@ -163,7 +163,8 @@ node node_modules/@mdn-foundry/engine/apps/engine.js prune-delivery-artifacts [-
 ### 既有 Solution 安装对齐与回退
 
 先执行 Foundry 存储升级，再从受限维护宿主调用对齐或准备。正式 resident 启动要求当前发布
-已匹配安装定义与运行时，维护宿主需要提供相应的已验绑定。指针提交后，再从正式 resident
+已匹配安装定义与运行时。维护宿主需要对应的已验绑定及 Foundry 发布使用的 catalog 权限。
+请求仍执行当前 owner 的授权。指针提交后，再从正式 resident
 和调用端核验健康和业务路径。
 
 对齐用于同一 owner、customer、Solution 和 Ontology 的已有安装。对 Ontology 服务执行

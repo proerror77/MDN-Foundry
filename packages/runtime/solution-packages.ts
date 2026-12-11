@@ -966,12 +966,6 @@ export class SolutionInstaller {
     return row?.receipt;
   }
 
-  private async lockLive(metadata: Metadata, tx: Sql) {
-    // Also detects a concurrent pointer change which predates a serializable transaction's lock acquisition.
-    await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1 FOR UPDATE`, [metadata.ontologyId], tx);
-    return metadata.active(metadata.ontologyId, tx);
-  }
-
   async alignInstallation(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, raw: unknown) {
     const input = alignSolutionInstallationSchema.parse(raw);
     const resolved = this.resolve(access, metadata, input.package, input.overlay);
@@ -989,35 +983,37 @@ export class SolutionInstaller {
         || !original.bundleDigest || original.overlayDigest !== resolved.overlayDigest) {
         throw new Conflict('Alignment requires the exact current installation and its original customer overlay');
       }
-      const live = await asCatalog(() => this.lockLive(metadata, tx));
-      if (live.release === original.ontologyRelease || live.release !== input.expectedLiveRelease
-        || live.runtimeId !== input.expectedLiveRuntimeId || live.digest !== resolved.resolvedOntologyDigest
-        || live.document.version !== resolved.solutionVersion) {
-        throw new Conflict('Alignment proof does not match the persisted live release, runtime and definition');
-      }
-      // The persisted runtime identity may be from the previous engine. The host must still provide its binding contract.
-      metadata.checkBindings(live, bindings, { allowCompatibleRuntime: true });
       const existing = await this.alignment(original, tx);
+      const live = await asCatalog(async () => {
+        const model = await metadata.lockSolutionPublication(tx);
+        if (model.release === original.ontologyRelease || model.release !== input.expectedLiveRelease
+          || model.runtimeId !== input.expectedLiveRuntimeId || model.digest !== resolved.resolvedOntologyDigest
+          || model.document.version !== resolved.solutionVersion) {
+          throw new Conflict('Alignment proof does not match the persisted live release, runtime and definition');
+        }
+        // The persisted runtime identity may be from the previous engine. The host must still provide its binding contract.
+        metadata.checkBindings(model, bindings, { allowCompatibleRuntime: true });
+        if (existing) return model;
+        const { rows: [claim] } = await this.db.query(
+          `SELECT r.state, r.solution_installation_id,
+             EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installations WHERE ontology_release=r.digest AND bundle_digest IS NOT NULL)
+               OR EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installation_alignments WHERE ontology_release=r.digest) AS claimed,
+             row_security_active($2::regclass) OR row_security_active($3::regclass) AS restricted
+           FROM ${this.db.schema}.releases r WHERE r.digest=$1`, [model.release,
+            `${this.db.schema}.solution_installations`, `${this.db.schema}.solution_installation_alignments`], tx,
+        );
+        if (claim?.state !== 'active' || claim.solution_installation_id || claim.claimed || claim.restricted
+          || !await metadata.findAncestor(model, original.ontologyRelease, tx, 'release')) {
+          throw new Conflict('Alignment requires an unclaimed active descendant of this installation release and unrestricted catalog visibility');
+        }
+        return model;
+      });
       if (existing) {
         if (existing.ontologyRelease !== live.release || existing.packageDigest !== resolved.packageDigest) {
           throw new Conflict('Installation already has a different alignment receipt');
         }
         return existing;
       }
-      await asCatalog(async () => {
-        const { rows: [claim] } = await this.db.query(
-          `SELECT r.state, r.solution_installation_id,
-             EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installations WHERE ontology_release=r.digest AND bundle_digest IS NOT NULL)
-               OR EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installation_alignments WHERE ontology_release=r.digest) AS claimed,
-             row_security_active($2::regclass) OR row_security_active($3::regclass) AS restricted
-           FROM ${this.db.schema}.releases r WHERE r.digest=$1`, [live.release,
-            `${this.db.schema}.solution_installations`, `${this.db.schema}.solution_installation_alignments`], tx,
-        );
-        if (claim?.state !== 'active' || claim.solution_installation_id || claim.claimed || claim.restricted
-          || !await metadata.findAncestor(live, original.ontologyRelease, tx, 'release')) {
-          throw new Conflict('Alignment requires an unclaimed active descendant of this installation release');
-        }
-      });
       const bundle = await this.bundles.create(access, live, {
         name: `${resolved.solutionId}@${resolved.solutionVersion}-alignment`,
         baseBundleDigest: original.bundleDigest, ontologyRelease: live.release, pipelines: original.details.pipelines,
@@ -1102,7 +1098,7 @@ export class SolutionInstaller {
       if (!targetBundleDigest) throw new Conflict('Rollback baseline has no Solution bundle');
       const targetModel = await metadata.get(input.targetRelease, tx);
       const targetPackageDigest = alignment?.packageDigest ?? target.packageDigest;
-      const live = await asCatalog(() => this.lockLive(metadata, tx));
+      const live = await asCatalog(() => metadata.lockSolutionPublication(tx));
       const { rows: [existing] } = await this.db.query(
         `SELECT * FROM ${this.db.schema}.solution_installations
          WHERE owner=$1 AND ontology=$2 AND details->'rollback'->'request'=$3::jsonb

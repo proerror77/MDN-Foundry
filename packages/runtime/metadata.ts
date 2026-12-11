@@ -608,6 +608,14 @@ export class Metadata {
     return BigInt(row?.seq ?? '0');
   }
 
+  /** Lock the catalog pointer under the transaction's publication lock and configured catalog role. */
+  async lockSolutionPublication(client: Sql) {
+    await inspectCatalogRls(this.adminDb, client);
+    // A concurrent pointer update also invalidates an older serializable snapshot.
+    await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1 FOR UPDATE`, [this.ontologyId], client);
+    return this.active(this.ontologyId, client);
+  }
+
   /** Check a newly staged rollback against the live data under the exclusive publication lock. */
   async requireLosslessRollback(live: PublishedOntology, target: PublishedOntology, client: Sql) {
     if (live.projection === target.projection) throw new Conflict('Rollback requires an independently staged projection');
