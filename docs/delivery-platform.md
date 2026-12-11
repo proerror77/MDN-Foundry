@@ -101,7 +101,7 @@ node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install 
 | D1 数据与管道 | `register_data_connection`, `list_data_connections`, `probe_data_connection`, `capture_input_snapshot`, `list_input_snapshots`, `preview_input_snapshot`, `register_pipeline`, `get_pipeline`, `list_pipelines`, `preview_pipeline`, `run_pipeline`, `get_pipeline_build`, `list_pipeline_builds`, `list_quarantined_rows`, `replay_quarantined_rows`, `trace_object_lineage`, `trace_property_lineage`, `configure_pipeline_sync_schedule`, `list_pipeline_sync_schedules`, `set_pipeline_sync_schedule_enabled` | 同名驼峰方法（如 `registerDataConnection`, `runPipeline`, `replayQuarantinedRows`, `configurePipelineSyncSchedule`） |
 | D2 变更与门禁 | `get_bundle_policy`, `set_bundle_policy`, `create_candidate_bundle`, `get_candidate_bundle`, `list_candidate_bundles`, `supersede_candidate_bundle`, `record_bundle_evaluation`, `evaluate_bundle_gate`, `diff_candidate_bundles`, `analyze_change_impact`, `compare_sample_builds`, `list_resources`, `resource_lineage` | 同名驼峰方法（如 `analyzeChangeImpact`, `compareSampleBuilds`, `createCandidateBundle`, `diffCandidateBundles`, `recordBundleEvaluation`, `listResources`, `resourceLineage`） |
 | 外部计算与模型 | `register_compute_endpoint`, `list_compute_endpoints`, `set_compute_endpoint_status`, `invoke_compute_endpoint`, `get_compute_invocation` | `registerComputeEndpoint`, `listComputeEndpoints`, `setComputeEndpointStatus`, `invokeComputeEndpoint`, `getComputeInvocation` |
-| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `list_solution_install_jobs`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations` | `resolveSolutionForCustomer`, `installSolutionPackage`, `listSolutionInstallJobs`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations` |
+| D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `list_solution_install_jobs`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations`, `align_solution_installation`, `get_solution_installation_alignment`, `prepare_solution_rollback` | `resolveSolutionForCustomer`, `installSolutionPackage`, `listSolutionInstallJobs`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations`, `alignSolutionInstallation`, `getSolutionInstallationAlignment`, `prepareSolutionRollback` |
 | 跨系统追踪 | `record_trace_correlation`, `execution_trace`（支持 `externalRunId` / `pipelineBuildId`） | `recordTraceCorrelation`, `executionTrace` |
 
 ---
@@ -159,3 +159,37 @@ node node_modules/@mdn-foundry/engine/apps/engine.js prune-delivery-artifacts [-
 - **顶部 KPI 指标条与工作列表优先落地**：自动并行拉取全部 `metric` 视图并在页面顶部聚合成可点击横向 KPI 网格，点击指标可直接跳转到对应 `list` / `approval_queue` 工作列表；存在工作列表时不会停留在单一指标页。
 - **主从分栏检视器与 `expectedRevision` 自动预填**：宽屏（`>= 1100px`）自动以左右分栏呈现行内筛选工作列表与右侧固定 **对象检视面板**，展示主标题、等宽 ID、实时 `修订 N` 徽标与紧凑两列属性卡片；面向对象 Action 表单在参数 Schema（含 `oneOf` / `anyOf`）声明了 `expectedRevision` 时自动预填当前 `object.revision`（未声明时不注入，完整兼容 `additionalProperties: false`），并全面支持键盘无障碍导航（`tabindex="0"`、Enter/Space、`aria-selected`）。
 - 可选的 `where` 按属性值筛选，例如待跟进队列可声明 `{"status":"open"}`。模型定义、客户连接参数和安装凭据不属于业务视图响应；每次读写均通过当前作用域内的 Gateway 对象与 Action 接口重新鉴权。
+
+### 既有 Solution 安装对齐与回退
+
+对齐用于同一 owner、customer、Solution 和 Ontology 的已有安装。对 Ontology 服务执行
+POST `align_solution_installation`（SDK `alignSolutionInstallation`），传入原
+`installationId`、`expectedInstallationRelease`、当前发布 `expectedLiveRelease`、
+该发布记录的 `expectedLiveRuntimeId`、密封 `package` 和原 `overlay`。操作者须具有当前
+owner 写权限和目标 Ontology 的定义编辑、管理权限。包仅提供 resident 定义与客户参数证明。
+网关验算包内摘要并核对已存发布的定义、版本、运行时、原客户 overlay 和发布家谱。
+对齐回执里的 `packageDigest` 标识这份证明制品。历史 Workshop 包摘要、视图、数据源与策略
+仍由原安装记录负责。证明包包含视图、管道或门禁时返回 409。
+
+返回带原安装 ID、历史和实际发布、历史和有效 bundle 摘要、定义和运行时摘要的对齐回执。
+`get_solution_installation_alignment` 可独立读回该回执。只要原安装仍是当前安装且 live
+指针一致，相同请求可重试。历史 `get_solution_installation` 保留原 `ontologyRelease`。
+后续按正常 prepare、gate、activate 推进，准备回执的 `details.baseInstallationId`
+指向原安装，`details.alignmentBundleDigest` 记录实际采用的基线。指针漂移、制品不符、
+已存在不同证明或他人已占用发布时，停止并重新核对。无收据场景仍由受信部署者使用
+`reconcileLegacyInstall`。
+
+遇到激活后进程或目录故障，若已提交发布、安装和 bundle 均是本次候选，优先修复所用运行时。
+确需回补旧定义时，先用提供旧定义绑定的 Foundry 宿主调用 `prepare_solution_rollback`
+（SDK `prepareSolutionRollback`）。传入候选 `installationId`、候选
+`expectedRelease` 与 `expectedBundleDigest`、原有效基线 `targetRelease` 和
+回补宿主当前引擎计算的 `expectedRuntimeId`。从旧引擎升级时，回补宿主与旧历史记录的
+运行时 ID 可能不同。按返回的 `bundleDigest` 完成现有门禁，再以新的
+`installation.id` 调用 `activate_solution_upgrade`。
+
+回补在发布互斥锁内，从当前业务投影生成待评估投影。准备及切换均比对对象、关系及边属性、
+来源值和覆盖。并发写入、退回后会不可见的数据以及受管连接、管道或策略需要恢复的情形会阻断。
+遇 409 保留当前发布和业务数据，走人工迁移或修复运行时；原准备收据按相同请求读取，操作方
+须避免反复激活已漂移的准备。回补成功产生后继安装、发布和 bundle。回补回执
+`details.rollback` 可追溯实际恢复基线、当时运行时、源候选与前后摘要，原安装和失败候选
+均保留为 superseded。当前仍是同一回补发布时，用同一激活 ID 重试可读取原成功回执并保住之后的写入。

@@ -139,6 +139,8 @@ import {
 } from './compute-registry.js';
 import {
   SolutionInstaller,
+  alignSolutionInstallationSchema,
+  prepareSolutionRollbackSchema,
   getSolutionInstallation,
   listSolutionInstallJobs,
   listSolutionInstallations,
@@ -1924,6 +1926,27 @@ export function ontologyServices(
         solutionConfigDigest: result.resolved.solutionConfigDigest,
       };
     },
+  );
+  register(
+    'align_solution_installation',
+    'Record proof linking an existing installation to a later live release without republishing or editing the original receipt.',
+    alignSolutionInstallationSchema,
+    true,
+    async (a, input) => requireSolutionInstaller().alignInstallation(a, metadata, bindings, a, input),
+  );
+  register(
+    'get_solution_installation_alignment',
+    'Read the archived live-alignment receipt for a Solution installation in the active scope.',
+    solutionInstallationIdSchema,
+    false,
+    async (a, input) => ({ alignment: await requireSolutionInstaller().getAlignment(a, metadata, input.installationId) ?? null }),
+  );
+  register(
+    'prepare_solution_rollback',
+    'Prepare a guarded, lossless successor of this active upgrade using its original baseline. Evaluate and activate the returned installation through the normal Solution gate.',
+    prepareSolutionRollbackSchema,
+    true,
+    async (a, input) => requireSolutionInstaller().prepareRollback(a, metadata, bindings, a, input),
   );
   register(
     'prepare_solution_upgrade',
