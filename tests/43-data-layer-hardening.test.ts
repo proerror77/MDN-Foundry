@@ -11,6 +11,7 @@ import { initializeSemantic, SemanticSearch } from '../packages/runtime/semantic
 import { supportsStoredPredicate } from '../packages/runtime/stored-query.js';
 import { migrateProjectionState } from '../packages/runtime/projection-migration.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
+import { ontologyServices } from '../packages/runtime/services.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import type { VersionedFunction } from '../packages/runtime/functions.js';
 
@@ -153,6 +154,62 @@ test('D7 & D2: per-property conflict policy, source priority, projection migrati
       const nextProj = (await f.db.query(`SELECT projection FROM ${f.db.schema}.releases WHERE digest=$1`, [prepared.release], client)).rows[0]!.projection as string;
       await migrateProjectionState(f.db, model.projection, nextProj, model, (_ref, props) => props, client);
     });
+  } finally {
+    await f.close();
+  }
+});
+
+test('edit_policy keeps stored property policies and source priorities until a call replaces them', async () => {
+  const f = await fixture();
+  try {
+    await initializeEditHistory(f.db);
+    await initializeIndexing(f.db);
+    const doc = dataLayerDoc();
+    const runtime = buildDataRuntime(f.db, doc);
+    const model = await f.metadata.publish(doc, runtime, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const graph = new Objects(f.db, model, await Access.load(f.db, principal));
+    const bindings = { ...runtime, projectTaskResult: (result: unknown) => result };
+    const services = ontologyServices(f.db, f.metadata, bindings, runtime.functions, runtime.effects, runtime.actions);
+    const editPolicy = (input: Record<string, unknown>) =>
+      services.get('edit_policy')!.invoke({ owner: 'publisher', scopes: ['ontology:write'] }, { type: 'Place', ...input });
+    const ingest = (ref: { type: string; id: string }, name: string, source: string, at: string) =>
+      graph.ingestBatch([{ ref, properties: placeRow(ref.id, name, name + ' Addr', at) }], source, at);
+    const t1 = '2026-11-21T01:00:00.000Z';
+    const t2 = '2026-11-21T02:00:00.000Z';
+
+    assert.deepEqual(await editPolicy({ policy: 'user_wins' }), {
+      type: 'Place',
+      policy: 'user_wins',
+      propertyPolicies: {},
+      sourcePriorities: {},
+    });
+    await editPolicy({
+      policy: 'user_wins',
+      propertyPolicies: { address: 'latest_value' },
+      sourcePriorities: { name: ['source_primary', 'source_cache'] },
+    });
+    assert.deepEqual(await editPolicy({ policy: 'latest_value' }), {
+      type: 'Place',
+      policy: 'latest_value',
+      propertyPolicies: { address: 'latest_value' },
+      sourcePriorities: { name: ['source_primary', 'source_cache'] },
+    });
+    const ranked = { type: 'Place', id: 'ranked-place' };
+    await ingest(ranked, 'Primary Name', 'source_primary', t1);
+    await ingest(ranked, 'Cache Name', 'source_cache', t2);
+    assert.equal((await graph.read(ranked)).properties.name, 'Primary Name');
+
+    assert.deepEqual(await editPolicy({ policy: 'latest_value', sourcePriorities: {} }), {
+      type: 'Place',
+      policy: 'latest_value',
+      propertyPolicies: { address: 'latest_value' },
+      sourcePriorities: {},
+    });
+    const unranked = { type: 'Place', id: 'unranked-place' };
+    await ingest(unranked, 'Primary Name', 'source_primary', t1);
+    await ingest(unranked, 'Cache Name', 'source_cache', t2);
+    assert.equal((await graph.read(unranked)).properties.name, 'Cache Name');
   } finally {
     await f.close();
   }

@@ -114,15 +114,18 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
       throw new Error('Derived properties must be optional stored properties');
     if (value.format) {
       const format = value.format;
-      if (format.kind === 'currency' && !format.currency)
-        throw new Error('Currency formatting requires a currency');
+      if (format.currencyProperty && format.kind !== 'currency')
+        throw new Error('Only a currency format can name a currency property');
+      if (format.kind === 'currency' && !format.currency && !format.currencyProperty)
+        throw new Error('Currency formatting requires a currency or a currency property');
       if (format.kind === 'date') new Intl.DateTimeFormat(format.locale);
       else if (format.kind !== 'text')
         new Intl.NumberFormat(format.locale, {
           minimumFractionDigits: format.minimumFractionDigits,
           maximumFractionDigits: format.maximumFractionDigits,
           style: format.kind === 'currency' ? 'currency' : format.kind === 'percent' ? 'percent' : 'decimal',
-          currency: format.currency,
+          // XXX, the ISO 4217 code for no currency, checks the options when each object supplies its own code.
+          currency: format.currency ?? 'XXX',
         });
     }
     return value;
@@ -136,10 +139,12 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
       struct: { type: struct.apiName },
     });
   for (const sharedProperty of shared.values()) compileProperty(sharedProperty, [sharedProperty.apiName]);
-  for (const type of [...document.objectTypes, ...document.interfaceTypes])
-    type.properties = Object.fromEntries(
-      Object.entries(type.properties).map(([name, property]) => [name, compileProperty(property)]),
-    );
+  // Link properties compile like object properties, so their Value Type, Shared Property and Struct references resolve.
+  for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes])
+    if (type.properties)
+      type.properties = Object.fromEntries(
+        Object.entries(type.properties).map(([name, property]) => [name, compileProperty(property)]),
+      );
   for (const fn of document.functionTypes) {
     fn.parameters = schema(fn.parameters);
     fn.returns = schema(fn.returns);
@@ -191,6 +196,13 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
     return result;
   };
   document.interfaceTypes = document.interfaceTypes.map((type) => expand(type.apiName));
+  // Checked once Interfaces carry their inherited properties, so an amount may name an inherited currency property.
+  for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes])
+    for (const [name, property] of Object.entries(type.properties ?? {})) {
+      const source = property.format?.currencyProperty;
+      if (source !== undefined && type.properties?.[source]?.schema.type !== 'string')
+        throw new Error(`Currency property ${source} of ${type.apiName}.${name} must be a string property of the same type`);
+    }
   for (const type of document.objectTypes) {
     for (const [name, mapping] of Object.entries({ ...type.interfaces })) {
       const visit = (interfaceName: string) => {
@@ -226,7 +238,19 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
   return document;
 }
 
-export function propertyDisplay(property: Property, value: unknown): unknown {
+/**
+ * The ISO 4217 code a currency format shows for one object: the well-formed code in its currency property, or the
+ * format's fixed currency when that property is empty. A malformed code shows no currency rather than a wrong one.
+ */
+const displayCurrency = (format: NonNullable<Property['format']>, properties?: Record<string, unknown>) => {
+  if (format.kind !== 'currency') return undefined;
+  const code = format.currencyProperty === undefined ? undefined : properties?.[format.currencyProperty];
+  if (code === undefined || code === null || code === '') return format.currency;
+  return typeof code === 'string' && /^[A-Za-z]{3}$/.test(code) ? code : undefined;
+};
+
+/** Formats a property value for display; properties are the object's values, which a currency format may read. */
+export function propertyDisplay(property: Property, value: unknown, properties?: Record<string, unknown>): unknown {
   if (value === null || value === undefined) return value;
   const struct = property.struct;
   if (struct?.array && Array.isArray(value)) {
@@ -251,9 +275,10 @@ export function propertyDisplay(property: Property, value: unknown): unknown {
   const format = property.format;
   if (format.kind === 'date') return new Intl.DateTimeFormat(format.locale).format(new Date(String(value)));
   if (format.kind === 'text') return String(value);
+  const currency = displayCurrency(format, properties);
   return new Intl.NumberFormat(format.locale, {
-    style: format.kind === 'currency' ? 'currency' : format.kind === 'percent' ? 'percent' : 'decimal',
-    currency: format.currency,
+    style: currency ? 'currency' : format.kind === 'percent' ? 'percent' : 'decimal',
+    currency,
     minimumFractionDigits: format.minimumFractionDigits,
     maximumFractionDigits: format.maximumFractionDigits,
   }).format(Number(value));
