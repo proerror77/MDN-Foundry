@@ -113,8 +113,12 @@ test('existing Solution alignment and guarded rollback across real HTTP and inde
     expectedLiveRuntimeId: live.runtimeId, package: residentPkg, overlay,
   };
   const upgrade = { package: candidatePkg, overlay };
-  const assertOther = () => installer.getInstallation(otherAccess, otherReceipt.installation.id)
-    .then(receipt => assert.deepEqual(receipt, otherReceipt.installation));
+  const readOther = await Access.load(reader, other);
+  const assertOther = async () => {
+    const receipts = new SolutionInstaller(reader, options);
+    assert.deepEqual(await receipts.getInstallation(readOther, otherReceipt.installation.id), otherReceipt.installation);
+    assert.equal((await observed.active(tenantMeta.ontologyId)).release, otherReceipt.model.release);
+  };
   await assert.rejects(sdk.prepareSolutionUpgrade(upgrade), withStatus(409, /Live Ontology no longer matches/));
   await assert.rejects(installer.reconcileLegacyInstall(access, meta, f.capabilities, access, residentPkg, overlay, live.release),
     /already published/);
@@ -159,6 +163,9 @@ test('existing Solution alignment and guarded rollback across real HTTP and inde
   const restored = await sdk.activateSolutionUpgrade<Activated>(revert.installation.id);
   assert.notEqual(restored.ontologyRelease, live.release);
   assert.notEqual(restored.installation.id, anchor.id);
+  const proof = await sdk.resolveSolutionForCustomer({ package: residentPkg, overlay });
+  assert.equal(restored.installation.packageDigest, proof.packageDigest);
+  assert.equal(restored.installation.solutionConfigDigest, proof.solutionConfigDigest);
   assert.equal(restored.installation.owner, anchor.owner);
   assert.equal(restored.installation.customerId, anchor.customerId);
   const restoredModel = await observed.active();

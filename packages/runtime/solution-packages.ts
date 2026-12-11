@@ -191,6 +191,7 @@ interface SolutionAlignmentReceipt {
   runtimeId: string;
   version: string;
   packageDigest: string;
+  solutionConfigDigest: string;
   alignedBy: string;
   alignedAt: string;
 }
@@ -1031,7 +1032,8 @@ export class SolutionInstaller {
         customerId: original.customerId, solutionId: original.solutionId, originalRelease: original.ontologyRelease,
         originalBundleDigest: original.bundleDigest, ontologyRelease: live.release, bundleDigest: bundle.bundleDigest,
         definitionDigest: live.digest, runtimeId: live.runtimeId, version: live.document.version,
-        packageDigest: resolved.packageDigest, alignedBy: access.actorOwner, alignedAt: clock!.at.toISOString(),
+        packageDigest: resolved.packageDigest, solutionConfigDigest: resolved.solutionConfigDigest,
+        alignedBy: access.actorOwner, alignedAt: clock!.at.toISOString(),
       };
       await this.db.query(
         `INSERT INTO ${this.db.schema}.solution_installation_alignments(installation_id,owner,ontology_release,receipt)
@@ -1140,11 +1142,12 @@ export class SolutionInstaller {
       const identity = {
         ...target,
         packageDigest: targetPackageDigest,
+        solutionConfigDigest: alignment?.solutionConfigDigest ?? target.solutionConfigDigest,
         solutionVersion: alignment?.version ?? target.solutionVersion,
       };
       const bundle = await this.bundles.create(access, model, {
         name: `${source.solutionId}@${identity.solutionVersion}-rollback`,
-        baseBundleDigest: source.bundleDigest, ontologyRelease: model.release, solutionConfigDigest: target.solutionConfigDigest,
+        baseBundleDigest: source.bundleDigest, ontologyRelease: model.release, solutionConfigDigest: identity.solutionConfigDigest,
       }, tx);
       const installation = await this.insertReceipt(access, model, identity, bundle.bundleDigest, {
         parameters: target.details.parameters, connectionNames: [], pipelines: {}, views: target.details.views,
