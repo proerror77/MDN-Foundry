@@ -1,6 +1,6 @@
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
-import { solutionInstallJobsDdl } from './solution-packages.js';
+import { solutionAlignmentDdl, solutionInstallJobsDdl } from './solution-packages.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
@@ -799,6 +799,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     async apply(db, opts) {
       await ensureColumnOnline(db, { table: 'releases', column: 'solution_installation_id', definition: 'uuid' }, opts);
       await runLockSafeDdl(db, solutionInstallJobsDdl(db.schema), opts);
+    },
+  },
+  {
+    id: 'solution-installation-alignment-receipts',
+    phase: 'expand',
+    description: 'Store guarded live alignment evidence alongside immutable Solution installation receipts',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, solutionAlignmentDdl(db.schema), opts);
     },
   },
   {

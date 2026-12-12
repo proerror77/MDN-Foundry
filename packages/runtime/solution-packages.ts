@@ -158,6 +158,44 @@ export interface ResolvedCustomerSolution {
   views: z.output<typeof solutionViewSpecSchema>[];
 }
 
+export const alignSolutionInstallationSchema = z.strictObject({
+  installationId: z.uuid(),
+  expectedInstallationRelease: digestHexSchema,
+  expectedLiveRelease: digestHexSchema,
+  expectedLiveRuntimeId: digestHexSchema,
+  package: z.record(z.string(), z.unknown()),
+  overlay: z.record(z.string(), z.unknown()),
+});
+
+export const prepareSolutionRollbackSchema = z.strictObject({
+  installationId: z.uuid(),
+  expectedRelease: digestHexSchema,
+  expectedBundleDigest: digestHexSchema,
+  targetRelease: digestHexSchema,
+  expectedRuntimeId: digestHexSchema,
+});
+
+type SolutionRollbackInput = z.infer<typeof prepareSolutionRollbackSchema>;
+
+interface SolutionAlignmentReceipt {
+  installationId: string;
+  owner: string;
+  ontology: string;
+  customerId: string;
+  solutionId: string;
+  originalRelease: string;
+  originalBundleDigest: string;
+  ontologyRelease: string;
+  bundleDigest: string;
+  definitionDigest: string;
+  runtimeId: string;
+  version: string;
+  packageDigest: string;
+  solutionConfigDigest: string;
+  alignedBy: string;
+  alignedAt: string;
+}
+
 export interface SolutionInstallationRecord {
   id: string;
   sequence: number;
@@ -176,6 +214,18 @@ export interface SolutionInstallationRecord {
     parameters: Record<string, string | number | boolean>;
     connectionNames: string[];
     baseInstallationId?: string;
+    alignmentBundleDigest?: string;
+    rollback?: {
+      request: SolutionRollbackInput;
+      targetInstallationId: string;
+      targetBundleDigest: string;
+      targetDefinitionDigest: string;
+      targetPackageDigest: string;
+      sourceDefinitionDigest: string;
+      sourceRuntimeId: string;
+      sourcePackageDigest: string;
+      historicalRuntimeId: string;
+    };
     requiredPolicies?: RequiredPolicySpec[];
     stagedConnectionBaselines?: Record<string, string>;
     stagedConnections?: z.output<typeof registerDataConnectionSchema>[];
@@ -578,41 +628,52 @@ export async function loadCustomerSolution(packagePath: string, overlayPath: str
   return { pkg, overlay, resolved };
 }
 
-export const solutionInstallJobsDdl = (s: string) => `
-  DO $jobs$
+// Mirror existing installation isolation on databases upgraded before these tables existed.
+const solutionReceiptTableDdl = (s: string, table: string, columns: string, privileges: string) => `
+  DO $receipt$
   DECLARE permission record;
   BEGIN
-    IF to_regclass('${s}.solution_install_jobs') IS NOT NULL THEN RETURN; END IF;
-    CREATE TABLE ${s}.solution_install_jobs (
-      owner text NOT NULL, ontology text NOT NULL, config_digest text NOT NULL,
-      customer_id text NOT NULL, solution_id text NOT NULL, package_digest text NOT NULL, overlay_digest text NOT NULL,
-      attempt uuid NOT NULL, state text NOT NULL CHECK (state IN ('pending','failed','installed')),
-      installation_id uuid REFERENCES ${s}.solution_installations(id), updated_at timestamptz NOT NULL DEFAULT now(),
-      PRIMARY KEY (owner,ontology,config_digest)
-    );
+    IF to_regclass('${s}.${table}') IS NOT NULL THEN RETURN; END IF;
+    CREATE TABLE ${s}.${table} (${columns});
     -- Existing installations may already have tenant RLS and a separate runtime database role.
     IF (SELECT relrowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
-      CREATE POLICY eigos_owner_isolation ON ${s}.solution_install_jobs AS RESTRICTIVE
+      CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
         USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
-      CREATE POLICY eigos_owner_isolation_write ON ${s}.solution_install_jobs AS RESTRICTIVE FOR UPDATE
+      CREATE POLICY eigos_owner_isolation_write ON ${s}.${table} AS RESTRICTIVE FOR UPDATE
         USING (${s}.rls_can_write_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
-      CREATE POLICY eigos_owner_isolation_delete ON ${s}.solution_install_jobs AS RESTRICTIVE FOR DELETE
+      CREATE POLICY eigos_owner_isolation_delete ON ${s}.${table} AS RESTRICTIVE FOR DELETE
         USING (${s}.rls_can_write_scope(owner));
-      CREATE POLICY eigos_owner_isolation_access ON ${s}.solution_install_jobs USING (true) WITH CHECK (true);
-      ALTER TABLE ${s}.solution_install_jobs ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY eigos_owner_isolation_access ON ${s}.${table} USING (true) WITH CHECK (true);
+      ALTER TABLE ${s}.${table} ENABLE ROW LEVEL SECURITY;
       IF (SELECT relforcerowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
-        ALTER TABLE ${s}.solution_install_jobs FORCE ROW LEVEL SECURITY;
+        ALTER TABLE ${s}.${table} FORCE ROW LEVEL SECURITY;
       END IF;
     END IF;
     FOR permission IN
       SELECT a.privilege_type, a.grantee FROM pg_class c, aclexplode(c.relacl) a
       WHERE c.oid='${s}.solution_installations'::regclass AND a.grantee<>c.relowner
-        AND a.privilege_type IN ('SELECT','INSERT','UPDATE')
+        AND a.privilege_type = ANY(${privileges})
     LOOP
-      EXECUTE format('GRANT %s ON TABLE ${s}.solution_install_jobs TO %s', permission.privilege_type,
+      EXECUTE format('GRANT %s ON TABLE ${s}.${table} TO %s', permission.privilege_type,
         CASE WHEN permission.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(permission.grantee)) END);
     END LOOP;
-  END $jobs$`;
+  END $receipt$`;
+
+export const solutionInstallJobsDdl = (s: string) => solutionReceiptTableDdl(s, 'solution_install_jobs', `
+  owner text NOT NULL, ontology text NOT NULL, config_digest text NOT NULL,
+  customer_id text NOT NULL, solution_id text NOT NULL, package_digest text NOT NULL, overlay_digest text NOT NULL,
+  attempt uuid NOT NULL, state text NOT NULL CHECK (state IN ('pending','failed','installed')),
+  installation_id uuid REFERENCES ${s}.solution_installations(id), updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (owner,ontology,config_digest)
+`, "ARRAY['SELECT','INSERT','UPDATE']");
+
+export const solutionAlignmentDdl = (s: string) => solutionReceiptTableDdl(s, 'solution_installation_alignments', `
+  installation_id uuid PRIMARY KEY REFERENCES ${s}.solution_installations(id),
+  owner text NOT NULL,
+  ontology_release text NOT NULL UNIQUE REFERENCES ${s}.releases(digest),
+  receipt jsonb NOT NULL,
+  aligned_at timestamptz NOT NULL DEFAULT now()
+`, "ARRAY['SELECT','INSERT']");
 
 export async function initializeSolutionPackages(db: Database): Promise<void> {
   const s = db.schema;
@@ -637,6 +698,7 @@ export async function initializeSolutionPackages(db: Database): Promise<void> {
     );
     ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS solution_installation_id uuid;
     ${solutionInstallJobsDdl(s)};
+    ${solutionAlignmentDdl(s)};
     CREATE INDEX IF NOT EXISTS solution_installations_lookup
       ON ${s}.solution_installations (owner, customer_id, solution_id, sequence DESC);
   `);
@@ -718,7 +780,7 @@ export class SolutionInstaller {
   }
 
   private async stage(access: Access, model: PublishedOntology, resolved: ResolvedCustomerSolution,
-    tx: Sql, previous?: SolutionInstallationRecord) {
+    tx: Sql, previous?: SolutionInstallationRecord, alignment?: SolutionAlignmentReceipt) {
     const connections: DataConnectionRecord[] = [];
     const stagedConnections: z.output<typeof registerDataConnectionSchema>[] = [];
     const stagedConnectionBaselines: Record<string, string> = {};
@@ -748,25 +810,33 @@ export class SolutionInstaller {
     }
     const bundle = await this.bundles.create(access, model, {
       name: `${resolved.solutionId}@${resolved.solutionVersion}-${resolved.customerId}`,
-      ...(previous?.bundleDigest ? { baseBundleDigest: previous.bundleDigest } : {}),
+      ...(previous?.bundleDigest ? { baseBundleDigest: alignment?.bundleDigest ?? previous.bundleDigest } : {}),
       ontologyRelease: model.release, pipelines: refs, solutionConfigDigest: resolved.solutionConfigDigest,
     }, tx);
     const details: SolutionInstallationRecord['details'] = {
       parameters: resolved.resolvedParameters, connectionNames: connections.map(c => c.name),
       ...(stagedConnections.length ? { stagedConnections, stagedConnectionBaselines } : {}),
       ...(previous ? { baseInstallationId: previous.id, requiredPolicies: resolved.requiredPolicies } : {}),
+      ...(alignment ? { alignmentBundleDigest: alignment.bundleDigest } : {}),
       pipelines: refs, views: resolved.views,
     };
+    const installation = await this.insertReceipt(access, model, resolved, bundle.bundleDigest, details, tx, Boolean(previous));
+    return { installation, model, connections, pipelines, bundle, resolved };
+  }
+
+  private async insertReceipt(access: Access, model: PublishedOntology,
+    identity: Pick<SolutionInstallationRecord, 'customerId' | 'solutionId' | 'solutionVersion' | 'packageDigest' | 'overlayDigest' | 'solutionConfigDigest'>,
+    bundleDigest: string, details: SolutionInstallationRecord['details'], tx: Sql, prepared: boolean) {
     const { rows } = await this.db.query(
       `INSERT INTO ${this.db.schema}.solution_installations
         (id, owner, customer_id, ontology, solution_id, solution_version, package_digest, overlay_digest,
          solution_config_digest, ontology_release, bundle_digest, state, details, installed_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
-      [randomUUID(), access.principal.owner, resolved.customerId, model.document.id, resolved.solutionId, resolved.solutionVersion,
-        resolved.packageDigest, resolved.overlayDigest, resolved.solutionConfigDigest, model.release, bundle.bundleDigest,
-        previous ? 'upgrade_prepared' : 'installed', JSON.stringify(details), access.actorOwner], tx,
+      [randomUUID(), access.principal.owner, identity.customerId, model.document.id, identity.solutionId, identity.solutionVersion,
+        identity.packageDigest, identity.overlayDigest, identity.solutionConfigDigest, model.release, bundleDigest,
+        prepared ? 'upgrade_prepared' : 'installed', JSON.stringify(details), access.actorOwner], tx,
     );
-    return { installation: mapInstallationRow(rows[0]!), model, connections, pipelines, bundle, resolved };
+    return mapInstallationRow(rows[0]!);
   }
 
   private async applyPolicy(publisher: Access, model: PublishedOntology, requested: RequiredPolicySpec[], tx: Sql) {
@@ -881,6 +951,94 @@ export class SolutionInstaller {
     });
   }
 
+  async getAlignment(access: Access, metadata: Metadata, installationId: string, tx?: Sql) {
+    access.require(metadata.ontologyId, 'view_definition', metadata.ontologyId);
+    const installation = await this.getInstallation(access, installationId, tx);
+    if (installation.ontology !== metadata.ontologyId) throw new NotFound('Solution installation not found');
+    return this.db.withOwner(access.actorOwner, () => this.alignment(installation, tx));
+  }
+
+  private async alignment(installation: SolutionInstallationRecord, tx?: Sql) {
+    const { rows: [row] } = await this.db.query<{ receipt: SolutionAlignmentReceipt }>(
+      `SELECT receipt FROM ${this.db.schema}.solution_installation_alignments WHERE installation_id=$1 AND owner=$2`,
+      [installation.id, installation.owner], tx,
+    );
+    return row?.receipt;
+  }
+
+  async alignInstallation(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, raw: unknown) {
+    const input = alignSolutionInstallationSchema.parse(raw);
+    const resolved = this.resolve(access, metadata, input.package, input.overlay);
+    if (resolved.pipelines.length || resolved.requiredPolicies.length || resolved.views.length) {
+      throw new Conflict('Alignment proof must contain only the resident Ontology and its customer parameters');
+    }
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      await access.refresh(tx);
+      await publisher.refresh(tx);
+      access.requireWriteScope(access.principal.owner);
+      access.require(metadata.ontologyId, 'edit_definition', metadata.ontologyId);
+      publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+      const original = await this.current(access, resolved, tx);
+      if (!original || original.id !== input.installationId || original.ontologyRelease !== input.expectedInstallationRelease
+        || !original.bundleDigest || original.overlayDigest !== resolved.overlayDigest) {
+        throw new Conflict('Alignment requires the exact current installation and its original customer overlay');
+      }
+      const existing = await this.alignment(original, tx);
+      const live = await asCatalog(async () => {
+        const model = await metadata.lockSolutionPublication(tx);
+        if (model.release === original.ontologyRelease || model.release !== input.expectedLiveRelease
+          || model.runtimeId !== input.expectedLiveRuntimeId || model.digest !== resolved.resolvedOntologyDigest
+          || model.document.version !== resolved.solutionVersion) {
+          throw new Conflict('Alignment proof does not match the persisted live release, runtime and definition');
+        }
+        // The persisted runtime identity may be from the previous engine. The host must still provide its binding contract.
+        metadata.checkBindings(model, bindings, { allowCompatibleRuntime: true });
+        if (existing) return model;
+        const { rows: [claim] } = await this.db.query(
+          `SELECT r.state, r.solution_installation_id,
+             EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installations WHERE ontology_release=r.digest AND bundle_digest IS NOT NULL)
+               OR EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installation_alignments WHERE ontology_release=r.digest) AS claimed,
+             row_security_active($2::regclass) OR row_security_active($3::regclass) AS restricted
+           FROM ${this.db.schema}.releases r WHERE r.digest=$1`, [model.release,
+            `${this.db.schema}.solution_installations`, `${this.db.schema}.solution_installation_alignments`], tx,
+        );
+        if (claim?.state !== 'active' || claim.solution_installation_id || claim.claimed || claim.restricted
+          || !await metadata.findAncestor(model, original.ontologyRelease, tx, 'release')) {
+          throw new Conflict('Alignment requires an unclaimed active descendant of this installation release and unrestricted catalog visibility');
+        }
+        return model;
+      });
+      if (existing) {
+        if (existing.ontologyRelease !== live.release || existing.packageDigest !== resolved.packageDigest) {
+          throw new Conflict('Installation already has a different alignment receipt');
+        }
+        return existing;
+      }
+      const bundle = await this.bundles.create(access, live, {
+        name: `${resolved.solutionId}@${resolved.solutionVersion}-alignment`,
+        baseBundleDigest: original.bundleDigest, ontologyRelease: live.release, pipelines: original.details.pipelines,
+        solutionConfigDigest: original.solutionConfigDigest,
+      }, tx);
+      if (bundle.baseBundleDigest !== original.bundleDigest || bundle.state === 'superseded') {
+        throw new Conflict('Alignment bundle has conflicting or superseded lineage');
+      }
+      const { rows: [clock] } = await this.db.query<{ at: Date }>('SELECT transaction_timestamp() AS at', [], tx);
+      const receipt: SolutionAlignmentReceipt = {
+        installationId: original.id, owner: original.owner, ontology: original.ontology,
+        customerId: original.customerId, solutionId: original.solutionId, originalRelease: original.ontologyRelease,
+        originalBundleDigest: original.bundleDigest, ontologyRelease: live.release, bundleDigest: bundle.bundleDigest,
+        definitionDigest: live.digest, runtimeId: live.runtimeId, version: live.document.version,
+        packageDigest: resolved.packageDigest, solutionConfigDigest: resolved.solutionConfigDigest,
+        alignedBy: access.actorOwner, alignedAt: clock!.at.toISOString(),
+      };
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.solution_installation_alignments(installation_id,owner,ontology_release,receipt)
+         VALUES ($1,$2,$3,$4)`, [original.id, original.owner, live.release, JSON.stringify(receipt)], tx,
+      );
+      return receipt;
+    }));
+  }
+
   async prepareUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown) {
     const resolved = this.resolve(access, metadata, pkg, overlay);
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
@@ -889,11 +1047,14 @@ export class SolutionInstaller {
       const previous = await this.current(access, resolved, tx);
       if (!previous) throw new NotFound(`No active installation found for customer "${resolved.customerId}" and solution "${resolved.solutionId}"`);
       const active = await metadata.active(metadata.ontologyId, tx);
-      if (active.release !== previous.ontologyRelease) throw new Conflict('Live Ontology no longer matches the installed Solution release');
+      const alignment = await this.alignment(previous, tx);
+      if (active.release !== (alignment?.ontologyRelease ?? previous.ontologyRelease)) throw new Conflict('Live Ontology no longer matches the installed Solution release');
       const { rows } = await this.db.query(
         `SELECT * FROM ${this.db.schema}.solution_installations
          WHERE owner=$1 AND ontology=$2 AND solution_config_digest=$3 AND state='upgrade_prepared' AND details->>'baseInstallationId'=$4
-         ORDER BY sequence DESC LIMIT 1`, [access.principal.owner, metadata.ontologyId, resolved.solutionConfigDigest, previous.id], tx,
+           AND details->>'alignmentBundleDigest' IS NOT DISTINCT FROM $5 AND NOT(details ? 'rollback')
+         ORDER BY sequence DESC LIMIT 1`, [access.principal.owner, metadata.ontologyId, resolved.solutionConfigDigest, previous.id,
+          alignment?.bundleDigest ?? null], tx,
       );
       let result;
       if (rows[0]) {
@@ -901,7 +1062,7 @@ export class SolutionInstaller {
         if (result.bundle.state === 'superseded') throw new Conflict('Prepared Solution bundle has been superseded');
       } else {
         const model = await asCatalog(() => metadata.prepare(resolved.resolvedDocument, bindings, publisher, undefined, undefined, undefined, tx));
-        const staged = await this.stage(access, model, resolved, tx, previous);
+        const staged = await this.stage(access, model, resolved, tx, previous, alignment);
         result = staged;
         await asCatalog(() => this.db.query(
           `UPDATE ${this.db.schema}.releases SET solution_installation_id=$2 WHERE digest=$1`,
@@ -910,6 +1071,93 @@ export class SolutionInstaller {
       }
       const { model: preparedModel, ...rest } = result;
       return { ...rest, preparedModel };
+    }, true));
+  }
+
+  async prepareRollback(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, raw: unknown) {
+    const input = prepareSolutionRollbackSchema.parse(raw);
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      await access.refresh(tx);
+      await publisher.refresh(tx);
+      access.requireWriteScope(access.principal.owner);
+      access.require(metadata.ontologyId, 'edit_definition', metadata.ontologyId);
+      publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+      const source = await this.getInstallation(access, input.installationId, tx);
+      if (source.ontology !== metadata.ontologyId || source.ontologyRelease !== input.expectedRelease
+        || source.bundleDigest !== input.expectedBundleDigest || !source.details.baseInstallationId) {
+        throw new Conflict('Rollback requires the exact activated Solution upgrade');
+      }
+      const target = await this.getInstallation(access, source.details.baseInstallationId, tx);
+      const alignment = await this.alignment(target, tx);
+      if (target.owner !== source.owner || target.customerId !== source.customerId || target.solutionId !== source.solutionId
+        || target.ontology !== source.ontology || target.state !== 'superseded' || input.targetRelease !== (alignment?.ontologyRelease ?? target.ontologyRelease)
+        || (alignment?.bundleDigest ?? null) !== (source.details.alignmentBundleDigest ?? null)) {
+        throw new Conflict('Rollback target is not the original upgrade baseline');
+      }
+      const targetBundleDigest = alignment?.bundleDigest ?? target.bundleDigest;
+      if (!targetBundleDigest) throw new Conflict('Rollback baseline has no Solution bundle');
+      const targetModel = await metadata.get(input.targetRelease, tx);
+      const targetPackageDigest = alignment?.packageDigest ?? target.packageDigest;
+      const live = await asCatalog(() => metadata.lockSolutionPublication(tx));
+      const { rows: [existing] } = await this.db.query(
+        `SELECT * FROM ${this.db.schema}.solution_installations
+         WHERE owner=$1 AND ontology=$2 AND details->'rollback'->'request'=$3::jsonb
+           AND state IN ('upgrade_prepared','installed')
+         ORDER BY sequence DESC LIMIT 1`, [source.owner, source.ontology, JSON.stringify(input)], tx,
+      );
+      if (existing && ((existing.state === 'upgrade_prepared' && source.state === 'installed' && live.release === source.ontologyRelease)
+        || (existing.state === 'installed' && source.state === 'superseded' && live.release === existing.ontology_release))) {
+        return { installation: mapInstallationRow(existing), preparedRelease: String(existing.ontology_release),
+          bundleDigest: String(existing.bundle_digest) };
+      }
+      if (source.state !== 'installed' || live.release !== source.ontologyRelease) {
+        throw new Conflict('Rollback source is no longer the active installation and publication');
+      }
+      const { rows: [publication] } = await this.db.query(
+        `SELECT prepared_from, solution_installation_id FROM ${this.db.schema}.releases WHERE digest=$1`, [live.release], tx,
+      );
+      if (publication?.prepared_from !== targetModel.release || publication.solution_installation_id !== source.id) {
+        throw new Conflict('Rollback source publication is not bound to this installation and baseline');
+      }
+      // Package-owned D1/D2 configuration changes require a separate recovery contract.
+      for (const receipt of [source, target]) {
+        if (receipt.details.connectionNames.length || Object.keys(receipt.details.pipelines).length
+          || receipt.details.requiredPolicies?.length) {
+          throw new Conflict('Rollback with Solution-managed connections, pipelines or policies requires a migration');
+        }
+      }
+      if (metadata.compatibilityDigest(targetModel, bindings) !== metadata.compatibilityDigest(targetModel)) {
+        throw new Conflict('Rollback host does not provide the historical binding contract');
+      }
+      const model = await asCatalog(async () => {
+        const staged = await metadata.prepareRollback(targetModel.release, bindings, publisher, undefined, undefined, { client: tx });
+        if (staged.runtimeId !== input.expectedRuntimeId) throw new Conflict('Rollback host runtime changed');
+        await metadata.requireLosslessRollback(live, staged, tx);
+        return staged;
+      });
+      const identity = {
+        ...target,
+        packageDigest: targetPackageDigest,
+        solutionConfigDigest: alignment?.solutionConfigDigest ?? target.solutionConfigDigest,
+        solutionVersion: alignment?.version ?? target.solutionVersion,
+      };
+      const bundle = await this.bundles.create(access, model, {
+        name: `${source.solutionId}@${identity.solutionVersion}-rollback`,
+        baseBundleDigest: source.bundleDigest, ontologyRelease: model.release, solutionConfigDigest: identity.solutionConfigDigest,
+      }, tx);
+      const installation = await this.insertReceipt(access, model, identity, bundle.bundleDigest, {
+        parameters: target.details.parameters, connectionNames: [], pipelines: {}, views: target.details.views,
+        baseInstallationId: source.id,
+        rollback: {
+          request: input, targetInstallationId: target.id, targetBundleDigest, targetPackageDigest,
+          targetDefinitionDigest: targetModel.digest, historicalRuntimeId: targetModel.runtimeId,
+          sourceDefinitionDigest: live.digest, sourceRuntimeId: live.runtimeId, sourcePackageDigest: source.packageDigest,
+        },
+      }, tx, true);
+      await asCatalog(() => this.db.query(
+        `UPDATE ${this.db.schema}.releases SET solution_installation_id=$2 WHERE digest=$1`, [model.release, installation.id], tx,
+      ));
+      return { installation, preparedRelease: model.release, bundleDigest: bundle.bundleDigest };
     }, true));
   }
 
@@ -934,9 +1182,11 @@ export class SolutionInstaller {
         `SELECT * FROM ${this.db.schema}.solution_installations WHERE owner=$1 AND ontology=$2 AND customer_id=$3 AND solution_id=$4 AND state='installed'
          ORDER BY sequence DESC LIMIT 1 FOR UPDATE`, [pending.owner, pending.ontology, pending.customerId, pending.solutionId], tx,
       );
+      const alignment = base && await this.alignment(mapInstallationRow(base), tx);
       if (!base || (pending.details.baseInstallationId && base.id !== pending.details.baseInstallationId)
-        || bundle.baseBundleDigest !== base.bundle_digest
-        || (base.ontology_release !== live.release && live.release !== pending.ontologyRelease)) {
+        || (pending.details.alignmentBundleDigest ?? null) !== (alignment?.bundleDigest ?? null)
+        || bundle.baseBundleDigest !== (alignment?.bundleDigest ?? base.bundle_digest)
+        || ((alignment?.ontologyRelease ?? base.ontology_release) !== live.release && live.release !== pending.ontologyRelease)) {
         throw new Conflict('Prepared upgrade no longer matches the current installation');
       }
       for (const spec of pending.details.stagedConnections ?? []) {
@@ -952,6 +1202,14 @@ export class SolutionInstaller {
         await this.connections.register(access, model, spec, tx);
       }
       await asCatalog(async () => {
+        if (pending.details.rollback) {
+          const { request } = pending.details.rollback;
+          if (base.id !== request.installationId || live.release !== request.expectedRelease
+            || base.bundle_digest !== request.expectedBundleDigest || model.runtimeId !== request.expectedRuntimeId) {
+            throw new Conflict('Rollback no longer owns the active installation and release');
+          }
+          await metadata.requireLosslessRollback(live, model, tx);
+        }
         await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
         if (live.release === pending.ontologyRelease) {
           // Pre-atomicity versions could publish the release and crash before updating the installation.

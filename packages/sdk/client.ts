@@ -693,6 +693,24 @@ export class OntologyClient {
   ) {
     return this.service<T>('install_solution_package', input, options);
   }
+  alignSolutionInstallation<T = Record<string, unknown>>(
+    input: {
+      installationId: string; expectedInstallationRelease: string; expectedLiveRelease: string; expectedLiveRuntimeId: string;
+      package: Record<string, unknown>; overlay: Record<string, unknown>;
+    },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('align_solution_installation', input, options);
+  }
+  getSolutionInstallationAlignment<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
+    return this.service<{ alignment: T | null }>('get_solution_installation_alignment', { installationId }, options);
+  }
+  prepareSolutionRollback<T = Record<string, unknown>>(
+    input: { installationId: string; expectedRelease: string; expectedBundleDigest: string; targetRelease: string; expectedRuntimeId: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('prepare_solution_rollback', input, options);
+  }
   prepareSolutionUpgrade<T = Record<string, unknown>>(
     input: { package: Record<string, unknown>; overlay: Record<string, unknown> },
     options?: ServiceCallOptions,
