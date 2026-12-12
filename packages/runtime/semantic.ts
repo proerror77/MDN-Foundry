@@ -2,7 +2,7 @@ import { documentChunkType, documentType } from '../ontology/documents.js';
 import { isProtected } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { z } from 'zod';
-import { Conflict, digest, NotFound, PermissionDenied } from '../core/identity.js';
+import { Conflict, digest, LimitExceededError, NotFound, PermissionDenied } from '../core/identity.js';
 import { foundryEnv } from '../core/env-compat.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
@@ -678,7 +678,7 @@ export class SemanticSearch {
     do {
       const page = await graph.queryStored({ type: documentType, from, select: ['id'], limit: 100, cursor });
       ids.push(...page.items.map(item => item.ref.id));
-      if (ids.length > 10000) throw new Conflict('Document search scope exceeds 10000 authorized document versions');
+      if (ids.length > 10000) throw new LimitExceededError('Document search scope exceeds 10000 authorized document versions', { details: { limit: 10000 } });
       cursor = page.cursor;
     } while (cursor);
     if (!ids.length) return [];
@@ -696,7 +696,7 @@ export class SemanticSearch {
       let seen = 0;
       const accept = (objects: ObjectData[]) => {
         seen += objects.length;
-        if (seen > 10000) throw new Conflict('Exact semantic search exceeds 10000 authorized objects');
+        if (seen > 10000) throw new LimitExceededError('Exact semantic search exceeds 10000 authorized objects', { details: { limit: 10000 } });
         for (const object of objects) {
           const text = nestedValue(object.properties, configuration.property);
           if (typeof text !== 'string') continue;

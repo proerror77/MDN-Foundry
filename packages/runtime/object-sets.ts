@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonical, Conflict, digest, InvalidInput, NotFound } from '../core/identity.js';
+import { canonical, Conflict, digest, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict } from '../core/identity.js';
 import { propertyPathSchema } from '../ontology/property-path.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { capturingDecisionReads, observeDecisionRead, observeReadInput, observedPage } from './decision-evidence.js';
@@ -197,9 +197,9 @@ export class ObjectSets {
     const baseObjects = new Objects(this.db, model, access, client);
     const loaded = new Map<string, ObjectData>();
     let operations = 0;
-    const count = () => { if (++operations > 25000) throw new Conflict('Object set evaluation exceeds the operation limit'); };
+    const count = () => { if (++operations > 25000) throw new LimitExceededError('Object set evaluation exceeds the operation limit', { details: { limit: 25000 } }); };
     const bounded = (items: Map<string, ObjectData>) => {
-      if (items.size > this.maximumObjects) throw new Conflict('Object set exceeds the complete evaluation limit');
+      if (items.size > this.maximumObjects) throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit: this.maximumObjects } });
       return items;
     };
     const cacheKey = (scopes: readonly string[] | undefined, ref: ObjectRef) =>
@@ -219,7 +219,7 @@ export class ObjectSets {
       currentScopes?: readonly string[],
     ): Promise<Map<string, ObjectData>> => {
       count();
-      if (depth > 16) throw new Conflict('Object set composition exceeds the depth limit');
+      if (depth > 16) throw new LimitExceededError('Object set composition exceeds the depth limit', { details: { limit: 16 } });
       const objects = currentScopes !== undefined ? baseObjects.withAllowedScopes(currentScopes) : baseObjects;
       const result = new Map<string, ObjectData>();
       const add = (object: ObjectData) => { result.set(refKey(object.ref), object); bounded(result); };
@@ -286,7 +286,7 @@ export class ObjectSets {
               next.set(key, target);
               loaded.set(cacheKey(currentScopes, target.ref), target);
               if (node.frontierLimit !== undefined && next.size > node.frontierLimit)
-                throw new Conflict('Traversal exceeds the selected frontier limit');
+                throw new LimitExceededError('Traversal exceeds the selected frontier limit', { details: { limit: node.frontierLimit } });
               bounded(next);
             };
             for (const [type, ids] of byType) {
@@ -528,7 +528,7 @@ export class ObjectSets {
           throw new PermissionDenied('Only an authorized owner or organization editor can edit this object set');
         }
         if (existing.input_digest === fingerprint) return this.metadata(existing, access);
-        if (Number(existing.revision) !== input.revision) throw new Conflict('Object set revision changed');
+        if (Number(existing.revision) !== input.revision) throw new OptimisticLockConflict('Object set revision changed');
       } else {
         const prior = await this.db.query(`SELECT * FROM ${this.db.schema}.object_sets WHERE ontology=$1 AND owner=$2 AND request_id=$3`, [model.document.id, targetOwner, input.requestId], client);
         if (prior.rows[0]) {
@@ -550,7 +550,7 @@ export class ObjectSets {
       const result = input.id
         ? await this.db.query(`UPDATE ${this.db.schema}.object_sets SET name=$3,mode=$4,expression=$5,readers=$6,revision=revision+1,input_digest=$7,updated_at=now() WHERE id=$1 AND owner=$2 AND revision=$8 RETURNING *`, [input.id, targetOwner, input.name, input.mode, JSON.stringify(stored), JSON.stringify([...new Set(input.readers)]), fingerprint, input.revision], client)
         : await this.db.query(`INSERT INTO ${this.db.schema}.object_sets(id,ontology,owner,request_id,name,mode,expression,readers,input_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`, [randomUUID(), model.document.id, targetOwner, input.requestId, input.name, input.mode, JSON.stringify(stored), JSON.stringify([...new Set(input.readers)]), fingerprint], client);
-      if (!result.rows[0]) throw new Conflict('Object set revision changed');
+      if (!result.rows[0]) throw new OptimisticLockConflict('Object set revision changed');
       this.db.recordTouchedScope(client, targetOwner);
       return this.metadata(result.rows[0] as SavedRow, access);
     }, model);
@@ -581,7 +581,7 @@ export class ObjectSets {
       const row = await this.saved(access, model, id, client);
       if (!access.canWriteScope(row.owner)) throw new PermissionDenied('Only an authorized owner or organization editor can delete this object set');
       const result = await this.db.query(`DELETE FROM ${this.db.schema}.object_sets WHERE id=$1 AND owner=$2 AND revision=$3`, [row.id, row.owner, revision], client);
-      if (!result.rowCount) throw new Conflict('Object set revision changed');
+      if (!result.rowCount) throw new OptimisticLockConflict('Object set revision changed');
       this.db.recordTouchedScope(client, row.owner);
       return { id: row.id, deleted: true };
     });

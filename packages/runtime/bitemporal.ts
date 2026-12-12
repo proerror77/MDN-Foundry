@@ -1,9 +1,21 @@
 import { join } from 'node:path';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, canonical } from '../core/identity.js';
+import { Conflict, InvalidInput, LimitExceededError, NotFound, PermissionDenied, canonical, digest } from '../core/identity.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
+import {
+  compareFollowObjects,
+  compareUtf8,
+  decodeFollowCursor,
+  encodeFollowCursor,
+  extractFollowOrderValues,
+  isAfterFollowCursor,
+  resolveFollowOrderKeys,
+  resolveFollowPageControls,
+  type FollowLinksPage,
+  type FollowLinksPageOptions,
+} from './follow-cursor.js';
 import { configuredArchive } from './log-retention.js';
 import type { ProjectionTransform } from './metadata.js';
 import type { Objects } from './objects.js';
@@ -19,6 +31,19 @@ function getRegisteredTransform(transformId: string | null | undefined): Project
 }
 
 const MAX_BITEMPORAL_HISTORY_SCAN = 50_000;
+const BITEMPORAL_LINK_CHUNK_SIZE = 10_000;
+const MAX_BITEMPORAL_LINK_STREAM = 250_000;
+const MAX_BITEMPORAL_ORDERED_CANDIDATES = 10_000;
+
+class ObjectHistoryScanLimitExceeded extends InvalidInput {
+  constructor() {
+    super(`Bi-temporal history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows; narrow type, object, or knowledgeAt`, {
+      code: 'LIMIT_EXCEEDED',
+      retryable: false,
+      details: { limit: MAX_BITEMPORAL_HISTORY_SCAN },
+    });
+  }
+}
 
 export const asOfSchema = z
   .strictObject({
@@ -222,11 +247,14 @@ async function fetchObjectHistory(
   types: readonly string[],
   asOf: AsOf,
   lineage: { releases: string[]; projections: string[] },
-  objectId?: string,
+  objectIds?: string | readonly string[],
 ): Promise<Map<string, RawHistoryRow[]>> {
   const { db, model, client } = graph;
   const scopes = graph.readScopesForTypes(types);
   if (!scopes.length) return new Map();
+  const idList = typeof objectIds === 'string' ? [objectIds] : objectIds ? [...new Set(objectIds)] : undefined;
+  if (idList && idList.length === 0) return new Map();
+  const idSet = idList ? new Set(idList) : undefined;
   const s = db.schema;
   const clauses = [
     'h.owner=ANY($1::text[])',
@@ -234,9 +262,12 @@ async function fetchObjectHistory(
     'h.type=ANY($4::text[])',
   ];
   const values: unknown[] = [scopes, lineage.releases, lineage.projections, types];
-  if (objectId !== undefined) {
-    values.push(objectId);
+  if (typeof objectIds === 'string') {
+    values.push(objectIds);
     clauses.push(`h.id=$${values.length}`);
+  } else if (idList) {
+    values.push(idList);
+    clauses.push(`h.id=ANY($${values.length}::text[])`);
   }
   if (asOf.knowledgeAt) {
     values.push(asOf.knowledgeAt);
@@ -271,7 +302,7 @@ async function fetchObjectHistory(
     client,
   );
   if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
-    throw new InvalidInput(`Bi-temporal history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows; narrow type, object, or knowledgeAt`);
+    throw new ObjectHistoryScanLimitExceeded();
   }
 
   const releaseSet = new Set(lineage.releases);
@@ -309,10 +340,11 @@ async function fetchObjectHistory(
         for (const type of types) {
           const archived = await archive.codec.read(
             'edit_history',
-            { owner: scopeOwner, type, ...(objectId !== undefined ? { id: objectId } : {}) },
+            { owner: scopeOwner, type, ...(typeof objectIds === 'string' ? { id: objectIds } : {}) },
             files.map(f => join(archive.dir, f.path)),
           );
           for (const r of archived) {
+            if (idSet && (!r.id || !idSet.has(r.id))) continue;
             const inLineage = (r.release && releaseSet.has(r.release)) || (r.projection && projectionSet.has(r.projection));
             if (!inLineage) continue;
             const happened = Date.parse(r.happened_at ?? '');
@@ -388,79 +420,80 @@ export async function readObjectAsOf(graph: Objects, input: ObjectRef, rawAsOf: 
   return { ref, revision: resolved.revision, properties: masked };
 }
 
-export async function followLinksAsOf(
+/**
+ * Batched historical object reconstruction for one target ObjectType, enforcing CURRENT permissions
+ * while eliminating N+1 SQL queries when traversing historical relationships.
+ */
+async function readObjectsAsOfBatch(
   graph: Objects,
-  input: ObjectRef,
-  link: string,
-  view: string,
-  rawAsOf: AsOf,
+  type: string,
+  ids: readonly string[],
+  asOf: AsOf,
+  lineage: { entries: LineageEntry[]; releases: string[]; projections: string[] },
 ): Promise<ObjectData[]> {
-  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf traversal requires the live Ontology');
-  const ref = objectRefSchema.parse(input);
-  const asOf = asOfSchema.parse(rawAsOf);
-  if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
-  const nav = graph.model.navigation(ref.type, link, view);
-  await readObjectAsOf(graph, ref, asOf);
-  assertBitemporalTypeAllowed(graph, nav.target, asOf);
-  graph.access.read(graph.model, nav.target);
-  graph.access.rowRule(graph.model, nav.target);
-  graph.access.definition(graph.model, 'link', nav.link);
-  const label = graph.model.links.get(nav.link)?.classification;
-  if (!graph.access.canSeeModelData(label)) return [];
-  graph.access.observeClassification(label);
+  if (!ids.length) return [];
+  let grouped: Map<string, RawHistoryRow[]>;
+  try {
+    grouped = await fetchObjectHistory(graph, [type], asOf, lineage, ids);
+  } catch (error) {
+    if (!(error instanceof ObjectHistoryScanLimitExceeded) || ids.length === 1) throw error;
+    // Keep the per-target allowance when several valid histories exceed the batch budget together.
+    const midpoint = Math.floor(ids.length / 2);
+    const left = await readObjectsAsOfBatch(graph, type, ids.slice(0, midpoint), asOf, lineage);
+    const right = await readObjectsAsOfBatch(graph, type, ids.slice(midpoint), asOf, lineage);
+    return [...left, ...right];
+  }
+  const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
+  const visible: ObjectData[] = [];
+  for (const id of ids) {
+    const rows = grouped.get(JSON.stringify([type, id]));
+    if (!rows?.length) continue;
+    const resolved = resolveObjectHistory(rows, validAtMs);
+    if (!resolved) continue;
+    const ref: ObjectRef = { type, id };
+    const parsed = normalizeHistoricalProperties(graph, ref, resolved.properties, resolved.release, lineage.entries);
+    const masked = graph.access.maskHistoricalSnapshot(graph.model, type, parsed);
+    if (!masked) continue;
+    visible.push({ ref, revision: resolved.revision, properties: masked });
+  }
+  return visible;
+}
 
+async function resolveActiveHistoricalTargets(
+  graph: Objects,
+  ref: ObjectRef,
+  nav: { link: string; target: string; forward: boolean },
+  asOf: AsOf,
+  lineage: { entries: LineageEntry[]; releases: string[]; projections: string[] },
+  scanCap: number,
+): Promise<ObjectRef[]> {
   const { db, client } = graph;
   const linkScopes = graph.effectiveReadScopes;
   if (!linkScopes.length) return [];
-  const lineage = await fetchReleaseLineage(graph);
   const releaseSet = new Set(lineage.releases);
   const projectionSet = new Set(lineage.projections);
   const s = db.schema;
   const from = nav.forward ? 'from' : 'to';
   const to = nav.forward ? 'to' : 'from';
-  const clauses = [
+  const baseClauses = [
     'l.owner=ANY($1::text[])',
     '(l.release=ANY($2::text[]) OR l.projection=ANY($3::text[]))',
     'l.type=$4',
     `l.${from}_type=$5`,
     `l.${from}_id=$6`,
   ];
-  const values: unknown[] = [linkScopes, lineage.releases, lineage.projections, nav.link, ref.type, ref.id];
+  const baseValues: unknown[] = [linkScopes, lineage.releases, lineage.projections, nav.link, ref.type, ref.id];
   if (asOf.knowledgeAt) {
-    values.push(asOf.knowledgeAt);
-    clauses.push(`l.happened_at<=$${values.length}::timestamptz`);
+    baseValues.push(asOf.knowledgeAt);
+    baseClauses.push(`l.happened_at<=$${baseValues.length}::timestamptz`);
   }
   let commitJoin = '';
   if (asOf.commitSeq !== undefined) {
     commitJoin = `LEFT JOIN ${s}.change_commits c ON c.owner=l.owner AND c.xact=l.xact`;
-    values.push(asOf.commitSeq);
-    clauses.push(`(l.xact IS NULL OR c.commit_seq<=$${values.length}::bigint)`);
+    baseValues.push(asOf.commitSeq);
+    baseClauses.push(`(l.xact IS NULL OR c.commit_seq<=$${baseValues.length}::bigint)`);
   }
-  values.push(MAX_BITEMPORAL_HISTORY_SCAN + 1);
-  const { rows } = await db.readQuery<{
-    sequence: string;
-    owner: string;
-    type: string;
-    from_type: string;
-    from_id: string;
-    to_type: string;
-    to_id: string;
-    operation: 'link' | 'unlink';
-    happened_at: Date;
-    valid_from: Date | null;
-    valid_to: Date | null;
-  }>(
-    `SELECT l.sequence::text,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
-      FROM ${s}.link_history l ${commitJoin}
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY l.sequence ASC
-      LIMIT $${values.length}`,
-    values,
-    client,
-  );
-  if (rows.length > MAX_BITEMPORAL_HISTORY_SCAN) {
-    throw new InvalidInput(`Bi-temporal link history scan exceeds ${MAX_BITEMPORAL_HISTORY_SCAN} rows`);
-  }
+
   const combined: RawLinkHistoryRow[] = [];
   const seenLinkSeq = new Set<string>();
   const pushLink = (row: RawLinkHistoryRow) => {
@@ -469,6 +502,67 @@ export async function followLinksAsOf(
     seenLinkSeq.add(key);
     combined.push(row);
   };
+
+  let afterSeq: string | null = null;
+  let scannedDbRows = 0;
+  for (;;) {
+    const remaining = scanCap - scannedDbRows;
+    const chunkSize = Math.min(BITEMPORAL_LINK_CHUNK_SIZE, remaining);
+    const values = [...baseValues];
+    const clauses = [...baseClauses];
+    if (afterSeq !== null) {
+      values.push(afterSeq);
+      clauses.push(`l.sequence>$${values.length}::bigint`);
+    }
+    values.push(chunkSize + 1);
+    const { rows } = await db.readQuery<{
+      sequence: string;
+      owner: string;
+      type: string;
+      from_type: string;
+      from_id: string;
+      to_type: string;
+      to_id: string;
+      operation: 'link' | 'unlink';
+      happened_at: Date;
+      valid_from: Date | null;
+      valid_to: Date | null;
+    }>(
+      `SELECT l.sequence::text,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
+        FROM ${s}.link_history l ${commitJoin}
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY l.sequence ASC
+        LIMIT $${values.length}`,
+      values,
+      client,
+    );
+    const hitChunkMore = rows.length > chunkSize;
+    if (hitChunkMore && remaining === chunkSize) {
+      throw new LimitExceededError(`Bi-temporal link history scan exceeds ${scanCap} rows`, {
+        details: { limit: scanCap, truncated: true },
+      });
+    }
+    const pageRows = hitChunkMore ? rows.slice(0, chunkSize) : rows;
+    for (const r of pageRows) {
+      pushLink({
+        sequence: BigInt(r.sequence),
+        owner: r.owner,
+        type: r.type,
+        from_type: r.from_type,
+        from_id: r.from_id,
+        to_type: r.to_type,
+        to_id: r.to_id,
+        operation: r.operation,
+        happened_at: r.happened_at instanceof Date ? r.happened_at.getTime() : Date.parse(String(r.happened_at)),
+        valid_from: r.valid_from ? (r.valid_from instanceof Date ? r.valid_from.getTime() : Date.parse(String(r.valid_from))) : null,
+        valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
+      });
+    }
+    scannedDbRows += pageRows.length;
+    if (!hitChunkMore) break;
+    afterSeq = pageRows.at(-1)!.sequence;
+  }
+
   const archive = configuredArchive();
   if (archive) {
     for (const scopeOwner of linkScopes) {
@@ -514,21 +608,6 @@ export async function followLinksAsOf(
       }
     }
   }
-  for (const r of rows) {
-    pushLink({
-      sequence: BigInt(r.sequence),
-      owner: r.owner,
-      type: r.type,
-      from_type: r.from_type,
-      from_id: r.from_id,
-      to_type: r.to_type,
-      to_id: r.to_id,
-      operation: r.operation,
-      happened_at: r.happened_at instanceof Date ? r.happened_at.getTime() : Date.parse(String(r.happened_at)),
-      valid_from: r.valid_from ? (r.valid_from instanceof Date ? r.valid_from.getTime() : Date.parse(String(r.valid_from))) : null,
-      valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
-    });
-  }
   combined.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
 
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
@@ -549,16 +628,178 @@ export async function followLinksAsOf(
   for (const targetRef of activeScopedTargets.values()) {
     activeTargets.set(JSON.stringify([targetRef.type, targetRef.id]), targetRef);
   }
+  return [...activeTargets.values()].sort((a, b) => compareUtf8(a.id, b.id));
+}
 
-  const results: ObjectData[] = [];
-  const sortedTargets = [...activeTargets.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
-  for (const target of sortedTargets) {
-    try {
-      results.push(await readObjectAsOf(graph, target, asOf));
-    } catch (error) {
-      if (error instanceof NotFound || error instanceof PermissionDenied) continue;
-      throw error;
+export async function followLinksAsOfPage(
+  graph: Objects,
+  input: ObjectRef,
+  link: string,
+  view: string,
+  rawAsOf: AsOf,
+  options: FollowLinksPageOptions = {},
+): Promise<FollowLinksPage> {
+  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf traversal requires the live Ontology');
+  const ref = objectRefSchema.parse(input);
+  const asOf = asOfSchema.parse(rawAsOf);
+  const { isComplete, limit, orderBy, cursor } = resolveFollowPageControls(options);
+  if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
+  const nav = graph.model.navigation(ref.type, link, view);
+  const orderKeys = resolveFollowOrderKeys(graph.model, nav.target, orderBy);
+  const normalizedOrderBy = orderKeys.map(k => ({ property: k.property, direction: k.direction }));
+  const binding = digest({
+    v: 1,
+    kind: 'follow_as_of',
+    actorOwner: graph.access.actorOwner,
+    owner: graph.owner,
+    scopes: graph.effectiveReadScopes,
+    visibilityDigest: graph.access.visibilityDigest,
+    release: graph.model.release,
+    object: { type: ref.type, id: ref.id },
+    link: nav.link,
+    navName: link,
+    view,
+    asOf,
+    orderBy: normalizedOrderBy,
+  });
+  const decodedCursor = cursor !== undefined ? decodeFollowCursor(cursor, binding, orderKeys) : undefined;
+
+  await readObjectAsOf(graph, ref, asOf);
+  assertBitemporalTypeAllowed(graph, nav.target, asOf);
+  graph.access.read(graph.model, nav.target);
+  graph.access.rowRule(graph.model, nav.target);
+  graph.access.definition(graph.model, 'link', nav.link);
+  const label = graph.model.links.get(nav.link)?.classification;
+  if (!graph.access.canSeeModelData(label)) {
+    return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
+  }
+  graph.access.observeClassification(label);
+  if (!graph.effectiveReadScopes.length) {
+    return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
+  }
+
+  const lineage = await fetchReleaseLineage(graph);
+  const sortedTargets = await resolveActiveHistoricalTargets(
+    graph,
+    ref,
+    nav,
+    asOf,
+    lineage,
+    isComplete ? MAX_BITEMPORAL_HISTORY_SCAN : MAX_BITEMPORAL_LINK_STREAM,
+  );
+  if (!sortedTargets.length) {
+    return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
+  }
+
+  // Fast batched path when ordering by default id ASC: skip target IDs <= cursor.id BEFORE fetching edit_history!
+  if (!orderKeys.length) {
+    const eligibleTargets = decodedCursor
+      ? sortedTargets.filter(target => compareUtf8(target.id, decodedCursor.id) > 0)
+      : sortedTargets;
+    const collected: ObjectData[] = [];
+    const batchSize = Math.min(200, Math.max(limit + 1, 64));
+    for (let offset = 0; offset < eligibleTargets.length && collected.length <= limit; offset += batchSize) {
+      const slice = eligibleTargets.slice(offset, offset + batchSize);
+      const batch = await readObjectsAsOfBatch(
+        graph,
+        nav.target,
+        slice.map(target => target.id),
+        asOf,
+        lineage,
+      );
+      for (const item of batch) {
+        collected.push(item);
+        if (collected.length > limit) break;
+      }
     }
+    const hasMore = collected.length > limit;
+    if (isComplete && hasMore) {
+      throw new LimitExceededError('Historical relationship exceeds the complete read limit. Use paginated follow_as_of with limit and cursor.', {
+        details: { limit, returned: Math.min(collected.length, limit), truncated: true },
+      });
+    }
+    const items = collected.slice(0, limit);
+    const nextCursor = hasMore && items.length ? encodeFollowCursor(binding, items.at(-1)!.ref.id) : undefined;
+    return {
+      items,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
+      truncated: hasMore,
+      limit,
+      ...(!hasMore && !cursor ? { totalHint: items.length } : {}),
+    };
+  }
+
+  // Ordered path: batch-load target snapshots, sort deterministically with NULLS LAST + id ASC tie-breaker, then keyset slice.
+  const visible: ObjectData[] = [];
+  const batchSize = 500;
+  for (let offset = 0; offset < sortedTargets.length; offset += batchSize) {
+    const slice = sortedTargets.slice(offset, offset + batchSize);
+    const batch = await readObjectsAsOfBatch(
+      graph,
+      nav.target,
+      slice.map(target => target.id),
+      asOf,
+      lineage,
+    );
+    if (visible.length + batch.length > MAX_BITEMPORAL_ORDERED_CANDIDATES) {
+      throw new LimitExceededError(`Ordered historical traversal exceeds ${MAX_BITEMPORAL_ORDERED_CANDIDATES} objects`, {
+        details: { limit: MAX_BITEMPORAL_ORDERED_CANDIDATES, truncated: true },
+      });
+    }
+    visible.push(...batch);
+  }
+  visible.sort((left, right) => compareFollowObjects(left, right, orderKeys));
+  if (isComplete && visible.length > limit) {
+    throw new LimitExceededError('Historical relationship exceeds the complete read limit. Use paginated follow_as_of with limit and cursor.', {
+      details: { limit, returned: Math.min(visible.length, limit), truncated: true },
+    });
+  }
+  const afterCursor = decodedCursor
+    ? visible.filter(item => isAfterFollowCursor(item, decodedCursor, orderKeys))
+    : visible;
+  const hasMore = afterCursor.length > limit;
+  const items = afterCursor.slice(0, limit);
+  const last = items.at(-1);
+  const nextCursor = hasMore && last
+    ? encodeFollowCursor(binding, last.ref.id, extractFollowOrderValues(last, orderKeys))
+    : undefined;
+  return {
+    items,
+    ...(nextCursor ? { cursor: nextCursor } : {}),
+    truncated: hasMore,
+    limit,
+    totalHint: visible.length,
+  };
+}
+
+export async function followLinksAsOf(
+  graph: Objects,
+  input: ObjectRef,
+  link: string,
+  view: string,
+  rawAsOf: AsOf,
+): Promise<ObjectData[]> {
+  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf traversal requires the live Ontology');
+  const ref = objectRefSchema.parse(input);
+  const asOf = asOfSchema.parse(rawAsOf);
+  if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
+  const nav = graph.model.navigation(ref.type, link, view);
+  await readObjectAsOf(graph, ref, asOf);
+  assertBitemporalTypeAllowed(graph, nav.target, asOf);
+  graph.access.read(graph.model, nav.target);
+  graph.access.rowRule(graph.model, nav.target);
+  graph.access.definition(graph.model, 'link', nav.link);
+  const label = graph.model.links.get(nav.link)?.classification;
+  if (!graph.access.canSeeModelData(label)) return [];
+  graph.access.observeClassification(label);
+  if (!graph.effectiveReadScopes.length) return [];
+
+  const lineage = await fetchReleaseLineage(graph);
+  const sortedTargets = await resolveActiveHistoricalTargets(graph, ref, nav, asOf, lineage, MAX_BITEMPORAL_HISTORY_SCAN);
+  const results: ObjectData[] = [];
+  for (let offset = 0; offset < sortedTargets.length; offset += 500) {
+    const slice = sortedTargets.slice(offset, offset + 500);
+    results.push(...await readObjectsAsOfBatch(graph, nav.target, slice.map(target => target.id), asOf, lineage));
   }
   return results;
 }

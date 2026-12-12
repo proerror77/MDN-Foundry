@@ -76,6 +76,8 @@ import {
 } from './decision-loop.js';
 import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
 import { asOfSchema } from './bitemporal.js';
+import { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, MAX_FOLLOW_CURSOR_BYTES, MAX_FOLLOW_LINKS_LIMIT } from './follow-cursor.js';
+import { orderSchema } from './query-filter.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
 import { ExecutionTrace, executionTraceSchema, recordTraceCorrelationSchema } from './execution-trace.js';
@@ -360,7 +362,27 @@ const editPolicySchema = z.strictObject({ type: z.string(), policy: conflictPoli
 const effectStatusSchema = z.strictObject({ requestId: z.string().min(1).max(128) });
 const retryEffectSchema = z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/) });
 const readObjectSchema = z.strictObject({ object: objectRefSchema, scenarioId: z.uuid().optional() });
-const followLinksSchema = z.strictObject({ object: objectRefSchema, link: z.string(), scenarioId: z.uuid().optional() });
+const followPageFields = {
+  limit: z.number().int().min(1).max(MAX_FOLLOW_LINKS_LIMIT).optional(),
+  cursor: z.string().min(1).max(MAX_FOLLOW_CURSOR_BYTES).optional(),
+  orderBy: orderSchema.optional(),
+  truncate: z.boolean().optional(),
+  complete: z.boolean().optional(),
+};
+const followLinksSchema = z.strictObject({
+  object: objectRefSchema,
+  link: z.string(),
+  as: z.string().min(1).optional(),
+  scenarioId: z.uuid().optional(),
+  ...followPageFields,
+});
+const followAsOfSchema = z.strictObject({
+  object: objectRefSchema,
+  link: z.string().min(1),
+  as: z.string().min(1).optional(),
+  asOf: asOfSchema,
+  ...followPageFields,
+});
 const objectViewInputSchema = z.strictObject({ type: z.string() });
 const exploreGraphSchema = graphSchema.extend({ scenarioId: z.uuid().optional() });
 const mapObjectsSchema = mapSchema.extend({ scenarioId: z.uuid().optional() });
@@ -818,10 +840,15 @@ export function ontologyServices(
   );
   register(
     'follow_as_of',
-    'Traverse links of an object at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate under current permissions.',
-    z.strictObject({ object: objectRefSchema, link: z.string().min(1), as: z.string().min(1).optional(), asOf: asOfSchema }),
+    'Read an array of related objects at a bi-temporal coordinate under current permissions. Set limit, cursor, orderBy, truncate, or complete to request a page (default limit 50, max 500).',
+    followAsOfSchema,
     false,
-    async (a, input) => new Objects(db, await active(), a).follow(input.object, input.link, input.as ?? input.object.type, undefined, input.asOf),
+    async (a, { object, link, as = object.type, asOf, ...page }) => {
+      const graph = new Objects(db, await active(), a);
+      return Object.values(page).some(value => value !== undefined)
+        ? graph.followPage(object, link, as, page, asOf)
+        : graph.follow(object, link, as, undefined, asOf);
+    },
   );
   register(
     'materialize',
@@ -1011,10 +1038,15 @@ export function ontologyServices(
   );
   register(
     'follow_links',
-    'Read up to 100 objects related by a published Link. Use query_ontology with from and cursor for larger relationships.',
+    'Read an array of up to 100 related objects, with an error on overflow. Set limit, cursor, orderBy, truncate, or complete to request a page (default limit 50, max 500).',
     followLinksSchema,
     false,
-    async (a, input) => new Objects(db, await view(a, input.scenarioId), a).follow(input.object, input.link, input.object.type, 100),
+    async (a, { object, link, as = object.type, scenarioId, ...page }) => {
+      const graph = new Objects(db, await view(a, scenarioId), a);
+      return Object.values(page).some(value => value !== undefined)
+        ? graph.followPage(object, link, as, page)
+        : graph.follow(object, link, as, DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT);
+    },
   );
   register(
     'object_view',

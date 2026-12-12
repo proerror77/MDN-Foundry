@@ -55,8 +55,10 @@ import { A2A, AgentUser, agentCard, agentCardJsonWithContracts } from './a2a.js'
 import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
 import { attachMcpTasksAndSkills } from './mcp-extensions.js';
+import { isMcpPath, isToolAllowedInProfile, resolveMcpProfile, type McpProfileInput } from './mcp-profiles.js';
 import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
+import { foundryEngineVersion } from '../../packages/core/version.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
 import { createLicenseGateFromEnv, type LicenseGate } from './license-gate.js';
 
@@ -215,6 +217,8 @@ export interface HostAppOptions {
   warmKernel?: boolean;
   /** Optional per-ontology runtimeIds or implementation digests to register on `db` for co-hosted ontologies. */
   ontologyRuntimeIds?: OntologyRuntimeIdsInput;
+  /** Optional default MCP tool profile when callers do not specify one via path, query, or header (defaults to FOUNDRY_MCP_DEFAULT_PROFILE or 'admin'). */
+  mcpDefaultProfile?: McpProfileInput;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
 const refusal: Record<Denial, string> = {
@@ -290,7 +294,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const metadataResponseCache = new BoundedLruCache<string, PrecompressedPayload>(128);
   // Behind a reverse proxy, `req.ip` (the per-address rate limits) is the forwarded client only if the proxy is trusted.
   if (config.EIGOS_TRUST_PROXY) app.set('trust proxy', /^\d+$/.test(config.EIGOS_TRUST_PROXY) ? Number(config.EIGOS_TRUST_PROXY) : config.EIGOS_TRUST_PROXY);
-  app.post('/mcp', (req, res, next) => {
+  app.post(['/mcp', '/mcp/:profile'], (req, res, next) => {
     mcpTiming.set(req, startMcpTiming(res));
     next();
   });
@@ -371,7 +375,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (agentTokenHash) {
       const owner = await members?.agentTokenOwner(agentTokenHash);
       if (owner) {
-        if (!['/mcp', '/a2a', '/a2a/', '/identity'].includes(req.path)) {
+        if (!isMcpPath(req.path) && !['/a2a', '/a2a/', '/identity'].includes(req.path)) {
           res.status(403).json({ error: refusal.client_not_allowed, reason: 'client_not_allowed', account: '/account' });
           return;
         }
@@ -383,13 +387,13 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       try { verified = await verify(token); } catch { /* Return the transport challenge below. */ }
     }
     if (!verified) {
-      const auth = req.path === '/mcp' && config.OAUTH_ISSUER ? challenge : 'Bearer';
+      const auth = isMcpPath(req.path) && config.OAUTH_ISSUER ? challenge : 'Bearer';
       res.setHeader('WWW-Authenticate', token ? auth + (auth === 'Bearer' ? ' ' : ', ') + 'error="invalid_token"' : auth);
       res.status(401).json({ error: 'Authentication required' }); return;
     }
     if (!agentTokenHash && members && memberClient) {
       const result = await members.authorize(verified, memberClient, existingClients);
-      if (result.kind === 'account' && (req.path === '/mcp' || req.path === '/identity')) {
+      if (result.kind === 'account' && (isMcpPath(req.path) || req.path === '/identity')) {
         verified = { ...verified, scopes: accountTaskScopes, memberAccess: true };
         memberRequests.add(req);
       } else if (result.kind !== 'existing') {
@@ -855,23 +859,28 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     res.json(await new FunctionInvocations(db).list(await Access.load(db, p), model, input));
   });
   app.post('/ontology/actions', async (req, res) => res.json(await apply(principal(req), req.body)));
-  app.get('/mcp', (_req, res) => res.set('Allow', 'POST').sendStatus(405));
-  app.post('/mcp', async (req, res) => {
+  app.get(['/mcp', '/mcp/:profile'], (_req, res) => res.set('Allow', 'POST').sendStatus(405));
+  app.post(['/mcp', '/mcp/:profile'], async (req, res) => {
     const p = principal(req), member = memberRequests.has(req);
+    const activeProfile = resolveMcpProfile(req, p, {
+      member,
+      defaultProfile: options?.mcpDefaultProfile ?? config.EIGOS_MCP_DEFAULT_PROFILE,
+    });
     const matchesOperator = (binding?: string) => !!business && !member && !p.memberAudience && p.clientId &&
       p.scopes.includes('tasks:read') && binding === `${p.clientId}:${p.owner}`;
     const readScope = p.scopes.includes('ontology:read');
     const quoteOnly = !!business && !member && accountTaskScopes.every(scope => p.scopes.includes(scope)) &&
       !(p.scopes.includes('ontology:read') && p.scopes.includes('ontology:write'));
     const taskInstructions = business?.instructions(member, quoteOnly) ?? 'Keep the original task ID for PA replies.';
-    const canExecuteCode = member || (!p.memberAudience && readScope);
-    const canSubmitCode = !member && canExecuteCode && ['ontology:write', ...accountTaskScopes].every(scope => p.scopes.includes(scope));
+    const canExecuteCode = (member || (!p.memberAudience && readScope)) && (member || isToolAllowedInProfile(activeProfile, 'execute_ontology'));
+    const canSubmitCode = !member && canExecuteCode && isToolAllowedInProfile(activeProfile, 'execute_ontology_action')
+      && ['ontology:write', ...accountTaskScopes].every(scope => p.scopes.includes(scope));
     const instructions = [
       taskInstructions,
       canExecuteCode ? 'For multiple Ontology reads with joins, pagination, or filtering, use execute_ontology and return a compact result. Discover exact contracts with describe_ontology. Use query_ontology for a single read or as a fallback.' : '',
       canSubmitCode ? 'To combine reads and submit one published Action, use execute_ontology_action with a stable requestId. Follow its original task with get_task and respond to any PA request outside the script.' : '',
     ].filter(Boolean).join(' ');
-    const server = new McpServer({ name: business ? 'eigos' : ontologyId, version: '0.2.0' }, { instructions });
+    const server = new McpServer({ name: business ? 'eigos' : ontologyId, version: foundryEngineVersion() }, { instructions });
     const timing = mcpTiming.get(req)?.(req.body, p.clientId);
     const response = async (operation: () => Promise<unknown>) => {
       timing?.start();
@@ -881,14 +890,55 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         return { content: [{ type: 'text' as const, text }] };
       }
       catch (error) {
-        const { status, message, requestId } = publicError(error);
+        const { status, message, code, retryable, requestId, retryAfter, details } = publicError(error);
         timing?.fail(status);
-        return { isError: true,
+        return {
+          isError: true,
           content: [{ type: 'text' as const, text: requestId ? `${message} (request ID: ${requestId})` : message }],
-          structuredContent: { status, error: message, ...(requestId ? { requestId } : {}) },
+          structuredContent: {
+            status,
+            error: message,
+            code,
+            retryable,
+            ...(requestId ? { requestId } : {}),
+            ...(retryAfter !== undefined ? { retryAfter } : {}),
+            ...(details ? { details } : {}),
+          },
         };
       }
     };
+    const originalRegisterTool = server.registerTool.bind(server);
+    server.registerTool = ((name: string, toolConfig: unknown, cb: unknown) => {
+      if (!member && !isToolAllowedInProfile(activeProfile, name)) {
+        return undefined as never;
+      }
+      return originalRegisterTool(name, toolConfig as never, cb as never);
+    }) as McpServer['registerTool'];
+    const originalSetRequestHandler = server.server.setRequestHandler.bind(server.server) as (...args: unknown[]) => unknown;
+    server.server.setRequestHandler = ((...args: unknown[]) => {
+      const first = args[0];
+      const isToolsCall = first === 'tools/call'
+        || (typeof first === 'object' && first !== null && 'shape' in first
+          && (first as { shape?: { method?: { value?: unknown } } }).shape?.method?.value === 'tools/call');
+      const last = args[args.length - 1];
+      if (isToolsCall && typeof last === 'function') {
+        const handler = last as (...hArgs: unknown[]) => unknown;
+        const wrapped = async (request: { params?: { name?: string } }, ctx: unknown) => {
+          const toolName = request?.params?.name;
+          if (typeof toolName === 'string' && !member && !isToolAllowedInProfile(activeProfile, toolName)) {
+            return response(async () => {
+              throw new PermissionDenied(
+                `MCP tool '${toolName}' is not allowed under profile '${activeProfile}'`,
+                { code: 'FORBIDDEN', retryable: false, details: { tool: toolName, profile: activeProfile } },
+              );
+            });
+          }
+          return handler(request, ctx);
+        };
+        return originalSetRequestHandler(...args.slice(0, -1), wrapped);
+      }
+      return originalSetRequestHandler(...args);
+    }) as typeof server.server.setRequestHandler;
     const describe = async ({ ontology, query, names }: z.infer<typeof discoverySchema>) => {
       if (!member && !readScope) {
         const operatorCatalog = (ontology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG);
@@ -922,7 +972,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         authorizeMember: member && members ? authorizeMemberSubmission(req) : undefined,
         publicTask,
       });
-      const streams = req.body?.method === 'tools/call' && req.body?.params?.name === 'stream_ontology_function';
+      const streams = req.body?.method === 'tools/call'
+        && req.body?.params?.name === 'stream_ontology_function'
+        && (member || isToolAllowedInProfile(activeProfile, 'stream_ontology_function'));
       const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !streams });
       await server.connect(transport);
       res.on('close', () => { void server.close(); });
@@ -1048,12 +1100,19 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.use('/a2a', jsonRpcHandler({ requestHandler: new A2A(tasks, card, capabilities.projectTaskResult, metadata), userBuilder: async req => new AgentUser(principal(req), agentTokenHashes.has(req) ? authorizeMemberSubmission(req) : undefined) }));
   app.use((error: unknown, _req: Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) return next(error);
-    const { status, message, requestId, retryAfter } = publicError(error);
-    if (retryAfter) {
-      const seconds = Math.max(1, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000));
-      res.setHeader('Retry-After', String(seconds));
+    const { status, message, code, retryable, requestId, retryAfter, details } = publicError(error);
+    if (retryAfter !== undefined) {
+      res.setHeader('Retry-After', String(retryAfter));
     }
-    res.status(status).json({ error: message, ...(requestId ? { requestId } : {}), ...(retryAfter ? { retryAfter } : {}) });
+    res.status(status).json({
+      status,
+      error: message,
+      code,
+      retryable,
+      ...(requestId ? { requestId } : {}),
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+      ...(details ? { details } : {}),
+    });
   });
   // Non-blocking background pre-warm of the native DataFusion Query Kernel when EIGOS_KERNEL=route is active.
   let kernelWarmUp: Promise<void> | undefined;

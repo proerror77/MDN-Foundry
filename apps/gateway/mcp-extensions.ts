@@ -73,9 +73,16 @@ function rethrowAsMcpError(error: unknown): never {
   if (error instanceof ProtocolError || error instanceof ResourceNotFoundError) {
     throw error;
   }
-  const { status, message, requestId } = publicError(error);
+  const { status, message, code, retryable, requestId, retryAfter, details } = publicError(error);
   const formatted = requestId ? `${message} (request ID: ${requestId})` : message;
-  const data = { status, ...(requestId ? { requestId } : {}) };
+  const data = {
+    status,
+    code,
+    retryable,
+    ...(requestId ? { requestId } : {}),
+    ...(retryAfter !== undefined ? { retryAfter } : {}),
+    ...(details ? { details } : {}),
+  };
   if (error instanceof InvalidInput || error instanceof z.ZodError || status === 400) {
     throw new ProtocolError(ProtocolErrorCode.InvalidParams, formatted, data);
   }

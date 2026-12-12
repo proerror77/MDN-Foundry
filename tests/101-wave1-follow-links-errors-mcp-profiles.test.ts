@@ -1,0 +1,1775 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import test from 'node:test';
+import { Client as McpClient, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { readConfig } from '../packages/core/config.js';
+import {
+  BudgetExceededError,
+  Conflict,
+  InvalidInput,
+  LimitExceededError,
+  NotFound,
+  OptimisticLockConflict,
+  PermissionDenied,
+  RateLimitedError,
+  ServiceUnavailable,
+  TimeoutError,
+  Unauthorized,
+  type Principal,
+} from '../packages/core/identity.js';
+import { foundryEngineVersion } from '../packages/core/version.js';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import type { InstalledRuntime } from '../packages/runtime/installation.js';
+import { Access, businessGrants, setGrants, TaskResult } from '../packages/runtime/access.js';
+import { OntologyAgent, type AgentDriver } from '../packages/runtime/agent.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
+import { Database } from '../packages/runtime/database.js';
+import { MAX_FOLLOW_CURSOR_BYTES } from '../packages/runtime/follow-cursor.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { Organizations, orgScopeOwner } from '../packages/runtime/organizations.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { PARequests } from '../packages/runtime/pa.js';
+import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js';
+import { ontologyServices } from '../packages/runtime/services.js';
+import { Tasks } from '../packages/runtime/tasks.js';
+import { createHostApp } from '../apps/gateway/host.js';
+import { MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
+import { publicError } from '../apps/gateway/public-error.js';
+import { Worker } from '../apps/worker/worker.js';
+import { fixture } from './platform-fixture.js';
+
+const PACKAGE_VERSION = (JSON.parse(readFileSync('package.json', 'utf8')) as { version: string }).version;
+
+function buildWave1Ontology(): OntologyDocument {
+  const doc: OntologyDocument = {
+    id: 'WaveOne',
+    version: '1',
+    objectTypes: [
+      {
+        apiName: 'Hub',
+        displayName: 'Hub',
+        description: 'High-degree hub object for link pagination and machinery tests',
+        scope: 'organization',
+        bitemporal: true,
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+          status: {
+            description: 'Lifecycle state',
+            schema: { type: 'string', enum: ['draft', 'active', 'escalated'] },
+            required: false,
+          },
+          tags: { description: 'Non-scalar tags', schema: { type: 'array', items: { type: 'string' } }, required: false },
+        },
+        interfaces: {},
+      },
+      {
+        apiName: 'HubItem',
+        displayName: 'Hub Item',
+        description: 'Linked target item under a Hub',
+        scope: 'organization',
+        bitemporal: true,
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+          priority: { description: 'Priority', schema: { type: ['integer', 'null'] }, required: false },
+          visibility: { description: 'Visibility level', schema: { type: 'string' }, required: false },
+          allowedGroup: { description: 'Security group', schema: { type: 'string' }, required: false },
+          processed: { description: 'Processed flag', schema: { type: 'boolean' }, required: false },
+          tags: { description: 'Non-scalar tags', schema: { type: 'array', items: { type: 'string' } }, required: false },
+        },
+        interfaces: {},
+      },
+      {
+        apiName: 'PrivateNote',
+        displayName: 'Private Note',
+        description: 'Owner-isolated private note linked to a Hub',
+        scope: 'owner',
+        primaryKey: 'id',
+        titleProperty: 'summary',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          summary: { description: 'Summary', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {},
+      },
+    ],
+    interfaceTypes: [],
+    linkTypes: [
+      {
+        apiName: 'HubItems',
+        description: 'Links a Hub to its HubItems',
+        from: { type: 'Hub', name: 'items', cardinality: 'many' },
+        to: { type: 'HubItem', name: 'hub', cardinality: 'many' },
+      },
+      {
+        apiName: 'HubPrivateNotes',
+        description: 'Links a PrivateNote to a Hub',
+        from: { type: 'PrivateNote', name: 'hubs', cardinality: 'many' },
+        to: { type: 'Hub', name: 'privateNotes', cardinality: 'many' },
+      },
+    ],
+    actionTypes: [
+      {
+        apiName: 'UpdatePrivateNote',
+        description: 'Update a private note after confirmation',
+        parameters: {
+          type: 'object',
+          properties: {
+            note: { type: 'object', properties: { type: { const: 'PrivateNote' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            summary: { type: 'string' },
+          },
+          required: ['note', 'summary'],
+          additionalProperties: false,
+        },
+        objectParameters: { note: 'PrivateNote' },
+        submissionCriteria: [],
+        rules: [{
+          op: 'editObject',
+          object: { parameter: 'note' },
+          expectedRevision: { literal: 1 },
+          properties: { summary: { parameter: 'summary' } },
+        }],
+        result: { type: 'PrivateNote', id: { parameter: 'note', path: ['id'] } },
+      },
+      {
+        apiName: 'CreateHub',
+        description: 'Create a Hub',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            title: { type: 'string' },
+            status: { type: 'string', enum: ['draft', 'active', 'escalated'] },
+          },
+          required: ['id', 'title'],
+          additionalProperties: false,
+        },
+        objectParameters: {},
+        submissionCriteria: [],
+        rules: [
+          {
+            op: 'createObject',
+            object: { type: 'Hub', id: { parameter: 'id' } },
+            properties: {
+              id: { parameter: 'id' },
+              title: { parameter: 'title' },
+              status: { parameter: 'status' },
+            },
+          },
+        ],
+        result: { type: 'Hub', id: { parameter: 'id' } },
+      },
+      {
+        apiName: 'UpdateHubTitle',
+        description: 'Update Hub title with optimistic concurrency revision check',
+        parameters: {
+          type: 'object',
+          properties: {
+            hub: { type: 'object', properties: { type: { const: 'Hub' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            expectedRevision: { type: 'integer', minimum: 1 },
+            title: { type: 'string' },
+          },
+          required: ['hub', 'expectedRevision', 'title'],
+          additionalProperties: false,
+        },
+        objectParameters: { hub: 'Hub' },
+        submissionCriteria: [],
+        rules: [
+          {
+            op: 'editObject',
+            object: { parameter: 'hub' },
+            expectedRevision: { parameter: 'expectedRevision' },
+            properties: { title: { parameter: 'title' } },
+          },
+        ],
+        result: { type: 'Hub', id: { parameter: 'hub', path: ['id'] } },
+      },
+      {
+        apiName: 'TransitionHubStatus',
+        description: 'Transition Hub status',
+        parameters: {
+          type: 'object',
+          properties: {
+            hub: { type: 'object', properties: { type: { const: 'Hub' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            expectedRevision: { type: 'integer', minimum: 1 },
+            status: { type: 'string', enum: ['draft', 'active', 'escalated'] },
+          },
+          required: ['hub', 'expectedRevision', 'status'],
+          additionalProperties: false,
+        },
+        objectParameters: { hub: 'Hub' },
+        submissionCriteria: [],
+        rules: [
+          {
+            op: 'editObject',
+            object: { parameter: 'hub' },
+            expectedRevision: { parameter: 'expectedRevision' },
+            properties: { status: { parameter: 'status' } },
+          },
+        ],
+        result: { type: 'Hub', id: { parameter: 'hub', path: ['id'] } },
+      },
+      {
+        apiName: 'MarkHubItemProcessed',
+        description: 'Mark a HubItem as processed for a Hub transition',
+        parameters: {
+          type: 'object',
+          properties: {
+            source: { type: 'object', properties: { type: { const: 'Hub' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            transition: { type: 'object', properties: { type: { const: 'HubStatusLog' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            target: { type: 'object', properties: { type: { const: 'HubItem' }, id: { type: 'string' } }, required: ['type', 'id'] },
+          },
+          required: ['source', 'transition', 'target'],
+          additionalProperties: false,
+        },
+        objectParameters: { source: 'Hub', transition: 'HubStatusLog', target: 'HubItem' },
+        submissionCriteria: [],
+        function: 'MarkHubItemProcessedFn',
+      },
+      {
+        apiName: 'MarkHubWatched',
+        description: 'No-op marker action for field-watch rule',
+        parameters: {
+          type: 'object',
+          properties: {
+            hub: { type: 'object', properties: { type: { const: 'Hub' }, id: { type: 'string' } }, required: ['type', 'id'] },
+          },
+          required: ['hub'],
+          additionalProperties: false,
+        },
+        objectParameters: { hub: 'Hub' },
+        submissionCriteria: [],
+        function: 'MarkHubWatchedFn',
+      },
+    ],
+    functionTypes: [
+      {
+        apiName: 'MarkHubItemProcessedFn',
+        description: 'Sets processed=true on a target HubItem',
+        version: '1',
+        edits: true,
+        parameters: {
+          type: 'object',
+          properties: {
+            source: { type: 'object', properties: { type: { const: 'Hub' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            transition: { type: 'object', properties: { type: { const: 'HubStatusLog' }, id: { type: 'string' } }, required: ['type', 'id'] },
+            target: { type: 'object', properties: { type: { const: 'HubItem' }, id: { type: 'string' } }, required: ['type', 'id'] },
+          },
+          required: ['source', 'transition', 'target'],
+          additionalProperties: false,
+        },
+        returns: { type: 'object', properties: { type: { type: 'string' }, id: { type: 'string' } }, required: ['type', 'id'] },
+      },
+      {
+        apiName: 'MarkHubWatchedFn',
+        description: 'Touches a watched Hub without mutating status',
+        version: '1',
+        edits: true,
+        parameters: {
+          type: 'object',
+          properties: {
+            hub: { type: 'object', properties: { type: { const: 'Hub' }, id: { type: 'string' } }, required: ['type', 'id'] },
+          },
+          required: ['hub'],
+          additionalProperties: false,
+        },
+        returns: { type: 'object', properties: { type: { type: 'string' }, id: { type: 'string' } }, required: ['type', 'id'] },
+      },
+      {
+        apiName: 'RateLimitedProbe',
+        description: 'Deterministic read function throwing ProviderBudgetExceeded for MCP retryAfter verification',
+        version: '1',
+        parameters: {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', enum: ['rate', 'budget'] },
+          },
+          required: ['mode'],
+          additionalProperties: false,
+        },
+        returns: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+      },
+    ],
+    dataSources: [],
+  };
+  addProcessLogs(doc, [{ type: 'Hub', property: 'status' }]);
+  return doc;
+}
+
+const wave1Ontology = buildWave1Ontology();
+
+function makeWave1Runtime(db: Database): InstalledRuntime {
+  const assembled = assembleRuntime(db, [], new Map(), new Map(), {
+    functions: [
+      {
+        definition: { ...wave1Ontology.functionTypes[0]!, version: '1' },
+        implementationId: 'wave1-mark-item-processed-v1',
+        async handler(input, context) {
+          const target = input.target as { type: string; id: string };
+          const current = await context.objects.read(target);
+          return context.edit!(target, async graph => {
+            await graph.edit(target, current.revision, { processed: true });
+          });
+        },
+      },
+      {
+        definition: { ...wave1Ontology.functionTypes[1]!, version: '1' },
+        implementationId: 'wave1-mark-hub-watched-v1',
+        async handler(input, context) {
+          const hub = input.hub as { type: string; id: string };
+          const current = await context.objects.read(hub);
+          return context.edit!(hub, async graph => {
+            await graph.edit(hub, current.revision, { title: String(current.properties.title) });
+          });
+        },
+      },
+      {
+        definition: { ...wave1Ontology.functionTypes[2]!, version: '1' },
+        implementationId: 'wave1-rate-limit-probe-v1',
+        async handler(input) {
+          const mode = String(input.mode);
+          const until = new Date(Date.now() + 25_000).toISOString();
+          if (mode === 'budget') {
+            throw new ProviderBudgetExceeded('DeepSeekProbe', until, 'budget');
+          }
+          throw new ProviderBudgetExceeded('DeepSeekProbe', until, 'rate');
+        },
+      },
+    ],
+  });
+  return {
+    ...assembled,
+    projectTaskResult: result => result,
+  };
+}
+
+async function callMcpJsonRpc(
+  url: string,
+  token: string,
+  body: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json: Record<string, unknown> | undefined;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    json = undefined;
+  }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+test('Part B: publicError maps all structured error codes, retryable flags, retryAfter seconds, and sanitizes details', () => {
+  const limitErr = publicError(
+    new LimitExceededError('Relationship exceeds limit', {
+      details: { limit: 100, returned: 100, truncated: true, sql: 'SELECT * FROM secret', apiKey: 'sk-leak' },
+    }),
+  );
+  assert.equal(limitErr.status, 409);
+  assert.equal(limitErr.code, 'LIMIT_EXCEEDED');
+  assert.equal(limitErr.retryable, false);
+  assert.deepEqual(limitErr.details, { limit: 100, returned: 100, truncated: true });
+
+  const lockErr = publicError(new OptimisticLockConflict('Object revision changed'));
+  assert.equal(lockErr.status, 409);
+  assert.equal(lockErr.code, 'OPTIMISTIC_LOCK_CONFLICT');
+  assert.equal(lockErr.retryable, true);
+
+  const plainConflict = publicError(new Conflict('Duplicate key'));
+  assert.equal(plainConflict.status, 409);
+  assert.equal(plainConflict.code, 'CONFLICT');
+  assert.equal(plainConflict.retryable, false);
+
+  const budgetErr = publicError(new BudgetExceededError('Daily token budget exhausted', { details: { window: '24h' } }));
+  assert.equal(budgetErr.status, 429);
+  assert.equal(budgetErr.code, 'BUDGET_EXCEEDED');
+  assert.equal(budgetErr.retryable, false);
+  assert.deepEqual(budgetErr.details, { window: '24h' });
+
+  const providerBudgetErr = publicError(
+    new ProviderBudgetExceeded('DeepSeek', new Date(Date.now() + 30_000).toISOString(), 'budget'),
+  );
+  assert.equal(providerBudgetErr.status, 429);
+  assert.equal(providerBudgetErr.code, 'BUDGET_EXCEEDED');
+  assert.equal(providerBudgetErr.retryable, false);
+  assert.equal(typeof providerBudgetErr.retryAfter, 'number');
+  assert.ok(providerBudgetErr.retryAfter! >= 1 && providerBudgetErr.retryAfter! <= 35);
+
+  const rateErr = publicError(new RateLimitedError('Too many requests', { retryAfter: 17 }));
+  assert.equal(rateErr.status, 429);
+  assert.equal(rateErr.code, 'RATE_LIMITED');
+  assert.equal(rateErr.retryable, true);
+  assert.equal(rateErr.retryAfter, 17);
+
+  const providerRateErr = publicError(
+    new ProviderBudgetExceeded('DeepSeek', new Date(Date.now() + 20_000).toISOString(), 'rate'),
+  );
+  assert.equal(providerRateErr.status, 429);
+  assert.equal(providerRateErr.code, 'RATE_LIMITED');
+  assert.equal(providerRateErr.retryable, true);
+  assert.equal(typeof providerRateErr.retryAfter, 'number');
+  assert.ok(providerRateErr.retryAfter! >= 1 && providerRateErr.retryAfter! <= 25);
+
+  assert.deepEqual(
+    { status: publicError(new InvalidInput('bad')).status, code: publicError(new InvalidInput('bad')).code, retryable: publicError(new InvalidInput('bad')).retryable },
+    { status: 400, code: 'INVALID_INPUT', retryable: false },
+  );
+  assert.deepEqual(
+    { status: publicError(new Unauthorized('auth')).status, code: publicError(new Unauthorized('auth')).code, retryable: publicError(new Unauthorized('auth')).retryable },
+    { status: 401, code: 'UNAUTHORIZED', retryable: false },
+  );
+  assert.deepEqual(
+    { status: publicError(new PermissionDenied('no')).status, code: publicError(new PermissionDenied('no')).code, retryable: publicError(new PermissionDenied('no')).retryable },
+    { status: 403, code: 'FORBIDDEN', retryable: false },
+  );
+  assert.deepEqual(
+    { status: publicError(new NotFound('missing')).status, code: publicError(new NotFound('missing')).code, retryable: publicError(new NotFound('missing')).retryable },
+    { status: 404, code: 'NOT_FOUND', retryable: false },
+  );
+  assert.deepEqual(
+    { status: publicError(new ServiceUnavailable('busy')).status, code: publicError(new ServiceUnavailable('busy')).code, retryable: publicError(new ServiceUnavailable('busy')).retryable },
+    { status: 503, code: 'UNAVAILABLE', retryable: true },
+  );
+  assert.deepEqual(
+    { status: publicError(new TimeoutError('slow')).status, code: publicError(new TimeoutError('slow')).code, retryable: publicError(new TimeoutError('slow')).retryable },
+    { status: 504, code: 'TIMEOUT', retryable: true },
+  );
+  const internal = publicError(new Error('unexpected db detail'));
+  assert.equal(internal.status, 500);
+  assert.equal(internal.code, 'INTERNAL_ERROR');
+  assert.equal(internal.retryable, false);
+  assert.equal(internal.details, undefined);
+  assert.ok(internal.requestId);
+});
+
+test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validation, NOSUPERUSER NOBYPASSRLS Owner+Org RLS, follow_as_of, Agent tool, Machinery maxFanOut, structured errors, and /mcp profiles', async t => {
+  const f = await fixture();
+  const rlsRole = `wave1_rls_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  let rlsDb: Database | undefined;
+  let server: ReturnType<ReturnType<typeof createHostApp>['app']['listen']> | undefined;
+
+  try {
+    const metadata = new Metadata(f.db, wave1Ontology.id);
+    const runtime = makeWave1Runtime(f.db);
+    await initializeAutomation(f.db);
+    await setGrants(f.db, 'publisher', [
+      { resource: 'PlatformFixture', permission: 'manage_definition' },
+      { resource: wave1Ontology.id, permission: 'manage_definition' },
+    ]);
+    const wavePublisher = await Access.load(f.db, { owner: 'publisher', scopes: [] });
+    const model = await metadata.publish(wave1Ontology, runtime, wavePublisher);
+
+    const alice = 'wave1-alice-owner';
+    const carol = 'wave1-carol-viewer';
+    const bob = 'wave1-bob-other-org';
+    const alicePrincipal: Principal = {
+      owner: alice,
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    };
+    const carolPrincipal: Principal = {
+      owner: carol,
+      scopes: ['ontology:read', 'tasks:read'],
+    };
+    const bobPrincipal: Principal = {
+      owner: bob,
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    };
+    const restrictedAgentPrincipal: Principal = {
+      owner: alice,
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+      mcpProfile: 'agent-core',
+    };
+    const scopeRestrictedPrincipal: Principal = {
+      owner: alice,
+      scopes: ['ontology:read', 'ontology:write', 'mcp:profile:ingest'],
+    };
+
+    const grants = businessGrants(model);
+    for (const owner of [alice, carol, bob]) {
+      await setGrants(f.db, owner, grants);
+    }
+
+    // Create two organizations: org-alpha (Alice=admin, Carol=viewer) and org-beta (Bob=admin)
+    const orgs = new Organizations(f.db);
+    await orgs.create(await Access.load(f.db, alicePrincipal), {
+      id: 'org-alpha',
+      displayName: 'Org Alpha',
+      members: [{ memberOwner: carol, role: 'viewer' }],
+    });
+    await orgs.create(await Access.load(f.db, bobPrincipal), { id: 'org-beta', displayName: 'Org Beta' });
+
+    // Row policy on HubItem: Carol (viewer) can only see visibility='public' items, while Alice (in group 'alpha-elevated') sees all.
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES($1, 'group', 'alpha-elevated') ON CONFLICT DO NOTHING`,
+      [alice],
+    );
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy)
+       VALUES ('WaveOne', 'HubItem', $1::jsonb)
+       ON CONFLICT (ontology, type) DO UPDATE SET policy = EXCLUDED.policy`,
+      [
+        JSON.stringify({
+          read: {
+            all: [],
+            any: [
+              { op: 'equals', property: 'visibility', value: 'public' },
+              { op: 'member', property: 'allowedGroup' },
+            ],
+          },
+          properties: {},
+        }),
+      ],
+    );
+
+    // Install real Owner & Organization RLS + FORCE ROW LEVEL SECURITY + NOSUPERUSER NOBYPASSRLS role!
+    await installOwnerIsolation(f.db);
+    for (const table of ['objects', 'links', 'actions', 'action_changes', 'edit_history', 'link_history', 'change_commits']) {
+      await f.db.query(`ALTER TABLE ${f.db.schema}.${table} FORCE ROW LEVEL SECURITY`);
+    }
+    await f.db.query(`
+      CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${rlsRole}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+    `);
+    const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    rlsUrl.username = rlsRole;
+    rlsUrl.password = 'synthetic-only';
+    rlsDb = new Database(rlsUrl.href, f.schema, f.db.runtimeId, undefined, true);
+    await assertOwnerIsolation(rlsDb);
+
+    const rlsRuntime = makeWave1Runtime(rlsDb);
+    const rlsMetadata = new Metadata(rlsDb, wave1Ontology.id);
+    const hubRef = { type: 'Hub', id: 'hub-main' };
+    const hubOtherRef = { type: 'Hub', id: 'hub-secondary' };
+    const btHubRef = { type: 'Hub', id: 'hub-bt' };
+
+    // Seed 175 HubItems in org-alpha (125 public, 50 secret, mix of null & numeric priorities), plus 10 Alice private notes, plus 25 Bob org-beta items.
+    let k1Timestamp = '';
+    await rlsDb.withOwner(alice, async () => {
+      const aliceOrgAccess = (await Access.load(rlsDb!, alicePrincipal)).forOrganization('org-alpha');
+      const orgGraph = new Objects(rlsDb!, model, aliceOrgAccess);
+      await orgGraph.create(hubRef, { id: 'hub-main', title: 'Main Hub', status: 'draft' });
+      await orgGraph.create(hubOtherRef, { id: 'hub-secondary', title: 'Secondary Hub', status: 'draft' });
+
+      const itemBatch = [];
+      const linkBatch = [];
+      for (let i = 1; i <= 175; i++) {
+        const id = `item-${String(i).padStart(3, '0')}`;
+        const visibility = i <= 125 ? 'public' : 'secret';
+        const priority = i % 15 === 0 ? null : ((i * 7) % 50);
+        itemBatch.push({
+          ref: { type: 'HubItem', id },
+          properties: {
+            id,
+            title: i === 1 ? `A${'é'.repeat(1200)}` : i === 2 ? `B${'é'.repeat(650)}`
+              : `Title-${String((i * 13) % 100).padStart(2, '0')}-${id}`,
+            priority,
+            visibility,
+            ...(visibility === 'secret' ? { allowedGroup: 'alpha-elevated' } : {}),
+            processed: false,
+          },
+        });
+        linkBatch.push({
+          type: 'HubItems',
+          from: hubRef,
+          to: { type: 'HubItem', id },
+        });
+      }
+      await orgGraph.createBatch(itemBatch);
+      await orgGraph.linkBatch(linkBatch);
+
+      // Alice also creates 10 strictly owner-isolated PrivateNotes linked to hub-main
+      const alicePrivateAccess = await Access.load(rlsDb!, alicePrincipal);
+      const privateGraph = new Objects(rlsDb!, model, alicePrivateAccess);
+      for (let i = 1; i <= 10; i++) {
+        const id = `priv-${String(i).padStart(2, '0')}`;
+        await privateGraph.create({ type: 'PrivateNote', id }, { id, summary: `Private ${i}` });
+        await privateGraph.link({ type: 'HubPrivateNotes', from: { type: 'PrivateNote', id }, to: hubRef });
+      }
+
+      // Record K1 timestamp right after all 175 items are linked!
+      const { rows: [nowRow] } = await rlsDb!.query<{ ts: string }>('SELECT (clock_timestamp() + interval \'5 milliseconds\')::text AS ts');
+      k1Timestamp = new Date(Date.parse(nowRow!.ts) + 10).toISOString();
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      // Unlink 25 items in a secondary historical hub? Keep hub-main at 175 for live tests and also create a dedicated bitemporal hub with 120->100 unlinks!
+      await orgGraph.create(btHubRef, { id: 'hub-bt', title: 'Bitemporal Hub', status: 'draft' });
+      const btLinks = [];
+      for (let i = 1; i <= 120; i++) {
+        const id = `item-${String(i).padStart(3, '0')}`;
+        btLinks.push({ type: 'HubItems', from: btHubRef, to: { type: 'HubItem', id } });
+      }
+      await orgGraph.linkBatch(btLinks);
+      const { rows: [btNow] } = await rlsDb!.query<{ ts: string }>('SELECT clock_timestamp()::text AS ts');
+      k1Timestamp = new Date(Date.parse(btNow!.ts) + 15).toISOString();
+      await new Promise(resolve => setTimeout(resolve, 35));
+      for (let i = 101; i <= 120; i++) {
+        await orgGraph.unlink({
+          type: 'HubItems',
+          from: btHubRef,
+          to: { type: 'HubItem', id: `item-${String(i).padStart(3, '0')}` },
+        });
+      }
+    });
+
+    // Bob seeds 25 items in org-beta (completely isolated org!)
+    await rlsDb.withOwner(bob, async () => {
+      const bobOrgAccess = (await Access.load(rlsDb!, bobPrincipal)).forOrganization('org-beta');
+      const bobGraph = new Objects(rlsDb!, model, bobOrgAccess);
+      await bobGraph.create({ type: 'Hub', id: 'bob-hub' }, { id: 'bob-hub', title: 'Bob Hub', status: 'draft' });
+      const bobItems = Array.from({ length: 25 }, (_, idx) => {
+        const id = `bob-item-${String(idx + 1).padStart(2, '0')}`;
+        return {
+          ref: { type: 'HubItem', id },
+          properties: { id, title: `Bob ${idx + 1}`, priority: idx, visibility: 'public', processed: false },
+        };
+      });
+      await bobGraph.createBatch(bobItems);
+      await bobGraph.linkBatch(bobItems.map(i => ({ type: 'HubItems', from: { type: 'Hub', id: 'bob-hub' }, to: i.ref })));
+    });
+
+    // Boot real Gateway HTTP/MCP server backed by the NOSUPERUSER NOBYPASSRLS database!
+    const tokens = new Map<string, Principal>([
+      ['tok-alice', alicePrincipal],
+      ['tok-carol', carolPrincipal],
+      ['tok-bob', bobPrincipal],
+      ['tok-agent-core', restrictedAgentPrincipal],
+      ['tok-agent-core-no-tasks', { ...restrictedAgentPrincipal, scopes: ['ontology:read'] }],
+      ['tok-scope-ingest', scopeRestrictedPrincipal],
+    ]);
+    const host = createHostApp(
+      readConfig({
+        DATABASE_URL: rlsUrl.href,
+        PUBLIC_URL: 'http://127.0.0.1',
+        EIGOS_AUTH_MODE: 'development',
+        EIGOS_DEV_TOKEN: 'dev-placeholder-token-1234567890abcdef',
+      }),
+      rlsDb,
+      rlsRuntime,
+      wave1Ontology.id,
+      async token => {
+        const found = tokens.get(token);
+        if (!found) throw new Unauthorized('Invalid token');
+        return found;
+      },
+    );
+    server = host.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const postService = async (token: string, operation: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/ontology/services/${operation}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, headers: res.headers, body: (await res.json()) as Record<string, unknown> };
+    };
+
+    const connectMcp = async (token: string, profile = '') => {
+      const client = new McpClient({ name: 'wave1-regression-test', version: '1.0.0' });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp${profile}`), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }));
+      return client;
+    };
+    const callTool = async (client: McpClient, name: string, input: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: input });
+      if (result.isError) {
+        const error = result.structuredContent as Record<string, unknown>;
+        return { status: error.status, body: error };
+      }
+      const [content] = result.content as Array<{ type: string; text: string }>;
+      assert.equal(content?.type, 'text');
+      return { status: 200, body: JSON.parse(content!.text) as Record<string, unknown> };
+    };
+    const http = async (operation: string, input: Record<string, unknown>) => {
+      const result = await postService('tok-alice', operation, input);
+      return { status: result.status, body: result.body };
+    };
+    const mcpService = (client: McpClient) => (operation: string, input: Record<string, unknown>) =>
+      callTool(client, `ontology_${operation}`, input);
+
+    await t.test('HTTP and MCP preserve legacy arrays and support explicit pagination', async () => {
+      const client = await connectMcp('tok-alice');
+      const mcp = mcpService(client);
+      const live = { _organization: 'org-alpha', object: btHubRef, link: 'items' };
+      const historical = { ...live, as: 'Hub', asOf: { knowledgeAt: k1Timestamp } };
+      type RelatedObject = { ref: { id: string } };
+      const ids = (items: RelatedObject[]) => items.map(item => item.ref.id);
+      try {
+        for (const call of [http, mcp]) {
+          const overflow = await call('follow_links', { ...live, object: hubRef });
+          assert.equal(overflow.status, 409);
+          assert.equal(overflow.body.code, 'LIMIT_EXCEEDED');
+          for (const { operation, input, count } of [
+            { operation: 'follow_links', input: live, count: 100 },
+            { operation: 'follow_as_of', input: historical, count: 120 },
+          ]) {
+            const legacy = await call(operation, input);
+            assert.equal(legacy.status, 200);
+            assert.ok(Array.isArray(legacy.body));
+            const expected = Array.from({ length: count }, (_, i) => `item-${String(i + 1).padStart(3, '0')}`);
+            assert.deepEqual([...ids(legacy.body)].sort(), expected);
+
+            const first = await call(operation, { ...input, truncate: true });
+            assert.equal(first.status, 200);
+            assert.equal(first.body.limit, 50);
+            assert.equal(first.body.truncated, true);
+            assert.equal(typeof first.body.cursor, 'string');
+            assert.deepEqual(ids(first.body.items as RelatedObject[]), expected.slice(0, 50));
+
+            // The continuation field alone also opts in, with the existing default page size.
+            const next = await call(operation, { ...input, cursor: first.body.cursor });
+            assert.equal(next.status, 200);
+            assert.deepEqual(ids(next.body.items as RelatedObject[]), expected.slice(50, 100));
+            assert.equal(next.body.truncated, count > 100);
+
+            const orderBy = [{ property: 'title', direction: 'asc' }];
+            const oversized = await call(operation, { ...input, orderBy, limit: 1 });
+            assert.equal(oversized.status, 400);
+            assert.equal(oversized.body.code, 'INVALID_INPUT');
+            assert.equal(oversized.body.cursor, undefined);
+            assert.equal(oversized.body.items, undefined);
+
+            const bounded = await call(operation, { ...input, orderBy, limit: 2 });
+            assert.equal(bounded.status, 200);
+            assert.deepEqual(ids(bounded.body.items as RelatedObject[]), expected.slice(0, 2));
+            assert.equal(typeof bounded.body.cursor, 'string');
+            assert.ok(Buffer.byteLength(String(bounded.body.cursor)) <= MAX_FOLLOW_CURSOR_BYTES);
+            const resumed = await call(operation, { ...input, orderBy, limit: 2, cursor: bounded.body.cursor });
+            assert.equal(resumed.status, 200);
+            assert.equal((resumed.body.items as RelatedObject[]).length, 2);
+            assert.ok(ids(resumed.body.items as RelatedObject[]).every(id => !expected.slice(0, 2).includes(id)));
+          }
+        }
+      } finally {
+        await client.close();
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // 1. ontology_follow_links: 175 links default pagination, full walk, orderBy, cursor rejection, complete:true 409 LIMIT_EXCEEDED
+    // ------------------------------------------------------------------
+    await t.test('ontology_follow_links paginates 175 links cleanly with 0 duplicates/drops, orderBy, cursor validation, and complete:true LIMIT_EXCEEDED', async () => {
+      // Default limit=50, truncate=true -> 200 OK (no 409 cliff!)
+      const first = await postService('tok-alice', 'follow_links', {
+        _organization: 'org-alpha',
+        object: hubRef,
+        link: 'items',
+        truncate: true,
+      });
+      assert.equal(first.status, 200);
+      const firstItems = first.body.items as Array<{ ref: { id: string } }>;
+      assert.equal(firstItems.length, 50);
+      assert.equal(first.body.limit, 50);
+      assert.equal(first.body.truncated, true);
+      assert.equal(typeof first.body.cursor, 'string');
+
+      // Full cursor walk visits all 175 items with 0 duplicates and 0 skipped rows
+      const seenIds: string[] = [];
+      let cursor: string | undefined;
+      let pageCount = 0;
+      for (;;) {
+        const page = await postService('tok-alice', 'follow_links', {
+          _organization: 'org-alpha',
+          object: hubRef,
+          link: 'items',
+          truncate: true,
+          ...(cursor ? { cursor } : {}),
+        });
+        assert.equal(page.status, 200);
+        const items = page.body.items as Array<{ ref: { id: string } }>;
+        seenIds.push(...items.map(i => i.ref.id));
+        pageCount++;
+        if (page.body.cursor) {
+          assert.equal(page.body.truncated, true);
+          cursor = String(page.body.cursor);
+        } else {
+          assert.equal(page.body.truncated, false);
+          break;
+        }
+      }
+      assert.equal(pageCount, 4, '175 items at limit 50 takes 4 pages (50+50+50+25)');
+      assert.equal(seenIds.length, 175);
+      assert.equal(new Set(seenIds).size, 175, 'Zero duplicates across paginated walk');
+      assert.deepEqual(
+        seenIds,
+        Array.from({ length: 175 }, (_, i) => `item-${String(i + 1).padStart(3, '0')}`),
+      );
+
+      // Multi-column orderBy with NULLS LAST + deterministic id ASC tie-breaker across all 175 items
+      const orderedIds: string[] = [];
+      const orderedPriorities: Array<number | null> = [];
+      let ordCursor: string | undefined;
+      for (;;) {
+        const page = await postService('tok-alice', 'follow_links', {
+          _organization: 'org-alpha',
+          object: hubRef,
+          link: 'items',
+          limit: 37,
+          orderBy: [
+            { property: 'priority', direction: 'desc' },
+            { property: 'title', direction: 'asc' },
+          ],
+          ...(ordCursor ? { cursor: ordCursor } : {}),
+        });
+        assert.equal(page.status, 200);
+        const items = page.body.items as Array<{ ref: { id: string }; properties: { priority: number | null; title: string } }>;
+        for (const item of items) {
+          orderedIds.push(item.ref.id);
+          orderedPriorities.push(item.properties.priority ?? null);
+        }
+        if (page.body.cursor) {
+          ordCursor = String(page.body.cursor);
+        } else {
+          assert.equal(page.body.truncated, false);
+          break;
+        }
+      }
+      assert.equal(orderedIds.length, 175);
+      assert.equal(new Set(orderedIds).size, 175, 'Zero duplicates under multi-column orderBy keyset walk');
+      // Verify priority descending with NULLS LAST
+      let seenNull = false;
+      let prevPrio = Number.POSITIVE_INFINITY;
+      for (const p of orderedPriorities) {
+        if (p === null) {
+          seenNull = true;
+        } else {
+          assert.equal(seenNull, false, 'Non-null priority must never appear after null (NULLS LAST)');
+          assert.ok(p <= prevPrio, `Expected descending priority, got ${p} after ${prevPrio}`);
+          prevPrio = p;
+        }
+      }
+      assert.equal(seenNull, true, 'Test dataset must include null priorities to verify NULLS LAST');
+
+      // Descending id orderBy
+      const descIdPage = await postService('tok-alice', 'follow_links', {
+        _organization: 'org-alpha',
+        object: hubRef,
+        link: 'items',
+        limit: 5,
+        orderBy: [{ property: 'id', direction: 'desc' }],
+      });
+      assert.equal(descIdPage.status, 200);
+      assert.deepEqual(
+        (descIdPage.body.items as Array<{ ref: { id: string } }>).map(i => i.ref.id),
+        ['item-175', 'item-174', 'item-173', 'item-172', 'item-171'],
+      );
+
+      // Malformed or mismatched query cursors are rejected with 400 INVALID_INPUT.
+      const firstCursor = String(first.body.cursor);
+      for (const badReq of [
+        { _organization: 'org-alpha', object: hubRef, link: 'items', cursor: 'not-valid-base64!!!' },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', cursor: Buffer.from('{"v":1}').toString('base64url') },
+        { _organization: 'org-alpha', object: hubOtherRef, link: 'items', cursor: firstCursor },
+        { _organization: 'org-alpha', object: hubRef, link: 'privateNotes', cursor: firstCursor },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', orderBy: [{ property: 'id', direction: 'desc' }], cursor: firstCursor },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', orderBy: [{ property: 'nonexistentProp', direction: 'asc' }] },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', orderBy: [{ property: 'tags', direction: 'asc' }] },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', complete: true, truncate: true },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', complete: true, cursor: firstCursor },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', extraForbiddenField: true },
+      ]) {
+        const res = await postService('tok-alice', 'follow_links', badReq);
+        assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(badReq)}, got ${res.status}: ${JSON.stringify(res.body)}`);
+        assert.equal(res.body.code, 'INVALID_INPUT');
+        assert.equal(res.body.retryable, false);
+      }
+
+      // complete: true (default limit 100) and truncate: false fail closed with 409 LIMIT_EXCEEDED, retryable: false
+      for (const completeReq of [
+        { _organization: 'org-alpha', object: hubRef, link: 'items', complete: true },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', truncate: false },
+        { _organization: 'org-alpha', object: hubRef, link: 'items', complete: true, limit: 150 },
+      ]) {
+        const res = await postService('tok-alice', 'follow_links', completeReq);
+        assert.equal(res.status, 409);
+        assert.equal(res.body.code, 'LIMIT_EXCEEDED');
+        assert.equal(res.body.retryable, false);
+        const details = res.body.details as Record<string, unknown>;
+        assert.equal(details.truncated, true);
+        assert.equal(typeof details.limit, 'number');
+      }
+
+      // complete: true with sufficient limit (200 >= 175) succeeds with all 175 items and totalHint
+      const completeOk = await postService('tok-alice', 'follow_links', {
+        _organization: 'org-alpha',
+        object: hubRef,
+        link: 'items',
+        complete: true,
+        limit: 200,
+      });
+      assert.equal(completeOk.status, 200);
+      assert.equal((completeOk.body.items as unknown[]).length, 175);
+      assert.equal(completeOk.body.truncated, false);
+      assert.equal(completeOk.body.totalHint, 175);
+
+      // Scenario cursor binding: cursor issued inside a Scenario cannot be replayed on live (and vice versa)
+      const scnCreateRes = await fetch(`${baseUrl}/ontology/scenarios`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok-alice', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: `scn-cursor-${randomUUID()}`, name: 'Cursor Binding Check' }),
+      });
+      assert.equal(scnCreateRes.status, 200);
+      const scn = (await scnCreateRes.json()) as { id: string };
+      const scnPage = await postService('tok-alice', 'follow_links', {
+        object: hubRef,
+        link: 'items',
+        scenarioId: scn.id,
+        limit: 25,
+      });
+      assert.equal(scnPage.status, 200);
+      assert.equal((scnPage.body.items as unknown[]).length, 25);
+      assert.equal(scnPage.body.truncated, true);
+      const scnCursor = String(scnPage.body.cursor);
+      const replayOnLive = await postService('tok-alice', 'follow_links', {
+        object: hubRef,
+        link: 'items',
+        limit: 25,
+        cursor: scnCursor,
+      });
+      assert.equal(replayOnLive.status, 400);
+      assert.equal(replayOnLive.body.code, 'INVALID_INPUT');
+    });
+
+    // ------------------------------------------------------------------
+    // 2. Real NOSUPERUSER NOBYPASSRLS Owner + Organization RLS isolation across paginated pages
+    // ------------------------------------------------------------------
+    await t.test('follow_links enforces NOSUPERUSER NOBYPASSRLS Owner, Organization, and Row-Policy isolation across paginated pages', async () => {
+      // Carol (viewer in org-alpha) sees ONLY 125 public HubItems (50 secret items hidden BEFORE limit/truncated!),
+      // sees 0 of Alice's private notes, sees 0 of Bob's org-beta items, and cannot replay Alice's cursor!
+      const carolSeen: string[] = [];
+      let cursor: string | undefined;
+      for (;;) {
+        const page = await postService('tok-carol', 'follow_links', {
+          _organization: 'org-alpha',
+          object: hubRef,
+          link: 'items',
+          limit: 40,
+          ...(cursor ? { cursor } : {}),
+        });
+        assert.equal(page.status, 200);
+        const items = page.body.items as Array<{ ref: { id: string }; properties: { visibility: string } }>;
+        for (const item of items) {
+          assert.equal(item.properties.visibility, 'public', 'Row-policy hidden items must never leak to Carol');
+          carolSeen.push(item.ref.id);
+        }
+        if (page.body.cursor) {
+          assert.equal(page.body.truncated, true);
+          cursor = String(page.body.cursor);
+        } else {
+          assert.equal(page.body.truncated, false);
+          break;
+        }
+      }
+      assert.equal(carolSeen.length, 125, 'Carol sees exactly 125 public items (50 secret hidden pre-pagination)');
+      assert.equal(new Set(carolSeen).size, 125);
+
+      // Carol sees 0 of Alice's private notes under FORCE RLS
+      const carolPriv = await postService('tok-carol', 'follow_links', {
+        _organization: 'org-alpha',
+        object: hubRef,
+        link: 'privateNotes',
+        truncate: true,
+      });
+      assert.equal(carolPriv.status, 200);
+      assert.deepEqual(carolPriv.body.items, []);
+      assert.equal(carolPriv.body.truncated, false);
+
+      // Replaying Alice's cursor as Carol fails closed with 400 INVALID_INPUT (owner binding mismatch!)
+      const aliceFirst = await postService('tok-alice', 'follow_links', {
+        _organization: 'org-alpha',
+        object: hubRef,
+        link: 'items',
+        limit: 40,
+      });
+      const crossOwnerReplay = await postService('tok-carol', 'follow_links', {
+        _organization: 'org-alpha',
+        object: hubRef,
+        link: 'items',
+        limit: 40,
+        cursor: String(aliceFirst.body.cursor),
+      });
+      assert.equal(crossOwnerReplay.status, 400);
+      assert.equal(crossOwnerReplay.body.code, 'INVALID_INPUT');
+
+      // Bob (org-beta) cannot read org-alpha hub-main at all under FORCE RLS!
+      const bobCrossOrg = await postService('tok-bob', 'follow_links', {
+        _organization: 'org-beta',
+        object: hubRef,
+        link: 'items',
+      });
+      assert.equal(bobCrossOrg.status, 404);
+      assert.equal(bobCrossOrg.body.code, 'NOT_FOUND');
+    });
+
+    // ------------------------------------------------------------------
+    // 3. ontology_follow_as_of: batched pagination, orderBy, cursor validation, complete: true LIMIT_EXCEEDED
+    // ------------------------------------------------------------------
+    await t.test('ontology_follow_as_of supports batched pagination, orderBy, cursor validation, RLS/policy filtering, and complete:true LIMIT_EXCEEDED', async () => {
+      // Live hub-bt currently has 100 items, but at k1Timestamp it had 120 items!
+      const liveCheck = await postService('tok-alice', 'follow_links', {
+        _organization: 'org-alpha',
+        object: btHubRef,
+        link: 'items',
+        complete: true,
+        limit: 150,
+      });
+      assert.equal(liveCheck.status, 200);
+      assert.equal((liveCheck.body.items as unknown[]).length, 100);
+
+      // Walk follow_as_of at k1Timestamp with default limit=50 -> 50 + 50 + 20 = 120 items!
+      const btSeen: string[] = [];
+      let cursor: string | undefined;
+      for (;;) {
+        const page = await postService('tok-alice', 'follow_as_of', {
+          _organization: 'org-alpha',
+          object: btHubRef,
+          link: 'items',
+          asOf: { knowledgeAt: k1Timestamp },
+          truncate: true,
+          ...(cursor ? { cursor } : {}),
+        });
+        assert.equal(page.status, 200);
+        const items = page.body.items as Array<{ ref: { id: string } }>;
+        btSeen.push(...items.map(i => i.ref.id));
+        if (page.body.cursor) {
+          assert.equal(page.body.truncated, true);
+          cursor = String(page.body.cursor);
+        } else {
+          assert.equal(page.body.truncated, false);
+          break;
+        }
+      }
+      assert.equal(btSeen.length, 120);
+      assert.equal(new Set(btSeen).size, 120);
+
+      // complete: true (default limit 100) on 120 historical links throws 409 LIMIT_EXCEEDED!
+      const btOverflow = await postService('tok-alice', 'follow_as_of', {
+        _organization: 'org-alpha',
+        object: btHubRef,
+        link: 'items',
+        asOf: { knowledgeAt: k1Timestamp },
+        complete: true,
+      });
+      assert.equal(btOverflow.status, 409);
+      assert.equal(btOverflow.body.code, 'LIMIT_EXCEEDED');
+      assert.equal(btOverflow.body.retryable, false);
+
+      // Ordered follow_as_of with cursor walk
+      const btOrdSeen: string[] = [];
+      let ordCursor: string | undefined;
+      for (;;) {
+        const page = await postService('tok-alice', 'follow_as_of', {
+          _organization: 'org-alpha',
+          object: btHubRef,
+          link: 'items',
+          asOf: { knowledgeAt: k1Timestamp },
+          limit: 45,
+          orderBy: [{ property: 'priority', direction: 'desc' }],
+          ...(ordCursor ? { cursor: ordCursor } : {}),
+        });
+        assert.equal(page.status, 200);
+        btOrdSeen.push(...(page.body.items as Array<{ ref: { id: string } }>).map(i => i.ref.id));
+        if (page.body.cursor) ordCursor = String(page.body.cursor);
+        else break;
+      }
+      assert.equal(btOrdSeen.length, 120);
+      assert.equal(new Set(btOrdSeen).size, 120);
+
+      // Cross-asOf cursor replay rejected 400 INVALID_INPUT
+      const btPage1 = await postService('tok-alice', 'follow_as_of', {
+        _organization: 'org-alpha',
+        object: btHubRef,
+        link: 'items',
+        asOf: { knowledgeAt: k1Timestamp },
+        limit: 20,
+      });
+      assert.equal(btPage1.status, 200);
+      const crossAsOf = await postService('tok-alice', 'follow_as_of', {
+        _organization: 'org-alpha',
+        object: btHubRef,
+        link: 'items',
+        asOf: { knowledgeAt: new Date(Date.now() + 60_000).toISOString() },
+        limit: 20,
+        cursor: String(btPage1.body.cursor),
+      });
+      assert.equal(crossAsOf.status, 400);
+      assert.equal(crossAsOf.body.code, 'INVALID_INPUT');
+    });
+
+    // ------------------------------------------------------------------
+    // 4. Built-in Agent follow_links tool: paginated 200 OK on >50 links (175 links!)
+    // ------------------------------------------------------------------
+    await t.test('Built-in Agent follow_links tool returns paginated pages cleanly on 175 links without throwing 409', async () => {
+      // Seed 120 private-owner HubItems? Hub is org-scoped, so use Alice's org-alpha Hub (Alice's Access.load includes org-alpha in readableScopes!).
+      const tasks = new Tasks(rlsDb!, rlsMetadata);
+      const collectedViaAgent: string[] = [];
+      let observedFirstTruncated = false;
+
+      const driver: AgentDriver = {
+        model: 'synthetic-wave1-driver',
+        async run(_prompt, tools) {
+          const followTool = tools.get('follow_links');
+          assert.ok(followTool, 'Agent must register follow_links tool');
+          // First call with default limit (50) on 175-link hub — previously crashed with 409!
+          let cursor: string | undefined;
+          let calls = 0;
+          for (;;) {
+            const res = (await followTool.invoke({
+              links: [{ object: hubRef, link: 'items', ...(cursor ? { cursor, limit: 80 } : {}) }],
+            })) as Array<{ items: Array<{ ref: { id: string } }>; cursor?: string; truncated: boolean; limit: number }>;
+            assert.equal(res.length, 1);
+            const page = res[0]!;
+            if (calls === 0) {
+              assert.equal(page.items.length, 50);
+              assert.equal(page.limit, 50);
+              assert.equal(page.truncated, true);
+              observedFirstTruncated = true;
+            }
+            collectedViaAgent.push(...page.items.map(i => i.ref.id));
+            calls++;
+            if (page.cursor) cursor = page.cursor;
+            else {
+              assert.equal(page.truncated, false);
+              break;
+            }
+          }
+          // Complete the task with the collected count
+          const completeTool = tools.get('request_clarification')!;
+          await completeTool.invoke({ message: `Collected ${collectedViaAgent.length} linked items cleanly` });
+        },
+      };
+
+      const agent = new OntologyAgent(rlsDb!, rlsMetadata, tasks, rlsRuntime, driver);
+      const task = await rlsDb!.withOwner(alice, () =>
+        tasks.submit(alicePrincipal, { requestId: `agent-follow-${randomUUID()}`, message: 'Inspect all hub items' }),
+      );
+      const claimed = await tasks.claim('interactive');
+      assert.ok(claimed && claimed.id === task.id);
+      await assert.rejects(
+        () => rlsDb!.withOwner(alice, () => agent.run(claimed, AbortSignal.timeout(30_000))),
+        /Collected 175 linked items cleanly/,
+      );
+      assert.equal(observedFirstTruncated, true);
+      assert.equal(collectedViaAgent.length, 175);
+      assert.equal(new Set(collectedViaAgent).size, 175);
+    });
+
+    // ------------------------------------------------------------------
+    // 5. Machinery relatedProcessObjects on >100 links obeys maxFanOut cleanly without 409 or disabling object_rules
+    // ------------------------------------------------------------------
+    await t.test('Machinery relatedProcessObjects processes up to maxFanOut deterministically on 175 links without throwing 409 or disabling the rule', async () => {
+      const automation = new Automation(f.db, metadata, runtime.actions);
+      const aliceOrgAccess = (await Access.load(f.db, alicePrincipal)).forOrganization('org-alpha');
+
+      // Save process rule #1 with default maxFanOut (100)
+      const ruleDefault = await automation.rule(aliceOrgAccess, model, {
+        name: 'Default FanOut Process Rule',
+        enabled: true,
+        process: { type: 'HubStatusLog', to: 'active' },
+        effect: {
+          action: 'MarkHubItemProcessed',
+          input: {},
+          related: {
+            path: ['items'],
+            sourceParameter: 'source',
+            transitionParameter: 'transition',
+            targetParameter: 'target',
+          },
+        },
+      });
+
+      // Save process rule #2 with explicit maxFanOut: 120
+      const ruleCustom = await automation.rule(aliceOrgAccess, model, {
+        name: 'Custom FanOut 120 Process Rule',
+        enabled: true,
+        process: { type: 'HubStatusLog', to: 'active' },
+        effect: {
+          action: 'MarkHubItemProcessed',
+          input: {},
+          related: {
+            path: ['items'],
+            sourceParameter: 'source',
+            transitionParameter: 'transition',
+            targetParameter: 'target',
+            maxFanOut: 120,
+          },
+        },
+      });
+
+      // Save an onModified field-watch rule traversing the 175-link `items` path with maxFanOut: 30
+      const watchWorkflow = await automation.workflow(aliceOrgAccess, model, {
+        name: 'Hub Watch Workflow',
+        description: 'No-op watch handler',
+        steps: [{ name: 'Touch', action: 'MarkHubWatched', input: { hub: { object: true } } }],
+      });
+      const ruleWatch = await automation.rule(aliceOrgAccess, model, {
+        name: 'Field Watch Over 175 Links',
+        workflow: watchWorkflow.id,
+        enabled: true,
+        query: { type: 'Hub', where: { id: 'hub-main' } },
+        onModified: {
+          watch: [{ path: ['items'], properties: ['title'], maxFanOut: 30 }],
+          includeAdded: false,
+        },
+      });
+
+      // Transition hub-main from draft -> active (triggers both process rules on a 175-link hub!)
+      const currentHub = await new Objects(f.db, model, aliceOrgAccess).read(hubRef);
+      await runtime.actions.apply(
+        aliceOrgAccess,
+        model,
+        'TransitionHubStatus',
+        { hub: hubRef, expectedRevision: currentHub.revision, status: 'active' },
+        `transition-hub-${randomUUID()}`,
+      );
+
+      // Capture structured truncation warning telemetry
+      const warnings: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      };
+      try {
+        // Scan both process rules and object rules multiple times until idle
+        for (let i = 0; i < 6; i++) {
+          const didProc = await automation.scanProcessRules(true);
+          const didObj = await automation.scanObjectRules(true);
+          if (!didProc && !didObj) break;
+        }
+      } finally {
+        console.warn = origWarn;
+      }
+
+      // Verify ALL THREE rules remained enabled with 0 consecutive_failures and null error!
+      const { rows: ruleStates } = await f.db.query<{ id: string; enabled: boolean; consecutive_failures: number; error: string | null }>(
+        `SELECT id, enabled, consecutive_failures, error FROM ${f.db.schema}.object_rules WHERE id = ANY($1::uuid[])`,
+        [[ruleDefault.id, ruleCustom.id, ruleWatch.id]],
+      );
+      assert.equal(ruleStates.length, 3);
+      for (const rs of ruleStates) {
+        assert.equal(rs.enabled, true, `Rule ${rs.id} must remain enabled (error=${rs.error})`);
+        assert.equal(rs.consecutive_failures, 0);
+        assert.equal(rs.error, null);
+      }
+
+      // Verify truncation telemetry warnings were emitted cleanly
+      assert.ok(
+        warnings.some(w => w.includes('automation_related_fanout_truncated') && w.includes('"maxFanOut":100')),
+        `Expected truncation warning for default maxFanOut=100, got: ${warnings.join(' | ')}`,
+      );
+      assert.ok(
+        warnings.some(w => w.includes('automation_related_fanout_truncated') && w.includes('"maxFanOut":120')),
+        `Expected truncation warning for custom maxFanOut=120, got: ${warnings.join(' | ')}`,
+      );
+      assert.ok(
+        warnings.some(w => w.includes('automation_related_fanout_truncated') && w.includes('"scope":"field_watch"') && w.includes('"maxFanOut":30')),
+        `Expected truncation warning for field_watch maxFanOut=30, got: ${warnings.join(' | ')}`,
+      );
+
+      // Verify exact deterministic fan-out counts queued in workflow_runs: 100 for ruleDefault, 120 for ruleCustom!
+      const { rows: runCounts } = await f.db.query<{ rule_id: string; count: string }>(
+        `SELECT process_trigger->>'ruleId' AS rule_id, count(*)::text AS count
+         FROM ${f.db.schema}.workflow_runs
+         WHERE process_trigger->>'ruleId' = ANY($1::text[])
+         GROUP BY 1`,
+        [[ruleDefault.id, ruleCustom.id]],
+      );
+      const countByRule = new Map(runCounts.map(r => [r.rule_id, Number(r.count)]));
+      assert.equal(countByRule.get(ruleDefault.id), 100, 'Default process rule queues exactly 100 bounded targets');
+      assert.equal(countByRule.get(ruleCustom.id), 120, 'Custom maxFanOut=120 process rule queues exactly 120 bounded targets');
+
+      // Execute one run targeting item-115 (index > 100!) from ruleCustom to verify verifyProcessTrigger honors trigger.maxFanOut=120!
+      await f.db.query(
+        `UPDATE ${f.db.schema}.workflow_runs SET state='canceled'
+         WHERE process_trigger->>'ruleId'=$1 AND object_ref->>'id' <> 'item-115'`,
+        [ruleCustom.id],
+      );
+      await f.db.query(
+        `UPDATE ${f.db.schema}.workflow_runs SET state='canceled'
+         WHERE process_trigger->>'ruleId'=$1`,
+        [ruleDefault.id],
+      );
+      assert.equal(await automation.runOne(), true);
+      const { rows: [run115] } = await f.db.query<{ state: string; error: string | null }>(
+        `SELECT state, error FROM ${f.db.schema}.workflow_runs WHERE process_trigger->>'ruleId'=$1 AND object_ref->>'id'='item-115'`,
+        [ruleCustom.id],
+      );
+      assert.equal(run115?.state, 'completed', `Run for item-115 must complete cleanly (error=${run115?.error})`);
+      const item115 = await new Objects(f.db, model, aliceOrgAccess).read({ type: 'HubItem', id: 'item-115' });
+      assert.equal(item115.properties.processed, true);
+    });
+
+    // ------------------------------------------------------------------
+    // 6. Structured Error Protocol via Live Gateway HTTP + MCP (OPTIMISTIC_LOCK_CONFLICT vs LIMIT_EXCEEDED vs RATE_LIMITED with retryAfter vs BUDGET_EXCEEDED)
+    // ------------------------------------------------------------------
+    await t.test('Gateway HTTP and MCP structuredContent propagate code, retryable, details, and retryAfter (fixing host.ts:880)', async () => {
+      // 6a. Stale-revision optimistic lock conflict via HTTP /ontology/actions and MCP apply_ontology_action
+      const httpLockRes = await fetch(`${baseUrl}/ontology/actions`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok-alice', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organization: 'org-alpha',
+          action: 'UpdateHubTitle',
+          requestId: `lock-http-${randomUUID()}`,
+          input: { hub: hubRef, expectedRevision: 9999, title: 'Stale Write' },
+        }),
+      });
+      const httpLockBody = (await httpLockRes.json()) as Record<string, unknown>;
+      assert.equal(httpLockRes.status, 409);
+      assert.equal(httpLockBody.code, 'OPTIMISTIC_LOCK_CONFLICT');
+      assert.equal(httpLockBody.retryable, true);
+
+      const mcpLockRes = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-alice', {
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: {
+          name: 'apply_ontology_action',
+          arguments: {
+            organization: 'org-alpha',
+            action: 'UpdateHubTitle',
+            requestId: `lock-mcp-${randomUUID()}`,
+            input: { hub: hubRef, expectedRevision: 9999, title: 'Stale MCP Write' },
+          },
+        },
+      });
+      assert.equal(mcpLockRes.status, 200);
+      const mcpLockResult = (mcpLockRes.json as { result: { isError: boolean; structuredContent: Record<string, unknown> } }).result;
+      assert.equal(mcpLockResult.isError, true);
+      assert.equal(mcpLockResult.structuredContent.status, 409);
+      assert.equal(mcpLockResult.structuredContent.code, 'OPTIMISTIC_LOCK_CONFLICT');
+      assert.equal(mcpLockResult.structuredContent.retryable, true);
+
+      // 6b. LIMIT_EXCEEDED via MCP ontology_follow_links with complete: true
+      const mcpLimitRes = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-alice', {
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/call',
+        params: {
+          name: 'ontology_follow_links',
+          arguments: {
+            _organization: 'org-alpha',
+            object: hubRef,
+            link: 'items',
+            complete: true,
+          },
+        },
+      });
+      assert.equal(mcpLimitRes.status, 200);
+      const mcpLimitResult = (mcpLimitRes.json as { result: { isError: boolean; structuredContent: Record<string, unknown> } }).result;
+      assert.equal(mcpLimitResult.isError, true);
+      assert.equal(mcpLimitResult.structuredContent.status, 409);
+      assert.equal(mcpLimitResult.structuredContent.code, 'LIMIT_EXCEEDED');
+      assert.equal(mcpLimitResult.structuredContent.retryable, false);
+      assert.deepEqual(mcpLimitResult.structuredContent.details, { limit: 100, returned: 100, truncated: true });
+
+      // 6c. 429 RATE_LIMITED with retryAfter preserved in HTTP Retry-After header, HTTP JSON body, AND MCP structuredContent!
+      const httpRateRes = await fetch(`${baseUrl}/ontology/functions`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok-alice', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ function: 'RateLimitedProbe', input: { mode: 'rate' } }),
+      });
+      const httpRateBody = (await httpRateRes.json()) as Record<string, unknown>;
+      assert.equal(httpRateRes.status, 429);
+      assert.equal(httpRateBody.code, 'RATE_LIMITED');
+      assert.equal(httpRateBody.retryable, true);
+      assert.equal(typeof httpRateBody.retryAfter, 'number');
+      assert.ok((httpRateBody.retryAfter as number) >= 1 && (httpRateBody.retryAfter as number) <= 30);
+      assert.equal(httpRateRes.headers.get('retry-after'), String(httpRateBody.retryAfter));
+
+      const mcpRateRes = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-alice', {
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'tools/call',
+        params: {
+          name: 'evaluate_ontology',
+          arguments: { function: 'RateLimitedProbe', input: { mode: 'rate' } },
+        },
+      });
+      assert.equal(mcpRateRes.status, 200);
+      const mcpRateResult = (mcpRateRes.json as { result: { isError: boolean; structuredContent: Record<string, unknown> } }).result;
+      assert.equal(mcpRateResult.isError, true);
+      assert.equal(mcpRateResult.structuredContent.status, 429);
+      assert.equal(mcpRateResult.structuredContent.code, 'RATE_LIMITED');
+      assert.equal(mcpRateResult.structuredContent.retryable, true);
+      assert.equal(typeof mcpRateResult.structuredContent.retryAfter, 'number');
+      assert.ok((mcpRateResult.structuredContent.retryAfter as number) >= 1 && (mcpRateResult.structuredContent.retryAfter as number) <= 30);
+
+      // 6d. 429 BUDGET_EXCEEDED (non-retryable) in MCP structuredContent
+      const mcpBudgetRes = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-alice', {
+        jsonrpc: '2.0',
+        id: 104,
+        method: 'tools/call',
+        params: {
+          name: 'evaluate_ontology',
+          arguments: { function: 'RateLimitedProbe', input: { mode: 'budget' } },
+        },
+      });
+      assert.equal(mcpBudgetRes.status, 200);
+      const mcpBudgetResult = (mcpBudgetRes.json as { result: { isError: boolean; structuredContent: Record<string, unknown> } }).result;
+      assert.equal(mcpBudgetResult.isError, true);
+      assert.equal(mcpBudgetResult.structuredContent.status, 429);
+      assert.equal(mcpBudgetResult.structuredContent.code, 'BUDGET_EXCEEDED');
+      assert.equal(mcpBudgetResult.structuredContent.retryable, false);
+    });
+
+    await t.test('agent-core can submit, follow and answer its original Action task, with task scopes and ownership enforced', async () => {
+      const client = await connectMcp('tok-agent-core', '/agent-core');
+      const otherOwner = await connectMcp('tok-bob', '/agent-core');
+      const missingScopes = await connectMcp('tok-agent-core-no-tasks', '/agent-core');
+      try {
+        const listed = new Set((await client.listTools()).tools.map(tool => tool.name));
+        assert.ok(listed.has('get_task') && listed.has('respond_to_task'));
+        assert.ok(!listed.has('submit_task') && !listed.has('list_pa_requests'));
+
+        const note = { type: 'PrivateNote', id: 'priv-01' };
+        const action = { action: 'UpdatePrivateNote', input: { note, summary: 'Approved agent-core summary' } };
+        const queued = await callTool(client, 'execute_ontology_action', {
+          requestId: 'agent-core-task-lifecycle',
+          code: `async ({ applyAction }) => { await applyAction(${JSON.stringify(action)}); return null; }`,
+        });
+        assert.equal(queued.status, 200, JSON.stringify(queued.body));
+        const taskId = (queued.body.task as { id: string }).id;
+        const submitted = await callTool(client, 'get_task', { taskId });
+        assert.equal(submitted.status, 200);
+        assert.equal(submitted.body.id, taskId);
+        assert.equal(submitted.body.state, 'submitted');
+
+        const pa = new PARequests(host.tasks);
+        const worker = new Worker(host.tasks, {
+          async run(task, signal) {
+            assert.equal(task.id, taskId);
+            const answer = await pa.request(task, 'approve-note', 'synthetic.confirm', {}, {
+              type: 'object', properties: { approved: { const: true } }, required: ['approved'], additionalProperties: false,
+            });
+            assert.deepEqual(answer, { approved: true });
+            const access = await Access.load(host.tasks.db, { owner: task.owner, scopes: task.scopes });
+            const invocation = task.input.actionInvocation!.action;
+            const result = await rlsRuntime.actions.apply(
+              access, await rlsMetadata.get(task.release), invocation.action!, invocation.input,
+              task.request_id, undefined, undefined, signal,
+            );
+            return new TaskResult(result, access.dataRequirements());
+          },
+        });
+        assert.equal(await worker.runOne('interactive'), true);
+        const pending = await callTool(client, 'get_task', { taskId });
+        assert.equal(pending.status, 200);
+        assert.equal(pending.body.state, 'input-required');
+        const request = pending.body.result as { kind: string; requestId: string };
+        assert.equal(request.kind, 'pa-request');
+        const response = { taskId, requestId: request.requestId, response: { approved: true } };
+        for (const [blocked, status, code] of [[otherOwner, 404, 'NOT_FOUND'], [missingScopes, 403, 'FORBIDDEN']] as const) {
+          for (const [tool, input] of [['get_task', { taskId }], ['respond_to_task', response]] as const) {
+            const denied = await callTool(blocked, tool, input);
+            assert.equal(denied.status, status);
+            assert.equal(denied.body.code, code);
+          }
+        }
+        const resumed = await callTool(client, 'respond_to_task', response);
+        assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+        assert.equal(resumed.body.id, taskId);
+        assert.equal(resumed.body.state, 'submitted');
+        assert.equal(await worker.runOne('interactive'), true);
+        const completed = await callTool(client, 'get_task', { taskId });
+        assert.equal(completed.status, 200);
+        assert.equal(completed.body.id, taskId);
+        assert.equal(completed.body.state, 'completed', JSON.stringify(completed.body));
+        const edited = await http('read_object', { object: note });
+        assert.equal(edited.status, 200);
+        assert.equal((edited.body.properties as { summary: string }).summary, action.input.summary);
+      } finally {
+        await Promise.all([client.close(), otherOwner.close(), missingScopes.close()]);
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // 7. /mcp Role-Based Profile Tool Pruning, Fail-Closed tools/call Enforcement, Principal Restriction, & Version Sync
+    // ------------------------------------------------------------------
+    await t.test('/mcp profiles prune tools/list, enforce fail-closed FORBIDDEN on tools/call, prevent principal escalation, reject invalid/conflicting profiles, and report synced version 0.20.0', async () => {
+      assert.equal(foundryEngineVersion(), PACKAGE_VERSION);
+
+      // 7a. MCP SDK Client initialize reports exact engine version (0.20.0, NOT 0.2.0!)
+      const client = new McpClient({ name: 'wave1-test-client', version: '1.0.0' });
+      const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp/agent-core`), {
+        requestInit: { headers: { Authorization: 'Bearer tok-alice' } },
+      });
+      await client.connect(transport);
+      try {
+        assert.equal(client.getServerVersion()?.version, PACKAGE_VERSION);
+        const listed = await client.listTools();
+        const names = new Set(listed.tools.map(tool => tool.name));
+        assert.equal(names.size, MCP_AGENT_CORE_TOOLS.size, `agent-core must expose exactly ${MCP_AGENT_CORE_TOOLS.size} tools, got ${names.size}`);
+        for (const expected of MCP_AGENT_CORE_TOOLS) {
+          assert.ok(names.has(expected), `agent-core missing expected tool ${expected}`);
+        }
+        assert.equal(names.has('ontology_migrate_data'), false);
+        assert.equal(names.has('ontology_register_compute_endpoint'), false);
+
+        // Calling allowed tool (ontology_follow_links) on agent-core succeeds with 200 paginated result!
+        const allowedCall = await client.callTool({
+          name: 'ontology_follow_links',
+          arguments: { _organization: 'org-alpha', object: hubRef, link: 'items', limit: 10 },
+        });
+        assert.notEqual(allowedCall.isError, true);
+        const textBlock = (allowedCall.content as Array<{ type: string; text?: string }>)[0]!;
+        const parsedPage = JSON.parse(textBlock.text!) as { items: unknown[]; truncated: boolean; cursor?: string; limit: number };
+        assert.equal(parsedPage.items.length, 10);
+        assert.equal(parsedPage.truncated, true);
+        assert.equal(typeof parsedPage.cursor, 'string');
+
+        // CRITICAL SECURITY: Calling admin-only tools on agent-core MUST fail closed with FORBIDDEN (code: 'FORBIDDEN', retryable: false)!
+        for (const forbiddenTool of ['ontology_migrate_data', 'ontology_register_compute_endpoint', 'ontology_save_rule']) {
+          const blocked = await client.callTool({ name: forbiddenTool, arguments: {} });
+          assert.equal(blocked.isError, true, `${forbiddenTool} must fail on agent-core`);
+          const sc = blocked.structuredContent as Record<string, unknown>;
+          assert.equal(sc.status, 403);
+          assert.equal(sc.code, 'FORBIDDEN');
+          assert.equal(sc.retryable, false);
+        }
+      } finally {
+        await client.close();
+      }
+
+      // 7b. Query param (?profile=ingest) and header (x-foundry-mcp-profile: ingest) expose ONLY ingest tools (~30) and block non-ingest tools
+      for (const [url, headers] of [
+        [`${baseUrl}/mcp?profile=ingest`, {}],
+        [`${baseUrl}/mcp`, { 'x-foundry-mcp-profile': 'ingest' }],
+        [`${baseUrl}/mcp/ingest`, {}],
+      ] as Array<[string, Record<string, string>]>) {
+        const listRes = await callMcpJsonRpc(url, 'tok-alice', { jsonrpc: '2.0', id: 201, method: 'tools/list', params: {} }, headers);
+        assert.equal(listRes.status, 200);
+        const tools = ((listRes.json as { result: { tools: Array<{ name: string }> } }).result.tools).map(x => x.name);
+        assert.equal(tools.length, MCP_INGEST_TOOLS.size, `ingest profile must expose ${MCP_INGEST_TOOLS.size} tools, got ${tools.length}`);
+        for (const toolName of tools) {
+          assert.ok(MCP_INGEST_TOOLS.has(toolName), `Unexpected tool in ingest profile: ${toolName}`);
+        }
+        assert.ok(tools.includes('ontology_submit_stream_batch'));
+        assert.ok(tools.includes('ontology_create_inbound_listener'));
+        assert.ok(tools.includes('ontology_change_consumer_lag'));
+        assert.equal(tools.includes('ontology_migrate_data'), false);
+
+        const blockedCall = await callMcpJsonRpc(
+          url,
+          'tok-alice',
+          { jsonrpc: '2.0', id: 202, method: 'tools/call', params: { name: 'ontology_register_compute_endpoint', arguments: {} } },
+          headers,
+        );
+        assert.equal(blockedCall.status, 200);
+        const sc = (blockedCall.json as { result: { isError: boolean; structuredContent: Record<string, unknown> } }).result.structuredContent;
+        assert.equal(sc.status, 403);
+        assert.equal(sc.code, 'FORBIDDEN');
+        assert.equal(sc.retryable, false);
+      }
+
+      // 7c. Admin (default /mcp, /mcp/admin, /mcp/full, ?profile=full) exposes full ~220+ tool surface
+      for (const url of [`${baseUrl}/mcp`, `${baseUrl}/mcp/admin`, `${baseUrl}/mcp/full`, `${baseUrl}/mcp?profile=full`]) {
+        const listRes = await callMcpJsonRpc(url, 'tok-alice', { jsonrpc: '2.0', id: 203, method: 'tools/list', params: {} });
+        assert.equal(listRes.status, 200);
+        const tools = ((listRes.json as { result: { tools: Array<{ name: string }> } }).result.tools).map(x => x.name);
+        assert.ok(tools.length > 200, `Expected full admin toolset (>200), got ${tools.length}`);
+        assert.ok(tools.includes('ontology_migrate_data'));
+        assert.ok(tools.includes('ontology_register_compute_endpoint'));
+      }
+
+      // 7d. Invalid profile & conflicting profile specifications fail closed with HTTP 400 INVALID_INPUT
+      for (const [url, headers] of [
+        [`${baseUrl}/mcp/unknown-profile`, {}],
+        [`${baseUrl}/mcp?profile=unknown-profile`, {}],
+        [`${baseUrl}/mcp`, { 'x-foundry-mcp-profile': 'unknown-profile' }],
+        [`${baseUrl}/mcp/agent-core`, { 'x-foundry-mcp-profile': 'admin' }],
+        [`${baseUrl}/mcp/agent-core?profile=ingest`, {}],
+        [`${baseUrl}/mcp?profile=ingest`, { 'x-foundry-mcp-profile': 'admin' }],
+      ] as Array<[string, Record<string, string>]>) {
+        const res = await callMcpJsonRpc(url, 'tok-alice', { jsonrpc: '2.0', id: 204, method: 'tools/list', params: {} }, headers);
+        assert.equal(res.status, 400, `Expected 400 for ${url} + ${JSON.stringify(headers)}, got ${res.status}`);
+        assert.equal(res.json?.code, 'INVALID_INPUT');
+        assert.equal(res.json?.retryable, false);
+      }
+
+      // 7e. Principal profile restrictions cannot be bypassed or escalated via ?profile=admin, /mcp/admin, or headers!
+      const restrictedDefault = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-agent-core', { jsonrpc: '2.0', id: 205, method: 'tools/list', params: {} });
+      assert.equal(restrictedDefault.status, 200);
+      assert.equal(
+        ((restrictedDefault.json as { result: { tools: unknown[] } }).result.tools).length,
+        MCP_AGENT_CORE_TOOLS.size,
+        'Principal restricted to agent-core must default to agent-core on bare /mcp',
+      );
+      for (const [url, headers] of [
+        [`${baseUrl}/mcp?profile=admin`, {}],
+        [`${baseUrl}/mcp/admin`, {}],
+        [`${baseUrl}/mcp`, { 'x-foundry-mcp-profile': 'admin' }],
+        [`${baseUrl}/mcp/ingest`, {}],
+      ] as Array<[string, Record<string, string>]>) {
+        const esc = await callMcpJsonRpc(url, 'tok-agent-core', { jsonrpc: '2.0', id: 206, method: 'tools/list', params: {} }, headers);
+        assert.equal(esc.status, 403, `Expected 403 FORBIDDEN on escalation attempt ${url}`);
+        assert.equal(esc.json?.code, 'FORBIDDEN');
+        assert.equal(esc.json?.retryable, false);
+      }
+
+      // Scope-based restriction (mcp:profile:ingest) also prevents escalating to admin
+      const scopeDefault = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-scope-ingest', { jsonrpc: '2.0', id: 207, method: 'tools/list', params: {} });
+      assert.equal(scopeDefault.status, 200);
+      assert.equal(((scopeDefault.json as { result: { tools: unknown[] } }).result.tools).length, MCP_INGEST_TOOLS.size);
+      const scopeEsc = await callMcpJsonRpc(`${baseUrl}/mcp?profile=admin`, 'tok-scope-ingest', { jsonrpc: '2.0', id: 208, method: 'tools/list', params: {} });
+      assert.equal(scopeEsc.status, 403);
+      assert.equal(scopeEsc.json?.code, 'FORBIDDEN');
+
+      // 7f. FOUNDRY_MCP_DEFAULT_PROFILE=agent-core makes bare /mcp default to agent-core
+      const hostAgentDefault = createHostApp(
+        readConfig({
+          DATABASE_URL: rlsUrl.href,
+          PUBLIC_URL: 'http://127.0.0.1',
+          EIGOS_AUTH_MODE: 'development',
+          EIGOS_DEV_TOKEN: 'dev-placeholder-token-1234567890abcdef',
+          FOUNDRY_MCP_DEFAULT_PROFILE: 'agent-core',
+        }),
+        rlsDb!,
+        rlsRuntime,
+        wave1Ontology.id,
+        async () => alicePrincipal,
+      );
+      const serverDefault = hostAgentDefault.app.listen(0, '127.0.0.1');
+      await once(serverDefault, 'listening');
+      try {
+        const defaultPort = (serverDefault.address() as AddressInfo).port;
+        const listRes = await callMcpJsonRpc(`http://127.0.0.1:${defaultPort}/mcp`, 'tok-alice', {
+          jsonrpc: '2.0',
+          id: 209,
+          method: 'tools/list',
+          params: {},
+        });
+        assert.equal(listRes.status, 200);
+        assert.equal(((listRes.json as { result: { tools: unknown[] } }).result.tools).length, MCP_AGENT_CORE_TOOLS.size);
+      } finally {
+        await new Promise<void>(resolve => serverDefault.close(() => resolve()));
+      }
+    });
+
+    await t.test('historical HTTP and MCP enforce replay and ordering caps and preserve the per-target event allowance', async () => {
+      const s = f.db.schema;
+      const seed = [model.projection, model.release, orgScopeOwner('org-alpha'), alice];
+      // Insert compact histories at fixed coordinates to exercise the production caps under real PostgreSQL RLS.
+      await f.db.transaction(async client => {
+        // Imported snapshots use fixed knowledge times and do not need per-row commit journal entries.
+        await f.db.query('SET LOCAL session_replication_role = replica', [], client);
+        await f.db.query("SET LOCAL statement_timeout = '90s'", [], client);
+        await f.db.query(
+          `INSERT INTO ${s}.edit_history (projection,release,owner,type,id,operation,actor,happened_at,after_values)
+           SELECT $1,$2,$3,'Hub',id,'create',$4,'2020-01-01 00:00:00Z'::timestamptz,jsonb_build_object('id',id,'title',id)
+           FROM unnest(ARRAY['cap-replay','cap-order','cap-batch']) AS hubs(id)
+           UNION ALL
+           SELECT $1,$2,$3,'HubItem',id,'create',$4,'2020-01-01 00:00:00Z'::timestamptz,
+             jsonb_build_object('id',id,'title',id,'visibility','public','priority',priority)
+           FROM (
+             SELECT 'cap-item-' || lpad(i::text,5,'0') AS id, i AS priority FROM generate_series(1,10001) AS i
+             UNION ALL SELECT 'cap-item-heavy', 0 FROM generate_series(1,50000)
+           ) AS targets`, seed, client);
+        await f.db.query(
+          `INSERT INTO ${s}.link_history (projection,release,owner,type,from_type,from_id,to_type,to_id,operation,actor,happened_at)
+           SELECT $1,$2,$3,'HubItems','Hub',source,'HubItem',target,'link',$4,event_at::timestamptz
+           FROM (
+             SELECT 'cap-replay' AS source,'cap-item-00001' AS target,'2020-01-01 00:00:00Z' AS event_at FROM generate_series(1,250000)
+             UNION ALL SELECT 'cap-order','cap-item-' || lpad(i::text,5,'0'),
+               CASE WHEN i=10001 THEN '2020-01-02 00:00:00Z' ELSE '2020-01-01 00:00:00Z' END FROM generate_series(1,10001) AS i
+             UNION ALL SELECT 'cap-batch','cap-item-00001','2020-01-01 00:00:00Z'
+             UNION ALL SELECT 'cap-batch','cap-item-heavy','2020-01-01 00:00:00Z'
+           ) AS links`, seed, client);
+        await f.db.query(
+          `INSERT INTO ${s}.link_history (projection,release,owner,type,from_type,from_id,to_type,to_id,operation,actor,happened_at)
+           VALUES ($1,$2,$3,'HubItems','Hub','cap-replay','HubItem','cap-item-00001','unlink',$4,'2020-01-02 00:00:00Z')`, seed, client);
+        await f.db.query(
+          `INSERT INTO ${s}.edit_history (projection,release,owner,type,id,operation,actor,happened_at,after_values)
+           VALUES ($1,$2,$3,'HubItem','cap-item-heavy','edit',$4,'2020-01-02 00:00:00Z',
+             '{"id":"cap-item-heavy","title":"cap-item-heavy","visibility":"public","priority":0}')`, seed, client);
+      });
+
+      const at = (id: string, day: 1 | 2) => ({
+        object: { type: 'Hub', id }, link: 'items', _organization: 'org-alpha',
+        asOf: { knowledgeAt: `2020-01-0${day}T12:00:00Z` },
+      });
+      type Snapshot = { ref: { id: string }; revision: number };
+      const atReplayCap = await http('follow_as_of', { ...at('cap-replay', 1), limit: 1 });
+      assert.equal(atReplayCap.status, 200);
+      assert.equal((atReplayCap.body.items as Snapshot[])[0]?.ref.id, 'cap-item-00001');
+      assert.equal(atReplayCap.body.truncated, false);
+      const orderBy = [{ property: 'priority', direction: 'desc' }];
+      const ordered = { ...at('cap-order', 1), limit: 1, orderBy };
+      const first = await http('follow_as_of', ordered);
+      assert.equal(first.status, 200);
+      assert.equal((first.body.items as Snapshot[])[0]?.ref.id, 'cap-item-10000');
+      assert.equal(first.body.totalHint, 10000);
+      assert.equal(typeof first.body.cursor, 'string');
+      const next = await http('follow_as_of', { ...ordered, cursor: first.body.cursor });
+      assert.equal(next.status, 200);
+      assert.equal((next.body.items as Snapshot[])[0]?.ref.id, 'cap-item-09999');
+
+      const client = await connectMcp('tok-alice');
+      try {
+        for (const call of [http, mcpService(client)]) {
+          for (const { input, limit, status } of [
+            { input: { ...at('cap-replay', 2), limit: 1 }, limit: 250000, status: 409 },
+            { input: { ...at('cap-order', 2), limit: 1, orderBy }, limit: 10000, status: 409 },
+            { input: at('cap-batch', 2), limit: 50000, status: 400 },
+            { input: { ...at('cap-batch', 2), limit: 2 }, limit: 50000, status: 400 },
+          ]) {
+            const rejected = await call('follow_as_of', input);
+            assert.equal(rejected.status, status, JSON.stringify(rejected.body));
+            assert.equal(rejected.body.code, 'LIMIT_EXCEEDED');
+            assert.equal(rejected.body.retryable, false);
+            assert.equal((rejected.body.details as { limit: number }).limit, limit);
+            assert.equal(rejected.body.items, undefined);
+            assert.equal(rejected.body.cursor, undefined);
+          }
+          const legacy = await call('follow_as_of', at('cap-batch', 1));
+          assert.equal(legacy.status, 200);
+          assert.ok(Array.isArray(legacy.body));
+          assert.deepEqual((legacy.body as Snapshot[]).map(item => [item.ref.id, item.revision]), [
+            ['cap-item-00001', 1], ['cap-item-heavy', 50000],
+          ]);
+          const page = await call('follow_as_of', { ...at('cap-batch', 1), limit: 2 });
+          assert.equal(page.status, 200);
+          assert.deepEqual(page.body.items, legacy.body);
+          assert.equal(page.body.truncated, false);
+        }
+      } finally {
+        await client.close();
+      }
+    });
+  } finally {
+    if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
+    if (rlsDb) await rlsDb.close();
+    await f.db.query(`DROP OWNED BY "${rlsRole}"`).catch(() => {});
+    await f.db.query(`DROP ROLE IF EXISTS "${rlsRole}"`).catch(() => {});
+    await f.close();
+  }
+});

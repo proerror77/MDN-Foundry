@@ -15,6 +15,8 @@ import { Metadata, type Bindings } from './metadata.js';
 import { Access, PermissionDenied, TaskResult, type Requirement } from './access.js';
 import { Scenarios, createScenarioSchema } from './scenarios.js';
 import { Objects, querySchema } from './objects.js';
+import { MAX_FOLLOW_CURSOR_BYTES } from './follow-cursor.js';
+import { orderSchema } from './query-filter.js';
 import { Actions } from './actions.js';
 import { Functions } from './functions.js';
 import { ProviderBudgetExceeded } from './provider-budgets.js';
@@ -343,9 +345,35 @@ export class OntologyAgent {
       async ({ names }) => names ? describeAgentResources(model, access, sandbox, names) : catalogue(model, access, sandbox, undefined, true));
     add('query_ontology', 'Query Object or Interface sets, optionally reached through a Link. Independent queries run together. Read cursor before assuming completeness.',
       z.strictObject({ scenarioId:z.uuid().optional(), queries: z.array(querySchema).min(1).max(20) }), async ({ queries,scenarioId }) => { const graph = new Objects(this.db,await view(scenarioId),access); return Promise.all(queries.map((query: z.input<typeof querySchema>) => graph.query(query))); });
-    add('follow_links', 'Read up to 50 objects per Link. Use query_ontology with from and cursor for larger relationships.',
-      z.strictObject({ scenarioId:z.uuid().optional(), links: z.array(z.strictObject({ object: objectRefSchema, link: z.string(), as: z.string().optional() })).min(1).max(20) }),
-      async ({ links,scenarioId }) => { const graph=new Objects(this.db,await view(scenarioId),access); return Promise.all(links.map(link=>graph.follow(link.object,link.link,link.as,50))); });
+    add(
+      'follow_links',
+      'Read paginated objects related by published Links (default limit 50, max 200 per link). Returns { items, cursor, truncated, limit } per link; follow cursor for additional pages.',
+      z.strictObject({
+        scenarioId: z.uuid().optional(),
+        links: z.array(z.strictObject({
+          object: objectRefSchema,
+          link: z.string().min(1),
+          as: z.string().min(1).optional(),
+          limit: z.number().int().min(1).max(200).optional(),
+          cursor: z.string().min(1).max(MAX_FOLLOW_CURSOR_BYTES).optional(),
+          orderBy: orderSchema.optional(),
+          truncate: z.boolean().optional(),
+        })).min(1).max(20),
+      }),
+      async ({ links, scenarioId }) => {
+        const graph = new Objects(this.db, await view(scenarioId), access);
+        return Promise.all(
+          links.map(item =>
+            graph.followPage(item.object, item.link, item.as ?? item.object.type, {
+              limit: item.limit ?? 50,
+              cursor: item.cursor,
+              orderBy: item.orderBy,
+              truncate: item.truncate ?? true,
+            }),
+          ),
+        );
+      },
+    );
     add('refresh_sources', 'Refresh named Ontology data sources using their published Function parameters. The server maps real responses into objects and links. Supply view with the desired Interface/Object Type and the published Link from SourceReceipt to return those properties in the same call. Independent reads run together.',
       z.strictObject({ sources: z.array(z.strictObject({ source: z.string(), input: argumentsSchema, view: z.strictObject({ type: z.string(), link: z.string() }).optional() })).min(1).max(20) }),
       async ({ sources }) => Promise.all(sources.map(async source => {

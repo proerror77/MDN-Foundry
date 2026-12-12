@@ -8,6 +8,16 @@
 
 Foundry 的原生回归使用两个安装无关的合成类型比较成员、差集方向、中途超限、分级和部分页回退。EIGOS Nightly 继续用其业务数据分布评估 1、100 和 10,000 个起点的遍历及回退频率。[Object Set 与 Search Around](https://www.palantir.com/docs/foundry/functions/api-object-sets/)
 
+## Link 遍历服务分页
+
+`POST /ontology/services/follow_links`、`POST /ontology/services/follow_as_of` 及其 MCP 工具 `ontology_follow_links`、`ontology_follow_as_of` 沿用原有请求的数组响应。实时遍历最多完整读取 100 个可见对象，超过上限时返回 `LIMIT_EXCEEDED`。历史遍历沿用原有的历史扫描上限。
+
+传入 `limit`、`cursor`、`orderBy`、`truncate` 或 `complete` 中任一字段会返回分页对象 `{ items, cursor?, truncated, limit, totalHint? }`。首次可用 `truncate: true` 启用默认 50 条的分页，`limit` 可设为 1–500。续页沿用相同查询与排序，并传回 `cursor`。如需一次完整读取，可用 `complete: true` 或 `truncate: false`。这两种方式默认上限为 100 条，超出时返回 `LIMIT_EXCEEDED`。
+
+游标校验格式、排序键类型和查询绑定，其中包括当前身份与可见范围、关系、排序和历史坐标。游标未签名。每次读取仍执行当前权限检查。游标最多为 2048 字节，排序值使续页游标超出上限时返回 `INVALID_INPUT`，可调整排序或页大小后重试。
+
+历史遍历读取 PostgreSQL 中的关系事件。分页模式最多扫描 250,000 条，数组模式和要求完整结果的模式最多扫描 50,000 条。显式排序最多处理 10,000 个可见目标。超过这些上限时返回 `LIMIT_EXCEEDED`。批量重建保留每个目标 50,000 条 PostgreSQL 对象历史记录的上限。
+
 ## 内核架构、Ontology SQL 与资源治理
 
 Rust Query Kernel（`eigos-kernel`，位于 `kernel/src/`，按职责拆分为 `types`、`arrow_util`、`pg`、`store`、`funnel`、`checkpoint`、`overlay`、`predicate`、`derived`、`query`、`sql`、`server`、`tests` 模块，并保留 `eigos-archive`）采用按 owner 分区的 Arrow 内存表结构：
