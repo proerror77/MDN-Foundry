@@ -25,7 +25,7 @@ import { checkSavedObjectSets } from './object-set-compatibility.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { webhookApprovalCapability } from './action-webhooks.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { digest, Conflict, NotFound } from '../core/identity.js';
+import { digest, Conflict, NotFound, SolutionActivationConflict } from '../core/identity.js';
 import { Ontology, validator } from '../ontology/model.js';
 import type { FunctionDependencies, ObjectRef } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
@@ -323,21 +323,22 @@ async function hashOrderedTable(
   if (filterValue === null) return { digest: hash.digest('hex'), count: 0 };
   const limit = Math.max(1, Math.trunc(pageSize));
   const keyList = keyColumns.join(',');
+  const cursorColumns = keyColumns.map(col => `${col}::text`).join(',');
   const cursorParams = keyColumns.map((_, i) => `$${i + 3}`).join(',');
   let cursor: string[] | null = null;
   let count = 0;
   for (;;) {
     const query: string = cursor
-      ? `SELECT ${keyList}, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
+      ? `SELECT ARRAY[${cursorColumns}] AS row_cursor, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
          FROM ${db.schema}.${table}
          WHERE ${filterColumn}=$1 AND (${keyList}) > (${cursorParams})
          ORDER BY ${keyList} LIMIT $2`
-      : `SELECT ${keyList}, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
+      : `SELECT ARRAY[${cursorColumns}] AS row_cursor, encode(sha256(convert_to(${rowExpression}, 'UTF8')), 'hex') AS row_hash
          FROM ${db.schema}.${table}
          WHERE ${filterColumn}=$1
          ORDER BY ${keyList} LIMIT $2`;
     const params: unknown[] = cursor ? [filterValue, limit, ...cursor] : [filterValue, limit];
-    const rows: Record<string, string>[] = (await db.query<Record<string, string>>(query, params, client)).rows;
+    const rows = (await db.query<{row_hash: string; row_cursor: string[]}>(query, params, client)).rows;
     if (!rows.length) break;
     count += rows.length;
     for (const row of rows) {
@@ -345,8 +346,7 @@ async function hashOrderedTable(
       hash.update('\n');
     }
     if (rows.length < limit) break;
-    const last: Record<string, string> = rows.at(-1)!;
-    cursor = keyColumns.map((col): string => String(last[col]));
+    cursor = rows.at(-1)!.row_cursor;
   }
   return { digest: hash.digest('hex'), count };
 }
@@ -494,6 +494,11 @@ async function migrateProjectionIdentities(
   }
 }
 
+const solutionEvaluationInputs = ['objects', 'links', 'source_values', 'object_edits', 'edit_policies', 'object_sets',
+  'scenario_evaluation_suites', 'semantic_indexes', 'semantic_vectors', 'time_series_points', 'edit_history',
+  'link_history', 'change_commits', 'change_journal', 'security_epoch', 'bundle_evaluation_policy', 'release_evaluation_policy',
+  'candidate_bundles', 'candidate_bundle_evaluations'] as const;
+
 export class Metadata {
   private readonly models = new Map<string, PublishedOntology>();
   private readonly transforms = new Map<string, ProjectionTransform>();
@@ -601,6 +606,58 @@ export class Metadata {
     return (await this.fingerprintWithCounts(projection, client, ontology, pageSize)).fingerprint;
   }
 
+  /** The guarded path compares the entire evaluated projection, including phantoms from predicates and traversals. */
+  async solutionEvaluationBasis(live: PublishedOntology, candidate: PublishedOntology, scopes: readonly string[], client: Sql) {
+    const db = this.adminDb;
+    const { rows: [role] } = await db.query<{ name: string }>('SELECT current_user AS name', [], client);
+    try {
+      await this.requireSolutionEvaluationCatalog(client);
+      const projections = [];
+      for (const projection of new Set([live.projection, candidate.projection])) {
+        projections.push([projection, await this.fingerprint(projection, client, candidate.document.id),
+          (await hashOrderedTable(db, client, 'time_series_points', 'projection', projection,
+            ['owner', 'sync', 'series_id', 'ts'], 'time_series_points::text')).digest]);
+      }
+      const sets = await hashOrderedTable(db, client, 'object_sets', 'ontology', candidate.document.id, ['id'], 'object_sets::text');
+      const history = [];
+      for (const owner of [...new Set(scopes)].sort()) {
+        history.push(await hashOrderedTable(db, client, 'edit_history', 'owner', owner, ['sequence'], 'edit_history::text'));
+        history.push(await hashOrderedTable(db, client, 'link_history', 'owner', owner, ['sequence'], 'link_history::text'));
+        history.push(await hashOrderedTable(db, client, 'change_commits', 'owner', owner, ['commit_seq'], 'change_commits::text'));
+      }
+      const { rows: [policy] } = await db.query(`SELECT
+        (SELECT epoch::text FROM ${db.schema}.security_epoch WHERE singleton) AS security,
+        (SELECT legacy_end::text FROM ${db.schema}.change_journal WHERE singleton) AS journal,
+        (SELECT to_jsonb(b) FROM ${db.schema}.bundle_evaluation_policy b WHERE ontology=$1) AS bundle,
+        (SELECT to_jsonb(r) FROM ${db.schema}.release_evaluation_policy r WHERE ontology=$1) AS release`,
+        [candidate.document.id], client);
+      return digest({ live: live.release, candidate: candidate.release, projections, sets, history, policy });
+    } finally {
+      if (foundryEnv('CATALOG_ROLE')) await db.query("SELECT set_config('role',$1,true)", [role!.name], client);
+    }
+  }
+
+  async requireSolutionEvaluationCatalog(client: Sql) {
+    const db = this.adminDb;
+    await assertCatalogUnrestricted(db, client, 'Solution evaluation');
+    const { rows: [capability] } = await db.query<{ permitted: boolean }>(
+      `SELECT bool_and(to_regclass(name) IS NOT NULL AND NOT row_security_active(to_regclass(name))
+        AND has_table_privilege(current_user,to_regclass(name),'SELECT')
+        AND has_table_privilege(current_user,to_regclass(name),'UPDATE,DELETE,TRUNCATE')) AS permitted
+       FROM unnest($1::text[]) AS required(name)`,
+      [solutionEvaluationInputs.map(table => `${db.schema}.${table}`)], client,
+    );
+    if (!capability?.permitted) throw new Conflict('Solution evaluation requires an unrestricted catalog with publication lock privileges');
+  }
+
+  /** Called after the publication advisory lock. NOWAIT avoids inverting a concurrent writer's lock order. */
+  async fenceSolutionEvaluation(client: Sql) {
+    const db = this.adminDb;
+    await this.requireSolutionEvaluationCatalog(client);
+    await db.query(`LOCK TABLE ${solutionEvaluationInputs.map(table => `${db.schema}.${table}`).join(',')}
+      IN SHARE ROW EXCLUSIVE MODE NOWAIT`, [], client);
+  }
+
   private async currentCommitWatermark(db: Database, client: Sql): Promise<bigint> {
     const row = (
       await db.query<{ seq: string }>(`SELECT coalesce(max(commit_seq), 0)::text AS seq FROM ${db.schema}.change_commits`, [], client)
@@ -623,7 +680,7 @@ export class Metadata {
     await assertCatalogUnrestricted(db, client, 'Solution rollback');
     const before = await this.fingerprint(live.projection, client);
     const after = await this.fingerprint(target.projection, client);
-    if (before !== after) throw new Conflict('Rollback would change or hide live projection data');
+    if (before !== after) throw new SolutionActivationConflict('SOLUTION_ROLLBACK_DATA_CONFLICT', 'Rollback would change or hide live projection data');
 
     // Staging copies source rows and overrides verbatim, including keys the old model cannot expose.
     const fields = Object.fromEntries([...target.objects].map(([type, def]) =>
@@ -638,7 +695,7 @@ export class Metadata {
           OR EXISTS (SELECT 1 FROM jsonb_object_keys(edits.fields) AS key WHERE NOT (($2::jsonb -> type) ? key))
        LIMIT 1`, [live.projection, JSON.stringify(fields)], client,
     );
-    if (hidden.rowCount) throw new Conflict('Rollback would hide live source or override fields');
+    if (hidden.rowCount) throw new SolutionActivationConflict('SOLUTION_ROLLBACK_DATA_CONFLICT', 'Rollback would hide live source or override fields');
   }
 
   private async validateEditState(
