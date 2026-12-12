@@ -342,13 +342,26 @@ test('guarded Solution evidence fences live writes, policy and Object Set drift 
     targetRelease: original.release, expectedRuntimeId: original.runtimeId,
   };
   await assert.rejects(sdk.prepareSolutionRollback(rollback), stale);
-  const pendingRollback = await sdk.prepareSolutionRollback<Prepared>({ ...rollback, ...pins });
+  const guardedRollback = { ...rollback, ...pins };
+  const pendingRollback = await sdk.prepareSolutionRollback<Prepared>(guardedRollback);
+  assert.deepEqual(pendingRollback.installation.details.rollback?.request, rollback);
+  assert.deepEqual(pendingRollback.installation.details.evaluationGuard, pins);
+  assert.deepEqual(await sdk.prepareSolutionRollback(guardedRollback), pendingRollback);
+  const changedPlan = { ...guardedRollback, evaluationPlanDigest: digest('different approval') };
+  const changedSuite = { ...guardedRollback, evaluationSuites: [{ ...pins.evaluationSuites[0]!, revision: 2 }] };
+  const changedPolicy = { ...guardedRollback, evaluationPolicyDigest: digest('different policy') };
+  for (const retry of [rollback, changedPlan, changedSuite, changedPolicy]) {
+    await assert.rejects(sdk.prepareSolutionRollback(retry), stale);
+  }
   await assert.rejects(sdk.activateSolutionUpgrade({ ...valid, installationId: pendingRollback.installation.id }), stale);
   const recoveryEvidence = await getEvidence(pendingRollback);
   const restored = await sdk.activateSolutionUpgrade<Activated>(recoveryEvidence);
   assert.equal((await observed.active()).release, restored.ontologyRelease);
   assert.equal((await new Objects(reader, await observed.active(), independentAccess).read(phantom)).properties.name, 'Phantom membership');
   assert.deepEqual(await sdk.activateSolutionUpgrade(recoveryEvidence), restored);
+  assert.deepEqual(restored.installation.details.rollback?.request, rollback);
+  assert.deepEqual(await sdk.prepareSolutionRollback(guardedRollback), { ...pendingRollback, installation: restored.installation });
+  await assert.rejects(sdk.prepareSolutionRollback(changedPlan), stale);
 
   const second = await sdk.prepareSolutionUpgrade<Prepared>(candidate);
   const appliedAgain = await sdk.activateSolutionUpgrade<Activated>(await getEvidence(second));

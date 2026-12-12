@@ -212,7 +212,8 @@ owner 的写权限以及定义编辑、管理权限和能获取发布锁的 cata
 - `evaluationPolicyDigest` 为同作用域 `get_bundle_policy` 完整响应的规范化 SHA-256。
 - `evaluationSuites` 固定一到八个互异套件，每项有 `id`、`revision`、`trialDigest`，以及套件存在
   Object Set 时的 `set: { id, revision, digest }`。套件和 Set 摘要使用 Foundry 的规范化 JSON。
-  既有准备收据的审批计划固定，不能通过重试替换。
+  既有准备收据的审批计划固定，不能通过重试替换。回补收据在 `details.evaluationGuard` 保存
+  审批信息，`details.rollback.request` 保持原有五字段。
 
 对每个 suite 调用 `trial_candidate_scenarios`，传入 `release`、`installationId` 和
 `suite: { id, revision }`。Foundry 在原生试验的同一事务快照中加载数据库存储的套件和 Set，
