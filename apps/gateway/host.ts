@@ -1048,12 +1048,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.use('/a2a', jsonRpcHandler({ requestHandler: new A2A(tasks, card, capabilities.projectTaskResult, metadata), userBuilder: async req => new AgentUser(principal(req), agentTokenHashes.has(req) ? authorizeMemberSubmission(req) : undefined) }));
   app.use((error: unknown, _req: Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) return next(error);
-    const { status, message, requestId, retryAfter } = publicError(error);
+    const { status, message, requestId, retryAfter, reason } = publicError(error);
     if (retryAfter) {
       const seconds = Math.max(1, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000));
       res.setHeader('Retry-After', String(seconds));
     }
-    res.status(status).json({ error: message, ...(requestId ? { requestId } : {}), ...(retryAfter ? { retryAfter } : {}) });
+    res.status(status).json({ error: message, ...(reason ? { reason } : {}), ...(requestId ? { requestId } : {}), ...(retryAfter ? { retryAfter } : {}) });
   });
   // Non-blocking background pre-warm of the native DataFusion Query Kernel when EIGOS_KERNEL=route is active.
   let kernelWarmUp: Promise<void> | undefined;

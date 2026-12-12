@@ -198,3 +198,34 @@ owner 写权限和目标 Ontology 的定义编辑、管理权限。包仅提供 
 须避免反复激活已漂移的准备。回补成功产生后继安装、发布和 bundle。回补回执
 `details.rollback` 可追溯实际恢复基线、当时运行时、源候选与前后摘要，原安装和失败候选
 均保留为 superseded。当前仍是同一回补发布时，用同一激活 ID 重试可读取原成功回执并保住之后的写入。
+
+#### 绑定试验到受控激活
+
+维护宿主可只读调用 `workbench_access`，参数为 `{ "solutionEvaluation": true }`。要求当前
+owner 的写权限以及定义编辑、管理权限和能获取发布锁的 catalog 角色。成功时既有响应包含
+`solutionEvaluation: { contract: "solution-activation-evidence-v1", owner, actor, runtimeId }`。
+调用方应校验给定宿主预期的 owner 和 runtime ID。普通 `{}` 请求保留原响应。
+
+选择受控路径时，准备升级或回补传入以下字段。
+
+- `evaluationPlanDigest` 为外部批准计划的 SHA-256。
+- `evaluationPolicyDigest` 为同作用域 `get_bundle_policy` 完整响应的规范化 SHA-256。
+- `evaluationSuites` 固定一到八个互异套件，每项有 `id`、`revision`、`trialDigest`，以及套件存在
+  Object Set 时的 `set: { id, revision, digest }`。套件和 Set 摘要使用 Foundry 的规范化 JSON。
+  既有准备收据的审批计划固定，不能通过重试替换。
+
+对每个 suite 调用 `trial_candidate_scenarios`，传入 `release`、`installationId` 和
+`suite: { id, revision }`。Foundry 在原生试验的同一事务快照中加载数据库存储的套件和 Set，
+并从实际对象、边、历史、权限和策略生成证据。成功时保持试验报告原形状并附
+`evidenceId`。调用原有 bundle 记录和门禁，再把每个套件的一个证据 ID 传到
+`activate_solution_upgrade` 的 `evaluationEvidenceIds`。相同身份重放已激活的安装可读取既有成功收据。重放如附证据 ID，需匹配成功激活使用的同组证据。
+
+激活在发布事务内围护相关表写入，比较原生投影指纹、审计输入和 Set 成员后才写入。
+`409` 的顶层 `reason` 为 `SOLUTION_EVALUATION_STALE` 时，须重新核对并运行已固定试验。
+证据有效期为 10 分钟。已批准的套件、策略或案例修订变更时须重新批准和准备。
+`SOLUTION_ROLLBACK_DATA_CONFLICT` 表示旧投影会改变或隐藏当前数据，应保持当前发布并处理兼容性。
+
+受控试验支持当前投影和事务内的 Object Set 表达式。Machinery 分析节点会打开独立快照，
+因此受控路径拒绝此类节点。试验使用受信任的离线函数绑定，函数须以当前试验 graph 为业务数据入口。
+受控执行关闭 Compute bridge。维护窗口应能容纳投影校验和提交期间的短时写入锁。
+证据保存在现有评估收据的 JSON 中。普通发布、内联试验和未选择受控路径的安装继续使用原有合同。

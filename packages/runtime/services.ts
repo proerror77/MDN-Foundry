@@ -50,6 +50,7 @@ import { MachineryExecution, machineryNextActionsInput, machineryReplanInput } f
 import { Access } from './access.js';
 import { Database } from './database.js';
 import { Metadata } from './metadata.js';
+import { evaluationEvidenceIds, evaluationSuiteRef, solutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { ScenarioEvaluations, compareScenariosSchema, trialScenariosSchema, saveEvaluationSuiteSchema, runEvaluationSuiteSchema, promoteEvaluationSchema, evaluationCasesFromSetSchema } from './scenario-evaluation.js';
 import { Scenarios, continueScenarioSchema, type ScenarioDecisionSupport } from './scenarios.js';
 import { Objects } from './objects.js';
@@ -370,8 +371,11 @@ const openScenarioSessionSchema = z.strictObject({ ttlSeconds: z.number().int().
 const closeScenarioSessionSchema = z.strictObject({ sessionId: z.uuid() });
 const trialCandidateScenariosSchema = z.strictObject({
   release: z.string().regex(/^[0-9a-f]{64}$/),
-  trial: trialScenariosSchema,
-});
+  trial: trialScenariosSchema.optional(),
+  installationId: z.uuid().optional(),
+  suite: evaluationSuiteRef.optional(),
+}).refine(input => input.trial ? !input.installationId && !input.suite : Boolean(input.installationId && input.suite),
+  'Supply an inline trial or an installation and a pinned suite');
 const inspectScenarioContinuationSchema = z.strictObject({ id: z.uuid(), revision: z.number().int().positive() });
 const shareScenarioSchema = z.strictObject({
   id: z.uuid(),
@@ -636,13 +640,25 @@ export function ontologyServices(
     return model;
   };
   register('workbench_access','Report the verified account’s Workbench role and available editing scope.',
-    emptyObjectSchema,false,async a=>{
+    emptyObjectSchema.extend({ solutionEvaluation: z.literal(true).optional() }),false,async (a,input)=>{
       const model=await active(), ontology=model.document.id;
       a.require(ontology,'view_definition',ontology);
       const role=a.workbenchRole(ontology), writable=a.principal.scopes.includes('ontology:write');
-      return {role,ontology,version:model.document.version,release:model.release,
+      const result = {role,ontology,version:model.document.version,release:model.release,
         canAuthorWorkflows:writable && a.allows({ontology,resource:ontology,permission:'edit_definition'}),
         canPublishWorkflows:writable && role==='admin'};
+      if (!input.solutionEvaluation) return result;
+      requireScope(a.principal, 'ontology:write');
+      a.requireWriteScope(a.principal.owner);
+      a.require(ontology, 'edit_definition', ontology);
+      a.require(ontology, 'manage_definition', ontology);
+      requireSolutionInstaller();
+      await db.withOwner(a.actorOwner, () => db.transaction(async tx => {
+        await db.query('SET TRANSACTION READ ONLY', [], tx);
+        await metadata.requireSolutionEvaluationCatalog(tx);
+      }));
+      return {...result, solutionEvaluation: { contract: 'solution-activation-evidence-v1',
+        owner: a.principal.owner, actor: a.actorOwner, runtimeId: db.runtimeIdForOntology(ontology) }};
     });
   register('installed_solution_views', 'List callable business views from active Solution installations in this scope.',
     emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
@@ -1140,7 +1156,9 @@ export function ontologyServices(
       const candidate=await metadata.get(input.release);
       if(candidate.document.id!==current.document.id)throw new Conflict('Candidate belongs to another Ontology');
       metadata.checkBindings(candidate,bindings);
-      return evaluations.trial(a,candidate,input.trial,current.release);
+      return input.suite && input.installationId
+        ? evaluations.trialSolutionSuite(a, metadata, current, candidate, input.installationId, input.suite)
+        : evaluations.trial(a,candidate,input.trial!,current.release);
     });
   register('evaluation_suites','List saved evaluation suites and run references.',
     emptyObjectSchema,false,async a=>evaluations.listSuites(a,await active()));
@@ -1951,12 +1969,12 @@ export function ontologyServices(
   register(
     'prepare_solution_upgrade',
     'Prepare a candidate SolutionPackage upgrade for a customer overlay, returning the prepared Ontology release and Candidate Bundle awaiting evaluation before activation.',
-    solutionPackageAndOverlaySchema,
+    solutionPackageAndOverlaySchema.extend(solutionEvaluationGuard.partial().shape),
     true,
     async (a, input) => {
       const resolved = resolveSolutionForCustomer(input.package, input.overlay);
       const targetMeta = resolved.resolvedDocument.id === ontologyId ? metadata : new Metadata(db, resolved.resolvedDocument.id);
-      const result = await requireSolutionInstaller().prepareUpgrade(a, targetMeta, bindings, a, input.package, input.overlay);
+      const result = await requireSolutionInstaller().prepareUpgrade(a, targetMeta, bindings, a, input.package, input.overlay, input);
       return {
         installation: result.installation,
         preparedRelease: result.preparedModel.release,
@@ -1970,12 +1988,12 @@ export function ontologyServices(
   register(
     'activate_solution_upgrade',
     'Activate a prepared SolutionPackage upgrade installation once its bound Candidate Bundle satisfies all required activation policies.',
-    solutionInstallationIdSchema,
+    solutionInstallationIdSchema.extend({ evaluationEvidenceIds: evaluationEvidenceIds.optional() }),
     true,
     async (a, input) => {
       const pending = await getSolutionInstallation(db, a, input.installationId);
       const targetMeta = pending.ontology === ontologyId ? metadata : new Metadata(db, pending.ontology);
-      const result = await requireSolutionInstaller().activateUpgrade(a, targetMeta, bindings, a, input.installationId);
+      const result = await requireSolutionInstaller().activateUpgrade(a, targetMeta, bindings, a, input.installationId, input.evaluationEvidenceIds);
       return {
         installation: result.installation,
         ontologyRelease: result.model.release,
