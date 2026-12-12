@@ -403,12 +403,16 @@ async function startP2MockMdnAgents(
       }
       const body = (await readJson(req)) ?? {};
       receiptCalls.push({ proposalId: id, endpoint: 'apply-receipt', body, authorization: auth });
-      prop.apply_receipt = body;
-      if (body.outcome === 'applied') prop.status = 'applied';
+      if (body.expected_artifact_digest !== prop.artifact_digest) {
+        sendJson(res, 409, { error: 'artifact_digest_mismatch' });
+        return;
+      }
+      prop.execution_receipt = { ...body, artifact_digest: prop.artifact_digest, digest_verified: true };
+      prop.status = body.outcome;
       const history = Array.isArray(prop.audit_history) ? prop.audit_history : [];
       history.push({ id: `aud-apply-${Date.now()}`, action: 'fde.proposal_applied', actor_type: 'operator' });
       prop.audit_history = history;
-      sendJson(res, 200, { ok: true, proposal: prop });
+      sendJson(res, 200, prop);
       return;
     }
 

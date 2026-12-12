@@ -193,24 +193,15 @@ export function formatArtifactKind(kind) {
 }
 
 /**
- * Deterministic canonical JSON serialization with sorted object keys
- * (mirrors backend canonicalizeArtifactJson for Anti-TOCTOU SHA-256 verification).
+ * `mdn-jcs-v1` (RFC 8785) canonical JSON, identical to the gateway's `canonicalizeArtifactJson`
+ * (`packages/core/canonical-json.ts`) for the anti-TOCTOU SHA-256 check. Keys are written in sorted
+ * order directly: a rebuilt object would let integer-like keys such as "9" and "10" reorder.
  */
 export function canonicalizeArtifactJson(value) {
-  const normalize = (item) => {
-    if (Array.isArray(item)) return item.map(normalize);
-    if (item && typeof item === 'object') {
-      const sorted = {};
-      for (const key of Object.keys(item).sort()) {
-        if (item[key] !== undefined) {
-          sorted[key] = normalize(item[key]);
-        }
-      }
-      return sorted;
-    }
-    return item;
-  };
-  return JSON.stringify(normalize(value));
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalizeArtifactJson).join(',') + ']';
+  const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
+  return '{' + keys.map((key) => JSON.stringify(key) + ':' + canonicalizeArtifactJson(value[key])).join(',') + '}';
 }
 
 export async function computeArtifactDigestHex(artifact) {
@@ -5291,7 +5282,7 @@ export function createAiFdeDrawer(ctx) {
       }
       const pid = String(p.id ?? p.proposal_id ?? p.proposalId ?? '');
       const localReceipt = drawerState.appliedReceiptsByProposal.get(pid) ?? null;
-      const rawUpstreamReceipt = p.apply_receipt ?? p.applyReceipt;
+      const rawUpstreamReceipt = p.execution_receipt ?? p.apply_receipt ?? p.applyReceipt;
       const upstreamReceipt = rawUpstreamReceipt && typeof rawUpstreamReceipt === 'object' ? rawUpstreamReceipt : null;
       const appliedReceipt =
         upstreamReceipt?.outcome === 'applied'
@@ -5471,6 +5462,8 @@ export function createAiFdeDrawer(ctx) {
             'div',
             { class: 'aifde-apply-receipt-head' },
             element('span', { class: 'aifde-badge success' }, '已受控落地'),
+            !upstreamReceipt && localReceipt?.receiptRecorded === false &&
+              element('span', { class: 'subtle' }, 'Agents 回执待补报'),
             appliedReceipt.applied_at &&
               element('span', { class: 'subtle aifde-apply-ts' }, String(appliedReceipt.applied_at).replace('T', ' ').slice(0, 19)),
           ),
