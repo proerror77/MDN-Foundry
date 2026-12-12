@@ -17,9 +17,182 @@ import { ScenarioEvaluations, initializeScenarioEvaluations, trialScenariosSchem
 import { initializeScenarioLifecycle } from '../packages/runtime/scenarios.js';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
-import { OntologyClient } from '../packages/sdk/client.js';
+import { OntologyClient, OntologyHttpError, type QueryResult } from '../packages/sdk/client.js';
 import { generateOntologyTypes } from '../packages/sdk/generate.js';
-import { TypedOntologyClient } from '../packages/sdk/typed-client.js';
+import { TypedObjectSetBudgetError, TypedOntologyClient, type TypedObject } from '../packages/sdk/typed-client.js';
+
+type ItemBindings = { objects: { Item: { name: string } }; actions: {}; functions: {} };
+type Item = TypedObject<ItemBindings['objects']['Item']>;
+
+function sdkItem(id: string, name = id): Item {
+  return { ref: { type: 'Item', id }, revision: 1, properties: { name } };
+}
+
+function sdkObjectSet(fetch: typeof globalThis.fetch) {
+  const client = new OntologyClient({ baseUrl: 'https://sdk.example', token: 'sdk-test-token', fetch });
+  return new TypedOntologyClient<ItemBindings>(client).objectSet('Item');
+}
+
+test('typed object reads preserve request options and follow short and empty pages', async () => {
+  const first = sdkItem('1');
+  const last = sdkItem('2');
+  const responses = new Map<string, QueryResult<Item>>([
+    ['start', { items: [first], cursor: 'empty' }],
+    ['empty', { items: [], cursor: 'last' }],
+    ['last', { items: [last] }],
+  ]);
+  const abort = new AbortController();
+  const options = { scenarioId: 'scenario', taskId: 'task', organization: 'org', signal: abort.signal };
+  const requested: string[] = [];
+  const objectSet = sdkObjectSet(async (_url, init) => {
+    const { query, ...scope } = JSON.parse(String(init?.body));
+    const { cursor, ...spec } = query;
+    assert.deepEqual(spec, {
+      type: 'Item', where: { name: 'value' }, orderBy: [{ property: 'name', direction: 'asc' }],
+      select: ['name'], limit: 2, from: { object: { type: 'Category', id: 'books' }, link: 'items' },
+    });
+    assert.deepEqual(scope, { scenarioId: 'scenario', taskId: 'task', organization: 'org' });
+    assert.equal(init?.signal, abort.signal);
+    requested.push(cursor);
+    assert.ok(responses.has(cursor));
+    return Response.json(responses.get(cursor));
+  }).where({ name: 'value' }).orderBy([{ property: 'name', direction: 'asc' }])
+    .select(['name']).limit(2).from({ type: 'Category', id: 'books' }, 'items').cursor('start');
+
+  assert.deepEqual(await objectSet.fetch(options), responses.get('start'));
+  const pages = objectSet.pages(options);
+  const items = objectSet.iterate(options);
+  assert.deepEqual(requested.splice(0), ['start']);
+  const seenPages = [];
+  for await (const page of pages) seenPages.push(page);
+  assert.deepEqual(seenPages, [...responses.values()]);
+  assert.deepEqual(requested.splice(0), ['start', 'empty', 'last']);
+  const seenItems = [];
+  for await (const item of items) seenItems.push(item);
+  assert.deepEqual(seenItems, [first, last]);
+  assert.deepEqual(requested.splice(0), ['start', 'empty', 'last']);
+  assert.deepEqual(await objectSet.all({ ...options, maxObjects: 2 }), [first, last]);
+  assert.deepEqual(requested, ['start', 'empty', 'last']);
+});
+
+test('typed object collection enforces cumulative item and UTF-8 byte limits', async () => {
+  const first = sdkItem('1', '汉🙂');
+  const last = sdkItem('2', 'a'.repeat(4096));
+  const totalBytes = Buffer.byteLength(JSON.stringify([first, last]));
+  let requests = 0;
+  const objectSet = sdkObjectSet(async (_url, init) => {
+    requests++;
+    const cursor = JSON.parse(String(init?.body)).query.cursor;
+    return Response.json(cursor ? { items: [last], cursor: 'unneeded' } : { items: [first], cursor: 'last' });
+  });
+  const complete = sdkObjectSet(async (_url, init) => {
+    const cursor = JSON.parse(String(init?.body)).query.cursor;
+    if (cursor === 'end') return Response.json({ items: [] });
+    return Response.json(cursor ? { items: [last], cursor: 'end' } : { items: [first], cursor: 'last' });
+  });
+  assert.deepEqual(await complete.all({ maxObjects: 2, maxBytes: totalBytes }), [first, last]);
+  await assert.rejects(objectSet.all({ maxObjects: 1 }), error => {
+    assert.ok(error instanceof TypedObjectSetBudgetError);
+    assert.deepEqual([error.budget, error.limit, error.attempted], ['maxObjects', 1, 2]);
+    return true;
+  });
+  assert.equal(requests, 2);
+  await assert.rejects(objectSet.all({ maxBytes: totalBytes - 1 }), error => {
+    assert.ok(error instanceof TypedObjectSetBudgetError);
+    assert.deepEqual([error.budget, error.limit, error.attempted], ['maxBytes', totalBytes - 1, totalBytes]);
+    return true;
+  });
+  assert.equal(requests, 4);
+  await assert.rejects(objectSet.cursor('last').all({ maxBytes: 1024 }), {
+    name: 'TypedObjectSetBudgetError', budget: 'maxBytes', limit: 1024,
+    attempted: Buffer.byteLength(JSON.stringify([last])),
+  });
+  assert.equal(requests, 5);
+  for (const maxObjects of [NaN, Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(objectSet.all({ maxObjects }), RangeError);
+  }
+  await assert.rejects(objectSet.all({ maxBytes: 1 }), RangeError);
+  assert.equal(requests, 5);
+  const empty = sdkObjectSet(async () => Response.json({ items: [] }));
+  assert.deepEqual(await empty.all({ maxObjects: 0, maxBytes: 2 }), []);
+});
+
+test('typed object collection applies both budgets by default', async () => {
+  let requests = 0;
+  const many = sdkObjectSet(async () => Response.json({
+    items: Array.from({ length: 100 }, (_, index) => sdkItem(String(index))),
+    cursor: String(++requests),
+  }));
+  await assert.rejects(many.all(), {
+    name: 'TypedObjectSetBudgetError', budget: 'maxObjects', limit: 1000, attempted: 1001,
+  });
+  assert.equal(requests, 11);
+  const large = sdkObjectSet(async () => Response.json({ items: [sdkItem('1', 'a'.repeat(4 * 1024 * 1024))] }));
+  await assert.rejects(large.all(), {
+    name: 'TypedObjectSetBudgetError', budget: 'maxBytes', limit: 4 * 1024 * 1024,
+  });
+});
+
+test('typed object streams stop lazily and preserve cancellation reasons', async () => {
+  let requests = 0;
+  const first = sdkItem('1');
+  const objectSet = sdkObjectSet(async () => {
+    requests++;
+    return Response.json({ items: [first, sdkItem('2')], cursor: 'next' });
+  });
+  for await (const page of objectSet.pages()) {
+    assert.equal(page.cursor, 'next');
+    break;
+  }
+  for await (const item of objectSet.iterate()) {
+    assert.deepEqual(item, first);
+    break;
+  }
+  assert.equal(requests, 2);
+
+  const abort = new AbortController();
+  const reason = new Error('cancel object read');
+  const items = objectSet.iterate({ signal: abort.signal });
+  assert.deepEqual(await items.next(), { value: first, done: false });
+  abort.abort(reason);
+  await assert.rejects(items.next(), error => error === reason);
+  await assert.rejects(objectSet.all({ signal: abort.signal }), error => error === reason);
+  assert.equal(requests, 3);
+
+  const inFlight = new AbortController();
+  const duringFetch = sdkObjectSet(async (_url, init) => {
+    assert.equal(init?.signal, inFlight.signal);
+    inFlight.abort(reason);
+    return Response.json({ items: [first] });
+  });
+  await assert.rejects(duringFetch.pages({ signal: inFlight.signal }).next(), error => error === reason);
+});
+
+test('typed object pagination rejects repeated cursors and keeps HTTP errors intact', async () => {
+  let requests = 0;
+  const repeated = sdkObjectSet(async () => {
+    assert.ok(++requests <= 3, 'cursor cycle must terminate');
+    return Response.json({ items: [], cursor: requests % 2 ? 'b' : 'a' });
+  }).cursor('a');
+  await assert.rejects(repeated.all(), /cursor did not advance/);
+  assert.equal(requests, 3);
+  const stalled = sdkObjectSet(async () => Response.json({ items: [], cursor: 'same' })).cursor('same');
+  await assert.rejects(stalled.pages().next(), /cursor did not advance/);
+
+  const denied = sdkObjectSet(async (_url, init) => {
+    const cursor = JSON.parse(String(init?.body)).query.cursor;
+    return cursor
+      ? Response.json({ error: 'Forbidden', requestId: 'query-2' }, { status: 403 })
+      : Response.json({ items: [sdkItem('1')], cursor: 'denied' });
+  });
+  const isDenied = (error: unknown) => error instanceof OntologyHttpError &&
+    error.status === 403 && error.requestId === 'query-2' && error.message === 'Forbidden';
+  await assert.rejects(denied.cursor('denied').fetch(), isDenied);
+  await assert.rejects(denied.all(), isDenied);
+  const items = denied.iterate();
+  assert.equal((await items.next()).done, false);
+  await assert.rejects(items.next(), isDenied);
+});
 
 function baseDoc(): OntologyDocument {
   return {
