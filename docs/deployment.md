@@ -17,3 +17,103 @@ Successful `main` pushes retain the exact three verified packs and their manifes
 - `manifest.json`
 
 To distribute a new platform version, bump the Engine and SDK package versions together and use a fresh version tag on that tested `main` commit. Release operators can then dispatch **Publish verified Foundry release** on `main` with its push run ID and tag. Configure required reviewers on the `foundry-release` GitHub Environment and enable repository release immutability before relying on server-enforced approval or retention. The workflow checks the tag, source, workflow provenance, artifact set and each digest before creating the GitHub Release. Application environments continue to adopt releases explicitly.
+
+## Accepting a local Query Kernel with Object Set bounds
+
+Use this gate for a candidate that includes the `setBounds` contract and its
+[frontier tests](../tests/e2e/kernel-frontiers.test.ts) from #91. A release
+manifest covers native **source**. The separate Query kernel workflow tests
+a debug build. Neither verifies which executable a Solution stages.
+
+### Build and identify the candidate
+
+Run in Bash in an isolated checkout of the approved commit. Supply its full
+`SOURCE` SHA, numeric `VERSION` (without v), and absolute `PACKS` directory
+from the verified main run. Supply the hex `MANIFEST_SHA256` from the trusted
+release record. Use the target platform's toolchain.
+
+```bash
+set -euo pipefail
+test "$(git rev-parse HEAD)" = "${SOURCE:?}"
+test -z "$(git status --porcelain)"
+test "$(node -p "require('./package.json').version")" = "${VERSION:?}"
+test "$(shasum -a 256 "${PACKS:?}/manifest.json" | cut -d ' ' -f1)" = "${MANIFEST_SHA256:?}"
+node scripts/verify-release-packs.mjs "$PACKS" "$VERSION" "$SOURCE"
+work=$(mktemp -d)
+mkdir "$work/native" "$work/expected"
+tar -xzf "$PACKS/mdn-foundry-native-src-$VERSION.tar.gz" -C "$work/native"
+git archive "$SOURCE" kernel | tar -xf - -C "$work/expected"
+diff -r "$work/expected/kernel" "$work/native/kernel"
+rustc -Vv
+cargo -V
+git rev-parse "$SOURCE:kernel"
+shasum -a 256 "$work/native/kernel/Cargo.lock"
+cargo build --locked --release --manifest-path "$work/native/kernel/Cargo.toml" \
+  --target-dir "$work/target" --bin eigos-kernel
+built="$work/target/release/eigos-kernel"
+shasum -a 256 "$built"
+```
+
+Retain this output with the source SHA, platform, build flags and pack digests.
+Keep the whole workspace including `kernel/crates/eigos-kernel-core`.
+The lock alone cannot identify the build. For example, v0.20.2 and #91
+(`28da7e19`) share a Cargo.lock but differ in query handling.
+
+### Verify staged bytes and routing
+
+Use the effective absolute `KERNEL_BIN` as `STAGED` and its approved canonical
+destination as `EXPECTED_PATH`. Resolve each setting in order of precedence
+`FOUNDRY_ > MDN_FOUNDRY_ > EIGOS_`. Confirm `KERNEL=route` for routed reads
+(`off` is the default, `shadow` answers from PostgreSQL). A nonempty
+`KERNEL_URL` selects a service ahead of the binary. In that case require
+separate verification of the service artifact and routed requests at that
+endpoint. The fixture below starts its own local kernel.
+
+Use Node 22.22.3 and a disposable PostgreSQL 17 fixture as in
+[Query kernel CI](../.github/workflows/kernel.yml). Set `EIGOS_TEST_DATABASE_URL`
+only to that fixture on 127.0.0.1 with password `synthetic-only`.
+
+```bash
+npm ci --no-audit --no-fund
+[[ "${STAGED:?}" = /* ]]
+test -x "$STAGED"
+test "$(realpath "$STAGED")" = "${EXPECTED_PATH:?}"
+shasum -a 256 "$STAGED"
+cmp "$built" "$STAGED"
+export EIGOS_KERNEL_BIN="$STAGED"
+: "${EIGOS_TEST_DATABASE_URL:?}"
+node --import tsx --test --test-reporter=tap tests/e2e/kernel-frontiers.test.ts \
+  | tee "$work/frontiers.tap"
+grep -Eq '^ok [0-9]+ - Object Set page limits count visible members and each selected frontier$' "$work/frontiers.tap"
+grep -qx '# skipped 0' "$work/frontiers.tap"
+```
+
+Require Rust cursors on both pages at 9,999 and 10,000 visible members.
+At 10,001 even a two-item complete scan must decline in Rust and report
+`LIMIT_EXCEEDED` through the reference. Check intermediate frontiers and
+authorized candidates before reduction. Stored aggregation can count all
+10,001 rows in one group but must reject 10,001 groups.
+
+**Negative control.** In the same isolated candidate checkout, repeat the
+test with a known pre-#91 binary built from v0.20.2. First confirm `cmp`
+rejects it. Then run the test directly to check the independent route signal.
+
+```bash
+test -x "${OLD_BIN:?}"
+if cmp -s "$built" "$OLD_BIN"; then exit 1; else test "$?" -eq 1; fi
+if EIGOS_KERNEL_BIN="$OLD_BIN" node --import tsx --test --test-reporter=tap \
+  tests/e2e/kernel-frontiers.test.ts >"$work/old.tap" 2>&1; then exit 1; fi
+grep -F 'first page came from the Rust kernel' "$work/old.tap"
+```
+
+The old request decoder rejects `setBounds` with HTTP 422. PostgreSQL can
+still return correct pages, so a healthy endpoint or correct totals alone
+cannot establish routing. An unset binary can also skip the suite.
+
+**Rollback.** On any mismatch stop promotion. Keep the previous verified
+Engine, executable, hashes and effective routing configuration together.
+For an authorized rollback restore that pair and configuration, recheck
+the resolved path and digest, then rerun its matching smoke tests and
+independently confirm actual route use. Restart pagination from page one
+when a kernel cursor expires. Record any approved PostgreSQL-only fallback
+as degraded operation until routed acceptance passes.
