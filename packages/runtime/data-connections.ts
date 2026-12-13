@@ -2204,6 +2204,7 @@ export class InputSnapshots {
       if (!existing.rows[0]) throw new Conflict('Failed to load existing input snapshot');
       const existingRecord = mapSnapshotRow(existing.rows[0], connection.name, true);
       access.requireDataClassification(existingRecord.classification);
+      this.requireActivePayload(existingRecord.id, existing.rows[0].payload_expired_at);
       if (existingRecord.completeInput && !completeInput)
         throw new Conflict('Capture completeness differs from the existing observation; capture at a new observedAt');
       return existingRecord;
@@ -2236,6 +2237,10 @@ export class InputSnapshots {
   }
 
   async get(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql): Promise<InputSnapshotRecord> {
+    return (await this.loadSnapshot(access, model, snapshotId, client)).snapshot;
+  }
+
+  private async loadSnapshot(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql) {
     const id = z.uuid().parse(snapshotId);
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
@@ -2255,7 +2260,7 @@ export class InputSnapshots {
     authorizeDatasourceAccess(access, model, datasource, false);
     const record = mapSnapshotRow(row, String(row.connection_name), false);
     access.requireDataClassification(record.classification);
-    return record;
+    return { snapshot: record, row };
   }
 
   async list(access: Access, model: PublishedOntology, connectionName?: string, client?: Sql): Promise<InputSnapshotRecord[]> {
@@ -2297,16 +2302,9 @@ export class InputSnapshots {
     snapshot: InputSnapshotRecord;
     rows: { rowLocator: string; data: Record<string, unknown> }[];
   }> {
-    const snapshot = await this.get(access, model, snapshotId, client);
-    const metaRow = await this.db.withOwner(access.actorOwner, async () => {
-      const result = await this.db.query(
-        `SELECT capture_options FROM ${this.db.schema}.input_snapshots WHERE id=$1`,
-        [snapshot.id],
-        client,
-      );
-      return result.rows[0];
-    });
-    if (!metaRow) throw new NotFound('Input snapshot not found');
+    const { snapshot, row: metaRow } = await this.loadSnapshot(access, model, snapshotId, client);
+    // A newer observation can legitimately put the same bytes back at this path.
+    this.requireActivePayload(snapshot.id, metaRow.payload_expired_at);
     const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
     let bytes: Buffer<ArrayBuffer>;
     try {
@@ -2341,12 +2339,15 @@ export class InputSnapshots {
     // SELECT * keeps this working on a database that the payload retention upgrade has not reached yet.
     const row = await this.db.withOwner(access.actorOwner, async () => (await this.db.query(
       `SELECT * FROM ${this.db.schema}.input_snapshots WHERE id=$1`, [snapshotId], client)).rows[0]);
-    const expiredAt = row?.payload_expired_at;
+    this.requireActivePayload(snapshotId, row?.payload_expired_at);
+    return new Conflict(`Input snapshot ${snapshotId} payload is missing from snapshot storage; capture a new snapshot`);
+  }
+
+  private requireActivePayload(snapshotId: string, expiredAt: unknown) {
     if (expiredAt) {
       const when = expiredAt instanceof Date ? expiredAt.toISOString() : new Date(String(expiredAt)).toISOString();
-      return new Conflict(`Input snapshot ${snapshotId} payload expired under snapshot retention at ${when}; capture a new snapshot`);
+      throw new Conflict(`Input snapshot ${snapshotId} payload expired under snapshot retention at ${when}; capture a new snapshot with a new observedAt`);
     }
-    return new Conflict(`Input snapshot ${snapshotId} payload is missing from snapshot storage; capture a new snapshot`);
   }
 
   async previewRows(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<{
