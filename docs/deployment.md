@@ -34,6 +34,7 @@ release record. Use the target platform's toolchain.
 
 ```bash
 set -euo pipefail
+if [[ -n "${NODE_OPTIONS:-}" ]]; then echo 'Unset NODE_OPTIONS for acceptance' >&2; exit 1; fi
 test "$(git rev-parse HEAD)" = "${SOURCE:?}"
 test -z "$(git status --porcelain)"
 test "$(node -p "require('./package.json').version")" = "${VERSION:?}"
@@ -76,9 +77,13 @@ Use Node 22.22.3 and a disposable PostgreSQL 17 fixture as in
 [Query kernel CI](../.github/workflows/kernel.yml). Set `EIGOS_TEST_DATABASE_URL`
 only to that fixture on 127.0.0.1 with password `synthetic-only`. Run the
 blocks in order in one Bash script so `built` and `work` come from this build.
+Leave `NODE_OPTIONS` unset. Node can filter out subtests without counting them
+as skipped. Compare the actual TAP success lines with the complete expected
+list for this Node version. Review any change to the list against the tests.
 
 ```bash
 set -euo pipefail
+if [[ -n "${NODE_OPTIONS:-}" ]]; then echo 'Unset NODE_OPTIONS for acceptance' >&2; exit 1; fi
 npm ci --no-audit --no-fund
 [[ "${STAGED:?}" = /* ]]
 test -x "$STAGED"
@@ -89,15 +94,26 @@ export EIGOS_KERNEL_BIN="$STAGED"
 : "${EIGOS_TEST_DATABASE_URL:?}"
 node --import tsx --test --test-reporter=tap tests/e2e/kernel-frontiers.test.ts \
   | tee "$work/frontiers.tap"
-grep -Eq '^ok [0-9]+ - Object Set page limits count visible members and each selected frontier$' "$work/frontiers.tap"
-for size in 9999 10000; do
-  grep -Eq "^[[:space:]]+ok [0-9]+ - scan of $size members returns equivalent pages and stable continuations$" "$work/frontiers.tap"
-done
-grep -Eq '^[[:space:]]+ok [0-9]+ - 10,001 complete scan members fail even on a two-item page$' "$work/frontiers.tap"
-grep -Eq '^# pass [1-9][0-9]*$' "$work/frontiers.tap"
-for status in fail cancelled skipped todo; do
-  grep -qx "# $status 0" "$work/frontiers.tap"
-done
+grep -E '^[[:space:]]*ok [0-9]+ - |^# (tests|pass|fail|cancelled|skipped|todo) ' \
+  "$work/frontiers.tap" > "$work/results.txt"
+diff -u - "$work/results.txt" <<'EXPECTED'
+    ok 1 - linked aggregates record exactly the optional target field reads made by the reference
+ok 1 - bounded traversals, intersections and directional differences match the reference for an installed Ontology
+    ok 1 - scan of 9999 members returns equivalent pages and stable continuations
+    ok 2 - scan of 10000 members returns equivalent pages and stable continuations
+    ok 3 - 10,001 complete scan members fail even on a two-item page
+    ok 4 - an oversized intermediate result fails before a later reduction
+    ok 5 - the authorized pre-filter candidates have their own limit
+    ok 6 - stored reductions preserve their full input and bound groups separately
+    ok 7 - tenant and row filters precede any visible member or frontier limit
+ok 2 - Object Set page limits count visible members and each selected frontier
+# tests 10
+# pass 10
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+EXPECTED
 ```
 
 Require Rust cursors on both pages at 9,999 and 10,000 visible members.
@@ -112,6 +128,7 @@ rejects it. Then run the test directly to check the independent route signal.
 
 ```bash
 set -euo pipefail
+if [[ -n "${NODE_OPTIONS:-}" ]]; then echo 'Unset NODE_OPTIONS for acceptance' >&2; exit 1; fi
 test -x "${OLD_BIN:?}"
 if cmp -s "$built" "$OLD_BIN"; then exit 1; else test "$?" -eq 1; fi
 if EIGOS_KERNEL_BIN="$OLD_BIN" node --import tsx --test --test-reporter=tap \
