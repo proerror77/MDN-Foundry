@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { ontologyName, type OntologyDocument } from '../ontology/schema.js';
+import { evaluationActor, readSolutionEvaluationGuard, requireSolutionEvidence, solutionEvaluationGuard, staleEvidence, type SolutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { Access } from './access.js';
 import {
   CandidateBundles,
@@ -167,15 +168,17 @@ export const alignSolutionInstallationSchema = z.strictObject({
   overlay: z.record(z.string(), z.unknown()),
 });
 
-export const prepareSolutionRollbackSchema = z.strictObject({
+const solutionRollbackRequestSchema = z.object({
   installationId: z.uuid(),
   expectedRelease: digestHexSchema,
   expectedBundleDigest: digestHexSchema,
   targetRelease: digestHexSchema,
   expectedRuntimeId: digestHexSchema,
 });
+export const prepareSolutionRollbackSchema = z.strictObject(solutionRollbackRequestSchema.shape)
+  .extend(solutionEvaluationGuard.partial().shape);
 
-type SolutionRollbackInput = z.infer<typeof prepareSolutionRollbackSchema>;
+type SolutionRollbackRequest = z.infer<typeof solutionRollbackRequestSchema>;
 
 interface SolutionAlignmentReceipt {
   installationId: string;
@@ -215,8 +218,10 @@ export interface SolutionInstallationRecord {
     connectionNames: string[];
     baseInstallationId?: string;
     alignmentBundleDigest?: string;
+    evaluationGuard?: SolutionEvaluationGuard;
+    evaluationActivation?: { actor: string; evidenceIds: string[] };
     rollback?: {
-      request: SolutionRollbackInput;
+      request: SolutionRollbackRequest;
       targetInstallationId: string;
       targetBundleDigest: string;
       targetDefinitionDigest: string;
@@ -780,7 +785,7 @@ export class SolutionInstaller {
   }
 
   private async stage(access: Access, model: PublishedOntology, resolved: ResolvedCustomerSolution,
-    tx: Sql, previous?: SolutionInstallationRecord, alignment?: SolutionAlignmentReceipt) {
+    tx: Sql, previous?: SolutionInstallationRecord, alignment?: SolutionAlignmentReceipt, evaluationGuard?: SolutionEvaluationGuard) {
     const connections: DataConnectionRecord[] = [];
     const stagedConnections: z.output<typeof registerDataConnectionSchema>[] = [];
     const stagedConnectionBaselines: Record<string, string> = {};
@@ -818,6 +823,7 @@ export class SolutionInstaller {
       ...(stagedConnections.length ? { stagedConnections, stagedConnectionBaselines } : {}),
       ...(previous ? { baseInstallationId: previous.id, requiredPolicies: resolved.requiredPolicies } : {}),
       ...(alignment ? { alignmentBundleDigest: alignment.bundleDigest } : {}),
+      ...(evaluationGuard ? { evaluationGuard } : {}),
       pipelines: refs, views: resolved.views,
     };
     const installation = await this.insertReceipt(access, model, resolved, bundle.bundleDigest, details, tx, Boolean(previous));
@@ -1039,7 +1045,9 @@ export class SolutionInstaller {
     }));
   }
 
-  async prepareUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown) {
+  async prepareUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown,
+    evidence?: Partial<SolutionEvaluationGuard>) {
+    const guard = evidence && readSolutionEvaluationGuard(evidence);
     const resolved = this.resolve(access, metadata, pkg, overlay);
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
@@ -1047,6 +1055,7 @@ export class SolutionInstaller {
       const previous = await this.current(access, resolved, tx);
       if (!previous) throw new NotFound(`No active installation found for customer "${resolved.customerId}" and solution "${resolved.solutionId}"`);
       const active = await metadata.active(metadata.ontologyId, tx);
+      if (guard && digest(await this.bundles.getFullPolicy(access, active, tx)) !== guard.evaluationPolicyDigest) throw staleEvidence();
       const alignment = await this.alignment(previous, tx);
       if (active.release !== (alignment?.ontologyRelease ?? previous.ontologyRelease)) throw new Conflict('Live Ontology no longer matches the installed Solution release');
       const { rows } = await this.db.query(
@@ -1058,11 +1067,15 @@ export class SolutionInstaller {
       );
       let result;
       if (rows[0]) {
-        result = await this.readReceipt(access, metadata, bindings, resolved, mapInstallationRow(rows[0]), tx);
+        const existing = mapInstallationRow(rows[0]);
+        if (digest(existing.details.evaluationGuard ?? null) !== digest(guard ?? null)) {
+          throw new Conflict('The prepared upgrade already belongs to a different evaluation plan');
+        }
+        result = await this.readReceipt(access, metadata, bindings, resolved, existing, tx);
         if (result.bundle.state === 'superseded') throw new Conflict('Prepared Solution bundle has been superseded');
       } else {
         const model = await asCatalog(() => metadata.prepare(resolved.resolvedDocument, bindings, publisher, undefined, undefined, undefined, tx));
-        const staged = await this.stage(access, model, resolved, tx, previous, alignment);
+        const staged = await this.stage(access, model, resolved, tx, previous, alignment, guard);
         result = staged;
         await asCatalog(() => this.db.query(
           `UPDATE ${this.db.schema}.releases SET solution_installation_id=$2 WHERE digest=$1`,
@@ -1076,40 +1089,48 @@ export class SolutionInstaller {
 
   async prepareRollback(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, raw: unknown) {
     const input = prepareSolutionRollbackSchema.parse(raw);
+    const guard = readSolutionEvaluationGuard(input);
+    const request = solutionRollbackRequestSchema.parse(input);
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
       await publisher.refresh(tx);
       access.requireWriteScope(access.principal.owner);
       access.require(metadata.ontologyId, 'edit_definition', metadata.ontologyId);
       publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
-      const source = await this.getInstallation(access, input.installationId, tx);
-      if (source.ontology !== metadata.ontologyId || source.ontologyRelease !== input.expectedRelease
-        || source.bundleDigest !== input.expectedBundleDigest || !source.details.baseInstallationId) {
+      const source = await this.getInstallation(access, request.installationId, tx);
+      if (source.ontology !== metadata.ontologyId || source.ontologyRelease !== request.expectedRelease
+        || source.bundleDigest !== request.expectedBundleDigest || !source.details.baseInstallationId) {
         throw new Conflict('Rollback requires the exact activated Solution upgrade');
       }
       const target = await this.getInstallation(access, source.details.baseInstallationId, tx);
       const alignment = await this.alignment(target, tx);
       if (target.owner !== source.owner || target.customerId !== source.customerId || target.solutionId !== source.solutionId
-        || target.ontology !== source.ontology || target.state !== 'superseded' || input.targetRelease !== (alignment?.ontologyRelease ?? target.ontologyRelease)
+        || target.ontology !== source.ontology || target.state !== 'superseded' || request.targetRelease !== (alignment?.ontologyRelease ?? target.ontologyRelease)
         || (alignment?.bundleDigest ?? null) !== (source.details.alignmentBundleDigest ?? null)) {
         throw new Conflict('Rollback target is not the original upgrade baseline');
       }
       const targetBundleDigest = alignment?.bundleDigest ?? target.bundleDigest;
       if (!targetBundleDigest) throw new Conflict('Rollback baseline has no Solution bundle');
-      const targetModel = await metadata.get(input.targetRelease, tx);
+      const targetModel = await metadata.get(request.targetRelease, tx);
       const targetPackageDigest = alignment?.packageDigest ?? target.packageDigest;
       const live = await asCatalog(() => metadata.lockSolutionPublication(tx));
       const { rows: [existing] } = await this.db.query(
         `SELECT * FROM ${this.db.schema}.solution_installations
          WHERE owner=$1 AND ontology=$2 AND details->'rollback'->'request'=$3::jsonb
            AND state IN ('upgrade_prepared','installed')
-         ORDER BY sequence DESC LIMIT 1`, [source.owner, source.ontology, JSON.stringify(input)], tx,
+         ORDER BY sequence DESC LIMIT 1`, [source.owner, source.ontology, JSON.stringify(request)], tx,
       );
-      if (existing && ((existing.state === 'upgrade_prepared' && source.state === 'installed' && live.release === source.ontologyRelease)
+      const existingInstallation = existing && mapInstallationRow(existing);
+      if (existingInstallation && digest(existingInstallation.details.evaluationGuard ?? null) !== digest(guard ?? null)) {
+        throw staleEvidence();
+      }
+      if (existingInstallation && ((existing.state === 'upgrade_prepared' && source.state === 'installed' && live.release === source.ontologyRelease)
         || (existing.state === 'installed' && source.state === 'superseded' && live.release === existing.ontology_release))) {
-        return { installation: mapInstallationRow(existing), preparedRelease: String(existing.ontology_release),
+        return { installation: existingInstallation, preparedRelease: String(existing.ontology_release),
           bundleDigest: String(existing.bundle_digest) };
       }
+      if (guard && digest(await this.bundles.getFullPolicy(access, live, tx)) !== guard.evaluationPolicyDigest) throw staleEvidence();
+      if (source.details.evaluationGuard && !guard) throw staleEvidence();
       if (source.state !== 'installed' || live.release !== source.ontologyRelease) {
         throw new Conflict('Rollback source is no longer the active installation and publication');
       }
@@ -1131,7 +1152,7 @@ export class SolutionInstaller {
       }
       const model = await asCatalog(async () => {
         const staged = await metadata.prepareRollback(targetModel.release, bindings, publisher, undefined, undefined, { client: tx });
-        if (staged.runtimeId !== input.expectedRuntimeId) throw new Conflict('Rollback host runtime changed');
+        if (staged.runtimeId !== request.expectedRuntimeId) throw new Conflict('Rollback host runtime changed');
         await metadata.requireLosslessRollback(live, staged, tx);
         return staged;
       });
@@ -1148,8 +1169,9 @@ export class SolutionInstaller {
       const installation = await this.insertReceipt(access, model, identity, bundle.bundleDigest, {
         parameters: target.details.parameters, connectionNames: [], pipelines: {}, views: target.details.views,
         baseInstallationId: source.id,
+        ...(guard ? { evaluationGuard: guard } : {}),
         rollback: {
-          request: input, targetInstallationId: target.id, targetBundleDigest, targetPackageDigest,
+          request, targetInstallationId: target.id, targetBundleDigest, targetPackageDigest,
           targetDefinitionDigest: targetModel.digest, historicalRuntimeId: targetModel.runtimeId,
           sourceDefinitionDigest: live.digest, sourceRuntimeId: live.runtimeId, sourcePackageDigest: source.packageDigest,
         },
@@ -1161,7 +1183,8 @@ export class SolutionInstaller {
     }, true));
   }
 
-  async activateUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, installationId: string) {
+  async activateUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, installationId: string,
+    evidenceIds: readonly string[] = []) {
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
       access.requireWriteScope(access.principal.owner);
@@ -1170,13 +1193,19 @@ export class SolutionInstaller {
       const live = await metadata.active(metadata.ontologyId, tx);
       await publisher.refresh(tx);
       publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+      const guard = pending.details.evaluationGuard;
       if (pending.state === 'installed' && live.release === pending.ontologyRelease) {
+        const activation = pending.details.evaluationActivation;
+        if (guard && (!activation || activation.actor !== evaluationActor(access)
+          || (evidenceIds.length && digest([...evidenceIds].sort()) !== digest(activation.evidenceIds)))) throw staleEvidence();
         metadata.checkBindings(live, bindings);
         return { installation: pending, model: live };
       }
+      if (guard && (pending.state !== 'upgrade_prepared' || !pending.bundleDigest)) throw staleEvidence();
       if (pending.state !== 'upgrade_prepared' || !pending.bundleDigest) throw new Conflict('Installation is not a prepared Solution upgrade');
       const model = await metadata.get(pending.ontologyRelease, tx);
       const bundle = await this.bundles.get(access, model, pending.bundleDigest, tx);
+      if (guard && bundle.state === 'superseded') throw staleEvidence();
       if (bundle.state === 'superseded') throw new Conflict('Prepared Solution bundle has been superseded');
       const { rows: [base] } = await this.db.query(
         `SELECT * FROM ${this.db.schema}.solution_installations WHERE owner=$1 AND ontology=$2 AND customer_id=$3 AND solution_id=$4 AND state='installed'
@@ -1187,7 +1216,38 @@ export class SolutionInstaller {
         || (pending.details.alignmentBundleDigest ?? null) !== (alignment?.bundleDigest ?? null)
         || bundle.baseBundleDigest !== (alignment?.bundleDigest ?? base.bundle_digest)
         || ((alignment?.ontologyRelease ?? base.ontology_release) !== live.release && live.release !== pending.ontologyRelease)) {
+        if (guard) throw staleEvidence();
         throw new Conflict('Prepared upgrade no longer matches the current installation');
+      }
+      if (!guard && evidenceIds.length) throw staleEvidence();
+      if (guard) {
+        try {
+          await asCatalog(() => metadata.fenceSolutionEvaluation(tx));
+        } catch (error) {
+          if ((error as { code?: string }).code === '55P03') throw staleEvidence();
+          throw error;
+        }
+      }
+      await asCatalog(async () => {
+        if (pending.details.rollback) {
+          const { request } = pending.details.rollback;
+          if (base.id !== request.installationId || live.release !== request.expectedRelease
+            || base.bundle_digest !== request.expectedBundleDigest || model.runtimeId !== request.expectedRuntimeId) {
+            throw new Conflict('Rollback no longer owns the active installation and release');
+          }
+          await metadata.requireLosslessRollback(live, model, tx);
+        }
+      });
+      if (guard) {
+        await access.refresh(tx);
+        access.requireWriteScope(access.principal.owner);
+        await publisher.refresh(tx);
+        publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+        const currentBundle = await this.bundles.get(access, model, bundle.bundleDigest, tx);
+        if (currentBundle.state === 'superseded'
+          || digest(await this.bundles.getFullPolicy(access, model, tx)) !== guard.evaluationPolicyDigest) throw staleEvidence();
+        const basis = await asCatalog(() => metadata.solutionEvaluationBasis(live, model, access.readableScopes, tx));
+        await requireSolutionEvidence(this.db, access, pending, live.release, model, basis, evidenceIds, tx);
       }
       for (const spec of pending.details.stagedConnections ?? []) {
         const baseline = pending.details.stagedConnectionBaselines?.[spec.name];
@@ -1202,14 +1262,6 @@ export class SolutionInstaller {
         await this.connections.register(access, model, spec, tx);
       }
       await asCatalog(async () => {
-        if (pending.details.rollback) {
-          const { request } = pending.details.rollback;
-          if (base.id !== request.installationId || live.release !== request.expectedRelease
-            || base.bundle_digest !== request.expectedBundleDigest || model.runtimeId !== request.expectedRuntimeId) {
-            throw new Conflict('Rollback no longer owns the active installation and release');
-          }
-          await metadata.requireLosslessRollback(live, model, tx);
-        }
         await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
         if (live.release === pending.ontologyRelease) {
           // Pre-atomicity versions could publish the release and crash before updating the installation.
@@ -1223,8 +1275,10 @@ export class SolutionInstaller {
       });
       await this.db.query(`UPDATE ${this.db.schema}.solution_installations SET state='superseded' WHERE id=$1 AND owner=$2`, [base.id, pending.owner], tx);
       const { rows: [row] } = await this.db.query(
-        `UPDATE ${this.db.schema}.solution_installations SET state='installed' WHERE id=$1 AND owner=$2 AND state='upgrade_prepared' RETURNING *`,
-        [pending.id, pending.owner], tx,
+        `UPDATE ${this.db.schema}.solution_installations SET state='installed', details=details || $3::jsonb
+         WHERE id=$1 AND owner=$2 AND state='upgrade_prepared' RETURNING *`,
+        [pending.id, pending.owner, JSON.stringify(guard
+          ? { evaluationActivation: { actor: evaluationActor(access), evidenceIds: [...evidenceIds].sort() } } : {})], tx,
       );
       if (!row) throw new Conflict('Prepared installation changed concurrently');
       return { installation: mapInstallationRow(row), model };

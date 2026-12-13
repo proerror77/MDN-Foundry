@@ -25,6 +25,11 @@ export class InvalidInput extends Error {}
 export class Unauthorized extends Error {}
 export class PermissionDenied extends Error {}
 export class Conflict extends Error {}
+export class SolutionActivationConflict extends Conflict {
+  constructor(readonly reason: 'SOLUTION_EVALUATION_STALE' | 'SOLUTION_ROLLBACK_DATA_CONFLICT', message: string, options?: ErrorOptions) {
+    super(message, options);
+  }
+}
 export class NotFound extends Error {}
 /** A local runtime dependency is temporarily saturated. The same request can be retried later. */
 export class ServiceUnavailable extends Error {}

@@ -7,10 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
+import { digest } from '../packages/core/identity.js';
 import { readConfig } from '../packages/core/config.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { withScenarioEvaluation } from '../packages/runtime/functions.js';
+import { trialScenariosSchema } from '../packages/runtime/scenario-evaluation.js';
 import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -200,4 +204,176 @@ test('existing Solution alignment and guarded rollback across real HTTP and inde
   await assert.rejects(sdk.activateSolutionUpgrade(revert.installation.id), withStatus(409));
   await assert.rejects(sdk.alignSolutionInstallation(alignment), withStatus(409));
   await assertOther();
+});
+
+test('guarded Solution evidence fences live writes, policy and Object Set drift across upgrade and rollback', async t => {
+  const f = await fixture();
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  const reader = new Database(url, f.schema);
+  const storage = await mkdtemp(join(tmpdir(), 'solution-evidence-'));
+  const options = { dataConnections: { allowedInputRoots: [storage], snapshotStorageRoot: storage } };
+  t.after(async () => {
+    await reader.close();
+    await f.close();
+    await rm(storage, { recursive: true, force: true });
+  });
+  const meta = new Metadata(f.db, id);
+  const observed = new Metadata(reader, id);
+  const fn = {
+    apiName: 'ReadTrialName', description: 'Read the saved business case',
+    parameters: { type: 'object' as const, properties: { item: { type: 'object' as const } }, required: ['item'] },
+    returns: { type: 'object' as const, properties: { name: { type: 'string' as const } }, required: ['name'] },
+  };
+  const old = { ...definition('0.8.1'), functionTypes: [fn] };
+  const next = { ...definition('0.8.3'), functionTypes: [fn] };
+  const runtime = { ...assembleRuntime(f.db, [fn], new Map([[fn.apiName, withScenarioEvaluation(async (input, ctx) => {
+    const object = await ctx.objects.read(input.item as { type: string; id: string });
+    return { name: object.properties.name };
+  })]])), projectTaskResult: () => [] };
+  const grants = [...businessGrants(new Ontology(next)), { resource: id, permission: 'manage_definition' as const },
+    { resource: id, permission: 'edit_definition' as const }];
+  await setGrants(f.db, owner.owner, grants);
+  const access = await Access.load(f.db, owner);
+  const independentAccess = await Access.load(reader, owner);
+  const { model: original, installation: anchor } = await new SolutionInstaller(f.db, options)
+    .install(access, meta, runtime, access, sealed(old), overlay);
+  const item = { type: 'Organization', id: 'case' };
+  const write = async (ref: { type: string; id: string }, name: string, extra = {}) =>
+    new Objects(reader, await observed.active(), independentAccess).create(ref, { id: ref.id, name, ...extra });
+  await write(item, 'Approved');
+  const config = readConfig({ DATABASE_URL: url, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: randomUUID() });
+  const host = createHostApp(config, f.db, runtime, id, async token =>
+    token === 'read-only' ? { ...owner, scopes: ['ontology:read'] }
+      : token === 'other-client' ? { ...owner, clientId: 'other-client' } : owner, undefined, options);
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const baseUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const client = (token: string) => new OntologyClient({ baseUrl, token, ontology: id });
+  const sdk = client('maintenance');
+  const capability = await sdk.service<{ solutionEvaluation: Record<string, unknown> }>('workbench_access', { solutionEvaluation: true });
+  assert.deepEqual(capability.solutionEvaluation, { contract: 'solution-activation-evidence-v1', owner: owner.owner,
+    actor: owner.owner, runtimeId: original.runtimeId });
+  await assert.rejects(client('read-only').service('workbench_access', { solutionEvaluation: true }), withStatus(403));
+
+  const expression = { op: 'query', query: { type: 'Organization' } };
+  const set = await sdk.service<{ id: string; revision: number; set: unknown }>('save_set', {
+    set: expression, mode: 'dynamic', name: 'Organizations', requestId: 'evaluation-set',
+  });
+  const metric = { function: fn.apiName, input: { item: { input: 'item' } }, path: ['name'] };
+  const trial = trialScenariosSchema.parse({
+    cases: [{ name: 'CaseA', inputs: { item }, evidence: [{ object: item, revision: 1 }] }],
+    variants: [{ name: 'First', steps: [{ ...metric, name: 'Verify', kind: 'check', equals: 'Approved' }] },
+      { name: 'Second', steps: [] }],
+    metrics: [{ ...metric, name: 'Name' }],
+  });
+  const suite = await sdk.service<{ id: string; revision: number }>('save_evaluation_suite', {
+    name: 'Approved trial', requestId: 'evaluation-suite', trial, machinerySet: set.id,
+  });
+  const pins = {
+    evaluationPlanDigest: digest('approved plan'),
+    evaluationPolicyDigest: digest(await sdk.service('get_bundle_policy', {})),
+    evaluationSuites: [{ ...suite, trialDigest: digest(trial), set: { id: set.id, revision: set.revision, digest: digest(set.set) } }],
+  };
+  type Prepared = { installation: SolutionInstallationRecord; preparedRelease: string; bundleDigest: string };
+  type Activated = { installation: SolutionInstallationRecord; ontologyRelease: string };
+  const reason = (expected: string) => (error: unknown) =>
+    error instanceof OntologyHttpError && error.status === 409 && (error.detail as { reason?: string })?.reason === expected;
+  const stale = reason('SOLUTION_EVALUATION_STALE');
+  const getEvidence = async (prepared: Prepared) => {
+    const proof = await sdk.service<{ evidenceId: string; experimentDigest: string }>('trial_candidate_scenarios', {
+      release: prepared.preparedRelease, installationId: prepared.installation.id, suite,
+    });
+    assert.equal(proof.experimentDigest, digest(trial));
+    return { installationId: prepared.installation.id, evaluationEvidenceIds: [proof.evidenceId] };
+  };
+  const candidate = { package: sealed(next), overlay, ...pins };
+  const prepared = await sdk.prepareSolutionUpgrade<Prepared>(candidate);
+  assert.equal((await meta.get(prepared.preparedRelease)).projection, original.projection);
+  await assert.rejects(sdk.activateSolutionUpgrade(prepared.installation.id), stale);
+  const expired = await getEvidence(prepared);
+  await reader.query(`UPDATE ${reader.schema}.scenario_evaluation_runs SET created_at=now()-interval '11 minutes' WHERE id=$1`,
+    expired.evaluationEvidenceIds);
+  await assert.rejects(sdk.activateSolutionUpgrade(expired), stale);
+  const first = await getEvidence(prepared);
+  await assert.rejects(client('other-client').activateSolutionUpgrade(first), stale);
+  const phantom = { type: 'Organization', id: 'added-after-evaluation' };
+  await write(phantom, 'Phantom membership');
+  await assert.rejects(sdk.activateSolutionUpgrade(first), stale);
+  assert.equal((await observed.active()).release, original.release);
+  assert.deepEqual(await sdk.getSolutionInstallation(anchor.id), anchor);
+  assert.equal((await new Objects(reader, await observed.active(), independentAccess).read(phantom)).properties.name, 'Phantom membership');
+
+  const policyEvidence = await getEvidence(prepared);
+  await sdk.service('set_bundle_policy', { requiredPolicies: ['new-policy'] });
+  await assert.rejects(sdk.activateSolutionUpgrade(policyEvidence), stale);
+  await assert.rejects(getEvidence(prepared), stale);
+  await sdk.service('set_bundle_policy', { requiredPolicies: [] });
+  const nextEvidence = await getEvidence(prepared);
+  await setGrants(reader, owner.owner, grants);
+  await assert.rejects(sdk.activateSolutionUpgrade(nextEvidence), stale);
+  const valid = await getEvidence(prepared);
+  await reader.transaction(async tx => {
+    await reader.query(`LOCK TABLE ${reader.schema}.objects IN ROW EXCLUSIVE MODE`, [], tx);
+    await assert.rejects(sdk.activateSolutionUpgrade(valid), stale);
+  });
+
+  const activate = host.metadata.activate.bind(host.metadata);
+  let testedFence = false;
+  host.metadata.activate = async (...args) => {
+    if (args[0] === prepared.preparedRelease) {
+      await assert.rejects(reader.transaction(async tx => {
+        await reader.query("SET LOCAL lock_timeout='100ms'", [], tx);
+        await reader.query(`UPDATE ${reader.schema}.objects SET revision=revision+1 WHERE projection=$1 AND id=$2`,
+          [original.projection, phantom.id], tx);
+      }), { code: '55P03' });
+      testedFence = true;
+    }
+    return activate(...args);
+  };
+  const applied = await sdk.activateSolutionUpgrade<Activated>(valid);
+  assert.equal(testedFence, true);
+  assert.deepEqual(await sdk.activateSolutionUpgrade(valid), applied);
+  assert.deepEqual(await sdk.activateSolutionUpgrade(applied.installation.id), applied);
+  await assert.rejects(sdk.activateSolutionUpgrade(first), stale);
+  await assert.rejects(client('other-client').activateSolutionUpgrade(valid), stale);
+  const rollback = {
+    installationId: applied.installation.id, expectedRelease: applied.ontologyRelease, expectedBundleDigest: prepared.bundleDigest,
+    targetRelease: original.release, expectedRuntimeId: original.runtimeId,
+  };
+  await assert.rejects(sdk.prepareSolutionRollback(rollback), stale);
+  const guardedRollback = { ...rollback, ...pins };
+  const pendingRollback = await sdk.prepareSolutionRollback<Prepared>(guardedRollback);
+  assert.deepEqual(pendingRollback.installation.details.rollback?.request, rollback);
+  assert.deepEqual(pendingRollback.installation.details.evaluationGuard, pins);
+  assert.deepEqual(await sdk.prepareSolutionRollback(guardedRollback), pendingRollback);
+  const changedPlan = { ...guardedRollback, evaluationPlanDigest: digest('different approval') };
+  const changedSuite = { ...guardedRollback, evaluationSuites: [{ ...pins.evaluationSuites[0]!, revision: 2 }] };
+  const changedPolicy = { ...guardedRollback, evaluationPolicyDigest: digest('different policy') };
+  for (const retry of [rollback, changedPlan, changedSuite, changedPolicy]) {
+    await assert.rejects(sdk.prepareSolutionRollback(retry), stale);
+  }
+  await assert.rejects(sdk.activateSolutionUpgrade({ ...valid, installationId: pendingRollback.installation.id }), stale);
+  const recoveryEvidence = await getEvidence(pendingRollback);
+  const restored = await sdk.activateSolutionUpgrade<Activated>(recoveryEvidence);
+  assert.equal((await observed.active()).release, restored.ontologyRelease);
+  assert.equal((await new Objects(reader, await observed.active(), independentAccess).read(phantom)).properties.name, 'Phantom membership');
+  assert.deepEqual(await sdk.activateSolutionUpgrade(recoveryEvidence), restored);
+  assert.deepEqual(restored.installation.details.rollback?.request, rollback);
+  assert.deepEqual(await sdk.prepareSolutionRollback(guardedRollback), { ...pendingRollback, installation: restored.installation });
+  await assert.rejects(sdk.prepareSolutionRollback(changedPlan), stale);
+
+  const second = await sdk.prepareSolutionUpgrade<Prepared>(candidate);
+  const appliedAgain = await sdk.activateSolutionUpgrade<Activated>(await getEvidence(second));
+  const pendingUnsafe = await sdk.prepareSolutionRollback<Prepared>({
+    ...rollback, ...pins, installationId: appliedAgain.installation.id, expectedRelease: appliedAgain.ontologyRelease,
+    expectedBundleDigest: second.bundleDigest, targetRelease: restored.ontologyRelease,
+  });
+  const unsafeEvidence = await getEvidence(pendingUnsafe);
+  const schedule = { type: 'ScheduleEvent', id: 'new-format' };
+  await write(schedule, 'New format', { externalCalendarId: 'retained' });
+  await assert.rejects(sdk.activateSolutionUpgrade(unsafeEvidence), reason('SOLUTION_ROLLBACK_DATA_CONFLICT'));
+  assert.equal((await observed.active()).release, appliedAgain.ontologyRelease);
+  assert.equal((await new Objects(reader, await observed.active(), independentAccess).read(schedule)).properties.externalCalendarId, 'retained');
+  assert.equal((await sdk.getSolutionInstallation<SolutionInstallationRecord>(pendingUnsafe.installation.id)).state, 'upgrade_prepared');
 });

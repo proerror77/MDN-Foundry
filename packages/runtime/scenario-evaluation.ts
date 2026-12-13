@@ -6,11 +6,14 @@ import type { Access } from './access.js';
 import type { Actions } from './actions.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
-import { PublishedOntology } from './metadata.js';
+import { Metadata, PublishedOntology } from './metadata.js';
 import { ObjectSets, aggregateSetSchema } from './object-sets.js';
 import { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
+import { CandidateBundles } from './candidate-bundles.js';
+import { getSolutionInstallation } from './solution-packages.js';
+import { evaluationActor, evaluationSuiteRef, readPinnedSolutionSuite, recordSolutionEvidence, solutionEvaluationMembers, staleEvidence } from './solution-evaluation-evidence.js';
 
 const name = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,79}$/);
 const revision = z.number().int().positive();
@@ -214,10 +217,10 @@ export class ScenarioEvaluations {
     this.functions.requireScenarioEvaluation(model, functionName);
   }
 
-  private async scalar(objects: Objects, metric: z.output<typeof resultFunction>, input: Facts, at: Date, signal: AbortSignal) {
+  private async scalar(objects: Objects, metric: z.output<typeof resultFunction>, input: Facts, at: Date, signal: AbortSignal, publicationEvidence = false) {
     let value = await this.functions.invoke(objects.model, metric.function, input, {
       objects, principal: objects.access.principal, signal,
-      scenarioEvaluation: { client: objects.client, evaluatedAt: at.getTime() },
+      scenarioEvaluation: { client: objects.client, evaluatedAt: at.getTime(), ...(publicationEvidence ? { publicationEvidence: true } : {}) },
     });
     for (const field of metric.path) {
       if (!value || typeof value !== 'object' || !Object.hasOwn(value, field))
@@ -258,6 +261,45 @@ export class ScenarioEvaluations {
     return this.publicTrial(await this.trialReport(access,model,input,candidateBase));
   }
 
+  async trialSolutionSuite(access: Access, metadata: Metadata, live: PublishedOntology, model: PublishedOntology,
+    installationId: string, rawSuite: unknown) {
+    const ref = evaluationSuiteRef.parse(rawSuite);
+    let record: ((report: string, tx: Sql) => Promise<string>) | undefined;
+    const report = await this.trialReport(access, model, async (tx, scoped) => {
+      access.requireWriteScope(access.principal.owner);
+      access.require(model.document.id, 'edit_definition', model.document.id);
+      access.require(model.document.id, 'manage_definition', model.document.id);
+      const installation = await getSolutionInstallation(this.db, access, installationId, tx);
+      const guard = installation.details.evaluationGuard;
+      const pin = guard?.evaluationSuites.find(suite => suite.id === ref.id && suite.revision === ref.revision);
+      if (!pin || !guard || installation.state !== 'upgrade_prepared' || !installation.bundleDigest
+        || installation.ontologyRelease !== model.release || installation.ontology !== model.document.id) throw staleEvidence();
+      const { rows: [release] } = await this.db.query(
+        `SELECT solution_installation_id FROM ${this.db.schema}.releases WHERE digest=$1`, [model.release], tx,
+      );
+      const bundles = new CandidateBundles(this.db);
+      const bundle = await bundles.get(access, model, installation.bundleDigest, tx);
+      if (release?.solution_installation_id !== installation.id || bundle.ontologyRelease !== model.release
+        || bundle.state === 'superseded' || digest(await bundles.getFullPolicy(access, model, tx)) !== guard.evaluationPolicyDigest) {
+        throw staleEvidence();
+      }
+      const input = trialScenariosSchema.parse(await readPinnedSolutionSuite(this.db, access, model.document.id, pin, tx));
+      if (input.cases.some(item => item.evaluatedAt)) throw new Conflict('Guarded Solution trials require current-projection cases');
+      const members = pin.set && await solutionEvaluationMembers(this.db, access, scoped, pin.set.id, tx);
+      if (members && !input.cases.every(item => item.evidence.some(evidence => members.has(digest(evidence.object))))) {
+        throw staleEvidence();
+      }
+      const basis = await metadata.solutionEvaluationBasis(live, model, access.readableScopes, tx);
+      if (!await access.canReturn(access.dataRequirements(), tx)) throw staleEvidence();
+      record = (report, tx) => recordSolutionEvidence(this.db, installation, ref, {
+        baseRelease: live.release, runtimeId: model.runtimeId, actor: evaluationActor(access), guard: digest(guard), basis, report,
+        membership: members ? digest([...members]) : null,
+      }, tx);
+      return input;
+    }, live.release, (report, tx) => record!(report, tx));
+    return this.publicTrial(report);
+  }
+
   private publicTrial(report:Awaited<ReturnType<ScenarioEvaluations['trialReport']>>){
     return {...report,cases:report.cases.map(item=>({...item,variants:item.variants.map(variant=>{
       if(variant.status==='rejected')return variant;
@@ -266,22 +308,25 @@ export class ScenarioEvaluations {
     })}))};
   }
 
-  private async trialReport(access: Access, model: PublishedOntology, input: TrialInput, candidateBase?:string) {
-    for (const metric of input.metrics) this.requireMetric(model, metric.function);
-    for (const variant of input.variants) {
-      for (const step of variant.steps) {
-        if (step.kind === 'check') {
-          this.requireMetric(model, step.function);
-          continue;
-        }
-        access.action(model, step.action);
-        const action = model.action(step.action);
-        if (action.rules?.some(rule => rule.op === 'applyScenario')) throw new Conflict('Merge Actions are unavailable in a trial');
-        if (action.function) this.functions.requireScenarioEvaluation(model, action.function);
-        for (const criterion of action.submissionCriteria) this.requireMetric(model, criterion.function);
-      }
-    }
+  private async trialReport(access: Access, model: PublishedOntology,
+    inputOrLoad: TrialInput | ((client: Sql, model: PublishedOntology) => Promise<TrialInput>), candidateBase?: string,
+    persist?: (report: string, client: Sql) => Promise<string>) {
     return this.trialSnapshot(access, model, async (client, at, signal, model) => {
+      const input = typeof inputOrLoad === 'function' ? await inputOrLoad(client, model) : inputOrLoad;
+      for (const metric of input.metrics) this.requireMetric(model, metric.function);
+      for (const variant of input.variants) {
+        for (const step of variant.steps) {
+          if (step.kind === 'check') {
+            this.requireMetric(model, step.function);
+            continue;
+          }
+          access.action(model, step.action);
+          const action = model.action(step.action);
+          if (action.rules?.some(rule => rule.op === 'applyScenario')) throw new Conflict('Merge Actions are unavailable in a trial');
+          if (action.function) this.functions.requireScenarioEvaluation(model, action.function);
+          for (const criterion of action.submissionCriteria) this.requireMetric(model, criterion.function);
+        }
+      }
       const cases: {
         name: string; evidence: z.output<typeof objectVersion>[]; evaluatedAt: string; inputDigest: string;
         variants: Awaited<ReturnType<ScenarioEvaluations['runVariant']>>[];
@@ -302,7 +347,7 @@ export class ScenarioEvaluations {
           await this.db.query('SAVEPOINT scenario_variant', [], client);
           try {
             const branch = await access.fork(client);
-            const result = await this.runVariant(branch, model, item.inputs, variant, input.metrics, client, caseTime, signal);
+            const result = await this.runVariant(branch, model, item.inputs, variant, input.metrics, client, caseTime, signal, undefined, Boolean(persist));
             access.adoptReads(branch);
             variants.push(result);
           } finally {
@@ -313,7 +358,7 @@ export class ScenarioEvaluations {
         cases.push({ name: item.name, evidence: item.evidence, evaluatedAt: caseTime.toISOString(),
           inputDigest: digest({ evidence, inputs: item.inputs, evaluatedAt: caseTime.toISOString() }), variants });
       }
-      return {
+      const report = {
         mode: 'offline' as const, release: model.release, evaluatedAt: at.toISOString(),
         experimentDigest: digest(input), cases,
         summary: input.variants.map(({ name }, index) => {
@@ -323,6 +368,12 @@ export class ScenarioEvaluations {
             attemptedSteps: results.reduce((count, item) => count + item.steps.length, 0) };
         }),
       };
+      if (!persist) return report;
+      if (cases.some(item => item.variants.some(variant => variant.status !== 'completed' || variant.changes.conflicts))) {
+        throw new Conflict('Pinned Solution trial failed a business check');
+      }
+      signal.throwIfAborted();
+      return { ...report, evidenceId: await persist(digest(report), client) };
     },candidateBase);
   }
 
@@ -381,7 +432,7 @@ export class ScenarioEvaluations {
       const suites=(await this.db.query(`SELECT id,revision,name,machinery_set AS "machinerySet"
         FROM ${this.db.schema}.scenario_evaluation_suites WHERE owner=$1 AND ontology=$2 ORDER BY name,id LIMIT 100`,args,client)).rows;
       const runs=(await this.db.query(`SELECT id,suite_id AS "suite",suite_revision AS "revision",release,created_at AS "createdAt"
-        FROM ${this.db.schema}.scenario_evaluation_runs WHERE owner=$1 AND ontology=$2 ORDER BY created_at DESC,id LIMIT 100`,args,client)).rows;
+        FROM ${this.db.schema}.scenario_evaluation_runs WHERE owner=$1 AND ontology=$2 AND jsonb_typeof(result)='array' ORDER BY created_at DESC,id LIMIT 100`,args,client)).rows;
       return {suites,runs};
     }));
   }
@@ -447,7 +498,7 @@ export class ScenarioEvaluations {
     const input=promoteEvaluationSchema.parse(raw),owner=access.principal.owner;
     return this.snapshot(access,model,async(client,at,signal)=>{
       const run=(await this.db.query(`SELECT suite_id,suite_revision,release,result FROM ${this.db.schema}.scenario_evaluation_runs
-        WHERE id=$1 AND owner=$2 AND ontology=$3`,[input.run,owner,model.document.id],client)).rows[0];
+        WHERE id=$1 AND owner=$2 AND ontology=$3 AND jsonb_typeof(result)='array'`,[input.run,owner,model.document.id],client)).rows[0];
       if(!run||run.release!==model.release)throw new Conflict('Run the evaluation on the current publication before promoting');
       const receipt=trialReceiptSchema.parse(run.result).find(item=>item.name===input.case);
       const verdict=receipt?.variants.find(item=>item.name===input.variant);
@@ -479,7 +530,7 @@ export class ScenarioEvaluations {
   }
 
   private async runVariant(access: Access, model: PublishedOntology, facts: Facts, variant: z.output<typeof trialVariant>,
-    metrics: TrialInput['metrics'], client: Sql, at: Date, signal: AbortSignal, existing?:{id:string}) {
+    metrics: TrialInput['metrics'], client: Sql, at: Date, signal: AbortSignal, existing?:{id:string}, publicationEvidence = false) {
     const trial=existing??await this.scenarios.create(access,model,{
       requestId:randomUUID(),name:variant.name,kind:'temporary',sessionId:(await this.scenarios.openSession(access,60,client)).id,
     },undefined,{client});
@@ -493,8 +544,8 @@ export class ScenarioEvaluations {
       try {
         const value = step.kind === 'action'
           ? await this.actions.apply(access, view, step.action, input, digest(['evaluation',variant.name,step.name,facts]), undefined, undefined, signal,
-              undefined, { client, evaluatedAt: at.getTime() })
-          : await this.scalar(objects, step, input, at, signal);
+              undefined, { client, evaluatedAt: at.getTime(), ...(publicationEvidence ? { publicationEvidence: true } : {}) })
+          : await this.scalar(objects, step, input, at, signal, publicationEvidence);
         if (step.kind === 'check' && value !== step.equals) {
           steps.push({ name: step.name, operation, status: 'rejected', value });
           return reject('Business check did not match its expected value');
@@ -510,7 +561,7 @@ export class ScenarioEvaluations {
     const values = [];
     for (const metric of metrics) {
       const input = bind(metric.input, facts, results);
-      try { values.push([metric.name, await this.scalar(objects, metric, input, at, signal)] as const); }
+      try { values.push([metric.name, await this.scalar(objects, metric, input, at, signal, publicationEvidence)] as const); }
       catch (error) {
         if (!(error instanceof Conflict || error instanceof NotFound)) throw error;
         return reject(error.message);

@@ -51,7 +51,7 @@ export interface AppliedFunctionInvocationResult {
   };
 }
 
-export type ScenarioEvaluation = { client: Sql; evaluatedAt: number };
+export type ScenarioEvaluation = { client: Sql; evaluatedAt: number; publicationEvidence?: boolean };
 
 export interface InvokeOptions {
   /** Caller just refreshed `access` with no intervening I/O; skip the redundant pre-source refresh. */
@@ -496,7 +496,7 @@ export class Functions {
       return this.measure(model, definition, context, async metrics => {
         const readScope = createBoundedReadsScope(context.objects);
         const activeComputeRegistry = options?.computeRegistry ?? this.computeRegistry;
-        const computeBridge = configuredProposal ? undefined :
+        const computeBridge = configuredProposal || context.scenarioEvaluation?.publicationEvidence ? undefined :
           context.compute
           ?? (activeComputeRegistry
             ? activeComputeRegistry.createFunctionComputeBridge(access, model, name, {
@@ -509,7 +509,7 @@ export class Functions {
         const handlerContext: FunctionContext = {
           ...context,
           objects: readScope.objects,
-          ...(configuredProposal || computeBridge ? { compute: computeBridge } : {}),
+          ...(configuredProposal || context.scenarioEvaluation?.publicationEvidence || computeBridge ? { compute: computeBridge } : {}),
         };
         let output: unknown;
         try {

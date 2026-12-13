@@ -193,6 +193,7 @@ export class ObjectSets {
     client: Sql,
     rootId?: string,
     initialScopes?: readonly string[],
+    strictSnapshot = false,
   ) {
     const baseObjects = new Objects(this.db, model, access, client);
     const loaded = new Map<string, ObjectData>();
@@ -254,6 +255,7 @@ export class ObjectSets {
           }
           return result;
         case 'machinery': {
+          if (strictSnapshot) throw new Conflict('Guarded Solution evaluation requires a snapshot-local Object Set expression');
           if (capturingDecisionReads()) throw new Conflict('A Machinery selection cannot be part of recorded decision evidence');
           const { analyzeMachinery, machineryAnalysisSchema } = await import('./machinery-analysis.js');
           const analysis = machineryAnalysisSchema.parse(node.analysis);
@@ -354,8 +356,8 @@ export class ObjectSets {
     }
     return undefined;
   }
-  async members(access: Access, model: PublishedOntology, set: SetExpression, client: Sql): Promise<ObjectRef[]> {
-    return (await this.resolve(access, model, set, client)).map(object => object.ref);
+  async members(access: Access, model: PublishedOntology, set: SetExpression, client: Sql, strictSnapshot = false): Promise<ObjectRef[]> {
+    return (await this.resolve(access, model, set, client, undefined, undefined, strictSnapshot)).map(object => object.ref);
   }
 
   async evaluate(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {

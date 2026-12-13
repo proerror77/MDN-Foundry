@@ -145,6 +145,12 @@ export interface ScenarioInput {
   sessionId?: string;
 }
 /** Authenticated HTTP client. Credentials are supplied by the host and remain in its control. */
+export interface SolutionEvaluationPins {
+  evaluationPlanDigest: string;
+  evaluationPolicyDigest: string;
+  evaluationSuites: { id: string; revision: number; trialDigest: string; set?: { id: string; revision: number; digest: string } }[];
+}
+
 export class OntologyClient {
   private readonly base: URL;
   private readonly fetcher: typeof fetch;
@@ -706,19 +712,21 @@ export class OntologyClient {
     return this.service<{ alignment: T | null }>('get_solution_installation_alignment', { installationId }, options);
   }
   prepareSolutionRollback<T = Record<string, unknown>>(
-    input: { installationId: string; expectedRelease: string; expectedBundleDigest: string; targetRelease: string; expectedRuntimeId: string },
+    input: { installationId: string; expectedRelease: string; expectedBundleDigest: string; targetRelease: string; expectedRuntimeId: string } & Partial<SolutionEvaluationPins>,
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('prepare_solution_rollback', input, options);
   }
   prepareSolutionUpgrade<T = Record<string, unknown>>(
-    input: { package: Record<string, unknown>; overlay: Record<string, unknown> },
+    input: { package: Record<string, unknown>; overlay: Record<string, unknown> } & Partial<SolutionEvaluationPins>,
     options?: ServiceCallOptions,
   ) {
     return this.service<T>('prepare_solution_upgrade', input, options);
   }
-  activateSolutionUpgrade<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
-    return this.service<T>('activate_solution_upgrade', { installationId }, options);
+  activateSolutionUpgrade<T = Record<string, unknown>>(
+    input: string | { installationId: string; evaluationEvidenceIds: string[] }, options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('activate_solution_upgrade', typeof input === 'string' ? { installationId: input } : input, options);
   }
   getSolutionInstallation<T = Record<string, unknown>>(installationId: string, options?: ServiceCallOptions) {
     return this.service<T>('get_solution_installation', { installationId }, options);
