@@ -230,3 +230,37 @@ owner 的写权限以及定义编辑、管理权限和能获取发布锁的 cata
 因此受控路径拒绝此类节点。试验使用受信任的离线函数绑定，函数须以当前试验 graph 为业务数据入口。
 受控执行关闭 Compute bridge。维护窗口应能容纳投影校验和提交期间的短时写入锁。
 证据保存在现有评估收据的 JSON 中。普通发布、内联试验和未选择受控路径的安装继续使用原有合同。
+
+#### 在原签名 Engine 上恢复唯一准备收据
+
+`scripts/prepared-solution-recovery.mjs` 是部署者单独固定 SHA-256 的维护宿主模块。
+它通过既有 `InstalledRuntime.registerServices` 注册两个仅供 HTTP 调用的服务。使用已验的
+`92deae1` Engine 和原签名 Solution 制品，从原 manifest 组装候选绑定，再在创建维护宿主前调用：
+
+```js
+const recoveryBindings = await withPreparedSolutionRecovery(candidateBindings, {
+  engineRoot, engineCoreDigest,
+  scope: { ontology, owner, customerId, solutionId },
+  dataConnections,
+});
+```
+
+`engineRoot` 指向原 Engine 安装的绝对路径，`engineCoreDigest` 取已验 Engine 制品的实现摘要。
+维护宿主沿用原 token 验证、catalog 权限和数据连接配置。模块独立交付，原 Engine、业务实现、
+签名归档、runtime ID 和准备回执都可继续使用。部署者须单独校验模块哈希和原 Engine 制品。
+
+- 只读 `POST prepared_solution_recovery_capability` 接收 `{}`。响应中
+  `contract` 必须是 `prepared-solution-recovery-v1`，并返回 `ontology`、`owner`、`customerId`、
+  `solutionId`、`actor`、当前活跃 `release`、候选宿主 `runtimeId` 和 `engineCoreDigest`。
+  双宿主各自核对预期身份。恢复 lane 必须拒绝缺能力标记的宿主。
+  两个维护宿主的恢复激活事务都须使用 `READ COMMITTED`。能力探针在只读事务中核对隔离级别，
+  不符时返回 409，并报告当前级别。应检查 `default_transaction_isolation` 和连接选项。
+- `POST activate_prepared_solution_recovery` 接收批准的
+  `{ installationId, release, bundleDigest, evaluationEvidenceIds }`。不要回退普通激活入口。
+  启动前仍按原路径取得各套件的原生证据。校验使用和原生 prepare 共用的发布互斥锁及原生激活事务。
+  激活在取得发布锁后核对实际事务的隔离级别。隔离级别不符，或同 owner、Ontology、customer、
+  Solution 下存在多条或不匹配的 `upgrade_prepared` 时，
+  在任何发布写入前返回 409，顶层 `reason` 为 `SOLUTION_PREPARED_RECOVERY_CONFLICT`。
+  同一作用域内仍为 prepared 的条目都会计入，原生门禁继续验证选中条目。
+- 成功返回原生 `{ installation, ontologyRelease }`。激活保留原安装 ID，仍校验原生绑定、审批评估
+  证据和 bundle 门禁。同一成功请求可原生重放。其他租户、未启用扩展的部署和普通激活接口沿用原行为。
