@@ -7,82 +7,225 @@ import { foundryEnv } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { Database } from './database.js';
 import type { ComponentImplementation } from './component-functions.js';
+import { appendTrace } from './execution-trace.js';
 import type { FunctionContext } from './functions.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
-import { ModelEgress } from './model-egress.js';
+import {
+  ModelEgress,
+  ModelEgressDenied,
+  ModelEgressGateway,
+  configuredModelEgress,
+  estimateCostMicrousd,
+  estimateTokensFromUnknown,
+} from './model-egress.js';
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 
-const destination = z.strictObject({
-  provider: z.string().regex(/^[A-Za-z0-9_.:/-]{1,160}$/), model: z.string().regex(/^[A-Za-z0-9_.:/-]{1,160}$/),
-  endpoint: z.url().refine(value => { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password && !url.hash && !url.search; }),
-  secret: z.string().min(1).max(128), maxTokens: z.number().int().min(1).max(32768),
-});
-const registry = z.record(ontologyName,destination);
+function createDestinationSchema(allowLocalHttp: boolean) {
+  return z.strictObject({
+    provider: z.string().regex(/^[A-Za-z0-9_.:/-]{1,160}$/),
+    model: z.string().regex(/^[A-Za-z0-9_.:/-]{1,160}$/),
+    endpoint: z.url().refine(value => {
+      const url = new URL(value);
+      const protocolAllowed = url.protocol === 'https:'
+        || (allowLocalHttp && url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname));
+      return protocolAllowed && !url.username && !url.password && !url.hash && !url.search;
+    }),
+    secret: z.string().min(1).max(128),
+    maxTokens: z.number().int().min(1).max(32768),
+  });
+}
+
+const destination = createDestinationSchema(false);
 type Destination = z.output<typeof destination>;
-const messages = z.array(z.strictObject({ role: z.enum(['system','user','assistant']), content: z.string().max(131072) })).min(1).max(100);
-const usage = z.object({ prompt_tokens:z.number().int().nonnegative(), completion_tokens:z.number().int().nonnegative() });
-const event = z.object({ choices:z.array(z.object({ delta:z.object({content:z.string().nullish()}).optional() })), usage:usage.nullish() });
+const messages = z.array(z.strictObject({ role: z.enum(['system', 'user', 'assistant']), content: z.string().max(131072) })).min(1).max(100);
+const usage = z.object({ prompt_tokens: z.number().int().nonnegative(), completion_tokens: z.number().int().nonnegative() });
+const event = z.object({ choices: z.array(z.object({ delta: z.object({ content: z.string().nullish() }).optional() })), usage: usage.nullish() });
+
+export interface ComponentModelsOptions {
+  modelEgress?: ModelEgressGateway;
+  allowLocalHttp?: boolean;
+}
 
 export class ComponentModels {
-  private readonly entries: Record<string,Destination>;
-  constructor(private readonly db: Database, raw: unknown, private readonly secrets: Pick<ComponentSourceSecrets,'get'>,
-    private readonly transport: typeof fetch = fetch) { this.entries=registry.parse(raw); }
-  binding(aliases: readonly string[]) {
-    return digest(aliases.map(alias=>[alias,this.destination(alias)]));
+  private readonly entries: Record<string, Destination>;
+  private readonly modelEgress: ModelEgressGateway;
+
+  constructor(
+    private readonly db: Database,
+    raw: unknown,
+    private readonly secrets: Pick<ComponentSourceSecrets, 'get'>,
+    private readonly transport: typeof fetch = fetch,
+    optionsOrEgress?: ModelEgressGateway | ComponentModelsOptions,
+  ) {
+    const opts: ComponentModelsOptions = optionsOrEgress instanceof ModelEgressGateway
+      ? { modelEgress: optionsOrEgress }
+      : (optionsOrEgress ?? {});
+    const registry = z.record(ontologyName, createDestinationSchema(opts.allowLocalHttp === true));
+    this.entries = registry.parse(raw);
+    this.modelEgress = opts.modelEgress ?? configuredModelEgress(db);
   }
-  private destination(alias:string) {
-    if (!Object.hasOwn(this.entries,alias)) throw new Conflict('Unknown component model alias');
+
+  binding(aliases: readonly string[]) {
+    return digest(aliases.map(alias => [alias, this.destination(alias)]));
+  }
+
+  private destination(alias: string) {
+    if (!Object.hasOwn(this.entries, alias)) throw new Conflict('Unknown component model alias');
     return this.entries[alias]!;
   }
-  async *generate(alias:string, input:unknown, context:FunctionContext, signal:AbortSignal, metrics?:FunctionInvocationMetrics) {
-    const config=this.destination(alias), access=context.objects.access;
-    const body=messages.parse(input);
-    const authorize=async()=>{
+
+  async *generate(alias: string, input: unknown, context: FunctionContext, signal: AbortSignal, metrics?: FunctionInvocationMetrics) {
+    const config = this.destination(alias), access = context.objects.access;
+    const body = messages.parse(input);
+    const authorize = async () => {
       await context.assertCurrent?.();
-      await access.refresh(); signal.throwIfAborted();
+      await access.refresh();
+      signal.throwIfAborted();
       if (!await access.canDisclose(access.requirements())) throw new PermissionDenied('Model input permissions changed');
-      const decision=await new ModelEgress(this.db,context.principal.owner,config.model,config.provider).decide(combineClassification(access.exportedClassification(),context.execution?.task.input.classification),true);
+      const decision = await new ModelEgress(this.db, context.principal.owner, config.model, config.provider, this.modelEgress)
+        .decide(combineClassification(access.exportedClassification(), context.execution?.task.input.classification), true);
       if (!decision.allowed) throw new PermissionDenied('Model egress is not authorized');
     };
     await authorize();
-    const credential=await this.secrets.get(config.secret);
+    const credential = await this.secrets.get(config.secret);
     await authorize();
-    let measurement=metrics?.modelUsage?.find(row=>row.alias===alias);
+
+    let measurement = metrics?.modelUsage?.find(row => row.alias === alias);
     if (metrics && !measurement) {
-      measurement={alias,provider:config.provider,model:config.model,calls:0,reportedCalls:0,inputTokens:0,outputTokens:0};
+      measurement = { alias, provider: config.provider, model: config.model, calls: 0, reportedCalls: 0, inputTokens: 0, outputTokens: 0 };
       (metrics.modelUsage ??= []).push(measurement);
     }
+    const callIndex = (measurement?.calls ?? 0) + 1;
+    const estimatedInputTokens = estimateTokensFromUnknown(body);
+    const estimatedCostMicrousd = estimateCostMicrousd(estimatedInputTokens, config.maxTokens);
+    const correlationId = context.operationId ?? context.taskId;
+    const idempotencyKey = correlationId
+      ? `foundry:component_model:${context.principal.owner}:${context.objects.model.document.id}:${correlationId}:${alias}:${callIndex}`
+      : undefined;
+
+    // Step 1 & 2: Local AiBudgetGate + synchronous fail-closed MDN-Agents ledger reservation BEFORE provider HTTP call!
+    const egressSession = await this.modelEgress.begin({
+      route: 'component_model',
+      provider: config.provider,
+      model: config.model,
+      owner: context.principal.owner,
+      ontologyId: context.objects.model.document.id,
+      stepId: alias,
+      actorId: context.principal.owner,
+      agentId: `component-model:${alias}`,
+      runId: correlationId ?? null,
+      idempotencyKey,
+      estimate: {
+        input_tokens: estimatedInputTokens,
+        max_output_tokens: config.maxTokens,
+        estimated_cost_microusd: estimatedCostMicrousd,
+      },
+      operation: alias,
+      signal,
+    });
+
     if (measurement) measurement.calls++;
-    const response=await this.transport(config.endpoint,{method:'POST',redirect:'error',signal,
-      headers:{authorization:'Bearer '+credential,'content-type':'application/json',accept:'text/event-stream'},
-      body:JSON.stringify({model:config.model,messages:body,max_tokens:config.maxTokens,stream:true,stream_options:{include_usage:true}})}).catch(() => {
+
+    try {
+      const response = await this.transport(config.endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        signal,
+        headers: { authorization: 'Bearer ' + credential, 'content-type': 'application/json', accept: 'text/event-stream' },
+        body: JSON.stringify({ model: config.model, messages: body, max_tokens: config.maxTokens, stream: true, stream_options: { include_usage: true } }),
+      }).catch(err => {
         signal.throwIfAborted();
-        throw new ServiceUnavailable('The configured model endpoint could not be reached');
+        throw new ServiceUnavailable('The configured model endpoint could not be reached', { cause: err });
       });
-    let reported: z.output<typeof usage> | undefined;
-    for await (const data of sseData(response,4<<20)) {
-      if (data === '[DONE]') {
-        if (reported && measurement) measurement.reportedCalls++;
-        return;
+
+      if (!response.ok) {
+        egressSession.permit.recordHttpStatus(response.status, response.headers.get('retry-after'));
+        throw Object.assign(
+          new ServiceUnavailable(`The configured model endpoint returned HTTP ${response.status}`),
+          { status: response.status },
+        );
       }
-      let raw: unknown;
-      try { raw = JSON.parse(data); } catch { throw new ServiceUnavailable('The model returned a malformed event'); }
-      const parsed = event.safeParse(raw);
-      if (!parsed.success) throw new ServiceUnavailable('The model returned an invalid event');
-      const frame=parsed.data;
-      if (frame.usage) {
-        if (reported && (frame.usage.prompt_tokens < reported.prompt_tokens || frame.usage.completion_tokens < reported.completion_tokens))
-          throw new ServiceUnavailable('The model returned inconsistent usage');
-        if (measurement) {
-          measurement.inputTokens+=frame.usage.prompt_tokens-(reported?.prompt_tokens ?? 0);
-          measurement.outputTokens+=frame.usage.completion_tokens-(reported?.completion_tokens ?? 0);
+
+      const providerRequestId = response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? null;
+      let reported: z.output<typeof usage> | undefined;
+
+      for await (const data of sseData(response, 4 << 20)) {
+        if (data === '[DONE]') {
+          if (reported && measurement) measurement.reportedCalls++;
+          const finalInputTokens = reported?.prompt_tokens ?? estimatedInputTokens;
+          const finalOutputTokens = reported?.completion_tokens ?? 0;
+          const finalCostMicrousd = estimateCostMicrousd(finalInputTokens, finalOutputTokens);
+          const settlement = await egressSession.succeed({
+            input_tokens: finalInputTokens,
+            output_tokens: finalOutputTokens,
+            actual_cost_microusd: finalCostMicrousd,
+            providerRequestId,
+          });
+          if (settlement.ledgerEntryId) {
+            if (measurement) {
+              (measurement.ledgerEntryIds ??= []).push(settlement.ledgerEntryId);
+            }
+            const taskId = context.taskId;
+            const scenarioId = context.objects.model.scenario;
+            const requestId = !taskId && !scenarioId ? context.operationId : undefined;
+            if (taskId || scenarioId || requestId) {
+              await appendTrace(
+                this.db,
+                {
+                  owner: context.principal.owner,
+                  release: context.objects.model.release,
+                  projection: context.objects.model.projection,
+                  ...(taskId ? { taskId } : {}),
+                  ...(scenarioId ? { scenarioId } : {}),
+                  ...(requestId ? { requestId, externalRunId: requestId } : {}),
+                },
+                {
+                  kind: 'model-egress',
+                  route: 'component_model',
+                  provider: config.provider,
+                  model: config.model,
+                  outcome: 'succeeded',
+                  ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+                  ledgerEntryId: settlement.ledgerEntryId,
+                  inputTokens: finalInputTokens,
+                  outputTokens: finalOutputTokens,
+                  actualCostMicrousd: finalCostMicrousd,
+                },
+                undefined,
+                access.dataRequirements(),
+              ).catch(() => {});
+            }
+          }
+          return;
         }
-        reported=frame.usage;
+        let raw: unknown;
+        try { raw = JSON.parse(data); } catch { throw new ServiceUnavailable('The model returned a malformed event'); }
+        const parsed = event.safeParse(raw);
+        if (!parsed.success) throw new ServiceUnavailable('The model returned an invalid event');
+        const frame = parsed.data;
+        if (frame.usage) {
+          if (reported && (frame.usage.prompt_tokens < reported.prompt_tokens || frame.usage.completion_tokens < reported.completion_tokens))
+            throw new ServiceUnavailable('The model returned inconsistent usage');
+          if (measurement) {
+            measurement.inputTokens += frame.usage.prompt_tokens - (reported?.prompt_tokens ?? 0);
+            measurement.outputTokens += frame.usage.completion_tokens - (reported?.completion_tokens ?? 0);
+          }
+          reported = frame.usage;
+        }
+        const chunk = frame.choices[0]?.delta?.content;
+        if (chunk) { await authorize(); yield chunk; }
       }
-      const chunk=frame.choices[0]?.delta?.content;
-      if (chunk) { await authorize(); yield chunk; }
+      throw new ServiceUnavailable('Incomplete model response');
+    } catch (error) {
+      await egressSession.fail(error, {
+        canceled: signal.aborted,
+        callerSignal: signal,
+        recordProviderError: !(error instanceof PermissionDenied || error instanceof ModelEgressDenied),
+      });
+      throw error;
+    } finally {
+      await egressSession.release();
     }
-    throw new ServiceUnavailable('Incomplete model response');
   }
 }
 
@@ -132,10 +275,14 @@ export class ComponentModelSession {
   }
 }
 
-export function configuredComponentModels(db:Database, env=process.env) {
-  const file=foundryEnv('FUNCTION_MODELS_FILE', env);
+export function configuredComponentModels(
+  db: Database,
+  env = process.env,
+  modelEgress?: ModelEgressGateway,
+) {
+  const file = foundryEnv('FUNCTION_MODELS_FILE', env);
   if (!file) return;
-  const bundle=foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env),key=foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env);
+  const bundle = foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env), key = foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env);
   if (!bundle || !key) throw new Error('Component model aliases require encrypted credentials');
-  return new ComponentModels(db,JSON.parse(readFileSync(file,'utf8')),new ComponentSourceSecrets(bundle,key));
+  return new ComponentModels(db, JSON.parse(readFileSync(file, 'utf8')), new ComponentSourceSecrets(bundle, key), fetch, modelEgress);
 }

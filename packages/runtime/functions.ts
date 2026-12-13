@@ -337,13 +337,17 @@ export class Functions {
   private readonly appliedComponents = new Map<string, VerifiedAppliedFunctionComponent>();
   private db?: Database;
   private computeRegistry?: ComputeRegistry;
+  private resilience: ProviderResilience;
+  private readonly explicitResilience: boolean;
   constructor(handlers: ReadonlyMap<string, FunctionHandler>, definitions: OntologyDocument['functionTypes'], versions: readonly VersionedFunction[] = [],
     private readonly components?: ComponentFunctions, private readonly budgets?: ProviderBudgets,
     private readonly invocations?: FunctionInvocations,
-    private readonly resilience: ProviderResilience = new ProviderResilience(),
+    resilience?: ProviderResilience,
     runtime?: { db?: Database; computeRegistry?: ComputeRegistry }) {
     this.db = runtime?.db;
     this.computeRegistry = runtime?.computeRegistry;
+    this.explicitResilience = resilience !== undefined;
+    this.resilience = resilience ?? new ProviderResilience(undefined, runtime?.db ? { db: runtime.db } : {});
     for (const definition of definitions) {
       if (definition.version) continue;
       const handler = handlers.get(definition.apiName);
@@ -361,8 +365,17 @@ export class Functions {
   }
   /** Attaches or updates runtime dependencies (DB for durable applied component resolution, ComputeRegistry for `context.compute`). */
   attachRuntime(runtime: { db?: Database; computeRegistry?: ComputeRegistry }): void {
-    if (runtime.db) this.db = runtime.db;
+    if (runtime.db) {
+      this.db = runtime.db;
+      if (!this.explicitResilience && !this.resilience.isDistributed) {
+        this.resilience = new ProviderResilience(undefined, { db: runtime.db });
+      }
+    }
     if (runtime.computeRegistry) this.computeRegistry = runtime.computeRegistry;
+  }
+  /** Returns the active ProviderResilience coordinator for this Functions runtime. */
+  get providerResilience(): ProviderResilience {
+    return this.resilience;
   }
   /** Returns the attached ComponentFunctions host, if any. */
   get componentHost(): ComponentFunctions | undefined {

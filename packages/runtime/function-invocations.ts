@@ -6,7 +6,16 @@ import type { Database } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 
 export type FunctionInvocationMetrics = {
-  modelUsage?: {alias:string;provider:string;model:string;calls:number;reportedCalls:number;inputTokens:number;outputTokens:number}[];
+  modelUsage?: {
+    alias: string;
+    provider: string;
+    model: string;
+    calls: number;
+    reportedCalls: number;
+    inputTokens: number;
+    outputTokens: number;
+    ledgerEntryIds?: string[];
+  }[];
   fuelUsed?: number;
   hostMs?: number;
   callbacks: Record<string, { count: number; durationMs: number }>;

@@ -81,7 +81,12 @@ export function publicError(error: unknown): PublicErrorResponse {
     return { status: 504, message: error.message, ...structuredFields(error) };
   }
   if (error instanceof BudgetExceededError) {
-    return { status: 429, message: error.message, ...structuredFields(error) };
+    return {
+      status: 429,
+      message: error.message,
+      ...structuredFields(error),
+      ...(error.reason ? { reason: error.reason } : {}),
+    };
   }
   if (error instanceof RateLimitedError) {
     return { status: 429, message: error.message, ...structuredFields(error) };

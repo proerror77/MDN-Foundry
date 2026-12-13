@@ -18,6 +18,12 @@ import { Applications, objectViewSchema, graphSchema, mapSchema } from './applic
 import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
 import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
+import {
+  WorkflowStepTrials,
+  getWorkflowStepTrialReceiptSchema,
+  trialWorkflowStepSchema,
+} from './workflow-step-trial.js';
+import type { ModelEgressGateway } from './model-egress.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
@@ -209,6 +215,7 @@ export interface OntologyServicesOptions {
   dataConnections?: DataConnectionOptions;
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
+  modelEgress?: ModelEgressGateway;
 }
 
 export type OntologyService = {
@@ -540,6 +547,13 @@ export function ontologyServices(
     secrets: connOpts?.secrets,
     allowLocalHttp: connOpts?.allowLocalHttp,
     dnsLookup: connOpts?.dnsLookup,
+    resilience: functions.providerResilience,
+    modelEgress: serviceOptions?.modelEgress,
+  });
+  const workflowStepTrials = new WorkflowStepTrials(db, actions, functions, {
+    driver: serviceOptions?.workflowLlmDriver,
+    modelEgress: serviceOptions?.modelEgress,
+    sandbox: db.sandboxEnabled,
   });
   const resourceCatalog = new ResourceCatalog(db);
   const requireSnapshots = () => {
@@ -709,6 +723,22 @@ export function ontologyServices(
     register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
       workflowHistoryPageSchema, false, (a, input) => history.listPublications(a, input), httpOnly);
   }
+  register(
+    'trial_workflow_step',
+    'Execute an isolated Evolve trial of a Workflow cognitive step in a temporary Scenario through fail-closed ModelEgress and persist an immutable trial receipt.',
+    trialWorkflowStepSchema,
+    true,
+    async (a, input) => workflowStepTrials.trialStep(a, await active(), input),
+    { httpOnly: true },
+  );
+  register(
+    'get_workflow_step_trial_receipt',
+    'Read back a persisted immutable Evolve workflow-step trial receipt (including ledgerEntryId and budgetReservationId).',
+    getWorkflowStepTrialReceiptSchema,
+    false,
+    async (a, input) => workflowStepTrials.getReceipt(a, await active(), input),
+    { httpOnly: true },
+  );
   register('run_published_workflow','Execute an exact published Workflow revision against the caller’s authorized object.',
     runPublishedWorkflowSchema,true,async(a,input)=>automation.runPublishedWorkflow(a,await active(),input));
   const view = async (access: Access, scenarioId?: string) => {

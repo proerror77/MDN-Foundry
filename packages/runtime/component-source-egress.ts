@@ -296,6 +296,10 @@ export class ComponentSourceEgress {
     }
   }
 
+  get providerResilience(): ProviderResilience {
+    return this.resilience;
+  }
+
   binding(source: string) {
     const connection = Object.hasOwn(this.connections, source) ? this.connections[source] : undefined;
     if (!connection) throw new PermissionDenied('The declared Source has no HTTP connection');
@@ -409,11 +413,14 @@ export class ComponentSourceEgress {
       if (context.mode === 'effect') headers['idempotency-key'] = context.idempotencyKey;
       if (body !== undefined) headers['content-type'] = contentType;
       const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)]);
-      const permit = this.resilience.acquire(source, {
+      const permitOptions = {
         owner: context.owner,
         allowReadReconcile: context.mode === 'read' && context.allowReadReconcile === true,
         operation: context.mode,
-      });
+      };
+      const permit = this.resilience.isDistributed
+        ? await this.resilience.acquireAsync(source, permitOptions)
+        : this.resilience.acquire(source, permitOptions);
       let response: ReadResponse;
       try {
         const oauth = connection.oauth;
@@ -450,7 +457,11 @@ export class ComponentSourceEgress {
         }
         throw transportError;
       } finally {
-        permit.release();
+        if (permit.releaseAsync) {
+          await permit.releaseAsync();
+        } else {
+          permit.release();
+        }
       }
       this.audit({ source, outcome: 'returned', status: response.status });
       return response;
@@ -469,7 +480,11 @@ export type ConfiguredComponentSources = {
   secrets?: Pick<ComponentSourceSecrets, 'get'>;
 };
 
-export function configuredComponentSources(db: Database, env = process.env): ConfiguredComponentSources | undefined {
+export function configuredComponentSources(
+  db: Database,
+  env = process.env,
+  resilience: ProviderResilience = new ProviderResilience(undefined, { db }),
+): ConfiguredComponentSources | undefined {
   const file = foundryEnv('COMPONENT_SOURCES_FILE', env);
   if (!file) return undefined;
   const bundle = foundryEnv('COMPONENT_SOURCE_SECRETS_FILE', env), key = foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE', env);
@@ -477,7 +492,7 @@ export function configuredComponentSources(db: Database, env = process.env): Con
   const secrets = bundle && key ? new ComponentSourceSecrets(bundle, key) : undefined;
   return {
     egress: new ComponentSourceEgress(JSON.parse(readFileSync(file, 'utf8')), undefined, undefined,
-      secrets && new ComponentOAuthGrants(db, secrets)),
+      secrets && new ComponentOAuthGrants(db, secrets), resilience),
     ...(secrets ? { secrets } : {}),
   };
 }

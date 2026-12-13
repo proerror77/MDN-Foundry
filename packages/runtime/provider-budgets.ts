@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure } from '../core/identity.js';
+import { BudgetExceededError, Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure } from '../core/identity.js';
 import { foundryEnv } from '../core/env-compat.js';
 import { bindProviderMetrics, metrics, startSpan, type MetricsRegistry, type ProviderMetrics } from '../core/metrics.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
@@ -253,6 +253,7 @@ export function classifyProviderFailure(error: unknown, callerSignal?: AbortSign
     error instanceof InvalidInput ||
     error instanceof NotFound ||
     error instanceof Conflict ||
+    error instanceof BudgetExceededError ||
     error instanceof ProviderBudgetExceeded ||
     error instanceof z.ZodError
   ) {

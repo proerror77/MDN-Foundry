@@ -176,10 +176,29 @@ export class RateLimitedError extends StructuredError {
   }
 }
 
-/** Hard AI/token/cost budget cap tripped (HTTP 429, non-retryable). */
+/** Hard AI/token/cost budget cap or kill switch tripped (HTTP 429, non-retryable). */
 export class BudgetExceededError extends StructuredError {
-  constructor(message: string, options?: StructuredErrorOptions) {
-    super(message, 'BUDGET_EXCEEDED', false, options);
+  readonly reason?: string;
+  readonly scopeLevel?: string;
+
+  constructor(
+    message: string,
+    options?: StructuredErrorOptions & { reason?: string; scopeLevel?: string },
+  ) {
+    const mergedDetails =
+      options?.reason !== undefined || options?.scopeLevel !== undefined
+        ? {
+            ...(options?.details ?? {}),
+            ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+            ...(options?.scopeLevel !== undefined ? { scopeLevel: options.scopeLevel } : {}),
+          }
+        : options?.details;
+    super(message, 'BUDGET_EXCEEDED', false, {
+      ...options,
+      ...(mergedDetails !== undefined ? { details: mergedDetails } : {}),
+    });
+    if (options?.reason !== undefined) this.reason = options.reason;
+    if (options?.scopeLevel !== undefined) this.scopeLevel = options.scopeLevel;
   }
 }
 

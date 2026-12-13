@@ -10,6 +10,7 @@ import { workflowLlmSchema } from './workflow-llm.js';
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const name = z.string().min(1).max(128);
+const ledgerId = z.string().min(1).max(200);
 const revision = z.number().int().positive();
 const ownerId = z.string().min(1).max(200);
 const events = z.discriminatedUnion('kind', [
@@ -17,10 +18,24 @@ const events = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('action-read'), function: name }),
   z.strictObject({ kind: z.literal('document'), ref: objectRefSchema, revision }),
   z.strictObject({ kind: z.literal('model'), state: z.enum(['started', 'completed', 'paused', 'failed', 'canceled']),
-    model: name.max(160), attempt: name.optional(), durationMs: z.number().int().nonnegative().optional() }),
+    model: name.max(160), attempt: name.optional(), durationMs: z.number().int().nonnegative().optional(),
+    ledgerEntryId: ledgerId.optional(), budgetReservationId: ledgerId.optional() }),
   z.strictObject({ kind: z.literal('workflow-model'), attempt: name,
     workflow: z.strictObject({ id: z.uuid(), revision, step: name }),
-    configurationDigest: sha256, effectiveModel: workflowLlmSchema.shape.model }),
+    configurationDigest: sha256, effectiveModel: workflowLlmSchema.shape.model,
+    ledgerEntryId: ledgerId.optional(), budgetReservationId: ledgerId.optional() }),
+  z.strictObject({
+    kind: z.literal('model-egress'),
+    route: z.enum(['compute_registry', 'component_model', 'ontology_agent', 'workflow_step', 'trial_workflow_step']),
+    provider: name.max(160),
+    model: name.max(160),
+    outcome: z.enum(['succeeded', 'failed', 'canceled']),
+    budgetReservationId: ledgerId.optional(),
+    ledgerEntryId: ledgerId.optional(),
+    inputTokens: z.number().int().nonnegative().optional(),
+    outputTokens: z.number().int().nonnegative().optional(),
+    actualCostMicrousd: z.number().int().nonnegative().optional(),
+  }),
   z.strictObject({ kind: z.literal('egress'), state: z.enum(['allowed', 'blocked']), policyDigest: sha256,
     documentRefs: z.array(objectRefSchema).max(50).optional(),
     code: z.enum(['access_revoked', 'egress_policy_denied', 'invalid_context', 'tool_permission_denied']).optional() }),
@@ -62,6 +77,8 @@ const events = z.discriminatedUnion('kind', [
     inputDigest: sha256,
     outputDigest: sha256.optional(),
     durationMs: z.number().int().nonnegative(),
+    ledgerEntryId: ledgerId.optional(),
+    budgetReservationId: ledgerId.optional(),
   }),
 ]);
 export type TraceEvent = z.infer<typeof events>;

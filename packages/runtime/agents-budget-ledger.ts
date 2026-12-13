@@ -1,0 +1,823 @@
+import { lookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList, isIP } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
+import {
+  BudgetExceededError,
+  Conflict,
+  RateLimitedError,
+  ServiceUnavailable,
+  TimeoutError,
+  normalizeRetryAfterSeconds,
+} from '../core/identity.js';
+import { modelEgressRouteSchema, type ModelEgressRoute } from './ai-budget-gate.js';
+import { isAllowedPublicIpAddress, isLoopbackIpAddress } from './component-source-egress.js';
+
+export const MDN_BUDGET_LEDGER_CONTRACT_VERSION = 'mdn-budget-ledger-v1';
+const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_LEASE_TTL_SECONDS = 300;
+const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const cloudMetadataIps = (() => {
+  const list = new BlockList();
+  list.addSubnet('169.254.0.0', 16, 'ipv4');
+  list.addSubnet('100.100.100.200', 32, 'ipv4');
+  list.addSubnet('fd00:ec2::254', 128, 'ipv6');
+  return list;
+})();
+
+const cloudMetadataHosts = new Set([
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+]);
+
+export const budgetReservationScopeSchema = z.strictObject({
+  agent_id: z.string().min(1).max(200).nullable(),
+  session_id: z.string().min(1).max(200).nullable(),
+  run_id: z.string().min(1).max(200).nullable(),
+});
+export type BudgetReservationScope = z.output<typeof budgetReservationScopeSchema>;
+
+export const budgetReservationContextSchema = z.strictObject({
+  source_service: z.literal('mdn-foundry'),
+  ontology_id: z.string().min(1).max(160).nullable(),
+  workflow_id: z.string().min(1).max(160).nullable(),
+  step_id: z.string().min(1).max(160).nullable(),
+  actor_id: z.string().min(1).max(200).nullable(),
+  provider: z.string().min(1).max(160),
+  model: z.string().min(1).max(160),
+  route: modelEgressRouteSchema,
+});
+export type BudgetReservationContext = z.output<typeof budgetReservationContextSchema>;
+
+export const budgetReservationEstimateSchema = z.strictObject({
+  input_tokens: z.number().int().nonnegative(),
+  max_output_tokens: z.number().int().nonnegative(),
+  estimated_cost_microusd: z.number().int().nonnegative(),
+});
+export type BudgetReservationEstimate = z.output<typeof budgetReservationEstimateSchema>;
+
+export const budgetReservationRequestSchema = z.strictObject({
+  idempotency_key: z.string().min(1).max(256),
+  tenant_id: z.uuid().optional(),
+  scope: budgetReservationScopeSchema,
+  context: budgetReservationContextSchema,
+  estimate: budgetReservationEstimateSchema,
+  lease_ttl_seconds: z.number().int().min(1).max(86_400),
+});
+export type BudgetReservationRequest = z.output<typeof budgetReservationRequestSchema>;
+
+export const budgetReservationResponseSchema = z.object({
+  reservation_id: z.string().min(1).max(200),
+  status: z.literal('reserved'),
+  replayed: z.boolean(),
+  expires_at: z.string().min(1),
+  reserved: z.object({
+    tokens: z.number().nonnegative(),
+    cost_microusd: z.number().nonnegative(),
+  }).passthrough(),
+}).passthrough();
+export type BudgetReservationResponse = z.output<typeof budgetReservationResponseSchema>;
+
+export const budgetReconcileOutcomeSchema = z.enum(['succeeded', 'failed', 'canceled']);
+export type BudgetReconcileOutcome = z.output<typeof budgetReconcileOutcomeSchema>;
+
+export const budgetReconcileActualSchema = z.strictObject({
+  input_tokens: z.number().int().nonnegative(),
+  output_tokens: z.number().int().nonnegative(),
+  actual_cost_microusd: z.number().int().nonnegative(),
+});
+export type BudgetReconcileActual = z.output<typeof budgetReconcileActualSchema>;
+
+export const budgetReconcileRequestSchema = z.strictObject({
+  outcome: budgetReconcileOutcomeSchema,
+  actual: budgetReconcileActualSchema,
+  provider_request_id: z.string().min(1).max(256).nullable(),
+  error_code: z.string().min(1).max(160).nullable(),
+});
+export type BudgetReconcileRequest = z.output<typeof budgetReconcileRequestSchema>;
+
+export const budgetReconcileResponseSchema = z.object({
+  ledger_entry_id: z.string().min(1).max(200),
+  reservation_id: z.string().min(1).max(200),
+  status: z.literal('settled'),
+  outcome: budgetReconcileOutcomeSchema,
+  replayed: z.boolean(),
+  settled: z.record(z.string(), z.unknown()),
+  released: z.record(z.string(), z.unknown()),
+}).passthrough();
+export type BudgetReconcileResponse = z.output<typeof budgetReconcileResponseSchema>;
+
+export interface AgentsBudgetLedgerClientOptions {
+  baseUrl: string;
+  authToken?: string;
+  tenantId?: string;
+  subject?: string;
+  headers?: Readonly<Record<string, string>>;
+  timeoutMs?: number;
+  leaseTtlSeconds?: number;
+  maxResponseBytes?: number;
+  reconcileMaxRetries?: number;
+  allowedPrivateCidrs?: readonly string[];
+  allowedPrivateHosts?: readonly string[];
+  allowPrivateHttp?: boolean;
+  dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+}
+
+interface ParsedLedgerErrorBody {
+  code?: string;
+  message?: string;
+  reason?: string;
+  scopeLevel?: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+}
+
+function buildBlockList(cidrs?: readonly string[]): BlockList | undefined {
+  if (!cidrs || cidrs.length === 0) return undefined;
+  const list = new BlockList();
+  for (const raw of cidrs) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const [address, prefixStr, extra] = trimmed.split('/');
+    const family = isIP(address ?? '');
+    const prefix = Number(prefixStr);
+    if (!family || extra !== undefined || !prefixStr || !/^\d+$/.test(prefixStr) || prefix > (family === 4 ? 32 : 128)) {
+      throw new Error(`Invalid CIDR in Agents budget ledger allowlist: ${trimmed}`);
+    }
+    list.addSubnet(address!, prefix, family === 4 ? 'ipv4' : 'ipv6');
+  }
+  return list;
+}
+
+function matchesAllowedPrivateHost(hostname: string, allowlist?: readonly string[]): boolean {
+  if (!allowlist || allowlist.length === 0) return false;
+  const lower = hostname.toLowerCase();
+  if (cloudMetadataHosts.has(lower)) return false;
+  for (const raw of allowlist) {
+    const pattern = raw.trim().toLowerCase();
+    if (!pattern) continue;
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(1);
+      if (lower.endsWith(suffix) && lower.length > suffix.length) return true;
+    } else if (lower === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseLedgerErrorBody(raw: unknown): ParsedLedgerErrorBody | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const top = raw as Record<string, unknown>;
+  const nested = top.error && typeof top.error === 'object' && !Array.isArray(top.error)
+    ? (top.error as Record<string, unknown>)
+    : undefined;
+  const src = nested ?? top;
+  const code = typeof src.code === 'string' && src.code.trim() ? src.code.trim() : undefined;
+  const message = typeof src.message === 'string' && src.message.trim()
+    ? src.message.trim()
+    : (typeof top.message === 'string' && top.message.trim()
+      ? top.message.trim()
+      : (typeof top.error === 'string' && top.error.trim() ? top.error.trim() : undefined));
+  const reason = typeof src.reason === 'string' && src.reason.trim() ? src.reason.trim() : undefined;
+  const scopeLevel = typeof src.scope_level === 'string' && src.scope_level.trim()
+    ? src.scope_level.trim()
+    : (typeof src.scopeLevel === 'string' && src.scopeLevel.trim() ? src.scopeLevel.trim() : undefined);
+  const retryable = typeof src.retryable === 'boolean' ? src.retryable : undefined;
+  const rawRetryAfter = src.retry_after_seconds ?? src.retryAfterSeconds ?? src.retryAfter;
+  const retryAfterSeconds = typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter)
+    ? rawRetryAfter
+    : (typeof rawRetryAfter === 'string' ? normalizeRetryAfterSeconds(rawRetryAfter) : undefined);
+  return { code, message, reason, scopeLevel, retryable, retryAfterSeconds };
+}
+
+class LedgerHttpTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LedgerHttpTimeoutError';
+  }
+}
+
+class LedgerHttpRedirectError extends Error {
+  constructor(readonly status: number) {
+    super(`Budget ledger returned forbidden redirect (HTTP ${status})`);
+    this.name = 'LedgerHttpRedirectError';
+  }
+}
+
+class LedgerHttpTransportError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'LedgerHttpTransportError';
+  }
+}
+
+interface LedgerHttpResponse {
+  status: number;
+  body: string;
+  retryAfterHeader: string | null;
+}
+
+export function normalizeOptionalUuid(value?: string | null): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  return UUID_REGEX.test(trimmed) ? trimmed.toLowerCase() : undefined;
+}
+
+/**
+ * Strict fail-closed HTTP client for the MDN-Agents unified budget ledger (`mdn-budget-ledger-v1`).
+ *
+ * - `POST /v1/budgets/reservations`
+ * - `POST /v1/budgets/reservations/{reservation_id}/reconcile`
+ */
+export class AgentsBudgetLedgerClient {
+  private readonly rawBaseUrl: string;
+  private readonly authToken?: string;
+  private readonly defaultTenantId?: string;
+  private readonly subject?: string;
+  private readonly extraHeaders: Record<string, string>;
+  private readonly timeoutMs: number;
+  readonly leaseTtlSeconds: number;
+  private readonly maxResponseBytes: number;
+  private readonly reconcileMaxRetries: number;
+  private readonly allowedPrivateCidrs?: BlockList;
+  private readonly allowedPrivateHosts?: readonly string[];
+  private readonly allowPrivateHttp: boolean;
+  private readonly dnsLookup: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+  constructor(options: AgentsBudgetLedgerClientOptions) {
+    this.rawBaseUrl = options.baseUrl.trim();
+    this.authToken = options.authToken?.trim() || undefined;
+    this.defaultTenantId = normalizeOptionalUuid(options.tenantId);
+    this.subject = options.subject?.trim() || undefined;
+    this.extraHeaders = { ...(options.headers ?? {}) };
+    this.timeoutMs = Math.max(50, Math.trunc(options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
+    this.leaseTtlSeconds = Math.max(1, Math.trunc(options.leaseTtlSeconds ?? DEFAULT_LEASE_TTL_SECONDS));
+    this.maxResponseBytes = Math.max(4096, Math.trunc(options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES));
+    this.reconcileMaxRetries = Math.max(0, Math.min(3, Math.trunc(options.reconcileMaxRetries ?? 1)));
+    this.allowedPrivateCidrs = buildBlockList(options.allowedPrivateCidrs);
+    this.allowedPrivateHosts = options.allowedPrivateHosts;
+    this.allowPrivateHttp = options.allowPrivateHttp === true;
+    this.dnsLookup = options.dnsLookup ?? (hostname => lookup(hostname, { all: true }));
+  }
+
+  get tenantId(): string | undefined {
+    return this.defaultTenantId;
+  }
+
+  private resolveTargetUrl(pathSuffix: string, meta: { provider: string; model: string; route: ModelEgressRoute }): URL {
+    let base: URL;
+    try {
+      base = new URL(this.rawBaseUrl);
+    } catch {
+      throw new ServiceUnavailable('Model call blocked: Agents budget ledger URL is invalid', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_invalid_url', ...meta },
+      });
+    }
+    if (base.username || base.password || base.hash || base.search) {
+      throw new ServiceUnavailable('Model call blocked: Agents budget ledger URL must not contain credentials, query, or fragment', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_invalid_url', ...meta },
+      });
+    }
+    if (base.protocol !== 'https:' && base.protocol !== 'http:') {
+      throw new ServiceUnavailable('Model call blocked: Agents budget ledger URL requires http or https', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_invalid_url', ...meta },
+      });
+    }
+    const cleanPath = base.pathname.replace(/\/+$/, '');
+    const target = new URL(`${cleanPath}${pathSuffix}`, base.origin);
+    return target;
+  }
+
+  private async resolvePinnedAddress(
+    url: URL,
+    meta: { provider: string; model: string; route: ModelEgressRoute },
+  ): Promise<{ address: string; family: number }> {
+    const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
+    const lowerHost = cleanHost.toLowerCase();
+    if (cloudMetadataHosts.has(lowerHost)) {
+      throw new ServiceUnavailable('Model call blocked: Agents budget ledger host is forbidden', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_egress_blocked', ...meta },
+      });
+    }
+    const literalFamily = isIP(cleanHost);
+    let addresses: Array<{ address: string; family: number }>;
+    try {
+      addresses = literalFamily
+        ? [{ address: cleanHost, family: literalFamily }]
+        : await this.dnsLookup(cleanHost);
+    } catch (error) {
+      throw new LedgerHttpTransportError('Could not resolve Agents budget ledger host', { cause: error });
+    }
+    if (!addresses.length) {
+      throw new LedgerHttpTransportError('Agents budget ledger host returned no addresses');
+    }
+    const hostAllowlisted = matchesAllowedPrivateHost(cleanHost, this.allowedPrivateHosts);
+    for (const { address, family } of addresses) {
+      const ipType = family === 4 ? 'ipv4' : 'ipv6';
+      if (cloudMetadataIps.check(address, ipType)) {
+        throw new ServiceUnavailable('Model call blocked: Agents budget ledger resolved to metadata IP', {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_egress_blocked', ...meta },
+        });
+      }
+      const isLoopback = isLoopbackIpAddress(address, family);
+      const isPublic = isAllowedPublicIpAddress(address, family);
+      const isAllowedPrivate = Boolean(this.allowedPrivateCidrs?.check(address, ipType)) || hostAllowlisted;
+      if (url.protocol === 'http:') {
+        if (!isLoopback && !(this.allowPrivateHttp && isAllowedPrivate)) {
+          throw new ServiceUnavailable('Model call blocked: plain HTTP budget ledger is restricted to loopback or allowlisted private endpoints', {
+            retryable: false,
+            details: { failClosed: true, reason: 'ledger_egress_blocked', ...meta },
+          });
+        }
+      } else if (!isPublic && !isLoopback && !isAllowedPrivate) {
+        throw new ServiceUnavailable('Model call blocked: Agents budget ledger resolved outside allowed networks', {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_egress_blocked', ...meta },
+        });
+      }
+    }
+    return addresses[0]!;
+  }
+
+  private async postJson(
+    url: URL,
+    payload: unknown,
+    extraHeaders: Record<string, string>,
+    meta: { provider: string; model: string; route: ModelEgressRoute },
+    callerSignal?: AbortSignal,
+  ): Promise<LedgerHttpResponse> {
+    if (callerSignal?.aborted) {
+      throw callerSignal.reason instanceof Error ? callerSignal.reason : new Error('Model egress aborted by caller');
+    }
+    const pinned = await this.resolvePinnedAddress(url, meta);
+    const bodyBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+    const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
+    const headers: Record<string, string> = {
+      ...this.extraHeaders,
+      ...extraHeaders,
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'content-length': String(bodyBytes.byteLength),
+      'x-foundry-budget-contract': MDN_BUDGET_LEDGER_CONTRACT_VERSION,
+    };
+    if (this.authToken) {
+      headers.authorization = `Bearer ${this.authToken}`;
+    }
+    if (this.subject) {
+      headers['x-mdn-agents-subject'] = this.subject;
+    }
+
+    const doRequest = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    return await new Promise<LedgerHttpResponse>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let timedOut = false;
+      const finish = (err?: unknown, response?: LedgerHttpResponse) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+        if (err !== undefined) rejectPromise(err);
+        else resolvePromise(response!);
+      };
+
+      const req = doRequest(
+        {
+          protocol: url.protocol,
+          hostname: cleanHost,
+          port: url.port ? Number(url.port) : undefined,
+          path: `${url.pathname}${url.search}`,
+          method: 'POST',
+          headers,
+          agent: false,
+          family: pinned.family,
+          lookup: (_hostname, _opts, cb) => cb(null, pinned.address, pinned.family),
+          ...(url.protocol === 'https:'
+            ? { rejectUnauthorized: true, ...(isIP(cleanHost) ? {} : { servername: cleanHost }) }
+            : {}),
+        },
+        res => {
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
+            res.resume();
+            req.destroy();
+            finish(new LedgerHttpRedirectError(status));
+            return;
+          }
+          const rawRetryAfter = res.headers['retry-after'];
+          const retryAfterHeader = Array.isArray(rawRetryAfter) ? (rawRetryAfter[0] ?? null) : (rawRetryAfter ?? null);
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          res.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            totalBytes += chunk.byteLength;
+            if (totalBytes > this.maxResponseBytes) {
+              res.destroy();
+              req.destroy();
+              finish(new LedgerHttpTransportError(`Budget ledger response exceeded ${this.maxResponseBytes} bytes`));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('aborted', () => {
+            finish(new LedgerHttpTransportError('Budget ledger response stream aborted'));
+          });
+          res.on('error', err => {
+            finish(new LedgerHttpTransportError(err.message, { cause: err }));
+          });
+          res.on('end', () => {
+            if (!res.complete) {
+              finish(new LedgerHttpTransportError('Budget ledger closed connection before completing response'));
+              return;
+            }
+            finish(undefined, {
+              status,
+              body: Buffer.concat(chunks).toString('utf8'),
+              retryAfterHeader,
+            });
+          });
+        },
+      );
+
+      const onCallerAbort = () => {
+        const reason = callerSignal?.reason instanceof Error
+          ? callerSignal.reason
+          : new Error('Model egress aborted by caller');
+        req.destroy(reason);
+        finish(reason);
+      };
+      if (callerSignal) {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        const err = new LedgerHttpTimeoutError(`Agents budget ledger timed out after ${this.timeoutMs}ms`);
+        req.destroy(err);
+        finish(err);
+      }, this.timeoutMs);
+      timer.unref?.();
+
+      req.on('error', err => {
+        if (timedOut || err instanceof LedgerHttpTimeoutError) {
+          finish(err instanceof LedgerHttpTimeoutError ? err : new LedgerHttpTimeoutError(err.message));
+          return;
+        }
+        if (callerSignal?.aborted) {
+          finish(callerSignal.reason instanceof Error ? callerSignal.reason : err);
+          return;
+        }
+        finish(new LedgerHttpTransportError(err.message, { cause: err }));
+      });
+      req.end(bodyBytes);
+    });
+  }
+
+  /**
+   * Synchronously reserves budget in MDN-Agents (`POST /v1/budgets/reservations`).
+   * Strictly fail-closed: throws a structured Foundry error on ANY denial, auth failure,
+   * conflict, 5xx, timeout, network error, redirect, or malformed JSON response.
+   */
+  async reserve(rawRequest: BudgetReservationRequest, signal?: AbortSignal): Promise<BudgetReservationResponse> {
+    const validated = budgetReservationRequestSchema.parse({
+      ...rawRequest,
+      ...(rawRequest.tenant_id ? {} : (this.defaultTenantId ? { tenant_id: this.defaultTenantId } : {})),
+    });
+    const meta = {
+      provider: validated.context.provider,
+      model: validated.context.model,
+      route: validated.context.route,
+    };
+    const url = this.resolveTargetUrl('/v1/budgets/reservations', meta);
+    const headers: Record<string, string> = {
+      'idempotency-key': validated.idempotency_key,
+    };
+    if (validated.tenant_id) {
+      headers['x-mdn-agents-tenant-id'] = validated.tenant_id;
+    }
+
+    let response: LedgerHttpResponse;
+    try {
+      response = await this.postJson(url, validated, headers, meta, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof ServiceUnavailable) throw error;
+      if (error instanceof LedgerHttpTimeoutError) {
+        throw new TimeoutError('Model call blocked: Agents budget ledger timed out', {
+          retryable: true,
+          details: { failClosed: true, reason: 'ledger_timeout', ...meta },
+          cause: error,
+        });
+      }
+      if (error instanceof LedgerHttpRedirectError) {
+        throw new ServiceUnavailable('Model call blocked: Agents budget ledger returned a redirect', {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_redirect_blocked', ledgerStatus: error.status, ...meta },
+          cause: error,
+        });
+      }
+      throw new ServiceUnavailable('Model call blocked: Agents budget ledger is unreachable', {
+        retryable: true,
+        details: { failClosed: true, reason: 'ledger_unreachable', ...meta },
+        cause: error,
+      });
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+    } catch {
+      if (response.status === 401 || response.status === 403) {
+        throw new ServiceUnavailable(`Model call blocked: Agents budget ledger rejected credentials (HTTP ${response.status})`, {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_auth_failed', ledgerStatus: response.status, ...meta },
+        });
+      }
+      if (response.status >= 500) {
+        throw new ServiceUnavailable(`Model call blocked: Agents budget ledger returned HTTP ${response.status}`, {
+          retryable: true,
+          details: { failClosed: true, reason: 'ledger_unavailable', ledgerStatus: response.status, ...meta },
+        });
+      }
+      throw new ServiceUnavailable('Model call blocked: Agents budget ledger returned malformed JSON', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, ...meta },
+      });
+    }
+
+    if (response.status === 200 || response.status === 201) {
+      const checked = budgetReservationResponseSchema.safeParse(parsedJson);
+      if (!checked.success) {
+        throw new ServiceUnavailable('Model call blocked: Agents budget ledger returned invalid reservation payload', {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, ...meta },
+        });
+      }
+      return checked.data;
+    }
+
+    const errBody = parseLedgerErrorBody(parsedJson);
+    const ledgerCode = errBody?.code;
+
+    if (ledgerCode === 'KILL_SWITCH_ACTIVE') {
+      const scopeLevel = errBody?.scopeLevel ?? 'global';
+      throw new BudgetExceededError(
+        errBody?.message ?? 'Model call blocked: kill switch active',
+        {
+          reason: 'kill_switch_active',
+          scopeLevel,
+          details: {
+            failClosed: true,
+            reason: 'kill_switch_active',
+            scopeLevel,
+            ledgerCode: 'KILL_SWITCH_ACTIVE',
+            ...meta,
+          },
+        },
+      );
+    }
+
+    if (ledgerCode === 'BUDGET_EXCEEDED') {
+      const scopeLevel = errBody?.scopeLevel ?? 'unknown';
+      throw new BudgetExceededError(
+        errBody?.message ?? 'Model call blocked: budget exhausted',
+        {
+          reason: 'budget_exhausted',
+          scopeLevel,
+          details: {
+            failClosed: true,
+            reason: 'budget_exhausted',
+            scopeLevel,
+            ledgerCode: 'BUDGET_EXCEEDED',
+            ...meta,
+          },
+        },
+      );
+    }
+
+    if (ledgerCode === 'RATE_LIMITED') {
+      const retryAfter = normalizeRetryAfterSeconds(errBody?.retryAfterSeconds ?? response.retryAfterHeader ?? undefined) ?? 1;
+      throw new RateLimitedError(
+        errBody?.message ?? 'Model call rate limited by budget ledger',
+        {
+          retryAfter: Math.max(1, retryAfter),
+          details: {
+            failClosed: true,
+            reason: 'rate_limited',
+            ...(errBody?.scopeLevel ? { scopeLevel: errBody.scopeLevel } : {}),
+            ledgerCode: 'RATE_LIMITED',
+            ...meta,
+          },
+        },
+      );
+    }
+
+    if (response.status === 409 || ledgerCode === 'IDEMPOTENCY_CONFLICT') {
+      throw new Conflict(
+        errBody?.message ?? 'Model call blocked: budget reservation idempotency conflict',
+        {
+          code: 'CONFLICT',
+          retryable: false,
+          details: {
+            failClosed: true,
+            reason: 'idempotency_conflict',
+            ledgerCode: ledgerCode ?? 'IDEMPOTENCY_CONFLICT',
+            ledgerStatus: response.status,
+            ...meta,
+          },
+        },
+      );
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new ServiceUnavailable(
+        `Model call blocked: Agents budget ledger rejected credentials (HTTP ${response.status})`,
+        {
+          retryable: false,
+          details: {
+            failClosed: true,
+            reason: 'ledger_auth_failed',
+            ...(ledgerCode ? { ledgerCode } : {}),
+            ledgerStatus: response.status,
+            ...meta,
+          },
+        },
+      );
+    }
+
+    if (response.status >= 500) {
+      throw new ServiceUnavailable(
+        errBody?.message ?? `Model call blocked: Agents budget ledger returned HTTP ${response.status}`,
+        {
+          retryable: true,
+          details: {
+            failClosed: true,
+            reason: 'ledger_unavailable',
+            ...(ledgerCode ? { ledgerCode } : {}),
+            ledgerStatus: response.status,
+            ...meta,
+          },
+        },
+      );
+    }
+
+    throw new ServiceUnavailable(
+      errBody?.message ?? `Model call blocked: Agents budget ledger rejected reservation (HTTP ${response.status})`,
+      {
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'ledger_rejected',
+          ...(ledgerCode ? { ledgerCode } : {}),
+          ledgerStatus: response.status,
+          ...meta,
+        },
+      },
+    );
+  }
+
+  /**
+   * Reconciles a previously reserved budget lease (`POST /v1/budgets/reservations/{reservation_id}/reconcile`).
+   * Idempotent by `reservation_id`; returns immutable `ledger_entry_id`.
+   */
+  async reconcile(
+    reservationId: string,
+    rawRequest: BudgetReconcileRequest,
+    meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
+    signal?: AbortSignal,
+  ): Promise<BudgetReconcileResponse> {
+    const cleanId = reservationId.trim();
+    if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
+      throw new ServiceUnavailable('Invalid budget reservation ID for reconciliation', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_invalid_reservation_id', ...meta },
+      });
+    }
+    const validated = budgetReconcileRequestSchema.parse(rawRequest);
+    const url = this.resolveTargetUrl(`/v1/budgets/reservations/${encodeURIComponent(cleanId)}/reconcile`, meta);
+    const tenantId = normalizeOptionalUuid(meta.tenantId) ?? this.defaultTenantId;
+    const headers: Record<string, string> = {};
+    if (tenantId) headers['x-mdn-agents-tenant-id'] = tenantId;
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= this.reconcileMaxRetries; attempt++) {
+      if (attempt > 0) {
+        await delay(50 * attempt);
+      }
+      try {
+        const response = await this.postJson(url, validated, headers, meta, signal);
+        let parsedJson: unknown;
+        try {
+          parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+        } catch {
+          if (response.status >= 500 && attempt < this.reconcileMaxRetries) {
+            lastError = new ServiceUnavailable(`Agents budget reconcile returned HTTP ${response.status}`, {
+              retryable: true,
+              details: { failClosed: true, reason: 'ledger_reconcile_failed', ledgerStatus: response.status, ...meta },
+            });
+            continue;
+          }
+          throw new ServiceUnavailable('Agents budget reconcile returned malformed JSON', {
+            retryable: false,
+            details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, ...meta },
+          });
+        }
+        if (response.status === 200 || response.status === 201) {
+          const checked = budgetReconcileResponseSchema.safeParse(parsedJson);
+          if (!checked.success) {
+            throw new ServiceUnavailable('Agents budget reconcile returned invalid settlement payload', {
+              retryable: false,
+              details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, ...meta },
+            });
+          }
+          return checked.data;
+        }
+        const errBody = parseLedgerErrorBody(parsedJson);
+        if (response.status >= 500 && attempt < this.reconcileMaxRetries) {
+          lastError = new ServiceUnavailable(
+            errBody?.message ?? `Agents budget reconcile returned HTTP ${response.status}`,
+            {
+              retryable: true,
+              details: { failClosed: true, reason: 'ledger_reconcile_failed', ledgerStatus: response.status, ...meta },
+            },
+          );
+          continue;
+        }
+        throw new ServiceUnavailable(
+          errBody?.message ?? `Agents budget reconcile failed (HTTP ${response.status})`,
+          {
+            retryable: response.status >= 500,
+            details: {
+              failClosed: true,
+              reason: 'ledger_reconcile_failed',
+              ...(errBody?.code ? { ledgerCode: errBody.code } : {}),
+              ledgerStatus: response.status,
+              ...meta,
+            },
+          },
+        );
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (error instanceof ServiceUnavailable) {
+          lastError = error;
+          if (!error.retryable || attempt >= this.reconcileMaxRetries) throw error;
+          continue;
+        }
+        const retryableErr = error instanceof LedgerHttpTimeoutError
+          ? new TimeoutError('Agents budget reconcile timed out', {
+              retryable: true,
+              details: { failClosed: true, reason: 'ledger_reconcile_timeout', ...meta },
+              cause: error,
+            })
+          : new ServiceUnavailable('Agents budget reconcile failed: ledger unreachable', {
+              retryable: true,
+              details: { failClosed: true, reason: 'ledger_reconcile_failed', ...meta },
+              cause: error,
+            });
+        lastError = retryableErr;
+        if (attempt >= this.reconcileMaxRetries) throw retryableErr;
+      }
+    }
+    throw lastError;
+  }
+}
+
+function parseCsvEnv(raw?: string): string[] | undefined {
+  if (!raw) return undefined;
+  const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+  return parts.length > 0 ? parts : undefined;
+}
+
+/** Constructs an `AgentsBudgetLedgerClient` from `FOUNDRY_AGENTS_BUDGET_*` (or legacy `EIGOS_*`) env vars. */
+export function configuredAgentsBudgetLedger(
+  env: Record<string, string | undefined> = process.env,
+): AgentsBudgetLedgerClient | undefined {
+  const baseUrl = foundryEnv('AGENTS_BUDGET_URL', env)?.trim();
+  if (!baseUrl) return undefined;
+  const timeoutRaw = foundryEnv('AGENTS_BUDGET_TIMEOUT_MS', env);
+  const leaseRaw = foundryEnv('AGENTS_BUDGET_LEASE_TTL_SECONDS', env);
+  return new AgentsBudgetLedgerClient({
+    baseUrl,
+    authToken: foundryEnv('AGENTS_BUDGET_TOKEN', env),
+    tenantId: foundryEnv('AGENTS_BUDGET_TENANT_ID', env),
+    subject: foundryEnv('AGENTS_BUDGET_SUBJECT', env),
+    timeoutMs: timeoutRaw ? Number(timeoutRaw) : undefined,
+    leaseTtlSeconds: leaseRaw ? Number(leaseRaw) : undefined,
+    allowPrivateHttp: foundryEnv('AGENTS_BUDGET_ALLOW_PRIVATE_HTTP', env) === 'true',
+    allowedPrivateCidrs: parseCsvEnv(foundryEnv('AGENTS_BUDGET_ALLOWED_PRIVATE_CIDRS', env)),
+    allowedPrivateHosts: parseCsvEnv(foundryEnv('AGENTS_BUDGET_ALLOWED_PRIVATE_HOSTS', env)),
+  });
+}

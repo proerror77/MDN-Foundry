@@ -8,6 +8,7 @@ import { ScheduledActions, ScheduledActionRunner } from '../../packages/runtime/
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
+import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
 import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
 import type { Database } from '../../packages/runtime/database.js';
@@ -19,9 +20,19 @@ export function createWorker(
   capabilities: InstalledRuntime,
   driver: AgentDriver,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { dataConnections?: DataConnectionOptions; agentsSessionBridge?: MdnAgentsSessionBridge; configuredWorkflows?: boolean },
+  options?: {
+    dataConnections?: DataConnectionOptions;
+    agentsSessionBridge?: MdnAgentsSessionBridge;
+    configuredWorkflows?: boolean;
+    modelEgress?: ModelEgressGateway;
+  },
 ): Worker {
   const tasks = new Tasks(db, metadata);
+  const workerResilience = capabilities.resilience ?? capabilities.functions.providerResilience;
+  const workerModelEgress = options?.modelEgress ?? capabilities.modelEgress ?? configuredModelEgress(db, {
+    resilience: workerResilience,
+    env,
+  });
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
   if (computeSecrets || connOpts?.allowLocalHttp !== undefined || connOpts?.dnsLookup !== undefined) {
@@ -31,6 +42,8 @@ export function createWorker(
         secrets: computeSecrets,
         allowLocalHttp: connOpts?.allowLocalHttp,
         dnsLookup: connOpts?.dnsLookup,
+        resilience: workerResilience,
+        modelEgress: workerModelEgress,
       }),
     });
   }
@@ -38,7 +51,9 @@ export function createWorker(
     ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
     : undefined;
   const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {
-    sandbox: db.sandboxEnabled, configuredWorkflows: options?.configuredWorkflows,
+    sandbox: db.sandboxEnabled,
+    configuredWorkflows: options?.configuredWorkflows,
+    modelEgress: workerModelEgress,
   });
   const agentsBridge = options?.agentsSessionBridge ?? configuredMdnAgentsSessionBridge(env, db);
   const agent = agentsBridge ? agentsBridge.wrapAgent(ontologyAgent) : ontologyAgent;

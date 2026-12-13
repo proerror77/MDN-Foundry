@@ -1157,6 +1157,20 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: '0.20.2-compute-invocation-budget-ledger-entry',
+    phase: 'expand',
+    description: 'Expand compute_invocations with budget_reservation_id and ledger_entry_id provenance columns for MDN-Agents unified budget ledger reconciliation',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const invocationsReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.compute_invocations`])).rows[0]?.reg;
+      if (invocationsReg) {
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'budget_reservation_id', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'ledger_entry_id', definition: 'text' }, opts);
+      }
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {
