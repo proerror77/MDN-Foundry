@@ -1846,6 +1846,45 @@ export class ModelEgressGateway {
       }
     }
 
+    // Atomically bind non-null `provider_request_id` in PG BEFORE forwarding to Agents ledger so concurrent
+    // authorized calls carrying conflicting providerRequestIds serialize at PG (loser gets 409 BEFORE ledger call)
+    // and PG + Agents ledger never diverge.
+    if (this.db && existing) {
+      if (providerRequestId !== null) {
+        const bound = await this.db.query<{ provider_request_id: string | null; status: string }>(
+          `UPDATE ${this.db.schema}.model_egress_reconciliations
+              SET provider_request_id = COALESCE(provider_request_id, $4),
+                  updated_at = clock_timestamp()
+            WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3
+              AND (provider_request_id IS NULL OR provider_request_id = $4)
+            RETURNING provider_request_id, status`,
+          [existing.owner, existing.tenantId, existing.reservationId, providerRequestId],
+        );
+        if (bound.rowCount !== 1 || bound.rows.length !== 1) {
+          throw new Conflict('Cannot override immutable persisted ModelEgress providerRequestId', {
+            code: 'CONFLICT',
+            retryable: false,
+            details: {
+              failClosed: true,
+              reason: 'reconcile_facts_immutable',
+              ledgerCode: 'RECONCILE_CONFLICT',
+              reservationId: existing.reservationId,
+            },
+          });
+        }
+      } else {
+        const latest = await this.db.query<{ provider_request_id: string | null }>(
+          `SELECT provider_request_id
+             FROM ${this.db.schema}.model_egress_reconciliations
+            WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3`,
+          [existing.owner, existing.tenantId, existing.reservationId],
+        );
+        if (latest.rows[0]?.provider_request_id) {
+          providerRequestId = latest.rows[0].provider_request_id;
+        }
+      }
+    }
+
     const reconciliation = await ledger.reconcile(
       input.reservationId,
       {
@@ -1894,12 +1933,45 @@ export class ModelEgressGateway {
     }
 
     // If a delayed/stale non-terminal write collided with an already-terminal PG row (`settled` / `released`),
-    // return the authoritative terminal state read back from PG so callers never see regressed status.
+    // rebuild the nested `reconciliation` breakdown cleanly from the authoritative PG terminal row so callers
+    // never see stale `held`/`settled`/`released` numbers from the outdated `held_unknown` response.
     if (stillPending && authoritativeHandle && (authoritativeHandle.status === 'settled' || authoritativeHandle.status === 'released')) {
       const authoritativeOutcome = authoritativeHandle.outcome ?? reconciliation.outcome;
-      const authoritativeCost = authoritativeOutcome === 'succeeded'
-        ? (authoritativeHandle.actualCostMicrousd ?? 0)
+      const isSucceeded = authoritativeOutcome === 'succeeded';
+      const authoritativeInputTokens = isSucceeded ? (authoritativeHandle.actualInputTokens ?? 0) : 0;
+      const authoritativeOutputTokens = isSucceeded ? (authoritativeHandle.actualOutputTokens ?? 0) : 0;
+      const authoritativeTotalTokens = authoritativeInputTokens + authoritativeOutputTokens;
+      const authoritativeCost = isSucceeded ? (authoritativeHandle.actualCostMicrousd ?? 0) : 0;
+      const priorHeldTokens = typeof reconciliation.held?.tokens === 'number'
+        ? reconciliation.held.tokens
         : 0;
+      const priorHeldCost = typeof reconciliation.held?.cost_microusd === 'number'
+        ? reconciliation.held.cost_microusd
+        : (reconciliation.reserved_held ?? 0);
+      const releasedCost = Math.max(0, priorHeldCost - authoritativeCost);
+      const releasedTokens = isSucceeded ? 0 : priorHeldTokens;
+      const rebuiltReconciliation: BudgetReconcileResponse = {
+        ledger_entry_id: authoritativeHandle.ledgerEntryId,
+        reservation_id: authoritativeHandle.reservationId,
+        status: authoritativeHandle.status,
+        outcome: authoritativeOutcome,
+        replayed: true,
+        held: { tokens: 0, cost_microusd: 0 },
+        settled: {
+          tokens: authoritativeTotalTokens,
+          input_tokens: authoritativeInputTokens,
+          output_tokens: authoritativeOutputTokens,
+          total_tokens: authoritativeTotalTokens,
+          cost_microusd: authoritativeCost,
+          actual_cost_microusd: authoritativeCost,
+        },
+        released: {
+          tokens: releasedTokens,
+          cost_microusd: releasedCost,
+        },
+        reserved_held: 0,
+        actual_settled: authoritativeCost,
+      };
       return {
         reservationId: authoritativeHandle.reservationId,
         idempotencyKey: authoritativeHandle.idempotencyKey,
@@ -1907,15 +1979,7 @@ export class ModelEgressGateway {
         outcome: authoritativeOutcome,
         ledgerStatus: authoritativeHandle.status,
         reconcilePending: false,
-        reconciliation: {
-          ...reconciliation,
-          ledger_entry_id: authoritativeHandle.ledgerEntryId,
-          status: authoritativeHandle.status,
-          outcome: authoritativeOutcome,
-          replayed: true,
-          reserved_held: 0,
-          actual_settled: authoritativeCost,
-        },
+        reconciliation: rebuiltReconciliation,
       };
     }
 
