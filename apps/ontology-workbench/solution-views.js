@@ -530,9 +530,6 @@ export async function renderSolutionViews(container, ctx) {
       const actions = element('div');
       const inspectorPane = element('aside', { class: 'workshop-inspector', 'aria-label': '对象检视器' }, detail, actions);
 
-      const widget = view.kind === 'widget' && !readOnlyPreview && view.widget
-        ? mountWorkshopWidget(results, ctx.widgets, view, ref => inspect(ref).catch(error => notice(error.message, true)))
-        : null;
       const activeFilterValues = new Map();
       const previewFilters =
         readOnlyPreview && Array.isArray(installation.filters) && installation.filters.length && isSplitView
@@ -554,6 +551,10 @@ export async function renderSolutionViews(container, ctx) {
       let currentItems = [];
       let rowElements = new Map();
       let activeVirtualTable = null;
+      const widget = view.kind === 'widget' && !readOnlyPreview && view.widget
+        ? mountWorkshopWidget(results, ctx.widgets, view, ref => inspect(ref).catch(error => notice(error.message, true)))
+        : null;
+
 
       const installViews = Array.isArray(installation.views) ? installation.views : [];
       const relatedActionsCount = installViews.filter(

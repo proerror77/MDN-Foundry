@@ -1,3 +1,4 @@
+import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { resolve } from 'node:path';
@@ -37,4 +38,26 @@ test('Installed widgets retain trusted bindings and disappear when a bound field
   assert.deepEqual((await read()).items[0]?.views[0]?.widget,view.widget);
   hidden = 'lat';
   assert.equal((await read()).items.length,0);
+});
+
+test('Wasm requires explicit trusted-host activation and does not allow JS eval', async t => {
+  const {default:express} = await import('express');
+  const {readConfig} = await import('../packages/core/config.js');
+  const {mountOntologyWorkbench} = await import('../apps/gateway/ontology-workbench.js');
+  const config = readConfig({DATABASE_URL:'postgres://postgres:synthetic-only@127.0.0.1:5432/postgres',
+    EIGOS_AUTH_MODE:'development', EIGOS_DEV_TOKEN:'widget-host-test-'.repeat(3)});
+  for (const wasm of [false,true]) {
+    const app=express();
+    mountOntologyWorkbench(app,config,async()=>({owner:'synthetic',scopes:[]}), 'WidgetFixture', wasm ? {wasm} : {});
+    const server=app.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    t.after(()=>{server.close();});
+    const addr=server.address();
+    assert(addr && typeof addr !== 'string');
+    const response=await fetch('http://127.0.0.1:'+addr.port+'/workbench/');
+    const policy=response.headers.get('content-security-policy')!;
+    assert.equal(policy.includes("'wasm-unsafe-eval'"),wasm);
+    assert.equal(policy.includes("'unsafe-eval'"),false);
+    assert.match(policy,/connect-src 'self';/);
+  }
 });

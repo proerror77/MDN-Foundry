@@ -87,6 +87,8 @@ type WorkbenchOptions = {
   pages?: ReadonlyArray<{ id: string; label: string }>;
   imports?: Record<string, string>;
   geolocation?: boolean;
+  /** Explicit trusted-host opt-in for WebAssembly compilation. Never permits JS eval. */
+  wasm?: boolean;
   stylesheet?: string;
   mountAssets?(app: express.Express): void;
   loginLimits?: {
@@ -216,7 +218,7 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
   app.use('/workbench', (_req, res, next) => {
     res.setHeader(
       'Content-Security-Policy',
-      `default-src 'self'; script-src 'self' ${importMap ? "'sha256-" + createHash('sha256').update(importMap).digest('base64') + "'" : ''}; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
+      `default-src 'self'; script-src 'self' ${options.wasm ? "'wasm-unsafe-eval' " : ''}${importMap ? "'sha256-" + createHash('sha256').update(importMap).digest('base64') + "'" : ''}; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
     );
     res.setHeader('Permissions-Policy', options.geolocation ? 'geolocation=(self)' : 'geolocation=()');
     res.setHeader('Referrer-Policy', 'no-referrer');
