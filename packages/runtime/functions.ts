@@ -71,6 +71,8 @@ export interface FunctionContext {
   principal: Principal; objects: Pick<Objects, 'model' | 'access' | 'read' | 'readBatch' | 'query' | 'follow' | 'matchesSource'>; signal: AbortSignal; taskId?: string;
   execution?: { task: Task; tasks: Tasks; executor?: ExecutionActor };
   operationId?: string;
+  /** Reclaim-stable logical Function invocation slot (e.g. `step:0:fn:1:FnA`); never embeds `attempt`. */
+  invocationKey?: string;
   directAction?: boolean;
   validateScenarioAction?: (live: Objects, action: string, input: Record<string, unknown>) => Promise<void>;
   assertCurrent?: (client?: Sql) => Promise<void>;
@@ -676,7 +678,15 @@ export class Functions {
   private measure<T>(model: PublishedOntology, definition: Definition, context: FunctionContext,
     run: (metrics?: FunctionInvocationMetrics) => Promise<T>) {
     return this.invocations
-      ? this.invocations.measure(model, definition.apiName, definition.version, context.objects.access.principal, context.signal, run)
+      ? this.invocations.measure(
+          model,
+          definition.apiName,
+          definition.version,
+          context.objects.access.principal,
+          context.signal,
+          run,
+          context.invocationKey ? { invocationKey: context.invocationKey } : undefined,
+        )
       : run();
   }
 
@@ -752,8 +762,9 @@ export class Functions {
       // As Palantir's staged writes: the Function runs inside the Action's commit, so its reads, queries and aggregations
       // see its own edits, and all of them commit with the Action or not at all.
       return context.edit!(pendingResult, objects => this.measure(model, definition, context, async metrics => {
+        const invocationKey = context.invocationKey ?? metrics?.invocationKey ?? `fn:${name}`;
         const output = await timeOperation('function', () => this.components!.invoke(name, impl, parameters, context.signal,
-          { ...context, objects, declaredDependencies: definition.dependencies }, { writer: objects, metrics, dependencies: definition.dependencies }), name);
+          { ...context, objects, invocationKey, declaredDependencies: definition.dependencies }, { writer: objects, metrics, dependencies: definition.dependencies }), name);
         const result = validator(definition.returns).safeParse(output);
         if (!result.success) throw new FunctionFailed(`${name} returned a result that does not match its published contract`, 'contract', { cause: result.error });
         return objectRefSchema.parse(result.data);
@@ -768,8 +779,9 @@ export class Functions {
       context.signal.throwIfAborted();
     }
     return this.measure(model, definition, context, async metrics => {
+      const invocationKey = context.invocationKey ?? metrics?.invocationKey ?? `fn:${name}`;
       const output = await timeOperation('function', () => this.components!.invoke(name, impl, parameters, context.signal,
-        { ...context, declaredDependencies: definition.dependencies }, { source, metrics, dependencies: definition.dependencies }), name);
+        { ...context, invocationKey, declaredDependencies: definition.dependencies }, { source, metrics, dependencies: definition.dependencies }), name);
       context.signal.throwIfAborted();
       const result = validator(definition.returns).safeParse(output);
       if (!options?.deferPostRefresh || !result.success) {

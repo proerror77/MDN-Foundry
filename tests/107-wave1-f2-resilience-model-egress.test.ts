@@ -1717,6 +1717,7 @@ test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, p
     owner: principal.owner,
     outcome: 'failed_unbilled',
     actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+    authorizedOverride: true,
   });
   assert.equal(ledger.remainingBudget(), 100_000);
 
@@ -2079,6 +2080,7 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
     outcome: 'succeeded',
     actual: { input_tokens: 15, output_tokens: 40, actual_cost_microusd: 420 },
     providerRequestId: 'prov_late_receipt_1',
+    authorizedOverride: true,
   });
   assert.equal(late1.ledgerStatus, 'settled');
   assert.ok(late1.ledgerEntryId?.startsWith('le_'));
@@ -2606,6 +2608,7 @@ test('9. Two-service compatible FOUNDRY_AGENTS_BUDGET_URL harness (supports both
     outcome: 'succeeded',
     actual: { input_tokens: 42, output_tokens: 18, actual_cost_microusd: 150 },
     providerRequestId: 'prov_twosvc_late_1',
+    authorizedOverride: true,
   });
   assert.equal(settled.ledgerStatus, 'settled');
   assert.ok(settled.ledgerEntryId);
@@ -3171,4 +3174,512 @@ test('10. Fix Round 1 audit regressions over compiled dist/engine + PG17: Worker
   assert.equal((ownerUnsentRes.json.details as Record<string, unknown>)?.reason, 'dispatched_unsent_forbidden');
   assert.equal(ledger.reconcileAttemptCount(), ledgerAttemptsBeforeRejections, 'Dispatched-unsent rejection MUST happen locally before hitting Agents ledger');
   assert.equal(ledger.getReservationState(workerReservationId)!.reservedHeld, workerHeldBeforeUnsent, 'Hold must remain 100% preserved');
+});
+
+test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: trusted/immutable reconciliation receipts, reclaim-stable multi-function invocation keys, post-send actual_* failure recovery, and pre-send 0-row UPDATE guard', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+
+  const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
+  const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
+  const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
+  const distObjects = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/objects.js')).href);
+  const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
+  const distComponentModels = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/component-models.js')).href);
+  const distFnInvocations = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/function-invocations.js')).href);
+  const distHost = await import(pathToFileURL(resolve(distRoot, 'apps/gateway/host.js')).href);
+  const distConfig = await import(pathToFileURL(resolve(distRoot, 'packages/core/config.js')).href);
+
+  const schema = 'eigos_audit_r2_' + randomUUID().replaceAll('-', '');
+  const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+  });
+  await db.initialize();
+
+  const ledger = await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
+
+  const def = {
+    id: 'AuditR2Fixture',
+    version: '1',
+    objectTypes: [{
+      apiName: 'Item',
+      displayName: 'Item',
+      description: 'Item',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        name: { description: 'Name', schema: { type: 'string' }, required: true },
+      },
+      interfaces: {},
+    }],
+    interfaceTypes: [],
+    linkTypes: [],
+    actionTypes: [],
+    functionTypes: [],
+    dataSources: [],
+  };
+  const runtime = distAssembly.assembleRuntime(db, [], new Map(), new Map());
+  const metadata = new distMetadata.Metadata(db, def.id);
+  await distAccess.setGrants(db, 'pub', [{ resource: def.id, permission: 'manage_definition' }]);
+  const publisher = await distAccess.Access.load(db, { owner: 'pub', scopes: [] });
+  const model = await metadata.publish(def, runtime, publisher);
+  await distAccess.setGrants(db, principal.owner, [
+    ...distAccess.businessGrants(model),
+    { resource: def.id, permission: 'manage_definition' },
+    { resource: def.id, permission: 'edit_definition' },
+  ]);
+  const access = await distAccess.Access.load(db, principal);
+  const objects = new distObjects.Objects(db, model, access);
+  await distModelEgress.setModelClearance(db, {
+    owner: principal.owner,
+    provider: 'synthetic-llm',
+    model: 'gpt-test-1',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
+
+  const ledgerClient = new distModelEgress.AgentsBudgetLedgerClient({
+    baseUrl: ledger.baseUrl,
+    tenantId: TENANT_UUID,
+    reconcileMaxRetries: 0,
+  });
+  const gateway = new distModelEgress.ModelEgressGateway({ db, ledger: ledgerClient });
+
+  const OPERATOR_TOKEN = 'wave1-f2-reconcile-operator-token-'.repeat(2);
+  const operatorPrincipal = {
+    ...principal,
+    scopes: [...principal.scopes, distModelEgress.MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE],
+  };
+
+  const config = distConfig.readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: DEV_TOKEN,
+  });
+  const host = distHost.createHostApp(
+    config,
+    db,
+    runtime,
+    def.id,
+    async (tok: string) => (tok === DEV_TOKEN ? principal : tok === OPERATOR_TOKEN ? operatorPrincipal : undefined),
+    undefined,
+    { licenseGate: false, warmKernel: false, modelEgress: gateway },
+  );
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  const gwBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const postGw = async (operation: string, body: unknown, token: string = DEV_TOKEN) => {
+    const res = await fetch(`${gwBase}/ontology/services/${operation}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() as Record<string, unknown> };
+  };
+
+  // =========================================================================
+  // 11a. Probe 1: Trusted reconciliation receipts & immutable persisted facts!
+  //      - Unknown-outcome handle: ordinary caller gets 409 on `unsent` and
+  //        403 FORBIDDEN on unverified `failed_unbilled`/`succeeded` (0 ledger calls);
+  //        dedicated operator scope `budget:reconcile:override` settles cleanly.
+  //      - Persisted final facts (17/23/88, record-88): conflicting override
+  //        (0/0/0, override) rejected 409 for BOTH ordinary & operator callers
+  //        without touching PG or ledger; ordinary caller replay succeeds with 88!
+  // =========================================================================
+  const unknownSession = await gateway.begin({
+    owner: principal.owner,
+    tenantId: TENANT_UUID,
+    route: 'compute_registry',
+    provider: 'sim',
+    model: 'llm',
+    idempotencyKey: `r2-unknown-${randomUUID()}`,
+    estimate: { input_tokens: 20, max_output_tokens: 100 },
+    leaseTtlSeconds: 10,
+  });
+  await unknownSession.markDispatching();
+  const unknownResId = unknownSession.reservation!.reservation_id;
+  // Simulate crash after dispatch + lease expiry -> expired_held_unknown with no persisted final outcome!
+  const unknownHandleAfterDispatch = await gateway.getReconciliationHandle(unknownResId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(unknownHandleAfterDispatch?.status, 'dispatched');
+  assert.equal(unknownHandleAfterDispatch?.reconcilePending, true, 'Pre-send dispatched transition must atomically mark reconcilePending=true');
+  ledger.advanceTimeMs(60_000);
+  const heldUnknownBefore = ledger.getReservationState(unknownResId)!.reservedHeld;
+  assert.ok(heldUnknownBefore > 0);
+  const attemptsBeforeProbe1 = ledger.reconcileAttemptCount();
+
+  // Ordinary caller: `unsent` -> 409, `failed_unbilled` -> 403, `succeeded` -> 403 (0 ledger calls, hold untouched!)
+  const ordUnsent = await postGw('reconcile_model_egress_reservation', { reservationId: unknownResId, outcome: 'unsent' });
+  assert.equal(ordUnsent.status, 409);
+  assert.equal((ordUnsent.json.details as Record<string, unknown>)?.reason, 'dispatched_unsent_forbidden');
+
+  const ordFailedUnbilled = await postGw('reconcile_model_egress_reservation', { reservationId: unknownResId, outcome: 'failed_unbilled' });
+  assert.equal(ordFailedUnbilled.status, 403, `Ordinary caller must get 403 on unknown failed_unbilled (got ${JSON.stringify(ordFailedUnbilled)})`);
+  assert.equal(ordFailedUnbilled.json.code, 'FORBIDDEN');
+  assert.equal(ordFailedUnbilled.json.retryable, false);
+  assert.equal((ordFailedUnbilled.json.details as Record<string, unknown>)?.reason, 'reconcile_override_unauthorized');
+  assert.equal((ordFailedUnbilled.json.details as Record<string, unknown>)?.requiredScope, distModelEgress.MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE);
+
+  const ordArbitrarySucceeded = await postGw('reconcile_model_egress_reservation', {
+    reservationId: unknownResId,
+    outcome: 'succeeded',
+    actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+  });
+  assert.equal(ordArbitrarySucceeded.status, 403);
+  assert.equal(ordArbitrarySucceeded.json.code, 'FORBIDDEN');
+  assert.equal(ledger.reconcileAttemptCount(), attemptsBeforeProbe1, 'Blocked ordinary calls MUST NOT hit Agents ledger');
+  assert.equal(ledger.getReservationState(unknownResId)!.reservedHeld, heldUnknownBefore, 'Conservative hold must stay 100% untouched');
+
+  // Dedicated operator scope (`budget:reconcile:override`) settles unknown outcome cleanly!
+  const opSettled = await postGw(
+    'reconcile_model_egress_reservation',
+    { reservationId: unknownResId, outcome: 'failed_unbilled', errorCode: 'operator_verified_unbilled' },
+    OPERATOR_TOKEN,
+  );
+  assert.equal(opSettled.status, 200, JSON.stringify(opSettled));
+  assert.equal(opSettled.json.status, 'settled');
+  assert.equal(opSettled.json.outcome, 'failed_unbilled');
+  assert.equal(opSettled.json.reservedHeld, 0);
+  assert.equal(opSettled.json.actualSettled, 0);
+  assert.equal(ledger.remainingBudget(), 100_000, 'Authorized operator settlement releases unknown hold cleanly');
+
+  // Reconcile 503 while PG persisted exact facts (17/23/88, record-88):
+  ledger.setReconcileMode({ kind: 'http_error', status: 503 });
+  let pending503Err: unknown;
+  try {
+    await gateway.execute(
+      {
+        owner: principal.owner,
+        tenantId: TENANT_UUID,
+        route: 'compute_registry',
+        provider: 'sim',
+        model: 'llm',
+        idempotencyKey: `r2-immutable-${randomUUID()}`,
+        estimate: { input_tokens: 20, max_output_tokens: 100 },
+        leaseTtlSeconds: 60,
+      },
+      async () => {
+        await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+        return {
+          value: 1,
+          usage: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+          providerRequestId: 'record-88',
+        };
+      },
+    );
+  } catch (err) {
+    pending503Err = err;
+  }
+  assert.equal((pending503Err as { code?: string }).code, 'BUDGET_RECONCILE_PENDING');
+  const immutableResId = (pending503Err as { reservationId: string }).reservationId;
+  assert.equal(provider.count(), 1);
+  ledger.setReconcileMode({ kind: 'ok' });
+
+  const attemptsBeforeOverride = ledger.reconcileAttemptCount();
+  // Conflicting override by ordinary caller -> 409 CONFLICT, 0 ledger calls, PG facts untouched!
+  const ordOverride = await postGw('reconcile_model_egress_reservation', {
+    reservationId: immutableResId,
+    outcome: 'succeeded',
+    actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+    providerRequestId: 'override',
+  });
+  assert.equal(ordOverride.status, 409);
+  assert.equal(ordOverride.json.code, 'CONFLICT');
+  assert.equal((ordOverride.json.details as Record<string, unknown>)?.reason, 'reconcile_facts_immutable');
+  assert.equal((ordOverride.json.details as Record<string, unknown>)?.ledgerCode, 'RECONCILE_CONFLICT');
+
+  // Even authorized operator CANNOT overwrite immutable persisted PG facts -> 409 CONFLICT!
+  const opOverride = await postGw(
+    'reconcile_model_egress_reservation',
+    {
+      reservationId: immutableResId,
+      outcome: 'succeeded',
+      actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+      providerRequestId: 'override',
+    },
+    OPERATOR_TOKEN,
+  );
+  assert.equal(opOverride.status, 409);
+  assert.equal(ledger.reconcileAttemptCount(), attemptsBeforeOverride, 'Conflicting overrides MUST reject locally with 0 ledger calls');
+
+  const pgBeforeReplay = await gateway.getReconciliationHandle(immutableResId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(pgBeforeReplay?.actualInputTokens, 17);
+  assert.equal(pgBeforeReplay?.actualOutputTokens, 23);
+  assert.equal(pgBeforeReplay?.actualCostMicrousd, 88);
+  assert.equal(pgBeforeReplay?.providerRequestId, 'record-88');
+  assert.equal(pgBeforeReplay?.reconcilePending, true);
+
+  // Ordinary caller replays immutable persisted PG facts -> 200 OK, settles exact 88, PG preserved!
+  const ordReplay = await postGw('reconcile_model_egress_reservation', { reservationId: immutableResId });
+  assert.equal(ordReplay.status, 200, JSON.stringify(ordReplay));
+  assert.equal(ordReplay.json.status, 'settled');
+  assert.equal(ordReplay.json.actualSettled, 88);
+  assert.equal(ordReplay.json.reservedHeld, 0);
+  const pgAfterReplay = await gateway.getReconciliationHandle(immutableResId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(pgAfterReplay?.status, 'settled');
+  assert.equal(pgAfterReplay?.reconcilePending, false);
+  assert.equal(pgAfterReplay?.actualInputTokens, 17);
+  assert.equal(pgAfterReplay?.actualOutputTokens, 23);
+  assert.equal(pgAfterReplay?.actualCostMicrousd, 88);
+  assert.equal(pgAfterReplay?.providerRequestId, 'record-88');
+
+  // =========================================================================
+  // 11b. Probe 2: Reclaim-stable logical invocation identity across distinct
+  //      Functions within the same taskId (no operationId):
+  //      FnA (2 calls to W) + FnB (1st call to W) ALL succeed (+3 provider calls),
+  //      while reclaiming FnA call #1 hits the durable pre-send fence (0 re-send)!
+  // =========================================================================
+  const distCm = new distComponentModels.ComponentModels(
+    db,
+    {
+      W: {
+        provider: 'synthetic-llm',
+        model: 'gpt-test-1',
+        endpoint: `${provider.baseUrl}/v1/chat/completions`,
+        secret: 's',
+        maxTokens: 32,
+      },
+    },
+    { get: async () => 'sec' },
+    fetch,
+    { modelEgress: gateway, allowLocalHttp: true },
+  );
+  const sharedTaskId = randomUUID();
+  const baseCtx = { principal, objects, taskId: sharedTaskId, signal: AbortSignal.timeout(5000) };
+  const runModelCall = async (msg: string, ctx: Record<string, unknown>, metrics?: unknown) => {
+    for await (const _chunk of distCm.generate('W', [{ role: 'user', content: msg }], ctx, ctx.signal, metrics)) {
+      // consume stream
+    }
+  };
+  const fnInvocations = new distFnInvocations.FunctionInvocations(db);
+  const countBeforeMulti = provider.count();
+  const resCountBeforeMulti = ledger.reservations.length;
+
+  await fnInvocations.measure(model, 'FnA', '1', principal, baseCtx.signal, async (metrics: unknown) => {
+    await runModelCall('first', baseCtx, metrics);
+    await runModelCall('second', baseCtx, metrics);
+  });
+  await fnInvocations.measure(model, 'FnB', '1', principal, baseCtx.signal, async (metrics: unknown) => {
+    await runModelCall('third', baseCtx, metrics);
+  });
+  assert.equal(provider.count(), countBeforeMulti + 3, 'FnA (2 calls) + FnB (1st call) under same taskId must all succeed (+3 calls)');
+  const multiKeys = ledger.reservations.slice(resCountBeforeMulti).map(r => r.body.idempotency_key);
+  assert.equal(multiKeys.length, 3);
+  assert.ok(multiKeys[0]!.includes(':fn:FnA:W:1'), `Unexpected FnA #1 key: ${multiKeys[0]}`);
+  assert.ok(multiKeys[1]!.includes(':fn:FnA:W:2'), `Unexpected FnA #2 key: ${multiKeys[1]}`);
+  assert.ok(multiKeys[2]!.includes(':fn:FnB:W:1'), `Unexpected FnB #1 key: ${multiKeys[2]}`);
+
+  // Reclaiming the SAME logical call (FnA call #1 on same taskId) MUST collide on the exact fence -> 0 re-sends!
+  await assert.rejects(
+    fnInvocations.measure(model, 'FnA', '1', principal, baseCtx.signal, async (metrics: unknown) => {
+      await runModelCall('first-reclaimed', baseCtx, metrics);
+    }),
+    (err: { code?: string; retryable?: boolean; reason?: string }) =>
+      err.code === 'OUTCOME_UNKNOWN' && err.retryable === false && err.reason === 'pre_send_fence_blocked',
+  );
+  assert.equal(provider.count(), countBeforeMulti + 3, 'Reclaimed FnA call #1 must emit 0 additional provider HTTP requests');
+
+  // Verify explicit FunctionContext.invocationKey (agent.ts step:0:fn:1:FnA vs step:0:fn:2:FnA) allows calling the SAME function twice in one task step while blocking reclaim of slot 1!
+  await fnInvocations.measure(
+    model,
+    'FnA',
+    '1',
+    principal,
+    baseCtx.signal,
+    async (metrics: unknown) => {
+      await runModelCall('agent-slot-1', { ...baseCtx, invocationKey: 'step:0:fn:1:FnA' }, metrics);
+    },
+    { invocationKey: 'step:0:fn:1:FnA' },
+  );
+  await fnInvocations.measure(
+    model,
+    'FnA',
+    '1',
+    principal,
+    baseCtx.signal,
+    async (metrics: unknown) => {
+      await runModelCall('agent-slot-2', { ...baseCtx, invocationKey: 'step:0:fn:2:FnA' }, metrics);
+    },
+    { invocationKey: 'step:0:fn:2:FnA' },
+  );
+  assert.equal(provider.count(), countBeforeMulti + 5);
+  await assert.rejects(
+    fnInvocations.measure(
+      model,
+      'FnA',
+      '1',
+      principal,
+      baseCtx.signal,
+      async (metrics: unknown) => {
+        await runModelCall('agent-slot-1-reclaimed', { ...baseCtx, invocationKey: 'step:0:fn:1:FnA' }, metrics);
+      },
+      { invocationKey: 'step:0:fn:1:FnA' },
+    ),
+    (err: { code?: string; reason?: string }) => err.code === 'OUTCOME_UNKNOWN' && err.reason === 'pre_send_fence_blocked',
+  );
+  assert.equal(provider.count(), countBeforeMulti + 5);
+
+  // =========================================================================
+  // 11c. Probe 3: (a) Post-send actual_cost_microusd write rejection + 503
+  //      reconcile leaves pending=true, discoverable, zero re-send, and
+  //      recovers cleanly without CONFLICT; (b) BEFORE UPDATE 0-row trigger
+  //      on `dispatched` blocks BEFORE provider send (0 extra sends)!
+  // =========================================================================
+  const tableName = `${db.schema}.model_egress_reconciliations`;
+  const countBeforePostFail = provider.count();
+  ledger.setReconcileMode({ kind: 'http_error', status: 503 });
+  await db.query(`ALTER TABLE ${tableName} ADD CONSTRAINT reject_actual CHECK(actual_cost_microusd IS NULL) NOT VALID`);
+  const postFailKey = `r2-postfail-${randomUUID()}`;
+  let postFailErr: unknown;
+  try {
+    await gateway.execute(
+      {
+        owner: principal.owner,
+        tenantId: TENANT_UUID,
+        route: 'compute_registry',
+        provider: 'sim',
+        model: 'llm',
+        idempotencyKey: postFailKey,
+        estimate: { input_tokens: 12, max_output_tokens: 100 },
+        leaseTtlSeconds: 60,
+      },
+      async () => {
+        await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+        return {
+          value: 1,
+          usage: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+          providerRequestId: 'real-88',
+        };
+      },
+    );
+  } catch (err) {
+    postFailErr = err;
+  } finally {
+    await db.query(`ALTER TABLE ${tableName} DROP CONSTRAINT IF EXISTS reject_actual`);
+  }
+  ledger.setReconcileMode({ kind: 'ok' });
+
+  assert.equal((postFailErr as { code?: string }).code, 'BUDGET_RECONCILE_PENDING');
+  assert.equal((postFailErr as { retryable?: boolean }).retryable, false);
+  assert.equal(provider.count(), countBeforePostFail + 1, 'Post-send failure must emit strictly 1 provider call (zero retry)');
+  const postFailResId = (postFailErr as { reservationId: string }).reservationId;
+
+  const postFailHandle = await gateway.getReconciliationHandle(postFailResId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.ok(postFailHandle);
+  assert.equal(postFailHandle.status, 'dispatched');
+  assert.equal(postFailHandle.reconcilePending, true, 'Post-send PG actuals failure MUST leave reconcilePending=true');
+  assert.equal(postFailHandle.outcome, 'outcome_unknown');
+  assert.equal(postFailHandle.actualCostMicrousd, null);
+  assert.equal(postFailHandle.errorCode, 'pg_actuals_persist_failed');
+
+  // Must be discoverable via list_model_egress_reconciliations!
+  const listedPending = await postGw('list_model_egress_reconciliations', { status: 'dispatched' });
+  assert.equal(listedPending.status, 200);
+  assert.ok(
+    (listedPending.json.items as Array<{ reservationId: string; reconcilePending: boolean }>).some(
+      i => i.reservationId === postFailResId && i.reconcilePending === true,
+    ),
+    'Post-send failed handle must remain discoverable as pending',
+  );
+
+  // Replaying same idempotencyKey MUST NOT re-send!
+  await assert.rejects(
+    gateway.execute(
+      {
+        owner: principal.owner,
+        tenantId: TENANT_UUID,
+        route: 'compute_registry',
+        provider: 'sim',
+        model: 'llm',
+        idempotencyKey: postFailKey,
+        estimate: { input_tokens: 12, max_output_tokens: 100 },
+        leaseTtlSeconds: 60,
+      },
+      async () => {
+        await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+        return { value: 1 };
+      },
+    ),
+    (err: { code?: string; reason?: string }) => err.code === 'OUTCOME_UNKNOWN' && err.reason === 'pre_send_fence_blocked',
+  );
+  assert.equal(provider.count(), countBeforePostFail + 1, 'Replay after postfail must emit 0 extra sends');
+
+  // Once fault clears, handle recovery WITHOUT explicit outcome succeeds cleanly (transitions dispatched -> held_unknown, 100% hold preserved, NO CONFLICT)!
+  const recoveredHold = await gateway.reconcileReservation({ owner: principal.owner, reservationId: postFailResId });
+  assert.equal(recoveredHold.ledgerStatus, 'held_unknown');
+  assert.equal(recoveredHold.outcome, 'outcome_unknown');
+  assert.equal(recoveredHold.reconcilePending, true);
+  assert.ok((recoveredHold.reconciliation?.reserved_held ?? 0) > 0, 'Recovery of unpersisted actuals keeps 100% conservative hold');
+  assert.equal(recoveredHold.reconciliation?.actual_settled, 0);
+
+  // Ordinary HTTP caller still cannot release via failed_unbilled (403); authorized operator settles final 88 cleanly!
+  const ordAfterRecover = await postGw('reconcile_model_egress_reservation', { reservationId: postFailResId, outcome: 'failed_unbilled' });
+  assert.equal(ordAfterRecover.status, 403);
+  const opFinalSettle = await postGw(
+    'reconcile_model_egress_reservation',
+    {
+      reservationId: postFailResId,
+      outcome: 'succeeded',
+      actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+      providerRequestId: 'real-88',
+    },
+    OPERATOR_TOKEN,
+  );
+  assert.equal(opFinalSettle.status, 200, JSON.stringify(opFinalSettle));
+  assert.equal(opFinalSettle.json.status, 'settled');
+  assert.equal(opFinalSettle.json.actualSettled, 88);
+
+  // 3b: BEFORE UPDATE trigger suppressing `dispatched` 0-row update MUST block BEFORE provider send (0 extra sends)!
+  const countBeforeZeroRows = provider.count();
+  await db.query(
+    `CREATE FUNCTION ${db.schema}.suppress_dispatched() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       IF NEW.status = 'dispatched' AND NEW.outcome IS NULL THEN RETURN NULL; END IF;
+       RETURN NEW;
+     END $$`,
+  );
+  await db.query(
+    `CREATE TRIGGER suppress_dispatched BEFORE UPDATE ON ${tableName}
+     FOR EACH ROW EXECUTE FUNCTION ${db.schema}.suppress_dispatched()`,
+  );
+  let zeroRowErr: unknown;
+  try {
+    await gateway.execute(
+      {
+        owner: principal.owner,
+        tenantId: TENANT_UUID,
+        route: 'compute_registry',
+        provider: 'sim',
+        model: 'llm',
+        idempotencyKey: `r2-zero-rows-${randomUUID()}`,
+        estimate: { input_tokens: 12, max_output_tokens: 100 },
+        leaseTtlSeconds: 60,
+      },
+      async () => {
+        await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+        return { value: 1 };
+      },
+    );
+  } catch (err) {
+    zeroRowErr = err;
+  } finally {
+    await db.query(`DROP TRIGGER IF EXISTS suppress_dispatched ON ${tableName}`);
+  }
+  const zeroRowObj = zeroRowErr as { code?: string; retryable?: boolean; reason?: string; reservationId?: string };
+  assert.equal(zeroRowObj.code, 'OUTCOME_UNKNOWN');
+  assert.equal(zeroRowObj.retryable, false);
+  assert.equal(zeroRowObj.reason, 'reconciliation_handle_persist_failed');
+  assert.equal(provider.count(), countBeforeZeroRows, '0-row dispatched PG UPDATE MUST fail-closed BEFORE provider send (0 extra sends!)');
+  assert.ok(ledger.getReservationState(zeroRowObj.reservationId!)!.reservedHeld > 0, 'Budget stays conservatively held after post-dispatch 0-row PG guard');
 });

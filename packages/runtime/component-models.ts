@@ -102,8 +102,15 @@ export class ComponentModels {
     const estimatedInputTokens = estimateTokensFromUnknown(body);
     const estimatedCostMicrousd = estimateCostMicrousd(estimatedInputTokens, config.maxTokens);
     const correlationId = context.operationId ?? context.taskId;
+    const invocationScope = (
+      context.invocationKey
+      ?? metrics?.invocationKey
+      ?? (metrics?.functionName ? `fn:${metrics.functionName}` : undefined)
+    )?.trim() || undefined;
     const idempotencyKey = correlationId
-      ? `foundry:component_model:${context.principal.owner}:${context.objects.model.document.id}:${correlationId}:${alias}:${callIndex}`
+      ? (invocationScope
+        ? `foundry:component_model:${context.principal.owner}:${context.objects.model.document.id}:${correlationId}:${invocationScope}:${alias}:${callIndex}`
+        : `foundry:component_model:${context.principal.owner}:${context.objects.model.document.id}:${correlationId}:${alias}:${callIndex}`)
       : undefined;
 
     // Step 1 & 2: Local AiBudgetGate + synchronous fail-closed MDN-Agents ledger reservation BEFORE provider HTTP call!
@@ -300,6 +307,7 @@ export class ComponentModels {
 export class ComponentModelSession {
   private readonly controller = new AbortController();
   private readonly signal: AbortSignal;
+  private readonly activeMetrics: FunctionInvocationMetrics;
   private generation?: AsyncGenerator<string>;
   private calls = 0;
   private emittedBytes = 0;
@@ -307,13 +315,17 @@ export class ComponentModelSession {
   constructor(private readonly implementation: ComponentImplementation, private readonly context: FunctionContext,
     private readonly models: ComponentModels | undefined, outer: AbortSignal, private readonly metrics?: FunctionInvocationMetrics) {
     this.signal = AbortSignal.any([outer, this.controller.signal, AbortSignal.timeout(implementation.limits.deadlineMs)]);
+    this.activeMetrics = metrics ?? {
+      callbacks: {},
+      ...(context.invocationKey ? { invocationKey: context.invocationKey } : {}),
+    };
   }
 
   generate(alias: string, messages: unknown) {
     if (!this.implementation.models?.includes(alias) || !this.models || this.context.objects.model.scenario || this.context.scenarioEvaluation)
       throw new PermissionDenied('Model capability is unavailable');
     if (this.generation || ++this.calls > 8) throw new Conflict('Model call limit reached');
-    this.generation = this.models.generate(alias, messages, this.context, this.signal, this.metrics);
+    this.generation = this.models.generate(alias, messages, this.context, this.signal, this.activeMetrics);
   }
 
   async next() {

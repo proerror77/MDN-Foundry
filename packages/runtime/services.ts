@@ -24,6 +24,7 @@ import {
   trialWorkflowStepSchema,
 } from './workflow-step-trial.js';
 import {
+  MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE,
   configuredModelEgress,
   modelEgressRouteSchema,
   type ModelEgressGateway,
@@ -760,7 +761,7 @@ export function ontologyServices(
   );
   register(
     'reconcile_model_egress_reservation',
-    'Deliver a late final budget reconciliation (succeeded or failed_unbilled) for a verified local ModelEgress handle matching caller owner and tenant.',
+    'Replay immutable persisted ModelEgress facts or (with dedicated budget:reconcile:override scope) settle an unknown-outcome reservation for a verified local handle matching caller owner and tenant.',
     z.strictObject({
       reservationId: z.string().min(1).max(200),
       outcome: z.enum(['succeeded', 'failed_unbilled', 'unsent', 'outcome_unknown']).optional(),
@@ -788,19 +789,7 @@ export function ontologyServices(
       if (!existing) {
         throw new NotFound('ModelEgress reconciliation handle not found');
       }
-      const effectiveOutcome = input.outcome ?? existing.outcome;
-      if (effectiveOutcome === 'unsent' && existing.status !== 'reserved') {
-        throw new Conflict('Cannot reconcile an already-dispatched or settled ModelEgress reservation as unsent', {
-          code: 'CONFLICT',
-          retryable: false,
-          details: {
-            failClosed: true,
-            reason: 'dispatched_unsent_forbidden',
-            reservationId: existing.reservationId,
-            status: existing.status,
-          },
-        });
-      }
+      const authorizedOverride = a.principal.scopes.includes(MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE);
       const settlement = await activeModelEgress.reconcileReservation({
         reservationId: input.reservationId,
         owner: a.principal.owner,
@@ -812,6 +801,7 @@ export function ontologyServices(
         provider: input.provider,
         model: input.model,
         route: input.route,
+        authorizedOverride,
       });
       return {
         reservationId: settlement.reservationId,

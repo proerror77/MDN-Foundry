@@ -202,12 +202,22 @@ export class OntologyAgent {
       }
       return documents;
     };
-    const functionContext = async (id?: string, functionName?:string) => ({ ...context, objects: new Objects(this.db,await view(id),access),
-      ...(functionName && this.options.onFunctionChunk ? {onChunk: async (chunk:string) => {
-        if (!(await decideEgress(combineClassification(disclosed,access.exportedClassification()))).allowed) throw new ModelEgressDenied();
+    let logicalFunctionCallSeq = 0;
+    const nextFunctionInvocationKey = (functionName?: string) => {
+      const seq = ++logicalFunctionCallSeq;
+      const stepIndex = task.execution_step ?? 0;
+      return functionName ? `step:${stepIndex}:fn:${seq}:${functionName}` : `step:${stepIndex}:fn:${seq}`;
+    };
+    const functionContext = async (id?: string, functionName?: string, invocationKey?: string) => ({
+      ...context,
+      objects: new Objects(this.db, await view(id), access),
+      invocationKey: invocationKey ?? nextFunctionInvocationKey(functionName),
+      ...(functionName && this.options.onFunctionChunk ? { onChunk: async (chunk: string) => {
+        if (!(await decideEgress(combineClassification(disclosed, access.exportedClassification()))).allowed) throw new ModelEgressDenied();
         await this.tasks.current(task);
-        await this.options.onFunctionChunk!(task,functionName,chunk);
-      }} : {}) });
+        await this.options.onFunctionChunk!(task, functionName, chunk);
+      } } : {}),
+    });
     const checkLegacyEvidence = (client?: import('./database.js').Sql) =>
       cognitive?.evidenceVersion && requireDecisionVersion(this.db, model, task.owner, cognitive.evidenceVersion, client);
     const captureEvidence = <T>(clearance: Classification | undefined, execute: () => Promise<T>) =>
@@ -461,9 +471,15 @@ export class OntologyAgent {
           requireCapability('function', read.function);
           if (model.functions.get(read.function)?.edits) throw new InvalidInput('Use an Action for editing Functions');
         }
-        const live = await functionContext();
-        const results = await Promise.all(reads.map(async read => ({
-          function: read.function, result: await this.capabilities.functions.invoke(model, read.function, read.input, live),
+        const batchSeq = ++logicalFunctionCallSeq;
+        const stepIndex = task.execution_step ?? 0;
+        const live = await functionContext(undefined, undefined, `step:${stepIndex}:fn:${batchSeq}:batch`);
+        const results = await Promise.all(reads.map(async (read, index) => ({
+          function: read.function,
+          result: await this.capabilities.functions.invoke(model, read.function, read.input, {
+            ...live,
+            invocationKey: `step:${stepIndex}:fn:${batchSeq}:read:${index}:${read.function}`,
+          }),
         })));
         signal.throwIfAborted(); await this.tasks.current(task);
         return completedResult({ results });
@@ -477,7 +493,7 @@ export class OntologyAgent {
       z.strictObject({ message: z.string().min(1), choices: z.unknown().optional() }), async ({ message, choices }) => pausedResult(new Clarification(message, choices)));
     if (cognitive) add('submit_workflow_proposal', 'Validate the assigned Scenario and submit it for review.', z.strictObject({}), async () => {
       const { scenarioId, validation, object } = cognitive;
-      const graph = await functionContext(scenarioId);
+      const graph = await functionContext(scenarioId, validation.function);
       const { revision } = await scenarios.inspect(access, model, scenarioId);
       await validateCognitive(this.capabilities.functions, graph, validation, object);
       const current = await scenarios.inspect(access, model, scenarioId);
