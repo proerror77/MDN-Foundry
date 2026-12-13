@@ -16,6 +16,7 @@ import {
   PermissionDenied,
   RateLimitedError,
   ServiceUnavailable,
+  SolutionActivationConflict,
   TimeoutError,
   Unauthorized,
   type Principal,
@@ -400,6 +401,14 @@ test('Part B: publicError maps all structured error codes, retryable flags, retr
   assert.equal(plainConflict.status, 409);
   assert.equal(plainConflict.code, 'CONFLICT');
   assert.equal(plainConflict.retryable, false);
+
+  const activationConflict = publicError(
+    new SolutionActivationConflict('SOLUTION_EVALUATION_STALE', 'Evaluation evidence expired'),
+  );
+  assert.equal(activationConflict.status, 409);
+  assert.equal(activationConflict.code, 'CONFLICT');
+  assert.equal(activationConflict.retryable, false);
+  assert.equal(activationConflict.reason, 'SOLUTION_EVALUATION_STALE');
 
   const budgetErr = publicError(new BudgetExceededError('Daily token budget exhausted', { details: { window: '24h' } }));
   assert.equal(budgetErr.status, 429);
@@ -1515,10 +1524,10 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     // ------------------------------------------------------------------
     // 7. /mcp Role-Based Profile Tool Pruning, Fail-Closed tools/call Enforcement, Principal Restriction, & Version Sync
     // ------------------------------------------------------------------
-    await t.test('/mcp profiles prune tools/list, enforce fail-closed FORBIDDEN on tools/call, prevent principal escalation, reject invalid/conflicting profiles, and report synced version 0.20.0', async () => {
+    await t.test('/mcp profiles prune tools/list, enforce fail-closed FORBIDDEN on tools/call, prevent principal escalation, reject invalid/conflicting profiles, and report synced package.json version', async () => {
       assert.equal(foundryEngineVersion(), PACKAGE_VERSION);
 
-      // 7a. MCP SDK Client initialize reports exact engine version (0.20.0, NOT 0.2.0!)
+      // 7a. MCP SDK Client initialize reports exact engine version from package.json (NOT hardcoded 0.2.0!)
       const client = new McpClient({ name: 'wave1-test-client', version: '1.0.0' });
       const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp/agent-core`), {
         requestInit: { headers: { Authorization: 'Bearer tok-alice' } },

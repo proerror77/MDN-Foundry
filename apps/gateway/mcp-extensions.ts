@@ -73,12 +73,13 @@ function rethrowAsMcpError(error: unknown): never {
   if (error instanceof ProtocolError || error instanceof ResourceNotFoundError) {
     throw error;
   }
-  const { status, message, code, retryable, requestId, retryAfter, details } = publicError(error);
+  const { status, message, code, retryable, reason, requestId, retryAfter, details } = publicError(error);
   const formatted = requestId ? `${message} (request ID: ${requestId})` : message;
   const data = {
     status,
     code,
     retryable,
+    ...(reason ? { reason } : {}),
     ...(requestId ? { requestId } : {}),
     ...(retryAfter !== undefined ? { retryAfter } : {}),
     ...(details ? { details } : {}),
