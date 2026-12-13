@@ -234,7 +234,7 @@ owner 的写权限以及定义编辑、管理权限和能获取发布锁的 cata
 #### 在原签名 Engine 上恢复唯一准备收据
 
 `scripts/prepared-solution-recovery.mjs` 是部署者单独固定 SHA-256 的维护宿主模块。
-它通过既有 `InstalledRuntime.registerServices` 注册两个仅供 HTTP 调用的服务。使用已验的
+它通过既有 `InstalledRuntime.registerServices` 注册三个仅供 HTTP 调用的服务。使用已验的
 `92deae1` Engine 和原签名 Solution 制品，从原 manifest 组装候选绑定，再在创建维护宿主前调用：
 
 ```js
@@ -251,9 +251,10 @@ const recoveryBindings = await withPreparedSolutionRecovery(candidateBindings, {
 
 - 只读 `POST prepared_solution_recovery_capability` 接收 `{}`。响应中
   `contract` 必须是 `prepared-solution-recovery-v1`，并返回 `ontology`、`owner`、`customerId`、
-  `solutionId`、`actor`、当前活跃 `release`、候选宿主 `runtimeId` 和 `engineCoreDigest`。
+  `solutionId`、`actor`、当前活跃 `release`、候选宿主 `runtimeId`、`engineCoreDigest`，以及兼容增量字段
+  `supportsSupersedePrepared: true` 与 `operations`。
   双宿主各自核对预期身份。恢复 lane 必须拒绝缺能力标记的宿主。
-  两个维护宿主的恢复激活事务都须使用 `READ COMMITTED`。能力探针在只读事务中核对隔离级别，
+  两个维护宿主的恢复激活与受控作废事务都须使用 `READ COMMITTED`。能力探针在只读事务中核对隔离级别，
   不符时返回 409，并报告当前级别。应检查 `default_transaction_isolation` 和连接选项。
 - `POST activate_prepared_solution_recovery` 接收批准的
   `{ installationId, release, bundleDigest, evaluationEvidenceIds }`。不要回退普通激活入口。
@@ -264,3 +265,15 @@ const recoveryBindings = await withPreparedSolutionRecovery(candidateBindings, {
   同一作用域内仍为 prepared 的条目都会计入，原生门禁继续验证选中条目。
 - 成功返回原生 `{ installation, ontologyRelease }`。激活保留原安装 ID，仍校验原生绑定、审批评估
   证据和 bundle 门禁。同一成功请求可原生重放。其他租户、未启用扩展的部署和普通激活接口沿用原行为。
+- 当已准备升级固定的评估套件因正常业务写入推进对象修订而过期（`SOLUTION_EVALUATION_STALE` / 案例证据修订变更）时，
+  可在同一维护宿主调用 `POST supersede_prepared_solution_upgrade`，传入严格校验的
+  `{ installationId, release, bundleDigest, expectedEvaluationPlanDigest, reason, approvedBy? }`。
+  操作在原生发布互斥锁（`metadata.publicationTransaction`）与 `READ COMMITTED` 下执行，复用同一操作者鉴权与
+  catalog 权限检查；在任何写入前核对目标安装归属当前作用域、非回补、非当前活跃发布、`evaluationGuard.evaluationPlanDigest`
+  匹配、同作用域 `upgrade_prepared` 计数严格为 1 且关联 `releases` 记录处于 `prepared` 并绑定到该安装。
+  校验通过后在同一事务内将对应 `releases`、匹配 `candidate_bundles` 与该 `solution_installations` 原子置为 `superseded`，
+  原样保留原安装记录的 `id`、`ontology_release`、`bundle_digest` 与 `evaluationGuard`，并在 `details.supersededPrepared`
+  记录 `supersededAt`、`reason`、`approvedBy`、`actor`、`expectedEvaluationPlanDigest` 与 `previousState`。
+  已按同一受控路径作废且元数据一致的重复请求返回幂等成功回执（`idempotent: true`）且不重复写入；
+  作废后的旧准备发布无法被激活，随后可用同一原签名 Solution 制品搭配更新后的评估套件执行原生 `prepare_solution_upgrade`
+  生成新的准备发布与唯一 `upgrade_prepared` 槽位，再经原生试验证据与门禁完成激活。
