@@ -1176,10 +1176,13 @@ export class AgentsBudgetLedgerClient {
 
   /**
    * Best-effort readback of an authoritative settled entry from `GET /v1/budgets/ledger`
-   * (supported by live MDN-Agents). Never throws; returns `null` when unsupported (404),
-   * unavailable, or not found.
+   * (supported by live MDN-Agents). Queries `?reservation_id=...&limit=200` first, and if
+   * talking to an older server/mock that ignores `reservation_id` and returns a full page,
+   * paginates cleanly via `next_cursor`/`cursor` or `offset` (capped at 25 pages = 5,000
+   * entries, stopping immediately on short pages or repeated entry IDs). Never throws;
+   * returns `null` when unsupported (404), unavailable, or not found.
    */
-  async findSettledLedgerEntry(
+  async findLedgerEntryByReservation(
     reservationId: string,
     meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
     signal?: AbortSignal,
@@ -1188,28 +1191,96 @@ export class AgentsBudgetLedgerClient {
     if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
       return null;
     }
+    const pageSize = 200;
+    const maxPages = 25;
+    const tenantId = normalizeOptionalUuid(meta.tenantId) ?? this.defaultTenantId;
+    const headers: Record<string, string> = {};
+    if (tenantId) headers['x-mdn-agents-tenant-id'] = tenantId;
+
+    const seenEntryKeys = new Set<string>();
+    const seenCursors = new Set<string>();
+    let offset = 0;
+    let cursor: string | null = null;
+
     try {
-      const url = this.resolveTargetUrl('/v1/budgets/ledger?limit=200', meta);
-      const tenantId = normalizeOptionalUuid(meta.tenantId) ?? this.defaultTenantId;
-      const headers: Record<string, string> = {};
-      if (tenantId) headers['x-mdn-agents-tenant-id'] = tenantId;
-      const response = await this.sendHttpJson('GET', url, undefined, headers, meta, signal);
-      if (response.status !== 200) return null;
-      const parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
-      if (!parsedJson || typeof parsedJson !== 'object') return null;
-      const entries = (parsedJson as { entries?: unknown }).entries;
-      if (!Array.isArray(entries)) return null;
-      for (const raw of entries) {
-        const checked = budgetLedgerEntryReadbackSchema.safeParse(raw);
-        if (!checked.success) continue;
-        if (checked.data.reservation_id !== cleanId) continue;
-        if (tenantId && checked.data.tenant_id && checked.data.tenant_id !== tenantId) continue;
-        return checked.data;
+      for (let page = 0; page < maxPages; page += 1) {
+        if (signal?.aborted) return null;
+        const query = new URLSearchParams({
+          reservation_id: cleanId,
+          limit: String(pageSize),
+        });
+        if (cursor) {
+          query.set('cursor', cursor);
+        } else if (page > 0) {
+          query.set('offset', String(offset));
+        }
+        const url = this.resolveTargetUrl(`/v1/budgets/ledger?${query.toString()}`, meta);
+        const response = await this.sendHttpJson('GET', url, undefined, headers, meta, signal);
+        if (response.status !== 200) return null;
+        const parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) return null;
+        const payload = parsedJson as {
+          entries?: unknown;
+          next_cursor?: unknown;
+          cursor?: unknown;
+        };
+        if (!Array.isArray(payload.entries)) return null;
+        const entries = payload.entries;
+        if (entries.length === 0) return null;
+
+        let newlySeen = 0;
+        for (const raw of entries) {
+          const checked = budgetLedgerEntryReadbackSchema.safeParse(raw);
+          const dedupKey = checked.success
+            ? checked.data.ledger_entry_id
+            : (() => {
+                try {
+                  return JSON.stringify(raw);
+                } catch {
+                  return '';
+                }
+              })();
+          if (dedupKey && !seenEntryKeys.has(dedupKey)) {
+            seenEntryKeys.add(dedupKey);
+            newlySeen += 1;
+          }
+          if (!checked.success) continue;
+          if (checked.data.reservation_id !== cleanId) continue;
+          if (tenantId && checked.data.tenant_id && checked.data.tenant_id !== tenantId) continue;
+          return checked.data;
+        }
+
+        // Stop immediately if server ignored offset/cursor and repeated already-seen entries.
+        if (newlySeen === 0) return null;
+
+        const rawNextCursor = typeof payload.next_cursor === 'string' && payload.next_cursor.trim().length > 0
+          ? payload.next_cursor.trim()
+          : (typeof payload.cursor === 'string' && payload.cursor.trim().length > 0 ? payload.cursor.trim() : null);
+
+        if (rawNextCursor) {
+          if (seenCursors.has(rawNextCursor)) return null;
+          seenCursors.add(rawNextCursor);
+          cursor = rawNextCursor;
+          continue;
+        }
+
+        // No cursor: only keep paginating via offset if the server returned a full page.
+        if (entries.length < pageSize) return null;
+        offset += entries.length;
+        cursor = null;
       }
       return null;
     } catch {
       return null;
     }
+  }
+
+  async findSettledLedgerEntry(
+    reservationId: string,
+    meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
+    signal?: AbortSignal,
+  ): Promise<BudgetLedgerEntryReadback | null> {
+    return this.findLedgerEntryByReservation(reservationId, meta, signal);
   }
 }
 
