@@ -56,6 +56,9 @@ shasum -a 256 "$built"
 
 Retain this output with the source SHA, platform, build flags and pack digests.
 Keep the whole workspace including `kernel/crates/eigos-kernel-core`.
+Use a separate target directory for each archived source tree. With preserved
+archive timestamps a shared target can reuse the previous executable even
+when the Rust sources changed. `--locked` only constrains dependency resolution.
 The lock alone cannot identify the build. For example, v0.20.2 and #91
 (`28da7e19`) share a Cargo.lock but differ in query handling.
 
