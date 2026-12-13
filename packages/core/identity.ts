@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
 
+/**
+ * Frozen internal identity serialization: keys ordered with `localeCompare(…, 'en')` and integer-like
+ * keys enumerated first by JavaScript. Persisted ontology definition digests, release ids and candidate
+ * bundle digests depend on this exact output, so it is not RFC 8785 and must not change in place.
+ * Cross-repository digests use `canonical-json.ts` (`mdn-jcs-v1`) instead.
+ */
 export function canonical(value: unknown): string {
   const normalize = (item: unknown): unknown => {
     if (Array.isArray(item)) return item.map(normalize);
