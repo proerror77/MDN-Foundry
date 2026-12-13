@@ -1,0 +1,1010 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { createHostApp } from '../apps/gateway/host.js';
+import { WORKBENCH_MODULES } from '../apps/gateway/ontology-workbench.js';
+import { AIFDE_MODES, computeCanonicalArtifactDigest } from '../apps/gateway/workbench-aifde-proxy.js';
+import { jcsDigest } from '../packages/core/canonical-json.js';
+import { readConfig } from '../packages/core/config.js';
+import { ontologySchema } from '../packages/ontology/schema.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { InMemoryAiFdeApplyOutboxStore } from '../packages/runtime/aifde-apply-outbox.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import type { FunctionHandler } from '../packages/runtime/functions.js';
+import { setModelClearance } from '../packages/runtime/model-egress.js';
+import { Objects } from '../packages/runtime/objects.js';
+import type { WorkflowLlm, WorkflowLlmDriver, WorkflowLlmDriverConfiguration } from '../packages/runtime/workflow-llm.js';
+import { fixture, principal } from './platform-fixture.js';
+
+const token = 'synthetic-aip-eval-evolve-token'.repeat(2);
+const targetType = 'TestRecord';
+const ref = (id: string) => ({ type: targetType, id });
+const objectParameter = {
+  type: 'object',
+  properties: { type: { const: targetType }, id: { type: 'string' } },
+  required: ['type', 'id'],
+  additionalProperties: false,
+} as const;
+
+const baselineModel = { provider: 'synthetic-provider', name: 'fixture-base-model' };
+const candidateModel = { provider: 'synthetic-provider', name: 'fixture-fast-model' };
+const unsupportedModel = { provider: 'synthetic-provider', name: 'fixture-unsupported-model' };
+const unclearedModel = { provider: 'synthetic-provider', name: 'fixture-uncleared-model' };
+
+const ownerClassification = { sensitivity: 'CONFIDENTIAL', compartments: ['evolve-suite'] } as const;
+const baselineLlm: WorkflowLlm = {
+  model: baselineModel,
+  systemPrompt: 'Baseline system prompt for consultation.',
+  noToolReminder: 'Call StageEdit and submit_workflow_proposal.',
+};
+const candidateLlm: WorkflowLlm = {
+  model: candidateModel,
+  systemPrompt: 'Faster, more concise system prompt for consultation.',
+  noToolReminder: 'Stage edit then submit.',
+};
+const baseGoal = 'Stage the consultation edit in the Scenario and submit.';
+
+const workflowBody = (llm: WorkflowLlm = baselineLlm, goal = baseGoal) => ({
+  name: 'AIP Consultation Workflow',
+  steps: [],
+  proposal: {
+    name: 'ProposeConsultationEdit',
+    goal,
+    actions: ['StageEdit'],
+    functions: ['ValidateEdit'],
+    mergeAction: 'MergeEdit',
+    mergeObjectParameter: 'object',
+    validation: { function: 'ValidateEdit', objectParameter: 'object' },
+    reviewers: ['independent-reviewer'],
+    llm,
+  },
+});
+
+function setPublishedMode(t: TestContext) {
+  const prev = process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION;
+  process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION = 'published-v1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION;
+    else process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION = prev;
+  });
+}
+
+async function setupEvolveInstallation(t: TestContext) {
+  const f = await fixture();
+  t.after(f.close);
+  const document = structuredClone(f.model.document);
+  document.version = '2';
+  document.objectTypes[0]!.classification = {
+    ...ownerClassification,
+    compartments: [...ownerClassification.compartments],
+  };
+  document.functionTypes = [
+    {
+      apiName: 'ValidateEdit',
+      description: 'Checks that name equals isolated edit inside trial Scenario',
+      parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+      returns: { type: 'boolean' },
+    },
+    {
+      apiName: 'ScoreEditNumeric',
+      description: 'Returns numeric quality score against trial Scenario edits',
+      parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+      returns: { type: 'number' },
+    },
+    {
+      apiName: 'ScoreEditStruct',
+      description: 'Returns structured Ontology Edits Eval metrics',
+      parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+      returns: { type: 'object' },
+    },
+  ];
+  document.dataSources = [];
+  document.actionTypes = [
+    {
+      apiName: 'SeedRecord',
+      description: 'Fixture action creating a record in Scenario',
+      parameters: {
+        type: 'object',
+        properties: { id: { type: 'string' }, name: { type: 'string' } },
+        required: ['id', 'name'],
+        additionalProperties: false,
+      },
+      objectParameters: {},
+      submissionCriteria: [],
+      result: { type: targetType, id: { parameter: 'id' } },
+      rules: [{ op: 'createObject', object: { type: targetType, id: { parameter: 'id' } }, properties: { id: { parameter: 'id' }, name: { parameter: 'name' } } }],
+    },
+    {
+      apiName: 'StageEdit',
+      description: 'Stage consultation edit in Scenario only',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' }, nextName: { type: 'string' } },
+        required: ['object', 'revision'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: targetType },
+      submissionCriteria: [],
+      result: { type: targetType, id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'object' },
+          expectedRevision: { parameter: 'revision' },
+          properties: { name: { literal: 'isolated edit' } },
+        },
+      ],
+    },
+    {
+      apiName: 'MergeEdit',
+      description: 'Merge scenario (MUST NEVER be called during trial)',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' }, scenarioId: { type: 'string' } },
+        required: ['object', 'revision', 'scenarioId'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: targetType },
+      submissionCriteria: [],
+      result: { type: targetType, id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'applyScenario',
+          scenario: { parameter: 'scenarioId' },
+          expectedRevision: { parameter: 'revision' },
+          objectTypes: [targetType],
+          linkTypes: [],
+        },
+      ],
+    },
+  ];
+
+  const capabilities = {
+    ...assembleRuntime(
+      f.db,
+      document.functionTypes,
+      new Map<string, FunctionHandler>([
+        [
+          'ValidateEdit',
+          async (input, context) => {
+            assert.ok(context.objects.model.scenario, 'ValidateEdit must run inside isolated Scenario');
+            const obj = await context.objects.read(input.object as ReturnType<typeof ref>);
+            return obj.properties.name === 'isolated edit';
+          },
+        ],
+        [
+          'ScoreEditNumeric',
+          async (input, context) => {
+            assert.ok(context.objects.model.scenario, 'ScoreEditNumeric must run inside isolated Scenario');
+            const obj = await context.objects.read(input.object as ReturnType<typeof ref>);
+            return obj.properties.name === 'isolated edit' ? 0.95 : 0.1;
+          },
+        ],
+        [
+          'ScoreEditStruct',
+          async (input, context) => {
+            assert.ok(context.objects.model.scenario, 'ScoreEditStruct must run inside isolated Scenario');
+            const obj = await context.objects.read(input.object as ReturnType<typeof ref>);
+            const ok = obj.properties.name === 'isolated edit';
+            return { passed: ok, score: ok ? 1.0 : 0.0, observedName: obj.properties.name };
+          },
+        ],
+      ]),
+    ),
+    projectTaskResult: (result: unknown) => result,
+  };
+
+  const parsed = ontologySchema.safeParse(document);
+  assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  const model = await f.metadata.publish(document, capabilities, f.publisher);
+
+  const ownerGrants = [...businessGrants(model), { resource: document.id, permission: 'manage_definition' as const }];
+  await setGrants(f.db, principal.owner, ownerGrants);
+  // Editor without manage_definition (can edit/trial, CANNOT publish workflow candidates).
+  await setGrants(f.db, 'editor-only', businessGrants(model));
+  // Plain viewer (view_definition + read only, no edit_definition, no workflow:trial scope).
+  await setGrants(f.db, 'plain-viewer', [{ resource: document.id, permission: 'view_definition' }]);
+  // Dedicated trial-scoped runner without edit_definition.
+  await setGrants(f.db, 'trial-runner', [
+    { resource: document.id, permission: 'view_definition' },
+    { resource: `${document.id}/object/${targetType}`, permission: 'view_objects' },
+    { resource: `${document.id}/action/StageEdit`, permission: 'apply_action' },
+    { resource: `${document.id}/action/SeedRecord`, permission: 'apply_action' },
+    { resource: `${document.id}/action/MergeEdit`, permission: 'apply_action' },
+    { resource: `${document.id}/function/ValidateEdit`, permission: 'execute_function' },
+    { resource: `${document.id}/function/ScoreEditNumeric`, permission: 'execute_function' },
+    { resource: `${document.id}/function/ScoreEditStruct`, permission: 'execute_function' },
+  ]);
+  // Separate tenant owner for RLS isolation check.
+  await setGrants(f.db, 'other-owner', ownerGrants);
+
+  const grantClearance = (
+    m: WorkflowLlm['model'],
+    active = true,
+    owner = principal.owner,
+    clearance: { sensitivity: 'INTERNAL' | 'CONFIDENTIAL'; compartments: string[] } = {
+      sensitivity: ownerClassification.sensitivity,
+      compartments: [...ownerClassification.compartments],
+    },
+  ) => setModelClearance(f.db, { owner, provider: m.provider, model: m.name, active, clearance });
+
+  return { ...f, document, model, capabilities, grantClearance };
+}
+
+function createSyntheticTrialDriver(options?: {
+  beforeSend?: (cfg: WorkflowLlmDriverConfiguration) => Promise<void>;
+}) {
+  const calls: Array<{ configuration: WorkflowLlmDriverConfiguration; prompt: string }> = [];
+  const driver: WorkflowLlmDriver = {
+    model: baselineModel.name,
+    provider: baselineModel.provider,
+    supportedModels: [baselineModel, candidateModel, unclearedModel],
+    async run() {
+      throw new Error('Legacy run() should not be invoked for configured workflow trials');
+    },
+    async runConfigured(prompt, tools, _signal, configuration, authorizeSend) {
+      calls.push({ configuration, prompt });
+      assert.deepEqual([...tools.keys()].sort(), ['apply_action', 'evaluate_function', 'submit_workflow_proposal']);
+      await options?.beforeSend?.(configuration);
+      await authorizeSend();
+      const context = JSON.parse(prompt.split('\n').at(-1)!) as {
+        scenarioId: string;
+        object: { type: string; id: string };
+        revision: number;
+      };
+      await tools.get('apply_action')!.invoke({
+        action: 'StageEdit',
+        scenarioId: context.scenarioId,
+        input: { object: context.object, revision: context.revision },
+      });
+      const valid = await tools.get('evaluate_function')!.invoke({
+        function: 'ValidateEdit',
+        scenarioId: context.scenarioId,
+        input: { object: context.object },
+      });
+      assert.equal(valid, true);
+      await tools.get('submit_workflow_proposal')!.invoke({});
+      const isFast = configuration.model.name === candidateModel.name;
+      return {
+        usage: {
+          inputTokens: isFast ? 120 : 200,
+          outputTokens: isFast ? 40 : 80,
+          totalTokens: isFast ? 160 : 280,
+          costUsd: isFast ? 0.0012 : 0.003,
+          turns: 1,
+        },
+      };
+    },
+  };
+  return { driver, calls };
+}
+
+async function startGateway(
+  t: TestContext,
+  f: Awaited<ReturnType<typeof setupEvolveInstallation>>,
+  options?: {
+    driver?: WorkflowLlmDriver;
+    aiFde?: import('../apps/gateway/workbench-aifde-proxy.js').WorkbenchAiFdeProxyOptions;
+  },
+) {
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: token,
+  });
+  const host = createHostApp(
+    config,
+    f.db,
+    f.capabilities,
+    f.model.document.id,
+    async credential => {
+      if (credential === token) return principal;
+      if (credential === 'editor-token') return { ...principal, owner: 'editor-only' };
+      if (credential === 'viewer-token') return { ...principal, owner: 'plain-viewer' };
+      if (credential === 'trial-runner-token') {
+        return { owner: 'trial-runner', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write', 'workflow:trial'] };
+      }
+      if (credential === 'other-owner-token') return { ...principal, owner: 'other-owner' };
+      throw new Error('Unknown token');
+    },
+    undefined,
+    {
+      licenseGate: false,
+      warmKernel: false,
+      workflowLlmDriver: options?.driver,
+      aiFde: options?.aiFde,
+    },
+  );
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const callService = async <T = any>(operation: string, input: unknown, expected = 200, cred = token): Promise<T> => {
+    const res = await fetch(`${origin}/ontology/services/${operation}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${cred}`, 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const data = await res.json();
+    assert.equal(res.status, expected, `${operation} -> ${JSON.stringify(data)}`);
+    return data as T;
+  };
+
+  const callMcp = async <T = any>(method: string, params: Record<string, unknown> = {}, cred = token): Promise<T> => {
+    const res = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${cred}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { result?: T; error?: unknown };
+    assert.equal(body.error, undefined, JSON.stringify(body.error));
+    return body.result as T;
+  };
+
+  const callMcpTool = async <T = any>(name: string, args: Record<string, unknown>, cred = token): Promise<{ isError?: boolean; data: T }> => {
+    const res = await callMcp<{ isError?: boolean; content: Array<{ text: string }> }>(
+      'tools/call',
+      { name, arguments: args },
+      cred,
+    );
+    const rawText = res.content[0]?.text ?? '{}';
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = { message: rawText };
+    }
+    return { isError: res.isError, data: parsed as T };
+  };
+
+  return { origin, callService, callMcp, callMcpTool };
+}
+
+test('check_model_clearance & list_cleared_models fail closed across HTTP and MCP and keep publish_workflow_candidate httpOnly', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  const { driver } = createSyntheticTrialDriver();
+
+  // Grant baseline (sufficient classification), candidate (insufficient classification), unsupported (sufficient classification).
+  await f.grantClearance(baselineModel, true, principal.owner, {
+    sensitivity: 'CONFIDENTIAL',
+    compartments: ['evolve-suite'],
+  });
+  await f.grantClearance(candidateModel, true, principal.owner, {
+    sensitivity: 'INTERNAL',
+    compartments: [],
+  });
+  await f.grantClearance(unsupportedModel, true, principal.owner, {
+    sensitivity: 'CONFIDENTIAL',
+    compartments: ['evolve-suite'],
+  });
+
+  const gw = await startGateway(t, f, { driver });
+
+  // 1. Cleared + driverSupported -> allowed: true
+  const ok = await gw.callService('check_model_clearance', {
+    provider: baselineModel.provider,
+    model: baselineModel.name,
+    targetType,
+  });
+  assert.equal(ok.cleared, true);
+  assert.equal(ok.driverSupported, true);
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.reason, null);
+  assert.deepEqual(ok.allowedModels, [{ provider: baselineModel.provider, model: baselineModel.name }]);
+
+  // 2. Insufficient classification -> cleared: false, allowed: false, reason: model_clearance_denied
+  const lowClass = await gw.callService('check_model_clearance', {
+    provider: candidateModel.provider,
+    model: candidateModel.name,
+    targetType,
+  });
+  assert.equal(lowClass.cleared, false);
+  assert.equal(lowClass.driverSupported, true);
+  assert.equal(lowClass.allowed, false);
+  assert.equal(lowClass.reason, 'model_clearance_denied');
+
+  // 3. Cleared but unsupported by installed driver -> cleared: true, driverSupported: false, allowed: false
+  const unsup = await gw.callService('check_model_clearance', {
+    provider: unsupportedModel.provider,
+    model: unsupportedModel.name,
+    targetType,
+  });
+  assert.equal(unsup.cleared, true);
+  assert.equal(unsup.driverSupported, false);
+  assert.equal(unsup.allowed, false);
+  assert.equal(unsup.reason, 'model_unsupported');
+
+  // 4. Unknown / uncleared model -> fail closed
+  const unk = await gw.callService('check_model_clearance', {
+    provider: unclearedModel.provider,
+    model: unclearedModel.name,
+    targetType,
+  });
+  assert.equal(unk.cleared, false);
+  assert.equal(unk.allowed, false);
+  assert.equal(unk.reason, 'model_clearance_denied');
+
+  // 5. MCP tools exposure & parity check
+  const listed = await gw.callMcp<{ tools: Array<{ name: string }> }>('tools/list');
+  const toolNames = new Set(listed.tools.map(tool => tool.name));
+  assert.ok(toolNames.has('ontology_check_model_clearance'));
+  assert.ok(toolNames.has('ontology_list_cleared_models'));
+  assert.ok(toolNames.has('ontology_trial_workflow_step'));
+  assert.ok(toolNames.has('ontology_get_trial_workflow_receipt'));
+  assert.ok(toolNames.has('ontology_list_trial_workflow_receipts'));
+  assert.ok(toolNames.has('ontology_inspect_workflow_revisions'));
+  assert.ok(toolNames.has('ontology_create_workflow_candidate_revision'));
+  // Defense-in-depth: MCP agents must NEVER be able to self-publish candidates directly!
+  assert.equal(toolNames.has('ontology_publish_workflow_candidate'), false);
+
+  const mcpCheck = await gw.callMcpTool('ontology_check_model_clearance', {
+    provider: baselineModel.provider,
+    model: baselineModel.name,
+    targetType,
+  });
+  assert.equal(mcpCheck.isError, undefined);
+  assert.equal(mcpCheck.data.allowed, true);
+
+  const mcpList = await gw.callMcpTool('ontology_list_cleared_models', { targetType });
+  assert.equal(mcpList.isError, undefined);
+  assert.equal(mcpList.data.driverConfigured, true);
+  assert.deepEqual(mcpList.data.allowedModels, [{ provider: baselineModel.provider, model: baselineModel.name }]);
+
+  // 6. No driver configured -> fails closed with reason: driver_unavailable
+  const noDriverGw = await startGateway(t, f, { driver: undefined });
+  const noDriverRes = await noDriverGw.callService('check_model_clearance', {
+    provider: baselineModel.provider,
+    model: baselineModel.name,
+    targetType,
+  });
+  assert.equal(noDriverRes.cleared, true);
+  assert.equal(noDriverRes.driverSupported, false);
+  assert.equal(noDriverRes.allowed, false);
+  assert.equal(noDriverRes.reason, 'driver_unavailable');
+});
+
+test('trial_workflow_step runs real cognitive step in isolated trial Scenarios with evalFunctions, JCS receipt, RLS isolation, and explicit egress/budget blocks', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(baselineModel, true);
+  await f.grantClearance(candidateModel, true);
+  await f.grantClearance(baselineModel, true, 'trial-runner');
+  await f.grantClearance(candidateModel, true, 'trial-runner');
+
+  let revokeMidTrial = false;
+  const { driver, calls } = createSyntheticTrialDriver({
+    beforeSend: async cfg => {
+      if (revokeMidTrial && cfg.model.name === candidateModel.name) {
+        await f.grantClearance(candidateModel, false);
+      }
+    },
+  });
+  const gw = await startGateway(t, f, { driver });
+
+  const saved = await gw.callService<{ id: string; revision: number }>('save_workflow', workflowBody(baselineLlm));
+  await gw.callService('publish_workflow', { id: saved.id, revision: saved.revision, targetType });
+
+  // 1. Unauthorized plain viewer -> 403
+  await gw.callService(
+    'trial_workflow_step',
+    {
+      workflowId: saved.id,
+      baseRevision: 1,
+      cases: [{ name: 'c1', fixtureEdits: [{ op: 'create', object: ref('r1'), properties: { id: 'r1', name: 'seed' } }] }],
+    },
+    403,
+    'viewer-token',
+  );
+
+  // 2. Full production-faithful trial over MCP with BOTH fixtureActions AND trial-only fixtureEdits + evalFunctions + assertions
+  const mcpTrial = await gw.callMcpTool('ontology_trial_workflow_step', {
+    workflowId: saved.id,
+    baseRevision: 1,
+    variants: [
+      {
+        name: 'fast_candidate',
+        llm: { model: candidateModel, systemPrompt: candidateLlm.systemPrompt },
+      },
+      {
+        name: 'uncleared_candidate',
+        llm: { model: unclearedModel, systemPrompt: 'Should be blocked by clearance.' },
+      },
+      {
+        name: 'unsupported_candidate',
+        llm: { model: unsupportedModel, systemPrompt: 'Should be blocked by driver.' },
+      },
+    ],
+    cases: [
+      {
+        name: 'fixture_action_case',
+        fixtureActions: [{ name: 'seed', action: 'SeedRecord', input: { id: 'fa-1', name: 'initial-from-action' }, as: 'rec' }],
+        inputs: { object: { $ref: 'rec' } },
+        evalFunctions: [{ functionName: 'ScoreEditNumeric' }, { functionName: 'ScoreEditStruct' }],
+        assertions: [
+          { kind: 'validation_passed', expected: true },
+          { kind: 'object_property', property: 'name', equals: 'isolated edit' },
+          { kind: 'tool_called', tool: 'apply_action', action: 'StageEdit', minCalls: 1 },
+          { kind: 'scenario_has_edits', expected: true },
+        ],
+      },
+      {
+        name: 'fixture_edit_case',
+        fixtureEdits: [{ op: 'create', object: ref('fe-1'), properties: { id: 'fe-1', name: 'initial-from-edit' } }],
+        object: ref('fe-1'),
+        evalFunctions: [{ functionName: 'ScoreEditNumeric' }],
+        assertions: [{ kind: 'validation_passed', expected: true }],
+      },
+    ],
+    budget: { maxCalls: 20, maxCostUsd: 5, maxConcurrency: 2 },
+  });
+  assert.equal(mcpTrial.isError, undefined, JSON.stringify(mcpTrial.data));
+  const receipt = mcpTrial.data;
+
+  // Baseline MUST always be included first!
+  assert.equal(receipt.version, 'mdn-workflow-trial-receipt-v1');
+  assert.equal(receipt.digestAlgorithm, 'mdn-jcs-v1');
+  assert.equal(receipt.status, 'partial_blocked');
+  assert.equal(receipt.variants.length, 4);
+  assert.equal(receipt.variants[0].name, 'baseline');
+  assert.equal(receipt.variants[0].isBaseline, true);
+  assert.equal(receipt.variants[0].validationPassRate, 1);
+  assert.equal(receipt.variants[1].name, 'fast_candidate');
+  assert.equal(receipt.variants[1].validationPassRate, 1);
+  assert.equal(receipt.variants[1].meanEvalScore, 0.9667); // avg(0.95, 1.0, 0.95)
+  assert.ok(receipt.variants[1].totalCostUsd < receipt.variants[0].totalCostUsd);
+
+  // Blocked cases are counted explicitly and NEVER dropped (2 cases * 4 variants = 8 total cells)!
+  assert.equal(receipt.results.length, 8);
+  assert.equal(receipt.blockedCounts.total, 4);
+  assert.equal(receipt.blockedCounts.clearance, 4); // both uncleared & unsupported had no clearance for unsupportedModel
+  assert.ok(calls.length === 4, `Expected 4 real driver invocations (2 cases * 2 allowed variants), got ${calls.length}`);
+
+  // Verify JCS receiptDigest independently!
+  const recomputedReceiptDigest = jcsDigest({
+    version: 'mdn-workflow-trial-receipt-v1',
+    receiptId: receipt.receiptId,
+    ontology: receipt.ontology,
+    release: receipt.release,
+    workflowId: receipt.workflowId,
+    baseRevision: receipt.baseRevision,
+    inputDigest: receipt.inputDigest,
+    resultDigest: receipt.resultDigest,
+  });
+  assert.equal(receipt.receiptDigest, recomputedReceiptDigest);
+
+  // Verify zero live mutations & zero stray open trial Scenarios!
+  const access = await Access.load(f.db, principal);
+  const liveObjects = await new Objects(f.db, f.model, access).query({ type: targetType, limit: 50 });
+  assert.equal(liveObjects.items.length, 0, 'Trial fixtureActions/fixtureEdits/StageEdit MUST NOT mutate live objects');
+  const openScenarios = (await f.db.query(`SELECT count(*)::int AS cnt FROM ${f.db.schema}.scenarios WHERE state='open'`)).rows[0]!.cnt;
+  assert.equal(openScenarios, 0, 'Temporary trial Scenarios MUST be cleaned up after trial');
+
+  // Verify durable receipt retrieval & cross-owner RLS isolation!
+  const fetched = await gw.callMcpTool('ontology_get_trial_workflow_receipt', { receiptId: receipt.receiptId });
+  assert.equal(fetched.isError, undefined);
+  assert.deepEqual(fetched.data, receipt);
+  await gw.callService('get_trial_workflow_receipt', { receiptId: receipt.receiptId }, 404, 'other-owner-token');
+
+  const listedReceipts = await gw.callMcpTool('ontology_list_trial_workflow_receipts', { workflowId: saved.id });
+  assert.equal(listedReceipts.isError, undefined);
+  assert.equal(listedReceipts.data.items.length, 1);
+  assert.equal(listedReceipts.data.items[0].receiptId, receipt.receiptId);
+
+  // 3. Test budget exhaustion explicitly counts blocked cells (never silently drops)!
+  const budgetReceipt = await gw.callService('trial_workflow_step', {
+    workflowId: saved.id,
+    baseRevision: 1,
+    variants: [{ name: 'fast_candidate', llm: { model: candidateModel, systemPrompt: candidateLlm.systemPrompt } }],
+    cases: [
+      { name: 'c1', fixtureEdits: [{ op: 'create', object: ref('b1'), properties: { id: 'b1', name: 'seed' } }] },
+    ],
+    budget: { maxCalls: 1, maxConcurrency: 1 },
+  });
+  assert.equal(budgetReceipt.results.length, 2);
+  assert.equal(budgetReceipt.budget.exhausted, true);
+  assert.equal(budgetReceipt.blockedCounts.budget, 1);
+  assert.equal(budgetReceipt.results[1].status, 'blocked');
+  assert.equal(budgetReceipt.results[1].blockedReason, 'budget_calls_exceeded');
+
+  // 4. Test mid-trial egress revocation fails closed and records egress_policy_denied!
+  revokeMidTrial = true;
+  const revokedReceipt = await gw.callService('trial_workflow_step', {
+    workflowId: saved.id,
+    baseRevision: 1,
+    variants: [{ name: 'fast_candidate', llm: { model: candidateModel, systemPrompt: candidateLlm.systemPrompt } }],
+    cases: [
+      { name: 'c1', fixtureEdits: [{ op: 'create', object: ref('e1'), properties: { id: 'e1', name: 'seed' } }] },
+    ],
+    budget: { maxConcurrency: 1 },
+  });
+  revokeMidTrial = false;
+  const candCell = revokedReceipt.results.find((r: any) => r.variantName === 'fast_candidate');
+  assert.equal(candCell.status, 'blocked');
+  assert.equal(candCell.blockedReason, 'egress_policy_denied');
+  assert.equal(revokedReceipt.blockedCounts.egress, 1);
+});
+
+test('workflow_revision candidate creation, draft isolation, four-eyes gateway apply, stale_base fail-closed, and durable outbox', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(baselineModel, true);
+  await f.grantClearance(candidateModel, true);
+  const { driver } = createSyntheticTrialDriver();
+
+  // Stub upstream MDN-Agents server recording proposals, apply-receipts, and evolve fleet proxy calls.
+  const proposals = new Map<string, Record<string, unknown>>();
+  const recordedReceipts: Array<{ proposalId: string; body: Record<string, unknown> }> = [];
+  const evolveRequests: Array<{ method: string; url: string; body: unknown }> = [];
+  const upstreamServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const jsonBody = rawBody ? JSON.parse(rawBody) : undefined;
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const send = (status: number, data: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+
+    if (req.method === 'GET' && url.pathname === '/healthz') return send(200, { status: 'ok' });
+    if (req.method === 'GET' && url.pathname === '/api/providers') return send(200, [{ id: 'p1' }]);
+    if (req.method === 'GET' && url.pathname === '/api/fde/modes') return send(200, { modes: [...AIFDE_MODES] });
+    if (url.pathname.startsWith('/api/evolve/') || url.pathname === '/api/eval/datasets' || url.pathname === '/api/packs') {
+      evolveRequests.push({ method: req.method ?? 'GET', url: url.pathname + url.search, body: jsonBody });
+      if (url.pathname === '/api/packs') return send(200, { items: [{ id: 'aip-evolve', installed: true }] });
+      if (url.pathname === '/api/eval/datasets') return send(200, { items: [{ id: 'ds-1', name: 'Consultation Eval' }] });
+      if (url.pathname === '/api/evolve/runs/preview-brief') return send(200, { brief: 'Generated upstream brief' });
+      return send(200, { id: 'run-1', status: 'running', nodes: [], insights: [], artifacts: [] });
+    }
+    const propMatch = /^\/api\/fde\/proposals\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'GET' && propMatch) {
+      const p = proposals.get(propMatch[1]!);
+      return p ? send(200, p) : send(404, { error: 'not found' });
+    }
+    const receiptMatch = /^\/api\/fde\/proposals\/([^/]+)\/apply-receipt$/.exec(url.pathname);
+    if (req.method === 'POST' && receiptMatch) {
+      recordedReceipts.push({ proposalId: receiptMatch[1]!, body: jsonBody });
+      const p = proposals.get(receiptMatch[1]!);
+      if (p) {
+        const expectedDigest = String(jsonBody?.expected_artifact_digest ?? p.artifact_digest ?? '');
+        const execReceipt = {
+          ...jsonBody,
+          digest_verified: expectedDigest === p.artifact_digest,
+          artifact_digest: p.artifact_digest,
+          expected_artifact_digest: expectedDigest,
+        };
+        p.status = jsonBody?.outcome === 'applied' ? 'applied' : 'execution_failed';
+        p.execution_receipt = execReceipt;
+        return send(200, p);
+      }
+      return send(404, { error: 'not found' });
+    }
+    return send(404, { error: 'unhandled ' + url.pathname });
+  });
+  upstreamServer.listen(0, '127.0.0.1');
+  await once(upstreamServer, 'listening');
+  t.after(() => new Promise<void>(resolve => upstreamServer.close(() => resolve())));
+  const upstreamUrl = `http://127.0.0.1:${(upstreamServer.address() as AddressInfo).port}`;
+
+  const outbox = new InMemoryAiFdeApplyOutboxStore();
+  const gw = await startGateway(t, f, {
+    driver,
+    aiFde: {
+      baseUrl: upstreamUrl,
+      token: 'upstream-op-token',
+      reviewerToken: 'upstream-rev-token',
+      defaultMcpServerId: 'mcp-foundry-1',
+      defaultOntology: f.model.document.id,
+      outboxStore: outbox,
+      outboxReconcileIntervalMs: 0,
+    },
+  });
+
+  // 1. Check modes include `evolve` (8 modes total) and Evolve Fleet proxy routes forward cleanly.
+  const modesRes = await fetch(`${gw.origin}/workbench/aifde/modes`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(modesRes.status, 200);
+  const modesPayload = (await modesRes.json()) as { modes: Array<{ id: string }> };
+  assert.equal(modesPayload.modes.length, 8);
+  assert.ok(modesPayload.modes.some(m => m.id === 'evolve'));
+
+  const previewRes = await fetch(`${gw.origin}/workbench/aifde/evolve/runs/preview-brief`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ target: { workflow_id: randomUUID(), base_revision: '1' } }),
+  });
+  assert.equal(previewRes.status, 200);
+  assert.equal((evolveRequests[0]!.body as { target: { mcp_server_id: string } }).target.mcp_server_id, 'mcp-foundry-1');
+
+  // 2. Save & publish workflow rev 1, then edit human draft to rev 2 (NOT published yet).
+  const wf = await gw.callService<{ id: string; revision: number }>('save_workflow', workflowBody(baselineLlm));
+  await gw.callService('publish_workflow', { id: wf.id, revision: 1, targetType });
+  await gw.callService('save_workflow', {
+    ...workflowBody(baselineLlm, 'Human draft goal edit in progress.'),
+    id: wf.id,
+    revision: 1,
+  });
+
+  // 3. Create immutable evolve_candidate revision against published baseRevision=1 without clobbering human draft (rev 2)!
+  const candidate = await gw.callMcpTool('ontology_create_workflow_candidate_revision', {
+    workflowId: wf.id,
+    baseRevision: 1,
+    candidateStepConfig: {
+      stepId: 'ProposeConsultationEdit',
+      llm: { model: candidateModel, systemPrompt: candidateLlm.systemPrompt, noToolReminder: candidateLlm.noToolReminder },
+    },
+    sourceRef: 'evolve-run-1',
+  });
+  assert.equal(candidate.isError, undefined, JSON.stringify(candidate.data));
+  assert.equal(candidate.data.candidateRevision, 3);
+  assert.equal(candidate.data.source, 'evolve_candidate');
+
+  // Verify inspect_workflow_revisions shows draftRevision=2 (untouched!), publishedRevision=1, and candidate rev 3 with diff!
+  const inspected = await gw.callMcpTool('ontology_inspect_workflow_revisions', {
+    workflowId: wf.id,
+    fromRevision: 1,
+    toRevision: 3,
+  });
+  assert.equal(inspected.data.draftRevision, 2);
+  assert.equal(inspected.data.publishedRevision, 1);
+  assert.ok(inspected.data.diff.changes.length > 0);
+  assert.equal(inspected.data.revisions.find((r: any) => r.revision === 3).source, 'evolve_candidate');
+
+  // 4. Stage approved workflow_revision FDE proposal #1 (valid JCS digest, four-eyes approved).
+  const artifact1 = {
+    kind: 'workflow_revision',
+    workflowId: wf.id,
+    baseRevision: 1,
+    candidateRevision: 3,
+    candidateStepConfig: {
+      stepId: 'ProposeConsultationEdit',
+      llm: { model: candidateModel, systemPrompt: candidateLlm.systemPrompt, noToolReminder: candidateLlm.noToolReminder },
+    },
+    target_ontology: f.model.document.id,
+    evolveRunId: 'evolve-run-1',
+  };
+  const digest1 = computeCanonicalArtifactDigest(artifact1);
+  proposals.set('prop-wf-1', {
+    id: 'prop-wf-1',
+    status: 'approved',
+    created_by: principal.owner,
+    approved_by: 'independent-approver',
+    artifact: artifact1,
+    artifact_digest: digest1,
+  });
+
+  // 4a. Non-manager (editor-only without manage_definition) MUST be rejected with 403!
+  const unauthApply = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-1/apply`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer editor-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digest1 }),
+  });
+  assert.equal(unauthApply.status, 403);
+  assert.equal(((await unauthApply.json()) as { code: string }).code, 'insufficient_workflow_publish_permission');
+
+  // 4b. Digest mismatch MUST fail closed with 409 artifact_digest_mismatch!
+  const badDigest = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-1/apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: 'a'.repeat(64) }),
+  });
+  assert.equal(badDigest.status, 409);
+  assert.equal(((await badDigest.json()) as { code: string }).code, 'artifact_digest_mismatch');
+
+  // 4b2. Four-eyes violation (approved_by === created_by) MUST fail closed with 403 four_eyes_violation!
+  proposals.set('prop-wf-self', {
+    id: 'prop-wf-self',
+    status: 'approved',
+    created_by: principal.owner,
+    approved_by: principal.owner,
+    artifact: artifact1,
+    artifact_digest: digest1,
+  });
+  const selfApprovedApply = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-self/apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digest1 }),
+  });
+  assert.equal(selfApprovedApply.status, 403);
+  assert.equal(((await selfApprovedApply.json()) as { code: string }).code, 'four_eyes_violation');
+
+  // 4c. Authorized actor with manage_definition -> publishes rev 3, preserves human draft rev 2, records outbox & upstream receipt!
+  const applyRes = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-1/apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digest1, note: 'Publish evolved fast model' }),
+  });
+  assert.equal(applyRes.status, 200);
+  const applyBody = (await applyRes.json()) as any;
+  assert.equal(applyBody.ok, true);
+  assert.equal(applyBody.artifactKind, 'workflow_revision');
+  assert.equal(applyBody.result.publishedRevision, 3);
+  assert.equal(applyBody.receiptRecorded, true);
+
+  const afterApply = await gw.callService('inspect_workflow_revisions', { workflowId: wf.id });
+  assert.equal(afterApply.draftRevision, 2, 'Human draft revision MUST remain untouched');
+  assert.equal(afterApply.publishedRevision, 3, 'Published revision MUST now be candidate rev 3');
+  assert.equal((await outbox.summary()).recorded, 1);
+  assert.equal(recordedReceipts[0]!.body.outcome, 'applied');
+  assert.equal(recordedReceipts[0]!.body.published_revision, 3);
+
+  // 4d. Replay protection -> 409 proposal_already_applied!
+  const replay = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-1/apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digest1 }),
+  });
+  assert.equal(replay.status, 409);
+  assert.equal(((await replay.json()) as { code: string }).code, 'proposal_already_applied');
+
+  // 5. Stale base check: a competing approved proposal still targeting baseRevision=1 MUST fail closed with stale_base!
+  const artifactStale = {
+    kind: 'workflow_revision',
+    workflowId: wf.id,
+    baseRevision: 1,
+    candidateStepConfig: {
+      llm: { model: candidateModel, systemPrompt: 'Competing prompt built on stale rev 1.' },
+    },
+    target_ontology: f.model.document.id,
+  };
+  const digestStale = computeCanonicalArtifactDigest(artifactStale);
+  proposals.set('prop-wf-stale', {
+    id: 'prop-wf-stale',
+    status: 'approved',
+    created_by: principal.owner,
+    approved_by: 'independent-approver',
+    artifact: artifactStale,
+    artifact_digest: digestStale,
+  });
+  const staleRes = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-stale/apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digestStale }),
+  });
+  assert.equal(staleRes.status, 409);
+  const staleBody = (await staleRes.json()) as any;
+  assert.equal(staleBody.outcome, 'execution_failed');
+  assert.equal(staleBody.code, 'stale_base');
+  assert.equal(staleBody.reason, 'stale_base');
+  assert.equal(staleBody.receiptRecorded, true);
+  const staleUpstream = recordedReceipts.find(r => r.proposalId === 'prop-wf-stale');
+  assert.ok(staleUpstream);
+  assert.equal(staleUpstream.body.outcome, 'execution_failed');
+  assert.equal(staleUpstream.body.failure_reason, 'stale_base');
+
+  // 6. Subsequent human draft save after candidate rev 3 allocates rev 4 cleanly with ZERO PK conflict!
+  const nextHumanSave = await gw.callService<{ id: string; revision: number }>('save_workflow', {
+    ...workflowBody(baselineLlm, 'Human draft edit after candidate rev 3.'),
+    id: wf.id,
+    revision: 2,
+  });
+  assert.equal(nextHumanSave.revision, 4);
+});
+
+test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/specialists, role gating, and static asset serving', async t => {
+  assert.ok((WORKBENCH_MODULES as readonly string[]).includes('aip-evolve.js'), 'WORKBENCH_MODULES must include aip-evolve.js');
+
+  const evolveSrc = readFileSync(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js'), 'utf8');
+  assert.doesNotMatch(evolveSrc, /<svg\b/i, 'aip-evolve.js must contain ZERO <svg>');
+  assert.doesNotMatch(evolveSrc, /\.innerHTML\s*=/, 'aip-evolve.js must contain ZERO .innerHTML assignments');
+  assert.doesNotMatch(evolveSrc, /\.outerHTML\s*=/, 'aip-evolve.js must contain ZERO .outerHTML assignments');
+  assert.doesNotMatch(evolveSrc, /insertAdjacentHTML\s*\(/, 'aip-evolve.js must contain ZERO insertAdjacentHTML calls');
+  assert.doesNotMatch(evolveSrc, /document\.write\s*\(/, 'aip-evolve.js must contain ZERO document.write calls');
+
+  const indexHtml = readFileSync(join(process.cwd(), 'apps/ontology-workbench/index.html'), 'utf8');
+  assert.match(indexHtml, /data-page="aipEvolve"/, 'index.html must expose AIP Evolve navigation entry');
+
+  const mod = (await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href)) as {
+    EVOLVE_GOAL_KINDS: Array<{ id: string }>;
+    EVOLVE_SPECIALIST_ROLES: Array<{ id: string; isRoot: boolean }>;
+    computeEvolveBriefPreview: (draft: Record<string, unknown>) => string;
+    buildEvolveRunPayload: (draft: Record<string, unknown>, defaults?: Record<string, unknown>) => Record<string, unknown>;
+    computeLineDiff: (a: string, b: string) => Array<{ kind: string; text: string }>;
+    formatDeltaMetric: (a: number, b: number, opts?: Record<string, unknown>) => { text: string; tone: string };
+    computeProposalPermissions: (args: Record<string, unknown>) => {
+      canApprove: boolean;
+      canReject: boolean;
+      canApply: boolean;
+      canResume: boolean;
+      approveDisabledReason: string | null;
+      applyDisabledReason: string | null;
+    };
+  };
+
+  assert.deepEqual(
+    mod.EVOLVE_GOAL_KINDS.map(g => g.id),
+    ['migrate_model', 'reduce_cost', 'reduce_latency', 'improve_eval_score', 'custom'],
+  );
+  assert.deepEqual(
+    mod.EVOLVE_SPECIALIST_ROLES.map(r => r.id),
+    ['orchestrator', 'analysis', 'test_creation', 'model_swapping', 'prompt_engineering', 'evaluation', 'proposal_writing'],
+  );
+
+  // Strict four-eyes & role gating assertions
+  const pendingProposal = { id: 'p1', status: 'awaiting_human_approval', created_by: 'alice' };
+  const selfPerms = mod.computeProposalPermissions({
+    proposal: pendingProposal,
+    run: { status: 'proposal_ready' },
+    currentOwner: 'alice',
+    membership: { canPublishWorkflows: true },
+  });
+  assert.equal(selfPerms.canApprove, false, 'Requester MUST NOT be able to self-approve');
+  assert.equal(selfPerms.canApply, false, 'Unapproved proposal MUST NOT be applyable');
+
+  const reviewerPerms = mod.computeProposalPermissions({
+    proposal: pendingProposal,
+    run: { status: 'proposal_ready' },
+    currentOwner: 'bob',
+    membership: { canPublishWorkflows: false },
+  });
+  assert.equal(reviewerPerms.canApprove, true, 'Distinct reviewer MUST be able to approve');
+  assert.equal(reviewerPerms.canReject, true);
+  assert.equal(reviewerPerms.canApply, false);
+
+  const approvedEditorPerms = mod.computeProposalPermissions({
+    proposal: { id: 'p1', status: 'approved', created_by: 'alice', approved_by: 'bob' },
+    run: { status: 'proposal_ready' },
+    currentOwner: 'alice',
+    membership: { canPublishWorkflows: false },
+  });
+  assert.equal(approvedEditorPerms.canApply, false, 'User without manage_definition MUST NOT be able to publish');
+
+  const approvedManagerPerms = mod.computeProposalPermissions({
+    proposal: { id: 'p1', status: 'approved', created_by: 'alice', approved_by: 'bob' },
+    run: { status: 'proposal_ready' },
+    currentOwner: 'alice',
+    membership: { canPublishWorkflows: true },
+  });
+  assert.equal(approvedManagerPerms.canApply, true, 'Approved proposal + manage_definition MUST enable Apply: publish');
+
+  const delta = mod.formatDeltaMetric(200, 100, { unit: 'ms', lowerIsBetter: true, precision: 0 });
+  assert.equal(delta.tone, 'success');
+  assert.match(delta.text, /-100ms \(-50\.0%\)/);
+
+  const diff = mod.computeLineDiff('line1\nold\nline3', 'line1\nnew\nline3');
+  assert.ok(diff.some(d => d.kind === 'removed' && d.text === 'old'));
+  assert.ok(diff.some(d => d.kind === 'added' && d.text === 'new'));
+
+  const payload = mod.buildEvolveRunPayload(
+    {
+      workflowId: randomUUID(),
+      workflowName: 'OutreachWorkflow',
+      baseRevision: 2,
+      goalKind: 'reduce_cost',
+      validationKind: 'representative_cases',
+      representativeCount: 10,
+      allowedModels: [{ provider: 'deepseek', name: 'deepseek-flash' }],
+      allowedPromptFields: ['systemPrompt', 'goal'],
+      maxIterations: 5,
+      maxCases: 10,
+      maxSpendUsd: 5,
+    },
+    { mcpServerId: 'mcp-1', ontology: 'CompanyOntology' },
+  ) as any;
+  assert.equal(payload.target.base_revision, '2');
+  assert.equal(payload.target.mcp_server_id, 'mcp-1');
+  assert.equal(payload.goal.kind, 'reduce_cost');
+  assert.equal(payload.limits.max_iterations, 5);
+
+  // Verify live gateway serves /workbench/aip-evolve.js cleanly.
+  const f = await setupEvolveInstallation(t);
+  const gw = await startGateway(t, f);
+  const jsRes = await fetch(`${gw.origin}/workbench/aip-evolve.js`);
+  assert.equal(jsRes.status, 200);
+  const servedJs = await jsRes.text();
+  assert.match(servedJs, /export async function renderAipEvolvePage/);
+});

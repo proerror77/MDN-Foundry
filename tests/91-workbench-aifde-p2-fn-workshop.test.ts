@@ -570,6 +570,7 @@ test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/d
       'workshop_builder',
       'governance_triage',
       'exploration',
+      'evolve',
     ],
   );
 

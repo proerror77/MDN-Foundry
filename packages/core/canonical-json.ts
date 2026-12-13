@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * RFC 8785 (JCS) canonical JSON for cross-repository digests (contract `mdn-jcs-v1`).
  *
@@ -15,4 +17,9 @@ export function jcsCanonicalJson(value: unknown): string {
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record).filter(key => record[key] !== undefined).sort();
   return '{' + keys.map(key => JSON.stringify(key) + ':' + jcsCanonicalJson(record[key])).join(',') + '}';
+}
+
+/** Lowercase 64-hex SHA-256 over RFC 8785 (JCS) canonical JSON (`mdn-jcs-v1`). */
+export function jcsDigest(value: unknown): string {
+  return createHash('sha256').update(jcsCanonicalJson(value), 'utf8').digest('hex');
 }

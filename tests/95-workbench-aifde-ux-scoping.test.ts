@@ -310,7 +310,7 @@ test('Unit: Smart default mode routing, rich ontology_assistant live context, an
   assert.ok(oaMode, 'DEFAULT_AIFDE_MODES must include ontology_assistant');
   assert.equal(oaMode.label, '本体业务助手');
   assert.equal(oaMode.scopePill, '业务查改 · 受控确认');
-  assert.equal(drawerMod.DEFAULT_AIFDE_MODES.length, 7);
+  assert.equal(drawerMod.DEFAULT_AIFDE_MODES.length, 8);
 
   // 2. Smart context-aware default mode mapping
   for (const page of ['objects', 'graph', 'solutionViews', 'published']) {

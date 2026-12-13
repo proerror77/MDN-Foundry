@@ -36,6 +36,15 @@ export class SolutionActivationConflict extends Conflict {
     super(message, options);
   }
 }
+export class WorkflowCandidateConflict extends Conflict {
+  constructor(
+    readonly reason: 'stale_base' | 'candidate_mismatch' | 'structural_change_forbidden',
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
 export class NotFound extends Error {}
 /** A local runtime dependency is temporarily saturated. The same request can be retried later. */
 export class ServiceUnavailable extends Error {}

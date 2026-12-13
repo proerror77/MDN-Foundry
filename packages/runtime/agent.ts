@@ -28,12 +28,14 @@ import { cognitiveContextSchema, requireDecisionVersion, validateCognitive } fro
 import type { AgentTaskPrompt, AgentTaskWorkflow } from './agent-task.js';
 import { catalogue, checkAgentCapability, describeAgentResources, taskCatalogueScope } from './agent-catalogue.js';
 import { resolveConfiguredTask, workflowLlmClassification } from './configured-workflow.js';
+import { configuredDriver, type WorkflowLlmDriver, type WorkflowLlmDriverConfiguration, type WorkflowLlmDriverRunResult, type WorkflowLlmDriverUsage } from './workflow-llm.js';
+import type { CognitiveStep } from './cognitive-workflow.js';
 export { Clarification } from './clarification.js';
 export interface AgentTool { description: string; schema: z.ZodType; invoke(input: unknown): Promise<unknown> }
 export interface AgentDriver {
   readonly model: string;
   readonly provider?: string;
-  run(prompt: string, tools: ReadonlyMap<string, AgentTool>, signal: AbortSignal): Promise<void>;
+  run(prompt: string, tools: ReadonlyMap<string, AgentTool>, signal: AbortSignal): Promise<void | WorkflowLlmDriverRunResult>;
   /** Optional direct task handler for non-LLM task consumers (e.g., change-subscription bridges). */
   handleTask?(
     task: Task,
@@ -83,6 +85,561 @@ function labelledReferences(value: unknown, access: Access, model: PublishedOnto
   return [...references.values()];
 }
 
+
+export function buildCognitivePromptCatalogue(
+  model: PublishedOntology,
+  access: Access,
+  sandbox: boolean,
+  scope: { actions: readonly string[]; functions: readonly string[]; object: ObjectRef },
+) {
+  const targets = new Set([...scope.actions, ...scope.functions, scope.object.type]);
+  for (const action of scope.actions) {
+    const definition = model.actions.get(action);
+    if (definition?.function) targets.add(definition.function);
+    Object.values(definition?.objectParameters ?? {}).forEach(name => targets.add(name));
+  }
+  const scoped = catalogue(model, access, sandbox, (_kind, name) => targets.has(name));
+  return {
+    ...scoped,
+    interfaces: [],
+    links: [],
+    objects: [],
+    dataSources: [],
+    actions: scoped.actions.filter(action => scope.actions.includes(action.apiName)),
+    functions: scoped.functions.filter(fn => scope.functions.includes(fn.apiName)),
+  };
+}
+
+export function assembleCognitivePrompt(params: {
+  taskId: string;
+  workflowRunId: string;
+  release: string;
+  projection: string;
+  scenarioId: string;
+  object: ObjectRef;
+  revision: number;
+  goal: string;
+  ontology: ReturnType<typeof catalogue>;
+}) {
+  return [
+    'Use only the assigned Scenario and listed Ontology tools. Stage edits in order, read the resulting view, then call submit_workflow_proposal.',
+    'Use the provided object reference. Include scenarioId in every Action and Function tool call. The proposal is submitted for independent review.',
+    JSON.stringify({
+      taskId: params.taskId,
+      workflowRunId: params.workflowRunId,
+      release: params.release,
+      projection: params.projection,
+      scenarioId: params.scenarioId,
+      object: params.object,
+      revision: params.revision,
+      goal: params.goal,
+      ontology: params.ontology,
+    }),
+  ].join('\n');
+}
+
+export interface CognitiveTrialToolTraceEntry {
+  tool: string;
+  input: unknown;
+  output?: unknown;
+  startedAt: string;
+  durationMs: number;
+  outcome: 'completed' | 'blocked' | 'failed' | 'paused';
+  error?: string;
+}
+
+export interface CognitiveTrialExecutionResult {
+  status: 'completed' | 'failed' | 'blocked';
+  blockedReason: 'egress_policy_denied' | 'provider_budget_exceeded' | 'model_unsupported' | null;
+  blockedMessage: string | null;
+  error: string | null;
+  effectiveModel: { provider: string; name: string };
+  configurationDigest: string | null;
+  submittedProposal: boolean;
+  finalOutput: unknown;
+  toolTrace: CognitiveTrialToolTraceEntry[];
+  tokens: { input: number; output: number; total: number; source: 'driver' | 'estimated' };
+  latencyMs: number;
+  costUsd: number;
+  turns: number;
+}
+
+/**
+ * Execute a cognitive workflow step inside an isolated trial Scenario using the exact same prompt
+ * assembly, cognitive tool allowlist, installed driver (`runConfigured` / `run`), `ModelEgress`
+ * enforcement, and published validation function as production — while NEVER enqueuing production
+ * tasks, NEVER routing to reviewers, and NEVER executing the merge action.
+ */
+export async function runCognitiveStepTrial(params: {
+  db: Database;
+  metadata: Metadata;
+  model: PublishedOntology;
+  access: Access;
+  capabilities: Pick<Capabilities, 'actions' | 'functions'>;
+  driver: WorkflowLlmDriver;
+  trialId: string;
+  workflowId: string;
+  revision: number;
+  step: CognitiveStep;
+  scenarioId: string;
+  object: ObjectRef;
+  objectRevision: number;
+  configuration?: WorkflowLlmDriverConfiguration;
+  sandbox?: boolean;
+  signal?: AbortSignal;
+}): Promise<CognitiveTrialExecutionResult> {
+  const {
+    db, metadata, model, access, capabilities, driver,
+    trialId, step, scenarioId, object, objectRevision, configuration,
+  } = params;
+  const sandbox = params.sandbox === true;
+  const started = performance.now();
+  const effectiveModel = configuration
+    ? { provider: configuration.model.provider, name: configuration.model.name }
+    : { provider: driver.provider ?? 'local-runtime', name: driver.model };
+  const configurationDigest = configuration
+    ? digest({
+        model: configuration.model,
+        systemPrompt: configuration.systemPrompt,
+        ...(configuration.noToolReminder !== undefined ? { noToolReminder: configuration.noToolReminder } : {}),
+      })
+    : null;
+  const toolTrace: CognitiveTrialToolTraceEntry[] = [];
+
+  if (configuration) {
+    const installed = configuredDriver(driver);
+    if (!installed || !installed.supportedModels?.some(
+      m => m.provider === configuration.model.provider && m.name === configuration.model.name,
+    )) {
+      return {
+        status: 'blocked',
+        blockedReason: 'model_unsupported',
+        blockedMessage: 'Installed Workflow driver does not support the configured model',
+        error: null,
+        effectiveModel,
+        configurationDigest,
+        submittedProposal: false,
+        finalOutput: null,
+        toolTrace,
+        tokens: { input: 0, output: 0, total: 0, source: 'estimated' },
+        latencyMs: Math.round(performance.now() - started),
+        costUsd: 0,
+        turns: 0,
+      };
+    }
+  }
+
+  const stopped = new AbortController();
+  const signals = [stopped.signal, AbortSignal.timeout(120_000)];
+  if (params.signal) signals.push(params.signal);
+  const signal = AbortSignal.any(signals);
+  const scenarios = new Scenarios(db);
+  const egress = new ModelEgress(db, access.principal.owner, effectiveModel.name, configuration ? configuration.model.provider : driver.provider);
+  const assertActive = async () => {
+    if ((await metadata.active(model.document.id)).release !== model.release) {
+      throw new Conflict('Trial requires its original active Ontology release');
+    }
+  };
+  const decideEgress = async (required: Classification) => {
+    await assertActive();
+    return egress.decide(required, Boolean(configuration));
+  };
+  let disclosed = combineClassification(
+    configuration ? workflowLlmClassification(model, object.type) : internalClassification,
+    model.document.classification,
+  );
+  const view = (id?: string) => {
+    if (id !== scenarioId) throw new Conflict('Workflow tools require the assigned Scenario');
+    return scenarios.view(access, model, scenarioId);
+  };
+  const boundaryReads = async (value: unknown) => {
+    const refs = labelledReferences(value, access, model);
+    if (!refs.length) return;
+    const graph = new Objects(db, await view(scenarioId), access);
+    for (const ref of refs) {
+      try {
+        await graph.readStored(ref);
+      } catch {
+        throw new ModelEgressDenied();
+      }
+    }
+  };
+  const functionContext = async () => ({
+    principal: access.principal,
+    objects: new Objects(db, await view(scenarioId), access),
+    signal,
+  });
+
+  // Initial egress gate & prompt catalogue assembly (identical to production OntologyAgent).
+  const initialDecision = await decideEgress(disclosed);
+  let visibleCatalogue: ReturnType<typeof buildCognitivePromptCatalogue>;
+  let initialRequirements: Requirement[];
+  try {
+    if (!initialDecision.allowed) throw new ModelEgressDenied();
+    const initial = await access.measureEgress(async () => {
+      const scenarioGraph = new Objects(db, await view(scenarioId), access);
+      const target = await scenarioGraph.read(object);
+      if (target.revision !== objectRevision) {
+        throw new Conflict('Trial input object revision changed before execution');
+      }
+      return buildCognitivePromptCatalogue(model, access, sandbox, {
+        actions: step.actions,
+        functions: step.functions,
+        object,
+      });
+    }, initialDecision.clearance);
+    disclosed = combineClassification(disclosed, initial.classification);
+    if (!(await decideEgress(disclosed)).allowed || !(await access.canDisclose(initial.requirements))) {
+      throw new ModelEgressDenied();
+    }
+    visibleCatalogue = initial.result;
+    initialRequirements = initial.requirements;
+  } catch (error) {
+    if (error instanceof ModelEgressDenied) {
+      return {
+        status: 'blocked',
+        blockedReason: 'egress_policy_denied',
+        blockedMessage: error.message,
+        error: null,
+        effectiveModel,
+        configurationDigest,
+        submittedProposal: false,
+        finalOutput: null,
+        toolTrace,
+        tokens: { input: 0, output: 0, total: 0, source: 'estimated' },
+        latencyMs: Math.round(performance.now() - started),
+        costUsd: 0,
+        turns: 0,
+      };
+    }
+    return {
+      status: 'failed',
+      blockedReason: null,
+      blockedMessage: null,
+      error: error instanceof Error ? error.message : String(error),
+      effectiveModel,
+      configurationDigest,
+      submittedProposal: false,
+      finalOutput: null,
+      toolTrace,
+      tokens: { input: 0, output: 0, total: 0, source: 'estimated' },
+      latencyMs: Math.round(performance.now() - started),
+      costUsd: 0,
+      turns: 0,
+    };
+  }
+
+  const prompt = assembleCognitivePrompt({
+    taskId: trialId,
+    workflowRunId: trialId,
+    release: model.release,
+    projection: model.projection,
+    scenarioId,
+    object,
+    revision: objectRevision,
+    goal: step.goal,
+    ontology: visibleCatalogue,
+  });
+
+  let closing = false;
+  let cognitiveBusy = false;
+  let toolCalls = 0;
+  let turns = 0;
+  let submittedProposal = false;
+  let completedValue: unknown = null;
+  let terminalError: unknown = null;
+  let completePromiseResolve!: (value: unknown) => void;
+  let completePromiseReject!: (error: unknown) => void;
+  const completedPromise = new Promise<unknown>((yes, no) => {
+    completePromiseResolve = yes;
+    completePromiseReject = no;
+  });
+  // Avoid unhandled rejections if execution settles first.
+  completedPromise.catch(() => {});
+
+  const requireCapability = (kind: 'action' | 'function', name: string) =>
+    checkAgentCapability(model, sandbox, kind, name);
+
+  const tools = new Map<string, AgentTool>();
+  const addTrialTool = <S extends z.ZodType>(
+    name: string,
+    description: string,
+    schema: S,
+    execute: (input: z.output<S>) => Promise<unknown>,
+  ) => {
+    const invoke = async (raw: unknown): Promise<unknown> => {
+      signal.throwIfAborted();
+      if (closing) throw new Error('The task response has already been selected');
+      if (cognitiveBusy) throw new Conflict('Wait for the current Workflow tool before calling another');
+      const input = schema.parse(raw);
+      const traceEntry: CognitiveTrialToolTraceEntry = {
+        tool: name,
+        input,
+        startedAt: new Date().toISOString(),
+        durationMs: 0,
+        outcome: 'completed',
+      };
+      toolTrace.push(traceEntry);
+      cognitiveBusy = true;
+      const begin = performance.now();
+      try {
+        if (toolCalls >= step.maxToolCalls) {
+          throw new Conflict('Workflow tool budget exhausted');
+        }
+        toolCalls += 1;
+        await access.refresh();
+        const check = await decideEgress(disclosed);
+        if (!check.allowed) throw new ModelEgressDenied();
+        const scoped = await access.measureEgress(async () => {
+          await boundaryReads(input);
+          const output = await execute(input);
+          const payload = output instanceof ModelCompletion
+            ? ('result' in output.completion ? output.completion.result : output.completion.clarification.choices)
+            : output;
+          await boundaryReads(payload);
+          return output;
+        }, check.clearance);
+        const classification = combineClassification(disclosed, scoped.classification);
+        const decision = await decideEgress(classification);
+        if (!decision.allowed || !(await access.canDisclose(scoped.requirements))) {
+          throw new ModelEgressDenied();
+        }
+        signal.throwIfAborted();
+        if (closing) throw new Error('The task response has already been selected');
+        const completion = scoped.result instanceof ModelCompletion ? scoped.result : undefined;
+        const output = completion ? completion.response : scoped.result;
+        const delivery = await decideEgress(combineClassification(disclosed, classification));
+        if (!delivery.allowed || !(await access.canDisclose(scoped.requirements))) {
+          throw new ModelEgressDenied();
+        }
+        signal.throwIfAborted();
+        if (closing) throw new Error('The task response has already been selected');
+        disclosed = combineClassification(disclosed, classification);
+        traceEntry.output = output;
+        if (completion) {
+          closing = true;
+          const selected = completion.completion;
+          if ('clarification' in selected) {
+            traceEntry.outcome = 'failed';
+            traceEntry.error = selected.clarification.message;
+            terminalError = selected.clarification;
+            completePromiseReject(selected.clarification);
+          } else {
+            traceEntry.outcome = 'completed';
+            submittedProposal = true;
+            completedValue = selected.result;
+            completePromiseResolve(selected.result);
+          }
+        } else {
+          traceEntry.outcome = 'completed';
+        }
+        return output;
+      } catch (error) {
+        if (error instanceof ProviderBudgetExceeded) {
+          closing = true;
+          traceEntry.outcome = 'paused';
+          traceEntry.error = error.message;
+          terminalError = error;
+          completePromiseReject(error);
+          throw error;
+        }
+        if (error instanceof ModelEgressDenied || (error instanceof PermissionDenied && effectiveModel.provider)) {
+          traceEntry.outcome = 'blocked';
+          traceEntry.error = error.message;
+          throw new ModelEgressDenied();
+        }
+        traceEntry.outcome = 'failed';
+        traceEntry.error = error instanceof Error ? error.message : String(error);
+        if (effectiveModel.provider) throw new Error('Model tool operation failed');
+        throw error;
+      } finally {
+        cognitiveBusy = false;
+        traceEntry.durationMs = Math.round(performance.now() - begin);
+      }
+    };
+    tools.set(name, { description, schema, invoke });
+  };
+
+  addTrialTool(
+    'evaluate_function',
+    'Evaluate a published read or computation Function. To populate source-backed objects use its data source refresh instead.',
+    functionCall,
+    async ({ function: fnName, input, scenarioId: requestedScenarioId }) => {
+      requireCapability('function', fnName);
+      if (!step.functions.includes(fnName)) throw new Conflict('Function is outside the workflow capability list');
+      return capabilities.functions.invoke(await view(requestedScenarioId), fnName, input, await functionContext());
+    },
+  );
+  addTrialTool(
+    'apply_action',
+    'Apply a published Action or mapped Interface Action. Use an implementing Object Type for creation capabilities; existing-object actions can bind an object reference. The runtime enforces the published parameters and submission criteria.',
+    actionCall,
+    async input => {
+      const selected = capabilities.actions.resolve(access, model, input);
+      requireCapability('action', selected.action);
+      if (!step.actions.includes(selected.action)) throw new Conflict('Action is outside the workflow capability list');
+      const activeView = await view(input.scenarioId);
+      const requestId = digest([trialId, input.scenarioId, selected, toolCalls]);
+      return capabilities.actions.apply(
+        access,
+        activeView,
+        selected.action,
+        selected.input,
+        requestId,
+        undefined,
+        undefined,
+        signal,
+      );
+    },
+  );
+  addTrialTool(
+    'submit_workflow_proposal',
+    'Validate the assigned Scenario and submit it for review.',
+    z.strictObject({}),
+    async () => {
+      const graph = await functionContext();
+      const { revision: beforeRevision } = await scenarios.inspect(access, model, scenarioId);
+      await validateCognitive(capabilities.functions, graph, step.validation, object);
+      const current = await scenarios.inspect(access, model, scenarioId);
+      if (current.conflicts || current.revision !== beforeRevision || (!current.objects.length && !current.links.length)) {
+        throw new Conflict('Workflow proposal has no stable, conflict-free edits');
+      }
+      return completedResult({ submitted: true, proposal: { scenarioId, revision: beforeRevision } });
+    },
+  );
+
+  const authorizeSend = async () => {
+    await access.refresh();
+    const delivery = await decideEgress(disclosed);
+    if (!delivery.allowed || !(await access.canDisclose(configuration ? access.dataRequirements() : initialRequirements))) {
+      throw new ModelEgressDenied();
+    }
+    signal.throwIfAborted();
+    if (configuration && closing) throw new ModelEgressDenied();
+    turns += 1;
+  };
+
+  let driverUsage: WorkflowLlmDriverUsage | undefined;
+  let executionError: unknown = null;
+  const execution = Promise.resolve().then(async () => {
+    await authorizeSend();
+    const res = configuration
+      ? await configuredDriver(driver)!.runConfigured(prompt, tools, signal, configuration, authorizeSend)
+      : await driver.run(prompt, tools, signal);
+    if (res && typeof res === 'object' && 'usage' in res) {
+      driverUsage = res.usage;
+    }
+  });
+
+  try {
+    await Promise.race([
+      completedPromise.then(async () => {
+        // Give the driver a brief window to return optional usage metadata cleanly after submit.
+        await Promise.race([
+          execution.catch(() => {}),
+          new Promise<void>(resolve => setTimeout(resolve, 50)),
+        ]);
+      }),
+      execution,
+    ]);
+  } catch (error) {
+    executionError = error;
+  } finally {
+    stopped.abort();
+    await execution.catch(err => {
+      if (!submittedProposal && !executionError) executionError = err;
+    });
+  }
+
+  const latencyMs = Math.round(performance.now() - started);
+  const usage = driverUsage;
+  const hasDriverUsage = Boolean(
+    usage && (usage.inputTokens !== undefined || usage.outputTokens !== undefined || usage.totalTokens !== undefined),
+  );
+  const estInputTokens = Math.max(1, Math.ceil((Buffer.byteLength(prompt, 'utf8') + (configuration?.systemPrompt ? Buffer.byteLength(configuration.systemPrompt, 'utf8') : 0)) / 4));
+  const estOutputTokens = Math.max(0, Math.ceil(Buffer.byteLength(JSON.stringify(toolTrace), 'utf8') / 4));
+  const inputTokens = hasDriverUsage ? Math.max(0, Math.trunc(usage!.inputTokens ?? 0)) : estInputTokens;
+  const outputTokens = hasDriverUsage ? Math.max(0, Math.trunc(usage!.outputTokens ?? 0)) : estOutputTokens;
+  const totalTokens = hasDriverUsage
+    ? Math.max(inputTokens + outputTokens, Math.trunc(usage!.totalTokens ?? (inputTokens + outputTokens)))
+    : inputTokens + outputTokens;
+  const costUsd = typeof usage?.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0
+    ? Number(usage.costUsd.toFixed(6))
+    : 0;
+  const finalTurns = typeof usage?.turns === 'number' && Number.isInteger(usage.turns) && usage.turns >= 0
+    ? usage.turns
+    : turns;
+
+  if (submittedProposal) {
+    return {
+      status: 'completed',
+      blockedReason: null,
+      blockedMessage: null,
+      error: null,
+      effectiveModel,
+      configurationDigest,
+      submittedProposal: true,
+      finalOutput: completedValue,
+      toolTrace,
+      tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+      latencyMs,
+      costUsd,
+      turns: finalTurns,
+    };
+  }
+
+  const err = terminalError ?? executionError;
+  if (err instanceof ModelEgressDenied) {
+    return {
+      status: 'blocked',
+      blockedReason: 'egress_policy_denied',
+      blockedMessage: err.message,
+      error: null,
+      effectiveModel,
+      configurationDigest,
+      submittedProposal: false,
+      finalOutput: { submitted: false },
+      toolTrace,
+      tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+      latencyMs,
+      costUsd,
+      turns: finalTurns,
+    };
+  }
+  if (err instanceof ProviderBudgetExceeded) {
+    return {
+      status: 'blocked',
+      blockedReason: 'provider_budget_exceeded',
+      blockedMessage: err.message,
+      error: null,
+      effectiveModel,
+      configurationDigest,
+      submittedProposal: false,
+      finalOutput: { submitted: false },
+      toolTrace,
+      tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+      latencyMs,
+      costUsd,
+      turns: finalTurns,
+    };
+  }
+
+  return {
+    status: 'failed',
+    blockedReason: null,
+    blockedMessage: null,
+    error: err instanceof Error ? err.message : (err ? String(err) : 'Agent ended without calling submit_workflow_proposal'),
+    effectiveModel,
+    configurationDigest,
+    submittedProposal: false,
+    finalOutput: { submitted: false },
+    toolTrace,
+    tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+    latencyMs,
+    costUsd,
+    turns: finalTurns,
+  };
+}
 
 export class OntologyAgent {
   constructor(private readonly db: Database, private readonly metadata: Metadata, private readonly tasks: Tasks,
@@ -454,17 +1011,8 @@ export class OntologyAgent {
           if (input.revision !== cognitive.revision) throw new Conflict('Workflow input changed before the proposal');
         }
         if (cognitive) {
-          const targets = new Set([...cognitive.actions, ...cognitive.functions, cognitive.object.type]);
-          for (const action of cognitive.actions) {
-            const definition = model.actions.get(action);
-            if (definition?.function) targets.add(definition.function);
-            Object.values(definition?.objectParameters ?? {}).forEach(name => targets.add(name));
-          }
-          const scoped = catalogue(model, access, sandbox, (_kind, name) => targets.has(name));
           return {
-            catalogue: { ...scoped, interfaces: [], links: [], objects: [], dataSources: [],
-              actions: scoped.actions.filter(action => cognitive.actions.includes(action.apiName)),
-              functions: scoped.functions.filter(fn => cognitive.functions.includes(fn.apiName)) },
+            catalogue: buildCognitivePromptCatalogue(model, access, sandbox, cognitive),
             instructions: [], prompt,
           };
         }
@@ -490,15 +1038,11 @@ export class OntologyAgent {
         policyDigest: initialDecision.policyDigest, code: 'egress_policy_denied' });
       throw error;
     }
-    const prompt = cognitive ? [
-      'Use only the assigned Scenario and listed Ontology tools. Stage edits in order, read the resulting view, then call submit_workflow_proposal.',
-      'Use the provided object reference. Include scenarioId in every Action and Function tool call. The proposal is submitted for independent review.',
-      JSON.stringify({
-        taskId: task.id, workflowRunId: cognitive.runId, release: model.release, projection: model.projection,
-        scenarioId: cognitive.scenarioId, object: cognitive.object, revision: cognitive.revision,
-        goal: cognitive.goal, ontology: visibleCatalogue,
-      }),
-    ].join('\n') : [
+    const prompt = cognitive ? assembleCognitivePrompt({
+      taskId: task.id, workflowRunId: cognitive.runId, release: model.release, projection: model.projection,
+      scenarioId: cognitive.scenarioId, object: cognitive.object, revision: cognitive.revision,
+      goal: cognitive.goal, ontology: visibleCatalogue,
+    }) : [
       `You are ${model.document.id === 'Eigos' ? 'EIGOS' : model.document.id}. Fulfil the user request by discovering the published Ontology below and using its tools. Choose the operations and their order yourself. There is no hidden workflow.`,
       ...(principal.memberAccess ? [
         'Use complete_with_functions for a request needing independent reads across services. Use the published Action for a business operation, and return its original PA request when it pauses for the user’s authorization.',
