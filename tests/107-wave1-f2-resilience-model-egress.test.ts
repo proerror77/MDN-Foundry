@@ -81,7 +81,8 @@ type MockReconcileMode =
   | { kind: 'ok' }
   | { kind: 'http_error'; status: number }
   | { kind: 'hang'; delayMs: number }
-  | { kind: 'drop_after_commit' };
+  | { kind: 'drop_after_commit' }
+  | { kind: 'delay_outcome_unknown'; delayMs: number; matchErrorCode?: string };
 
 interface RecordedReservation {
   headers: IncomingMessage['headers'];
@@ -471,8 +472,7 @@ async function startMockAgentsLedger(t: TestContext) {
         // Conservative hold: 100% of reserved estimate remains held (`reservedHeld` unchanged, `remainingBudget` unchanged).
         const record: RecordedReconcile = { reservationId, body, ledgerEntryId: null, status: entry.status };
         reconciles.push(record);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({
+        const payload = JSON.stringify({
           ledger_entry_id: null,
           reservation_id: reservationId,
           status: entry.status,
@@ -486,7 +486,15 @@ async function startMockAgentsLedger(t: TestContext) {
           released: { tokens: 0, cost_microusd: 0 },
           reserved_held: entry.reservedHeld,
           actual_settled: 0,
-        }));
+        });
+        if (
+          reconcileMode.kind === 'delay_outcome_unknown'
+          && (!reconcileMode.matchErrorCode || body.error_code === reconcileMode.matchErrorCode)
+        ) {
+          await delay(reconcileMode.delayMs);
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(payload);
         return;
       }
 
@@ -2073,13 +2081,27 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
   }
   assert.equal(provider.count(), 1, 'Past-expiry conservative hold MUST emit 0 additional provider HTTP requests (requests_received stays strictly 1!)');
 
+  // Conflicting providerRequestId against persisted 'prov_drop_1' must reject 409 even when authorized!
+  await assert.rejects(
+    gateway.reconcileReservation({
+      reservationId: heldReservationId,
+      owner: principal.owner,
+      outcome: 'succeeded',
+      actual: { input_tokens: 15, output_tokens: 40, actual_cost_microusd: 420 },
+      providerRequestId: 'prov_forged_override',
+      authorizedOverride: true,
+    }),
+    (err: { code?: string; details?: Record<string, unknown> }) =>
+      err.code === 'CONFLICT' && err.details?.reason === 'reconcile_facts_immutable',
+  );
+
   // Late final usage receipt settles expired_held_unknown -> settled with immutable ledger_entry_id!
   const late1 = await gateway.reconcileReservation({
     reservationId: heldReservationId,
     owner: principal.owner,
     outcome: 'succeeded',
     actual: { input_tokens: 15, output_tokens: 40, actual_cost_microusd: 420 },
-    providerRequestId: 'prov_late_receipt_1',
+    providerRequestId: 'prov_drop_1',
     authorizedOverride: true,
   });
   assert.equal(late1.ledgerStatus, 'settled');
@@ -2098,7 +2120,7 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
     owner: principal.owner,
     outcome: 'succeeded',
     actual: { input_tokens: 15, output_tokens: 40, actual_cost_microusd: 420 },
-    providerRequestId: 'prov_late_receipt_1',
+    providerRequestId: 'prov_drop_1',
   });
   assert.equal(lateReplay.reconciliation?.replayed, true);
   assert.equal(lateReplay.ledgerEntryId, late1.ledgerEntryId, 'Duplicate late settlement MUST return identical ledger_entry_id');
@@ -3682,4 +3704,361 @@ test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: truste
   assert.equal(zeroRowObj.reason, 'reconciliation_handle_persist_failed');
   assert.equal(provider.count(), countBeforeZeroRows, '0-row dispatched PG UPDATE MUST fail-closed BEFORE provider send (0 extra sends!)');
   assert.ok(ledger.getReservationState(zeroRowObj.reservationId!)!.reservedHeld > 0, 'Budget stays conservatively held after post-dispatch 0-row PG guard');
+});
+
+test('12. Fix Round 3 audit regressions over compiled dist/engine + PG17: immutable persisted providerRequestId on ordinary/authorized refresh and atomic PG terminal-state monotonicity under delayed held_unknown race', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+
+  const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
+  const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
+  const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
+  const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
+
+  const runNodeChild = async (
+    script: string,
+    args: string[],
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, ...args], {
+      cwd: resolve('.'),
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += String(chunk); });
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    const [code] = await once(child, 'exit') as [number | null];
+    return { code, stdout, stderr };
+  };
+
+  const setupSchema = async (prefix: string) => {
+    const schema = prefix + randomUUID().replaceAll('-', '');
+    const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+    t.after(async () => {
+      try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+    });
+    await db.initialize();
+    const def = {
+      id: 'AuditR3Fixture',
+      version: '1',
+      objectTypes: [{
+        apiName: 'Item',
+        displayName: 'Item',
+        description: 'Item',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          name: { description: 'Name', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {},
+      }],
+      interfaceTypes: [],
+      linkTypes: [],
+      actionTypes: [],
+      functionTypes: [],
+      dataSources: [],
+    };
+    const runtime = distAssembly.assembleRuntime(db, [], new Map(), new Map());
+    const metadata = new distMetadata.Metadata(db, def.id);
+    await distAccess.setGrants(db, 'pub', [{ resource: def.id, permission: 'manage_definition' }]);
+    const publisher = await distAccess.Access.load(db, { owner: 'pub', scopes: [] });
+    const model = await metadata.publish(def, runtime, publisher);
+    await distAccess.setGrants(db, principal.owner, distAccess.businessGrants(model));
+    return { schema, db };
+  };
+
+  const childDriverScript = `
+    import assert from 'node:assert/strict';
+    import { once } from 'node:events';
+    import { resolve } from 'node:path';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import { pathToFileURL } from 'node:url';
+
+    const [schemaName, ledgerUrl, providerUrl, mode, variant] = process.argv.slice(1);
+    const TENANT = '${TENANT_UUID}';
+    const DEV_TOK = '${DEV_TOKEN}';
+    const OP_TOK = DEV_TOK + 'op';
+    const principal = { owner: 'platform-owner', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
+
+    const { Database } = await import(pathToFileURL(resolve('dist/engine/packages/runtime/database.js')).href);
+    const { assembleRuntime } = await import(pathToFileURL(resolve('dist/engine/packages/runtime/assembly.js')).href);
+    const { AgentsBudgetLedgerClient, ModelEgressGateway, MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE } = await import(
+      pathToFileURL(resolve('dist/engine/packages/runtime/model-egress.js')).href,
+    );
+    const { createHostApp } = await import(pathToFileURL(resolve('dist/engine/apps/gateway/host.js')).href);
+    const { readConfig } = await import(pathToFileURL(resolve('dist/engine/packages/core/config.js')).href);
+
+    const db = new Database(process.env.EIGOS_TEST_DATABASE_URL, schemaName);
+    const ledger = new AgentsBudgetLedgerClient({ baseUrl: ledgerUrl, tenantId: TENANT, reconcileMaxRetries: 0 });
+    const gateway = new ModelEgressGateway({ db, ledger });
+    const table = db.schema + '.model_egress_reconciliations';
+    const req = {
+      route: 'compute_registry',
+      owner: principal.owner,
+      tenantId: TENANT,
+      provider: 'mock',
+      model: 'llm',
+      idempotencyKey: 'r3-fault-' + variant,
+      estimate: { input_tokens: 12, max_output_tokens: 100 },
+    };
+    const actual = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+    const send = () => gateway.execute(req, async () => {
+      await fetch(providerUrl + '/compute/infer', { method: 'POST', body: '{}' });
+      return { value: 1, usage: actual, providerRequestId: 'record-88' };
+    });
+
+    await gateway.listReconciliationHandles(principal.owner);
+    if (mode === 'send') {
+      await db.query('ALTER TABLE ' + table + ' ADD CONSTRAINT reject_actual CHECK(actual_cost_microusd IS NULL) NOT VALID');
+      await assert.rejects(send(), err => err.code === 'BUDGET_RECONCILE_PENDING');
+      process.exit(37);
+    }
+
+    const [handle] = await gateway.listReconciliationHandles(principal.owner);
+    const id = handle.reservationId;
+    if (mode === 'read') {
+      const remote = await gateway.readLedgerReservation(id);
+      console.log(JSON.stringify({ pg: handle, remote }));
+      await db.close();
+      process.exit(0);
+    }
+
+    await db.query('ALTER TABLE ' + table + ' DROP CONSTRAINT reject_actual');
+    await assert.rejects(send(), err => err.code === 'OUTCOME_UNKNOWN');
+
+    const config = readConfig({
+      DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: DEV_TOK,
+    });
+    const host = createHostApp(
+      config,
+      db,
+      assembleRuntime(db, [], new Map(), new Map()),
+      'AuditR3Fixture',
+      async tok => tok === DEV_TOK
+        ? principal
+        : tok === OP_TOK
+          ? { ...principal, scopes: [...principal.scopes, MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE] }
+          : undefined,
+      undefined,
+      { licenseGate: false, warmKernel: false, modelEgress: gateway },
+    );
+    const server = host.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = server.address().port;
+    const post = async (body, token = DEV_TOK) => {
+      const r = await fetch('http://127.0.0.1:' + port + '/ontology/services/reconcile_model_egress_reservation', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+        body: JSON.stringify({ reservationId: id, ...body }),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+
+    const metaEditDiff = await post({ outcome: 'outcome_unknown', providerRequestId: 'different', errorCode: 'custom' });
+    const metaEditSame = await post({ outcome: 'outcome_unknown', providerRequestId: 'record-88' });
+    const opMetaDiff = await post({ outcome: 'succeeded', actual, providerRequestId: 'different' }, OP_TOK);
+    const afterMetaPg = await gateway.getReconciliationHandle(id, { owner: principal.owner, tenantId: TENANT });
+    const holdRes = await post({});
+
+    let delayedRes = null;
+    let receipts;
+    if (variant === 'race') {
+      const stalePromise = post({ outcome: 'outcome_unknown', errorCode: 'delay-hold' });
+      await delay(100);
+      receipts = await Promise.all(
+        Array.from({ length: 6 }, () => post({ outcome: 'succeeded', actual, providerRequestId: 'record-88' }, OP_TOK)),
+      );
+      delayedRes = await stalePromise;
+    } else {
+      // Omit providerRequestId on authorized settlement: must inherit immutable 'record-88' from PG!
+      receipts = await Promise.all(
+        Array.from({ length: 6 }, () => post({ outcome: 'succeeded', actual }, OP_TOK)),
+      );
+    }
+    const conflict999 = await post({ outcome: 'succeeded', actual: { ...actual, actual_cost_microusd: 999 } }, OP_TOK);
+    const ordReplay = await post({});
+
+    console.log(JSON.stringify({
+      metaEditDiff,
+      metaEditSame,
+      opMetaDiff,
+      afterMetaProviderRequestId: afterMetaPg?.providerRequestId ?? null,
+      holdRes,
+      receipts,
+      delayedRes,
+      conflict999,
+      ordReplay,
+    }));
+    server.close();
+    await db.close();
+  `;
+
+  // =========================================================================
+  // 12a. Probe 1: Dual-fault restart with persisted `record-88` -> ordinary
+  //      refresh cannot mutate `providerRequestId` (`different` -> 409, same
+  //      -> 403), authorized settlement omitting `providerRequestId` inherits
+  //      `record-88`, and third process reads back `record-88`!
+  // =========================================================================
+  {
+    const { schema, db } = await setupSchema('eigos_r3_meta_');
+    const ledger = await startMockAgentsLedger(t);
+    const provider = await startMockModelProvider(t);
+    ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
+    ledger.setReconcileMode({ kind: 'http_error', status: 503 });
+
+    const p1 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'send', 'meta']);
+    assert.equal(p1.code, 37, p1.stderr);
+    assert.equal(provider.count(), 1);
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    const p2 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'recover', 'meta']);
+    assert.equal(p2.code, 0, p2.stderr);
+    const r2 = JSON.parse(p2.stdout.trim()) as {
+      metaEditDiff: { status: number; json: Record<string, unknown> };
+      metaEditSame: { status: number; json: Record<string, unknown> };
+      opMetaDiff: { status: number; json: Record<string, unknown> };
+      afterMetaProviderRequestId: string | null;
+      holdRes: { status: number; json: Record<string, unknown> };
+      receipts: Array<{ status: number; json: Record<string, unknown> }>;
+      conflict999: { status: number; json: Record<string, unknown> };
+      ordReplay: { status: number; json: Record<string, unknown> };
+    };
+    assert.equal(r2.metaEditDiff.status, 409, 'Ordinary refresh with different providerRequestId must reject 409');
+    assert.equal((r2.metaEditDiff.json.details as Record<string, unknown>)?.reason, 'reconcile_facts_immutable');
+    assert.equal(r2.metaEditSame.status, 403, 'Ordinary refresh setting providerRequestId must reject 403 (freeze-only)');
+    assert.equal(r2.opMetaDiff.status, 409, 'Even authorized settlement with different providerRequestId must reject 409');
+    assert.equal(r2.afterMetaProviderRequestId, 'record-88', 'PG providerRequestId must stay record-88');
+    assert.equal(r2.holdRes.status, 200);
+    assert.equal(r2.holdRes.json.status, 'held_unknown');
+    assert.equal(r2.receipts.length, 6);
+    const entryId = r2.receipts[0]!.json.ledgerEntryId;
+    assert.ok(typeof entryId === 'string' && entryId.startsWith('le_'));
+    assert.equal(r2.receipts.filter(r => r.json.replayed === false).length, 1, 'Strictly 1 concurrent settler must report replayed=false');
+    assert.equal(r2.receipts.filter(r => r.json.replayed === true).length, 5, 'Remaining 5 concurrent settlers must report replayed=true');
+    for (const r of r2.receipts) {
+      assert.equal(r.status, 200);
+      assert.equal(r.json.ledgerEntryId, entryId);
+      assert.equal(r.json.actualSettled, 88);
+    }
+    assert.equal(r2.conflict999.status, 409);
+    assert.equal(r2.ordReplay.status, 200);
+    assert.equal(r2.ordReplay.json.status, 'settled');
+    assert.equal(r2.ordReplay.json.actualSettled, 88);
+    assert.equal(provider.count(), 1);
+    assert.equal(ledger.remainingBudget(), 100_000 - 88);
+
+    // Third process reads back immutable `record-88`!
+    const p3 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'read', 'meta']);
+    assert.equal(p3.code, 0, p3.stderr);
+    const r3 = JSON.parse(p3.stdout.trim()) as { pg: Record<string, unknown>; remote: Record<string, unknown> };
+    assert.equal(r3.pg.status, 'settled');
+    assert.equal(r3.pg.reconcilePending, false);
+    assert.equal(r3.pg.outcome, 'succeeded');
+    assert.equal(r3.pg.actualCostMicrousd, 88);
+    assert.equal(r3.pg.providerRequestId, 'record-88', 'Third process MUST read back immutable record-88');
+    assert.equal(r3.pg.ledgerEntryId, entryId);
+    assert.equal(r3.remote.status, 'settled');
+    assert.equal(r3.remote.reserved_held, 0);
+    assert.equal(r3.remote.actual_settled, 88);
+
+    // Also verify ordinary refresh cannot inject a providerRequestId when PG had null!
+    const nullGateway = new distModelEgress.ModelEgressGateway({
+      db,
+      ledger: new distModelEgress.AgentsBudgetLedgerClient({ baseUrl: ledger.baseUrl, tenantId: TENANT_UUID, reconcileMaxRetries: 0 }),
+    });
+    const nullSession = await nullGateway.begin({
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      route: 'compute_registry',
+      provider: 'mock',
+      model: 'llm',
+      idempotencyKey: `r3-null-reqid-${randomUUID()}`,
+      estimate: { input_tokens: 10, max_output_tokens: 10 },
+    });
+    await nullSession.markDispatching();
+    await assert.rejects(
+      nullGateway.reconcileReservation({
+        reservationId: nullSession.reservation!.reservation_id,
+        owner: principal.owner,
+        outcome: 'outcome_unknown',
+        providerRequestId: 'injected-id',
+      }),
+      (err: { code?: string; details?: Record<string, unknown> }) =>
+        err.code === 'FORBIDDEN' && err.details?.reason === 'reconcile_override_unauthorized',
+    );
+    const nullHandle = await nullGateway.getReconciliationHandle(nullSession.reservation!.reservation_id, {
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+    });
+    assert.equal(nullHandle?.providerRequestId, null, 'Ordinary refresh must never inject providerRequestId when null');
+  }
+
+  // =========================================================================
+  // 12b. Probe 2: Delayed `held_unknown` refresh response (450ms) racing
+  //      against authorized settlement at 100ms MUST NOT regress PG from
+  //      `settled` back to `held_unknown` / `pending=true`!
+  // =========================================================================
+  {
+    const { schema } = await setupSchema('eigos_r3_race_');
+    const ledger = await startMockAgentsLedger(t);
+    const provider = await startMockModelProvider(t);
+    ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
+    ledger.setReconcileMode({ kind: 'http_error', status: 503 });
+
+    const p1 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'send', 'race']);
+    assert.equal(p1.code, 37, p1.stderr);
+    assert.equal(provider.count(), 1);
+
+    // Delay ONLY `outcome_unknown` with `error_code === 'delay-hold'` by 450ms while settlement runs at 100ms!
+    ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 450, matchErrorCode: 'delay-hold' });
+
+    const p2 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'recover', 'race']);
+    assert.equal(p2.code, 0, p2.stderr);
+    const r2 = JSON.parse(p2.stdout.trim()) as {
+      receipts: Array<{ status: number; json: Record<string, unknown> }>;
+      delayedRes: { status: number; json: Record<string, unknown> };
+      conflict999: { status: number; json: Record<string, unknown> };
+      ordReplay: { status: number; json: Record<string, unknown> };
+    };
+    const entryId = r2.receipts[0]!.json.ledgerEntryId;
+    assert.ok(typeof entryId === 'string' && entryId.startsWith('le_'));
+    assert.equal(r2.receipts.filter(r => r.json.replayed === false).length, 1, 'Strictly 1 concurrent settler must report replayed=false');
+    assert.equal(r2.receipts.filter(r => r.json.replayed === true).length, 5, 'Remaining 5 concurrent settlers must report replayed=true');
+    assert.equal(r2.delayedRes.status, 200);
+    assert.equal(r2.delayedRes.json.status, 'settled', 'Delayed held_unknown response must return authoritative settled state');
+    assert.equal(r2.delayedRes.json.ledgerEntryId, entryId);
+    assert.equal(r2.delayedRes.json.reservedHeld, 0);
+    assert.equal(r2.delayedRes.json.actualSettled, 88);
+    assert.equal(r2.conflict999.status, 409);
+    assert.equal(r2.ordReplay.status, 200);
+    assert.equal(r2.ordReplay.json.status, 'settled');
+    assert.equal(provider.count(), 1);
+    assert.equal(ledger.remainingBudget(), 100_000 - 88);
+
+    // Third process restart readback: PG and independent ledger GET MUST match 100%!
+    const p3 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'read', 'race']);
+    assert.equal(p3.code, 0, p3.stderr);
+    const r3 = JSON.parse(p3.stdout.trim()) as { pg: Record<string, unknown>; remote: Record<string, unknown> };
+    assert.equal(r3.pg.status, 'settled', 'PG must NOT regress to held_unknown after delayed response');
+    assert.equal(r3.pg.reconcilePending, false, 'PG reconcilePending must stay false after settlement');
+    assert.equal(r3.pg.outcome, 'succeeded');
+    assert.equal(r3.pg.actualInputTokens, 17);
+    assert.equal(r3.pg.actualOutputTokens, 23);
+    assert.equal(r3.pg.actualCostMicrousd, 88);
+    assert.equal(r3.pg.ledgerEntryId, entryId);
+    assert.equal(r3.pg.providerRequestId, 'record-88');
+    assert.equal(r3.pg.errorCode, null, 'Delayed hold error_code must NOT clobber settled row');
+    assert.equal(r3.remote.status, 'settled');
+    assert.equal(r3.remote.reserved_held, 0);
+    assert.equal(r3.remote.actual_settled, 88);
+    assert.equal(r3.remote.ledger_entry_id, entryId);
+  }
 });

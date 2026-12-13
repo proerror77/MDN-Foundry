@@ -547,11 +547,11 @@ export class ModelEgressGateway {
       expiresAt?: string | null;
     },
     strict = false,
-  ): Promise<void> {
-    if (!this.db) return;
-    const run = async () => {
+  ): Promise<{ updated: boolean }> {
+    if (!this.db) return { updated: false };
+    const run = async (): Promise<{ updated: boolean }> => {
       await this.ensureOutboxStrict();
-      await this.db!.query(
+      const result = await this.db!.query(
         `INSERT INTO ${this.db!.schema}.model_egress_reconciliations
            (reservation_id, idempotency_key, owner, tenant_id, route, provider, model, status, outcome,
             reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
@@ -570,13 +570,17 @@ export class ModelEgressGateway {
            actual_cost_microusd = COALESCE(${this.db!.schema}.model_egress_reconciliations.actual_cost_microusd, EXCLUDED.actual_cost_microusd),
            ledger_entry_id = COALESCE(${this.db!.schema}.model_egress_reconciliations.ledger_entry_id, EXCLUDED.ledger_entry_id),
            provider_request_id = CASE
-             WHEN ${this.db!.schema}.model_egress_reconciliations.outcome IN ('succeeded', 'failed_unbilled', 'unsent')
+             WHEN ${this.db!.schema}.model_egress_reconciliations.provider_request_id IS NOT NULL
                THEN ${this.db!.schema}.model_egress_reconciliations.provider_request_id
-             ELSE COALESCE(EXCLUDED.provider_request_id, ${this.db!.schema}.model_egress_reconciliations.provider_request_id)
+             ELSE EXCLUDED.provider_request_id
            END,
-           error_code = EXCLUDED.error_code,
+           error_code = CASE
+             WHEN EXCLUDED.status IN ('settled', 'released') THEN EXCLUDED.error_code
+             ELSE COALESCE(${this.db!.schema}.model_egress_reconciliations.error_code, EXCLUDED.error_code)
+           END,
            expires_at = COALESCE(${this.db!.schema}.model_egress_reconciliations.expires_at, EXCLUDED.expires_at),
-           updated_at = clock_timestamp()`,
+           updated_at = clock_timestamp()
+         WHERE ${this.db!.schema}.model_egress_reconciliations.status NOT IN ('settled', 'released')`,
         [
           params.reservationId,
           params.idempotencyKey,
@@ -597,12 +601,12 @@ export class ModelEgressGateway {
           params.expiresAt ?? null,
         ],
       );
+      return { updated: (result.rowCount ?? 0) > 0 };
     };
     if (strict) {
-      await run();
-    } else {
-      await run().catch(() => {});
+      return await run();
     }
+    return await run().catch(() => ({ updated: false }));
   }
 
   /**
@@ -632,9 +636,13 @@ export class ModelEgressGateway {
               reconcile_pending = $6,
               ledger_entry_id = COALESCE(ledger_entry_id, $7),
               provider_request_id = COALESCE(provider_request_id, $8),
-              error_code = $9,
+              error_code = CASE
+                WHEN $4 IN ('settled', 'released') THEN $9
+                ELSE COALESCE(error_code, $9)
+              END,
               updated_at = clock_timestamp()
-        WHERE reservation_id = $1 AND owner = $2 AND tenant_id = $3`,
+        WHERE reservation_id = $1 AND owner = $2 AND tenant_id = $3
+          AND status NOT IN ('settled', 'released')`,
       [
         params.reservationId,
         params.owner,
@@ -1721,6 +1729,23 @@ export class ModelEgressGateway {
       errorCode = persistedOutcome === 'succeeded' ? null : existing.errorCode;
     } else {
       // Unknown-outcome handle (no persisted final provider facts in PG).
+      // Any already-persisted non-null provider_request_id is strictly immutable (even for authorized callers).
+      if (existing && existing.providerRequestId !== null && input.providerRequestId !== undefined) {
+        const reqProviderId = sanitizeNullableId(input.providerRequestId, 256);
+        if (reqProviderId !== existing.providerRequestId) {
+          throw new Conflict('Cannot override immutable persisted ModelEgress providerRequestId', {
+            code: 'CONFLICT',
+            retryable: false,
+            details: {
+              failClosed: true,
+              reason: 'reconcile_facts_immutable',
+              ledgerCode: 'RECONCILE_CONFLICT',
+              reservationId: existing.reservationId,
+            },
+          });
+        }
+      }
+
       const inferredOutcome: BudgetReconcileOutcome | undefined = input.outcome
         ?? (existing?.outcome === 'outcome_unknown'
           || existing?.status === 'dispatching'
@@ -1752,7 +1777,8 @@ export class ModelEgressGateway {
 
       effectiveOutcome = inferredOutcome;
       if (effectiveOutcome === 'outcome_unknown') {
-        // Conservative hold refresh only (zero budget release): reject non-zero actuals.
+        // Conservative hold refresh only (zero budget release): reject non-zero actuals and
+        // forbid ordinary callers from setting or altering providerRequestId.
         if (
           input.actual !== undefined
           && (
@@ -1763,10 +1789,25 @@ export class ModelEgressGateway {
         ) {
           throw new InvalidInput('Conservative outcome_unknown reconciliation cannot carry non-zero actual usage');
         }
+        if (input.authorizedOverride !== true && input.providerRequestId !== undefined) {
+          throw new PermissionDenied(
+            'Ordinary outcome_unknown refresh is freeze-only and cannot set or alter providerRequestId',
+            {
+              details: {
+                failClosed: true,
+                reason: 'reconcile_override_unauthorized',
+                reservationId: existing?.reservationId ?? input.reservationId,
+                ...(existing ? { status: existing.status } : {}),
+                requiredScope: MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE,
+              },
+            },
+          );
+        }
         inputTokens = 0;
         outputTokens = 0;
         actualCostMicrousd = 0;
-        providerRequestId = sanitizeNullableId(input.providerRequestId ?? existing?.providerRequestId, 256);
+        providerRequestId = existing?.providerRequestId
+          ?? (input.authorizedOverride === true ? sanitizeNullableId(input.providerRequestId, 256) : null);
         errorCode = sanitizeNullableId(input.errorCode ?? existing?.errorCode, 160);
       } else {
         // Balance-settling or hold-releasing outcome on unknown-outcome handle requires dedicated override authorization!
@@ -1823,8 +1864,9 @@ export class ModelEgressGateway {
 
     const ledgerEntryId = reconciliation.ledger_entry_id ?? null;
     const stillPending = reconciliation.status !== 'settled' && reconciliation.status !== 'released';
+    let authoritativeHandle: ModelEgressReconciliationHandle | null = null;
     if (existing) {
-      await this.upsertOutboxHandle({
+      const writeResult = await this.upsertOutboxHandle({
         reservationId: reconciliation.reservation_id,
         idempotencyKey: existing.idempotencyKey,
         owner: existing.owner,
@@ -1843,6 +1885,38 @@ export class ModelEgressGateway {
         errorCode,
         expiresAt: existing.expiresAt,
       });
+      if (!writeResult.updated) {
+        authoritativeHandle = await this.getReconciliationHandle(existing.reservationId, {
+          owner: existing.owner,
+          tenantId: existing.tenantId,
+        });
+      }
+    }
+
+    // If a delayed/stale non-terminal write collided with an already-terminal PG row (`settled` / `released`),
+    // return the authoritative terminal state read back from PG so callers never see regressed status.
+    if (stillPending && authoritativeHandle && (authoritativeHandle.status === 'settled' || authoritativeHandle.status === 'released')) {
+      const authoritativeOutcome = authoritativeHandle.outcome ?? reconciliation.outcome;
+      const authoritativeCost = authoritativeOutcome === 'succeeded'
+        ? (authoritativeHandle.actualCostMicrousd ?? 0)
+        : 0;
+      return {
+        reservationId: authoritativeHandle.reservationId,
+        idempotencyKey: authoritativeHandle.idempotencyKey,
+        ledgerEntryId: authoritativeHandle.ledgerEntryId,
+        outcome: authoritativeOutcome,
+        ledgerStatus: authoritativeHandle.status,
+        reconcilePending: false,
+        reconciliation: {
+          ...reconciliation,
+          ledger_entry_id: authoritativeHandle.ledgerEntryId,
+          status: authoritativeHandle.status,
+          outcome: authoritativeOutcome,
+          replayed: true,
+          reserved_held: 0,
+          actual_settled: authoritativeCost,
+        },
+      };
     }
 
     return {
