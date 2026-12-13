@@ -307,7 +307,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     next();
   });
   const licenseGate = options?.licenseGate === false ? undefined : (options?.licenseGate ?? createLicenseGateFromEnv());
-  const inboundListeners = new InboundListeners(db, metadata, capabilities.functions);
+  const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
+    ?? configuredDataConnectionOptions({
+      FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+      FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+      FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
+      FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
+    });
+  const listenerSecrets = configuredDataConnections?.secrets ?? configuredComponentSourceSecrets();
+  const inboundListeners = new InboundListeners(db, metadata, capabilities.functions, listenerSecrets);
   // External webhook delivery endpoint: authenticates via listener HMAC-SHA256 (±5m replay window) or listener Bearer token.
   app.post('/ingest/listeners/:listenerId', ...(licenseGate ? [licenseGate.middleware()] : []), express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
     const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : '');
@@ -432,17 +440,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     defaultOntology: ontologyId,
     ...options?.aiFde,
   });
-  const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
-    ?? configuredDataConnectionOptions({
-      FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
-      FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
-      FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
-      FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
-    });
   const computeSecrets =
     options?.compute?.secrets
-    ?? configuredDataConnections?.secrets
-    ?? configuredComponentSourceSecrets();
+    ?? listenerSecrets;
   const computeRegistry = new ComputeRegistry(db, {
     secrets: computeSecrets,
     allowLocalHttp: options?.compute?.allowLocalHttp ?? configuredDataConnections?.allowLocalHttp,
@@ -461,6 +461,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       name,
       {
         ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
+        listenerSecrets,
         computeRegistry,
         workflowLlmDriver: options?.workflowLlmDriver,
       },

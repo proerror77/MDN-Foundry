@@ -51,6 +51,13 @@ export interface PipelineSyncScheduleRecord {
 const LEASE_DURATION_MS = 60_000;
 const LEASE_RENEW_INTERVAL_MS = 20_000;
 
+export function scheduleDeletionDdl(schema: string) {
+  return `CREATE TABLE IF NOT EXISTS ${schema}.pipeline_sync_schedule_deletions (
+    schedule_id uuid PRIMARY KEY, owner text NOT NULL, ontology text NOT NULL,
+    pipeline_id uuid NOT NULL, deleted_by text NOT NULL, deleted_at timestamptz NOT NULL DEFAULT now()
+  )`;
+}
+
 /**
  * Dispatch/scheduling table for periodic D1 pipeline sync (like `scheduled_actions`, `tasks`, and `object_rules`,
  * discovery runs across due schedules while all data reads/writes re-authenticate the configuring actor and
@@ -59,6 +66,7 @@ const LEASE_RENEW_INTERVAL_MS = 20_000;
 export async function initializePipelineSyncSchedules(db: Database): Promise<void> {
   const s = db.schema;
   await db.query(`
+    ${scheduleDeletionDdl(s)};
     CREATE TABLE IF NOT EXISTS ${s}.pipeline_sync_schedules (
       id uuid PRIMARY KEY,
       owner text NOT NULL,
@@ -229,6 +237,38 @@ export class PipelineSyncScheduler {
     );
     if (!res.rows[0]) throw new NotFound('Pipeline sync schedule not found');
     return mapScheduleRow(res.rows[0]);
+  }
+
+  async remove(access: Access, model: PublishedOntology, pipelineId: string) {
+    const owner = access.principal.owner;
+    const ontology = model.document.id;
+    const s = this.db.schema;
+    return this.db.withOwner(access.actorOwner, () => this.db.transaction(async client => {
+      access.requireWriteScope(owner);
+      const pipeline = await this.pipelines.get(access, model, pipelineId, client);
+      const target = resource(ontology, 'datasource', pipeline.targetDatasource);
+      access.require(ontology, 'ingest_source', target);
+      // Serialize with tickOne's claim and renewal. A live claim may already be building.
+      const { rows } = await this.db.query<{ id: string; busy: boolean }>(
+        `SELECT id, lease_until > clock_timestamp() AS busy FROM ${s}.pipeline_sync_schedules
+         WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3 FOR UPDATE`,
+        [owner, ontology, pipeline.id], client,
+      );
+      const schedule = rows[0];
+      if (!schedule) throw new NotFound('Pipeline sync schedule not found');
+      await access.refresh(client);
+      access.requireWriteScope(owner);
+      access.require(ontology, 'ingest_source', target);
+      if (schedule.busy) throw new Conflict('Pipeline sync schedule is running');
+      await this.db.query(
+        `WITH removed AS (
+           DELETE FROM ${s}.pipeline_sync_schedules WHERE id=$1 RETURNING id, owner, ontology, pipeline_id
+         ) INSERT INTO ${s}.pipeline_sync_schedule_deletions(schedule_id, owner, ontology, pipeline_id, deleted_by)
+           SELECT id, owner, ontology, pipeline_id, $2 FROM removed`,
+        [schedule.id, access.actorOwner], client,
+      );
+      return { id: schedule.id, deleted: true };
+    }));
   }
 
   /**

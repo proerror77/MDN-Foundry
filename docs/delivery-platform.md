@@ -40,6 +40,7 @@ HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数�
 
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
 - `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态（对 `intervalSeconds > 3600` 的长周期排程同样应用正确指数退避）。
+- 通过现有 SDK 的 `service('delete_pipeline_sync_schedule', { pipelineId })` 删除当前作用域的排程。调用者需要 `ontology:write`、作用域写权限和目标数据源的 `ingest_source`。删除成功返回 `{ id, deleted: true }`，同一事务写入 `pipeline_sync_schedule_deletions`，保留管道定义与已有构建。有效租约期间返回 409，租约过期后允许删除。删除不会撤销已提交的构建。并发删除只有一次成功，重复删除返回 404。重新配置会创建新排程并重置水位。
 - `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，支持 `SHARED_PUBLIC_SCOPE`（经 `baseAccess.forSharedCatalog()`），实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(claimed.createdBy, ...)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。在 `apps/worker/worker.ts` 中运行于独立调度通道，避免慢速同步阻塞 `scheduled_actions`。
 
 ### 2.4 FDE 自助数据导入向导与安全上传暂存（`0.17.1`）

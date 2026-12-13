@@ -1090,6 +1090,7 @@ const PIPELINE_BUILDER_OPERATIONS = new Set([
   'run_pipeline',
   'configure_pipeline_sync_schedule',
   'set_pipeline_sync_schedule_enabled',
+  'delete_pipeline_sync_schedule',
   'replay_quarantined_rows',
 ]);
 

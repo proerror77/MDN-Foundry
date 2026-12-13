@@ -200,6 +200,8 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     'SyncOps',
     async token => {
       if (token === devToken) return principal;
+      if (token === 'reader') return { ...principal, scopes: ['ontology:read'] };
+      if (token === 'outsider') return { ...principal, owner: 'user:outsider' };
       throw new Error('Unauthorized');
     },
     undefined,
@@ -230,6 +232,7 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     'ontology_configure_pipeline_sync_schedule',
     'ontology_list_pipeline_sync_schedules',
     'ontology_set_pipeline_sync_schedule_enabled',
+    'ontology_delete_pipeline_sync_schedule',
     'ontology_list_candidate_bundles',
     'ontology_resolve_solution_for_customer',
     'ontology_install_solution_package',
@@ -319,6 +322,36 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
   // Pause schedule via SDK
   const paused = await orgSdk.setPipelineSyncScheduleEnabled<{ enabled: boolean }>({ pipelineId: pipe.id, enabled: false });
   assert.equal(paused.enabled, false);
+
+  const remove = (client: OntologyClient) =>
+    client.service<{ id: string; deleted: boolean }>('delete_pipeline_sync_schedule', { pipelineId: pipe.id });
+  for (const token of ['reader', 'outsider']) {
+    const client = new OntologyClient({ baseUrl, token, ontology: 'SyncOps' }).withOrganization('org-alpha');
+    await assert.rejects(remove(client), { status: 403 });
+  }
+  await sdk.createOrganization({ id: 'org-beta', displayName: 'Beta Org' });
+  await assert.rejects(remove(sdk.withOrganization('org-beta')), { status: 404 });
+  await orgSdk.setPipelineSyncScheduleEnabled({ pipelineId: pipe.id, enabled: true });
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_sync_schedules SET claim_token=gen_random_uuid(),
+    lease_until=now()+interval '5 minutes', next_run_at=now() WHERE id=$1`, [sched.id]);
+  await assert.rejects(remove(orgSdk), { status: 409 });
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_sync_schedules SET lease_until=now()-interval '1 second' WHERE id=$1`, [sched.id]);
+  const results = await Promise.allSettled([remove(orgSdk), remove(orgSdk)]);
+  assert.deepEqual(results.filter(r => r.status === 'fulfilled').map(r => r.value), [{ id: sched.id, deleted: true }]);
+  assert.deepEqual(results.filter(r => r.status === 'rejected').map(r => r.reason.status), [404]);
+  await assert.rejects(remove(orgSdk), { status: 404 });
+  const restarted = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema);
+  try {
+    assert.equal((await restarted.query(`SELECT id FROM ${f.db.schema}.pipeline_sync_schedules`)).rowCount, 0);
+    assert.deepEqual((await restarted.query(
+      `SELECT schedule_id, pipeline_id, owner, ontology, deleted_by FROM ${f.db.schema}.pipeline_sync_schedule_deletions`,
+    )).rows, [{ schedule_id: sched.id, pipeline_id: pipe.id, owner: 'org:org-alpha', ontology: 'SyncOps', deleted_by: adminOwner }]);
+    const freshScheduler = new PipelineSyncScheduler(restarted, dataConnectionsOpts);
+    assert.equal(await freshScheduler.tickOne(new Metadata(restarted, 'SyncOps'), new Date(Date.now() + 3600_000)), null);
+    assert.equal((await orgSdk.listPipelineBuilds({ pipelineId: pipe.id })).items.length, 2);
+  } finally {
+    await restarted.close();
+  }
 
   // 5. D4a SolutionInstaller lifecycle end-to-end via @mdn-foundry/sdk over HTTP!
   const v1Doc = baseDoc('SolutionTemplate', '1');
@@ -625,6 +658,8 @@ test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NO
       ).rows[0]!;
       assert.equal(rowAfterFence.claim_token, newToken, 'Fenced worker must not clear the newer worker claim_token');
       assert.equal(rowAfterFence.last_build_id, tick2.build?.id, 'Fenced worker must not overwrite last_build_id');
+      await f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules SET lease_until=NULL, claim_token=NULL WHERE id=$1`, [sched.id]);
+      assert.deepEqual(await rlsSched.remove(rlsAccess, model, sched.pipelineId), { id: sched.id, deleted: true });
     } finally {
       await rlsDb.close();
     }
@@ -833,4 +868,71 @@ test('Foundry 0.11.1 hardening: DNS-rebinding connect-time SSRF pinning, redirec
   assert.equal(schedulesAfter.length, 1);
   assert.ok(schedulesAfter[0]!.lastBuildId, 'Scheduled sync must record lastBuildId after worker.runOne()');
   assert.equal(schedulesAfter[0]!.lastError, null);
+});
+
+test('Gateway resolves external listener credentials on creation and delivery without disclosing them', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const owner = 'listener-owner';
+  await setGrants(f.db, owner, [
+    ...businessGrants(f.model),
+    { resource: 'PlatformFixture/datasource/TestInventory', permission: 'ingest_source' },
+    { resource: 'PlatformFixture/listener/TestInventory', permission: 'ingest_listener' },
+  ]);
+  const token = 'listener-test-admin-'.repeat(3);
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: token,
+  });
+  const credential = randomUUID();
+  let available = true;
+  const secrets = {
+    async get(name: string) {
+      if (!available || name !== 'listener_key') throw new Error('resolver failed ' + credential);
+      return credential;
+    },
+  };
+  const runtime = { ...f.capabilities, projectTaskResult: (value: unknown) => value };
+  const { app } = createHostApp(config, f.db, runtime, 'PlatformFixture',
+    async () => ({ owner, scopes: ['ontology:read', 'ontology:write', 'data:write', 'data:read'] }),
+    undefined, { dataConnections: { allowedInputRoots: [], snapshotStorageRoot: tmpdir(), secrets } });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const client = new OntologyClient({ baseUrl, token, ontology: 'PlatformFixture' });
+  const create = (secretRef: string) => client.service<{ id: string; endpoint: string }>('create_inbound_listener', {
+    datasource: 'TestInventory', stream: 'inventory', authKind: 'bearer_token', secretRef,
+    rateLimit: { perMinute: 60, burst: 3 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  await assert.rejects(create('missing'), (error: Error & { status?: number }) =>
+    error.status === 409 && !JSON.stringify(error).includes(credential) && !error.message.includes(credential));
+  const listener = await create('listener_key');
+  assert.equal(Object.hasOwn(listener, 'secret'), false);
+  assert.ok(!JSON.stringify([listener, await client.service('list_inbound_listeners', {})]).includes(credential));
+  const deliver = async (bearer: string | undefined, status: number) => {
+    const response = await fetch(baseUrl + listener.endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', 'x-foundry-delivery-id': randomUUID(),
+        ...(bearer ? { authorization: 'Bearer ' + bearer } : {}),
+      },
+      body: JSON.stringify({ observedAt: new Date().toISOString(), rows: [{ id: 'one', name: 'One' }] }),
+    });
+    const text = await response.text();
+    assert.ok(!text.includes(credential) && !text.includes('wrong-token'));
+    assert.equal(response.status, status, text);
+  };
+  await deliver(undefined, 401);
+  await deliver('wrong-token', 401);
+  available = false;
+  await deliver(credential, 401);
+  available = true;
+  await deliver(credential, 202);
+  const deliveries = await f.db.query(`SELECT * FROM ${f.db.schema}.inbound_deliveries WHERE listener_id=$1`, [listener.id]);
+  assert.equal(deliveries.rowCount, 1);
+  assert.equal(deliveries.rows[0]?.state, 'enqueued');
+  const stored = await f.db.query(`SELECT * FROM ${f.db.schema}.inbound_listeners WHERE id=$1`, [listener.id]);
+  assert.ok(!JSON.stringify([stored.rows, deliveries.rows]).includes(credential));
 });

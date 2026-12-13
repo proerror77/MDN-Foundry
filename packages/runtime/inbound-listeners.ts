@@ -297,7 +297,9 @@ export class InboundListeners {
     if (input.secretRef) {
       if (!this.secrets) throw new Conflict('External secretRef requires a configured listener secret resolver');
       // Verify the secretRef resolves at configuration time without storing plaintext in PostgreSQL.
-      await this.secrets.get(input.secretRef);
+      if (!await this.secrets.get(input.secretRef).catch(() => undefined)) {
+        throw new Conflict('Listener credential is unavailable');
+      }
     } else {
       issuedSecret = randomBytes(32).toString('hex');
       secretHash = sha256Hex(issuedSecret);
@@ -415,6 +417,7 @@ export class InboundListeners {
       const resolved = await this.secrets.get(listener.secret_ref).catch(() => {
         throw new Unauthorized('Listener credential is unavailable');
       });
+      if (!resolved) throw new Unauthorized('Listener credential is unavailable');
       return { secret: resolved, hash: sha256Hex(resolved) };
     }
     if (listener.auth_kind === 'hmac_sha256') {
