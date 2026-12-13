@@ -253,10 +253,13 @@ const recoveryBindings = await withPreparedSolutionRecovery(candidateBindings, {
   `contract` 必须是 `prepared-solution-recovery-v1`，并返回 `ontology`、`owner`、`customerId`、
   `solutionId`、`actor`、当前活跃 `release`、候选宿主 `runtimeId` 和 `engineCoreDigest`。
   双宿主各自核对预期身份。恢复 lane 必须拒绝缺能力标记的宿主。
+  两个维护宿主的恢复激活事务都须使用 `READ COMMITTED`。能力探针在只读事务中核对隔离级别，
+  不符时返回 409，并报告当前级别。应检查 `default_transaction_isolation` 和连接选项。
 - `POST activate_prepared_solution_recovery` 接收批准的
   `{ installationId, release, bundleDigest, evaluationEvidenceIds }`。不要回退普通激活入口。
   启动前仍按原路径取得各套件的原生证据。校验使用和原生 prepare 共用的发布互斥锁及原生激活事务。
-  见到同 owner、Ontology、customer、Solution 下多条或不匹配的 `upgrade_prepared` 时，
+  激活在取得发布锁后核对实际事务的隔离级别。隔离级别不符，或同 owner、Ontology、customer、
+  Solution 下存在多条或不匹配的 `upgrade_prepared` 时，
   在任何发布写入前返回 409，顶层 `reason` 为 `SOLUTION_PREPARED_RECOVERY_CONFLICT`。
   同一作用域内仍为 prepared 的条目都会计入，原生门禁继续验证选中条目。
 - 成功返回原生 `{ installation, ontologyRelease }`。激活保留原安装 ID，仍校验原生绑定、审批评估

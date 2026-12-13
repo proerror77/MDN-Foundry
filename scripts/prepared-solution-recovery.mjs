@@ -58,6 +58,15 @@ export async function withPreparedSolutionRecovery(bindings, {
         }
       }
 
+      async function requireReadCommitted(tx) {
+        const { rows: [settings] } = await db.query('SHOW transaction_isolation', [], tx);
+        const observed = settings?.transaction_isolation ?? 'unknown';
+        if (observed !== 'read committed') {
+          throw conflict(`Prepared recovery requires PostgreSQL READ COMMITTED on the maintenance connection (observed: ${observed}). `
+            + 'Check default_transaction_isolation and connection options.');
+        }
+      }
+
       async function requireCatalog(tx) {
         await metadata.requireSolutionEvaluationCatalog(tx);
         const { rows: [catalog] } = await db.query(
@@ -74,6 +83,7 @@ export async function withPreparedSolutionRecovery(bindings, {
             await db.query('SET TRANSACTION READ ONLY', [], tx);
             await access.refresh(tx);
             requireOperator(access);
+            await requireReadCommitted(tx);
             await requireCatalog(tx);
             const live = await metadata.active(expected.ontology, tx);
             return { contract, ...expected, actor: access.actorOwner, release: live.release,
@@ -91,7 +101,8 @@ export async function withPreparedSolutionRecovery(bindings, {
                 return typeof value === 'function' ? value.bind(target) : value;
               }
               return (tenantDb, actor, run, ...options) => target.publicationTransaction(tenantDb, actor, async (tx, asCatalog) => {
-                // The native writer lock has already been acquired on this connection.
+                // The writer lock is held. The uniqueness read needs a fresh statement snapshot.
+                await requireReadCommitted(tx);
                 await access.refresh(tx);
                 requireOperator(access);
                 const pending = await getSolutionInstallation(db, access, input.installationId, tx);

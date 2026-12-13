@@ -116,8 +116,8 @@ test('unchanged Engine reuses a signed prepared receipt and rejects competing na
   const beforeRules = await rules();
   const config = readConfig({ DATABASE_URL: url.href, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: randomUUID() });
   const verifyToken = async (token: string) => token === 'other-tenant' ? alternate : owner;
-  async function listen(runtime: typeof bindings) {
-    const { app } = createHostApp(config, db, runtime, ontology, verifyToken, undefined, { dataConnections });
+  async function listen(runtime: typeof bindings, database = db) {
+    const { app } = createHostApp(config, database, runtime, ontology, verifyToken, undefined, { dataConnections });
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     t.after(() => new Promise<void>(done => server.close(() => done())));
@@ -148,18 +148,37 @@ test('unchanged Engine reuses a signed prepared receipt and rejects competing na
 
   const options = { engineRoot, engineCoreDigest, scope, dataConnections };
   await assert.rejects(withPreparedSolutionRecovery(bindings, { ...options, engineCoreDigest: 'f'.repeat(64) }), /core identity/);
-  const maintenance = await listen(await withPreparedSolutionRecovery(bindings, options));
+  const recoveryBindings = await withPreparedSolutionRecovery(bindings, options);
+  const maintenance = await listen(recoveryBindings);
   const recovery = maintenance();
   const capability = await recovery.service('prepared_solution_recovery_capability', {});
   assert.deepEqual(capability, { contract: 'prepared-solution-recovery-v1', ...scope, actor: owner.owner, runtimeId,
     release: original.model.release, engineCoreDigest });
-  const reason = (error: unknown) => error instanceof OntologyHttpError && error.status === 409
+  const reason = (error: unknown): error is OntologyHttpError => error instanceof OntologyHttpError && error.status === 409
     && (error.detail as { reason?: string })?.reason === 'SOLUTION_PREPARED_RECOVERY_CONFLICT';
   type Activation = { installation: { id: string; state: string }; ontologyRelease: string };
   const activate = (input = request) => recovery.service<Activation>('activate_prepared_solution_recovery', input);
   await assert.rejects(activate({ ...request, bundleDigest: 'a'.repeat(64) }), reason);
   await assert.rejects(maintenance(alternate.owner).service('activate_prepared_solution_recovery', request), { status: 403 });
   await assert.rejects(sdk.service('prepared_solution_recovery_capability', {}), { status: 404 });
+
+  const publicationState = async () => reader.transaction(tx => Promise.all(
+    ['ontology', 'releases', 'solution_installations', 'candidate_bundles', 'bundle_activation_receipts', 'object_rules']
+      .map(async table => (await reader.query(`SELECT to_jsonb(row) AS body FROM ${reader.schema}.${table} AS row ORDER BY body`, [], tx)).rows),
+  ));
+  const beforePublication = await publicationState();
+  for (const isolation of ['read uncommitted', 'repeatable read', 'serializable']) {
+    const configured = new URL(url);
+    configured.searchParams.set('options', `-c default_transaction_isolation=${isolation.replace(' ', '\\ ')}`);
+    const blockedDb = new Database(configured.href, schema, runtimeId);
+    t.after(() => blockedDb.close());
+    const blocked = (await listen(recoveryBindings, blockedDb))();
+    const isolationConflict = (error: unknown) => reason(error)
+      && error.message.includes(`READ COMMITTED on the maintenance connection (observed: ${isolation})`);
+    await assert.rejects(blocked.service('prepared_solution_recovery_capability', {}), isolationConflict);
+    await assert.rejects(blocked.service('activate_prepared_solution_recovery', request), isolationConflict);
+    assert.deepEqual(await publicationState(), beforePublication);
+  }
 
   const competingMeta = new Metadata(db, ontology);
   const transaction = competingMeta.publicationTransaction.bind(competingMeta);
