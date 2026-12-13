@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest } from '../core/identity.js';
 import { foundryEnv, foundryHeader } from '../core/env-compat.js';
@@ -446,10 +447,14 @@ export class InboundListeners {
     return { hash: listener.secret_hash };
   }
 
-  private async verifyAuth(listener: ListenerRow, headers: Record<string, string | string[] | undefined>, rawBody: Buffer) {
+  private assertActive(listener: ListenerRow) {
     if (!listener.enabled || listener.revoked_at) throw new Unauthorized('Inbound listener has been revoked');
     const expiresMs = listener.expires_at instanceof Date ? listener.expires_at.getTime() : Date.parse(String(listener.expires_at));
     if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) throw new Unauthorized('Inbound listener has expired');
+  }
+
+  private async verifyAuth(listener: ListenerRow, headers: Record<string, string | string[] | undefined>, rawBody: Buffer) {
+    this.assertActive(listener);
     const creds = await this.resolveSecret(listener);
     if (listener.auth_kind === 'hmac_sha256') {
       const rawTs = foundryHeader(headers, 'timestamp');
@@ -594,6 +599,17 @@ export class InboundListeners {
           await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
             this.db.lockKey('inbound-delivery', listener.id, deliveryId),
           ], client);
+          // The revoke UPDATE conflicts with this lock until enqueue commits.
+          // Never hold it during external secret resolution or normalization.
+          const current = (await this.db.query<ListenerRow>(
+            `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 FOR UPDATE`,
+            [listener.id], client,
+          )).rows[0];
+          if (!current) throw new Unauthorized('Inbound listener is unavailable');
+          this.assertActive(current);
+          if (!isDeepStrictEqual(current, listener)) throw new Unauthorized('Inbound listener configuration changed');
+          // Refresh all recorded requirements, including the exact secret binding.
+          await access.refresh(client);
           // Re-check inside transaction for concurrent duplicate delivery safety.
           const raced = (await this.db.query<DeliveryRow>(
             `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3 FOR UPDATE`,
@@ -614,6 +630,7 @@ export class InboundListeners {
               },
             };
           }
+          this.assertActive(current);
           const receipt = await this.indexing.submitNext(
             access,
             model,
@@ -633,6 +650,7 @@ export class InboundListeners {
             [listener.id, listener.owner, deliveryId, payloadDigest, receipt.id, receipt.offset],
             client,
           );
+          this.assertActive(current);
           return {
             status: 202 as const,
             body: {

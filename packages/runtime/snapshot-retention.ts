@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, rename, stat, unlink } from 'node:fs/promises';
+import { lstat, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Database, Sql } from './database.js';
+import { lockPayload, pendingPayload, reconcilePayload } from './snapshot-payload.js';
 import { DeliveryArtifactRetention } from './log-retention.js';
 
 export interface SnapshotPayloadRetentionOptions {
@@ -168,8 +169,7 @@ export class SnapshotPayloadRetention {
     };
     try {
       const outcome = await this.db.transaction(async client => {
-        await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-          [this.db.lockKey('snapshot-payload-retention', storageUri)], client);
+        await lockPayload(this.db, client, storageUri);
         const [still] = await this.expirable(owner, cutoff, storageUri, client);
         if (!still) return null;
         let bytes: number | null = null;
@@ -212,7 +212,12 @@ export class SnapshotPayloadRetention {
     let removed = 0;
     for (const ownerDir of ownerDirs) {
       const dir = join(this.root, ownerDir);
+      if (!(await lstat(dir).catch(() => null))?.isDirectory()) continue;
       for (const name of await readdir(dir).catch(() => [] as string[])) {
+        if (pendingPayload.test(name)) {
+          if (await reconcilePayload(this.db, join(dir, name), dryRun, owner ?? undefined)) removed += 1;
+          continue;
+        }
         if (!TEMPORARY_FILE.test(name)) continue;
         const path = join(dir, name);
         const info = await stat(path).catch(() => null);

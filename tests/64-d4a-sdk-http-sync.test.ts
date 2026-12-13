@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -663,6 +663,26 @@ test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NO
       const expire = async () => f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules
         SET lease_until=clock_timestamp()-interval '1 second' WHERE pipeline_id=$1`, [pipe.id]);
 
+      // Losing the lease in the INSERT must leave neither a row nor raw bytes.
+      const files = () => readdirSync(snapshotDir, { recursive: true }).sort();
+      const originals = files();
+      await due();
+      await f.db.query(`CREATE FUNCTION ${f.schema}.expire_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          UPDATE ${f.schema}.pipeline_sync_schedules SET lease_until=clock_timestamp();
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER expire_snapshot AFTER INSERT ON ${f.schema}.input_snapshots
+        FOR EACH ROW EXECUTE FUNCTION ${f.schema}.expire_snapshot()`);
+      const special = new PipelineSyncScheduler(rlsDb, {
+        ...localOpts,
+        httpFetch: async () => Response.json([{ id: 'orphan', code: 'ORPHAN', updatedAt: '2026-11-30T07:00:00Z' }]),
+      });
+      assert.equal((await special.tickOne(rlsMeta, new Date(Date.now() + 1000)))?.fenced, true);
+      assert.deepEqual(await counts(), before);
+      assert.deepEqual(files(), originals);
+      await f.db.query(`DROP TRIGGER expire_snapshot ON ${f.schema}.input_snapshots`);
+
       // Stop at the actual source boundary, without holding the schedule lock during I/O.
       for (const race of ['takeover', 'expired', 'deleted', 'recreated']) {
         await due();
@@ -978,12 +998,14 @@ test('Gateway resolves external listener credentials on creation and delivery wi
   });
   const credential = randomUUID();
   let failure: 'sync' | 'async' | 'empty' | undefined;
+  let duringLookup: (() => Promise<void>) | undefined;
   const lookups: string[] = [];
   const logs: string[] = [];
   t.mock.method(process.stderr, 'write', (chunk: unknown) => { logs.push(String(chunk)); return true; });
   const secrets = {
     get(name: string): Promise<string> {
       lookups.push(name);
+      if (duringLookup) return duringLookup().then(() => credential);
       if (failure === 'sync') throw new Error('sync failure ' + credential);
       if (failure === 'async' || name === 'missing') return Promise.reject(new Error('async failure ' + credential));
       return Promise.resolve(failure === 'empty' ? '' : credential);
@@ -1002,7 +1024,7 @@ test('Gateway resolves external listener credentials on creation and delivery wi
   const create = (secretRef: string, sdk = client, authKind = 'bearer_token') =>
     sdk.service<{ id: string; endpoint: string }>('create_inbound_listener', {
       datasource: 'TestInventory', stream: 'inventory', authKind, secretRef,
-      rateLimit: { perMinute: 60, burst: 3 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      rateLimit: { perMinute: 60, burst: 10 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     });
   await assert.rejects(create('listener_key', other), { status: 403 });
   await assert.rejects(create('missing', other), { status: 403 });
@@ -1040,6 +1062,26 @@ test('Gateway resolves external listener credentials on creation and delivery wi
   assert.equal(lookups.length, priorLookups);
   await setGrants(f.db, owner, grants);
   await deliver(credential, 202);
+  // Change the binding after the initial read, before the resolver returns.
+  duringLookup = async () => {
+    await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET stream='changed' WHERE id=$1`, [listener.id]);
+  };
+  await deliver(credential, 401);
+  await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET stream='inventory' WHERE id=$1`, [listener.id]);
+  duringLookup = async () => {
+    await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET expires_at=clock_timestamp() WHERE id=$1`, [listener.id]);
+  };
+  await deliver(credential, 401);
+  await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET expires_at=now()+interval '1 hour' WHERE id=$1`, [listener.id]);
+  let acknowledged = false;
+  duringLookup = async () => {
+    const revoked = await client.service<{ enabled: boolean }>('revoke_inbound_listener', { id: listener.id });
+    acknowledged = !revoked.enabled;
+  };
+  await deliver(credential, 401);
+  assert.equal(acknowledged, true);
+  duringLookup = undefined;
+  await deliver(credential, 401);
   const deliveries = await f.db.query(`SELECT * FROM ${f.db.schema}.inbound_deliveries WHERE listener_id=$1`, [listener.id]);
   assert.equal(deliveries.rowCount, 1);
   assert.equal(deliveries.rows[0]?.state, 'enqueued');
