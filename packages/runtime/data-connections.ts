@@ -1947,7 +1947,10 @@ export class InputSnapshots {
     }
   }
 
-  async capture(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<InputSnapshotRecord> {
+  async capture(
+    access: Access, model: PublishedOntology, raw: unknown, client?: Sql,
+    lockSchedule?: (tx: Sql) => Promise<void>,
+  ): Promise<InputSnapshotRecord> {
     const input = captureInputSnapshotSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
@@ -1965,7 +1968,7 @@ export class InputSnapshots {
     let snapshotDigest: string;
     let schema: ProbedSchema;
     let rowCount: number;
-    let storageUri: string;
+    let persist: () => Promise<string>;
     let captureOptions: SnapshotCaptureOptions;
     let watermarkFrom: string | null = input.watermarkFrom ?? null;
     let watermarkTo: string | null = input.watermarkTo ?? null;
@@ -2020,7 +2023,7 @@ export class InputSnapshots {
         hasHeader: config.hasHeader,
         encoding: config.encoding,
       };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytesToStore);
+      persist = () => this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytesToStore);
     } else if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
@@ -2059,7 +2062,7 @@ export class InputSnapshots {
       }
       if (rowCount > input.maxRows) throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
       snapshotDigest = createHash('sha256').update(payload).digest('hex');
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extension, payload);
+      persist = () => this.persistArtifact(scopeOwner, snapshotDigest, extension, payload);
     } else if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
       const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
@@ -2100,7 +2103,7 @@ export class InputSnapshots {
       schema = fetched.schema;
       rowCount = finalRows.length;
       captureOptions = { storageFormat: 'ndjson', verifiedHttpRows: fetched.verifiedHttpRows };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', bytes);
+      persist = () => this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', bytes);
     } else {
       const config = postgresReadOnlyConfigSchema.parse(connection.config);
       const baseSql = buildPostgresSourceSql(config);
@@ -2176,13 +2179,15 @@ export class InputSnapshots {
       watermarkFrom = captured.watermarkFrom;
       watermarkTo = captured.watermarkTo;
       captureOptions = { storageFormat: 'ndjson' };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', captured.bytes);
+      persist = () => this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', captured.bytes);
     }
 
     const completeInput = connection.syncMode === 'snapshot' && input.watermarkFrom === undefined && input.watermarkTo === undefined
       && (connection.kind !== 'http_json' || (captureOptions.storageFormat === 'ndjson' && captureOptions.verifiedHttpRows === rowCount));
     const id = randomUUID();
-    return this.db.withOwner(access.actorOwner, async () => {
+    // Never hold a schedule lock across the upstream fetch.
+    const save = async (client?: Sql) => {
+      const storageUri = await persist();
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.input_snapshots
           (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by, complete_input)
@@ -2223,6 +2228,16 @@ export class InputSnapshots {
       if (existingRecord.completeInput && !completeInput)
         throw new Conflict('Capture completeness differs from the existing observation; capture at a new observedAt');
       return existingRecord;
+    };
+    return this.db.withOwner(access.actorOwner, async () => {
+      if (!lockSchedule) return save(client);
+      const guarded = async (tx: Sql) => {
+        await lockSchedule(tx);
+        const snapshot = await save(tx);
+        await lockSchedule(tx);
+        return snapshot;
+      };
+      return client ? guarded(client) : this.db.transaction(guarded);
     });
   }
 

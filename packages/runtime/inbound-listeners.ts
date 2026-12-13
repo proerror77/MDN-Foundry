@@ -222,6 +222,12 @@ function authorizeListener(access: Access, model: PublishedOntology, datasource:
   return source;
 }
 
+function requireListenerSecret(access: Access, ontology: string, datasource: string, authKind: ListenerRow['auth_kind'], ref: string) {
+  // General ingestion rights never imply access to the shared component credential bundle.
+  const binding = digest([access.principal.owner, datasource, authKind, ref]);
+  access.require(ontology, 'ingest_listener', `${ontology}/listener-secret/${binding}`);
+}
+
 function validateNormalizer(access: Access, model: PublishedOntology, name: string) {
   access.function(model, name);
   const fn = model.functions.get(name);
@@ -295,11 +301,8 @@ export class InboundListeners {
     let secretHash: string | null = null;
     let secretMaterial: string | null = null;
     if (input.secretRef) {
-      if (!this.secrets) throw new Conflict('External secretRef requires a configured listener secret resolver');
-      // Verify the secretRef resolves at configuration time without storing plaintext in PostgreSQL.
-      if (!await this.secrets.get(input.secretRef).catch(() => undefined)) {
-        throw new Conflict('Listener credential is unavailable');
-      }
+      await this.externalCredential(access, model.document.id, input.datasource, input.authKind, input.secretRef, 'create');
+      await access.refresh();
     } else {
       issuedSecret = randomBytes(32).toString('hex');
       secretHash = sha256Hex(issuedSecret);
@@ -411,13 +414,28 @@ export class InboundListeners {
     });
   }
 
+  private async externalCredential(
+    access: Access, ontology: string, datasource: string, authKind: ListenerRow['auth_kind'],
+    ref: string, operation: 'create' | 'deliver',
+  ): Promise<string> {
+    requireListenerSecret(access, ontology, datasource, authKind, ref);
+    try {
+      const value = await this.secrets?.get(ref);
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch {
+      // Resolver errors (including synchronous throws) can contain key material.
+    }
+    if (operation === 'create') throw new Conflict('Listener credential is unavailable');
+    throw new Unauthorized('Listener credential is unavailable');
+  }
+
   private async resolveSecret(listener: ListenerRow): Promise<{ secret?: string; hash?: string }> {
     if (listener.secret_ref) {
-      if (!this.secrets) throw new Unauthorized('Listener secret resolver is unavailable');
-      const resolved = await this.secrets.get(listener.secret_ref).catch(() => {
-        throw new Unauthorized('Listener credential is unavailable');
-      });
-      if (!resolved) throw new Unauthorized('Listener credential is unavailable');
+      const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
+      authorizeListener(access, await this.metadata.active(listener.ontology), listener.datasource);
+      const resolved = await this.externalCredential(
+        access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref, 'deliver',
+      );
       return { secret: resolved, hash: sha256Hex(resolved) };
     }
     if (listener.auth_kind === 'hmac_sha256') {
@@ -488,6 +506,8 @@ export class InboundListeners {
       const model = await this.metadata.active(listener.ontology);
       const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
       authorizeListener(access, model, listener.datasource);
+      // Retain the binding on the Access refreshed by Indexing before enqueueing.
+      if (listener.secret_ref) requireListenerSecret(access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref);
       if (listener.normalizer_function) validateNormalizer(access, model, listener.normalizer_function);
 
       // Fast-path idempotency check before invoking normalizer.

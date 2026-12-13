@@ -311,6 +311,11 @@ export interface ExpectationResult {
   detail?: string;
 }
 
+interface ScheduledBuild {
+  lock(client: Sql): Promise<void>;
+  finish(client: Sql, build: PipelineBuildRecord): Promise<void>;
+}
+
 export interface PipelineBuildRecord {
   id: string;
   owner: string;
@@ -2019,6 +2024,7 @@ export class Pipelines {
       observedAt: string;
       stream: string;
       resolutionNote?: string;
+      schedule?: ScheduledBuild;
     },
   ): Promise<PipelineBuildRecord> {
     const scopeOwner = access.principal.owner;
@@ -2049,6 +2055,7 @@ export class Pipelines {
 
     return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
+        await params.schedule?.lock(client);
         // Lock source quarantined rows first so concurrent replays cannot double-emit the same row
         const replayIds = effectiveOutcomes
           .map(o => o.sourceQuarantinedRowId)
@@ -2215,12 +2222,15 @@ export class Pipelines {
         }
 
         // All original index transactions are still pending inside the enqueue transaction.
-        return mapBuildRow({ ...buildRow, known: indexTxIds.length, applied: 0, canceled: 0 });
+        const build = mapBuildRow({ ...buildRow, known: indexTxIds.length, applied: 0, canceled: 0 });
+        // Commit the checkpoint and the build together. An expired lease rolls both back.
+        await params.schedule?.finish(client, build);
+        return build;
       }),
     );
   }
 
-  async run(access: Access, model: PublishedOntology, raw: unknown): Promise<PipelineBuildRecord> {
+  async run(access: Access, model: PublishedOntology, raw: unknown, schedule?: ScheduledBuild): Promise<PipelineBuildRecord> {
     const input = runPipelineSchema.parse(raw);
     if (model.scenario) throw new Conflict('Pipeline builds require a live publication');
     const scopeOwner = access.principal.owner;
@@ -2251,6 +2261,7 @@ export class Pipelines {
     const stream = input.stream ?? `pipeline:${pipeline.name}`;
     return this.persistBuildAndEmit(access, model, pipeline, {
       mode: input.mode,
+      schedule,
       parentBuildId: null,
       inputSnapshotIds: [...snapshotsByAlias.values()].map(s => s.id),
       snapshotsByAlias,

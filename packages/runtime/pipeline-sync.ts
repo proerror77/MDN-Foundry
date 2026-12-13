@@ -48,6 +48,11 @@ export interface PipelineSyncScheduleRecord {
   updatedAt: string;
 }
 
+const fencedMessage = 'Schedule lease expired or was superseded before completion';
+class ScheduleFenced extends Error {
+  constructor() { super(fencedMessage); }
+}
+
 const LEASE_DURATION_MS = 60_000;
 const LEASE_RENEW_INTERVAL_MS = 20_000;
 
@@ -286,14 +291,13 @@ export class PipelineSyncScheduler {
     const leaseDurationMs = Math.max(1000, options.leaseDurationMs ?? LEASE_DURATION_MS);
     const renewIntervalMs = Math.max(250, options.renewIntervalMs ?? LEASE_RENEW_INTERVAL_MS);
     const claimToken = randomUUID();
-    const leaseUntil = new Date(now.getTime() + leaseDurationMs);
 
     const claimed = await this.db.transaction(async client => {
       const { rows } = await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${s}.pipeline_sync_schedules
          WHERE enabled = true
            AND next_run_at <= $1
-           AND (lease_until IS NULL OR lease_until <= $1)
+           AND (lease_until IS NULL OR lease_until <= clock_timestamp())
          ORDER BY next_run_at ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1`,
@@ -304,29 +308,42 @@ export class PipelineSyncScheduler {
       const schedule = mapScheduleRow(rows[0]);
       await this.db.query(
         `UPDATE ${s}.pipeline_sync_schedules
-         SET claim_token=$2, lease_until=$3, updated_at=now()
+         SET claim_token=$2, lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now()
          WHERE id=$1`,
-        [schedule.id, claimToken, leaseUntil],
+        [schedule.id, claimToken, leaseDurationMs],
         client,
       );
       return schedule;
     });
     if (!claimed) return null;
 
+    const lock = async (client: Sql) => {
+      const result = await this.db.query(
+        `WITH locked AS MATERIALIZED (
+           SELECT id, lease_until FROM ${s}.pipeline_sync_schedules
+           WHERE id=$1 AND claim_token=$2 AND owner=$3 AND ontology=$4 AND pipeline_id=$5 FOR UPDATE
+         ) SELECT id FROM locked WHERE lease_until > clock_timestamp()`,
+        [claimed.id, claimToken, claimed.owner, claimed.ontology, claimed.pipelineId], client,
+      );
+      if (!result.rowCount) throw new ScheduleFenced();
+    };
+
     let leaseLost = false;
     let renewing: Promise<void> | undefined;
     const renewTimer = setInterval(() => {
       if (renewing || leaseLost) return;
-      const extended = new Date(Date.now() + leaseDurationMs);
-      renewing = this.db
-        .query(
-          `UPDATE ${s}.pipeline_sync_schedules SET lease_until=$3, updated_at=now() WHERE id=$1 AND claim_token=$2`,
-          [claimed.id, claimToken, extended],
-        )
-        .then(res => {
-          if (res.rowCount !== 1) leaseLost = true;
-        })
-        .catch(() => {})
+      renewing = this.db.transaction(async client => {
+        // Recheck the clock *after* any wait for an in-flight write. Never revive a lost lease.
+        await lock(client);
+        const res = await this.db.query(
+          `UPDATE ${s}.pipeline_sync_schedules
+           SET lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now()
+           WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+          [claimed.id, claimToken, leaseDurationMs], client,
+        );
+        if (!res.rowCount) leaseLost = true;
+      })
+        .catch(error => { if (error instanceof ScheduleFenced) leaseLost = true; })
         .finally(() => {
           renewing = undefined;
         });
@@ -363,7 +380,7 @@ export class PipelineSyncScheduler {
             connectionName: conn.name,
             observedAt,
             ...(watermarkFrom ? { watermarkFrom } : {}),
-          });
+          }, undefined, lock);
           inputSnapshots[inputDef.alias] = snap.id;
           if (snap.watermarkTo) {
             nextCheckpoints[conn.name] = snap.watermarkTo;
@@ -382,7 +399,7 @@ export class PipelineSyncScheduler {
                  claim_token=NULL,
                  lease_until=NULL,
                  updated_at=now()
-             WHERE id=$1 AND claim_token=$2`,
+             WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
             [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000)],
           );
           const fenced = skippedRes.rowCount !== 1;
@@ -393,7 +410,7 @@ export class PipelineSyncScheduler {
             ontology: claimed.ontology,
             ok: !fenced,
             skipped: true,
-            ...(fenced ? { fenced, error: 'Schedule lease was superseded before completion' } : {}),
+            ...(fenced ? { fenced, error: fencedMessage } : {}),
           };
         }
 
@@ -402,46 +419,39 @@ export class PipelineSyncScheduler {
           inputSnapshots,
           mode: claimed.mode,
           observedAt,
+        }, {
+          lock,
+          finish: async (client, build) => {
+            const succeeded = build.state === 'succeeded';
+            const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
+            const nextRunAt = new Date(now.getTime() + claimed.intervalSeconds * 1000);
+            const updateRes = await this.db.query(
+              `UPDATE ${s}.pipeline_sync_schedules
+               SET last_run_at=$3,
+                   last_build_id=$4,
+                   last_error=$5,
+                   consecutive_failures=$6,
+                   checkpoints=$7,
+                   next_run_at=$8,
+                   claim_token=NULL,
+                   lease_until=NULL,
+                   updated_at=now()
+               WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+              [
+                claimed.id,
+                claimToken,
+                now,
+                build.id,
+                succeeded ? null : `Pipeline build ended in state "${build.state}"`,
+                succeeded ? 0 : claimed.consecutiveFailures + 1,
+                JSON.stringify(updatedCheckpoints),
+                nextRunAt,
+              ], client,
+            );
+            if (updateRes.rowCount !== 1) throw new ScheduleFenced();
+          },
         });
-
         const succeeded = build.state === 'succeeded';
-        const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
-        const nextRunAt = new Date(now.getTime() + claimed.intervalSeconds * 1000);
-        const updateRes = await this.db.query(
-          `UPDATE ${s}.pipeline_sync_schedules
-           SET last_run_at=$3,
-               last_build_id=$4,
-               last_error=$5,
-               consecutive_failures=$6,
-               checkpoints=$7,
-               next_run_at=$8,
-               claim_token=NULL,
-               lease_until=NULL,
-               updated_at=now()
-           WHERE id=$1 AND claim_token=$2`,
-          [
-            claimed.id,
-            claimToken,
-            now,
-            build.id,
-            succeeded ? null : `Pipeline build ended in state "${build.state}"`,
-            succeeded ? 0 : claimed.consecutiveFailures + 1,
-            JSON.stringify(updatedCheckpoints),
-            nextRunAt,
-          ],
-        );
-        if (updateRes.rowCount !== 1) {
-          return {
-            scheduleId: claimed.id,
-            pipelineId: claimed.pipelineId,
-            owner: claimed.owner,
-            ontology: claimed.ontology,
-            ok: false,
-            fenced: true,
-            build,
-            error: 'Schedule lease was superseded before completion',
-          };
-        }
         return {
           scheduleId: claimed.id,
           pipelineId: claimed.pipelineId,
@@ -461,7 +471,7 @@ export class PipelineSyncScheduler {
       );
       const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000);
       // Preserve prior checkpoints untouched on failure so rows are never skipped on retry!
-      await this.db.query(
+      const failed = error instanceof ScheduleFenced ? undefined : await this.db.query(
         `UPDATE ${s}.pipeline_sync_schedules
          SET last_run_at=$3,
              last_error=$4,
@@ -470,7 +480,7 @@ export class PipelineSyncScheduler {
              claim_token=NULL,
              lease_until=NULL,
              updated_at=now()
-         WHERE id=$1 AND claim_token=$2`,
+         WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
         [claimed.id, claimToken, now, message, failures, nextRunAt],
       );
       return {
@@ -479,7 +489,7 @@ export class PipelineSyncScheduler {
         owner: claimed.owner,
         ontology: claimed.ontology,
         ok: false,
-        error: message,
+        ...(failed?.rowCount === 1 ? { error: message } : { fenced: true, error: fencedMessage }),
       };
     } finally {
       clearInterval(renewTimer);
