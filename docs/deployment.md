@@ -74,9 +74,11 @@ endpoint. The fixture below starts its own local kernel.
 
 Use Node 22.22.3 and a disposable PostgreSQL 17 fixture as in
 [Query kernel CI](../.github/workflows/kernel.yml). Set `EIGOS_TEST_DATABASE_URL`
-only to that fixture on 127.0.0.1 with password `synthetic-only`.
+only to that fixture on 127.0.0.1 with password `synthetic-only`. Run the
+blocks in order in one Bash script so `built` and `work` come from this build.
 
 ```bash
+set -euo pipefail
 npm ci --no-audit --no-fund
 [[ "${STAGED:?}" = /* ]]
 test -x "$STAGED"
@@ -88,7 +90,14 @@ export EIGOS_KERNEL_BIN="$STAGED"
 node --import tsx --test --test-reporter=tap tests/e2e/kernel-frontiers.test.ts \
   | tee "$work/frontiers.tap"
 grep -Eq '^ok [0-9]+ - Object Set page limits count visible members and each selected frontier$' "$work/frontiers.tap"
-grep -qx '# skipped 0' "$work/frontiers.tap"
+for size in 9999 10000; do
+  grep -Eq "^[[:space:]]+ok [0-9]+ - scan of $size members returns equivalent pages and stable continuations$" "$work/frontiers.tap"
+done
+grep -Eq '^[[:space:]]+ok [0-9]+ - 10,001 complete scan members fail even on a two-item page$' "$work/frontiers.tap"
+grep -Eq '^# pass [1-9][0-9]*$' "$work/frontiers.tap"
+for status in fail cancelled skipped todo; do
+  grep -qx "# $status 0" "$work/frontiers.tap"
+done
 ```
 
 Require Rust cursors on both pages at 9,999 and 10,000 visible members.
@@ -102,6 +111,7 @@ test with a known pre-#91 binary built from v0.20.2. First confirm `cmp`
 rejects it. Then run the test directly to check the independent route signal.
 
 ```bash
+set -euo pipefail
 test -x "${OLD_BIN:?}"
 if cmp -s "$built" "$OLD_BIN"; then exit 1; else test "$?" -eq 1; fi
 if EIGOS_KERNEL_BIN="$OLD_BIN" node --import tsx --test --test-reporter=tap \
