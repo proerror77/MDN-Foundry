@@ -85,7 +85,47 @@ export async function initializeModelEgress(db: Database) {
   await ensureReconciliationsOutboxTable(db);
 }
 
+const REQUIRED_OUTBOX_COLUMNS = [
+  'reservation_id',
+  'idempotency_key',
+  'owner',
+  'tenant_id',
+  'route',
+  'provider',
+  'model',
+  'status',
+  'outcome',
+  'reconcile_pending',
+  'actual_input_tokens',
+  'actual_output_tokens',
+  'actual_cost_microusd',
+  'ledger_entry_id',
+  'provider_request_id',
+  'provider_request_id_bound',
+  'provider_request_id_claim_token',
+  'error_code',
+  'expires_at',
+  'created_at',
+  'updated_at',
+] as const;
+
 async function ensureReconciliationsOutboxTable(db: Database) {
+  // Fast read-only schema check BEFORE attempting any DDL so restricted non-DDL runtime
+  // PG roles (SELECT/INSERT/UPDATE/DELETE only, no CREATE/ALTER) execute cleanly once
+  // `upgradePublicationStorage` has applied the schema migrations.
+  const schemaName = db.schema.replace(/^"|"$/g, '').replaceAll('""', '"');
+  const existingCols = await db.query<{ column_name: string }>(
+    `SELECT column_name
+       FROM information_schema.columns
+      WHERE table_schema = $1 AND table_name = 'model_egress_reconciliations'`,
+    [schemaName],
+  );
+  if (existingCols.rows.length > 0) {
+    const present = new Set(existingCols.rows.map(row => row.column_name));
+    if (REQUIRED_OUTBOX_COLUMNS.every(col => present.has(col))) {
+      return;
+    }
+  }
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.model_egress_reconciliations (
     reservation_id text PRIMARY KEY,
     idempotency_key text NOT NULL,
@@ -103,6 +143,7 @@ async function ensureReconciliationsOutboxTable(db: Database) {
     ledger_entry_id text,
     provider_request_id text,
     provider_request_id_bound boolean NOT NULL DEFAULT false,
+    provider_request_id_claim_token text,
     error_code text,
     expires_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -112,6 +153,7 @@ async function ensureReconciliationsOutboxTable(db: Database) {
   await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations ADD COLUMN IF NOT EXISTS actual_output_tokens bigint;`);
   await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations ADD COLUMN IF NOT EXISTS actual_cost_microusd bigint;`);
   await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations ADD COLUMN IF NOT EXISTS provider_request_id_bound boolean NOT NULL DEFAULT false;`);
+  await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations ADD COLUMN IF NOT EXISTS provider_request_id_claim_token text;`);
   await db.query(`UPDATE ${db.schema}.model_egress_reconciliations
     SET provider_request_id_bound = true
     WHERE provider_request_id_bound = false
@@ -474,6 +516,20 @@ function mapOutboxRow(row: Record<string, unknown>): ModelEgressReconciliationHa
   };
 }
 
+function isDeterministicLedgerRejection(error: unknown): boolean {
+  if (error instanceof Conflict) {
+    const details = error.details as { ledgerStatus?: unknown; ledgerCode?: unknown } | undefined;
+    return details?.ledgerStatus === 409
+      || details?.ledgerCode === 'RECONCILE_CONFLICT'
+      || details?.ledgerCode === 'IDEMPOTENCY_CONFLICT';
+  }
+  if (error instanceof ServiceUnavailable) {
+    const status = (error.details as { ledgerStatus?: unknown } | undefined)?.ledgerStatus;
+    return typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429;
+  }
+  return false;
+}
+
 function deriveErrorCode(error: unknown, explicit?: string | null): string | null {
   if (explicit && explicit.trim()) return explicit.trim().slice(0, 160);
   if (error && typeof error === 'object') {
@@ -556,6 +612,7 @@ export class ModelEgressGateway {
       ledgerEntryId?: string | null;
       providerRequestId?: string | null;
       providerRequestIdBound?: boolean;
+      clearClaimToken?: boolean;
       errorCode?: string | null;
       expiresAt?: string | null;
     },
@@ -569,12 +626,16 @@ export class ModelEgressGateway {
         || params.status === 'settled'
         || params.status === 'released'
         || (params.outcome != null && params.outcome !== 'outcome_unknown');
+      const clearClaimToken = params.clearClaimToken === true
+        || params.status === 'settled'
+        || params.status === 'released';
       const result = await this.db!.query(
         `INSERT INTO ${this.db!.schema}.model_egress_reconciliations
            (reservation_id, idempotency_key, owner, tenant_id, route, provider, model, status, outcome,
             reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
-            ledger_entry_id, provider_request_id, provider_request_id_bound, error_code, expires_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, clock_timestamp(), clock_timestamp())
+            ledger_entry_id, provider_request_id, provider_request_id_bound, provider_request_id_claim_token,
+            error_code, expires_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NULL, $17, $18, clock_timestamp(), clock_timestamp())
          ON CONFLICT (reservation_id) DO UPDATE SET
            status = EXCLUDED.status,
            outcome = CASE
@@ -596,6 +657,10 @@ export class ModelEgressGateway {
              ${this.db!.schema}.model_egress_reconciliations.provider_request_id_bound
              OR EXCLUDED.provider_request_id_bound
            ),
+           provider_request_id_claim_token = CASE
+             WHEN $19::boolean THEN NULL
+             ELSE ${this.db!.schema}.model_egress_reconciliations.provider_request_id_claim_token
+           END,
            error_code = CASE
              WHEN EXCLUDED.status IN ('settled', 'released') THEN EXCLUDED.error_code
              ELSE COALESCE(${this.db!.schema}.model_egress_reconciliations.error_code, EXCLUDED.error_code)
@@ -622,6 +687,7 @@ export class ModelEgressGateway {
           providerRequestIdBound,
           params.errorCode ?? null,
           params.expiresAt ?? null,
+          clearClaimToken,
         ],
       );
       return { updated: (result.rowCount ?? 0) > 0 };
@@ -668,6 +734,10 @@ export class ModelEgressGateway {
                 OR ($4 IN ('settled', 'released'))
                 OR ($5 IN ('succeeded', 'failed_unbilled', 'unsent'))
               ),
+              provider_request_id_claim_token = CASE
+                WHEN $4 IN ('settled', 'released') THEN NULL
+                ELSE provider_request_id_claim_token
+              END,
               error_code = CASE
                 WHEN $4 IN ('settled', 'released') THEN $9
                 ELSE COALESCE(error_code, $9)
@@ -1879,7 +1949,7 @@ export class ModelEgressGateway {
     }
 
     // Atomically serialize `provider_request_id` in PG BEFORE forwarding to Agents ledger using the
-    // 3-state model (`unbound` | `bound-absent` | `bound-value`):
+    // 3-state model (`unbound` | `bound-absent` | `bound-value`) with an in-flight tentative claim token:
     //   - Non-null `providerRequestId`: binds `<id>` only when `unbound` or already equal to `<id>`;
     //     if already `bound-absent` or bound to a different `<id>`, rejects locally with 409 (0 ledger calls).
     //   - Explicit `input.providerRequestId === null` (or blank normalized to null): requires `provider_request_id IS NULL`
@@ -1889,6 +1959,12 @@ export class ModelEgressGateway {
     //         `provider_request_id_bound = true` (`unbound` -> `bound-absent`, or inherits existing `bound-value`).
     //       * Non-terminal `outcome_unknown`: reads latest bound ID without sealing `unbound`, so an
     //         empty conservative refresh never prematurely locks out a later final settlement's real ID.
+    //   - If this call acquired the tentative claim (`unbound -> bound`) and the authoritative ledger returns
+    //     a deterministic 4xx rejection (`409`/`400`/`403`/`404`/`422`), the tentative claim is atomically
+    //     reverted so a rejected legacy-upgrade attempt never permanently poisons PG (while timeouts/5xx/drops
+    //     retain conservative binding). On `200`, the claim token is cleared and the binding is permanent.
+    const claimToken = randomUUID();
+    let acquiredTentativeClaim = false;
     if (this.db && existing) {
       const isFinalOutcome = effectiveOutcome !== 'outcome_unknown';
       const explicitNull = input.providerRequestId !== undefined && sanitizeNullableId(input.providerRequestId, 256) === null;
@@ -1896,19 +1972,24 @@ export class ModelEgressGateway {
         const bound = await this.db.query<{
           provider_request_id: string | null;
           provider_request_id_bound: boolean;
+          provider_request_id_claim_token: string | null;
           status: string;
         }>(
           `UPDATE ${this.db.schema}.model_egress_reconciliations
               SET provider_request_id = $4,
                   provider_request_id_bound = true,
+                  provider_request_id_claim_token = CASE
+                    WHEN provider_request_id_bound = false THEN $5
+                    ELSE provider_request_id_claim_token
+                  END,
                   updated_at = clock_timestamp()
             WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3
               AND (
                 (provider_request_id_bound = false AND status NOT IN ('settled', 'released'))
                 OR provider_request_id = $4
               )
-            RETURNING provider_request_id, provider_request_id_bound, status`,
-          [existing.owner, existing.tenantId, existing.reservationId, providerRequestId],
+            RETURNING provider_request_id, provider_request_id_bound, provider_request_id_claim_token, status`,
+          [existing.owner, existing.tenantId, existing.reservationId, providerRequestId, claimToken],
         );
         if (bound.rowCount !== 1 || bound.rows.length !== 1) {
           throw new Conflict('Cannot override immutable persisted ModelEgress providerRequestId', {
@@ -1922,27 +2003,34 @@ export class ModelEgressGateway {
             },
           });
         }
+        acquiredTentativeClaim = bound.rows[0]!.provider_request_id_claim_token === claimToken;
       } else if (explicitNull) {
         const bound = isFinalOutcome
           ? await this.db.query<{
               provider_request_id: string | null;
               provider_request_id_bound: boolean;
+              provider_request_id_claim_token: string | null;
               status: string;
             }>(
               `UPDATE ${this.db.schema}.model_egress_reconciliations
                   SET provider_request_id_bound = true,
+                      provider_request_id_claim_token = CASE
+                        WHEN provider_request_id_bound = false THEN $4
+                        ELSE provider_request_id_claim_token
+                      END,
                       updated_at = clock_timestamp()
                 WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3
                   AND provider_request_id IS NULL
-                RETURNING provider_request_id, provider_request_id_bound, status`,
-              [existing.owner, existing.tenantId, existing.reservationId],
+                RETURNING provider_request_id, provider_request_id_bound, provider_request_id_claim_token, status`,
+              [existing.owner, existing.tenantId, existing.reservationId, claimToken],
             )
           : await this.db.query<{
               provider_request_id: string | null;
               provider_request_id_bound: boolean;
+              provider_request_id_claim_token: string | null;
               status: string;
             }>(
-              `SELECT provider_request_id, provider_request_id_bound, status
+              `SELECT provider_request_id, provider_request_id_bound, provider_request_id_claim_token, status
                  FROM ${this.db.schema}.model_egress_reconciliations
                 WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3
                   AND provider_request_id IS NULL`,
@@ -1960,22 +2048,29 @@ export class ModelEgressGateway {
             },
           });
         }
+        acquiredTentativeClaim = isFinalOutcome && bound.rows[0]!.provider_request_id_claim_token === claimToken;
       } else if (isFinalOutcome) {
         const sealed = await this.db.query<{
           provider_request_id: string | null;
           provider_request_id_bound: boolean;
+          provider_request_id_claim_token: string | null;
           status: string;
         }>(
           `UPDATE ${this.db.schema}.model_egress_reconciliations
               SET provider_request_id_bound = true,
+                  provider_request_id_claim_token = CASE
+                    WHEN provider_request_id_bound = false THEN $4
+                    ELSE provider_request_id_claim_token
+                  END,
                   updated_at = clock_timestamp()
             WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3
-            RETURNING provider_request_id, provider_request_id_bound, status`,
-          [existing.owner, existing.tenantId, existing.reservationId],
+            RETURNING provider_request_id, provider_request_id_bound, provider_request_id_claim_token, status`,
+          [existing.owner, existing.tenantId, existing.reservationId, claimToken],
         );
         if (sealed.rows[0]?.provider_request_id) {
           providerRequestId = sealed.rows[0].provider_request_id;
         }
+        acquiredTentativeClaim = sealed.rows[0]?.provider_request_id_claim_token === claimToken;
       } else {
         const latest = await this.db.query<{ provider_request_id: string | null }>(
           `SELECT provider_request_id
@@ -1989,21 +2084,72 @@ export class ModelEgressGateway {
       }
     }
 
-    const reconciliation = await ledger.reconcile(
-      input.reservationId,
-      {
-        outcome: effectiveOutcome,
-        actual: {
-          input_tokens: effectiveOutcome === 'succeeded' ? inputTokens : 0,
-          output_tokens: effectiveOutcome === 'succeeded' ? outputTokens : 0,
-          actual_cost_microusd: effectiveOutcome === 'succeeded' ? actualCostMicrousd : 0,
+    let reconciliation: BudgetReconcileResponse;
+    try {
+      reconciliation = await ledger.reconcile(
+        input.reservationId,
+        {
+          outcome: effectiveOutcome,
+          actual: {
+            input_tokens: effectiveOutcome === 'succeeded' ? inputTokens : 0,
+            output_tokens: effectiveOutcome === 'succeeded' ? outputTokens : 0,
+            actual_cost_microusd: effectiveOutcome === 'succeeded' ? actualCostMicrousd : 0,
+          },
+          provider_request_id: providerRequestId,
+          error_code: errorCode,
         },
-        provider_request_id: providerRequestId,
-        error_code: errorCode,
-      },
-      { provider, model, route, tenantId },
-      input.signal ?? AbortSignal.timeout(this.reconcileTimeoutMs),
-    );
+        { provider, model, route, tenantId },
+        input.signal ?? AbortSignal.timeout(this.reconcileTimeoutMs),
+      );
+    } catch (reconcileError) {
+      if (this.db && existing && acquiredTentativeClaim && isDeterministicLedgerRejection(reconcileError)) {
+        await this.db.query(
+          `UPDATE ${this.db.schema}.model_egress_reconciliations
+              SET provider_request_id = NULL,
+                  provider_request_id_bound = false,
+                  provider_request_id_claim_token = NULL,
+                  updated_at = clock_timestamp()
+            WHERE owner = $1
+              AND tenant_id = $2
+              AND reservation_id = $3
+              AND provider_request_id_claim_token = $4
+              AND status NOT IN ('settled', 'released')`,
+          [existing.owner, existing.tenantId, existing.reservationId, claimToken],
+        ).catch(() => {});
+        // Best-effort authoritative ledger sync (live MDN-Agents exposes GET /v1/budgets/ledger;
+        // mock ledgers returning 404 simply yield null while leaving the tentative claim reverted).
+        const authoritativeEntry = await ledger.findSettledLedgerEntry(
+          existing.reservationId,
+          { provider, model, route, tenantId },
+          AbortSignal.timeout(Math.min(this.reconcileTimeoutMs, 2_000)),
+        );
+        if (authoritativeEntry) {
+          const isAuthSucceeded = authoritativeEntry.outcome === 'succeeded';
+          await this.upsertOutboxHandle({
+            reservationId: existing.reservationId,
+            idempotencyKey: existing.idempotencyKey,
+            owner: existing.owner,
+            tenantId: existing.tenantId,
+            route,
+            provider,
+            model,
+            status: 'settled',
+            outcome: authoritativeEntry.outcome,
+            reconcilePending: false,
+            actualInputTokens: isAuthSucceeded ? (authoritativeEntry.settled?.input_tokens ?? 0) : 0,
+            actualOutputTokens: isAuthSucceeded ? (authoritativeEntry.settled?.output_tokens ?? 0) : 0,
+            actualCostMicrousd: isAuthSucceeded ? (authoritativeEntry.settled?.actual_cost_microusd ?? 0) : 0,
+            ledgerEntryId: authoritativeEntry.ledger_entry_id,
+            providerRequestId: authoritativeEntry.provider_request_id ?? null,
+            providerRequestIdBound: true,
+            clearClaimToken: true,
+            errorCode: authoritativeEntry.error_code ?? null,
+            expiresAt: existing.expiresAt,
+          });
+        }
+      }
+      throw reconcileError;
+    }
 
     const ledgerEntryId = reconciliation.ledger_entry_id ?? null;
     const stillPending = reconciliation.status !== 'settled' && reconciliation.status !== 'released';
@@ -2025,6 +2171,7 @@ export class ModelEgressGateway {
         actualCostMicrousd: effectiveOutcome === 'succeeded' ? actualCostMicrousd : (effectiveOutcome === 'outcome_unknown' ? null : 0),
         ledgerEntryId,
         providerRequestId,
+        clearClaimToken: true,
         errorCode,
         expiresAt: existing.expiresAt,
       });

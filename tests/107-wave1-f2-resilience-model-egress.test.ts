@@ -4845,3 +4845,284 @@ test('14. Round-5 Audit Regressions (compiled dist/engine + PG17): atomic 3-stat
   assert.equal(freshRemoteOvf.actual_settled, 88);
   assert.equal(freshRemoteOvf.reserved_held, 0);
 });
+
+test('15. Round-6 Audit Regressions (compiled dist/engine + PG17): independent online migration step ID, non-DDL runtime role compatibility, and tentative claim revert on legacy 409 without PG poisoning', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+
+  const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
+  const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
+
+  const schema = 'eigos_r6_upgrade_' + randomUUID().replaceAll('-', '');
+  const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+  const restrictedRole = `r6_noddl_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } catch {}
+    try { await db.query(`DROP ROLE IF EXISTS ${restrictedRole}`); } catch {}
+    await db.close();
+  });
+  await db.initialize();
+
+  const ledger = await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
+
+  // 15a. Simulate exact d8b48a1f upgraded schema state:
+  //      `0.20.2-model-egress-reconciliations-outbox` is already recorded as applied,
+  //      `0.20.2-model-egress-reconciliations-request-id-bound` has NOT been applied,
+  //      and columns `provider_request_id_bound` / `provider_request_id_claim_token` do NOT exist yet!
+  const initialUpgrade = await distUpgrade.upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(initialUpgrade.applied.includes('0.20.2-model-egress-reconciliations-outbox'));
+  assert.ok(initialUpgrade.applied.includes('0.20.2-model-egress-reconciliations-request-id-bound'));
+
+  await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations DROP COLUMN IF EXISTS provider_request_id_bound`);
+  await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations DROP COLUMN IF EXISTS provider_request_id_claim_token`);
+  await db.query(
+    `DELETE FROM ${db.schema}.schema_migrations WHERE id = '0.20.2-model-egress-reconciliations-request-id-bound'`,
+  );
+
+  // Seed all 6 representative legacy rows (reserved, unknown, known, success, pending, lost)
+  const legacyRows = [
+    { id: 'res_r6_reserved', key: 'reserved', status: 'reserved', outcome: null, pending: false, pid: null, cost: null, entry: null },
+    { id: 'res_r6_unknown', key: 'unknown', status: 'held_unknown', outcome: 'outcome_unknown', pending: true, pid: null, cost: null, entry: null },
+    { id: 'res_r6_known', key: 'known', status: 'held_unknown', outcome: 'outcome_unknown', pending: true, pid: 'trusted', cost: null, entry: null },
+    { id: 'res_r6_success', key: 'success', status: 'settled', outcome: 'succeeded', pending: false, pid: null, cost: 88, entry: 'le_r6_success' },
+    { id: 'res_r6_pending', key: 'pending', status: 'dispatched', outcome: 'succeeded', pending: true, pid: null, cost: 88, entry: null },
+    { id: 'res_r6_lost', key: 'lost', status: 'dispatched', outcome: null, pending: true, pid: null, cost: null, entry: null },
+  ];
+  for (const r of legacyRows) {
+    await db.query(
+      `INSERT INTO ${db.schema}.model_egress_reconciliations
+         (reservation_id, idempotency_key, owner, tenant_id, route, provider, model, status, outcome,
+          reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
+          ledger_entry_id, provider_request_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'compute_registry', 'mock', 'llm', $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp(), clock_timestamp())`,
+      [r.id, r.key, principal.owner, TENANT_UUID, r.status, r.outcome, r.pending, r.cost ? 17 : null, r.cost ? 23 : null, r.cost, r.entry, r.pid],
+    );
+  }
+
+  const hasCol = async (col: string) => {
+    const res = await db.query(
+      `SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'model_egress_reconciliations' AND column_name = $2`,
+      [schema, col],
+    );
+    return (res.rowCount ?? 0) === 1;
+  };
+  assert.equal(await hasCol('provider_request_id_bound'), false);
+  assert.equal(await hasCol('provider_request_id_claim_token'), false);
+
+  // Run online upgrade from d8b48a1f -> new independent step MUST apply and backfill immediately!
+  const upgraded = await distUpgrade.upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(upgraded.skipped.includes('0.20.2-model-egress-reconciliations-outbox'));
+  assert.ok(upgraded.applied.includes('0.20.2-model-egress-reconciliations-request-id-bound'));
+  assert.equal(await hasCol('provider_request_id_bound'), true, 'provider_request_id_bound must exist immediately after online upgrade');
+  assert.equal(await hasCol('provider_request_id_claim_token'), true, 'provider_request_id_claim_token must exist immediately after online upgrade');
+
+  // Repeat online upgrade -> 100% idempotent!
+  const upgradedAgain = await distUpgrade.upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(upgradedAgain.skipped.includes('0.20.2-model-egress-reconciliations-outbox'));
+  assert.ok(upgradedAgain.skipped.includes('0.20.2-model-egress-reconciliations-request-id-bound'));
+  assert.equal(upgradedAgain.applied.length, 0);
+
+  // Verify exact backfill state on all 6 legacy rows
+  const backfilled = (await db.query(
+    `SELECT idempotency_key, provider_request_id_bound FROM ${db.schema}.model_egress_reconciliations`,
+  )).rows as Array<{ idempotency_key: string; provider_request_id_bound: boolean }>;
+  const boundByKey = new Map(backfilled.map(r => [r.idempotency_key, r.provider_request_id_bound]));
+  assert.equal(boundByKey.get('reserved'), false);
+  assert.equal(boundByKey.get('unknown'), false);
+  assert.equal(boundByKey.get('lost'), false);
+  assert.equal(boundByKey.get('known'), true);
+  assert.equal(boundByKey.get('success'), true);
+  assert.equal(boundByKey.get('pending'), true);
+
+  // 15b. Strictly restricted non-DDL runtime PG role (NOSUPERUSER, NOCREATEDB, no CREATE/ALTER)
+  //      runs listReconciliationHandles & reconcileReservation with ZERO DDL errors!
+  await db.query(`CREATE ROLE ${restrictedRole} LOGIN PASSWORD 'noddl_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`);
+  await db.query(`GRANT USAGE ON SCHEMA ${db.schema} TO ${restrictedRole}`);
+  await db.query(`REVOKE CREATE ON SCHEMA ${db.schema} FROM ${restrictedRole}`);
+  await db.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${db.schema}.model_egress_reconciliations TO ${restrictedRole}`);
+
+  const baseDbUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  baseDbUrl.username = restrictedRole;
+  baseDbUrl.password = 'noddl_pw';
+  const restrictedDb = new distDatabase.Database(baseDbUrl.toString(), schema);
+  t.after(async () => { await restrictedDb.close(); });
+
+  const ledgerClient = new distModelEgress.AgentsBudgetLedgerClient({
+    baseUrl: ledger.baseUrl,
+    tenantId: TENANT_UUID,
+    reconcileMaxRetries: 0,
+  });
+  const restrictedGw = new distModelEgress.ModelEgressGateway({ db: restrictedDb, ledger: ledgerClient });
+
+  // First call on fresh restrictedGw (outboxEnsured === false!) MUST succeed with ZERO DDL!
+  const listedAsRestricted = await restrictedGw.listReconciliationHandles(principal.owner);
+  assert.equal(listedAsRestricted.length, 6);
+
+  // Confirmed legacy row (`known`, pid='trusted', bound=true, claim_token=null) MUST reject conflicting ID locally
+  // with 0 wire calls and NEVER revert `'trusted'`!
+  const wireBeforeKnownConflict = ledger.reconcileWireLog.length;
+  await assert.rejects(
+    restrictedGw.reconcileReservation({
+      reservationId: 'res_r6_known',
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'outcome_unknown',
+      providerRequestId: 'other-Y',
+    }),
+    (err: { code?: string; details?: { reason?: string } }) =>
+      err.code === 'CONFLICT' && err.details?.reason === 'reconcile_facts_immutable',
+  );
+  assert.equal(ledger.reconcileWireLog.length, wireBeforeKnownConflict, 'Confirmed bound row must reject locally with 0 wire calls');
+  const knownAfter = await restrictedGw.getReconciliationHandle('res_r6_known', { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(knownAfter?.providerRequestId, 'trusted');
+  assert.equal(knownAfter?.providerRequestIdBound, true);
+
+  // 15c. Legacy unbound in-flight row already settled downstream with NULL (dropped response) ->
+  //      `wrong-X` returns 409 AND reverts tentative claim (ZERO PG poisoning!) ->
+  //      subsequent omitted-ID replay forwards ['succeeded', null], succeeds with replayed=true
+  //      and identical ledger_entry_id, and seals settled/pending=false/pid=null/bound=true!
+  const actual = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+  const s = await restrictedGw.begin({
+    route: 'compute_registry',
+    owner: principal.owner,
+    tenantId: TENANT_UUID,
+    provider: 'mock',
+    model: 'llm',
+    idempotencyKey: 'r6-legacy-lost',
+    estimate: { input_tokens: 12, max_output_tokens: 100 },
+  });
+  await s.markDispatching();
+  await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+  const lostId = ledger.reservations.at(-1)!.reservationId;
+
+  // Simulate legacy pre-Round-5 dropped settlement directly on ledger (leaving PG unbound: dispatched/null/bound=false)
+  ledger.setReconcileMode({ kind: 'drop_after_commit' });
+  await assert.rejects(
+    ledgerClient.reconcile(
+      lostId,
+      { outcome: 'succeeded', actual, provider_request_id: null, error_code: null },
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    ),
+  );
+  ledger.setReconcileMode({ kind: 'ok' });
+
+  const ledgerSettledState = ledger.getReservationState(lostId)!;
+  assert.equal(ledgerSettledState.status, 'settled');
+  assert.equal(ledgerSettledState.actualSettled, 88);
+  assert.equal(ledgerSettledState.providerRequestId ?? null, null);
+  const origLedgerEntryId = ledgerSettledState.ledgerEntryId!;
+  assert.ok(origLedgerEntryId);
+
+  const pgBeforeWrongX = await restrictedGw.getReconciliationHandle(lostId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(pgBeforeWrongX?.status, 'dispatched');
+  assert.equal(pgBeforeWrongX?.providerRequestId, null);
+  assert.equal(pgBeforeWrongX?.providerRequestIdBound, false);
+
+  // Authorized caller submits `wrong-X` -> ledger returns 409 RECONCILE_CONFLICT -> tentative claim MUST revert!
+  const wireBeforeRecovery = ledger.reconcileWireLog.filter(w => w.reservationId === lostId).length;
+  await assert.rejects(
+    restrictedGw.reconcileReservation({
+      reservationId: lostId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual,
+      providerRequestId: 'wrong-X',
+    }),
+    (err: { code?: string; details?: { reason?: string } }) =>
+      err.code === 'CONFLICT' && err.details?.reason === 'reconcile_conflict',
+  );
+
+  // PG must NOT be permanently poisoned with `wrong-X`!
+  const pgAfterWrongX = await restrictedGw.getReconciliationHandle(lostId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(pgAfterWrongX?.providerRequestId, null, 'Rejected wrong-X must NOT remain persisted in PG');
+  assert.equal(pgAfterWrongX?.providerRequestIdBound, false, 'Tentative bound flag must revert to false after deterministic 409');
+  assert.equal(pgAfterWrongX?.reconcilePending, true);
+
+  // Exact omitted-ID replay MUST now forward ['succeeded', null], get 200 replayed=true + origLedgerEntryId, and seal PG!
+  const recovered = await restrictedGw.reconcileReservation({
+    reservationId: lostId,
+    owner: principal.owner,
+    authorizedOverride: true,
+    outcome: 'succeeded',
+    actual,
+  });
+  assert.equal(recovered.ledgerStatus, 'settled');
+  assert.equal(recovered.reconciliation?.replayed, true);
+  assert.equal(recovered.ledgerEntryId, origLedgerEntryId);
+
+  const recoveryWires = ledger.reconcileWireLog
+    .filter(w => w.reservationId === lostId)
+    .slice(wireBeforeRecovery)
+    .map(w => [w.outcome, w.provider_request_id]);
+  assert.deepEqual(recoveryWires, [['succeeded', 'wrong-X'], ['succeeded', null]]);
+
+  const pgFinal = await restrictedGw.getReconciliationHandle(lostId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(pgFinal?.status, 'settled');
+  assert.equal(pgFinal?.reconcilePending, false);
+  assert.equal(pgFinal?.providerRequestId, null);
+  assert.equal(pgFinal?.providerRequestIdBound, true);
+  assert.equal(pgFinal?.ledgerEntryId, origLedgerEntryId);
+
+  // 15d. Ambiguous transport drop (`drop_after_commit` on a new-version call) MUST NOT revert tentative bound-absent!
+  const sAmb = await restrictedGw.begin({
+    route: 'compute_registry',
+    owner: principal.owner,
+    tenantId: TENANT_UUID,
+    provider: 'mock',
+    model: 'llm',
+    idempotencyKey: 'r6-ambiguous-no-revert',
+    estimate: { input_tokens: 12, max_output_tokens: 100 },
+  });
+  await sAmb.markDispatching();
+  await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+  const ambId = ledger.reservations.at(-1)!.reservationId;
+
+  ledger.setReconcileMode({ kind: 'drop_after_commit' });
+  await assert.rejects(
+    restrictedGw.reconcileReservation({
+      reservationId: ambId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual,
+    }),
+  );
+  ledger.setReconcileMode({ kind: 'ok' });
+
+  // Tentative bound-absent MUST remain sealed after ambiguous transport drop so conflicting `late-wrong` is blocked locally!
+  const pgAmb = await restrictedGw.getReconciliationHandle(ambId, { owner: principal.owner, tenantId: TENANT_UUID });
+  assert.equal(pgAmb?.providerRequestId, null);
+  assert.equal(pgAmb?.providerRequestIdBound, true, 'Ambiguous transport drop must NOT revert tentative bound-absent');
+
+  const ambWireBefore = ledger.reconcileWireLog.filter(w => w.reservationId === ambId).length;
+  await assert.rejects(
+    restrictedGw.reconcileReservation({
+      reservationId: ambId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual,
+      providerRequestId: 'late-wrong',
+    }),
+    (err: { code?: string; details?: { reason?: string } }) =>
+      err.code === 'CONFLICT' && err.details?.reason === 'reconcile_facts_immutable',
+  );
+  assert.equal(ledger.reconcileWireLog.filter(w => w.reservationId === ambId).length, ambWireBefore, 'Conflicting ID after ambiguous drop must emit 0 wire forwards');
+
+  const ambReplay = await restrictedGw.reconcileReservation({
+    reservationId: ambId,
+    owner: principal.owner,
+    authorizedOverride: true,
+    outcome: 'succeeded',
+    actual,
+  });
+  assert.equal(ambReplay.ledgerStatus, 'settled');
+  assert.equal(ambReplay.reconciliation?.replayed, true);
+});

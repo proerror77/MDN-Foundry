@@ -1197,6 +1197,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
           ledger_entry_id text,
           provider_request_id text,
           provider_request_id_bound boolean NOT NULL DEFAULT false,
+          provider_request_id_claim_token text,
           error_code text,
           expires_at timestamptz,
           created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -1207,17 +1208,6 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_input_tokens', definition: 'bigint' }, opts);
       await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_output_tokens', definition: 'bigint' }, opts);
       await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_cost_microusd', definition: 'bigint' }, opts);
-      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'provider_request_id_bound', definition: 'boolean NOT NULL DEFAULT false' }, opts);
-      await db.query(
-        `UPDATE ${s}.model_egress_reconciliations
-            SET provider_request_id_bound = true
-          WHERE provider_request_id_bound = false
-            AND (
-              provider_request_id IS NOT NULL
-              OR status IN ('settled', 'released')
-              OR outcome IN ('succeeded', 'failed_unbilled', 'unsent')
-            )`,
-      );
       await createIndexConcurrently(
         db,
         {
@@ -1236,6 +1226,29 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
           definition: '(owner, tenant_id, idempotency_key)',
         },
         opts,
+      );
+    },
+  },
+  {
+    id: '0.20.2-model-egress-reconciliations-request-id-bound',
+    phase: 'expand',
+    description: 'Add 3-state provider_request_id_bound and tentative provider_request_id_claim_token columns to model_egress_reconciliations and backfill existing rows',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.model_egress_reconciliations`])).rows[0]?.reg;
+      if (!reg) return;
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'provider_request_id_bound', definition: 'boolean NOT NULL DEFAULT false' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'provider_request_id_claim_token', definition: 'text' }, opts);
+      await db.query(
+        `UPDATE ${s}.model_egress_reconciliations
+            SET provider_request_id_bound = true
+          WHERE provider_request_id_bound = false
+            AND (
+              provider_request_id IS NOT NULL
+              OR status IN ('settled', 'released')
+              OR outcome IN ('succeeded', 'failed_unbilled', 'unsent')
+            )`,
       );
     },
   },

@@ -154,6 +154,21 @@ export const budgetReconcileResponseSchema = z.object({
 });
 export type BudgetReconcileResponse = z.output<typeof budgetReconcileResponseSchema>;
 
+export const budgetLedgerEntryReadbackSchema = z.object({
+  ledger_entry_id: z.string().min(1).max(200),
+  reservation_id: z.string().min(1).max(200).nullable().optional(),
+  tenant_id: z.string().min(1).max(200).optional(),
+  outcome: budgetReconcileOutcomeSchema,
+  settled: z.object({
+    input_tokens: z.number().int().nonnegative(),
+    output_tokens: z.number().int().nonnegative(),
+    actual_cost_microusd: z.number().int().nonnegative(),
+  }).passthrough().optional(),
+  provider_request_id: z.string().min(1).max(256).nullable().optional(),
+  error_code: z.string().min(1).max(160).nullable().optional(),
+}).passthrough();
+export type BudgetLedgerEntryReadback = z.output<typeof budgetLedgerEntryReadbackSchema>;
+
 export const budgetReservationReadbackSchema = z.object({
   reservation_id: z.string().min(1).max(200),
   idempotency_key: z.string().min(1).max(256).optional(),
@@ -1157,6 +1172,44 @@ export class AgentsBudgetLedgerClient {
       });
     }
     return budgetReservationReadbackSchema.parse(parsedJson);
+  }
+
+  /**
+   * Best-effort readback of an authoritative settled entry from `GET /v1/budgets/ledger`
+   * (supported by live MDN-Agents). Never throws; returns `null` when unsupported (404),
+   * unavailable, or not found.
+   */
+  async findSettledLedgerEntry(
+    reservationId: string,
+    meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
+    signal?: AbortSignal,
+  ): Promise<BudgetLedgerEntryReadback | null> {
+    const cleanId = reservationId.trim();
+    if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
+      return null;
+    }
+    try {
+      const url = this.resolveTargetUrl('/v1/budgets/ledger?limit=200', meta);
+      const tenantId = normalizeOptionalUuid(meta.tenantId) ?? this.defaultTenantId;
+      const headers: Record<string, string> = {};
+      if (tenantId) headers['x-mdn-agents-tenant-id'] = tenantId;
+      const response = await this.sendHttpJson('GET', url, undefined, headers, meta, signal);
+      if (response.status !== 200) return null;
+      const parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+      if (!parsedJson || typeof parsedJson !== 'object') return null;
+      const entries = (parsedJson as { entries?: unknown }).entries;
+      if (!Array.isArray(entries)) return null;
+      for (const raw of entries) {
+        const checked = budgetLedgerEntryReadbackSchema.safeParse(raw);
+        if (!checked.success) continue;
+        if (checked.data.reservation_id !== cleanId) continue;
+        if (tenantId && checked.data.tenant_id && checked.data.tenant_id !== tenantId) continue;
+        return checked.data;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 }
 
