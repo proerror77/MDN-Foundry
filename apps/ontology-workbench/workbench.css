@@ -7241,3 +7241,5 @@ tr.selectable:focus-visible,
     transition: none !important;
   }
 }
+
+.workshop-widget { grid-column: 1 / -1; min-width: 0; overflow: hidden; }
