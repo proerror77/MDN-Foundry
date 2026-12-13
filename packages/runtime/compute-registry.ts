@@ -33,10 +33,14 @@ import type { FunctionInvocationMetrics } from './function-invocations.js';
 import type { PublishedOntology } from './metadata.js';
 import {
   ModelEgressGateway,
+  OutcomeUnknownError,
   configuredModelEgress,
   estimateCostMicrousd,
   estimateTokensFromUnknown,
+  isProvablyPreConnectError,
   type BudgetReconcileActual,
+  type BudgetReconcileOutcome,
+  type BudgetReservationStatus,
 } from './model-egress.js';
 import type { ProviderResilience } from './provider-budgets.js';
 
@@ -1975,22 +1979,19 @@ async function pinnedHttpRequestJson(
     req.on('socket', socket => {
       if (url.protocol === 'https:') {
         const tlsSocket = socket as TLSSocket;
-        if (tlsSocket.authorized || (!tlsSocket.connecting && tlsSocket.encrypted)) {
+        if (tlsSocket.authorized && tlsSocket.readyState === 'open') {
           requestSent = true;
         } else {
           socket.once('secureConnect', () => {
             requestSent = true;
           });
         }
-      } else if (!socket.connecting) {
+      } else if (socket.readyState === 'open') {
         requestSent = true;
       } else {
         socket.once('connect', () => {
           requestSent = true;
         });
-      }
-      if ((socket.bytesWritten ?? 0) > 0) {
-        requestSent = true;
       }
     });
 
@@ -2007,7 +2008,7 @@ async function pinnedHttpRequestJson(
         finish(err);
         return;
       }
-      const sent = requestSent || ((req.socket?.bytesWritten ?? 0) > 0);
+      const sent = isProvablyPreConnectError(err) ? false : requestSent;
       finish(new ComputeTransportError(err.message, sent, !sent, { cause: err }));
     });
     if (method === 'POST' && bodyBytes !== undefined) {
@@ -4031,7 +4032,24 @@ export class ComputeRegistry {
       }
       const requestBody = Buffer.from(JSON.stringify(intentOutcome.requestPayload!), 'utf8');
 
-      // 2. Dispatch HTTP call and track whether bytes reached the socket.
+      // 1b. Pre-send dispatch fence (fail-closed BEFORE outbound provider HTTP call -> releases as unsent on error).
+      try {
+        await egressSession.markDispatching();
+      } catch (dispatchErr) {
+        const dispatchMsg = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
+        await this.db.withOwner(access.actorOwner, () =>
+          this.db.query(
+            `UPDATE ${this.db.schema}.compute_invocations
+             SET status='failed', error=$4, completed_at=clock_timestamp()
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND status='pending'`,
+            [invocationId, scopeOwner, model.document.id, dispatchMsg],
+            client,
+          ),
+        ).catch(() => {});
+        throw dispatchErr;
+      }
+
+      // 2. Dispatch HTTP call and track whether bytes reached the socket (zero auto-retry post-send).
       const startedAt = Date.now();
       let status: ComputeInvocationStatus = 'failed';
       let externalJobId: string | null = null;
@@ -4047,6 +4065,7 @@ export class ComputeRegistry {
       let providerRequestId: string | null = null;
       let providerError: unknown;
       let reconcileErrorCode: string | null = null;
+      let transportRequestSent: boolean | undefined;
 
       try {
         const resp = await pinnedHttpPostJson(parsedUrl, headers, requestBody, {
@@ -4055,6 +4074,7 @@ export class ComputeRegistry {
           allowLocalHttp: this.allowLocalHttp,
           dnsLookup: this.dnsLookup,
         });
+        transportRequestSent = resp.requestSent;
         providerStatusCode = resp.statusCode;
         providerRetryAfter = resp.headers['retry-after'];
         providerRequestId = resp.headers['x-request-id'] ?? resp.headers['request-id'] ?? null;
@@ -4166,19 +4186,29 @@ export class ComputeRegistry {
       } catch (err) {
         providerError = err;
         errorMessage = err instanceof Error ? err.message : String(err);
+        if (err instanceof ComputeTransportError) {
+          transportRequestSent = err.requestSent;
+        }
         if (err instanceof ComputeTransportError && err.requestSent && !err.definitiveFailure) {
           // Post-send timeout or socket drop: remote job may be running; require explicit reconciliation!
           status = 'unknown';
           reconcileErrorCode = 'compute_transport_unknown';
         } else {
           status = 'failed';
-          reconcileErrorCode = 'compute_transport_failed';
+          reconcileErrorCode = transportRequestSent === false ? 'compute_transport_unsent' : 'compute_transport_failed';
         }
       }
 
-      // 2b. Reconcile reservation with MDN-Agents unified budget ledger!
+      // 2b. Reconcile reservation with MDN-Agents unified budget ledger (conservative hold on post-send ambiguity!).
       let budgetReservationId: string | null = egressSession.reservation?.reservation_id ?? null;
       let ledgerEntryId: string | null = null;
+      let egressOutcome: BudgetReconcileOutcome | undefined;
+      let egressLedgerStatus: BudgetReservationStatus | undefined;
+      let egressReconcilePending: boolean | undefined;
+      let outcomeUnknownError: OutcomeUnknownError | undefined;
+      let actualInputForTrace: number | undefined;
+      let actualOutputForTrace: number | undefined;
+      let actualCostForTrace: number | undefined;
       if (status === 'succeeded' || status === 'queued' || status === 'running') {
         const usageRec = parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult)
           ? (parsedResult as Record<string, unknown>).usage
@@ -4199,20 +4229,48 @@ export class ComputeRegistry {
         const actualOutputTokens = reportedOut !== undefined
           ? Math.max(0, Math.trunc(reportedOut))
           : estimateTokensFromUnknown(parsedResult);
+        const actualCostMicrousd = reportedCost !== undefined
+          ? Math.max(0, Math.trunc(reportedCost))
+          : estimateCostMicrousd(actualInputTokens, actualOutputTokens);
+        actualInputForTrace = actualInputTokens;
+        actualOutputForTrace = actualOutputTokens;
+        actualCostForTrace = actualCostMicrousd;
         const actualUsage: Partial<BudgetReconcileActual> & { providerRequestId?: string | null } = {
           input_tokens: actualInputTokens,
           output_tokens: actualOutputTokens,
-          actual_cost_microusd: reportedCost !== undefined
-            ? Math.max(0, Math.trunc(reportedCost))
-            : estimateCostMicrousd(actualInputTokens, actualOutputTokens),
+          actual_cost_microusd: actualCostMicrousd,
           providerRequestId: providerRequestId
             ?? (parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult) && typeof (parsedResult as Record<string, unknown>).id === 'string'
               ? String((parsedResult as Record<string, unknown>).id)
               : null),
         };
-        const settlement = await egressSession.succeed(actualUsage);
-        budgetReservationId = settlement.reservationId ?? budgetReservationId;
-        ledgerEntryId = settlement.ledgerEntryId;
+        try {
+          const settlement = await egressSession.succeed(actualUsage);
+          budgetReservationId = settlement.reservationId ?? budgetReservationId;
+          ledgerEntryId = settlement.ledgerEntryId;
+          egressOutcome = settlement.outcome;
+          egressLedgerStatus = settlement.ledgerStatus;
+          egressReconcilePending = settlement.reconcilePending;
+        } catch (reconcileErr) {
+          if (reconcileErr instanceof OutcomeUnknownError) {
+            outcomeUnknownError = new OutcomeUnknownError(reconcileErr.message, {
+              code: reconcileErr.code === 'BUDGET_RECONCILE_PENDING' ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN',
+              reservationId: reconcileErr.reservationId,
+              idempotencyKey: reconcileErr.idempotencyKey,
+              reason: reconcileErr.reason,
+              ledgerStatus: reconcileErr.ledgerStatus,
+              cause: reconcileErr,
+              details: { ...(reconcileErr.details ?? {}), invocationId },
+            });
+            status = 'unknown';
+            errorMessage = outcomeUnknownError.message;
+            egressOutcome = 'outcome_unknown';
+            egressLedgerStatus = (reconcileErr.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched';
+            egressReconcilePending = true;
+          } else {
+            throw reconcileErr;
+          }
+        }
       } else {
         if (providerStatusCode !== undefined) {
           egressSession.permit.recordHttpStatus(providerStatusCode, providerRetryAfter);
@@ -4220,9 +4278,28 @@ export class ComputeRegistry {
         const settlement = await egressSession.fail(providerError ?? new Error(errorMessage ?? 'compute_failed'), {
           errorCode: reconcileErrorCode ?? 'compute_failed',
           recordProviderError: providerStatusCode === undefined,
+          requestSent: transportRequestSent,
+          httpStatus: providerStatusCode,
+          providerRequestId,
         });
         budgetReservationId = settlement.reservationId ?? budgetReservationId;
         ledgerEntryId = settlement.ledgerEntryId;
+        egressOutcome = settlement.outcome;
+        egressLedgerStatus = settlement.ledgerStatus;
+        egressReconcilePending = settlement.reconcilePending;
+        if (settlement.unknownError) {
+          outcomeUnknownError = new OutcomeUnknownError(settlement.unknownError.message, {
+            code: settlement.unknownError.code === 'BUDGET_RECONCILE_PENDING' ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN',
+            reservationId: settlement.unknownError.reservationId,
+            idempotencyKey: settlement.unknownError.idempotencyKey,
+            reason: settlement.unknownError.reason,
+            ledgerStatus: settlement.unknownError.ledgerStatus,
+            cause: settlement.unknownError,
+            details: { ...(settlement.unknownError.details ?? {}), invocationId },
+          });
+          status = 'unknown';
+          errorMessage = outcomeUnknownError.message;
+        }
       }
 
       const durationMs = Math.max(0, Date.now() - startedAt);
@@ -4307,21 +4384,22 @@ export class ComputeRegistry {
           durationMs: prev.durationMs + settledRecord.durationMs,
         };
       }
-      if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId || servedDigestMismatch || ledgerEntryId) {
+      if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId || servedDigestMismatch || ledgerEntryId || outcomeUnknownError || (egressSession.ledgerActive && budgetReservationId)) {
         const scenarioId = audit?.scenarioId ?? model.scenario;
         const taskId = audit?.taskId;
         const requestId = !taskId && !scenarioId ? (audit?.requestId ?? `compute:${settledRecord.id}`) : undefined;
+        const traceAnchor = {
+          owner: scopeOwner,
+          release: model.release,
+          projection: model.projection,
+          ...(taskId ? { taskId } : {}),
+          ...(scenarioId ? { scenarioId } : {}),
+          ...(requestId ? { requestId } : {}),
+          ...((ledgerEntryId || outcomeUnknownError || budgetReservationId) && !taskId ? { externalRunId: settledRecord.id } : {}),
+        };
         await appendTrace(
           this.db,
-          {
-            owner: scopeOwner,
-            release: model.release,
-            projection: model.projection,
-            ...(taskId ? { taskId } : {}),
-            ...(scenarioId ? { scenarioId } : {}),
-            ...(requestId ? { requestId } : {}),
-            ...(ledgerEntryId && !taskId ? { externalRunId: settledRecord.id } : {}),
-          },
+          traceAnchor,
           {
             kind: 'compute',
             invocationId: settledRecord.id,
@@ -4344,6 +4422,32 @@ export class ComputeRegistry {
           client,
           access.dataRequirements(),
         );
+        if (egressSession.ledgerActive && egressOutcome) {
+          await appendTrace(
+            this.db,
+            traceAnchor,
+            {
+              kind: 'model-egress',
+              route: 'compute_registry',
+              provider: ep.name,
+              model: `${ep.name}@${ep.version}`,
+              outcome: egressOutcome,
+              ...(budgetReservationId ? { budgetReservationId } : {}),
+              idempotencyKey: egressSession.idempotencyKey,
+              ...(egressLedgerStatus ? { ledgerStatus: egressLedgerStatus } : {}),
+              ...(egressReconcilePending ? { reconcilePending: true } : {}),
+              ...(ledgerEntryId ? { ledgerEntryId } : {}),
+              ...(actualInputForTrace !== undefined ? { inputTokens: actualInputForTrace } : {}),
+              ...(actualOutputForTrace !== undefined ? { outputTokens: actualOutputForTrace } : {}),
+              ...(actualCostForTrace !== undefined ? { actualCostMicrousd: actualCostForTrace } : {}),
+            },
+            client,
+            access.dataRequirements(),
+          );
+        }
+      }
+      if (outcomeUnknownError) {
+        throw outcomeUnknownError;
       }
       if (servedDigestMismatchError) {
         throw servedDigestMismatchError;
@@ -4353,7 +4457,9 @@ export class ComputeRegistry {
       }
       return enrichedRecord;
     } catch (err) {
-      await egressSession.fail(err, { recordProviderError: false });
+      if (!(err instanceof OutcomeUnknownError)) {
+        await egressSession.fail(err, { recordProviderError: false });
+      }
       throw err;
     } finally {
       await egressSession.release();

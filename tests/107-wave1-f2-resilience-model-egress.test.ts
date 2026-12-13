@@ -34,6 +34,7 @@ import { ExecutionTrace } from '../packages/runtime/execution-trace.js';
 import { Functions, type FunctionContext } from '../packages/runtime/functions.js';
 import {
   ModelEgressGateway,
+  OutcomeUnknownError,
   setModelClearance,
   type BudgetReconcileRequest,
   type BudgetReservationRequest,
@@ -68,27 +69,81 @@ type MockLedgerMode =
   | { kind: 'invalid_schema' }
   | { kind: 'hang'; delayMs: number };
 
+type MockDispatchMode =
+  | { kind: 'ok' }
+  | { kind: 'http_error'; status: number; body?: string }
+  | { kind: 'hang'; delayMs: number }
+  | { kind: 'malformed_json' };
+
+type MockReconcileMode =
+  | { kind: 'ok' }
+  | { kind: 'http_error'; status: number }
+  | { kind: 'hang'; delayMs: number };
+
 interface RecordedReservation {
   headers: IncomingMessage['headers'];
   body: BudgetReservationRequest;
   reservationId: string;
 }
 
+interface RecordedDispatch {
+  reservationId: string;
+  headers: IncomingMessage['headers'];
+}
+
 interface RecordedReconcile {
   reservationId: string;
   body: BudgetReconcileRequest;
-  ledgerEntryId: string;
+  ledgerEntryId: string | null;
+  status: 'settled' | 'released' | 'held_unknown' | 'expired_held_unknown';
+}
+
+interface MockReservationEntry {
+  reservationId: string;
+  idempotencyKey: string;
+  reservedTokens: number;
+  reservedMicrousd: number;
+  expiresAtMs: number;
+  status: 'reserved' | 'dispatched' | 'held_unknown' | 'expired_held_unknown' | 'settled' | 'released';
+  reservedHeld: number;
+  actualSettled: number;
+  ledgerEntryId: string | null;
+  settledPayloadDigest?: string;
+  settledOutcome?: BudgetReconcileRequest['outcome'];
+  settledActual?: BudgetReconcileRequest['actual'];
 }
 
 async function startMockAgentsLedger(t: TestContext) {
   let mode: MockLedgerMode = { kind: 'allow' };
+  let dispatchMode: MockDispatchMode = { kind: 'ok' };
+  let reconcileMode: MockReconcileMode = { kind: 'ok' };
+  let clockOffsetMs = 0;
   let remainingBudgetMicrousd = Number.POSITIVE_INFINITY;
   let reservationAttempts = 0;
   const attemptWaiters: Array<{ target: number; resolve: () => void }> = [];
   const reservations: RecordedReservation[] = [];
+  const dispatches: RecordedDispatch[] = [];
   const reconciles: RecordedReconcile[] = [];
-  const activeReservations = new Map<string, { idempotencyKey: string; reservedMicrousd: number; settled?: RecordedReconcile }>();
+  const activeReservations = new Map<string, MockReservationEntry>();
   const byIdempotencyKey = new Map<string, { reservationId: string; bodyDigest: string }>();
+
+  const nowMs = () => Date.now() + clockOffsetMs;
+
+  const sweepExpirations = () => {
+    const current = nowMs();
+    for (const entry of activeReservations.values()) {
+      if (current <= entry.expiresAtMs) continue;
+      if (entry.status === 'reserved') {
+        // Un-dispatched lease expired before outbound send: safe to release hold.
+        entry.status = 'released';
+        remainingBudgetMicrousd += entry.reservedHeld;
+        entry.reservedHeld = 0;
+      } else if (entry.status === 'dispatched' || entry.status === 'held_unknown') {
+        // Conservative hold invariant: dispatched or held_unknown NEVER auto-releases on expiry!
+        entry.status = 'expired_held_unknown';
+      }
+    }
+  };
 
   const recordReservationAttempt = () => {
     reservationAttempts += 1;
@@ -103,6 +158,7 @@ async function startMockAgentsLedger(t: TestContext) {
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = req.url ?? '';
     const rawBody = await readRequestBody(req);
+    sweepExpirations();
 
     if (req.method === 'POST' && url === '/v1/budgets/reservations') {
       recordReservationAttempt();
@@ -200,9 +256,9 @@ async function startMockAgentsLedger(t: TestContext) {
           reservation_id: existing.reservationId,
           status: 'reserved',
           replayed: true,
-          expires_at: new Date(Date.now() + body.lease_ttl_seconds * 1000).toISOString(),
+          expires_at: new Date(entry.expiresAtMs).toISOString(),
           reserved: {
-            tokens: body.estimate.input_tokens + body.estimate.max_output_tokens,
+            tokens: entry.reservedTokens,
             cost_microusd: entry.reservedMicrousd,
           },
         }));
@@ -226,8 +282,20 @@ async function startMockAgentsLedger(t: TestContext) {
 
       remainingBudgetMicrousd -= estimatedCost;
       const reservationId = `res_${randomUUID()}`;
+      const expiresAtMs = nowMs() + body.lease_ttl_seconds * 1000;
+      const reservedTokens = body.estimate.input_tokens + body.estimate.max_output_tokens;
       byIdempotencyKey.set(body.idempotency_key, { reservationId, bodyDigest });
-      activeReservations.set(reservationId, { idempotencyKey: body.idempotency_key, reservedMicrousd: estimatedCost });
+      activeReservations.set(reservationId, {
+        reservationId,
+        idempotencyKey: body.idempotency_key,
+        reservedTokens,
+        reservedMicrousd: estimatedCost,
+        expiresAtMs,
+        status: 'reserved',
+        reservedHeld: estimatedCost,
+        actualSettled: 0,
+        ledgerEntryId: null,
+      });
       reservations.push({ headers: req.headers, body, reservationId });
 
       res.writeHead(201, { 'content-type': 'application/json' });
@@ -235,11 +303,80 @@ async function startMockAgentsLedger(t: TestContext) {
         reservation_id: reservationId,
         status: 'reserved',
         replayed: false,
-        expires_at: new Date(Date.now() + body.lease_ttl_seconds * 1000).toISOString(),
+        expires_at: new Date(expiresAtMs).toISOString(),
         reserved: {
-          tokens: body.estimate.input_tokens + body.estimate.max_output_tokens,
+          tokens: reservedTokens,
           cost_microusd: estimatedCost,
         },
+      }));
+      return;
+    }
+
+    const dispatchMatch = /^\/v1\/budgets\/reservations\/([^/]+)\/dispatch$/.exec(url);
+    if (req.method === 'POST' && dispatchMatch) {
+      const reservationId = decodeURIComponent(dispatchMatch[1]!);
+      if (dispatchMode.kind === 'hang') {
+        await delay(dispatchMode.delayMs);
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ reservation_id: reservationId, status: 'dispatched' }));
+        }
+        return;
+      }
+      if (dispatchMode.kind === 'http_error') {
+        res.writeHead(dispatchMode.status, { 'content-type': 'application/json' });
+        res.end(dispatchMode.body ?? JSON.stringify({ error: { code: 'DISPATCH_FENCE_ERROR', message: `Injected dispatch HTTP ${dispatchMode.status}` } }));
+        return;
+      }
+      if (dispatchMode.kind === 'malformed_json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{bad-dispatch-json');
+        return;
+      }
+      const entry = activeReservations.get(reservationId);
+      if (!entry) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Reservation not found' } }));
+        return;
+      }
+      if (entry.status === 'settled' || entry.status === 'released') {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'DISPATCH_CONFLICT', retryable: false, message: 'Reservation already terminal' } }));
+        return;
+      }
+      const replayed = entry.status !== 'reserved';
+      if (entry.status === 'reserved') {
+        entry.status = 'dispatched';
+      }
+      dispatches.push({ reservationId, headers: req.headers });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        reservation_id: reservationId,
+        status: entry.status,
+        replayed,
+        dispatched_at: new Date(nowMs()).toISOString(),
+      }));
+      return;
+    }
+
+    const getMatch = /^\/v1\/budgets\/reservations\/([^/]+)$/.exec(url);
+    if (req.method === 'GET' && getMatch) {
+      const reservationId = decodeURIComponent(getMatch[1]!);
+      const entry = activeReservations.get(reservationId);
+      if (!entry) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Reservation not found' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        reservation_id: entry.reservationId,
+        idempotency_key: entry.idempotencyKey,
+        status: entry.status,
+        expires_at: new Date(entry.expiresAtMs).toISOString(),
+        reserved_held: entry.reservedHeld,
+        actual_settled: entry.actualSettled,
+        ledger_entry_id: entry.ledgerEntryId,
       }));
       return;
     }
@@ -247,6 +384,19 @@ async function startMockAgentsLedger(t: TestContext) {
     const reconcileMatch = /^\/v1\/budgets\/reservations\/([^/]+)\/reconcile$/.exec(url);
     if (req.method === 'POST' && reconcileMatch) {
       const reservationId = decodeURIComponent(reconcileMatch[1]!);
+      if (reconcileMode.kind === 'hang') {
+        await delay(reconcileMode.delayMs);
+        if (!res.writableEnded) {
+          res.writeHead(504, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'TIMEOUT', message: 'Reconcile timed out' } }));
+        }
+        return;
+      }
+      if (reconcileMode.kind === 'http_error') {
+        res.writeHead(reconcileMode.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'RECONCILE_ERROR', message: `Injected reconcile HTTP ${reconcileMode.status}` } }));
+        return;
+      }
       const entry = activeReservations.get(reservationId);
       if (!entry) {
         res.writeHead(404, { 'content-type': 'application/json' });
@@ -254,32 +404,82 @@ async function startMockAgentsLedger(t: TestContext) {
         return;
       }
       const body = JSON.parse(rawBody) as BudgetReconcileRequest;
-      if (entry.settled) {
+      const settlementSig = digest({ outcome: body.outcome, actual: body.actual });
+
+      if (entry.status === 'settled') {
+        if (entry.settledPayloadDigest !== settlementSig) {
+          res.writeHead(409, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            error: {
+              code: 'RECONCILE_CONFLICT',
+              retryable: false,
+              message: 'Reservation already settled with conflicting outcome or actuals',
+            },
+          }));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({
-          ledger_entry_id: entry.settled.ledgerEntryId,
+          ledger_entry_id: entry.ledgerEntryId,
           reservation_id: reservationId,
           status: 'settled',
-          outcome: entry.settled.body.outcome,
+          outcome: entry.settledOutcome,
           replayed: true,
           settled: {
-            tokens: entry.settled.body.actual.input_tokens + entry.settled.body.actual.output_tokens,
-            cost_microusd: entry.settled.body.actual.actual_cost_microusd,
+            tokens: (entry.settledActual?.input_tokens ?? 0) + (entry.settledActual?.output_tokens ?? 0),
+            cost_microusd: entry.actualSettled,
           },
           released: {
             tokens: 0,
-            cost_microusd: Math.max(0, entry.reservedMicrousd - entry.settled.body.actual.actual_cost_microusd),
+            cost_microusd: Math.max(0, entry.reservedMicrousd - entry.actualSettled),
           },
+          reserved_held: 0,
+          actual_settled: entry.actualSettled,
+        }));
+        return;
+      }
+
+      if (body.outcome === 'outcome_unknown') {
+        const replayed = entry.status === 'held_unknown' || entry.status === 'expired_held_unknown';
+        if (entry.status !== 'expired_held_unknown') {
+          entry.status = 'held_unknown';
+        }
+        // Conservative hold: 100% of reserved estimate remains held (`reservedHeld` unchanged, `remainingBudget` unchanged).
+        const record: RecordedReconcile = { reservationId, body, ledgerEntryId: null, status: entry.status };
+        reconciles.push(record);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ledger_entry_id: null,
+          reservation_id: reservationId,
+          status: entry.status,
+          outcome: 'outcome_unknown',
+          replayed,
+          held: {
+            tokens: entry.reservedTokens,
+            cost_microusd: entry.reservedHeld,
+          },
+          settled: { tokens: 0, cost_microusd: 0 },
+          released: { tokens: 0, cost_microusd: 0 },
+          reserved_held: entry.reservedHeld,
+          actual_settled: 0,
         }));
         return;
       }
 
       const settledCost = body.outcome === 'succeeded' ? body.actual.actual_cost_microusd : 0;
-      const releasedCost = Math.max(0, entry.reservedMicrousd - settledCost);
-      remainingBudgetMicrousd += releasedCost;
+      const releasedCost = Math.max(0, entry.reservedHeld - settledCost);
+      const extraCharge = Math.max(0, settledCost - entry.reservedHeld);
+      remainingBudgetMicrousd = remainingBudgetMicrousd + releasedCost - extraCharge;
       const ledgerEntryId = `le_${randomUUID()}`;
-      const record: RecordedReconcile = { reservationId, body, ledgerEntryId };
-      entry.settled = record;
+      entry.status = 'settled';
+      entry.reservedHeld = 0;
+      entry.actualSettled = settledCost;
+      entry.ledgerEntryId = ledgerEntryId;
+      entry.settledPayloadDigest = settlementSig;
+      entry.settledOutcome = body.outcome;
+      entry.settledActual = body.actual;
+
+      const record: RecordedReconcile = { reservationId, body, ledgerEntryId, status: 'settled' };
       reconciles.push(record);
 
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -290,13 +490,15 @@ async function startMockAgentsLedger(t: TestContext) {
         outcome: body.outcome,
         replayed: false,
         settled: {
-          tokens: body.actual.input_tokens + body.actual.output_tokens,
+          tokens: body.outcome === 'succeeded' ? body.actual.input_tokens + body.actual.output_tokens : 0,
           cost_microusd: settledCost,
         },
         released: {
-          tokens: 0,
+          tokens: body.outcome === 'succeeded' ? 0 : entry.reservedTokens,
           cost_microusd: releasedCost,
         },
+        reserved_held: 0,
+        actual_settled: settledCost,
       }));
       return;
     }
@@ -313,6 +515,7 @@ async function startMockAgentsLedger(t: TestContext) {
   return {
     baseUrl,
     reservations,
+    dispatches,
     reconciles,
     setMode(next: MockLedgerMode) {
       mode = next;
@@ -320,14 +523,32 @@ async function startMockAgentsLedger(t: TestContext) {
         remainingBudgetMicrousd = next.budgetMicrousd ?? Number.POSITIVE_INFINITY;
       }
     },
+    setDispatchMode(next: MockDispatchMode) {
+      dispatchMode = next;
+    },
+    setReconcileMode(next: MockReconcileMode) {
+      reconcileMode = next;
+    },
+    advanceTimeMs(ms: number) {
+      clockOffsetMs += ms;
+      sweepExpirations();
+    },
+    getReservationState(reservationId: string) {
+      sweepExpirations();
+      return activeReservations.get(reservationId);
+    },
     resetCounts() {
       reservationAttempts = 0;
+      clockOffsetMs = 0;
       reservations.length = 0;
+      dispatches.length = 0;
       reconciles.length = 0;
       activeReservations.clear();
       byIdempotencyKey.clear();
       remainingBudgetMicrousd = Number.POSITIVE_INFINITY;
       mode = { kind: 'allow' };
+      dispatchMode = { kind: 'ok' };
+      reconcileMode = { kind: 'ok' };
     },
     reservationAttemptCount: () => reservationAttempts,
     waitForReservationAttempts(target: number, timeoutMs = 5000): Promise<void> {
@@ -345,14 +566,19 @@ async function startMockAgentsLedger(t: TestContext) {
         });
       });
     },
-    remainingBudget: () => remainingBudgetMicrousd,
+    remainingBudget: () => {
+      sweepExpirations();
+      return remainingBudgetMicrousd;
+    },
   };
 }
 
 type MockProviderMode =
   | { kind: 'ok'; delayMs?: number; gate?: Promise<void> }
   | { kind: 'http_error'; status: number }
-  | { kind: 'hang'; delayMs: number };
+  | { kind: 'hang'; delayMs: number }
+  | { kind: 'disconnect_after_headers' }
+  | { kind: 'disconnect_after_accept' };
 
 async function startMockModelProvider(t: TestContext) {
   let mode: MockProviderMode = { kind: 'ok' };
@@ -365,6 +591,29 @@ async function startMockModelProvider(t: TestContext) {
     try { parsedBody = rawBody ? JSON.parse(rawBody) : null; } catch { /* keep string */ }
     requests.push({ path: url, body: parsedBody });
 
+    if (mode.kind === 'disconnect_after_accept') {
+      res.socket?.destroy();
+      return;
+    }
+    if (mode.kind === 'disconnect_after_headers') {
+      if (url === '/v1/chat/completions') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'x-request-id': `prov_drop_${requests.length}`,
+        });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'partial-' } }] })}\n\n`);
+      } else {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'x-request-id': `prov_drop_${requests.length}`,
+          'content-length': '2048',
+        });
+        res.write('{"partial":true');
+      }
+      await delay(15);
+      res.socket?.destroy();
+      return;
+    }
     if (mode.kind === 'hang') {
       await delay(mode.delayMs);
       if (!res.writableEnded) {
@@ -1082,6 +1331,7 @@ test('3. Zero-bypass ModelEgress across ALL 5 paths (ComputeRegistry, ComponentM
   assert.equal(trialRes.changes.objectsEdited, 1);
   assert.equal(provider.count(), 5);
   assert.equal(ledger.reservations.length, 5);
+  assert.equal(ledger.dispatches.length, 5, 'All 5 model paths must execute the pre-send dispatch fence');
   assert.equal(ledger.reconciles.length, 5);
   assert.equal(ledger.reservations[4]!.body.context.route, 'trial_workflow_step');
   assert.equal(ledger.reservations[4]!.body.context.workflow_id, savedWf.id);
@@ -1369,7 +1619,7 @@ test('4. Comprehensive Fail-Closed Matrix (unconfigured, unreachable, timeout, 5
   assert.equal(provider.count(), 0, 'trial_workflow_step kill-switch must emit 0 provider HTTP requests');
 });
 
-test('5. Provider failure after reserve releases reservation cleanly via reconcile(outcome="failed", actual=0), and concurrent contention enforces tight ledger budget with 0 extra provider requests', async t => {
+test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, post-send disconnect/timeout/5xx hold conservatively as outcome_unknown with 0 retries, and concurrent contention enforces tight budget', async t => {
   const f = await setupRichFixture(t);
   const ledger = await startMockAgentsLedger(t);
   const provider = await startMockModelProvider(t);
@@ -1378,8 +1628,9 @@ test('5. Provider failure after reserve releases reservation cleanly via reconci
     baseUrl: ledger.baseUrl,
     tenantId: TENANT_UUID,
     timeoutMs: 3000,
+    reconcileMaxRetries: 0,
   });
-  const modelEgress = new ModelEgressGateway({ db: f.db, ledger: ledgerClient });
+  const modelEgress = new ModelEgressGateway({ db: f.db, ledger: ledgerClient, defaultLeaseTtlSeconds: 60 });
   const compute = new ComputeRegistry(f.db, { allowLocalHttp: true, modelEgress });
 
   const ep = await compute.register(f.access, f.model, {
@@ -1392,55 +1643,96 @@ test('5. Provider failure after reserve releases reservation cleanly via reconci
     outputSchema: { type: 'object' },
   });
 
-  // 5a. Provider returns HTTP 500 after reserve -> Foundry calls reconcile(outcome="failed", actual=0) to release hold!
+  // 5a. Provably unsent: dispatch fence failure aborts BEFORE outbound HTTP -> 0 provider requests & reconcile(outcome="unsent", actual=0)!
   ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
-  provider.setMode({ kind: 'http_error', status: 500 });
-  const failedInv = await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'trigger 500' } });
-  assert.equal(failedInv.status, 'failed');
-  assert.equal(provider.count(), 1);
-  assert.equal(ledger.reservations.length, 1);
-  assert.equal(ledger.reconciles.length, 1);
-  assert.equal(ledger.reconciles[0]!.body.outcome, 'failed');
-  assert.deepEqual(ledger.reconciles[0]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
-  assert.equal(ledger.reconciles[0]!.body.error_code, 'http_500');
-  assert.equal(ledger.remainingBudget(), 100_000, 'Full reserved budget must be released after provider 500');
-
-  // 5b. Provider times out after reserve -> Foundry calls reconcile(outcome="failed", actual=0) to release hold!
-  provider.setMode({ kind: 'hang', delayMs: 1200 });
-  const timedOutInv = await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'trigger timeout' } });
-  assert.ok(timedOutInv.status === 'failed' || timedOutInv.status === 'unknown');
-  assert.equal(ledger.reservations.length, 2);
-  assert.equal(ledger.reconciles.length, 2);
-  assert.equal(ledger.reconciles[1]!.body.outcome, 'failed');
-  assert.deepEqual(ledger.reconciles[1]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
-  assert.equal(ledger.remainingBudget(), 100_000, 'Full reserved budget must be released after provider timeout');
-
-  // 5c. ComponentModels provider 500 after reserve -> reconcile(outcome="failed", actual=0)
-  await setModelClearance(f.db, {
-    owner: principal.owner,
-    provider: 'flaky-stream',
-    model: 'stream-v1',
-    clearance: { sensitivity: 'INTERNAL', compartments: [] },
-  });
-  provider.setMode({ kind: 'http_error', status: 500 });
-  const cm = new ComponentModels(
-    f.db,
-    { S: { provider: 'flaky-stream', model: 'stream-v1', endpoint: `${provider.baseUrl}/v1/chat/completions`, secret: 'k', maxTokens: 32 } },
-    { get: async () => 'sec' },
-    fetch,
-    { modelEgress, allowLocalHttp: true },
-  );
+  ledger.setDispatchMode({ kind: 'http_error', status: 503 });
   await assert.rejects(
-    cm.generate('S', [{ role: 'user', content: 'fail me' }], { principal, objects: f.objects, signal: AbortSignal.timeout(5000) }, AbortSignal.timeout(5000)).next(),
-    ServiceUnavailable,
+    compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'dispatch-blocked' } }),
+    err => err instanceof ServiceUnavailable && err.details?.reason === 'dispatch_fence_unavailable',
   );
-  assert.equal(ledger.reservations.length, 3);
-  assert.equal(ledger.reconciles.length, 3);
-  assert.equal(ledger.reconciles[2]!.body.outcome, 'failed');
-  assert.deepEqual(ledger.reconciles[2]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
-  assert.equal(ledger.remainingBudget(), 100_000, 'Full reserved budget must be released after ComponentModels provider 500');
+  assert.equal(provider.count(), 0, 'Dispatch fence failure must emit 0 provider HTTP requests');
+  assert.equal(ledger.reservations.length, 1);
+  assert.equal(ledger.dispatches.length, 0);
+  assert.equal(ledger.reconciles.length, 1);
+  assert.equal(ledger.reconciles[0]!.body.outcome, 'unsent');
+  assert.deepEqual(ledger.reconciles[0]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
+  const unsentState = await modelEgress.readLedgerReservation(ledger.reservations[0]!.reservationId);
+  assert.equal(unsentState.reserved_held, 0);
+  assert.equal(unsentState.actual_settled, 0);
+  assert.equal(ledger.remainingBudget(), 100_000, 'Full reserved budget must be released for provably unsent dispatch fence failure');
+  ledger.setDispatchMode({ kind: 'ok' });
 
-  // 5d. Concurrent contention: 6 simultaneous ModelEgress / ComputeRegistry calls racing against a tight budget for ONLY 2 reservations!
+  // 5b. Provably unsent: ECONNREFUSED before TCP connect -> 0 provider requests & reconcile(outcome="unsent", actual=0)!
+  const closedPort = await getUnreachableLoopbackPort();
+  const deadEp = await compute.register(f.access, f.model, {
+    name: 'dead-llm',
+    version: '1.0.0',
+    kind: 'llm_model',
+    endpointUrl: `http://127.0.0.1:${closedPort}/compute/infer`,
+    timeoutMs: 1000,
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+  });
+  const refusedInv = await compute.invoke(f.access, f.model, { endpointId: deadEp.id, input: { prompt: 'conn-refused' } });
+  assert.equal(refusedInv.status, 'failed');
+  assert.equal(provider.count(), 0, 'ECONNREFUSED must emit 0 provider HTTP requests');
+  assert.equal(ledger.reconciles[1]!.body.outcome, 'unsent');
+  assert.deepEqual(ledger.reconciles[1]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
+  assert.equal(ledger.remainingBudget(), 100_000, 'Full reserved budget must be released for pre-connect ECONNREFUSED');
+
+  // 5c. Explicitly unbilled: Provider returns pre-execution HTTP 400 (and HTTP 429) with zero usage -> provider_requests=1, failed_unbilled, 100% released!
+  provider.setMode({ kind: 'http_error', status: 400 });
+  const unbilledInv = await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'invalid-payload-400' } });
+  assert.equal(unbilledInv.status, 'failed');
+  assert.equal(provider.count(), 1);
+  assert.equal(ledger.reconciles[2]!.body.outcome, 'failed_unbilled');
+  assert.deepEqual(ledger.reconciles[2]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
+  assert.equal(ledger.reconciles[2]!.body.error_code, 'http_400');
+  const unbilledState = await modelEgress.readLedgerReservation(ledger.reservations[2]!.reservationId);
+  assert.equal(unbilledState.reserved_held, 0);
+  assert.equal(unbilledState.actual_settled, 0);
+  assert.equal(ledger.remainingBudget(), 100_000, 'Full reserved budget must be released after explicit unbilled HTTP 400');
+
+  // 5d. Post-send ambiguity: Provider accepts request and returns HTTP 500 or times out -> MUST NOT release hold; holds 100% as held_unknown & throws non-retryable OUTCOME_UNKNOWN!
+  provider.setMode({ kind: 'http_error', status: 500 });
+  let err500: unknown;
+  try {
+    await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'ambiguous-500' } });
+  } catch (err) {
+    err500 = err;
+  }
+  assert.ok(err500 instanceof OutcomeUnknownError, 'Post-send HTTP 500 must throw non-retryable OutcomeUnknownError');
+  assert.equal(err500.code, 'OUTCOME_UNKNOWN');
+  assert.equal(err500.retryable, false);
+  assert.equal(err500.reservationId, ledger.reservations[3]!.reservationId);
+  assert.ok(err500.idempotencyKey.length > 0);
+  assert.equal(provider.count(), 2, 'Zero duplicate retry after post-send 500');
+  assert.equal(ledger.reconciles[3]!.body.outcome, 'outcome_unknown');
+  const held500State = await modelEgress.readLedgerReservation(err500.reservationId);
+  assert.equal(held500State.status, 'held_unknown');
+  assert.ok((held500State.reserved_held ?? 0) > 0, '100% of reserved estimate must remain conservatively held');
+  assert.equal(held500State.actual_settled, 0);
+  assert.equal(ledger.remainingBudget(), 100_000 - (held500State.reserved_held ?? 0));
+
+  // Post-send read timeout also retains 100% hold as held_unknown with zero retry!
+  provider.setMode({ kind: 'hang', delayMs: 900 });
+  let errTimeout: unknown;
+  try {
+    await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'ambiguous-timeout' } });
+  } catch (err) {
+    errTimeout = err;
+  }
+  assert.ok(errTimeout instanceof OutcomeUnknownError);
+  assert.equal(errTimeout.code, 'OUTCOME_UNKNOWN');
+  assert.equal(errTimeout.retryable, false);
+  assert.equal(provider.count(), 3, 'Zero duplicate retry after post-send read timeout');
+  assert.equal(ledger.reconciles[4]!.body.outcome, 'outcome_unknown');
+  const heldTimeoutState = await modelEgress.readLedgerReservation(errTimeout.reservationId);
+  assert.equal(heldTimeoutState.status, 'held_unknown');
+  assert.ok((heldTimeoutState.reserved_held ?? 0) > 0);
+  assert.equal(heldTimeoutState.actual_settled, 0);
+
+  // 5e. Concurrent contention: 6 simultaneous ModelEgress / ComputeRegistry calls racing against a tight budget for ONLY 2 reservations!
   ledger.resetCounts();
   provider.reset();
   // Each compute call estimates input_tokens (~10) + max_output_tokens (1024) => estimated_cost_microusd = ~3082.
@@ -1472,13 +1764,14 @@ test('5. Provider failure after reserve releases reservation cleanly via reconci
   }
   assert.equal(provider.count(), 2, 'Mock provider MUST receive exactly 2 HTTP requests (0 extra requests from blocked racers)');
   assert.equal(ledger.reservations.length, 2);
+  assert.equal(ledger.dispatches.length, 2);
   assert.equal(ledger.reconciles.length, 2);
   for (const r of succeeded) {
     assert.ok((r.value as { ledgerEntryId?: string }).ledgerEntryId?.startsWith('le_'));
   }
 });
 
-test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Agents Ledger + mock Provider happy path & fail-closed 0-request proof', async t => {
+test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Agents Ledger + countable mock Provider — happy path, unsent/unbilled, mid-stream disconnect, past-expiry conservative hold, and late receipt replay/conflict', async t => {
   const distRoot = resolve('dist/engine');
   if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
     t.skip('dist/engine not built');
@@ -1488,9 +1781,11 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
   const distCompute = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/compute-registry.js')).href);
+  const distComponentModels = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/component-models.js')).href);
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
+  const distObjects = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/objects.js')).href);
   const distTrace = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/execution-trace.js')).href);
 
   const schema = 'eigos_dist_f2_' + randomUUID().replaceAll('-', '');
@@ -1507,8 +1802,10 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
     baseUrl: ledger.baseUrl,
     tenantId: TENANT_UUID,
     timeoutMs: 3000,
+    leaseTtlSeconds: 30,
+    reconcileMaxRetries: 0,
   });
-  const gateway = new distModelEgress.ModelEgressGateway({ db, ledger: ledgerClient });
+  const gateway = new distModelEgress.ModelEgressGateway({ db, ledger: ledgerClient, defaultLeaseTtlSeconds: 30 });
 
   const def = {
     id: 'DistF2Fixture',
@@ -1557,19 +1854,26 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
     outputSchema: { type: 'object' },
   });
 
-  // Happy path via compiled dist/engine
+  // 6a. Happy path via compiled dist/engine: reserve -> dispatch -> provider -> reconcile(succeeded)
   const inv = await compute.invoke(access, model, { endpointId: ep.id, input: { hello: 'dist-engine' } });
   assert.equal(inv.status, 'succeeded');
   assert.equal(provider.count(), 1);
   assert.equal(ledger.reservations.length, 1);
+  assert.equal(ledger.dispatches.length, 1);
   assert.equal(ledger.reconciles.length, 1);
   const expectedLedgerEntryId = ledger.reconciles[0]!.ledgerEntryId;
+  assert.ok(expectedLedgerEntryId);
   assert.equal(inv.ledgerEntryId, expectedLedgerEntryId);
+  const happyReadback = await gateway.readLedgerReservation(ledger.reservations[0]!.reservationId);
+  assert.equal(happyReadback.status, 'settled');
+  assert.equal(happyReadback.reserved_held, 0);
+  assert.equal(happyReadback.actual_settled, 150);
+  assert.equal(happyReadback.ledger_entry_id, expectedLedgerEntryId);
 
   const trace = await new distTrace.ExecutionTrace(db, metadata).read(access, def.id, { externalRunId: inv.id });
   assert.ok(trace.events.some((ev: Record<string, unknown>) => ev.kind === 'compute' && ev.ledgerEntryId === expectedLedgerEntryId));
 
-  // Fail-closed via compiled dist/engine: KILL_SWITCH_ACTIVE -> 0 extra provider calls!
+  // 6b. Fail-closed via compiled dist/engine: KILL_SWITCH_ACTIVE -> 0 extra provider calls!
   ledger.setMode({ kind: 'kill_switch', scopeLevel: 'global' });
   await assert.rejects(
     compute.invoke(access, model, { endpointId: ep.id, input: { hello: 'blocked-dist' } }),
@@ -1580,9 +1884,184 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
       && err.scopeLevel === 'global',
   );
   assert.equal(provider.count(), 1, 'Compiled dist/engine must emit 0 additional provider HTTP requests on kill switch');
+
+  // 6c. Compiled dist/engine: Provably unsent (dispatch fence 503) & Explicitly unbilled (HTTP 429) release 100% hold!
+  ledger.resetCounts();
+  provider.reset();
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 10_000 });
+  ledger.setDispatchMode({ kind: 'http_error', status: 503 });
+  await assert.rejects(
+    compute.invoke(access, model, { endpointId: ep.id, input: { hello: 'unsent-dist' } }),
+    (err: { code?: string }) => err.code === 'UNAVAILABLE',
+  );
+  assert.equal(provider.count(), 0, 'Provably unsent dispatch fence failure must emit 0 provider requests');
+  const unsentReadback = await gateway.readLedgerReservation(ledger.reservations[0]!.reservationId);
+  assert.equal(unsentReadback.reserved_held, 0);
+  assert.equal(unsentReadback.actual_settled, 0);
+  assert.equal(ledger.remainingBudget(), 10_000);
+  ledger.setDispatchMode({ kind: 'ok' });
+
+  provider.setMode({ kind: 'http_error', status: 429 });
+  const unbilled429 = await compute.invoke(access, model, { endpointId: ep.id, input: { hello: 'unbilled-429' } });
+  assert.equal(unbilled429.status, 'failed');
+  assert.equal(provider.count(), 1);
+  assert.equal(ledger.reconciles[1]!.body.outcome, 'failed_unbilled');
+  const unbilled429Readback = await gateway.readLedgerReservation(ledger.reservations[1]!.reservationId);
+  assert.equal(unbilled429Readback.reserved_held, 0);
+  assert.equal(unbilled429Readback.actual_settled, 0);
+  assert.equal(ledger.remainingBudget(), 10_000);
+
+  // 6d. Compiled dist/engine: Provider accepts SSE request, emits partial chunk, then destroys socket ->
+  //     NO retry (requests_received stays strictly 1), non-retryable OUTCOME_UNKNOWN with reservation_id,
+  //     100% hold retained EVEN PAST lease expiry against concurrent new calls (0 extra provider calls!),
+  //     then late final receipt settles idempotently and rejects conflicting receipt with 409 RECONCILE_CONFLICT!
+  ledger.resetCounts();
+  provider.reset();
+  // Budget fits ONLY 1 reservation (ComponentModels maxTokens=1024 -> estimate ~3080 microusd < 4500 < 2 * 3080)!
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 4_500 });
+  await distModelEgress.setModelClearance(db, {
+    owner: principal.owner,
+    provider: 'dist-stream',
+    model: 'stream-drop-v1',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
+  const distCm = new distComponentModels.ComponentModels(
+    db,
+    {
+      DropStream: {
+        provider: 'dist-stream',
+        model: 'stream-drop-v1',
+        endpoint: `${provider.baseUrl}/v1/chat/completions`,
+        secret: 'k',
+        maxTokens: 1024,
+      },
+    },
+    { get: async () => 'sec' },
+    fetch,
+    { modelEgress: gateway, allowLocalHttp: true },
+  );
+  provider.setMode({ kind: 'disconnect_after_headers' });
+  const distOpId = `dist-drop-op-${randomUUID()}`;
+  const receivedChunks: string[] = [];
+  let dropErr: unknown;
+  try {
+    for await (const chunk of distCm.generate(
+      'DropStream',
+      [{ role: 'user', content: 'stream and drop mid-flight' }],
+      { principal, objects: new distObjects.Objects(db, model, access), signal: AbortSignal.timeout(5000), operationId: distOpId },
+      AbortSignal.timeout(5000),
+    )) {
+      receivedChunks.push(chunk);
+    }
+  } catch (err) {
+    dropErr = err;
+  }
+  assert.deepEqual(receivedChunks, ['partial-'], 'Provider must have sent headers + partial chunk before destroying socket');
+  assert.equal(provider.count(), 1, 'Foundry MUST NOT retry after post-send mid-stream disconnect (requests_received === 1)');
+  assert.ok(dropErr && typeof dropErr === 'object');
+  const unknown = dropErr as { code?: string; retryable?: boolean; reservationId?: string; idempotencyKey?: string; details?: Record<string, unknown> };
+  assert.equal(unknown.code, 'OUTCOME_UNKNOWN');
+  assert.equal(unknown.retryable, false);
+  const heldReservationId = unknown.reservationId!;
+  assert.ok(heldReservationId && heldReservationId.startsWith('res_'));
+  assert.ok(unknown.idempotencyKey && unknown.idempotencyKey.length > 0);
+  assert.equal(unknown.details?.reservation_id, heldReservationId);
+  assert.equal(unknown.details?.idempotency_key, unknown.idempotencyKey);
+
+  // Verify ledger state & Foundry PG outbox + execution_trace handle!
+  const heldBeforeExpiry = await gateway.readLedgerReservation(heldReservationId);
+  assert.equal(heldBeforeExpiry.status, 'held_unknown');
+  assert.ok((heldBeforeExpiry.reserved_held ?? 0) >= 3000, '100% of reserved estimate must stay held');
+  assert.equal(heldBeforeExpiry.actual_settled, 0);
+  assert.equal(heldBeforeExpiry.ledger_entry_id, null);
+
+  const outboxHandle = await gateway.getReconciliationHandle(heldReservationId, principal.owner);
+  assert.ok(outboxHandle, 'Recoverable handle must be persisted in model_egress_reconciliations');
+  assert.equal(outboxHandle.reservationId, heldReservationId);
+  assert.equal(outboxHandle.idempotencyKey, unknown.idempotencyKey);
+  assert.equal(outboxHandle.status, 'held_unknown');
+
+  const dropTrace = await new distTrace.ExecutionTrace(db, metadata).read(access, def.id, { externalRunId: distOpId });
+  assert.ok(
+    dropTrace.events.some((ev: Record<string, unknown>) =>
+      ev.kind === 'model-egress'
+      && ev.outcome === 'outcome_unknown'
+      && ev.budgetReservationId === heldReservationId
+      && ev.idempotencyKey === unknown.idempotencyKey,
+    ),
+    'execution_trace must persist recoverable (reservation_id, idempotency_key, outcome_unknown) handle',
+  );
+
+  // Advance clock PAST lease expires_at (30s TTL -> +45s) and fire 4 concurrent requests against remaining budget!
+  ledger.advanceTimeMs(45_000);
+  const expiredReadback = await gateway.readLedgerReservation(heldReservationId);
+  assert.equal(expiredReadback.status, 'expired_held_unknown', 'Past-expiry dispatched/held_unknown must transition to expired_held_unknown without releasing');
+  assert.equal(expiredReadback.reserved_held, heldBeforeExpiry.reserved_held, '100% hold MUST remain retained past expiry');
+  assert.equal(expiredReadback.actual_settled, 0);
+
+  provider.setMode({ kind: 'ok' });
+  const concurrentPastExpiry = await Promise.allSettled(
+    Array.from({ length: 4 }, (_, i) =>
+      compute.invoke(access, model, { endpointId: ep.id, input: { hello: `post-expiry-race-${i}` } }),
+    ),
+  );
+  for (const res of concurrentPastExpiry) {
+    assert.equal(res.status, 'rejected', 'Conservative hold past expiry MUST block overdraft concurrent calls');
+    const reason = (res as PromiseRejectedResult).reason as { code?: string; retryable?: boolean; reason?: string };
+    assert.equal(reason.code, 'BUDGET_EXCEEDED');
+    assert.equal(reason.retryable, false);
+    assert.equal(reason.reason, 'budget_exhausted');
+  }
+  assert.equal(provider.count(), 1, 'Past-expiry conservative hold MUST emit 0 additional provider HTTP requests (requests_received stays strictly 1!)');
+
+  // Late final usage receipt settles expired_held_unknown -> settled with immutable ledger_entry_id!
+  const late1 = await gateway.reconcileReservation({
+    reservationId: heldReservationId,
+    owner: principal.owner,
+    outcome: 'succeeded',
+    actual: { input_tokens: 15, output_tokens: 40, actual_cost_microusd: 420 },
+    providerRequestId: 'prov_late_receipt_1',
+  });
+  assert.equal(late1.ledgerStatus, 'settled');
+  assert.ok(late1.ledgerEntryId?.startsWith('le_'));
+  assert.equal(late1.reconciliation?.replayed, false);
+  const settledReadback = await gateway.readLedgerReservation(heldReservationId);
+  assert.equal(settledReadback.status, 'settled');
+  assert.equal(settledReadback.reserved_held, 0);
+  assert.equal(settledReadback.actual_settled, 420);
+  assert.equal(settledReadback.ledger_entry_id, late1.ledgerEntryId);
+  assert.equal(ledger.remainingBudget(), 4_500 - 420, 'Difference between reserved estimate and actual settled spend is released cleanly');
+
+  // Duplicate identical late receipt -> idempotent replay with EXACT SAME ledger_entry_id!
+  const lateReplay = await gateway.reconcileReservation({
+    reservationId: heldReservationId,
+    owner: principal.owner,
+    outcome: 'succeeded',
+    actual: { input_tokens: 15, output_tokens: 40, actual_cost_microusd: 420 },
+    providerRequestId: 'prov_late_receipt_1',
+  });
+  assert.equal(lateReplay.reconciliation?.replayed, true);
+  assert.equal(lateReplay.ledgerEntryId, late1.ledgerEntryId, 'Duplicate late settlement MUST return identical ledger_entry_id');
+  assert.equal(lateReplay.reconciliation?.reserved_held, 0);
+  assert.equal(lateReplay.reconciliation?.actual_settled, 420);
+
+  // Conflicting late receipt -> 409 RECONCILE_CONFLICT!
+  await assert.rejects(
+    gateway.reconcileReservation({
+      reservationId: heldReservationId,
+      owner: principal.owner,
+      outcome: 'succeeded',
+      actual: { input_tokens: 15, output_tokens: 99, actual_cost_microusd: 999 },
+    }),
+    (err: { code?: string; retryable?: boolean; details?: Record<string, unknown> }) =>
+      err.code === 'CONFLICT'
+      && err.retryable === false
+      && err.details?.ledgerCode === 'RECONCILE_CONFLICT',
+  );
+  assert.equal(ledger.remainingBudget(), 4_500 - 420, 'Conflicting late receipt must not alter settled spend');
 });
 
-test('7. Env-driven FOUNDRY_AGENTS_BUDGET_URL & FOUNDRY_AGENTS_BUDGET_ENFORCE zero-bypass + workflow_step fail-closed + OntologyAgent provider-500 release', async t => {
+test('7. Env-driven FOUNDRY_AGENTS_BUDGET_URL & FOUNDRY_AGENTS_BUDGET_ENFORCE zero-bypass + workflow_step fail-closed + OntologyAgent post-send 500 conservative hold (zero worker retry)', async t => {
   const prevUrl = process.env.FOUNDRY_AGENTS_BUDGET_URL;
   const prevEnforce = process.env.FOUNDRY_AGENTS_BUDGET_ENFORCE;
   const prevWorkflowMode = process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION;
@@ -1625,33 +2104,43 @@ test('7. Env-driven FOUNDRY_AGENTS_BUDGET_URL & FOUNDRY_AGENTS_BUDGET_ENFORCE ze
   );
   assert.equal(provider.count(), 0);
 
-  // 7b. Set FOUNDRY_AGENTS_BUDGET_URL -> default ComputeRegistry automatically reserves & reconciles without explicit injection!
+  // 7b. Set FOUNDRY_AGENTS_BUDGET_URL -> default ComputeRegistry automatically reserves, dispatches & reconciles without explicit injection!
   process.env.FOUNDRY_AGENTS_BUDGET_URL = ledger.baseUrl;
   delete process.env.FOUNDRY_AGENTS_BUDGET_ENFORCE;
   const envOk = await defaultCompute.invoke(f.access, f.model, { endpointId: ep.id, input: { q: 'env-happy' } });
   assert.equal(envOk.status, 'succeeded');
   assert.equal(provider.count(), 1);
   assert.equal(ledger.reservations.length, 1);
+  assert.equal(ledger.dispatches.length, 1);
   assert.equal(ledger.reconciles.length, 1);
   assert.equal(envOk.ledgerEntryId, ledger.reconciles[0]!.ledgerEntryId);
 
-  // 7c. OntologyAgent provider 500 after reserve -> calls reconcile(outcome="failed", actual=0) to release hold!
+  // 7c. OntologyAgent provider 500 after dispatch -> conservative hold (outcome_unknown -> held_unknown) + non-retryable OutcomeUnknownError + Worker fails without retrying!
   const driver = createLoopbackDriver(provider.baseUrl, 'gpt-test-1', 'synthetic-llm');
   const tasks = new Tasks(f.db, f.metadata);
   ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
   provider.setMode({ kind: 'http_error', status: 500 });
   const failingTask = await tasks.submit(principal, { requestId: `agent-500-${randomUUID()}`, message: 'fail at provider' });
-  const claimedFail = await tasks.claim();
-  assert.equal(claimedFail?.id, failingTask.id);
-  const agent = new OntologyAgent(f.db, f.metadata, tasks, f.capabilities, driver);
-  await assert.rejects(agent.run(claimedFail!, AbortSignal.timeout(5000)));
-  assert.equal(provider.count(), 2);
+  const workerFor500 = createWorker(f.db, f.metadata, f.capabilities, driver, process.env, { configuredWorkflows: true });
+  assert.equal(await workerFor500.runOne(), true);
+  // Second worker tick MUST find no retried task (zero duplicate send)!
+  assert.equal(await workerFor500.runOne(), false, 'Worker MUST NOT auto-retry an OutcomeUnknownError task');
+  const [failedAgentTask] = (await f.db.query<{ state: string; error: string }>(
+    `SELECT state, error FROM ${f.db.schema}.tasks WHERE id=$1`,
+    [failingTask.id],
+  )).rows;
+  assert.equal(failedAgentTask?.state, 'failed');
+  assert.match(failedAgentTask?.error ?? '', /outcome is unknown/i);
+  assert.equal(provider.count(), 2, 'OntologyAgent must emit strictly 1 provider call for the failed task (0 retries)');
   assert.equal(ledger.reservations.length, 2);
+  assert.equal(ledger.dispatches.length, 2);
   assert.equal(ledger.reconciles.length, 2);
-  assert.equal(ledger.reconciles[1]!.body.outcome, 'failed');
-  assert.deepEqual(ledger.reconciles[1]!.body.actual, { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 });
-  assert.equal(ledger.remainingBudget(), 100_000, 'OntologyAgent provider 500 must release reservation cleanly');
-  await tasks.finish(claimedFail!, 'failed', null, 'provider 500');
+  assert.equal(ledger.reconciles[1]!.body.outcome, 'outcome_unknown');
+  const heldAgentResId = ledger.reservations[1]!.reservationId;
+  const heldAgentState = ledger.getReservationState(heldAgentResId)!;
+  assert.equal(heldAgentState.status, 'held_unknown');
+  assert.ok(heldAgentState.reservedHeld > 0, '100% hold must be retained on post-send OntologyAgent 500');
+  assert.equal(ledger.remainingBudget(), 100_000 - heldAgentState.reservedHeld);
 
   // 7d. workflow_step fail-closed on BUDGET_EXCEEDED via Worker -> task fails cleanly AND 0 provider requests emitted!
   provider.reset();
@@ -1694,4 +2183,380 @@ test('7. Env-driven FOUNDRY_AGENTS_BUDGET_URL & FOUNDRY_AGENTS_BUDGET_ENFORCE ze
   assert.equal(wfTask?.state, 'failed', 'BUDGET_EXCEEDED (non-retryable) must fail the workflow_step task cleanly');
   assert.match(wfTask?.error ?? '', /budget/i);
   assert.equal(provider.count(), 0, 'workflow_step BUDGET_EXCEEDED must emit 0 provider HTTP requests');
+});
+
+test('8. Reconcile timeout (BUDGET_RECONCILE_PENDING), past-expiry conservative hold, Gateway HTTP late reconciliation & publicError mapping (live mdn-agents-api compatible)', async t => {
+  const f = await setupRichFixture(t);
+  const ledger = await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+
+  // Verify publicError maps OutcomeUnknownError cleanly (HTTP 502, non-retryable, reservation_id + idempotency_key preserved).
+  const mappedUnknown = publicError(new OutcomeUnknownError('Ambiguous post-send outcome', {
+    code: 'OUTCOME_UNKNOWN',
+    reservationId: 'res_test_1',
+    idempotencyKey: 'idem_test_1',
+    ledgerStatus: 'held_unknown',
+  }));
+  assert.equal(mappedUnknown.status, 502);
+  assert.equal(mappedUnknown.code, 'OUTCOME_UNKNOWN');
+  assert.equal(mappedUnknown.retryable, false);
+  assert.equal(mappedUnknown.details?.reservation_id, 'res_test_1');
+  assert.equal(mappedUnknown.details?.idempotency_key, 'idem_test_1');
+
+  const mappedPending = publicError(new OutcomeUnknownError('Reconcile timed out', {
+    code: 'BUDGET_RECONCILE_PENDING',
+    reservationId: 'res_test_2',
+    idempotencyKey: 'idem_test_2',
+    ledgerStatus: 'dispatched',
+  }));
+  assert.equal(mappedPending.status, 502);
+  assert.equal(mappedPending.code, 'BUDGET_RECONCILE_PENDING');
+  assert.equal(mappedPending.retryable, false);
+
+  const ledgerClient = new AgentsBudgetLedgerClient({
+    baseUrl: ledger.baseUrl,
+    tenantId: TENANT_UUID,
+    timeoutMs: 300,
+    leaseTtlSeconds: 20,
+    reconcileMaxRetries: 0,
+  });
+  const modelEgress = new ModelEgressGateway({
+    db: f.db,
+    ledger: ledgerClient,
+    defaultLeaseTtlSeconds: 20,
+    reconcileTimeoutMs: 250,
+  });
+  const compute = new ComputeRegistry(f.db, { allowLocalHttp: true, modelEgress });
+
+  const ep = await compute.register(f.access, f.model, {
+    name: 'reconcile-timeout-llm',
+    version: '1.0.0',
+    kind: 'llm_model',
+    endpointUrl: `${provider.baseUrl}/compute/infer`,
+    timeoutMs: 3000,
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+  });
+
+  // 8a. Reconcile times out after provider returned 200 -> Foundry MUST throw non-retryable BUDGET_RECONCILE_PENDING,
+  //     NOT retry the provider (requests_received === 1), persist outbox handle with reconcilePending=true,
+  //     and ledger MUST keep 100% hold past expiry against concurrent new calls (0 extra provider requests)!
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 4_500 });
+  ledger.setReconcileMode({ kind: 'hang', delayMs: 800 });
+  provider.setMode({ kind: 'ok' });
+
+  let reconcileErr: unknown;
+  try {
+    await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'reconcile-hang' } });
+  } catch (err) {
+    reconcileErr = err;
+  }
+  assert.ok(reconcileErr instanceof OutcomeUnknownError, 'Reconcile timeout after send must throw non-retryable OutcomeUnknownError');
+  assert.equal(reconcileErr.code, 'BUDGET_RECONCILE_PENDING');
+  assert.equal(reconcileErr.retryable, false);
+  assert.equal(provider.count(), 1, 'Reconcile timeout MUST NOT retry the provider HTTP call');
+  const pendingResId = reconcileErr.reservationId;
+  const pendingHandle = await modelEgress.getReconciliationHandle(pendingResId, principal.owner);
+  assert.ok(pendingHandle);
+  assert.equal(pendingHandle.status, 'dispatched');
+  assert.equal(pendingHandle.reconcilePending, true);
+  assert.equal(pendingHandle.idempotencyKey, reconcileErr.idempotencyKey);
+
+  // Advance clock past lease expiry (20s -> +35s): dispatched reservation MUST become expired_held_unknown (100% hold retained!)
+  ledger.setReconcileMode({ kind: 'ok' });
+  ledger.advanceTimeMs(35_000);
+  const expiredDispatched = await modelEgress.readLedgerReservation(pendingResId);
+  assert.equal(expiredDispatched.status, 'expired_held_unknown');
+  assert.ok((expiredDispatched.reserved_held ?? 0) >= 3000);
+  assert.equal(expiredDispatched.actual_settled, 0);
+
+  // Fire 3 concurrent calls past expiry -> ALL MUST fail-closed with BUDGET_EXCEEDED & 0 additional provider requests!
+  const blockedPastExpiry = await Promise.allSettled(
+    Array.from({ length: 3 }, (_, i) =>
+      compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: `overdraft-check-${i}` } }),
+    ),
+  );
+  for (const r of blockedPastExpiry) {
+    assert.equal(r.status, 'rejected');
+    assert.ok((r as PromiseRejectedResult).reason instanceof BudgetExceededError);
+  }
+  assert.equal(provider.count(), 1, 'Zero additional provider requests permitted while expired_held_unknown holds budget');
+
+  // 8b. Gateway HTTP late reconciliation services: list_model_egress_reconciliations + reconcile_model_egress_reservation
+  //     (settle -> replay same ledger_entry_id -> conflicting 409 RECONCILE_CONFLICT)!
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: DEV_TOKEN,
+  });
+  const host = createHostApp(
+    config,
+    f.db,
+    f.capabilities,
+    f.model.document.id,
+    async () => principal,
+    undefined,
+    {
+      licenseGate: false,
+      warmKernel: false,
+      modelEgress,
+      compute: { allowLocalHttp: true, modelEgress },
+    },
+  );
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  const gwBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const postGw = async (operation: string, body: unknown) => {
+    const res = await fetch(`${gwBase}/ontology/services/${operation}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${DEV_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() as Record<string, unknown> };
+  };
+
+  const listed = await postGw('list_model_egress_reconciliations', { status: 'dispatched' });
+  assert.equal(listed.status, 200);
+  const items = listed.json.items as Array<{ reservationId: string; idempotencyKey: string; reconcilePending: boolean }>;
+  assert.ok(items.some(item => item.reservationId === pendingResId && item.reconcilePending === true));
+
+  // Late final settlement via Gateway HTTP!
+  const settledHttp = await postGw('reconcile_model_egress_reservation', {
+    reservationId: pendingResId,
+    outcome: 'succeeded',
+    actual: { input_tokens: 42, output_tokens: 18, actual_cost_microusd: 150 },
+    providerRequestId: 'prov_compute_1',
+  });
+  assert.equal(settledHttp.status, 200, JSON.stringify(settledHttp.json));
+  assert.equal(settledHttp.json.status, 'settled');
+  assert.equal(settledHttp.json.replayed, false);
+  assert.equal(settledHttp.json.reservedHeld, 0);
+  assert.equal(settledHttp.json.actualSettled, 150);
+  const immutableEntryId = String(settledHttp.json.ledgerEntryId);
+  assert.ok(immutableEntryId.startsWith('le_'));
+
+  // Identical replay via Gateway HTTP -> 200, replayed: true, EXACT SAME ledgerEntryId!
+  const replayHttp = await postGw('reconcile_model_egress_reservation', {
+    reservationId: pendingResId,
+    outcome: 'succeeded',
+    actual: { input_tokens: 42, output_tokens: 18, actual_cost_microusd: 150 },
+    providerRequestId: 'prov_compute_1',
+  });
+  assert.equal(replayHttp.status, 200);
+  assert.equal(replayHttp.json.replayed, true);
+  assert.equal(replayHttp.json.ledgerEntryId, immutableEntryId);
+
+  // Conflicting late settlement via Gateway HTTP -> 409 CONFLICT (RECONCILE_CONFLICT)!
+  const conflictHttp = await postGw('reconcile_model_egress_reservation', {
+    reservationId: pendingResId,
+    outcome: 'failed_unbilled',
+    actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+  });
+  assert.equal(conflictHttp.status, 409);
+  assert.equal(conflictHttp.json.code, 'CONFLICT');
+  assert.equal(conflictHttp.json.retryable, false);
+  assert.equal((conflictHttp.json.details as Record<string, unknown>)?.ledgerCode, 'RECONCILE_CONFLICT');
+
+  // After late settlement released reserved - actual (4500 - 150 = 4350 remaining), a new call succeeds cleanly!
+  assert.equal(ledger.remainingBudget(), 4_500 - 150);
+  const nextOk = await compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: 'after-late-settle' } });
+  assert.equal(nextOk.status, 'succeeded');
+  assert.equal(provider.count(), 2);
+});
+
+test('9. Two-service compatible FOUNDRY_AGENTS_BUDGET_URL harness (supports both loopback mock and live mdn-agents-api via FOUNDRY_TEST_LIVE_AGENTS_BUDGET_URL) over compiled dist/engine', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+  const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
+  const distCompute = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/compute-registry.js')).href);
+  const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
+  const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
+  const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
+
+  const liveUrl = process.env.FOUNDRY_TEST_LIVE_AGENTS_BUDGET_URL?.trim();
+  const mockLedger = liveUrl ? undefined : await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+
+  const targetBudgetUrl = liveUrl ?? mockLedger!.baseUrl;
+  const leaseTtlSeconds = liveUrl ? Number(process.env.FOUNDRY_TEST_LIVE_LEASE_TTL_SECONDS ?? '2') : 2;
+  const envCopy: Record<string, string | undefined> = {
+    ...process.env,
+    FOUNDRY_AGENTS_BUDGET_URL: targetBudgetUrl,
+    FOUNDRY_AGENTS_BUDGET_TENANT_ID: process.env.FOUNDRY_AGENTS_BUDGET_TENANT_ID ?? TENANT_UUID,
+    FOUNDRY_AGENTS_BUDGET_LEASE_TTL_SECONDS: String(leaseTtlSeconds),
+    FOUNDRY_AGENTS_BUDGET_TIMEOUT_MS: '5000',
+  };
+
+  const schema = 'eigos_twosvc_f2_' + randomUUID().replaceAll('-', '');
+  const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+  });
+  await db.initialize();
+
+  const gateway = distModelEgress.configuredModelEgress(db, { env: envCopy });
+  const runtime = distAssembly.assembleRuntime(db, [], new Map(), new Map(), { modelEgress: gateway });
+  const def = {
+    id: 'TwoSvcF2Fixture',
+    version: '1',
+    objectTypes: [{
+      apiName: 'Item',
+      displayName: 'Item',
+      description: 'Item',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        name: { description: 'Name', schema: { type: 'string' }, required: true },
+      },
+      interfaces: {},
+    }],
+    interfaceTypes: [],
+    linkTypes: [],
+    actionTypes: [],
+    functionTypes: [],
+    dataSources: [],
+  };
+  const metadata = new distMetadata.Metadata(db, def.id);
+  await distAccess.setGrants(db, 'pub', [{ resource: def.id, permission: 'manage_definition' }]);
+  const publisher = await distAccess.Access.load(db, { owner: 'pub', scopes: [] });
+  const model = await metadata.publish(def, runtime, publisher);
+  await distAccess.setGrants(db, principal.owner, [
+    ...distAccess.businessGrants(model),
+    { resource: def.id, permission: 'edit_definition' },
+  ]);
+  const access = await distAccess.Access.load(db, principal);
+
+  const compute = new distCompute.ComputeRegistry(db, { allowLocalHttp: true, modelEgress: gateway });
+  const closedPort = await getUnreachableLoopbackPort();
+  const deadEp = await compute.register(access, model, {
+    name: 'twosvc-dead',
+    version: '1.0.0',
+    kind: 'llm_model',
+    endpointUrl: `http://127.0.0.1:${closedPort}/compute/infer`,
+    timeoutMs: 1500,
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+  });
+  const liveEp = await compute.register(access, model, {
+    name: 'twosvc-llm',
+    version: '1.0.0',
+    kind: 'llm_model',
+    endpointUrl: `${provider.baseUrl}/compute/infer`,
+    timeoutMs: 3000,
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+  });
+
+  if (mockLedger) {
+    // Tight budget allowing ONLY 1 active reservation (~3082 microusd < 4500 < 2 * 3082)
+    mockLedger.setMode({ kind: 'allow', budgetMicrousd: 4_500 });
+  }
+
+  // (1a) Provably unsent (ECONNREFUSED): provider requests === 0, reserved_held === 0, actual_settled === 0!
+  const unsentInv = await compute.invoke(access, model, { endpointId: deadEp.id, input: { p: 'unsent' } });
+  assert.equal(unsentInv.status, 'failed');
+  assert.equal(provider.count(), 0);
+  const unsentResId = unsentInv.budgetReservationId!;
+  assert.ok(unsentResId);
+  const unsentRead = await gateway.readLedgerReservation(unsentResId);
+  assert.equal(unsentRead.reserved_held, 0);
+  assert.equal(unsentRead.actual_settled, 0);
+
+  // (1b) Explicitly unbilled (HTTP 400): provider requests === 1, reserved_held === 0, actual_settled === 0!
+  provider.setMode({ kind: 'http_error', status: 400 });
+  const unbilledInv = await compute.invoke(access, model, { endpointId: liveEp.id, input: { p: 'unbilled-400' } });
+  assert.equal(unbilledInv.status, 'failed');
+  assert.equal(provider.count(), 1);
+  const unbilledRead = await gateway.readLedgerReservation(unbilledInv.budgetReservationId!);
+  assert.equal(unbilledRead.reserved_held, 0);
+  assert.equal(unbilledRead.actual_settled, 0);
+
+  // (2) Provider accepts request, sends headers + partial payload, then destroys socket ->
+  //     NO retry (provider requests === 2), non-retryable OUTCOME_UNKNOWN with reservation_id & idempotency_key,
+  //     100% hold retained (`held_unknown`, reserved_held > 0, actual_settled === 0)!
+  provider.setMode({ kind: 'disconnect_after_headers' });
+  let disconnectErr: unknown;
+  try {
+    await compute.invoke(access, model, { endpointId: liveEp.id, input: { p: 'disconnect-mid-body' } });
+  } catch (err) {
+    disconnectErr = err;
+  }
+  assert.equal(provider.count(), 2, 'Countable provider must record strictly +1 request (zero retry)');
+  const errObj = disconnectErr as { code?: string; retryable?: boolean; reservationId?: string; idempotencyKey?: string };
+  assert.equal(errObj.code, 'OUTCOME_UNKNOWN');
+  assert.equal(errObj.retryable, false);
+  const heldId = errObj.reservationId!;
+  assert.ok(heldId && errObj.idempotencyKey);
+  const heldRead = await gateway.readLedgerReservation(heldId);
+  assert.equal(heldRead.status, 'held_unknown');
+  assert.ok((heldRead.reserved_held ?? 0) > 0);
+  assert.equal(heldRead.actual_settled, 0);
+
+  // (3) Advance past expires_at (virtual clock in mock mode, wall-clock delay in live mode) + fire concurrent calls!
+  if (mockLedger) {
+    mockLedger.advanceTimeMs((leaseTtlSeconds + 3) * 1000);
+  } else {
+    await delay((leaseTtlSeconds + 1) * 1000);
+  }
+  const pastExpiryRead = await gateway.readLedgerReservation(heldId);
+  assert.ok(pastExpiryRead.status === 'expired_held_unknown' || pastExpiryRead.status === 'held_unknown');
+  assert.equal(pastExpiryRead.reserved_held, heldRead.reserved_held, 'Conservative hold must retain 100% past lease expiry');
+  assert.equal(pastExpiryRead.actual_settled, 0);
+
+  if (mockLedger || process.env.FOUNDRY_TEST_LIVE_ASSERT_TIGHT_BUDGET === 'true') {
+    provider.setMode({ kind: 'ok' });
+    const racing = await Promise.allSettled(
+      Array.from({ length: 3 }, (_, i) =>
+        compute.invoke(access, model, { endpointId: liveEp.id, input: { p: `past-expiry-${i}` } }),
+      ),
+    );
+    for (const r of racing) {
+      assert.equal(r.status, 'rejected');
+      assert.equal((r as PromiseRejectedResult).reason.code, 'BUDGET_EXCEEDED');
+    }
+    assert.equal(provider.count(), 2, '0 additional provider requests allowed while expired_held_unknown holds budget');
+  }
+
+  // (4) Late final usage receipt + duplicate replay + conflicting late receipt (409 RECONCILE_CONFLICT)!
+  const settled = await gateway.reconcileReservation({
+    reservationId: heldId,
+    owner: principal.owner,
+    outcome: 'succeeded',
+    actual: { input_tokens: 42, output_tokens: 18, actual_cost_microusd: 150 },
+    providerRequestId: 'prov_twosvc_late_1',
+  });
+  assert.equal(settled.ledgerStatus, 'settled');
+  assert.ok(settled.ledgerEntryId);
+  const finalRead = await gateway.readLedgerReservation(heldId);
+  assert.equal(finalRead.status, 'settled');
+  assert.equal(finalRead.reserved_held, 0);
+  assert.equal(finalRead.actual_settled, 150);
+  assert.equal(finalRead.ledger_entry_id, settled.ledgerEntryId);
+
+  const replayed = await gateway.reconcileReservation({
+    reservationId: heldId,
+    owner: principal.owner,
+    outcome: 'succeeded',
+    actual: { input_tokens: 42, output_tokens: 18, actual_cost_microusd: 150 },
+    providerRequestId: 'prov_twosvc_late_1',
+  });
+  assert.equal(replayed.reconciliation?.replayed, true);
+  assert.equal(replayed.ledgerEntryId, settled.ledgerEntryId);
+
+  await assert.rejects(
+    gateway.reconcileReservation({
+      reservationId: heldId,
+      owner: principal.owner,
+      outcome: 'succeeded',
+      actual: { input_tokens: 99, output_tokens: 99, actual_cost_microusd: 999 },
+    }),
+    (err: { code?: string; retryable?: boolean }) => err.code === 'CONFLICT' && err.retryable === false,
+  );
 });

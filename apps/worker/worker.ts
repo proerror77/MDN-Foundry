@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { TaskResult,PermissionDenied } from '../../packages/runtime/access.js';
 import { BudgetExceededError, Conflict, RateLimitedError, ServiceUnavailable, TimeoutError } from '../../packages/core/identity.js';
+import { OutcomeUnknownError } from '../../packages/core/errors.js';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 import { withOperationTiming } from '../../packages/core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../../packages/core/database-profile.js';
@@ -105,6 +106,7 @@ export class Worker {
         || error instanceof PermissionDenied
         || error instanceof PermanentDeliveryError
         || error instanceof BudgetExceededError
+        || error instanceof OutcomeUnknownError
         || isFailClosedLedger
         ? error.message
         : 'Execution failed. Check the original operation and configured source before retrying.';

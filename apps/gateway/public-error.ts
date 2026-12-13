@@ -6,6 +6,7 @@ import {
   FunctionFailed,
   InvalidInput,
   NotFound,
+  OutcomeUnknownError,
   PermissionDenied,
   RateLimitedError,
   ResourceExhausted,
@@ -90,6 +91,14 @@ export function publicError(error: unknown): PublicErrorResponse {
   }
   if (error instanceof RateLimitedError) {
     return { status: 429, message: error.message, ...structuredFields(error) };
+  }
+  if (error instanceof OutcomeUnknownError) {
+    return {
+      status: 502,
+      message: error.message,
+      ...structuredFields(error),
+      reason: error.reason,
+    };
   }
   if (error instanceof ProviderBudgetExceeded) {
     const isHardBudget = error.reason === 'budget';

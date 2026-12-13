@@ -14,9 +14,12 @@ import {
   ModelEgress,
   ModelEgressDenied,
   ModelEgressGateway,
+  OutcomeUnknownError,
   configuredModelEgress,
   estimateCostMicrousd,
   estimateTokensFromUnknown,
+  type BudgetReconcileOutcome,
+  type BudgetReservationStatus,
 } from './model-egress.js';
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 
@@ -126,7 +129,60 @@ export class ComponentModels {
 
     if (measurement) measurement.calls++;
 
+    const recordEgressTrace = async (params: {
+      outcome: BudgetReconcileOutcome;
+      reservationId?: string | null;
+      ledgerStatus?: BudgetReservationStatus;
+      reconcilePending?: boolean;
+      ledgerEntryId?: string | null;
+      inputTokens?: number;
+      outputTokens?: number;
+      actualCostMicrousd?: number;
+    }) => {
+      const taskId = context.taskId;
+      const scenarioId = context.objects.model.scenario;
+      const requestId = !taskId && !scenarioId ? context.operationId : undefined;
+      if (!taskId && !scenarioId && !requestId) return;
+      await appendTrace(
+        this.db,
+        {
+          owner: context.principal.owner,
+          release: context.objects.model.release,
+          projection: context.objects.model.projection,
+          ...(taskId ? { taskId } : {}),
+          ...(scenarioId ? { scenarioId } : {}),
+          ...(requestId ? { requestId, externalRunId: requestId } : {}),
+        },
+        {
+          kind: 'model-egress',
+          route: 'component_model',
+          provider: config.provider,
+          model: config.model,
+          outcome: params.outcome,
+          ...(params.reservationId ? { budgetReservationId: params.reservationId } : {}),
+          idempotencyKey: egressSession.idempotencyKey,
+          ...(params.ledgerStatus ? { ledgerStatus: params.ledgerStatus } : {}),
+          ...(params.reconcilePending ? { reconcilePending: true } : {}),
+          ...(params.ledgerEntryId ? { ledgerEntryId: params.ledgerEntryId } : {}),
+          ...(params.inputTokens !== undefined ? { inputTokens: params.inputTokens } : {}),
+          ...(params.outputTokens !== undefined ? { outputTokens: params.outputTokens } : {}),
+          ...(params.actualCostMicrousd !== undefined ? { actualCostMicrousd: params.actualCostMicrousd } : {}),
+        },
+        undefined,
+        access.dataRequirements(),
+      ).catch(() => {});
+    };
+
+    let httpStatus: number | undefined;
+    let providerRequestId: string | null = null;
+    let reported: z.output<typeof usage> | undefined;
+    let chunksEmitted = false;
+    let responseReceived = false;
+
     try {
+      // Step 2b: Pre-send dispatch fence (fail-closed BEFORE outbound provider HTTP call -> releases as unsent on error).
+      await egressSession.markDispatching(signal);
+
       const response = await this.transport(config.endpoint, {
         method: 'POST',
         redirect: 'error',
@@ -138,6 +194,10 @@ export class ComponentModels {
         throw new ServiceUnavailable('The configured model endpoint could not be reached', { cause: err });
       });
 
+      responseReceived = true;
+      httpStatus = response.status;
+      providerRequestId = response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? null;
+
       if (!response.ok) {
         egressSession.permit.recordHttpStatus(response.status, response.headers.get('retry-after'));
         throw Object.assign(
@@ -145,9 +205,6 @@ export class ComponentModels {
           { status: response.status },
         );
       }
-
-      const providerRequestId = response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? null;
-      let reported: z.output<typeof usage> | undefined;
 
       for await (const data of sseData(response, 4 << 20)) {
         if (data === '[DONE]') {
@@ -165,36 +222,15 @@ export class ComponentModels {
             if (measurement) {
               (measurement.ledgerEntryIds ??= []).push(settlement.ledgerEntryId);
             }
-            const taskId = context.taskId;
-            const scenarioId = context.objects.model.scenario;
-            const requestId = !taskId && !scenarioId ? context.operationId : undefined;
-            if (taskId || scenarioId || requestId) {
-              await appendTrace(
-                this.db,
-                {
-                  owner: context.principal.owner,
-                  release: context.objects.model.release,
-                  projection: context.objects.model.projection,
-                  ...(taskId ? { taskId } : {}),
-                  ...(scenarioId ? { scenarioId } : {}),
-                  ...(requestId ? { requestId, externalRunId: requestId } : {}),
-                },
-                {
-                  kind: 'model-egress',
-                  route: 'component_model',
-                  provider: config.provider,
-                  model: config.model,
-                  outcome: 'succeeded',
-                  ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
-                  ledgerEntryId: settlement.ledgerEntryId,
-                  inputTokens: finalInputTokens,
-                  outputTokens: finalOutputTokens,
-                  actualCostMicrousd: finalCostMicrousd,
-                },
-                undefined,
-                access.dataRequirements(),
-              ).catch(() => {});
-            }
+            await recordEgressTrace({
+              outcome: 'succeeded',
+              reservationId: settlement.reservationId,
+              ledgerStatus: settlement.ledgerStatus,
+              ledgerEntryId: settlement.ledgerEntryId,
+              inputTokens: finalInputTokens,
+              outputTokens: finalOutputTokens,
+              actualCostMicrousd: finalCostMicrousd,
+            });
           }
           return;
         }
@@ -213,15 +249,47 @@ export class ComponentModels {
           reported = frame.usage;
         }
         const chunk = frame.choices[0]?.delta?.content;
-        if (chunk) { await authorize(); yield chunk; }
+        if (chunk) {
+          chunksEmitted = true;
+          await authorize();
+          yield chunk;
+        }
       }
       throw new ServiceUnavailable('Incomplete model response');
     } catch (error) {
-      await egressSession.fail(error, {
+      if (error instanceof OutcomeUnknownError) {
+        if (egressSession.ledgerActive) {
+          await recordEgressTrace({
+            outcome: 'outcome_unknown',
+            reservationId: error.reservationId,
+            ledgerStatus: (error.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+            reconcilePending: error.code === 'BUDGET_RECONCILE_PENDING',
+          });
+        }
+        throw error;
+      }
+      const settlement = await egressSession.fail(error, {
         canceled: signal.aborted,
         callerSignal: signal,
         recordProviderError: !(error instanceof PermissionDenied || error instanceof ModelEgressDenied),
+        httpStatus,
+        chunksEmitted,
+        reportedUsageTokens: (reported?.prompt_tokens ?? 0) + (reported?.completion_tokens ?? 0),
+        providerRequestId,
+        ...(responseReceived ? { requestSent: true } : {}),
       });
+      if (egressSession.ledgerActive) {
+        await recordEgressTrace({
+          outcome: settlement.outcome,
+          reservationId: settlement.reservationId,
+          ledgerStatus: settlement.ledgerStatus,
+          reconcilePending: settlement.reconcilePending,
+          ledgerEntryId: settlement.ledgerEntryId,
+        });
+      }
+      if (egressSession.ledgerActive && settlement.unknownError) {
+        throw settlement.unknownError;
+      }
       throw error;
     } finally {
       await egressSession.release();

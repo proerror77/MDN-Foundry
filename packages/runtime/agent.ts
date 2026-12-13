@@ -10,9 +10,12 @@ import {
   ModelEgress,
   ModelEgressDenied,
   ModelEgressGateway,
+  OutcomeUnknownError,
   configuredModelEgress,
   estimateCostMicrousd,
   estimateTokensFromText,
+  extractErrorHttpStatus,
+  type BudgetReservationStatus,
   type ModelEgressRoute,
   type ModelEgressSession,
   type ModelUsageReport,
@@ -612,6 +615,8 @@ export class OntologyAgent {
           operation: configured?.configuration.workflow.step ?? egressRoute,
           signal,
         });
+        // Step 2b: Pre-send dispatch fence (fail-closed BEFORE driver invocation -> releases as unsent on error).
+        await egressSession.markDispatching(signal);
       }
 
       execution = Promise.resolve().then(async () => {
@@ -625,11 +630,15 @@ export class OntologyAgent {
               || error instanceof ModelEgressDenied
               || error instanceof BudgetExceededError
               || error instanceof RateLimitedError
+              || error instanceof OutcomeUnknownError
               || error instanceof ServiceUnavailable
               || error instanceof TimeoutError
             ) throw error;
             signal.throwIfAborted();
-            throw new Error('Configured Workflow model session failed');
+            const status = extractErrorHttpStatus(error);
+            throw Object.assign(new Error('Configured Workflow model session failed', { cause: error }), {
+              ...(status !== undefined ? { status } : {}),
+            });
           }
         });
         if (replay) return replay(tools);
@@ -672,6 +681,8 @@ export class OntologyAgent {
           model: modelName,
           outcome: 'succeeded',
           ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+          ...(egressSession?.idempotencyKey ? { idempotencyKey: egressSession.idempotencyKey } : {}),
+          ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
           ledgerEntryId: settlement.ledgerEntryId,
           inputTokens: actualInputTokens,
           outputTokens: actualOutputTokens,
@@ -700,20 +711,53 @@ export class OntologyAgent {
       stopped.abort();
       await execution.catch(() => {});
       let settlement;
-      if (egressSession) {
+      let thrownError: unknown = error;
+      if (error instanceof OutcomeUnknownError) {
+        if (egressSession?.ledgerActive) {
+          await recordModelTrace({
+            kind: 'model-egress',
+            route: egressRoute,
+            provider: provider ?? 'local-runtime',
+            model: modelName,
+            outcome: 'outcome_unknown',
+            budgetReservationId: error.reservationId,
+            idempotencyKey: error.idempotencyKey,
+            ledgerStatus: (error.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+            reconcilePending: error.code === 'BUDGET_RECONCILE_PENDING',
+          }).catch(() => {});
+        }
+      } else if (egressSession) {
         if (error instanceof Clarification) {
           const actualInputTokens = driverUsage?.inputTokens ?? estimatedInputTokens;
           const actualOutputTokens = driverUsage?.outputTokens ?? estimateTokensFromText(error.message);
-          settlement = await egressSession.succeed({
-            input_tokens: actualInputTokens,
-            output_tokens: actualOutputTokens,
-            actual_cost_microusd: driverUsage?.actualCostMicrousd ?? estimateCostMicrousd(actualInputTokens, actualOutputTokens),
-            providerRequestId: driverUsage?.providerRequestId ?? null,
-          }).catch(() => undefined);
+          try {
+            settlement = await egressSession.succeed({
+              input_tokens: actualInputTokens,
+              output_tokens: actualOutputTokens,
+              actual_cost_microusd: driverUsage?.actualCostMicrousd ?? estimateCostMicrousd(actualInputTokens, actualOutputTokens),
+              providerRequestId: driverUsage?.providerRequestId ?? null,
+            });
+          } catch (reconcileErr) {
+            if (reconcileErr instanceof OutcomeUnknownError) {
+              thrownError = reconcileErr;
+              await recordModelTrace({
+                kind: 'model-egress',
+                route: egressRoute,
+                provider: provider ?? 'local-runtime',
+                model: modelName,
+                outcome: 'outcome_unknown',
+                budgetReservationId: reconcileErr.reservationId,
+                idempotencyKey: reconcileErr.idempotencyKey,
+                ledgerStatus: (reconcileErr.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+                reconcilePending: reconcileErr.code === 'BUDGET_RECONCILE_PENDING',
+              }).catch(() => {});
+            }
+          }
         } else {
           settlement = await egressSession.fail(error, {
             canceled: outerSignal.aborted,
             callerSignal: outerSignal,
+            httpStatus: extractErrorHttpStatus(error),
             recordProviderError: !(
               error instanceof ModelEgressDenied
               || error instanceof ProviderBudgetExceeded
@@ -721,11 +765,28 @@ export class OntologyAgent {
               || error instanceof RateLimitedError
             ),
           }).catch(() => undefined);
+          if (egressSession.ledgerActive && settlement) {
+            await recordModelTrace({
+              kind: 'model-egress',
+              route: egressRoute,
+              provider: provider ?? 'local-runtime',
+              model: modelName,
+              outcome: settlement.outcome,
+              ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+              idempotencyKey: egressSession.idempotencyKey,
+              ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
+              ...(settlement.reconcilePending ? { reconcilePending: true } : {}),
+              ...(settlement.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+            }).catch(() => {});
+            if (settlement.unknownError) {
+              thrownError = settlement.unknownError;
+            }
+          }
         }
       }
-      const state = error instanceof Clarification || error instanceof ProviderBudgetExceeded || error instanceof RateLimitedError
+      const state = thrownError instanceof Clarification || thrownError instanceof ProviderBudgetExceeded || thrownError instanceof RateLimitedError
         ? 'paused'
-        : outerSignal.aborted ? 'canceled' : 'failed';
+        : (thrownError instanceof OutcomeUnknownError ? 'failed' : (outerSignal.aborted ? 'canceled' : 'failed'));
       await recordModelTrace({
         kind: 'model',
         state,
@@ -733,9 +794,11 @@ export class OntologyAgent {
         attempt,
         durationMs: Math.round(performance.now() - started),
         ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
-        ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+        ...(settlement?.reservationId
+          ? { budgetReservationId: settlement.reservationId }
+          : (thrownError instanceof OutcomeUnknownError ? { budgetReservationId: thrownError.reservationId } : {})),
       });
-      throw error;
+      throw thrownError;
     } finally {
       stopped.abort();
       await execution.catch(() => {});

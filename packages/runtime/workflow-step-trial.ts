@@ -31,9 +31,12 @@ import {
   ModelEgress,
   ModelEgressDenied,
   ModelEgressGateway,
+  OutcomeUnknownError,
   configuredModelEgress,
   estimateCostMicrousd,
   estimateTokensFromText,
+  extractErrorHttpStatus,
+  type BudgetReservationStatus,
   type ModelEgressSession,
   type ModelUsageReport,
 } from './model-egress.js';
@@ -412,6 +415,8 @@ export class WorkflowStepTrials {
         operation: effectiveProposal.name,
         signal,
       });
+      // Step 2b: Pre-send dispatch fence (fail-closed BEFORE driver invocation -> releases as unsent on error).
+      await egressSession.markDispatching(signal);
 
       if (configured) {
         await appendTrace(this.db, anchor, {
@@ -436,11 +441,15 @@ export class WorkflowStepTrials {
               || error instanceof ModelEgressDenied
               || error instanceof BudgetExceededError
               || error instanceof RateLimitedError
+              || error instanceof OutcomeUnknownError
               || error instanceof ServiceUnavailable
               || error instanceof TimeoutError
             ) throw error;
             signal.throwIfAborted();
-            throw new Error('Configured Workflow trial model session failed');
+            const status = extractErrorHttpStatus(error);
+            throw Object.assign(new Error('Configured Workflow trial model session failed', { cause: error }), {
+              ...(status !== undefined ? { status } : {}),
+            });
           }
           return;
         }
@@ -487,6 +496,8 @@ export class WorkflowStepTrials {
           model: effectiveModelName,
           outcome: 'succeeded',
           ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+          idempotencyKey: egressSession.idempotencyKey,
+          ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
           ledgerEntryId: settlement.ledgerEntryId,
           inputTokens: actualInputTokens,
           outputTokens: actualOutputTokens,
@@ -545,10 +556,34 @@ export class WorkflowStepTrials {
     } catch (error) {
       stopped.abort();
       await execution.catch(() => {});
-      if (egressSession) {
+      let thrownError: unknown = error;
+      if (error instanceof OutcomeUnknownError) {
+        if (egressSession?.ledgerActive) {
+          await appendTrace(this.db, anchor, {
+            kind: 'model-egress',
+            route: 'trial_workflow_step',
+            provider: effectiveProvider,
+            model: effectiveModelName,
+            outcome: 'outcome_unknown',
+            budgetReservationId: error.reservationId,
+            idempotencyKey: error.idempotencyKey,
+            ledgerStatus: (error.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+            reconcilePending: error.code === 'BUDGET_RECONCILE_PENDING',
+          }).catch(() => {});
+        }
+        await appendTrace(this.db, anchor, {
+          kind: 'model',
+          state: 'failed',
+          model: effectiveModelName,
+          attempt,
+          durationMs: Math.max(0, Math.round(performance.now() - started)),
+          budgetReservationId: error.reservationId,
+        }).catch(() => {});
+      } else if (egressSession) {
         const settlement = await egressSession.fail(error, {
           canceled: Boolean(outerSignal?.aborted),
           callerSignal: outerSignal,
+          httpStatus: extractErrorHttpStatus(error),
           recordProviderError: !(
             error instanceof ModelEgressDenied
             || error instanceof ProviderBudgetExceeded
@@ -556,17 +591,34 @@ export class WorkflowStepTrials {
             || error instanceof RateLimitedError
           ),
         }).catch(() => undefined);
+        if (egressSession.ledgerActive && settlement) {
+          await appendTrace(this.db, anchor, {
+            kind: 'model-egress',
+            route: 'trial_workflow_step',
+            provider: effectiveProvider,
+            model: effectiveModelName,
+            outcome: settlement.outcome,
+            ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+            idempotencyKey: egressSession.idempotencyKey,
+            ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
+            ...(settlement.reconcilePending ? { reconcilePending: true } : {}),
+            ...(settlement.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+          }).catch(() => {});
+          if (settlement.unknownError) {
+            thrownError = settlement.unknownError;
+          }
+        }
         await appendTrace(this.db, anchor, {
           kind: 'model',
-          state: outerSignal?.aborted ? 'canceled' : 'failed',
+          state: thrownError instanceof OutcomeUnknownError ? 'failed' : (outerSignal?.aborted ? 'canceled' : 'failed'),
           model: effectiveModelName,
           attempt,
-          durationMs: Math.round(performance.now() - started),
+          durationMs: Math.max(0, Math.round(performance.now() - started)),
           ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
           ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
         }).catch(() => {});
       }
-      throw error;
+      throw thrownError;
     } finally {
       stopped.abort();
       await execution.catch(() => {});

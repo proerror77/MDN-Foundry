@@ -13,6 +13,8 @@ import {
   TimeoutError,
   normalizeRetryAfterSeconds,
 } from '../core/identity.js';
+import { OutcomeUnknownError } from '../core/errors.js';
+export { OutcomeUnknownError };
 import { modelEgressRouteSchema, type ModelEgressRoute } from './ai-budget-gate.js';
 import { isAllowedPublicIpAddress, isLoopbackIpAddress } from './component-source-egress.js';
 
@@ -86,7 +88,32 @@ export const budgetReservationResponseSchema = z.object({
 }).passthrough();
 export type BudgetReservationResponse = z.output<typeof budgetReservationResponseSchema>;
 
-export const budgetReconcileOutcomeSchema = z.enum(['succeeded', 'failed', 'canceled']);
+export const budgetReservationStatusSchema = z.enum([
+  'reserved',
+  'dispatched',
+  'held_unknown',
+  'expired_held_unknown',
+  'settled',
+  'released',
+]);
+export type BudgetReservationStatus = z.output<typeof budgetReservationStatusSchema>;
+
+export const budgetDispatchResponseSchema = z.object({
+  reservation_id: z.string().min(1).max(200),
+  status: z.enum(['dispatched', 'held_unknown', 'expired_held_unknown']),
+  replayed: z.boolean().optional(),
+  dispatched_at: z.string().optional(),
+}).passthrough();
+export type BudgetDispatchResponse = z.output<typeof budgetDispatchResponseSchema>;
+
+export const budgetReconcileOutcomeSchema = z.enum([
+  'succeeded',
+  'unsent',
+  'failed_unbilled',
+  'outcome_unknown',
+  'failed',
+  'canceled',
+]);
 export type BudgetReconcileOutcome = z.output<typeof budgetReconcileOutcomeSchema>;
 
 export const budgetReconcileActualSchema = z.strictObject({
@@ -105,15 +132,37 @@ export const budgetReconcileRequestSchema = z.strictObject({
 export type BudgetReconcileRequest = z.output<typeof budgetReconcileRequestSchema>;
 
 export const budgetReconcileResponseSchema = z.object({
-  ledger_entry_id: z.string().min(1).max(200),
+  ledger_entry_id: z.string().min(1).max(200).nullable().optional(),
   reservation_id: z.string().min(1).max(200),
-  status: z.literal('settled'),
+  status: z.enum(['settled', 'released', 'held_unknown', 'expired_held_unknown']),
   outcome: budgetReconcileOutcomeSchema,
-  replayed: z.boolean(),
-  settled: z.record(z.string(), z.unknown()),
-  released: z.record(z.string(), z.unknown()),
-}).passthrough();
+  replayed: z.boolean().optional().default(false),
+  settled: z.record(z.string(), z.unknown()).optional(),
+  released: z.record(z.string(), z.unknown()).optional(),
+  held: z.record(z.string(), z.unknown()).optional(),
+  reserved_held: z.number().nonnegative().optional(),
+  actual_settled: z.number().nonnegative().optional(),
+}).passthrough().superRefine((val, ctx) => {
+  if (val.status === 'settled' && !val.ledger_entry_id) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ledger_entry_id'],
+      message: 'Settled budget reconciliation must return a non-empty ledger_entry_id',
+    });
+  }
+});
 export type BudgetReconcileResponse = z.output<typeof budgetReconcileResponseSchema>;
+
+export const budgetReservationReadbackSchema = z.object({
+  reservation_id: z.string().min(1).max(200),
+  idempotency_key: z.string().min(1).max(256).optional(),
+  status: budgetReservationStatusSchema,
+  expires_at: z.string().optional(),
+  reserved_held: z.number().nonnegative().optional(),
+  actual_settled: z.number().nonnegative().optional(),
+  ledger_entry_id: z.string().min(1).max(200).nullable().optional(),
+}).passthrough();
+export type BudgetReservationReadback = z.output<typeof budgetReservationReadbackSchema>;
 
 export interface AgentsBudgetLedgerClientOptions {
   baseUrl: string;
@@ -360,18 +409,33 @@ export class AgentsBudgetLedgerClient {
     meta: { provider: string; model: string; route: ModelEgressRoute },
     callerSignal?: AbortSignal,
   ): Promise<LedgerHttpResponse> {
+    return this.sendHttpJson('POST', url, payload, extraHeaders, meta, callerSignal);
+  }
+
+  private async sendHttpJson(
+    method: 'GET' | 'POST',
+    url: URL,
+    payload: unknown,
+    extraHeaders: Record<string, string>,
+    meta: { provider: string; model: string; route: ModelEgressRoute },
+    callerSignal?: AbortSignal,
+  ): Promise<LedgerHttpResponse> {
     if (callerSignal?.aborted) {
       throw callerSignal.reason instanceof Error ? callerSignal.reason : new Error('Model egress aborted by caller');
     }
     const pinned = await this.resolvePinnedAddress(url, meta);
-    const bodyBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+    const bodyBytes = method === 'POST' ? Buffer.from(JSON.stringify(payload ?? {}), 'utf8') : undefined;
     const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
     const headers: Record<string, string> = {
       ...this.extraHeaders,
       ...extraHeaders,
       accept: 'application/json',
-      'content-type': 'application/json',
-      'content-length': String(bodyBytes.byteLength),
+      ...(bodyBytes !== undefined
+        ? {
+            'content-type': 'application/json',
+            'content-length': String(bodyBytes.byteLength),
+          }
+        : {}),
       'x-foundry-budget-contract': MDN_BUDGET_LEDGER_CONTRACT_VERSION,
     };
     if (this.authToken) {
@@ -400,7 +464,7 @@ export class AgentsBudgetLedgerClient {
           hostname: cleanHost,
           port: url.port ? Number(url.port) : undefined,
           path: `${url.pathname}${url.search}`,
-          method: 'POST',
+          method,
           headers,
           agent: false,
           family: pinned.family,
@@ -482,7 +546,11 @@ export class AgentsBudgetLedgerClient {
         }
         finish(new LedgerHttpTransportError(err.message, { cause: err }));
       });
-      req.end(bodyBytes);
+      if (bodyBytes !== undefined) {
+        req.end(bodyBytes);
+      } else {
+        req.end();
+      }
     });
   }
 
@@ -690,8 +758,201 @@ export class AgentsBudgetLedgerClient {
   }
 
   /**
+   * Pre-send dispatch fence (`POST /v1/budgets/reservations/{reservation_id}/dispatch`).
+   * MUST succeed immediately before initiating any outbound provider HTTP request so Agents
+   * marks the reservation `dispatched` (conservative hold on expiry / crash / disconnect).
+   * Strictly fail-closed: any transport, timeout, auth, policy, conflict, or schema failure
+   * aborts before provider egress.
+   */
+  async dispatch(
+    reservationId: string,
+    meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string; idempotencyKey?: string },
+    signal?: AbortSignal,
+  ): Promise<BudgetDispatchResponse> {
+    const cleanId = reservationId.trim();
+    if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
+      throw new ServiceUnavailable('Model call blocked: invalid budget reservation ID for dispatch fence', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_invalid_reservation_id', ...meta },
+      });
+    }
+    const url = this.resolveTargetUrl(`/v1/budgets/reservations/${encodeURIComponent(cleanId)}/dispatch`, meta);
+    const tenantId = normalizeOptionalUuid(meta.tenantId) ?? this.defaultTenantId;
+    const headers: Record<string, string> = {};
+    if (tenantId) headers['x-mdn-agents-tenant-id'] = tenantId;
+    if (meta.idempotencyKey) headers['idempotency-key'] = meta.idempotencyKey;
+
+    let response: LedgerHttpResponse;
+    try {
+      response = await this.postJson(url, {}, headers, meta, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof ServiceUnavailable) throw error;
+      if (error instanceof LedgerHttpTimeoutError) {
+        throw new TimeoutError('Model call blocked: Agents budget dispatch fence timed out', {
+          retryable: true,
+          details: { failClosed: true, reason: 'dispatch_fence_timeout', reservationId: cleanId, ...meta },
+          cause: error,
+        });
+      }
+      if (error instanceof LedgerHttpRedirectError) {
+        throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence returned a redirect', {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_redirect_blocked', ledgerStatus: error.status, reservationId: cleanId, ...meta },
+          cause: error,
+        });
+      }
+      throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence is unreachable', {
+        retryable: true,
+        details: { failClosed: true, reason: 'dispatch_fence_unreachable', reservationId: cleanId, ...meta },
+        cause: error,
+      });
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+    } catch {
+      if (response.status === 401 || response.status === 403) {
+        throw new ServiceUnavailable(`Model call blocked: Agents budget dispatch fence rejected credentials (HTTP ${response.status})`, {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_auth_failed', ledgerStatus: response.status, reservationId: cleanId, ...meta },
+        });
+      }
+      if (response.status >= 500) {
+        throw new ServiceUnavailable(`Model call blocked: Agents budget dispatch fence returned HTTP ${response.status}`, {
+          retryable: true,
+          details: { failClosed: true, reason: 'dispatch_fence_unavailable', ledgerStatus: response.status, reservationId: cleanId, ...meta },
+        });
+      }
+      throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence returned malformed JSON', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, reservationId: cleanId, ...meta },
+      });
+    }
+
+    if (response.status === 200 || response.status === 201) {
+      const checked = budgetDispatchResponseSchema.safeParse(parsedJson);
+      if (!checked.success || checked.data.reservation_id !== cleanId) {
+        throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence returned invalid payload', {
+          retryable: false,
+          details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, reservationId: cleanId, ...meta },
+        });
+      }
+      return checked.data;
+    }
+
+    const errBody = parseLedgerErrorBody(parsedJson);
+    const ledgerCode = errBody?.code;
+
+    if (ledgerCode === 'KILL_SWITCH_ACTIVE') {
+      const scopeLevel = errBody?.scopeLevel ?? 'global';
+      throw new BudgetExceededError(errBody?.message ?? 'Model call blocked: kill switch active', {
+        reason: 'kill_switch_active',
+        scopeLevel,
+        details: {
+          failClosed: true,
+          reason: 'kill_switch_active',
+          scopeLevel,
+          ledgerCode: 'KILL_SWITCH_ACTIVE',
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+
+    if (ledgerCode === 'BUDGET_EXCEEDED') {
+      const scopeLevel = errBody?.scopeLevel ?? 'unknown';
+      throw new BudgetExceededError(errBody?.message ?? 'Model call blocked: budget exhausted', {
+        reason: 'budget_exhausted',
+        scopeLevel,
+        details: {
+          failClosed: true,
+          reason: 'budget_exhausted',
+          scopeLevel,
+          ledgerCode: 'BUDGET_EXCEEDED',
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+
+    if (ledgerCode === 'RATE_LIMITED') {
+      const retryAfter = normalizeRetryAfterSeconds(errBody?.retryAfterSeconds ?? response.retryAfterHeader ?? undefined) ?? 1;
+      throw new RateLimitedError(errBody?.message ?? 'Model call rate limited by budget ledger', {
+        retryAfter: Math.max(1, retryAfter),
+        details: {
+          failClosed: true,
+          reason: 'rate_limited',
+          ...(errBody?.scopeLevel ? { scopeLevel: errBody.scopeLevel } : {}),
+          ledgerCode: 'RATE_LIMITED',
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+
+    if (response.status === 409) {
+      throw new Conflict(errBody?.message ?? 'Model call blocked: budget reservation dispatch conflict', {
+        code: 'CONFLICT',
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'dispatch_fence_conflict',
+          ...(ledgerCode ? { ledgerCode } : {}),
+          ledgerStatus: response.status,
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new ServiceUnavailable(`Model call blocked: Agents budget dispatch fence rejected credentials (HTTP ${response.status})`, {
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'ledger_auth_failed',
+          ...(ledgerCode ? { ledgerCode } : {}),
+          ledgerStatus: response.status,
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+
+    if (response.status >= 500) {
+      throw new ServiceUnavailable(errBody?.message ?? `Model call blocked: Agents budget dispatch fence returned HTTP ${response.status}`, {
+        retryable: true,
+        details: {
+          failClosed: true,
+          reason: 'dispatch_fence_unavailable',
+          ...(ledgerCode ? { ledgerCode } : {}),
+          ledgerStatus: response.status,
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+
+    throw new ServiceUnavailable(errBody?.message ?? `Model call blocked: Agents budget dispatch fence failed (HTTP ${response.status})`, {
+      retryable: false,
+      details: {
+        failClosed: true,
+        reason: 'dispatch_fence_rejected',
+        ...(ledgerCode ? { ledgerCode } : {}),
+        ledgerStatus: response.status,
+        reservationId: cleanId,
+        ...meta,
+      },
+    });
+  }
+
+  /**
    * Reconciles a previously reserved budget lease (`POST /v1/budgets/reservations/{reservation_id}/reconcile`).
-   * Idempotent by `reservation_id`; returns immutable `ledger_entry_id`.
+   * Supports final settlement (`succeeded`, `unsent`, `failed_unbilled`), conservative hold
+   * (`outcome_unknown` -> `held_unknown`), idempotent replay (identical `ledger_entry_id`),
+   * and 409 `RECONCILE_CONFLICT` on conflicting late settlement.
    */
   async reconcile(
     reservationId: string,
@@ -746,6 +1007,23 @@ export class AgentsBudgetLedgerClient {
           return checked.data;
         }
         const errBody = parseLedgerErrorBody(parsedJson);
+        if (response.status === 409 || errBody?.code === 'RECONCILE_CONFLICT' || errBody?.code === 'IDEMPOTENCY_CONFLICT') {
+          throw new Conflict(
+            errBody?.message ?? 'Budget reconciliation conflict: reservation already settled with different parameters',
+            {
+              code: 'CONFLICT',
+              retryable: false,
+              details: {
+                failClosed: true,
+                reason: 'reconcile_conflict',
+                ledgerCode: errBody?.code ?? 'RECONCILE_CONFLICT',
+                ledgerStatus: response.status,
+                reservationId: cleanId,
+                ...meta,
+              },
+            },
+          );
+        }
         if (response.status >= 500 && attempt < this.reconcileMaxRetries) {
           lastError = new ServiceUnavailable(
             errBody?.message ?? `Agents budget reconcile returned HTTP ${response.status}`,
@@ -771,6 +1049,7 @@ export class AgentsBudgetLedgerClient {
         );
       } catch (error) {
         if (signal?.aborted) throw error;
+        if (error instanceof Conflict) throw error;
         if (error instanceof ServiceUnavailable) {
           lastError = error;
           if (!error.retryable || attempt >= this.reconcileMaxRetries) throw error;
@@ -792,6 +1071,44 @@ export class AgentsBudgetLedgerClient {
       }
     }
     throw lastError;
+  }
+
+  /**
+   * Reads back reservation state (`GET /v1/budgets/reservations/{reservation_id}`) for inspection
+   * and two-service reconciliation verification.
+   */
+  async getReservation(
+    reservationId: string,
+    meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
+    signal?: AbortSignal,
+  ): Promise<BudgetReservationReadback> {
+    const cleanId = reservationId.trim();
+    if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
+      throw new ServiceUnavailable('Invalid budget reservation ID for readback', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_invalid_reservation_id', ...meta },
+      });
+    }
+    const url = this.resolveTargetUrl(`/v1/budgets/reservations/${encodeURIComponent(cleanId)}`, meta);
+    const tenantId = normalizeOptionalUuid(meta.tenantId) ?? this.defaultTenantId;
+    const headers: Record<string, string> = {};
+    if (tenantId) headers['x-mdn-agents-tenant-id'] = tenantId;
+    const response = await this.sendHttpJson('GET', url, undefined, headers, meta, signal);
+    const parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+    if (response.status !== 200) {
+      const errBody = parseLedgerErrorBody(parsedJson);
+      throw new ServiceUnavailable(errBody?.message ?? `Failed to read budget reservation (HTTP ${response.status})`, {
+        retryable: response.status >= 500,
+        details: {
+          failClosed: true,
+          reason: 'ledger_readback_failed',
+          ledgerStatus: response.status,
+          reservationId: cleanId,
+          ...meta,
+        },
+      });
+    }
+    return budgetReservationReadbackSchema.parse(parsedJson);
   }
 }
 

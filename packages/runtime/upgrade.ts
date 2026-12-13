@@ -1171,6 +1171,46 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: '0.20.2-model-egress-reconciliations-outbox',
+    phase: 'expand',
+    description: 'Create model_egress_reconciliations recoverable handle outbox for conservative post-send outcome_unknown holds and late final settlement',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.model_egress_reconciliations (
+          reservation_id text PRIMARY KEY,
+          idempotency_key text NOT NULL,
+          owner text NOT NULL,
+          tenant_id text,
+          route text NOT NULL,
+          provider text NOT NULL,
+          model text NOT NULL,
+          status text NOT NULL,
+          outcome text,
+          reconcile_pending boolean NOT NULL DEFAULT false,
+          ledger_entry_id text,
+          provider_request_id text,
+          error_code text,
+          expires_at timestamptz,
+          created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+          updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        )`,
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'model_egress_reconciliations_owner_status_idx',
+          table: 'model_egress_reconciliations',
+          definition: '(owner, status, updated_at DESC)',
+        },
+        opts,
+      );
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {

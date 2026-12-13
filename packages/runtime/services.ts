@@ -23,7 +23,11 @@ import {
   getWorkflowStepTrialReceiptSchema,
   trialWorkflowStepSchema,
 } from './workflow-step-trial.js';
-import type { ModelEgressGateway } from './model-egress.js';
+import {
+  configuredModelEgress,
+  modelEgressRouteSchema,
+  type ModelEgressGateway,
+} from './model-egress.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
@@ -543,16 +547,17 @@ export function ontologyServices(
     ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
     : undefined;
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
+  const activeModelEgress = serviceOptions?.modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
     secrets: connOpts?.secrets,
     allowLocalHttp: connOpts?.allowLocalHttp,
     dnsLookup: connOpts?.dnsLookup,
     resilience: functions.providerResilience,
-    modelEgress: serviceOptions?.modelEgress,
+    modelEgress: activeModelEgress,
   });
   const workflowStepTrials = new WorkflowStepTrials(db, actions, functions, {
     driver: serviceOptions?.workflowLlmDriver,
-    modelEgress: serviceOptions?.modelEgress,
+    modelEgress: activeModelEgress,
     sandbox: db.sandboxEnabled,
   });
   const resourceCatalog = new ResourceCatalog(db);
@@ -737,6 +742,67 @@ export function ontologyServices(
     getWorkflowStepTrialReceiptSchema,
     false,
     async (a, input) => workflowStepTrials.getReceipt(a, await active(), input),
+    { httpOnly: true },
+  );
+  register(
+    'list_model_egress_reconciliations',
+    'List persisted Foundry ModelEgress reconciliation handles (reservationId, idempotencyKey, status, ledgerEntryId) for the caller scope.',
+    z.strictObject({
+      status: z.enum(['reserved', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled', 'released']).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+    false,
+    async (a, input) => {
+      const items = await activeModelEgress.listReconciliationHandles(a.principal.owner, input);
+      return { items };
+    },
+    { httpOnly: true },
+  );
+  register(
+    'reconcile_model_egress_reservation',
+    'Deliver a late final budget reconciliation (succeeded or failed_unbilled) for a held_unknown / expired_held_unknown / dispatched ModelEgress reservation.',
+    z.strictObject({
+      reservationId: z.string().min(1).max(200),
+      outcome: z.enum(['succeeded', 'failed_unbilled', 'unsent', 'outcome_unknown']),
+      actual: z.strictObject({
+        input_tokens: z.number().int().nonnegative(),
+        output_tokens: z.number().int().nonnegative(),
+        actual_cost_microusd: z.number().int().nonnegative(),
+      }).optional(),
+      providerRequestId: z.string().min(1).max(256).nullable().optional(),
+      errorCode: z.string().min(1).max(160).nullable().optional(),
+      provider: z.string().min(1).max(160).optional(),
+      model: z.string().min(1).max(160).optional(),
+      route: modelEgressRouteSchema.optional(),
+    }),
+    true,
+    async (a, input) => {
+      const existing = await activeModelEgress.getReconciliationHandle(input.reservationId);
+      if (existing && existing.owner !== a.principal.owner) {
+        throw new NotFound('ModelEgress reconciliation handle not found');
+      }
+      const settlement = await activeModelEgress.reconcileReservation({
+        reservationId: input.reservationId,
+        owner: a.principal.owner,
+        outcome: input.outcome,
+        actual: input.actual,
+        providerRequestId: input.providerRequestId ?? null,
+        errorCode: input.errorCode ?? null,
+        provider: input.provider,
+        model: input.model,
+        route: input.route,
+      });
+      return {
+        reservationId: settlement.reservationId,
+        idempotencyKey: settlement.idempotencyKey ?? existing?.idempotencyKey ?? null,
+        status: settlement.ledgerStatus ?? null,
+        outcome: settlement.outcome,
+        ledgerEntryId: settlement.ledgerEntryId,
+        replayed: settlement.reconciliation?.replayed ?? false,
+        reservedHeld: settlement.reconciliation?.reserved_held ?? null,
+        actualSettled: settlement.reconciliation?.actual_settled ?? null,
+      };
+    },
     { httpOnly: true },
   );
   register('run_published_workflow','Execute an exact published Workflow revision against the caller’s authorized object.',

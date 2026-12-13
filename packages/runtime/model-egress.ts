@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { foundryEnv } from '../core/env-compat.js';
-import { ServiceUnavailable, digest } from '../core/identity.js';
+import { Conflict, ServiceUnavailable, digest } from '../core/identity.js';
+import { OutcomeUnknownError } from '../core/errors.js';
 import { allowsClassification, classificationSchema, internalClassification, type Classification } from '../ontology/classification.js';
 import {
   AiBudgetGate,
@@ -20,15 +21,18 @@ import {
   configuredAgentsBudgetLedger,
   normalizeOptionalUuid,
   type AgentsBudgetLedgerClientOptions,
+  type BudgetDispatchResponse,
   type BudgetReconcileActual,
   type BudgetReconcileOutcome,
   type BudgetReconcileRequest,
   type BudgetReconcileResponse,
   type BudgetReservationContext,
   type BudgetReservationEstimate,
+  type BudgetReservationReadback,
   type BudgetReservationRequest,
   type BudgetReservationResponse,
   type BudgetReservationScope,
+  type BudgetReservationStatus,
 } from './agents-budget-ledger.js';
 import type { Database, Sql } from './database.js';
 import type { ProviderResilience } from './provider-budgets.js';
@@ -45,18 +49,22 @@ export {
   type ModelEgressRoute,
   AgentsBudgetLedgerClient,
   MDN_BUDGET_LEDGER_CONTRACT_VERSION,
+  OutcomeUnknownError,
   configuredAgentsBudgetLedger,
   normalizeOptionalUuid,
   type AgentsBudgetLedgerClientOptions,
+  type BudgetDispatchResponse,
   type BudgetReconcileActual,
   type BudgetReconcileOutcome,
   type BudgetReconcileRequest,
   type BudgetReconcileResponse,
   type BudgetReservationContext,
   type BudgetReservationEstimate,
+  type BudgetReservationReadback,
   type BudgetReservationRequest,
   type BudgetReservationResponse,
   type BudgetReservationScope,
+  type BudgetReservationStatus,
 };
 
 const name = z.string().min(1).max(160).regex(/^[A-Za-z0-9_.:/-]+$/);
@@ -74,6 +82,30 @@ export async function initializeModelEgress(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.model_clearances (
     owner text NOT NULL, provider text NOT NULL, model text NOT NULL,
     active boolean NOT NULL, clearance jsonb NOT NULL, PRIMARY KEY(owner,provider,model));`);
+  await ensureReconciliationsOutboxTable(db);
+}
+
+async function ensureReconciliationsOutboxTable(db: Database) {
+  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.model_egress_reconciliations (
+    reservation_id text PRIMARY KEY,
+    idempotency_key text NOT NULL,
+    owner text NOT NULL,
+    tenant_id text,
+    route text NOT NULL,
+    provider text NOT NULL,
+    model text NOT NULL,
+    status text NOT NULL,
+    outcome text,
+    reconcile_pending boolean NOT NULL DEFAULT false,
+    ledger_entry_id text,
+    provider_request_id text,
+    error_code text,
+    expires_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+  );`);
+  await db.query(`CREATE INDEX IF NOT EXISTS model_egress_reconciliations_owner_status_idx
+    ON ${db.schema}.model_egress_reconciliations (owner, status, updated_at DESC);`);
 }
 
 export async function setModelClearance(db: Database, raw: unknown, client: Sql = db.pool) {
@@ -128,9 +160,33 @@ export interface ModelEgressCallRequest {
 
 export interface ModelEgressSettlement {
   reservationId: string | null;
+  idempotencyKey?: string;
   ledgerEntryId: string | null;
   outcome: BudgetReconcileOutcome;
+  ledgerStatus?: BudgetReservationStatus;
+  reconcilePending?: boolean;
   reconciliation?: BudgetReconcileResponse;
+  /** Non-retryable `OutcomeUnknownError` built whenever post-send outcome is ambiguous or reconcile is pending. */
+  unknownError?: OutcomeUnknownError;
+}
+
+export interface ModelEgressFailOptions {
+  canceled?: boolean;
+  errorCode?: string | null;
+  callerSignal?: AbortSignal;
+  recordProviderError?: boolean;
+  /** Explicit socket/transport evidence: `false` ONLY when provably unsent before crossing the network send boundary. */
+  requestSent?: boolean;
+  /** Confirmed HTTP status code returned directly by the upstream provider. */
+  httpStatus?: number;
+  /** Whether any streaming output chunk was received/emitted before failure. */
+  chunksEmitted?: boolean;
+  /** Any reported usage tokens before failure (>0 forbids `failed_unbilled`). */
+  reportedUsageTokens?: number;
+  /** Provider request ID header if received before failure. */
+  providerRequestId?: string | null;
+  /** Explicit override when caller has authoritative proof of outcome class. */
+  explicitOutcome?: 'unsent' | 'failed_unbilled' | 'outcome_unknown';
 }
 
 export interface ModelEgressSession {
@@ -138,18 +194,50 @@ export interface ModelEgressSession {
   readonly reservation?: BudgetReservationResponse;
   readonly permit: AiBudgetGatePermit;
   readonly ledgerActive: boolean;
+  readonly dispatched: boolean;
+  /**
+   * Pre-send dispatch fence (`POST /v1/budgets/reservations/{reservation_id}/dispatch`).
+   * MUST be awaited immediately BEFORE initiating the outbound provider HTTP request.
+   * Fail-closed: if the fence fails/times out, aborts BEFORE provider send and releases via `reconcile(outcome="unsent")`.
+   */
+  markDispatching(signal?: AbortSignal): Promise<BudgetDispatchResponse | undefined>;
   succeed(actual?: Partial<BudgetReconcileActual> & { providerRequestId?: string | null }): Promise<ModelEgressSettlement>;
-  fail(
-    error: unknown,
-    options?: {
-      canceled?: boolean;
-      errorCode?: string | null;
-      callerSignal?: AbortSignal;
-      recordProviderError?: boolean;
-    },
-  ): Promise<ModelEgressSettlement>;
+  fail(error: unknown, options?: ModelEgressFailOptions): Promise<ModelEgressSettlement>;
   cancel(errorCode?: string | null): Promise<ModelEgressSettlement>;
   release(): Promise<void>;
+}
+
+export interface ModelEgressReconciliationHandle {
+  reservationId: string;
+  idempotencyKey: string;
+  owner: string;
+  tenantId: string | null;
+  route: ModelEgressRoute;
+  provider: string;
+  model: string;
+  status: BudgetReservationStatus;
+  outcome: BudgetReconcileOutcome | null;
+  reconcilePending: boolean;
+  ledgerEntryId: string | null;
+  providerRequestId: string | null;
+  errorCode: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LateReconcileReservationInput {
+  reservationId: string;
+  owner?: string;
+  tenantId?: string | null;
+  provider?: string;
+  model?: string;
+  route?: ModelEgressRoute;
+  outcome: 'succeeded' | 'failed_unbilled' | 'unsent' | 'outcome_unknown';
+  actual?: Partial<BudgetReconcileActual>;
+  providerRequestId?: string | null;
+  errorCode?: string | null;
+  signal?: AbortSignal;
 }
 
 export interface ModelEgressGatewayOptions {
@@ -206,6 +294,114 @@ function sanitizeNullableId(value?: string | null, maxLen = 160): string | null 
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
+const CONFIRMED_UNBILLED_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 413, 415, 422, 429]);
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+]);
+const POST_CONNECT_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_ABORTED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ABORT_ERR',
+]);
+
+export function isConfirmedPreExecutionUnbilledHttpStatus(status?: number): boolean {
+  return typeof status === 'number' && CONFIRMED_UNBILLED_HTTP_STATUSES.has(status);
+}
+
+export function extractErrorHttpStatus(error: unknown): number | undefined {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur && typeof cur === 'object'; depth++) {
+    const rec = cur as { status?: unknown; statusCode?: unknown; cause?: unknown };
+    if (typeof rec.status === 'number' && rec.status >= 100 && rec.status <= 599) return rec.status;
+    if (typeof rec.statusCode === 'number' && rec.statusCode >= 100 && rec.statusCode <= 599) return rec.statusCode;
+    cur = rec.cause;
+  }
+  return undefined;
+}
+
+export function isProvablyPreConnectError(error: unknown): boolean {
+  let sawPreConnect = false;
+  let cur: unknown = error;
+  for (let depth = 0; depth < 5 && cur && typeof cur === 'object'; depth++) {
+    const rec = cur as { code?: unknown; cause?: unknown; requestSent?: unknown };
+    if (rec.requestSent === true) return false;
+    if (rec.requestSent === false) sawPreConnect = true;
+    if (typeof rec.code === 'string') {
+      const code = rec.code.toUpperCase();
+      if (POST_CONNECT_ERROR_CODES.has(code)) return false;
+      if (PRE_CONNECT_ERROR_CODES.has(code)) sawPreConnect = true;
+    }
+    cur = rec.cause;
+  }
+  return sawPreConnect;
+}
+
+/**
+ * Classifies a failed model call strictly per the conservative hold contract:
+ *  - `unsent`: ONLY when provably never transmitted across the outbound send boundary;
+ *  - `failed_unbilled`: ONLY when the provider explicitly returned a non-billing pre-execution
+ *    HTTP rejection (400/401/403/404/405/413/415/422/429) with zero usage and zero emitted chunks;
+ *  - `outcome_unknown`: ALL post-send ambiguities (socket disconnect, mid-stream abort, read timeout,
+ *    HTTP 5xx, process interruption, unknown failure after dispatch) — retains 100% hold!
+ */
+export function classifyModelFailureOutcome(
+  error: unknown,
+  dispatched: boolean,
+  options?: ModelEgressFailOptions,
+): 'unsent' | 'failed_unbilled' | 'outcome_unknown' {
+  if (!dispatched || options?.explicitOutcome === 'unsent') {
+    return 'unsent';
+  }
+  const hasChunks = options?.chunksEmitted === true;
+  const hasUsage = (options?.reportedUsageTokens ?? 0) > 0;
+  const httpStatus = options?.httpStatus ?? extractErrorHttpStatus(error);
+  if (!hasChunks && !hasUsage && httpStatus === undefined && (options?.requestSent === false || isProvablyPreConnectError(error))) {
+    return 'unsent';
+  }
+  if (
+    !hasChunks
+    && !hasUsage
+    && (options?.explicitOutcome === 'failed_unbilled' || isConfirmedPreExecutionUnbilledHttpStatus(httpStatus))
+  ) {
+    return 'failed_unbilled';
+  }
+  return 'outcome_unknown';
+}
+
+function mapOutboxRow(row: Record<string, unknown>): ModelEgressReconciliationHandle {
+  const toIso = (val: unknown): string =>
+    val instanceof Date ? val.toISOString() : String(val ?? new Date().toISOString());
+  return {
+    reservationId: String(row.reservation_id),
+    idempotencyKey: String(row.idempotency_key),
+    owner: String(row.owner),
+    tenantId: row.tenant_id ? String(row.tenant_id) : null,
+    route: modelEgressRouteSchema.parse(row.route),
+    provider: String(row.provider),
+    model: String(row.model),
+    status: String(row.status) as BudgetReservationStatus,
+    outcome: row.outcome ? (String(row.outcome) as BudgetReconcileOutcome) : null,
+    reconcilePending: Boolean(row.reconcile_pending),
+    ledgerEntryId: row.ledger_entry_id ? String(row.ledger_entry_id) : null,
+    providerRequestId: row.provider_request_id ? String(row.provider_request_id) : null,
+    errorCode: row.error_code ? String(row.error_code) : null,
+    expiresAt: row.expires_at ? toIso(row.expires_at) : null,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
 function deriveErrorCode(error: unknown, explicit?: string | null): string | null {
   if (explicit && explicit.trim()) return explicit.trim().slice(0, 160);
   if (error && typeof error === 'object') {
@@ -222,13 +418,19 @@ function deriveErrorCode(error: unknown, explicit?: string | null): string | nul
  * Unified fail-closed outbound Model Egress boundary for all Foundry LLM/model calls:
  *   1. Local `AiBudgetGate` / `ProviderResilience` protection check (429 `RATE_LIMITED` if tripped);
  *   2. Synchronous `reserve` against MDN-Agents unified budget ledger (`POST /v1/budgets/reservations`);
- *   3. Provider HTTP execution ONLY upon `2xx` reservation approval;
- *   4. Mandatory `reconcile` (`POST /v1/budgets/reservations/{reservation_id}/reconcile`) on both
- *      success (actual tokens/microusd) and failure/cancellation (0 actuals to release hold),
- *      returning immutable `ledger_entry_id`.
+ *   3. Synchronous pre-send dispatch fence (`POST /v1/budgets/reservations/{reservation_id}/dispatch`)
+ *      immediately before initiating the outbound provider HTTP request (fail-closed -> `unsent`);
+ *   4. Provider HTTP execution ONLY upon `2xx` reservation + dispatch approval (zero auto-retry post-send);
+ *   5. Mandatory conservative `reconcile`:
+ *      - `succeeded` with actual tokens/microusd on confirmed response;
+ *      - `unsent` (0) ONLY when provably never sent across the network boundary;
+ *      - `failed_unbilled` (0) ONLY on explicit pre-execution non-billing rejection with zero usage;
+ *      - `outcome_unknown` on ANY post-send ambiguity (disconnect, mid-stream abort, timeout, 5xx,
+ *        reconcile timeout) keeping 100% hold (`held_unknown` / `expired_held_unknown`) until late settlement.
  */
 export class ModelEgressGateway {
   readonly aiBudgetGate: AiBudgetGate;
+  private readonly db?: Database;
   private readonly explicitLedger?: AgentsBudgetLedgerClient;
   private readonly explicitEnforceLedger?: boolean;
   private readonly defaultLeaseTtlSeconds: number;
@@ -237,14 +439,16 @@ export class ModelEgressGateway {
   private readonly envSource?: Record<string, string | undefined>;
   private cachedEnvLedgerKey?: string;
   private cachedEnvLedger?: AgentsBudgetLedgerClient;
+  private outboxEnsured = false;
 
   constructor(options: ModelEgressGatewayOptions = {}) {
+    this.db = options.db;
     this.envSource = options.env;
     this.explicitLedger = options.ledger;
     this.explicitEnforceLedger = options.enforceLedger;
     this.defaultLeaseTtlSeconds = Math.max(1, Math.trunc(options.defaultLeaseTtlSeconds ?? options.ledger?.leaseTtlSeconds ?? 300));
     this.defaultTenantId = normalizeOptionalUuid(options.defaultTenantId) ?? options.ledger?.tenantId;
-    this.reconcileTimeoutMs = Math.max(500, Math.trunc(options.reconcileTimeoutMs ?? 8_000));
+    this.reconcileTimeoutMs = Math.max(50, Math.trunc(options.reconcileTimeoutMs ?? 8_000));
     this.aiBudgetGate = options.aiBudgetGate ?? new AiBudgetGate(
       options.aiBudgetGateConfig ?? configuredAiBudgetGateConfig(foundryEnv('AI_BUDGET_GATE', options.env)),
       {
@@ -252,6 +456,67 @@ export class ModelEgressGateway {
         resilience: options.resilience,
       },
     );
+  }
+
+  private async ensureOutbox(): Promise<boolean> {
+    if (!this.db) return false;
+    if (this.outboxEnsured) return true;
+    try {
+      await ensureReconciliationsOutboxTable(this.db);
+      this.outboxEnsured = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async upsertOutboxHandle(params: {
+    reservationId: string;
+    idempotencyKey: string;
+    owner: string;
+    tenantId?: string;
+    route: ModelEgressRoute;
+    provider: string;
+    model: string;
+    status: BudgetReservationStatus;
+    outcome?: BudgetReconcileOutcome | null;
+    reconcilePending?: boolean;
+    ledgerEntryId?: string | null;
+    providerRequestId?: string | null;
+    errorCode?: string | null;
+    expiresAt?: string | null;
+  }): Promise<void> {
+    if (!await this.ensureOutbox() || !this.db) return;
+    await this.db.query(
+      `INSERT INTO ${this.db.schema}.model_egress_reconciliations
+         (reservation_id, idempotency_key, owner, tenant_id, route, provider, model, status, outcome,
+          reconcile_pending, ledger_entry_id, provider_request_id, error_code, expires_at, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, clock_timestamp(), clock_timestamp())
+       ON CONFLICT (reservation_id) DO UPDATE SET
+         status = EXCLUDED.status,
+         outcome = COALESCE(EXCLUDED.outcome, ${this.db.schema}.model_egress_reconciliations.outcome),
+         reconcile_pending = EXCLUDED.reconcile_pending,
+         ledger_entry_id = COALESCE(EXCLUDED.ledger_entry_id, ${this.db.schema}.model_egress_reconciliations.ledger_entry_id),
+         provider_request_id = COALESCE(EXCLUDED.provider_request_id, ${this.db.schema}.model_egress_reconciliations.provider_request_id),
+         error_code = EXCLUDED.error_code,
+         updated_at = clock_timestamp()`,
+      [
+        params.reservationId,
+        params.idempotencyKey,
+        params.owner,
+        params.tenantId ?? null,
+        params.route,
+        params.provider,
+        params.model,
+        params.status,
+        params.outcome ?? null,
+        params.reconcilePending === true,
+        params.ledgerEntryId ?? null,
+        params.providerRequestId ?? null,
+        params.errorCode ?? null,
+        params.expiresAt ?? null,
+      ],
+    ).catch(() => {});
   }
 
   private resolveLedgerState(): { ledger?: AgentsBudgetLedgerClient; enforced: boolean } {
@@ -371,8 +636,20 @@ export class ModelEgressGateway {
         await permit.release();
         throw error;
       }
+      await this.upsertOutboxHandle({
+        reservationId: reservation.reservation_id,
+        idempotencyKey,
+        owner: request.owner,
+        tenantId,
+        route,
+        provider,
+        model,
+        status: 'reserved',
+        expiresAt: reservation.expires_at,
+      });
     }
 
+    let dispatched = false;
     let settled = false;
     const settleLedger = async (
       outcome: BudgetReconcileOutcome,
@@ -382,7 +659,7 @@ export class ModelEgressGateway {
       rethrowReconcileError: boolean,
     ): Promise<ModelEgressSettlement> => {
       if (!reservation || !ledger) {
-        return { reservationId: null, ledgerEntryId: null, outcome };
+        return { reservationId: null, idempotencyKey, ledgerEntryId: null, outcome };
       }
       const reconcileSignal = AbortSignal.timeout(this.reconcileTimeoutMs);
       try {
@@ -401,18 +678,72 @@ export class ModelEgressGateway {
           { provider, model, route, tenantId },
           reconcileSignal,
         );
+        const ledgerEntryId = reconciliation.ledger_entry_id ?? null;
+        await this.upsertOutboxHandle({
+          reservationId: reconciliation.reservation_id,
+          idempotencyKey,
+          owner: request.owner,
+          tenantId,
+          route,
+          provider,
+          model,
+          status: reconciliation.status,
+          outcome: reconciliation.outcome,
+          reconcilePending: false,
+          ledgerEntryId,
+          providerRequestId: sanitizeNullableId(providerRequestId, 256),
+          errorCode: sanitizeNullableId(errorCode, 160),
+          expiresAt: reservation.expires_at,
+        });
         return {
           reservationId: reconciliation.reservation_id,
-          ledgerEntryId: reconciliation.ledger_entry_id,
+          idempotencyKey,
+          ledgerEntryId,
           outcome: reconciliation.outcome,
+          ledgerStatus: reconciliation.status,
+          reconcilePending: false,
           reconciliation,
         };
       } catch (reconcileError) {
-        if (rethrowReconcileError) throw reconcileError;
+        if (reconcileError instanceof Conflict) {
+          throw reconcileError;
+        }
+        const fallbackStatus: BudgetReservationStatus = dispatched ? 'dispatched' : 'reserved';
+        await this.upsertOutboxHandle({
+          reservationId: reservation.reservation_id,
+          idempotencyKey,
+          owner: request.owner,
+          tenantId,
+          route,
+          provider,
+          model,
+          status: fallbackStatus,
+          outcome,
+          reconcilePending: true,
+          providerRequestId: sanitizeNullableId(providerRequestId, 256),
+          errorCode: sanitizeNullableId(errorCode, 160),
+          expiresAt: reservation.expires_at,
+        });
+        if (rethrowReconcileError) {
+          throw new OutcomeUnknownError(
+            'Model call crossed outbound send boundary, but budget reconciliation did not complete; do not retry provider call',
+            {
+              code: 'BUDGET_RECONCILE_PENDING',
+              reservationId: reservation.reservation_id,
+              idempotencyKey,
+              ledgerStatus: fallbackStatus,
+              cause: reconcileError,
+              details: { provider, model, route, outcome },
+            },
+          );
+        }
         return {
           reservationId: reservation.reservation_id,
+          idempotencyKey,
           ledgerEntryId: null,
           outcome,
+          ledgerStatus: fallbackStatus,
+          reconcilePending: true,
         };
       }
     };
@@ -422,10 +753,81 @@ export class ModelEgressGateway {
       reservation,
       permit,
       ledgerActive: Boolean(reservation && ledger),
+      get dispatched() {
+        return dispatched;
+      },
+      markDispatching: async dispatchSignal => {
+        if (dispatched) {
+          throw new Conflict('Duplicate outbound model dispatch blocked for existing budget reservation', {
+            code: 'CONFLICT',
+            retryable: false,
+            details: {
+              reason: 'duplicate_dispatch_blocked',
+              ...(reservation ? { reservationId: reservation.reservation_id } : {}),
+              idempotencyKey,
+              provider,
+              model,
+              route,
+            },
+          });
+        }
+        if (settled) {
+          throw new Conflict('Cannot dispatch model call on an already settled budget reservation', {
+            code: 'CONFLICT',
+            retryable: false,
+            details: {
+              reason: 'reservation_already_settled',
+              ...(reservation ? { reservationId: reservation.reservation_id } : {}),
+              idempotencyKey,
+            },
+          });
+        }
+        if (!reservation || !ledger) {
+          dispatched = true;
+          return undefined;
+        }
+        try {
+          const fence = await ledger.dispatch(
+            reservation.reservation_id,
+            { provider, model, route, tenantId, idempotencyKey },
+            dispatchSignal ?? request.signal,
+          );
+          dispatched = true;
+          await this.upsertOutboxHandle({
+            reservationId: reservation.reservation_id,
+            idempotencyKey,
+            owner: request.owner,
+            tenantId,
+            route,
+            provider,
+            model,
+            status: fence.status,
+            expiresAt: reservation.expires_at,
+          });
+          return fence;
+        } catch (dispatchError) {
+          // Dispatch fence failed BEFORE any outbound provider HTTP request: abort fail-closed and release hold as unsent!
+          settled = true;
+          permit.recordNeutral();
+          try {
+            await settleLedger(
+              'unsent',
+              { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+              null,
+              deriveErrorCode(dispatchError, 'dispatch_fence_failed'),
+              false,
+            ).catch(() => undefined);
+          } finally {
+            await permit.release();
+          }
+          throw dispatchError;
+        }
+      },
       succeed: async actualInput => {
         if (settled) {
           return {
             reservationId: reservation?.reservation_id ?? null,
+            idempotencyKey,
             ledgerEntryId: null,
             outcome: 'succeeded',
           };
@@ -453,25 +855,49 @@ export class ModelEgressGateway {
         if (settled) {
           return {
             reservationId: reservation?.reservation_id ?? null,
+            idempotencyKey,
             ledgerEntryId: null,
-            outcome: opts?.canceled ? 'canceled' : 'failed',
+            outcome: dispatched ? 'outcome_unknown' : 'unsent',
           };
         }
         settled = true;
-        const canceled = opts?.canceled === true || Boolean(opts?.callerSignal?.aborted);
-        if (opts?.recordProviderError === false) {
+        const outcome = classifyModelFailureOutcome(error, dispatched, opts);
+        if (opts?.recordProviderError === false || outcome === 'unsent') {
           permit.recordNeutral();
         } else {
           permit.recordError(error, opts?.callerSignal);
         }
+        const errorCode = deriveErrorCode(error, opts?.errorCode);
         try {
-          return await settleLedger(
-            canceled ? 'canceled' : 'failed',
+          const settlement = await settleLedger(
+            outcome,
             { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
-            null,
-            deriveErrorCode(error, opts?.errorCode),
+            opts?.providerRequestId ?? null,
+            errorCode,
             false,
           );
+          if (outcome === 'outcome_unknown' && reservation && ledger) {
+            const unknownError = new OutcomeUnknownError(
+              settlement.reconcilePending
+                ? 'Model call outcome is unknown and budget reconciliation timed out; budget remains conservatively held without retry'
+                : 'Model call outcome is unknown after outbound dispatch; budget remains conservatively held until late reconciliation',
+              {
+                code: settlement.reconcilePending ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN',
+                reservationId: reservation.reservation_id,
+                idempotencyKey,
+                ledgerStatus: settlement.ledgerStatus ?? 'dispatched',
+                cause: error,
+                details: {
+                  provider,
+                  model,
+                  route,
+                  ...(errorCode ? { errorCode } : {}),
+                },
+              },
+            );
+            return { ...settlement, unknownError };
+          }
+          return settlement;
         } finally {
           await permit.release();
         }
@@ -480,27 +906,45 @@ export class ModelEgressGateway {
         if (settled) {
           return {
             reservationId: reservation?.reservation_id ?? null,
+            idempotencyKey,
             ledgerEntryId: null,
-            outcome: 'canceled',
+            outcome: dispatched ? 'outcome_unknown' : 'unsent',
           };
         }
         settled = true;
         permit.recordNeutral();
+        const outcome: BudgetReconcileOutcome = dispatched ? 'outcome_unknown' : 'unsent';
         try {
-          return await settleLedger(
-            'canceled',
+          const settlement = await settleLedger(
+            outcome,
             { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
             null,
-            errorCode ?? 'canceled',
+            errorCode ?? (dispatched ? 'aborted_after_dispatch' : 'unsent'),
             false,
           );
+          if (outcome === 'outcome_unknown' && reservation && ledger) {
+            return {
+              ...settlement,
+              unknownError: new OutcomeUnknownError(
+                'Model call was interrupted after outbound dispatch; budget remains conservatively held until late reconciliation',
+                {
+                  code: settlement.reconcilePending ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN',
+                  reservationId: reservation.reservation_id,
+                  idempotencyKey,
+                  ledgerStatus: settlement.ledgerStatus ?? 'dispatched',
+                  details: { provider, model, route, errorCode: errorCode ?? 'aborted_after_dispatch' },
+                },
+              ),
+            };
+          }
+          return settlement;
         } finally {
           await permit.release();
         }
       },
       release: async () => {
         if (!settled) {
-          await session.cancel('released_before_settlement');
+          await session.cancel(dispatched ? 'aborted_after_dispatch' : 'released_before_dispatch');
           return;
         }
         await permit.release();
@@ -509,14 +953,161 @@ export class ModelEgressGateway {
     return session;
   }
 
-  /** Executes a single outbound model provider call strictly inside `AiBudgetGate -> reserve -> provider -> reconcile`. */
+  /** Reads back a persisted recoverable reconciliation handle from Foundry's PG outbox. */
+  async getReconciliationHandle(
+    reservationId: string,
+    owner?: string,
+  ): Promise<ModelEgressReconciliationHandle | null> {
+    if (!await this.ensureOutbox() || !this.db) return null;
+    const { rows } = owner
+      ? await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.model_egress_reconciliations WHERE reservation_id = $1 AND owner = $2`,
+          [reservationId.trim(), owner],
+        )
+      : await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.model_egress_reconciliations WHERE reservation_id = $1`,
+          [reservationId.trim()],
+        );
+    return rows[0] ? mapOutboxRow(rows[0]) : null;
+  }
+
+  /** Lists persisted recoverable reconciliation handles for an owner (e.g. `held_unknown` / `dispatched`). */
+  async listReconciliationHandles(
+    owner: string,
+    options?: { status?: BudgetReservationStatus; limit?: number },
+  ): Promise<ModelEgressReconciliationHandle[]> {
+    if (!await this.ensureOutbox() || !this.db) return [];
+    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 50)));
+    const { rows } = options?.status
+      ? await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.model_egress_reconciliations
+            WHERE owner = $1 AND status = $2
+            ORDER BY updated_at DESC LIMIT $3`,
+          [owner, options.status, limit],
+        )
+      : await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.model_egress_reconciliations
+            WHERE owner = $1
+            ORDER BY updated_at DESC LIMIT $2`,
+          [owner, limit],
+        );
+    return rows.map(mapOutboxRow);
+  }
+
+  /**
+   * Delivers a late final reconciliation (`succeeded`, `failed_unbilled`, or `unsent`) for a
+   * `held_unknown` / `expired_held_unknown` / `dispatched` reservation against the Agents ledger.
+   * Idempotent on identical replay (returns the same `ledger_entry_id`); throws 409 `Conflict`
+   * (`RECONCILE_CONFLICT`) on conflicting parameters.
+   */
+  async reconcileReservation(input: LateReconcileReservationInput): Promise<ModelEgressSettlement> {
+    const { ledger } = this.resolveLedgerState();
+    if (!ledger) {
+      throw new ServiceUnavailable('Cannot reconcile reservation: Agents budget ledger is not configured', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_unconfigured', reservationId: input.reservationId },
+      });
+    }
+    const existing = await this.getReconciliationHandle(input.reservationId, input.owner);
+    const provider = input.provider ?? existing?.provider ?? 'unknown';
+    const model = input.model ?? existing?.model ?? 'unknown';
+    const route: ModelEgressRoute = input.route ?? existing?.route ?? 'compute_registry';
+    const tenantId = normalizeOptionalUuid(input.tenantId ?? existing?.tenantId) ?? this.defaultTenantId;
+
+    const inputTokens = Math.max(0, Math.trunc(input.actual?.input_tokens ?? 0));
+    const outputTokens = Math.max(0, Math.trunc(input.actual?.output_tokens ?? 0));
+    const actualCostMicrousd = input.actual?.actual_cost_microusd !== undefined
+      ? Math.max(0, Math.trunc(input.actual.actual_cost_microusd))
+      : (input.outcome === 'succeeded' ? estimateCostMicrousd(inputTokens, outputTokens) : 0);
+
+    const reconciliation = await ledger.reconcile(
+      input.reservationId,
+      {
+        outcome: input.outcome,
+        actual: {
+          input_tokens: input.outcome === 'succeeded' ? inputTokens : 0,
+          output_tokens: input.outcome === 'succeeded' ? outputTokens : 0,
+          actual_cost_microusd: input.outcome === 'succeeded' ? actualCostMicrousd : 0,
+        },
+        provider_request_id: sanitizeNullableId(input.providerRequestId ?? existing?.providerRequestId, 256),
+        error_code: sanitizeNullableId(input.errorCode ?? null, 160),
+      },
+      { provider, model, route, tenantId },
+      input.signal ?? AbortSignal.timeout(this.reconcileTimeoutMs),
+    );
+
+    const ledgerEntryId = reconciliation.ledger_entry_id ?? null;
+    if (existing || input.owner) {
+      await this.upsertOutboxHandle({
+        reservationId: reconciliation.reservation_id,
+        idempotencyKey: existing?.idempotencyKey ?? `late:${reconciliation.reservation_id}`,
+        owner: existing?.owner ?? input.owner!,
+        tenantId,
+        route,
+        provider,
+        model,
+        status: reconciliation.status,
+        outcome: reconciliation.outcome,
+        reconcilePending: false,
+        ledgerEntryId,
+        providerRequestId: sanitizeNullableId(input.providerRequestId ?? existing?.providerRequestId, 256),
+        errorCode: sanitizeNullableId(input.errorCode ?? null, 160),
+        expiresAt: existing?.expiresAt ?? null,
+      });
+    }
+
+    return {
+      reservationId: reconciliation.reservation_id,
+      idempotencyKey: existing?.idempotencyKey,
+      ledgerEntryId,
+      outcome: reconciliation.outcome,
+      ledgerStatus: reconciliation.status,
+      reconcilePending: false,
+      reconciliation,
+    };
+  }
+
+  /** Reads back reservation state directly from the Agents budget ledger (`GET /v1/budgets/reservations/{id}`). */
+  async readLedgerReservation(
+    reservationId: string,
+    meta: { provider?: string; model?: string; route?: ModelEgressRoute; tenantId?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<BudgetReservationReadback> {
+    const { ledger } = this.resolveLedgerState();
+    if (!ledger) {
+      throw new ServiceUnavailable('Cannot read reservation: Agents budget ledger is not configured', {
+        retryable: false,
+        details: { failClosed: true, reason: 'ledger_unconfigured', reservationId },
+      });
+    }
+    return ledger.getReservation(
+      reservationId,
+      {
+        provider: meta.provider ?? 'unknown',
+        model: meta.model ?? 'unknown',
+        route: meta.route ?? 'compute_registry',
+        tenantId: meta.tenantId ?? this.defaultTenantId,
+      },
+      signal ?? AbortSignal.timeout(this.reconcileTimeoutMs),
+    );
+  }
+
+  /** Executes a single outbound model provider call strictly inside `AiBudgetGate -> reserve -> dispatch -> provider -> reconcile`. */
   async execute<T>(
     request: ModelEgressCallRequest,
     run: (session: ModelEgressSession) => Promise<{
       value: T;
       usage?: Partial<BudgetReconcileActual>;
       providerRequestId?: string | null;
-      failed?: { errorCode?: string | null; error?: unknown; canceled?: boolean; recordProviderError?: boolean };
+      failed?: {
+        errorCode?: string | null;
+        error?: unknown;
+        canceled?: boolean;
+        recordProviderError?: boolean;
+        requestSent?: boolean;
+        httpStatus?: number;
+        explicitOutcome?: 'unsent' | 'failed_unbilled' | 'outcome_unknown';
+      };
     }>,
   ): Promise<{
     value: T;
@@ -527,6 +1118,7 @@ export class ModelEgressGateway {
   }> {
     const session = await this.begin(request);
     try {
+      await session.markDispatching(request.signal);
       const outcome = await run(session);
       if (outcome.failed) {
         const settlement = await session.fail(outcome.failed.error ?? new Error(outcome.failed.errorCode ?? 'provider_error'), {
@@ -534,7 +1126,13 @@ export class ModelEgressGateway {
           errorCode: outcome.failed.errorCode,
           callerSignal: request.signal,
           recordProviderError: outcome.failed.recordProviderError,
+          requestSent: outcome.failed.requestSent,
+          httpStatus: outcome.failed.httpStatus,
+          explicitOutcome: outcome.failed.explicitOutcome,
         });
+        if (session.ledgerActive && settlement.unknownError) {
+          throw settlement.unknownError;
+        }
         return {
           value: outcome.value,
           reservation: session.reservation,
@@ -555,10 +1153,16 @@ export class ModelEgressGateway {
         ledgerEntryId: settlement.ledgerEntryId,
       };
     } catch (error) {
-      await session.fail(error, {
+      if (error instanceof OutcomeUnknownError || error instanceof Conflict) {
+        throw error;
+      }
+      const settlement = await session.fail(error, {
         canceled: Boolean(request.signal?.aborted),
         callerSignal: request.signal,
       });
+      if (session.ledgerActive && settlement.unknownError) {
+        throw settlement.unknownError;
+      }
       throw error;
     } finally {
       await session.release();
@@ -611,7 +1215,15 @@ export class ModelEgress {
       value: T;
       usage?: Partial<BudgetReconcileActual>;
       providerRequestId?: string | null;
-      failed?: { errorCode?: string | null; error?: unknown; canceled?: boolean; recordProviderError?: boolean };
+      failed?: {
+        errorCode?: string | null;
+        error?: unknown;
+        canceled?: boolean;
+        recordProviderError?: boolean;
+        requestSent?: boolean;
+        httpStatus?: number;
+        explicitOutcome?: 'unsent' | 'failed_unbilled' | 'outcome_unknown';
+      };
     }>,
   ) {
     return this.resolveGateway().execute(
