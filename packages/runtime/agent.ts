@@ -587,7 +587,8 @@ export class OntologyAgent {
     const egressRoute: ModelEgressRoute = cognitive ? 'workflow_step' : 'ontology_agent';
     const estimatedInputTokens = estimateTokensFromText(prompt);
     const estimatedMaxOutputTokens = 4096;
-    const budgetIdempotencyKey = `foundry:${egressRoute}:${task.id}:attempt:${task.attempts ?? 1}:step:${task.execution_step ?? 0}`;
+    // Stable logical call identity across Worker crash reclaims (NEVER embed `attempts`!).
+    const budgetIdempotencyKey = `foundry:${egressRoute}:${task.id}:step:${task.execution_step ?? 0}`;
     let egressSession: ModelEgressSession | undefined;
     let driverUsage: ModelUsageReport | undefined;
     let execution: Promise<void> = Promise.resolve();
@@ -713,7 +714,7 @@ export class OntologyAgent {
       let settlement;
       let thrownError: unknown = error;
       if (error instanceof OutcomeUnknownError) {
-        if (egressSession?.ledgerActive) {
+        if (egressSession?.ledgerActive || error.reservationId) {
           await recordModelTrace({
             kind: 'model-egress',
             route: egressRoute,

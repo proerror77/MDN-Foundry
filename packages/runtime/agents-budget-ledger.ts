@@ -76,20 +76,9 @@ export const budgetReservationRequestSchema = z.strictObject({
 });
 export type BudgetReservationRequest = z.output<typeof budgetReservationRequestSchema>;
 
-export const budgetReservationResponseSchema = z.object({
-  reservation_id: z.string().min(1).max(200),
-  status: z.literal('reserved'),
-  replayed: z.boolean(),
-  expires_at: z.string().min(1),
-  reserved: z.object({
-    tokens: z.number().nonnegative(),
-    cost_microusd: z.number().nonnegative(),
-  }).passthrough(),
-}).passthrough();
-export type BudgetReservationResponse = z.output<typeof budgetReservationResponseSchema>;
-
 export const budgetReservationStatusSchema = z.enum([
   'reserved',
+  'dispatching',
   'dispatched',
   'held_unknown',
   'expired_held_unknown',
@@ -98,9 +87,21 @@ export const budgetReservationStatusSchema = z.enum([
 ]);
 export type BudgetReservationStatus = z.output<typeof budgetReservationStatusSchema>;
 
+export const budgetReservationResponseSchema = z.object({
+  reservation_id: z.string().min(1).max(200),
+  status: budgetReservationStatusSchema,
+  replayed: z.boolean(),
+  expires_at: z.string().min(1).optional(),
+  reserved: z.object({
+    tokens: z.number().nonnegative(),
+    cost_microusd: z.number().nonnegative(),
+  }).passthrough().optional(),
+}).passthrough();
+export type BudgetReservationResponse = z.output<typeof budgetReservationResponseSchema>;
+
 export const budgetDispatchResponseSchema = z.object({
   reservation_id: z.string().min(1).max(200),
-  status: z.enum(['dispatched', 'held_unknown', 'expired_held_unknown']),
+  status: budgetReservationStatusSchema,
   replayed: z.boolean().optional(),
   dispatched_at: z.string().optional(),
 }).passthrough();
@@ -262,10 +263,33 @@ class LedgerHttpRedirectError extends Error {
   }
 }
 
+const LEDGER_PRE_CONNECT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+]);
+
+function isLedgerPreConnectErr(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur && typeof cur === 'object'; depth++) {
+    const rec = cur as { code?: unknown; cause?: unknown };
+    if (typeof rec.code === 'string' && LEDGER_PRE_CONNECT_CODES.has(rec.code.toUpperCase())) {
+      return true;
+    }
+    cur = rec.cause;
+  }
+  return false;
+}
+
 class LedgerHttpTransportError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  readonly preConnect: boolean;
+  constructor(message: string, options?: ErrorOptions & { preConnect?: boolean }) {
     super(message, options);
     this.name = 'LedgerHttpTransportError';
+    this.preConnect = options?.preConnect === true;
   }
 }
 
@@ -368,10 +392,10 @@ export class AgentsBudgetLedgerClient {
         ? [{ address: cleanHost, family: literalFamily }]
         : await this.dnsLookup(cleanHost);
     } catch (error) {
-      throw new LedgerHttpTransportError('Could not resolve Agents budget ledger host', { cause: error });
+      throw new LedgerHttpTransportError('Could not resolve Agents budget ledger host', { cause: error, preConnect: true });
     }
     if (!addresses.length) {
-      throw new LedgerHttpTransportError('Agents budget ledger host returned no addresses');
+      throw new LedgerHttpTransportError('Agents budget ledger host returned no addresses', { preConnect: true });
     }
     const hostAllowlisted = matchesAllowedPrivateHost(cleanHost, this.allowedPrivateHosts);
     for (const { address, family } of addresses) {
@@ -449,6 +473,7 @@ export class AgentsBudgetLedgerClient {
     return await new Promise<LedgerHttpResponse>((resolvePromise, rejectPromise) => {
       let settled = false;
       let timedOut = false;
+      let connected = false;
       const finish = (err?: unknown, response?: LedgerHttpResponse) => {
         if (settled) return;
         settled = true;
@@ -474,6 +499,7 @@ export class AgentsBudgetLedgerClient {
             : {}),
         },
         res => {
+          connected = true;
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400) {
             res.resume();
@@ -491,20 +517,20 @@ export class AgentsBudgetLedgerClient {
             if (totalBytes > this.maxResponseBytes) {
               res.destroy();
               req.destroy();
-              finish(new LedgerHttpTransportError(`Budget ledger response exceeded ${this.maxResponseBytes} bytes`));
+              finish(new LedgerHttpTransportError(`Budget ledger response exceeded ${this.maxResponseBytes} bytes`, { preConnect: false }));
               return;
             }
             chunks.push(chunk);
           });
           res.on('aborted', () => {
-            finish(new LedgerHttpTransportError('Budget ledger response stream aborted'));
+            finish(new LedgerHttpTransportError('Budget ledger response stream aborted', { preConnect: false }));
           });
           res.on('error', err => {
-            finish(new LedgerHttpTransportError(err.message, { cause: err }));
+            finish(new LedgerHttpTransportError(err.message, { cause: err, preConnect: false }));
           });
           res.on('end', () => {
             if (!res.complete) {
-              finish(new LedgerHttpTransportError('Budget ledger closed connection before completing response'));
+              finish(new LedgerHttpTransportError('Budget ledger closed connection before completing response', { preConnect: false }));
               return;
             }
             finish(undefined, {
@@ -515,6 +541,21 @@ export class AgentsBudgetLedgerClient {
           });
         },
       );
+
+      req.on('socket', socket => {
+        if (url.protocol === 'https:') {
+          const tlsSocket = socket as { authorized?: boolean; readyState?: string };
+          if (tlsSocket.authorized && tlsSocket.readyState === 'open') {
+            connected = true;
+          } else {
+            socket.once('secureConnect', () => { connected = true; });
+          }
+        } else if (socket.readyState === 'open') {
+          connected = true;
+        } else {
+          socket.once('connect', () => { connected = true; });
+        }
+      });
 
       const onCallerAbort = () => {
         const reason = callerSignal?.reason instanceof Error
@@ -544,7 +585,8 @@ export class AgentsBudgetLedgerClient {
           finish(callerSignal.reason instanceof Error ? callerSignal.reason : err);
           return;
         }
-        finish(new LedgerHttpTransportError(err.message, { cause: err }));
+        const preConnect = isLedgerPreConnectErr(err) || !connected;
+        finish(new LedgerHttpTransportError(err.message, { cause: err, preConnect }));
       });
       if (bodyBytes !== undefined) {
         req.end(bodyBytes);
@@ -790,21 +832,22 @@ export class AgentsBudgetLedgerClient {
       if (error instanceof ServiceUnavailable) throw error;
       if (error instanceof LedgerHttpTimeoutError) {
         throw new TimeoutError('Model call blocked: Agents budget dispatch fence timed out', {
-          retryable: true,
-          details: { failClosed: true, reason: 'dispatch_fence_timeout', reservationId: cleanId, ...meta },
+          retryable: false,
+          details: { failClosed: true, reason: 'dispatch_fence_timeout', preConnect: false, reservationId: cleanId, ...meta },
           cause: error,
         });
       }
       if (error instanceof LedgerHttpRedirectError) {
         throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence returned a redirect', {
           retryable: false,
-          details: { failClosed: true, reason: 'ledger_redirect_blocked', ledgerStatus: error.status, reservationId: cleanId, ...meta },
+          details: { failClosed: true, reason: 'ledger_redirect_blocked', preConnect: false, ledgerStatus: error.status, reservationId: cleanId, ...meta },
           cause: error,
         });
       }
+      const preConnect = error instanceof LedgerHttpTransportError ? error.preConnect : false;
       throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence is unreachable', {
-        retryable: true,
-        details: { failClosed: true, reason: 'dispatch_fence_unreachable', reservationId: cleanId, ...meta },
+        retryable: preConnect,
+        details: { failClosed: true, reason: 'dispatch_fence_unreachable', preConnect, reservationId: cleanId, ...meta },
         cause: error,
       });
     }
@@ -816,12 +859,12 @@ export class AgentsBudgetLedgerClient {
       if (response.status === 401 || response.status === 403) {
         throw new ServiceUnavailable(`Model call blocked: Agents budget dispatch fence rejected credentials (HTTP ${response.status})`, {
           retryable: false,
-          details: { failClosed: true, reason: 'ledger_auth_failed', ledgerStatus: response.status, reservationId: cleanId, ...meta },
+          details: { failClosed: true, reason: 'ledger_auth_failed', preDispatchRejected: true, ledgerStatus: response.status, reservationId: cleanId, ...meta },
         });
       }
       if (response.status >= 500) {
         throw new ServiceUnavailable(`Model call blocked: Agents budget dispatch fence returned HTTP ${response.status}`, {
-          retryable: true,
+          retryable: false,
           details: { failClosed: true, reason: 'dispatch_fence_unavailable', ledgerStatus: response.status, reservationId: cleanId, ...meta },
         });
       }
@@ -852,6 +895,7 @@ export class AgentsBudgetLedgerClient {
         scopeLevel,
         details: {
           failClosed: true,
+          preDispatchRejected: true,
           reason: 'kill_switch_active',
           scopeLevel,
           ledgerCode: 'KILL_SWITCH_ACTIVE',
@@ -868,6 +912,7 @@ export class AgentsBudgetLedgerClient {
         scopeLevel,
         details: {
           failClosed: true,
+          preDispatchRejected: true,
           reason: 'budget_exhausted',
           scopeLevel,
           ledgerCode: 'BUDGET_EXCEEDED',
@@ -883,6 +928,7 @@ export class AgentsBudgetLedgerClient {
         retryAfter: Math.max(1, retryAfter),
         details: {
           failClosed: true,
+          preDispatchRejected: true,
           reason: 'rate_limited',
           ...(errBody?.scopeLevel ? { scopeLevel: errBody.scopeLevel } : {}),
           ledgerCode: 'RATE_LIMITED',
@@ -912,6 +958,7 @@ export class AgentsBudgetLedgerClient {
         retryable: false,
         details: {
           failClosed: true,
+          preDispatchRejected: true,
           reason: 'ledger_auth_failed',
           ...(ledgerCode ? { ledgerCode } : {}),
           ledgerStatus: response.status,
@@ -923,7 +970,7 @@ export class AgentsBudgetLedgerClient {
 
     if (response.status >= 500) {
       throw new ServiceUnavailable(errBody?.message ?? `Model call blocked: Agents budget dispatch fence returned HTTP ${response.status}`, {
-        retryable: true,
+        retryable: false,
         details: {
           failClosed: true,
           reason: 'dispatch_fence_unavailable',
@@ -939,6 +986,7 @@ export class AgentsBudgetLedgerClient {
       retryable: false,
       details: {
         failClosed: true,
+        preDispatchRejected: response.status >= 400 && response.status < 500 && response.status !== 409,
         reason: 'dispatch_fence_rejected',
         ...(ledgerCode ? { ledgerCode } : {}),
         ledgerStatus: response.status,
@@ -1129,7 +1177,7 @@ export function configuredAgentsBudgetLedger(
   return new AgentsBudgetLedgerClient({
     baseUrl,
     authToken: foundryEnv('AGENTS_BUDGET_TOKEN', env),
-    tenantId: foundryEnv('AGENTS_BUDGET_TENANT_ID', env),
+    tenantId: foundryEnv('AGENTS_BUDGET_TENANT_ID', env) ?? foundryEnv('AGENTS_TENANT_ID', env),
     subject: foundryEnv('AGENTS_BUDGET_SUBJECT', env),
     timeoutMs: timeoutRaw ? Number(timeoutRaw) : undefined,
     leaseTtlSeconds: leaseRaw ? Number(leaseRaw) : undefined,

@@ -558,7 +558,7 @@ export class WorkflowStepTrials {
       await execution.catch(() => {});
       let thrownError: unknown = error;
       if (error instanceof OutcomeUnknownError) {
-        if (egressSession?.ledgerActive) {
+        if (egressSession?.ledgerActive || error.reservationId) {
           await appendTrace(this.db, anchor, {
             kind: 'model-egress',
             route: 'trial_workflow_step',

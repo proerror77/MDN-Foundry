@@ -746,9 +746,9 @@ export function ontologyServices(
   );
   register(
     'list_model_egress_reconciliations',
-    'List persisted Foundry ModelEgress reconciliation handles (reservationId, idempotencyKey, status, ledgerEntryId) for the caller scope.',
+    'List persisted Foundry ModelEgress reconciliation handles (reservationId, idempotencyKey, tenantId, status, actuals, ledgerEntryId) strictly scoped by caller owner and tenant.',
     z.strictObject({
-      status: z.enum(['reserved', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled', 'released']).optional(),
+      status: z.enum(['reserved', 'dispatching', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled', 'released']).optional(),
       limit: z.number().int().min(1).max(200).optional(),
     }),
     false,
@@ -760,10 +760,10 @@ export function ontologyServices(
   );
   register(
     'reconcile_model_egress_reservation',
-    'Deliver a late final budget reconciliation (succeeded or failed_unbilled) for a held_unknown / expired_held_unknown / dispatched ModelEgress reservation.',
+    'Deliver a late final budget reconciliation (succeeded or failed_unbilled) for a verified local ModelEgress handle matching caller owner and tenant.',
     z.strictObject({
       reservationId: z.string().min(1).max(200),
-      outcome: z.enum(['succeeded', 'failed_unbilled', 'unsent', 'outcome_unknown']),
+      outcome: z.enum(['succeeded', 'failed_unbilled', 'unsent', 'outcome_unknown']).optional(),
       actual: z.strictObject({
         input_tokens: z.number().int().nonnegative(),
         output_tokens: z.number().int().nonnegative(),
@@ -777,24 +777,46 @@ export function ontologyServices(
     }),
     true,
     async (a, input) => {
-      const existing = await activeModelEgress.getReconciliationHandle(input.reservationId);
-      if (existing && existing.owner !== a.principal.owner) {
+      const tenantId = activeModelEgress.resolveEffectiveTenantId();
+      if (!tenantId) {
         throw new NotFound('ModelEgress reconciliation handle not found');
+      }
+      const existing = await activeModelEgress.getReconciliationHandle(input.reservationId, {
+        owner: a.principal.owner,
+        tenantId,
+      });
+      if (!existing) {
+        throw new NotFound('ModelEgress reconciliation handle not found');
+      }
+      const effectiveOutcome = input.outcome ?? existing.outcome;
+      if (effectiveOutcome === 'unsent' && existing.status !== 'reserved') {
+        throw new Conflict('Cannot reconcile an already-dispatched or settled ModelEgress reservation as unsent', {
+          code: 'CONFLICT',
+          retryable: false,
+          details: {
+            failClosed: true,
+            reason: 'dispatched_unsent_forbidden',
+            reservationId: existing.reservationId,
+            status: existing.status,
+          },
+        });
       }
       const settlement = await activeModelEgress.reconcileReservation({
         reservationId: input.reservationId,
         owner: a.principal.owner,
+        tenantId,
         outcome: input.outcome,
         actual: input.actual,
-        providerRequestId: input.providerRequestId ?? null,
-        errorCode: input.errorCode ?? null,
+        providerRequestId: input.providerRequestId,
+        errorCode: input.errorCode,
         provider: input.provider,
         model: input.model,
         route: input.route,
       });
       return {
         reservationId: settlement.reservationId,
-        idempotencyKey: settlement.idempotencyKey ?? existing?.idempotencyKey ?? null,
+        idempotencyKey: settlement.idempotencyKey ?? existing.idempotencyKey,
+        tenantId: existing.tenantId,
         status: settlement.ledgerStatus ?? null,
         outcome: settlement.outcome,
         ledgerEntryId: settlement.ledgerEntryId,

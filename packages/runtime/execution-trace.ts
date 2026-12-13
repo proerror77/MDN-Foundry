@@ -32,7 +32,7 @@ const events = z.discriminatedUnion('kind', [
     outcome: z.enum(['succeeded', 'unsent', 'failed_unbilled', 'outcome_unknown', 'failed', 'canceled']),
     budgetReservationId: ledgerId.optional(),
     idempotencyKey: z.string().min(1).max(256).optional(),
-    ledgerStatus: z.enum(['reserved', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled', 'released']).optional(),
+    ledgerStatus: z.enum(['reserved', 'dispatching', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled', 'released']).optional(),
     reconcilePending: z.boolean().optional(),
     ledgerEntryId: ledgerId.optional(),
     inputTokens: z.number().int().nonnegative().optional(),

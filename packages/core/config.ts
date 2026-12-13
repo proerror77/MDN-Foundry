@@ -91,6 +91,7 @@ export const configSchema = z.object({
   EIGOS_AGENTS_BUDGET_URL: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TOKEN: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TENANT_ID: z.uuid().optional(),
+  EIGOS_AGENTS_TENANT_ID: z.uuid().optional(),
   EIGOS_AGENTS_BUDGET_SUBJECT: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).optional(),
   EIGOS_AGENTS_BUDGET_LEASE_TTL_SECONDS: z.coerce.number().int().min(10).max(3600).optional(),

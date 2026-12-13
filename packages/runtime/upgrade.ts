@@ -1184,13 +1184,16 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
           reservation_id text PRIMARY KEY,
           idempotency_key text NOT NULL,
           owner text NOT NULL,
-          tenant_id text,
+          tenant_id text NOT NULL,
           route text NOT NULL,
           provider text NOT NULL,
           model text NOT NULL,
           status text NOT NULL,
           outcome text,
           reconcile_pending boolean NOT NULL DEFAULT false,
+          actual_input_tokens bigint,
+          actual_output_tokens bigint,
+          actual_cost_microusd bigint,
           ledger_entry_id text,
           provider_request_id text,
           error_code text,
@@ -1200,12 +1203,25 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         )`,
         opts,
       );
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_input_tokens', definition: 'bigint' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_output_tokens', definition: 'bigint' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_cost_microusd', definition: 'bigint' }, opts);
       await createIndexConcurrently(
         db,
         {
           name: 'model_egress_reconciliations_owner_status_idx',
           table: 'model_egress_reconciliations',
-          definition: '(owner, status, updated_at DESC)',
+          definition: '(owner, tenant_id, status, updated_at DESC)',
+        },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'model_egress_reconciliations_owner_tenant_idem_idx',
+          table: 'model_egress_reconciliations',
+          unique: true,
+          definition: '(owner, tenant_id, idempotency_key)',
         },
         opts,
       );

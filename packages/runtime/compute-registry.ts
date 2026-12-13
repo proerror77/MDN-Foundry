@@ -4037,12 +4037,13 @@ export class ComputeRegistry {
         await egressSession.markDispatching();
       } catch (dispatchErr) {
         const dispatchMsg = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
+        const nextStatus = dispatchErr instanceof OutcomeUnknownError ? 'unknown' : 'failed';
         await this.db.withOwner(access.actorOwner, () =>
           this.db.query(
             `UPDATE ${this.db.schema}.compute_invocations
-             SET status='failed', error=$4, completed_at=clock_timestamp()
+             SET status=$5, error=$4, completed_at=CASE WHEN $5='failed' THEN clock_timestamp() ELSE NULL END
              WHERE id=$1 AND owner=$2 AND ontology=$3 AND status='pending'`,
-            [invocationId, scopeOwner, model.document.id, dispatchMsg],
+            [invocationId, scopeOwner, model.document.id, dispatchMsg, nextStatus],
             client,
           ),
         ).catch(() => {});
