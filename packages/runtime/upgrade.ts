@@ -1,6 +1,7 @@
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { solutionAlignmentDdl, solutionInstallJobsDdl } from './solution-packages.js';
+import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { resource, type Requirement } from './access.js';
@@ -544,6 +545,22 @@ async function propagateMlLifecycleRlsAndGrantsOnline(
     ['compute_endpoints', 'releases'],
     opts,
   );
+}
+
+async function propagateDataHealthRlsAndGrantsOnline(
+  db: Database,
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  for (const table of DATA_HEALTH_TABLES) {
+    await propagateOwnerRlsOnline(db, table, ['pipeline_definitions', 'objects'], opts);
+    await propagateTableGrantsOnline(
+      db,
+      table,
+      ['pipeline_definitions', 'releases'],
+      ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+      opts,
+    );
+  }
 }
 
 const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
@@ -1157,6 +1174,21 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: '0.20.2-native-data-health',
+    phase: 'expand',
+    description: 'Create owner-RLS-protected native Data Health tables (data_health_checks, data_health_evaluations, data_health_alerts) and propagate RLS and non-owner grants',
+    onlineSafe: true,
+    async apply(db, opts) {
+      for (const ddl of dataHealthTableStatements(db.schema)) {
+        await runLockSafeDdl(db, ddl, opts);
+      }
+      for (const idx of DATA_HEALTH_INDEXES) {
+        await createIndexConcurrently(db, idx, opts);
+      }
+      await propagateDataHealthRlsAndGrantsOnline(db, opts);
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {
@@ -1325,6 +1357,7 @@ export async function upgradePublicationStorage(
   const maintenanceOpts = resolveOnlineMigrationOptions(options);
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);
+  await propagateDataHealthRlsAndGrantsOnline(db, maintenanceOpts);
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;

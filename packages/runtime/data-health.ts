@@ -1,0 +1,2491 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { Conflict, InvalidInput, NotFound } from '../core/identity.js';
+import { ontologyName } from '../ontology/schema.js';
+import type { TimeSeriesRef } from '../ontology/time-series.js';
+import type { Access } from './access.js';
+import { consumerLag, latestCommit, type ConsumerLagEntry } from './change-feed.js';
+import type { Database, Sql } from './database.js';
+import type { PublishedOntology } from './metadata.js';
+import {
+  timeSeriesWindowSchema,
+  type TimeSeriesBucket,
+  type TimeSeriesPoint,
+} from './time-series-sync.js';
+
+/**
+ * Palantir-native Data Health Check Registry, Deterministic Evaluator,
+ * Native TimeSeries Metric Emission, and Zero-LLM Deterministic Alerting (Wave 2 F5).
+ *
+ * Hard Architectural Invariants:
+ * 1. ZERO-LLM INVARIANT: Health evaluation, metric persistence, and alert emission are
+ *    100% deterministic SQL/TypeScript operations with zero imports of or calls to any
+ *    LLM driver, ModelEgress, or external model provider.
+ * 2. FAIL-CLOSED EVALUATION: Missing/deleted target pipelines, data connections,
+ *    object types, datasources, or specified consumers, corrupt stored configs, or target
+ *    query errors NEVER silently report `healthy`; they deterministically produce
+ *    `status = 'error'` (`CHECK_EVALUATION_ERROR`), emit status metric `3` to TimeSeries,
+ *    and emit a cooldown-deduplicated alert.
+ * 3. NATIVE TIMESERIES: Every evaluation persists numeric health metrics (`status_code`
+ *    0=healthy/1=warning/2=critical/3=error plus measured metric series) directly into
+ *    Foundry's owner-RLS-protected `time_series_points` store (`sync = 'data_health'`).
+ * 4. DETERMINISTIC ALERTING & COOLDOWN: Unhealthy states emit deterministic native
+ *    notifications into `process_notifications` and `data_health_alerts` carrying
+ *    `dedupKey = data_health:<ontologyId>:<checkId>:<status>` with per-check `cooldownSeconds`
+ *    suppression to prevent alert storms, and clean reset upon recovery to `healthy`.
+ */
+
+export const DATA_HEALTH_TIME_SERIES_SYNC = 'data_health';
+export const DATA_HEALTH_NOTIFY_CHANNEL = 'eigos_data_health';
+export const DATA_HEALTH_TABLES = [
+  'data_health_checks',
+  'data_health_evaluations',
+  'data_health_alerts',
+] as const;
+
+export const dataHealthStatusSchema = z.enum(['healthy', 'warning', 'critical', 'error']);
+export type DataHealthStatus = z.infer<typeof dataHealthStatusSchema>;
+
+export const DATA_HEALTH_STATUS_CODE: Readonly<Record<DataHealthStatus, 0 | 1 | 2 | 3>> = {
+  healthy: 0,
+  warning: 1,
+  critical: 2,
+  error: 3,
+};
+
+export const dataHealthReasonCodeSchema = z.enum([
+  'OK',
+  'STALE_DATA',
+  'NEVER_SYNCED',
+  'LAST_BUILD_FAILED',
+  'STUCK_BUILD',
+  'QUARANTINE_THRESHOLD_EXCEEDED',
+  'CONSUMER_LAG_EXCEEDED',
+  'CHECK_EVALUATION_ERROR',
+]);
+export type DataHealthReasonCode = z.infer<typeof dataHealthReasonCodeSchema>;
+
+export const dataHealthKindSchema = z.enum(['freshness', 'quarantine_spike', 'consumer_lag']);
+export type DataHealthKind = z.infer<typeof dataHealthKindSchema>;
+
+export const dataHealthMetricNameSchema = z.enum([
+  'status_code',
+  'staleness_seconds',
+  'running_build_seconds',
+  'consecutive_failures',
+  'quarantined_rows',
+  'consumer_lag_commits',
+  'consumer_lag_age_seconds',
+]);
+export type DataHealthMetricName = z.infer<typeof dataHealthMetricNameSchema>;
+
+const dataHealthCheckNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
+const connectionOrDatasourceNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
+const consumerKindSchema = z.enum(['subscription', 'observation', 'semantic_index', 'object_rule']);
+
+// --- Target schemas ---
+
+export const freshnessTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('pipeline'),
+    pipelineId: z.uuid(),
+  }),
+  z.strictObject({
+    kind: z.literal('data_connection'),
+    connectionName: connectionOrDatasourceNameSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('object_type'),
+    objectType: ontologyName,
+  }),
+]);
+export type FreshnessTarget = z.infer<typeof freshnessTargetSchema>;
+
+export const quarantineTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('pipeline'),
+    pipelineId: z.uuid(),
+  }),
+  z.strictObject({
+    kind: z.literal('datasource'),
+    datasource: connectionOrDatasourceNameSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('ontology'),
+  }),
+]);
+export type QuarantineTarget = z.infer<typeof quarantineTargetSchema>;
+
+export const consumerLagTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('all_consumers'),
+  }),
+  z.strictObject({
+    kind: z.literal('consumer_kind'),
+    consumerKind: consumerKindSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('consumer'),
+    consumerKind: consumerKindSchema,
+    consumerId: z.string().min(1).max(200),
+  }),
+]);
+export type ConsumerLagTarget = z.infer<typeof consumerLagTargetSchema>;
+
+export type DataHealthTarget = FreshnessTarget | QuarantineTarget | ConsumerLagTarget;
+
+// --- Config schemas ---
+
+export const freshnessConfigSchema = z
+  .strictObject({
+    maxStalenessSeconds: z.number().finite().positive().max(365 * 86_400),
+    warningStalenessSeconds: z.number().finite().positive().max(365 * 86_400).optional(),
+    stuckBuildTimeoutSeconds: z.number().finite().positive().max(365 * 86_400).optional(),
+    maxConsecutiveFailures: z.number().int().min(1).max(1000).default(1),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.warningStalenessSeconds !== undefined && cfg.warningStalenessSeconds >= cfg.maxStalenessSeconds) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningStalenessSeconds'],
+        message: 'warningStalenessSeconds must be strictly less than maxStalenessSeconds',
+      });
+    }
+  });
+export type FreshnessConfig = z.output<typeof freshnessConfigSchema>;
+
+export const quarantineConfigSchema = z
+  .strictObject({
+    warningThreshold: z.number().int().min(0).max(10_000_000).optional(),
+    criticalThreshold: z.number().int().min(0).max(10_000_000),
+    windowSeconds: z.number().int().min(1).max(365 * 86_400).optional(),
+    openOnly: z.boolean().optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.warningThreshold !== undefined && cfg.warningThreshold >= cfg.criticalThreshold) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningThreshold'],
+        message: 'warningThreshold must be strictly less than criticalThreshold',
+      });
+    }
+  });
+export type QuarantineConfig = z.output<typeof quarantineConfigSchema>;
+
+export const consumerLagConfigSchema = z
+  .strictObject({
+    warningLagCommits: z.number().int().min(0).max(100_000_000).optional(),
+    criticalLagCommits: z.number().int().min(0).max(100_000_000).optional(),
+    warningLagAgeSeconds: z.number().finite().min(0).max(365 * 86_400).optional(),
+    criticalLagAgeSeconds: z.number().finite().min(0).max(365 * 86_400).optional(),
+    requireConsumer: z.boolean().default(false),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.criticalLagCommits === undefined && cfg.criticalLagAgeSeconds === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['criticalLagCommits'],
+        message: 'At least one of criticalLagCommits or criticalLagAgeSeconds is required',
+      });
+    }
+    if (
+      cfg.warningLagCommits !== undefined &&
+      cfg.criticalLagCommits !== undefined &&
+      cfg.warningLagCommits >= cfg.criticalLagCommits
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningLagCommits'],
+        message: 'warningLagCommits must be strictly less than criticalLagCommits',
+      });
+    }
+    if (
+      cfg.warningLagAgeSeconds !== undefined &&
+      cfg.criticalLagAgeSeconds !== undefined &&
+      cfg.warningLagAgeSeconds >= cfg.criticalLagAgeSeconds
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningLagAgeSeconds'],
+        message: 'warningLagAgeSeconds must be strictly less than criticalLagAgeSeconds',
+      });
+    }
+  });
+export type ConsumerLagConfig = z.output<typeof consumerLagConfigSchema>;
+
+export type DataHealthConfig = FreshnessConfig | QuarantineConfig | ConsumerLagConfig;
+
+// --- Service input schemas ---
+
+const baseRegisterFields = {
+  name: dataHealthCheckNameSchema,
+  description: z.string().max(500).optional(),
+  cooldownSeconds: z.number().int().min(0).max(30 * 86_400).default(300),
+  enabled: z.boolean().default(true),
+};
+
+export const registerDataHealthCheckSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...baseRegisterFields,
+    kind: z.literal('freshness'),
+    target: freshnessTargetSchema,
+    config: freshnessConfigSchema,
+  }),
+  z.strictObject({
+    ...baseRegisterFields,
+    kind: z.literal('quarantine_spike'),
+    target: quarantineTargetSchema,
+    config: quarantineConfigSchema,
+  }),
+  z.strictObject({
+    ...baseRegisterFields,
+    kind: z.literal('consumer_lag'),
+    target: consumerLagTargetSchema,
+    config: consumerLagConfigSchema,
+  }),
+]);
+export type RegisterDataHealthCheckInput = z.input<typeof registerDataHealthCheckSchema>;
+
+/** Service-compatible flat object wrapper for MCP tool schema extension (`safeExtend`). */
+export const registerDataHealthCheckServiceSchema = z.strictObject({
+  name: dataHealthCheckNameSchema,
+  description: z.string().max(500).optional(),
+  kind: dataHealthKindSchema,
+  target: z.record(z.string(), z.unknown()),
+  config: z.record(z.string(), z.unknown()),
+  cooldownSeconds: z.number().int().min(0).max(30 * 86_400).optional(),
+  enabled: z.boolean().optional(),
+});
+
+export const getDataHealthCheckSchema = z
+  .strictObject({
+    checkId: z.uuid().optional(),
+    name: dataHealthCheckNameSchema.optional(),
+  })
+  .refine(v => Boolean(v.checkId) !== Boolean(v.name), 'Provide exactly one of checkId or name');
+
+export const listDataHealthChecksSchema = z.strictObject({
+  kind: dataHealthKindSchema.optional(),
+  status: dataHealthStatusSchema.optional(),
+  enabled: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+});
+
+export const deleteDataHealthCheckSchema = z.strictObject({
+  checkId: z.uuid(),
+});
+
+export const evaluateDataHealthCheckSchema = z.strictObject({
+  checkId: z.uuid(),
+});
+
+export const evaluateDataHealthChecksSchema = z.strictObject({
+  checkIds: z.array(z.uuid()).min(1).max(100).optional(),
+  kind: dataHealthKindSchema.optional(),
+  includeDisabled: z.boolean().default(false),
+});
+
+export const listDataHealthEvaluationsSchema = z.strictObject({
+  checkId: z.uuid().optional(),
+  status: dataHealthStatusSchema.optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
+export const readDataHealthMetricsSchema = z.strictObject({
+  checkId: z.uuid(),
+  metric: dataHealthMetricNameSchema.default('status_code'),
+  from: z.iso.datetime({ offset: true }).optional(),
+  to: z.iso.datetime({ offset: true }).optional(),
+  limit: z.number().int().min(1).max(50_000).default(1_000),
+  window: timeSeriesWindowSchema.optional(),
+  interpolation: z.enum(['none', 'previous', 'linear']).default('none'),
+});
+
+export const listDataHealthAlertsSchema = z.strictObject({
+  checkId: z.uuid().optional(),
+  status: z.enum(['warning', 'critical', 'error']).optional(),
+  activeOnly: z.boolean().default(false),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
+// --- Output record interfaces ---
+
+export interface DataHealthCheckRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  name: string;
+  description: string | null;
+  kind: DataHealthKind;
+  target: Record<string, unknown>;
+  config: Record<string, unknown>;
+  cooldownSeconds: number;
+  enabled: boolean;
+  revision: number;
+  lastStatus: DataHealthStatus | null;
+  lastReasonCode: string | null;
+  lastMeasuredValue: number | null;
+  lastThreshold: number | null;
+  lastMessage: string | null;
+  lastEvaluatedAt: string | null;
+  lastAlertedStatus: 'warning' | 'critical' | 'error' | null;
+  lastAlertedDedupKey: string | null;
+  lastAlertedAt: string | null;
+  cooldownUntil: string | null;
+  alertSequence: number;
+  suppressedCount: number;
+  lastRecoveredAt: string | null;
+  timeSeriesRefs: Record<string, TimeSeriesRef>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DataHealthAlertAction {
+  action: 'none' | 'emitted' | 'suppressed';
+  dedupKey: string | null;
+  alertId: string | null;
+  notificationId: string | null;
+  suppressedCount: number;
+  cooldownUntil: string | null;
+}
+
+export interface DataHealthEvaluationRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  checkId: string;
+  checkName: string;
+  kind: DataHealthKind;
+  status: DataHealthStatus;
+  previousStatus: DataHealthStatus | null;
+  statusCode: 0 | 1 | 2 | 3;
+  reasonCode: DataHealthReasonCode;
+  measuredValue: number | null;
+  threshold: number | null;
+  unit: string | null;
+  message: string;
+  details: Record<string, unknown>;
+  recovered: boolean;
+  alert: DataHealthAlertAction;
+  timeSeriesWritten: number;
+  timeSeriesRefs: Record<string, TimeSeriesRef>;
+  evaluatedBy: string;
+  evaluatedAt: string;
+}
+
+export interface DataHealthAlertRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  checkId: string;
+  checkName: string;
+  evaluationId: string;
+  notificationId: string;
+  dedupKey: string;
+  alertSequence: number;
+  status: 'warning' | 'critical' | 'error';
+  previousStatus: DataHealthStatus | null;
+  reasonCode: DataHealthReasonCode;
+  measuredValue: number | null;
+  threshold: number | null;
+  message: string;
+  suppressedCount: number;
+  cooldownUntil: string;
+  details: Record<string, unknown>;
+  emittedAt: string;
+  lastSeenAt: string;
+  recoveredAt: string | null;
+}
+
+export interface DataHealthMetricsReadResult {
+  checkId: string;
+  metric: DataHealthMetricName;
+  sync: string;
+  seriesId: string;
+  timeSeriesRef: TimeSeriesRef;
+  engine: 'postgres';
+  points?: TimeSeriesPoint[];
+  buckets?: TimeSeriesBucket[];
+}
+
+export interface DataHealthBatchEvaluationSummary {
+  ontology: string;
+  overallStatus: DataHealthStatus;
+  counts: Record<DataHealthStatus, number>;
+  evaluatedCount: number;
+  alertsEmitted: number;
+  alertsSuppressed: number;
+  results: DataHealthEvaluationRecord[];
+}
+
+export interface DataHealthEngineOptions {
+  /** Authoritative server clock (injectable for deterministic testing). */
+  now?: () => Date;
+}
+
+export interface EvaluateDataHealthOptions {
+  /** Explicit evaluation timestamp for deterministic testing (never exposed via untrusted HTTP input). */
+  now?: Date;
+}
+
+// --- Deterministic Helpers ---
+
+export function dataHealthDedupKey(
+  ontologyId: string,
+  checkId: string,
+  status: 'warning' | 'critical' | 'error',
+): string {
+  return `data_health:${ontologyId}:${checkId}:${status}`;
+}
+
+export function dataHealthSeriesId(
+  ontologyId: string,
+  checkId: string,
+  metric: DataHealthMetricName,
+): string {
+  return `dh:${ontologyId}:${checkId}:${metric}`;
+}
+
+function metricUnit(metric: DataHealthMetricName): string | undefined {
+  switch (metric) {
+    case 'status_code': return 'status_code';
+    case 'staleness_seconds':
+    case 'running_build_seconds':
+    case 'consumer_lag_age_seconds':
+      return 'seconds';
+    case 'consecutive_failures': return 'builds';
+    case 'quarantined_rows': return 'rows';
+    case 'consumer_lag_commits': return 'commits';
+  }
+}
+
+export function dataHealthTimeSeriesRefs(
+  ontologyId: string,
+  checkId: string,
+  kind: DataHealthKind,
+): Record<string, TimeSeriesRef> {
+  const ref = (metric: DataHealthMetricName): TimeSeriesRef => ({
+    sync: DATA_HEALTH_TIME_SERIES_SYNC,
+    seriesId: dataHealthSeriesId(ontologyId, checkId, metric),
+    valueKind: 'numeric',
+    unit: metricUnit(metric),
+  });
+  const base: Record<string, TimeSeriesRef> = {
+    status_code: ref('status_code'),
+  };
+  if (kind === 'freshness') {
+    base.staleness_seconds = ref('staleness_seconds');
+    base.running_build_seconds = ref('running_build_seconds');
+    base.consecutive_failures = ref('consecutive_failures');
+  } else if (kind === 'quarantine_spike') {
+    base.quarantined_rows = ref('quarantined_rows');
+  } else if (kind === 'consumer_lag') {
+    base.consumer_lag_commits = ref('consumer_lag_commits');
+    base.consumer_lag_age_seconds = ref('consumer_lag_age_seconds');
+  }
+  return base;
+}
+
+function iso(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  return (value instanceof Date ? value : new Date(String(value))).toISOString();
+}
+
+function toDate(value: Date | string): Date {
+  return value instanceof Date ? value : new Date(value);
+}
+
+function num(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function truncateMessage(message: string, maxLen = 500): string {
+  return message.length <= maxLen ? message : `${message.slice(0, maxLen - 3)}...`;
+}
+
+// --- DDL ---
+
+export function dataHealthTableStatements(schema: string): readonly string[] {
+  return [
+    `CREATE TABLE IF NOT EXISTS ${schema}.data_health_checks (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      name text NOT NULL,
+      description text,
+      kind text NOT NULL CHECK (kind IN ('freshness', 'quarantine_spike', 'consumer_lag')),
+      target jsonb NOT NULL,
+      config jsonb NOT NULL,
+      cooldown_seconds integer NOT NULL DEFAULT 300 CHECK (cooldown_seconds >= 0 AND cooldown_seconds <= 2592000),
+      enabled boolean NOT NULL DEFAULT true,
+      revision integer NOT NULL DEFAULT 1,
+      last_status text CHECK (last_status IS NULL OR last_status IN ('healthy', 'warning', 'critical', 'error')),
+      last_reason_code text,
+      last_measured_value double precision,
+      last_threshold double precision,
+      last_message text,
+      last_evaluated_at timestamptz,
+      last_alerted_status text CHECK (last_alerted_status IS NULL OR last_alerted_status IN ('warning', 'critical', 'error')),
+      last_alerted_dedup_key text,
+      last_alerted_at timestamptz,
+      cooldown_until timestamptz,
+      alert_sequence bigint NOT NULL DEFAULT 0,
+      suppressed_count integer NOT NULL DEFAULT 0,
+      last_recovered_at timestamptz,
+      created_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (owner, ontology, name)
+    )`,
+    `CREATE TABLE IF NOT EXISTS ${schema}.data_health_evaluations (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      check_id uuid NOT NULL REFERENCES ${schema}.data_health_checks(id) ON DELETE CASCADE,
+      status text NOT NULL CHECK (status IN ('healthy', 'warning', 'critical', 'error')),
+      previous_status text CHECK (previous_status IS NULL OR previous_status IN ('healthy', 'warning', 'critical', 'error')),
+      status_code smallint NOT NULL CHECK (status_code IN (0, 1, 2, 3)),
+      reason_code text NOT NULL,
+      measured_value double precision,
+      threshold double precision,
+      unit text,
+      message text NOT NULL,
+      details jsonb NOT NULL DEFAULT '{}'::jsonb,
+      recovered boolean NOT NULL DEFAULT false,
+      alert_action text NOT NULL CHECK (alert_action IN ('none', 'emitted', 'suppressed')),
+      dedup_key text,
+      notification_id uuid,
+      time_series_written integer NOT NULL DEFAULT 0,
+      evaluated_by text NOT NULL,
+      evaluated_at timestamptz NOT NULL DEFAULT now()
+    )`,
+    `CREATE TABLE IF NOT EXISTS ${schema}.data_health_alerts (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      check_id uuid NOT NULL REFERENCES ${schema}.data_health_checks(id) ON DELETE CASCADE,
+      evaluation_id uuid NOT NULL REFERENCES ${schema}.data_health_evaluations(id) ON DELETE CASCADE,
+      notification_id uuid NOT NULL,
+      dedup_key text NOT NULL,
+      alert_sequence bigint NOT NULL,
+      status text NOT NULL CHECK (status IN ('warning', 'critical', 'error')),
+      previous_status text CHECK (previous_status IS NULL OR previous_status IN ('healthy', 'warning', 'critical', 'error')),
+      reason_code text NOT NULL,
+      measured_value double precision,
+      threshold double precision,
+      message text NOT NULL,
+      suppressed_count integer NOT NULL DEFAULT 0,
+      cooldown_until timestamptz NOT NULL,
+      details jsonb NOT NULL DEFAULT '{}'::jsonb,
+      emitted_at timestamptz NOT NULL,
+      last_seen_at timestamptz NOT NULL,
+      recovered_at timestamptz,
+      UNIQUE (owner, ontology, check_id, alert_sequence)
+    )`,
+  ];
+}
+
+export const DATA_HEALTH_INDEXES: readonly { name: string; table: string; definition: string }[] = [
+  {
+    name: 'data_health_checks_lookup',
+    table: 'data_health_checks',
+    definition: '(owner, ontology, enabled, kind)',
+  },
+  {
+    name: 'data_health_evaluations_check_idx',
+    table: 'data_health_evaluations',
+    definition: '(owner, ontology, check_id, evaluated_at DESC)',
+  },
+  {
+    name: 'data_health_alerts_lookup',
+    table: 'data_health_alerts',
+    definition: '(owner, ontology, check_id, emitted_at DESC)',
+  },
+  {
+    name: 'data_health_alerts_dedup_idx',
+    table: 'data_health_alerts',
+    definition: '(owner, ontology, dedup_key, emitted_at DESC)',
+  },
+];
+
+export async function initializeDataHealth(db: Database): Promise<void> {
+  const s = db.schema;
+  const statements = [
+    ...dataHealthTableStatements(s),
+    ...DATA_HEALTH_INDEXES.map(
+      idx => `CREATE INDEX IF NOT EXISTS ${idx.name} ON ${s}.${idx.table} ${idx.definition}`,
+    ),
+  ];
+  await db.query(statements.join(';\n') + ';');
+}
+
+// --- Row Mappers ---
+
+function mapCheckRow(row: Record<string, unknown>): DataHealthCheckRecord {
+  const id = String(row.id);
+  const ontology = String(row.ontology);
+  const kind = row.kind as DataHealthKind;
+  return {
+    id,
+    owner: String(row.owner),
+    ontology,
+    name: String(row.name),
+    description: row.description == null ? null : String(row.description),
+    kind,
+    target: asRecord(row.target),
+    config: asRecord(row.config),
+    cooldownSeconds: Number(row.cooldown_seconds),
+    enabled: Boolean(row.enabled),
+    revision: Number(row.revision ?? 1),
+    lastStatus: (row.last_status as DataHealthStatus | null) ?? null,
+    lastReasonCode: row.last_reason_code == null ? null : String(row.last_reason_code),
+    lastMeasuredValue: num(row.last_measured_value),
+    lastThreshold: num(row.last_threshold),
+    lastMessage: row.last_message == null ? null : String(row.last_message),
+    lastEvaluatedAt: iso(row.last_evaluated_at),
+    lastAlertedStatus: (row.last_alerted_status as 'warning' | 'critical' | 'error' | null) ?? null,
+    lastAlertedDedupKey: row.last_alerted_dedup_key == null ? null : String(row.last_alerted_dedup_key),
+    lastAlertedAt: iso(row.last_alerted_at),
+    cooldownUntil: iso(row.cooldown_until),
+    alertSequence: Number(row.alert_sequence ?? 0),
+    suppressedCount: Number(row.suppressed_count ?? 0),
+    lastRecoveredAt: iso(row.last_recovered_at),
+    timeSeriesRefs: dataHealthTimeSeriesRefs(ontology, id, kind),
+    createdBy: String(row.created_by),
+    createdAt: iso(row.created_at)!,
+    updatedAt: iso(row.updated_at)!,
+  };
+}
+
+function mapAlertRow(row: Record<string, unknown>): DataHealthAlertRecord {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    checkId: String(row.check_id),
+    checkName: String(row.check_name ?? ''),
+    evaluationId: String(row.evaluation_id),
+    notificationId: String(row.notification_id),
+    dedupKey: String(row.dedup_key),
+    alertSequence: Number(row.alert_sequence),
+    status: row.status as 'warning' | 'critical' | 'error',
+    previousStatus: (row.previous_status as DataHealthStatus | null) ?? null,
+    reasonCode: row.reason_code as DataHealthReasonCode,
+    measuredValue: num(row.measured_value),
+    threshold: num(row.threshold),
+    message: String(row.message),
+    suppressedCount: Number(row.suppressed_count ?? 0),
+    cooldownUntil: iso(row.cooldown_until)!,
+    details: asRecord(row.details),
+    emittedAt: iso(row.emitted_at)!,
+    lastSeenAt: iso(row.last_seen_at)!,
+    recoveredAt: iso(row.recovered_at),
+  };
+}
+
+// --- Probe Outcome ---
+
+interface MetricPointToEmit {
+  metric: DataHealthMetricName;
+  value: number;
+  valueStr?: string;
+}
+
+interface ProbeOutcome {
+  status: DataHealthStatus;
+  reasonCode: DataHealthReasonCode;
+  measuredValue: number | null;
+  threshold: number | null;
+  unit: string | null;
+  message: string;
+  details: Record<string, unknown>;
+  extraMetrics: MetricPointToEmit[];
+}
+
+// --- Windowing helper for TimeSeries metric readback ---
+
+const MAX_METRIC_BUCKETS = 50_000;
+
+function aggregateValues(
+  values: number[],
+  op: z.output<typeof timeSeriesWindowSchema>['aggregate'],
+): number | null {
+  if (op === 'count') return values.length;
+  if (!values.length) return null;
+  if (op === 'first') return values[0]!;
+  if (op === 'last') return values[values.length - 1]!;
+  if (op === 'min') return Math.min(...values);
+  if (op === 'max') return Math.max(...values);
+  const total = values.reduce((a, b) => a + b, 0);
+  return op === 'avg' ? total / values.length : total;
+}
+
+function computeMetricWindows(
+  points: TimeSeriesPoint[],
+  window: z.output<typeof timeSeriesWindowSchema>,
+  interpolation: 'none' | 'previous' | 'linear',
+  fromMs?: number,
+  toMs?: number,
+): TimeSeriesBucket[] {
+  const numericPoints = points
+    .filter(p => typeof p.value === 'number' && Number.isFinite(p.value))
+    .map(p => ({ t: Date.parse(p.ts), v: p.value as number }))
+    .sort((a, b) => a.t - b.t);
+  if (!numericPoints.length) return [];
+  const stepMs = window.kind === 'tumbling' ? window.sizeMs : (window.stepMs ?? window.sizeMs);
+  const start = fromMs ?? Math.floor(numericPoints[0]!.t / stepMs) * stepMs;
+  const end = toMs ?? numericPoints[numericPoints.length - 1]!.t + 1;
+  if (end <= start) return [];
+  if (interpolation !== 'none') {
+    const estimated = Math.ceil((end - start) / stepMs);
+    if (estimated > MAX_METRIC_BUCKETS) {
+      throw new InvalidInput(
+        `Interpolated metric window exceeds maximum of ${MAX_METRIC_BUCKETS} buckets; widen stepMs or narrow time range`,
+      );
+    }
+  }
+  const rawBuckets: { start: number; end: number; value: number | null; count: number; interpolated: boolean }[] = [];
+  let leftIdx = 0;
+  let bStart = start;
+  while (bStart < end && rawBuckets.length < MAX_METRIC_BUCKETS) {
+    const bEnd = bStart + window.sizeMs;
+    while (leftIdx < numericPoints.length && numericPoints[leftIdx]!.t < bStart) leftIdx++;
+    if (interpolation === 'none' && leftIdx < numericPoints.length && numericPoints[leftIdx]!.t >= bEnd) {
+      const minStart = numericPoints[leftIdx]!.t - window.sizeMs + 1;
+      const nextK = Math.max(1, Math.ceil((minStart - start) / stepMs));
+      const jumped = start + nextK * stepMs;
+      bStart = jumped > bStart ? jumped : bStart + stepMs;
+      continue;
+    }
+    if (interpolation === 'none' && leftIdx >= numericPoints.length) break;
+    const vals: number[] = [];
+    for (let j = leftIdx; j < numericPoints.length && numericPoints[j]!.t < bEnd; j++) {
+      vals.push(numericPoints[j]!.v);
+    }
+    if (vals.length || interpolation !== 'none') {
+      rawBuckets.push({
+        start: bStart,
+        end: bEnd,
+        value: aggregateValues(vals, window.aggregate),
+        count: vals.length,
+        interpolated: false,
+      });
+    }
+    bStart += stepMs;
+  }
+  if (interpolation === 'previous') {
+    let prev: number | null = null;
+    for (const b of rawBuckets) {
+      if (b.value !== null) prev = b.value;
+      else if (prev !== null) {
+        b.value = prev;
+        b.interpolated = true;
+      }
+    }
+  } else if (interpolation === 'linear') {
+    for (let i = 0; i < rawBuckets.length; i++) {
+      if (rawBuckets[i]!.value !== null) continue;
+      let left = i - 1;
+      while (left >= 0 && rawBuckets[left]!.value === null) left--;
+      let right = i + 1;
+      while (right < rawBuckets.length && rawBuckets[right]!.value === null) right++;
+      if (left >= 0 && right < rawBuckets.length) {
+        const ratio = (i - left) / (right - left);
+        rawBuckets[i]!.value = rawBuckets[left]!.value! + ratio * (rawBuckets[right]!.value! - rawBuckets[left]!.value!);
+        rawBuckets[i]!.interpolated = true;
+      }
+    }
+  }
+  return rawBuckets.map(b => ({
+    bucketStart: new Date(b.start).toISOString(),
+    bucketEnd: new Date(b.end).toISOString(),
+    value: b.value,
+    count: b.count,
+    ...(b.interpolated ? { interpolated: true } : {}),
+  }));
+}
+
+// --- Engine ---
+
+export class DataHealthEngine {
+  private readonly clock: () => Date;
+
+  constructor(private readonly db: Database, options?: DataHealthEngineOptions) {
+    this.clock = options?.now ?? (() => new Date());
+  }
+
+  private assertLive(model: PublishedOntology): void {
+    if (model.scenario) {
+      throw new Conflict('Data health operations require a live publication');
+    }
+  }
+
+  private async projectionLineage(model: PublishedOntology, client?: Sql): Promise<string[]> {
+    const { rows } = await this.db.query<{ projection: string }>(
+      `WITH RECURSIVE lineage(digest, projection, prepared_from, depth) AS (
+         SELECT digest, projection, prepared_from, 0
+         FROM ${this.db.schema}.releases WHERE digest=$1
+         UNION ALL
+         SELECT r.digest, r.projection, r.prepared_from, l.depth + 1
+         FROM ${this.db.schema}.releases r JOIN lineage l ON r.digest=l.prepared_from
+         WHERE l.depth < 1024
+       )
+       SELECT projection FROM (
+         SELECT projection, min(depth) AS first_depth
+         FROM lineage
+         WHERE projection IS NOT NULL
+         GROUP BY projection
+       ) ordered
+       ORDER BY first_depth ASC`,
+      [model.release],
+      client,
+    );
+    const list = rows.map(r => r.projection);
+    return list.includes(model.projection) ? list : [model.projection, ...list];
+  }
+
+  /**
+   * Registers or updates a declarative Data Health check in the active owner/Organization and Ontology scope.
+   * Rejects malformed check definitions or invalid threshold relationships immediately at registration time.
+   */
+  async registerCheck(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+  ): Promise<DataHealthCheckRecord> {
+    this.assertLive(model);
+    const parsed = registerDataHealthCheckSchema.safeParse(raw);
+    if (!parsed.success) {
+      const detail = parsed.error.issues.map(i => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ');
+      throw new InvalidInput(`Invalid data health check definition: ${detail}`);
+    }
+    const input = parsed.data;
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const id = randomUUID();
+    return this.db.withOwner(access.actorOwner, () =>
+      this.db.transaction(async client => {
+        const res = await this.db.query<Record<string, unknown>>(
+          `INSERT INTO ${this.db.schema}.data_health_checks AS existing (
+             id, owner, ontology, name, description, kind, target, config, cooldown_seconds, enabled, created_by
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11)
+           ON CONFLICT (owner, ontology, name) DO UPDATE SET
+             description = excluded.description,
+             kind = excluded.kind,
+             target = excluded.target,
+             config = excluded.config,
+             cooldown_seconds = excluded.cooldown_seconds,
+             enabled = excluded.enabled,
+             revision = existing.revision + 1,
+             last_alerted_status = CASE
+               WHEN existing.kind IS DISTINCT FROM excluded.kind OR existing.target IS DISTINCT FROM excluded.target THEN NULL
+               ELSE existing.last_alerted_status
+             END,
+             last_alerted_dedup_key = CASE
+               WHEN existing.kind IS DISTINCT FROM excluded.kind OR existing.target IS DISTINCT FROM excluded.target THEN NULL
+               ELSE existing.last_alerted_dedup_key
+             END,
+             cooldown_until = CASE
+               WHEN existing.kind IS DISTINCT FROM excluded.kind OR existing.target IS DISTINCT FROM excluded.target THEN NULL
+               ELSE existing.cooldown_until
+             END,
+             suppressed_count = CASE
+               WHEN existing.kind IS DISTINCT FROM excluded.kind OR existing.target IS DISTINCT FROM excluded.target THEN 0
+               ELSE existing.suppressed_count
+             END,
+             updated_at = now()
+           RETURNING *`,
+          [
+            id,
+            scopeOwner,
+            model.document.id,
+            input.name,
+            input.description ?? null,
+            input.kind,
+            JSON.stringify(input.target),
+            JSON.stringify(input.config),
+            input.cooldownSeconds,
+            input.enabled,
+            access.actorOwner,
+          ],
+          client,
+        );
+        this.db.recordTouchedScope(client, scopeOwner);
+        return mapCheckRow(res.rows[0]!);
+      }),
+    );
+  }
+
+  /** Reads a registered Data Health check by checkId or name in the active scope. */
+  async getCheck(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+  ): Promise<DataHealthCheckRecord> {
+    this.assertLive(model);
+    const input = getDataHealthCheckSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      const res = input.checkId
+        ? await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.data_health_checks WHERE owner=$1 AND ontology=$2 AND id=$3`,
+            [scopeOwner, model.document.id, input.checkId],
+          )
+        : await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.data_health_checks WHERE owner=$1 AND ontology=$2 AND name=$3`,
+            [scopeOwner, model.document.id, input.name],
+          );
+      if (!res.rows[0]) throw new NotFound('Data health check not found');
+      return mapCheckRow(res.rows[0]);
+    });
+  }
+
+  /** Lists Data Health checks in the active scope. */
+  async listChecks(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+  ): Promise<DataHealthCheckRecord[]> {
+    this.assertLive(model);
+    const input = listDataHealthChecksSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const clauses = ['owner=$1', 'ontology=$2'];
+    const values: unknown[] = [scopeOwner, model.document.id];
+    if (input.kind) {
+      values.push(input.kind);
+      clauses.push(`kind=$${values.length}`);
+    }
+    if (input.status) {
+      values.push(input.status);
+      clauses.push(`last_status=$${values.length}`);
+    }
+    if (input.enabled !== undefined) {
+      values.push(input.enabled);
+      clauses.push(`enabled=$${values.length}`);
+    }
+    values.push(input.limit);
+    return this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.data_health_checks
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC, id DESC
+         LIMIT $${values.length}`,
+        values,
+      );
+      return res.rows.map(mapCheckRow);
+    });
+  }
+
+  /** Deletes a registered Data Health check in the active scope. */
+  async deleteCheck(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+  ): Promise<{ checkId: string; deleted: true }> {
+    this.assertLive(model);
+    const input = deleteDataHealthCheckSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    return this.db.withOwner(access.actorOwner, () =>
+      this.db.transaction(async client => {
+        const res = await this.db.query(
+          `DELETE FROM ${this.db.schema}.data_health_checks
+           WHERE owner=$1 AND ontology=$2 AND id=$3
+           RETURNING id`,
+          [scopeOwner, model.document.id, input.checkId],
+          client,
+        );
+        if (!res.rowCount) throw new NotFound('Data health check not found');
+        this.db.recordTouchedScope(client, scopeOwner);
+        return { checkId: input.checkId, deleted: true as const };
+      }),
+    );
+  }
+
+  /**
+   * Deterministically evaluates one registered Data Health check with ZERO LLM calls,
+   * persists the evaluation, emits TimeSeries numeric points, and emits or suppresses
+   * cooldown-deduplicated alerts into `process_notifications` and `data_health_alerts`.
+   */
+  async evaluateCheck(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    options?: EvaluateDataHealthOptions,
+  ): Promise<DataHealthEvaluationRecord> {
+    this.assertLive(model);
+    const input = evaluateDataHealthCheckSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    return this.db.withOwner(access.actorOwner, () =>
+      this.db.transaction(async client => {
+        const row = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.data_health_checks
+             WHERE owner=$1 AND ontology=$2 AND id=$3
+             FOR UPDATE`,
+            [scopeOwner, model.document.id, input.checkId],
+            client,
+          )
+        ).rows[0];
+        if (!row) throw new NotFound('Data health check not found');
+
+        const baseNow = options?.now ? new Date(options.now.getTime()) : this.clock();
+        const prevEvalAt = row.last_evaluated_at ? new Date(String(row.last_evaluated_at)) : null;
+        // When using real wall clock, keep rapid back-to-back evaluations strictly monotonic
+        // so consecutive TimeSeries points never overwrite one another within the same ms.
+        const evaluatedAt =
+          !options?.now && prevEvalAt && baseNow.getTime() === prevEvalAt.getTime()
+            ? new Date(prevEvalAt.getTime() + 1)
+            : baseNow;
+
+        return this.evaluateLockedCheck(access, model, scopeOwner, row, evaluatedAt, client);
+      }),
+    );
+  }
+
+  /**
+   * Deterministically evaluates all enabled (or specified) Data Health checks in the active scope
+   * with ZERO LLM calls and returns an aggregate summary.
+   */
+  async evaluateAll(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+    options?: EvaluateDataHealthOptions,
+  ): Promise<DataHealthBatchEvaluationSummary> {
+    this.assertLive(model);
+    const input = evaluateDataHealthChecksSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const checkIds = await this.db.withOwner(access.actorOwner, async () => {
+      const clauses = ['owner=$1', 'ontology=$2'];
+      const values: unknown[] = [scopeOwner, model.document.id];
+      if (input.checkIds) {
+        values.push(input.checkIds);
+        clauses.push(`id=ANY($${values.length}::uuid[])`);
+      }
+      if (input.kind) {
+        values.push(input.kind);
+        clauses.push(`kind=$${values.length}`);
+      }
+      if (!input.includeDisabled && !input.checkIds) {
+        clauses.push('enabled = true');
+      }
+      const res = await this.db.query<{ id: string }>(
+        `SELECT id FROM ${this.db.schema}.data_health_checks
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at ASC, id ASC`,
+        values,
+      );
+      return res.rows.map(r => r.id);
+    });
+
+    const results: DataHealthEvaluationRecord[] = [];
+    for (const checkId of checkIds) {
+      results.push(await this.evaluateCheck(access, model, { checkId }, options));
+    }
+
+    const counts: Record<DataHealthStatus, number> = {
+      healthy: 0,
+      warning: 0,
+      critical: 0,
+      error: 0,
+    };
+    let alertsEmitted = 0;
+    let alertsSuppressed = 0;
+    let worstCode: 0 | 1 | 2 | 3 = 0;
+    for (const r of results) {
+      counts[r.status]++;
+      if (r.statusCode > worstCode) worstCode = r.statusCode;
+      if (r.alert.action === 'emitted') alertsEmitted++;
+      if (r.alert.action === 'suppressed') alertsSuppressed++;
+    }
+    const overallStatus: DataHealthStatus =
+      worstCode === 3 ? 'error' : worstCode === 2 ? 'critical' : worstCode === 1 ? 'warning' : 'healthy';
+
+    return {
+      ontology: model.document.id,
+      overallStatus,
+      counts,
+      evaluatedCount: results.length,
+      alertsEmitted,
+      alertsSuppressed,
+      results,
+    };
+  }
+
+  /** Lists historical Data Health evaluations (newest first). */
+  async listEvaluations(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+  ): Promise<DataHealthEvaluationRecord[]> {
+    this.assertLive(model);
+    const input = listDataHealthEvaluationsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const clauses = ['e.owner=$1', 'e.ontology=$2'];
+    const values: unknown[] = [scopeOwner, model.document.id];
+    if (input.checkId) {
+      values.push(input.checkId);
+      clauses.push(`e.check_id=$${values.length}`);
+    }
+    if (input.status) {
+      values.push(input.status);
+      clauses.push(`e.status=$${values.length}`);
+    }
+    values.push(input.limit);
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query<Record<string, unknown>>(
+        `SELECT e.*, c.name AS check_name, c.kind AS check_kind,
+                a.id AS alert_id, a.suppressed_count AS alert_suppressed_count, a.cooldown_until AS alert_cooldown_until
+         FROM ${this.db.schema}.data_health_evaluations e
+         JOIN ${this.db.schema}.data_health_checks c ON c.id = e.check_id
+         LEFT JOIN ${this.db.schema}.data_health_alerts a ON a.evaluation_id = e.id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY e.evaluated_at DESC, e.id DESC
+         LIMIT $${values.length}`,
+        values,
+      );
+      return res.rows.map(row => {
+        const checkId = String(row.check_id);
+        const ontology = String(row.ontology);
+        const kind = row.check_kind as DataHealthKind;
+        return {
+          id: String(row.id),
+          owner: String(row.owner),
+          ontology,
+          checkId,
+          checkName: String(row.check_name),
+          kind,
+          status: row.status as DataHealthStatus,
+          previousStatus: (row.previous_status as DataHealthStatus | null) ?? null,
+          statusCode: Number(row.status_code) as 0 | 1 | 2 | 3,
+          reasonCode: row.reason_code as DataHealthReasonCode,
+          measuredValue: num(row.measured_value),
+          threshold: num(row.threshold),
+          unit: row.unit == null ? null : String(row.unit),
+          message: String(row.message),
+          details: asRecord(row.details),
+          recovered: Boolean(row.recovered),
+          alert: {
+            action: row.alert_action as 'none' | 'emitted' | 'suppressed',
+            dedupKey: row.dedup_key == null ? null : String(row.dedup_key),
+            alertId: row.alert_id == null ? null : String(row.alert_id),
+            notificationId: row.notification_id == null ? null : String(row.notification_id),
+            suppressedCount: Number(row.alert_suppressed_count ?? 0),
+            cooldownUntil: iso(row.alert_cooldown_until),
+          },
+          timeSeriesWritten: Number(row.time_series_written ?? 0),
+          timeSeriesRefs: dataHealthTimeSeriesRefs(ontology, checkId, kind),
+          evaluatedBy: String(row.evaluated_by),
+          evaluatedAt: iso(row.evaluated_at)!,
+        };
+      });
+    });
+  }
+
+  /** Reads emitted Data Health metrics back from Foundry's native `time_series_points` store. */
+  async readMetrics(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+  ): Promise<DataHealthMetricsReadResult> {
+    this.assertLive(model);
+    const input = readDataHealthMetricsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      const checkRow = (
+        await this.db.query<{ id: string }>(
+          `SELECT id FROM ${this.db.schema}.data_health_checks WHERE owner=$1 AND ontology=$2 AND id=$3`,
+          [scopeOwner, model.document.id, input.checkId],
+        )
+      ).rows[0];
+      if (!checkRow) throw new NotFound('Data health check not found');
+
+      const sync = DATA_HEALTH_TIME_SERIES_SYNC;
+      const seriesId = dataHealthSeriesId(model.document.id, input.checkId, input.metric);
+      const timeSeriesRef: TimeSeriesRef = {
+        sync,
+        seriesId,
+        valueKind: 'numeric',
+        unit: metricUnit(input.metric),
+      };
+      const projections = await this.projectionLineage(model);
+
+      let sql: string;
+      let values: unknown[];
+      if (projections.length === 1) {
+        const clauses = ['owner=$1', 'projection=$2', 'sync=$3', 'series_id=$4'];
+        values = [scopeOwner, projections[0]!, sync, seriesId];
+        if (input.from) {
+          values.push(input.from);
+          clauses.push(`ts>=$${values.length}::timestamptz`);
+        }
+        if (input.to) {
+          values.push(input.to);
+          clauses.push(`ts<$${values.length}::timestamptz`);
+        }
+        values.push(input.limit);
+        sql = `SELECT ts, value_num, value_str, observed_at
+          FROM ${this.db.schema}.time_series_points
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY ts ASC LIMIT $${values.length}`;
+      } else {
+        const rangeClauses: string[] = [];
+        values = [scopeOwner, projections, sync, seriesId];
+        if (input.from) {
+          values.push(input.from);
+          rangeClauses.push(`t.ts>=$${values.length}::timestamptz`);
+        }
+        if (input.to) {
+          values.push(input.to);
+          rangeClauses.push(`t.ts<$${values.length}::timestamptz`);
+        }
+        values.push(input.limit);
+        const extraWhere = rangeClauses.length ? `WHERE ${rangeClauses.join(' AND ')}` : '';
+        sql = `SELECT ts, value_num, value_str, observed_at FROM (
+            SELECT DISTINCT ON (t.ts) t.ts, t.value_num, t.value_str, t.observed_at
+            FROM unnest($2::text[]) WITH ORDINALITY AS p(proj, ord)
+            JOIN ${this.db.schema}.time_series_points t
+              ON t.owner=$1 AND t.projection=p.proj AND t.sync=$3 AND t.series_id=$4
+            ${extraWhere}
+            ORDER BY t.ts ASC, p.ord ASC
+          ) merged
+          ORDER BY ts ASC LIMIT $${values.length}`;
+      }
+
+      const { rows } = await this.db.query<{
+        ts: Date;
+        value_num: number | null;
+        value_str: string | null;
+        observed_at: Date;
+      }>(sql, values);
+
+      const points: TimeSeriesPoint[] = rows.map(r => ({
+        ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
+        ...(r.value_num !== null ? { value: Number(r.value_num) } : {}),
+        ...(r.value_str !== null ? { valueStr: r.value_str } : {}),
+        observedAt: r.observed_at instanceof Date ? r.observed_at.toISOString() : String(r.observed_at),
+      }));
+
+      if (input.window) {
+        const buckets = computeMetricWindows(
+          points,
+          input.window,
+          input.interpolation,
+          input.from ? Date.parse(input.from) : undefined,
+          input.to ? Date.parse(input.to) : undefined,
+        );
+        return {
+          checkId: input.checkId,
+          metric: input.metric,
+          sync,
+          seriesId,
+          timeSeriesRef,
+          engine: 'postgres',
+          buckets,
+        };
+      }
+      return {
+        checkId: input.checkId,
+        metric: input.metric,
+        sync,
+        seriesId,
+        timeSeriesRef,
+        engine: 'postgres',
+        points,
+      };
+    });
+  }
+
+  /** Lists deterministic Data Health alerts (newest first). */
+  async listAlerts(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown = {},
+  ): Promise<DataHealthAlertRecord[]> {
+    this.assertLive(model);
+    const input = listDataHealthAlertsSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const clauses = ['a.owner=$1', 'a.ontology=$2'];
+    const values: unknown[] = [scopeOwner, model.document.id];
+    if (input.checkId) {
+      values.push(input.checkId);
+      clauses.push(`a.check_id=$${values.length}`);
+    }
+    if (input.status) {
+      values.push(input.status);
+      clauses.push(`a.status=$${values.length}`);
+    }
+    if (input.activeOnly) {
+      clauses.push('a.recovered_at IS NULL');
+    }
+    values.push(input.limit);
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query<Record<string, unknown>>(
+        `SELECT a.*, c.name AS check_name
+         FROM ${this.db.schema}.data_health_alerts a
+         JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY a.emitted_at DESC, a.alert_sequence DESC
+         LIMIT $${values.length}`,
+        values,
+      );
+      return res.rows.map(mapAlertRow);
+    });
+  }
+
+  // --- Core Locked Evaluation + TimeSeries + Deterministic Alerting ---
+
+  private async evaluateLockedCheck(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    checkRow: Record<string, unknown>,
+    evaluatedAt: Date,
+    client: Sql,
+  ): Promise<DataHealthEvaluationRecord> {
+    const checkId = String(checkRow.id);
+    const checkName = String(checkRow.name);
+    const ontologyId = model.document.id;
+    const rawKind = String(checkRow.kind);
+    const previousStatus = (checkRow.last_status as DataHealthStatus | null) ?? null;
+    const rawCooldown = Number(checkRow.cooldown_seconds);
+    const cooldownSeconds = Number.isFinite(rawCooldown) && rawCooldown >= 0 ? Math.floor(rawCooldown) : 300;
+    const revision = Math.max(1, Number(checkRow.revision ?? 1));
+
+    // Fail-closed probe inside a SAVEPOINT so any target error or corrupt config
+    // still cleanly persists the `error` evaluation, TimeSeries `3`, and alert!
+    let outcome: ProbeOutcome;
+    await this.db.query('SAVEPOINT dh_probe', [], client);
+    try {
+      outcome = await this.runProbeFailClosed(access, model, scopeOwner, rawKind, checkRow.target, checkRow.config, evaluatedAt, client);
+      await this.db.query('RELEASE SAVEPOINT dh_probe', [], client);
+    } catch (error) {
+      await this.db.query('ROLLBACK TO SAVEPOINT dh_probe', [], client);
+      await this.db.query('RELEASE SAVEPOINT dh_probe', [], client);
+      const errMsg = error instanceof Error ? error.message : 'Unexpected evaluation error';
+      outcome = {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: null,
+        unit: null,
+        message: truncateMessage(`Check evaluation failed closed: ${errMsg}`),
+        details: { error: errMsg.slice(0, 300) },
+        extraMetrics: [],
+      };
+    }
+
+    const kind: DataHealthKind =
+      rawKind === 'freshness' || rawKind === 'quarantine_spike' || rawKind === 'consumer_lag'
+        ? rawKind
+        : 'freshness';
+    const statusCode = DATA_HEALTH_STATUS_CODE[outcome.status];
+    const evaluationId = randomUUID();
+    const isUnhealthy = outcome.status !== 'healthy';
+    const recovered =
+      outcome.status === 'healthy' &&
+      previousStatus !== null &&
+      previousStatus !== 'healthy';
+
+    // 1. Emit structured numeric metrics into Foundry's native TimeSeries store (`time_series_points`).
+    const metricsToWrite: MetricPointToEmit[] = [
+      {
+        metric: 'status_code',
+        value: statusCode,
+        valueStr: `${outcome.status}:${outcome.reasonCode}`,
+      },
+      ...outcome.extraMetrics.filter(m => Number.isFinite(m.value)),
+    ];
+    const commitSeq = await latestCommit(this.db, scopeOwner, client);
+    const tsIso = evaluatedAt.toISOString();
+    const tsRows = metricsToWrite.map(m => ({
+      series_id: dataHealthSeriesId(ontologyId, checkId, m.metric),
+      ts: tsIso,
+      value_num: m.value,
+      value_str: m.valueStr ?? null,
+      observed_at: tsIso,
+    }));
+    await this.db.query(
+      `INSERT INTO ${this.db.schema}.time_series_points (
+         owner, projection, sync, series_id, ts, value_num, value_str, observed_at, commit_seq
+       )
+       SELECT $1, $2, $3, r.series_id, r.ts, r.value_num, r.value_str, r.observed_at, $4::bigint
+       FROM jsonb_to_recordset($5::jsonb) AS r(
+         series_id text, ts timestamptz, value_num double precision, value_str text, observed_at timestamptz
+       )
+       ON CONFLICT (owner, projection, sync, series_id, ts) DO UPDATE SET
+         value_num = excluded.value_num,
+         value_str = excluded.value_str,
+         observed_at = excluded.observed_at,
+         recorded_at = clock_timestamp(),
+         commit_seq = excluded.commit_seq`,
+      [scopeOwner, model.projection, DATA_HEALTH_TIME_SERIES_SYNC, commitSeq, JSON.stringify(tsRows)],
+      client,
+    );
+
+    // 2. Deterministic Zero-LLM Alerting & Cooldown State Machine.
+    let alertAction: 'none' | 'emitted' | 'suppressed' = 'none';
+    let dedupKey: string | null = null;
+    let alertId: string | null = null;
+    let notificationId: string | null = null;
+    let nextAlertSequence = Number(checkRow.alert_sequence ?? 0);
+    let nextSuppressedCount = Number(checkRow.suppressed_count ?? 0);
+    let nextAlertedStatus: 'warning' | 'critical' | 'error' | null =
+      (checkRow.last_alerted_status as 'warning' | 'critical' | 'error' | null) ?? null;
+    let nextAlertedDedupKey: string | null =
+      checkRow.last_alerted_dedup_key == null ? null : String(checkRow.last_alerted_dedup_key);
+    let nextAlertedAt: Date | null = checkRow.last_alerted_at ? new Date(String(checkRow.last_alerted_at)) : null;
+    let nextCooldownUntil: Date | null = checkRow.cooldown_until ? new Date(String(checkRow.cooldown_until)) : null;
+    let nextRecoveredAt: Date | null = checkRow.last_recovered_at ? new Date(String(checkRow.last_recovered_at)) : null;
+
+    if (!isUnhealthy) {
+      if (recovered) {
+        nextRecoveredAt = evaluatedAt;
+      }
+      // Clean recovery / healthy state: reset active alert & cooldown so any subsequent outage alerts promptly!
+      nextAlertedStatus = null;
+      nextAlertedDedupKey = null;
+      nextCooldownUntil = null;
+      nextSuppressedCount = 0;
+    } else {
+      const unhealthyStatus = outcome.status as 'warning' | 'critical' | 'error';
+      dedupKey = dataHealthDedupKey(ontologyId, checkId, unhealthyStatus);
+      const insideCooldown =
+        nextAlertedDedupKey === dedupKey &&
+        nextCooldownUntil !== null &&
+        evaluatedAt.getTime() < nextCooldownUntil.getTime();
+
+      if (insideCooldown) {
+        alertAction = 'suppressed';
+        nextSuppressedCount = nextSuppressedCount + 1;
+      } else {
+        alertAction = 'emitted';
+        nextAlertSequence = nextAlertSequence + 1;
+        nextSuppressedCount = 0;
+        nextAlertedStatus = unhealthyStatus;
+        nextAlertedDedupKey = dedupKey;
+        nextAlertedAt = evaluatedAt;
+        nextCooldownUntil = new Date(evaluatedAt.getTime() + cooldownSeconds * 1000);
+        alertId = randomUUID();
+        notificationId = randomUUID();
+      }
+    }
+
+    // 3. Persist immutable evaluation row first (so `data_health_alerts.evaluation_id` FK resolves).
+    await this.db.query(
+      `INSERT INTO ${this.db.schema}.data_health_evaluations (
+         id, owner, ontology, check_id, status, previous_status, status_code, reason_code,
+         measured_value, threshold, unit, message, details, recovered,
+         alert_action, dedup_key, notification_id, time_series_written, evaluated_by, evaluated_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20)`,
+      [
+        evaluationId,
+        scopeOwner,
+        ontologyId,
+        checkId,
+        outcome.status,
+        previousStatus,
+        statusCode,
+        outcome.reasonCode,
+        outcome.measuredValue,
+        outcome.threshold,
+        outcome.unit,
+        outcome.message,
+        JSON.stringify(outcome.details),
+        recovered,
+        alertAction,
+        dedupKey,
+        notificationId,
+        metricsToWrite.length,
+        access.actorOwner,
+        evaluatedAt,
+      ],
+      client,
+    );
+
+    // 4. Emit or update deterministic native notification & alert ledger.
+    if (alertAction === 'emitted' && alertId && notificationId && dedupKey && nextCooldownUntil) {
+      const unhealthyStatus = outcome.status as 'warning' | 'critical' | 'error';
+      const notifMessage = truncateMessage(
+        `[${dedupKey}] ${outcome.reasonCode}: ${checkName} is ${unhealthyStatus} — ${outcome.message}`,
+      );
+      const triggerPayload = {
+        ruleId: checkId,
+        revision,
+        sequence: String(nextAlertSequence),
+        process: {
+          type: 'DataHealthCheck',
+          from: previousStatus,
+          to: unhealthyStatus,
+        },
+      };
+      const objectRef = { type: 'DataHealthCheck', id: checkId };
+      const requestId = `${dedupKey}#${nextAlertSequence}`;
+
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.process_notifications (
+           id, owner, ontology, rule_id, request_id, object_ref, trigger, scopes, message,
+           state, available_at, delivered_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,'delivered',$10,$10)
+         ON CONFLICT (owner, request_id) DO NOTHING`,
+        [
+          notificationId,
+          scopeOwner,
+          ontologyId,
+          checkId,
+          requestId,
+          JSON.stringify(objectRef),
+          JSON.stringify(triggerPayload),
+          JSON.stringify(access.principal.scopes),
+          notifMessage,
+          evaluatedAt,
+        ],
+        client,
+      );
+
+      await this.db.query(
+        `INSERT INTO ${this.db.schema}.data_health_alerts (
+           id, owner, ontology, check_id, evaluation_id, notification_id, dedup_key, alert_sequence,
+           status, previous_status, reason_code, measured_value, threshold, message,
+           suppressed_count, cooldown_until, details, emitted_at, last_seen_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15,$16::jsonb,$17,$17)`,
+        [
+          alertId,
+          scopeOwner,
+          ontologyId,
+          checkId,
+          evaluationId,
+          notificationId,
+          dedupKey,
+          nextAlertSequence,
+          unhealthyStatus,
+          previousStatus,
+          outcome.reasonCode,
+          outcome.measuredValue,
+          outcome.threshold,
+          notifMessage,
+          nextCooldownUntil,
+          JSON.stringify(outcome.details),
+          evaluatedAt,
+        ],
+        client,
+      );
+
+      // Broadcast deterministic Automate PG notification (no LLM involvement).
+      await this.db.query(
+        `SELECT pg_notify($1, $2)`,
+        [
+          DATA_HEALTH_NOTIFY_CHANNEL,
+          JSON.stringify({
+            kind: 'data_health_alert',
+            owner: scopeOwner,
+            ontology: ontologyId,
+            checkId,
+            checkName,
+            alertId,
+            notificationId,
+            dedupKey,
+            status: unhealthyStatus,
+            reasonCode: outcome.reasonCode,
+            evaluatedAt: tsIso,
+          }),
+        ],
+        client,
+      );
+    } else if (alertAction === 'suppressed' && dedupKey) {
+      await this.db.query(
+        `UPDATE ${this.db.schema}.data_health_alerts
+         SET suppressed_count = suppressed_count + 1,
+             last_seen_at = $4
+         WHERE owner=$1 AND ontology=$2 AND check_id=$3 AND alert_sequence=$5`,
+        [scopeOwner, ontologyId, checkId, evaluatedAt, nextAlertSequence],
+        client,
+      );
+    } else if (recovered) {
+      await this.db.query(
+        `UPDATE ${this.db.schema}.data_health_alerts
+         SET recovered_at = $4
+         WHERE owner=$1 AND ontology=$2 AND check_id=$3 AND recovered_at IS NULL`,
+        [scopeOwner, ontologyId, checkId, evaluatedAt],
+        client,
+      );
+    }
+
+    // 5. Update live check status & cooldown state atomically.
+    await this.db.query(
+      `UPDATE ${this.db.schema}.data_health_checks
+       SET last_status = $4,
+           last_reason_code = $5,
+           last_measured_value = $6,
+           last_threshold = $7,
+           last_message = $8,
+           last_evaluated_at = $9,
+           last_alerted_status = $10,
+           last_alerted_dedup_key = $11,
+           last_alerted_at = $12,
+           cooldown_until = $13,
+           alert_sequence = $14,
+           suppressed_count = $15,
+           last_recovered_at = $16,
+           updated_at = now()
+       WHERE owner=$1 AND ontology=$2 AND id=$3`,
+      [
+        scopeOwner,
+        ontologyId,
+        checkId,
+        outcome.status,
+        outcome.reasonCode,
+        outcome.measuredValue,
+        outcome.threshold,
+        outcome.message,
+        evaluatedAt,
+        nextAlertedStatus,
+        nextAlertedDedupKey,
+        nextAlertedAt,
+        nextCooldownUntil,
+        nextAlertSequence,
+        nextSuppressedCount,
+        nextRecoveredAt,
+      ],
+      client,
+    );
+    this.db.recordTouchedScope(client, scopeOwner);
+
+    return {
+      id: evaluationId,
+      owner: scopeOwner,
+      ontology: ontologyId,
+      checkId,
+      checkName,
+      kind,
+      status: outcome.status,
+      previousStatus,
+      statusCode,
+      reasonCode: outcome.reasonCode,
+      measuredValue: outcome.measuredValue,
+      threshold: outcome.threshold,
+      unit: outcome.unit,
+      message: outcome.message,
+      details: outcome.details,
+      recovered,
+      alert: {
+        action: alertAction,
+        dedupKey,
+        alertId,
+        notificationId,
+        suppressedCount: nextSuppressedCount,
+        cooldownUntil: nextCooldownUntil ? nextCooldownUntil.toISOString() : null,
+      },
+      timeSeriesWritten: metricsToWrite.length,
+      timeSeriesRefs: dataHealthTimeSeriesRefs(ontologyId, checkId, kind),
+      evaluatedBy: access.actorOwner,
+      evaluatedAt: tsIso,
+    };
+  }
+
+  // --- Fail-Closed Probes ---
+
+  private async runProbeFailClosed(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    rawKind: string,
+    rawTarget: unknown,
+    rawConfig: unknown,
+    now: Date,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    if (rawKind === 'freshness') {
+      const targetParsed = freshnessTargetSchema.safeParse(rawTarget);
+      const configParsed = freshnessConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('freshness', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeFreshness(access, model, scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    if (rawKind === 'quarantine_spike') {
+      const targetParsed = quarantineTargetSchema.safeParse(rawTarget);
+      const configParsed = quarantineConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('quarantine_spike', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeQuarantine(access, model, scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    if (rawKind === 'consumer_lag') {
+      const targetParsed = consumerLagTargetSchema.safeParse(rawTarget);
+      const configParsed = consumerLagConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('consumer_lag', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeConsumerLag(scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    return {
+      status: 'error',
+      reasonCode: 'CHECK_EVALUATION_ERROR',
+      measuredValue: null,
+      threshold: null,
+      unit: null,
+      message: `Unsupported data health check kind "${rawKind}"`,
+      details: { kind: rawKind },
+      extraMetrics: [],
+    };
+  }
+
+  private configErrorOutcome(
+    kind: string,
+    targetErr: z.ZodError | null,
+    configErr: z.ZodError | null,
+  ): ProbeOutcome {
+    const parts: string[] = [];
+    if (targetErr) {
+      parts.push(`target(${targetErr.issues.map(i => `${i.path.join('.') || 'root'}: ${i.message}`).join(', ')})`);
+    }
+    if (configErr) {
+      parts.push(`config(${configErr.issues.map(i => `${i.path.join('.') || 'root'}: ${i.message}`).join(', ')})`);
+    }
+    return {
+      status: 'error',
+      reasonCode: 'CHECK_EVALUATION_ERROR',
+      measuredValue: null,
+      threshold: null,
+      unit: null,
+      message: truncateMessage(`Invalid or corrupt ${kind} check configuration: ${parts.join('; ')}`),
+      details: { kind, invalidConfiguration: parts },
+      extraMetrics: [],
+    };
+  }
+
+  private async probeFreshness(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: FreshnessTarget,
+    config: FreshnessConfig,
+    now: Date,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const s = this.db.schema;
+
+    if (target.kind === 'pipeline') {
+      const pipeline = (
+        await this.db.query<{ id: string; name: string; version: string; target_datasource: string }>(
+          `SELECT id, name, version, target_datasource
+           FROM ${s}.pipeline_definitions
+           WHERE owner=$1 AND ontology=$2 AND id=$3`,
+          [scopeOwner, model.document.id, target.pipelineId],
+          client,
+        )
+      ).rows[0];
+      if (!pipeline) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: config.maxStalenessSeconds,
+          unit: 'seconds',
+          message: `Target pipeline ${target.pipelineId} not found or deleted`,
+          details: { targetKind: 'pipeline', pipelineId: target.pipelineId, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+
+      const builds = (
+        await this.db.query<{
+          id: string;
+          state: 'running' | 'succeeded' | 'aborted' | 'failed';
+          mode: string;
+          started_at: Date;
+          finished_at: Date | null;
+        }>(
+          `SELECT id, state, mode, started_at, finished_at
+           FROM ${s}.pipeline_builds
+           WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3 AND mode <> 'replay_quarantined'
+           ORDER BY started_at DESC, id DESC
+           LIMIT 200`,
+          [scopeOwner, model.document.id, target.pipelineId],
+          client,
+        )
+      ).rows;
+
+      const latestBuild = builds[0] ?? null;
+      let latestSucceeded: (typeof builds)[number] | null = null;
+      let latestSucceededTime = Number.NEGATIVE_INFINITY;
+      for (const b of builds) {
+        if (b.state !== 'succeeded') continue;
+        const t = toDate(b.finished_at ?? b.started_at).getTime();
+        if (t > latestSucceededTime) {
+          latestSucceededTime = t;
+          latestSucceeded = b;
+        }
+      }
+      const runningBuilds = builds.filter(b => b.state === 'running');
+      const oldestRunning = runningBuilds.length ? runningBuilds[runningBuilds.length - 1]! : null;
+
+      // Count consecutive failed/aborted builds since the latest succeeded build.
+      let consecutiveFailures = 0;
+      for (const b of builds) {
+        if (b.state === 'succeeded') break;
+        if (b.state === 'failed' || b.state === 'aborted') consecutiveFailures++;
+      }
+
+      const extraMetrics: MetricPointToEmit[] = [
+        { metric: 'consecutive_failures', value: consecutiveFailures },
+      ];
+
+      let stalenessSeconds: number | null = null;
+      let lastSuccessAtIso: string | null = null;
+      if (latestSucceeded) {
+        const lastSuccessAt = toDate(latestSucceeded.finished_at ?? latestSucceeded.started_at);
+        lastSuccessAtIso = lastSuccessAt.toISOString();
+        stalenessSeconds = round3(Math.max(0, (now.getTime() - lastSuccessAt.getTime()) / 1000));
+        extraMetrics.push({ metric: 'staleness_seconds', value: stalenessSeconds });
+      }
+
+      const stuckTimeoutSeconds = config.stuckBuildTimeoutSeconds ?? config.maxStalenessSeconds;
+      let runningSeconds: number | null = null;
+      if (oldestRunning) {
+        runningSeconds = round3(Math.max(0, (now.getTime() - toDate(oldestRunning.started_at).getTime()) / 1000));
+        extraMetrics.push({ metric: 'running_build_seconds', value: runningSeconds });
+      }
+
+      const baseDetails: Record<string, unknown> = {
+        targetKind: 'pipeline',
+        pipelineId: pipeline.id,
+        pipelineName: `${pipeline.name}@${pipeline.version}`,
+        targetDatasource: pipeline.target_datasource,
+        latestBuildId: latestBuild?.id ?? null,
+        latestBuildState: latestBuild?.state ?? null,
+        latestSucceededBuildId: latestSucceeded?.id ?? null,
+        lastSuccessAt: lastSuccessAtIso,
+        stalenessSeconds,
+        consecutiveFailures,
+        runningBuildId: oldestRunning?.id ?? null,
+        runningSeconds,
+        maxStalenessSeconds: config.maxStalenessSeconds,
+        warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+        stuckBuildTimeoutSeconds: stuckTimeoutSeconds,
+        maxConsecutiveFailures: config.maxConsecutiveFailures,
+      };
+
+      // 1. Zero builds ever recorded -> NEVER_SYNCED (critical).
+      if (!latestBuild) {
+        return {
+          status: 'critical',
+          reasonCode: 'NEVER_SYNCED',
+          measuredValue: null,
+          threshold: config.maxStalenessSeconds,
+          unit: 'seconds',
+          message: `Pipeline ${pipeline.name}@${pipeline.version} has never executed a build`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 2. Stuck running build past timeout -> STUCK_BUILD (critical).
+      if (oldestRunning && runningSeconds !== null && runningSeconds > stuckTimeoutSeconds) {
+        return {
+          status: 'critical',
+          reasonCode: 'STUCK_BUILD',
+          measuredValue: runningSeconds,
+          threshold: stuckTimeoutSeconds,
+          unit: 'seconds',
+          message: `Pipeline ${pipeline.name}@${pipeline.version} build ${oldestRunning.id} stuck running for ${runningSeconds}s (limit ${stuckTimeoutSeconds}s)`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 3. Consecutive failures reached threshold -> LAST_BUILD_FAILED (critical).
+      if (consecutiveFailures >= config.maxConsecutiveFailures) {
+        return {
+          status: 'critical',
+          reasonCode: 'LAST_BUILD_FAILED',
+          measuredValue: consecutiveFailures,
+          threshold: config.maxConsecutiveFailures,
+          unit: 'builds',
+          message: `Pipeline ${pipeline.name}@${pipeline.version} has ${consecutiveFailures} consecutive failed/aborted build(s) (threshold ${config.maxConsecutiveFailures})`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 4. Never succeeded (e.g., failed < maxConsecutiveFailures or only initial running build) -> critical.
+      if (!latestSucceeded || stalenessSeconds === null) {
+        const failed = consecutiveFailures > 0;
+        return {
+          status: 'critical',
+          reasonCode: failed ? 'LAST_BUILD_FAILED' : 'NEVER_SYNCED',
+          measuredValue: failed ? consecutiveFailures : null,
+          threshold: failed ? config.maxConsecutiveFailures : config.maxStalenessSeconds,
+          unit: failed ? 'builds' : 'seconds',
+          message: failed
+            ? `Pipeline ${pipeline.name}@${pipeline.version} has failed builds and zero successful builds`
+            : `Pipeline ${pipeline.name}@${pipeline.version} has no successful build yet`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 5. Critical staleness breach -> STALE_DATA (critical).
+      if (stalenessSeconds > config.maxStalenessSeconds) {
+        return {
+          status: 'critical',
+          reasonCode: 'STALE_DATA',
+          measuredValue: stalenessSeconds,
+          threshold: config.maxStalenessSeconds,
+          unit: 'seconds',
+          message: `Pipeline ${pipeline.name}@${pipeline.version} stale for ${stalenessSeconds}s (max ${config.maxStalenessSeconds}s)`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 6. Partial failure streak below critical threshold -> LAST_BUILD_FAILED (warning).
+      if (consecutiveFailures > 0) {
+        return {
+          status: 'warning',
+          reasonCode: 'LAST_BUILD_FAILED',
+          measuredValue: consecutiveFailures,
+          threshold: config.maxConsecutiveFailures,
+          unit: 'builds',
+          message: `Pipeline ${pipeline.name}@${pipeline.version} has ${consecutiveFailures} recent failed build(s) (critical at ${config.maxConsecutiveFailures})`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 7. Warning staleness breach -> STALE_DATA (warning).
+      if (config.warningStalenessSeconds !== undefined && stalenessSeconds > config.warningStalenessSeconds) {
+        return {
+          status: 'warning',
+          reasonCode: 'STALE_DATA',
+          measuredValue: stalenessSeconds,
+          threshold: config.warningStalenessSeconds,
+          unit: 'seconds',
+          message: `Pipeline ${pipeline.name}@${pipeline.version} staleness ${stalenessSeconds}s exceeded warning threshold ${config.warningStalenessSeconds}s`,
+          details: baseDetails,
+          extraMetrics,
+        };
+      }
+
+      // 8. Healthy!
+      return {
+        status: 'healthy',
+        reasonCode: 'OK',
+        measuredValue: stalenessSeconds,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Pipeline ${pipeline.name}@${pipeline.version} fresh (${stalenessSeconds}s <= ${config.maxStalenessSeconds}s)`,
+        details: baseDetails,
+        extraMetrics,
+      };
+    }
+
+    if (target.kind === 'data_connection') {
+      const conn = (
+        await this.db.query<{ id: string; name: string }>(
+          `SELECT id, name FROM ${s}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3`,
+          [scopeOwner, model.document.id, target.connectionName],
+          client,
+        )
+      ).rows[0];
+      if (!conn) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: config.maxStalenessSeconds,
+          unit: 'seconds',
+          message: `Target data connection "${target.connectionName}" not found`,
+          details: { targetKind: 'data_connection', connectionName: target.connectionName, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+      const snap = (
+        await this.db.query<{ id: string; observed_at: Date; created_at: Date }>(
+          `SELECT id, observed_at, created_at
+           FROM ${s}.input_snapshots
+           WHERE owner=$1 AND ontology=$2 AND connection_id=$3
+           ORDER BY observed_at DESC, created_at DESC
+           LIMIT 1`,
+          [scopeOwner, model.document.id, conn.id],
+          client,
+        )
+      ).rows[0];
+      if (!snap) {
+        return {
+          status: 'critical',
+          reasonCode: 'NEVER_SYNCED',
+          measuredValue: null,
+          threshold: config.maxStalenessSeconds,
+          unit: 'seconds',
+          message: `Data connection "${conn.name}" has never captured an input snapshot`,
+          details: { targetKind: 'data_connection', connectionId: conn.id, connectionName: conn.name },
+          extraMetrics: [],
+        };
+      }
+      const latestAt = toDate(snap.observed_at ?? snap.created_at);
+      const stalenessSeconds = round3(Math.max(0, (now.getTime() - latestAt.getTime()) / 1000));
+      const extraMetrics: MetricPointToEmit[] = [{ metric: 'staleness_seconds', value: stalenessSeconds }];
+      const details = {
+        targetKind: 'data_connection',
+        connectionId: conn.id,
+        connectionName: conn.name,
+        latestSnapshotId: snap.id,
+        lastObservedAt: latestAt.toISOString(),
+        stalenessSeconds,
+        maxStalenessSeconds: config.maxStalenessSeconds,
+        warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+      };
+      if (stalenessSeconds > config.maxStalenessSeconds) {
+        return {
+          status: 'critical',
+          reasonCode: 'STALE_DATA',
+          measuredValue: stalenessSeconds,
+          threshold: config.maxStalenessSeconds,
+          unit: 'seconds',
+          message: `Data connection "${conn.name}" stale for ${stalenessSeconds}s (max ${config.maxStalenessSeconds}s)`,
+          details,
+          extraMetrics,
+        };
+      }
+      if (config.warningStalenessSeconds !== undefined && stalenessSeconds > config.warningStalenessSeconds) {
+        return {
+          status: 'warning',
+          reasonCode: 'STALE_DATA',
+          measuredValue: stalenessSeconds,
+          threshold: config.warningStalenessSeconds,
+          unit: 'seconds',
+          message: `Data connection "${conn.name}" staleness ${stalenessSeconds}s exceeded warning threshold ${config.warningStalenessSeconds}s`,
+          details,
+          extraMetrics,
+        };
+      }
+      return {
+        status: 'healthy',
+        reasonCode: 'OK',
+        measuredValue: stalenessSeconds,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Data connection "${conn.name}" fresh (${stalenessSeconds}s <= ${config.maxStalenessSeconds}s)`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    // target.kind === 'object_type'
+    if (!model.objects.has(target.objectType)) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Target object type "${target.objectType}" does not exist in active ontology "${model.document.id}"`,
+        details: { targetKind: 'object_type', objectType: target.objectType, missingTarget: true },
+        extraMetrics: [],
+      };
+    }
+    access.readMetadata(model, target.objectType);
+    const edit = (
+      await this.db.query<{ latest_at: Date | null }>(
+        `SELECT max(coalesce(observed_at, happened_at)) AS latest_at
+         FROM ${s}.edit_history
+         WHERE owner=$1 AND projection=$2 AND type=$3`,
+        [scopeOwner, model.projection, target.objectType],
+        client,
+      )
+    ).rows[0];
+    if (!edit?.latest_at) {
+      return {
+        status: 'critical',
+        reasonCode: 'NEVER_SYNCED',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Object type "${target.objectType}" has no recorded updates`,
+        details: { targetKind: 'object_type', objectType: target.objectType },
+        extraMetrics: [],
+      };
+    }
+    const latestUpdatedAt = toDate(edit.latest_at);
+    const stalenessSeconds = round3(Math.max(0, (now.getTime() - latestUpdatedAt.getTime()) / 1000));
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'staleness_seconds', value: stalenessSeconds }];
+    const details = {
+      targetKind: 'object_type',
+      objectType: target.objectType,
+      lastUpdatedAt: latestUpdatedAt.toISOString(),
+      stalenessSeconds,
+      maxStalenessSeconds: config.maxStalenessSeconds,
+      warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+    };
+    if (stalenessSeconds > config.maxStalenessSeconds) {
+      return {
+        status: 'critical',
+        reasonCode: 'STALE_DATA',
+        measuredValue: stalenessSeconds,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Object type "${target.objectType}" stale for ${stalenessSeconds}s (max ${config.maxStalenessSeconds}s)`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningStalenessSeconds !== undefined && stalenessSeconds > config.warningStalenessSeconds) {
+      return {
+        status: 'warning',
+        reasonCode: 'STALE_DATA',
+        measuredValue: stalenessSeconds,
+        threshold: config.warningStalenessSeconds,
+        unit: 'seconds',
+        message: `Object type "${target.objectType}" staleness ${stalenessSeconds}s exceeded warning threshold ${config.warningStalenessSeconds}s`,
+        details,
+        extraMetrics,
+      };
+    }
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: stalenessSeconds,
+      threshold: config.maxStalenessSeconds,
+      unit: 'seconds',
+      message: `Object type "${target.objectType}" fresh (${stalenessSeconds}s <= ${config.maxStalenessSeconds}s)`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async probeQuarantine(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: QuarantineTarget,
+    config: QuarantineConfig,
+    now: Date,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const s = this.db.schema;
+    const openOnly = config.openOnly ?? config.windowSeconds === undefined;
+    const since = config.windowSeconds !== undefined
+      ? new Date(now.getTime() - config.windowSeconds * 1000)
+      : null;
+
+    let count = 0;
+    let scopeLabel = `ontology ${model.document.id}`;
+
+    if (target.kind === 'pipeline') {
+      const pipeline = (
+        await this.db.query<{ id: string; name: string; version: string }>(
+          `SELECT id, name, version FROM ${s}.pipeline_definitions WHERE owner=$1 AND ontology=$2 AND id=$3`,
+          [scopeOwner, model.document.id, target.pipelineId],
+          client,
+        )
+      ).rows[0];
+      if (!pipeline) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: config.criticalThreshold,
+          unit: 'rows',
+          message: `Target pipeline ${target.pipelineId} not found or deleted`,
+          details: { targetKind: 'pipeline', pipelineId: target.pipelineId, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+      scopeLabel = `pipeline ${pipeline.name}@${pipeline.version}`;
+      const clauses = ['q.owner=$1', 'q.ontology=$2', 'b.pipeline_id=$3'];
+      const values: unknown[] = [scopeOwner, model.document.id, target.pipelineId];
+      if (openOnly) clauses.push(`q.state = 'open'`);
+      if (since) {
+        values.push(since);
+        clauses.push(`q.created_at >= $${values.length}`);
+      }
+      const row = (
+        await this.db.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt
+           FROM ${s}.quarantined_rows q
+           JOIN ${s}.pipeline_builds b ON b.id = q.build_id AND b.owner = q.owner AND b.ontology = q.ontology
+           WHERE ${clauses.join(' AND ')}`,
+          values,
+          client,
+        )
+      ).rows[0];
+      count = Number(row?.cnt ?? 0);
+    } else if (target.kind === 'datasource') {
+      if (!model.sources.has(target.datasource)) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: config.criticalThreshold,
+          unit: 'rows',
+          message: `Target datasource "${target.datasource}" does not exist in active ontology "${model.document.id}"`,
+          details: { targetKind: 'datasource', datasource: target.datasource, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+      access.definition(model, 'datasource', target.datasource);
+      scopeLabel = `datasource ${target.datasource}`;
+      const clauses = ['owner=$1', 'ontology=$2', 'datasource=$3'];
+      const values: unknown[] = [scopeOwner, model.document.id, target.datasource];
+      if (openOnly) clauses.push(`state = 'open'`);
+      if (since) {
+        values.push(since);
+        clauses.push(`created_at >= $${values.length}`);
+      }
+      const row = (
+        await this.db.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${s}.quarantined_rows WHERE ${clauses.join(' AND ')}`,
+          values,
+          client,
+        )
+      ).rows[0];
+      count = Number(row?.cnt ?? 0);
+    } else {
+      const clauses = ['owner=$1', 'ontology=$2'];
+      const values: unknown[] = [scopeOwner, model.document.id];
+      if (openOnly) clauses.push(`state = 'open'`);
+      if (since) {
+        values.push(since);
+        clauses.push(`created_at >= $${values.length}`);
+      }
+      const row = (
+        await this.db.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${s}.quarantined_rows WHERE ${clauses.join(' AND ')}`,
+          values,
+          client,
+        )
+      ).rows[0];
+      count = Number(row?.cnt ?? 0);
+    }
+
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'quarantined_rows', value: count }];
+    const details = {
+      target,
+      quarantinedRows: count,
+      openOnly,
+      windowSeconds: config.windowSeconds ?? null,
+      warningThreshold: config.warningThreshold ?? null,
+      criticalThreshold: config.criticalThreshold,
+    };
+
+    if (count > config.criticalThreshold) {
+      return {
+        status: 'critical',
+        reasonCode: 'QUARANTINE_THRESHOLD_EXCEEDED',
+        measuredValue: count,
+        threshold: config.criticalThreshold,
+        unit: 'rows',
+        message: `Quarantined rows for ${scopeLabel} reached ${count} (critical threshold ${config.criticalThreshold})`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningThreshold !== undefined && count > config.warningThreshold) {
+      return {
+        status: 'warning',
+        reasonCode: 'QUARANTINE_THRESHOLD_EXCEEDED',
+        measuredValue: count,
+        threshold: config.warningThreshold,
+        unit: 'rows',
+        message: `Quarantined rows for ${scopeLabel} reached ${count} (warning threshold ${config.warningThreshold})`,
+        details,
+        extraMetrics,
+      };
+    }
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: count,
+      threshold: config.criticalThreshold,
+      unit: 'rows',
+      message: `Quarantined rows for ${scopeLabel} within bounds (${count} <= ${config.criticalThreshold})`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async probeConsumerLag(
+    scopeOwner: string,
+    target: ConsumerLagTarget,
+    config: ConsumerLagConfig,
+    now: Date,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const snapshot = await consumerLag(this.db, scopeOwner, client);
+    let matching: ConsumerLagEntry[];
+    if (target.kind === 'consumer') {
+      matching = snapshot.consumers.filter(
+        c => c.kind === target.consumerKind && c.id === target.consumerId,
+      );
+      if (!matching.length) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: config.criticalLagCommits ?? config.criticalLagAgeSeconds ?? null,
+          unit: config.criticalLagCommits !== undefined ? 'commits' : 'seconds',
+          message: `Target change consumer ${target.consumerKind}:${target.consumerId} not found or inactive`,
+          details: { target, missingTarget: true, latestCommit: snapshot.latestCommit },
+          extraMetrics: [],
+        };
+      }
+    } else if (target.kind === 'consumer_kind') {
+      matching = snapshot.consumers.filter(c => c.kind === target.consumerKind);
+    } else {
+      matching = snapshot.consumers;
+    }
+
+    if (config.requireConsumer && matching.length === 0) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.criticalLagCommits ?? config.criticalLagAgeSeconds ?? null,
+        unit: config.criticalLagCommits !== undefined ? 'commits' : 'seconds',
+        message: `No active change consumers matched target (${target.kind})`,
+        details: { target, missingTarget: true, latestCommit: snapshot.latestCommit },
+        extraMetrics: [],
+      };
+    }
+
+    let maxLagCommits = 0;
+    let maxLagAgeSeconds = 0;
+    let worstConsumer: { kind: string; id: string; lagCommits: number; lagAgeSeconds: number } | null = null;
+    for (const c of matching) {
+      const age =
+        c.lagCommits > 0 && c.oldestUnconsumedAt
+          ? round3(Math.max(0, (now.getTime() - toDate(c.oldestUnconsumedAt).getTime()) / 1000))
+          : 0;
+      if (
+        !worstConsumer ||
+        c.lagCommits > worstConsumer.lagCommits ||
+        (c.lagCommits === worstConsumer.lagCommits && age > worstConsumer.lagAgeSeconds)
+      ) {
+        worstConsumer = { kind: c.kind, id: c.id, lagCommits: c.lagCommits, lagAgeSeconds: age };
+      }
+      if (c.lagCommits > maxLagCommits) maxLagCommits = c.lagCommits;
+      if (age > maxLagAgeSeconds) maxLagAgeSeconds = age;
+    }
+
+    const extraMetrics: MetricPointToEmit[] = [
+      { metric: 'consumer_lag_commits', value: maxLagCommits },
+      { metric: 'consumer_lag_age_seconds', value: maxLagAgeSeconds },
+    ];
+    const details = {
+      target,
+      latestCommit: snapshot.latestCommit,
+      matchedConsumers: matching.length,
+      maxLagCommits,
+      maxLagAgeSeconds,
+      worstConsumer,
+      warningLagCommits: config.warningLagCommits ?? null,
+      criticalLagCommits: config.criticalLagCommits ?? null,
+      warningLagAgeSeconds: config.warningLagAgeSeconds ?? null,
+      criticalLagAgeSeconds: config.criticalLagAgeSeconds ?? null,
+    };
+
+    const criticalCommitsBreached =
+      config.criticalLagCommits !== undefined && maxLagCommits > config.criticalLagCommits;
+    const criticalAgeBreached =
+      config.criticalLagAgeSeconds !== undefined && maxLagAgeSeconds > config.criticalLagAgeSeconds;
+    if (criticalCommitsBreached || criticalAgeBreached) {
+      const useCommits = criticalCommitsBreached;
+      return {
+        status: 'critical',
+        reasonCode: 'CONSUMER_LAG_EXCEEDED',
+        measuredValue: useCommits ? maxLagCommits : maxLagAgeSeconds,
+        threshold: useCommits ? config.criticalLagCommits! : config.criticalLagAgeSeconds!,
+        unit: useCommits ? 'commits' : 'seconds',
+        message: useCommits
+          ? `Change consumer lag reached ${maxLagCommits} commits (critical threshold ${config.criticalLagCommits})`
+          : `Change consumer lag age reached ${maxLagAgeSeconds}s (critical threshold ${config.criticalLagAgeSeconds}s)`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    const warningCommitsBreached =
+      config.warningLagCommits !== undefined && maxLagCommits > config.warningLagCommits;
+    const warningAgeBreached =
+      config.warningLagAgeSeconds !== undefined && maxLagAgeSeconds > config.warningLagAgeSeconds;
+    if (warningCommitsBreached || warningAgeBreached) {
+      const useCommits = warningCommitsBreached;
+      return {
+        status: 'warning',
+        reasonCode: 'CONSUMER_LAG_EXCEEDED',
+        measuredValue: useCommits ? maxLagCommits : maxLagAgeSeconds,
+        threshold: useCommits ? config.warningLagCommits! : config.warningLagAgeSeconds!,
+        unit: useCommits ? 'commits' : 'seconds',
+        message: useCommits
+          ? `Change consumer lag reached ${maxLagCommits} commits (warning threshold ${config.warningLagCommits})`
+          : `Change consumer lag age reached ${maxLagAgeSeconds}s (warning threshold ${config.warningLagAgeSeconds}s)`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    const primaryCommits = config.criticalLagCommits !== undefined;
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: primaryCommits ? maxLagCommits : maxLagAgeSeconds,
+      threshold: primaryCommits ? config.criticalLagCommits! : config.criticalLagAgeSeconds!,
+      unit: primaryCommits ? 'commits' : 'seconds',
+      message: primaryCommits
+        ? `Change consumer lag within bounds (${maxLagCommits} commits <= ${config.criticalLagCommits})`
+        : `Change consumer lag age within bounds (${maxLagAgeSeconds}s <= ${config.criticalLagAgeSeconds}s)`,
+      details,
+      extraMetrics,
+    };
+  }
+}
