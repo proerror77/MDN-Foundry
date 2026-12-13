@@ -647,7 +647,7 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
   // Stub upstream MDN-Agents server recording proposals, apply-receipts, and evolve fleet proxy calls.
   const proposals = new Map<string, Record<string, unknown>>();
   const recordedReceipts: Array<{ proposalId: string; body: Record<string, unknown> }> = [];
-  const evolveRequests: Array<{ method: string; url: string; body: unknown }> = [];
+  const evolveRequests: Array<{ method: string; url: string; body: unknown; auth?: string }> = [];
   const upstreamServer = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -662,12 +662,37 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
     if (req.method === 'GET' && url.pathname === '/healthz') return send(200, { status: 'ok' });
     if (req.method === 'GET' && url.pathname === '/api/providers') return send(200, [{ id: 'p1' }]);
     if (req.method === 'GET' && url.pathname === '/api/fde/modes') return send(200, { modes: [...AIFDE_MODES] });
-    if (url.pathname.startsWith('/api/evolve/') || url.pathname === '/api/eval/datasets' || url.pathname === '/api/packs') {
-      evolveRequests.push({ method: req.method ?? 'GET', url: url.pathname + url.search, body: jsonBody });
-      if (url.pathname === '/api/packs') return send(200, { items: [{ id: 'aip-evolve', installed: true }] });
+    if (req.method === 'POST' && url.pathname === '/api/sessions') {
+      evolveRequests.push({ method: 'POST', url: url.pathname, body: jsonBody, auth: req.headers.authorization });
+      return send(200, { id: 'sess-evolve-1', mode: jsonBody?.mode ?? 'evolve', status: 'active' });
+    }
+    if (
+      url.pathname.startsWith('/api/evolve/') ||
+      url.pathname === '/api/eval/datasets' ||
+      url.pathname === '/api/workflow-packs/installations'
+    ) {
+      evolveRequests.push({ method: req.method ?? 'GET', url: url.pathname + url.search, body: jsonBody, auth: req.headers.authorization });
+      if (url.pathname === '/api/workflow-packs/installations') {
+        return send(200, [
+          { id: 'inst-archived', pack_id: 'aip-evolve', status: 'archived' },
+          { id: 'inst-active', pack_id: 'aip-evolve', status: 'active' },
+        ]);
+      }
       if (url.pathname === '/api/eval/datasets') return send(200, { items: [{ id: 'ds-1', name: 'Consultation Eval' }] });
       if (url.pathname === '/api/evolve/runs/preview-brief') return send(200, { brief: 'Generated upstream brief' });
       return send(200, { id: 'run-1', status: 'running', nodes: [], insights: [], artifacts: [] });
+    }
+    const reviewMatch = /^\/api\/fde\/proposals\/([^/]+)\/(approve|reject)$/.exec(url.pathname);
+    if (req.method === 'POST' && reviewMatch) {
+      const [, pid, action] = reviewMatch;
+      evolveRequests.push({ method: 'POST', url: url.pathname, body: jsonBody, auth: req.headers.authorization });
+      const p = proposals.get(pid!);
+      if (!p) return send(404, { error: 'not found' });
+      if (action === 'reject' && (!jsonBody || typeof jsonBody.reason !== 'string' || !jsonBody.reason.trim())) {
+        return send(400, { error: 'reason is required' });
+      }
+      p.status = action === 'approve' ? 'approved' : 'rejected';
+      return send(200, p);
     }
     const propMatch = /^\/api\/fde\/proposals\/([^/]+)$/.exec(url.pathname);
     if (req.method === 'GET' && propMatch) {
@@ -729,6 +754,48 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
   });
   assert.equal(previewRes.status, 200);
   assert.equal((evolveRequests[0]!.body as { target: { mcp_server_id: string } }).target.mcp_server_id, 'mcp-foundry-1');
+
+  // 1b. Regression: `mode: 'evolve'` MUST pass aifdeModeSchema validation on session creation!
+  const evolveSessRes = await fetch(`${gw.origin}/workbench/aifde/sessions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'evolve', title: 'AIP Evolve Session' }),
+  });
+  assert.equal(evolveSessRes.status, 200, 'mode: evolve must be accepted by aifdeModeSchema');
+  const evolveSessBody = (await evolveSessRes.json()) as { id: string; mode: string };
+  assert.equal(evolveSessBody.mode, 'evolve');
+
+  // 1c. Regression: GET /workbench/aifde/packs MUST forward to /api/workflow-packs/installations!
+  const packsRes = await fetch(`${gw.origin}/workbench/aifde/packs`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(packsRes.status, 200);
+  const packsBody = (await packsRes.json()) as Array<{ pack_id: string; status: string }>;
+  assert.ok(packsBody.some(p => p.pack_id === 'aip-evolve' && p.status === 'active'));
+  assert.ok(evolveRequests.some(r => r.url === '/api/workflow-packs/installations'));
+
+  // 1d. Regression: X-Reviewer-Authorization + Reject `{ reason }` pass through cleanly under four-eyes!
+  proposals.set('prop-wf-reject-test', {
+    id: 'prop-wf-reject-test',
+    status: 'awaiting_human_approval',
+    created_by: principal.owner,
+    viewer_can_approve: false,
+    artifact: { kind: 'workflow_revision', target_ontology: f.model.document.id },
+  });
+  const rejectRes = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-reject-test/reject`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'x-reviewer-authorization': 'Bearer distinct-reviewer-token',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ reason: 'Candidate regression on edge case' }),
+  });
+  assert.equal(rejectRes.status, 200);
+  const rejectUpstream = evolveRequests.find(r => r.url === '/api/fde/proposals/prop-wf-reject-test/reject');
+  assert.ok(rejectUpstream);
+  assert.equal(rejectUpstream.auth, 'Bearer distinct-reviewer-token');
+  assert.deepEqual(rejectUpstream.body, { reason: 'Candidate regression on edge case' });
 
   // 2. Save & publish workflow rev 1, then edit human draft to rev 2 (NOT published yet).
   const wf = await gw.callService<{ id: string; revision: number }>('save_workflow', workflowBody(baselineLlm));
@@ -904,6 +971,16 @@ test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/spec
   assert.doesNotMatch(evolveSrc, /\.outerHTML\s*=/, 'aip-evolve.js must contain ZERO .outerHTML assignments');
   assert.doesNotMatch(evolveSrc, /insertAdjacentHTML\s*\(/, 'aip-evolve.js must contain ZERO insertAdjacentHTML calls');
   assert.doesNotMatch(evolveSrc, /document\.write\s*\(/, 'aip-evolve.js must contain ZERO document.write calls');
+  assert.doesNotMatch(evolveSrc, /X-Foundry-Reviewer-Token/, 'aip-evolve.js must use X-Reviewer-Authorization, not X-Foundry-Reviewer-Token');
+  assert.match(evolveSrc, /X-Reviewer-Authorization/, 'aip-evolve.js must send X-Reviewer-Authorization for four-eyes review');
+  assert.match(evolveSrc, /body:\s*\{\s*reason\s*\}/, 'aip-evolve.js reject action must send { reason }');
+  assert.match(evolveSrc, /cell\.finalOutput\s*\?\?\s*cell\.final_output/, 'aip-evolve.js must render per-case finalOutput alongside Scenario diff');
+  assert.match(evolveSrc, /state\.token\s*\?\s*\{\s*Authorization:/, 'aip-evolve.js must guard Authorization header when state.token is empty');
+  assert.match(evolveSrc, /syncReviewButtons/, 'aip-evolve.js must dynamically sync approve/reject disabled state on reviewer token input');
+  assert.doesNotMatch(evolveSrc, /['"]noToolReminder['"]/, 'aip-evolve.js promptFieldChoices must not include noToolReminder (rejected by evolve-fleet)');
+  assert.match(evolveSrc, /fde_proposal_id/, 'aip-evolve.js must read run.fde_proposal_id');
+  assert.match(evolveSrc, /session_thread_id/, 'aip-evolve.js must read EvolveFleetNode session_thread_id');
+  assert.match(evolveSrc, /resolveLinkedNodeRole/, 'aip-evolve.js must resolve insight/artifact node_id to specialist role');
 
   const indexHtml = readFileSync(join(process.cwd(), 'apps/ontology-workbench/index.html'), 'utf8');
   assert.match(indexHtml, /data-page="aipEvolve"/, 'index.html must expose AIP Evolve navigation entry');
@@ -955,6 +1032,31 @@ test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/spec
   assert.equal(reviewerPerms.canReject, true);
   assert.equal(reviewerPerms.canApply, false);
 
+  // Regression: when MDN-Agents sets viewer_can_approve: false for requester's operator token,
+  // supplying a distinct reviewer token MUST enable pending review controls (server still enforces four-eyes).
+  const blockedWithoutToken = mod.computeProposalPermissions({
+    proposal: { id: 'p1', status: 'awaiting_human_approval', created_by: 'alice', viewer_can_approve: false },
+    run: { status: 'proposal_ready' },
+    currentOwner: 'alice',
+    membership: { canPublishWorkflows: true },
+    reviewerTokenProvided: false,
+    reviewerTokenConfigured: false,
+  });
+  assert.equal(blockedWithoutToken.canApprove, false);
+  assert.equal(blockedWithoutToken.canReject, false);
+
+  const unlockedWithReviewerToken = mod.computeProposalPermissions({
+    proposal: { id: 'p1', status: 'awaiting_human_approval', created_by: 'alice', viewer_can_approve: false },
+    run: { status: 'proposal_ready' },
+    currentOwner: 'alice',
+    membership: { canPublishWorkflows: true },
+    reviewerTokenProvided: true,
+    reviewerTokenConfigured: false,
+  });
+  assert.equal(unlockedWithReviewerToken.canApprove, true, 'Explicit reviewer token MUST unlock Approve even when viewer_can_approve is false');
+  assert.equal(unlockedWithReviewerToken.canReject, true, 'Explicit reviewer token MUST unlock Reject even when viewer_can_approve is false');
+  assert.equal(unlockedWithReviewerToken.approveDisabledReason, null);
+
   const approvedEditorPerms = mod.computeProposalPermissions({
     proposal: { id: 'p1', status: 'approved', created_by: 'alice', approved_by: 'bob' },
     run: { status: 'proposal_ready' },
@@ -988,7 +1090,7 @@ test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/spec
       validationKind: 'representative_cases',
       representativeCount: 10,
       allowedModels: [{ provider: 'deepseek', name: 'deepseek-flash' }],
-      allowedPromptFields: ['systemPrompt', 'goal'],
+      allowedPromptFields: ['systemPrompt', 'goal', 'noToolReminder'],
       maxIterations: 5,
       maxCases: 10,
       maxSpendUsd: 5,
@@ -999,6 +1101,7 @@ test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/spec
   assert.equal(payload.target.mcp_server_id, 'mcp-1');
   assert.equal(payload.goal.kind, 'reduce_cost');
   assert.equal(payload.limits.max_iterations, 5);
+  assert.deepEqual(payload.limits.allowed_prompt_fields, ['systemPrompt', 'goal'], 'buildEvolveRunPayload must restrict allowed_prompt_fields to [systemPrompt, goal]');
 
   // Verify live gateway serves /workbench/aip-evolve.js cleanly.
   const f = await setupEvolveInstallation(t);

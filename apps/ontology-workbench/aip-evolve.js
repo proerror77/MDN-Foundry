@@ -151,11 +151,16 @@ export function computeEvolveBriefPreview(draft) {
     .join('\n');
 }
 
+export const EVOLVE_ALLOWED_PROMPT_FIELDS = Object.freeze(['systemPrompt', 'goal']);
+
 export function buildEvolveRunPayload(draft, defaults = {}) {
   const allowedModels = (Array.isArray(draft.allowedModels) ? draft.allowedModels : []).map((m) => ({
     provider: m.provider,
     name: m.name ?? m.model,
   }));
+  const filteredPromptFields = (Array.isArray(draft.allowedPromptFields) ? draft.allowedPromptFields : []).filter((f) =>
+    EVOLVE_ALLOWED_PROMPT_FIELDS.includes(f),
+  );
   const goal = {
     kind: draft.goalKind || 'improve_eval_score',
     text: String(draft.goalText || '').trim() || (GOAL_BY_ID.get(draft.goalKind)?.description ?? ''),
@@ -185,9 +190,7 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
     limits: {
       allowed_models: allowedModels,
       allowed_prompt_fields:
-        Array.isArray(draft.allowedPromptFields) && draft.allowedPromptFields.length > 0
-          ? draft.allowedPromptFields
-          : ['systemPrompt', 'goal'],
+        filteredPromptFields.length > 0 ? filteredPromptFields : [...EVOLVE_ALLOWED_PROMPT_FIELDS],
       max_iterations: Math.max(1, Math.min(20, Number(draft.maxIterations) || 5)),
       max_cases: Math.max(1, Math.min(50, Number(draft.maxCases) || 10)),
       max_spend_usd: Math.max(0.1, Math.min(100, Number(draft.maxSpendUsd) || 5)),
@@ -217,8 +220,9 @@ export function computeProposalPermissions({
   const isSelf = Boolean(createdBy && viewer && createdBy.toLowerCase() === viewer.toLowerCase());
   const hasDistinctReviewerCredential = Boolean(reviewerTokenProvided || reviewerTokenConfigured);
   const canActAsIndependentReviewer =
+    hasDistinctReviewerCredential ||
     serverCanApprove === true ||
-    (serverCanApprove !== false && (!isSelf || hasDistinctReviewerCredential));
+    (serverCanApprove !== false && !isSelf);
 
   const pendingReview = status === 'awaiting_human_approval' || status === 'requires_action' || status === 'draft';
   const canApprove = Boolean(proposal && pendingReview && canActAsIndependentReviewer);
@@ -236,10 +240,10 @@ export function computeProposalPermissions({
   let approveDisabledReason = null;
   if (!proposal) approveDisabledReason = '尚未生成提案';
   else if (!pendingReview) approveDisabledReason = `当前提案状态为 ${status}`;
-  else if (isSelf && !hasDistinctReviewerCredential) {
+  else if (!hasDistinctReviewerCredential && isSelf) {
     approveDisabledReason = '四眼原则：发起人不可自行批准，请切换独立审阅人身份或提供审阅人令牌';
-  } else if (serverCanApprove === false) {
-    approveDisabledReason = proposal?.viewer_approval_block_reason ?? '当前身份无审阅批准权限';
+  } else if (!hasDistinctReviewerCredential && serverCanApprove === false) {
+    approveDisabledReason = proposal?.viewer_approval_block_reason ?? '当前身份无审阅批准权限，请提供独立审阅人令牌';
   }
 
   let applyDisabledReason = null;
@@ -332,7 +336,7 @@ export async function renderAipEvolvePage(container, ctx) {
     const response = await fetch('/workbench/aifde' + path, {
       method,
       headers: {
-        Authorization: 'Bearer ' + state.token,
+        ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
         Accept: 'application/json',
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...headers,
@@ -385,9 +389,11 @@ export async function renderAipEvolvePage(container, ctx) {
       ui.runs = normalizeArrayResponse(runsRes, ['items', 'runs']);
       ui.evalDatasets = normalizeArrayResponse(dsRes, ['items', 'datasets']);
       if (packsRes !== null) {
-        const packs = normalizeArrayResponse(packsRes, ['items', 'packs']);
+        const packs = normalizeArrayResponse(packsRes, ['items', 'installations', 'packs']);
         ui.evolvePackInstalled = packs.some((p) => {
-          const id = String(p?.id ?? p?.pack_id ?? p?.name ?? '').toLowerCase();
+          const status = String(p?.status ?? '').trim().toLowerCase();
+          if (status === 'archived') return false;
+          const id = String(p?.pack_id ?? p?.id ?? p?.name ?? '').toLowerCase();
           return id === 'aip-evolve' || id.includes('aip-evolve');
         });
       }
@@ -429,8 +435,24 @@ export async function renderAipEvolvePage(container, ctx) {
     ui.activeRunDetail = detail;
     ui.activeGraph = graph;
 
+    // Load full proposal if backend returned fde_proposal_id without inlining the proposal body.
+    const runObj = detail?.run ?? (detail?.id ? detail : null);
+    let proposal = detail?.proposal ?? null;
+    const linkedProposalId =
+      proposal?.id ??
+      runObj?.fde_proposal_id ??
+      runObj?.proposal_id ??
+      graph?.proposal_id ??
+      graph?.fde_proposal_id ??
+      null;
+    if (!proposal && linkedProposalId) {
+      proposal = await aifdeFetch(`/proposals/${encodeURIComponent(linkedProposalId)}`).catch(() => null);
+      if (proposal && ui.activeRunDetail && typeof ui.activeRunDetail === 'object') {
+        ui.activeRunDetail = { ...ui.activeRunDetail, proposal };
+      }
+    }
+
     // Load full trial receipt directly from Foundry using viewer's own Foundry credentials (Section 7.7).
-    const proposal = detail?.proposal ?? null;
     const receiptId =
       proposal?.verification_receipt?.trial_receipt_id ??
       proposal?.verification_receipt?.receiptId ??
@@ -443,8 +465,8 @@ export async function renderAipEvolvePage(container, ctx) {
       ui.activeReceipt = await safeService('get_trial_workflow_receipt', { receiptId: String(receiptId) }, null);
     }
 
-    const wfId = proposal?.artifact?.workflowId ?? proposal?.artifact?.workflow_id ?? detail?.run?.target?.workflow_id;
-    const baseRevRaw = proposal?.artifact?.baseRevision ?? proposal?.artifact?.base_revision ?? detail?.run?.target?.base_revision;
+    const wfId = proposal?.artifact?.workflowId ?? proposal?.artifact?.workflow_id ?? runObj?.target?.workflow_id;
+    const baseRevRaw = proposal?.artifact?.baseRevision ?? proposal?.artifact?.base_revision ?? runObj?.target?.base_revision;
     const candRevRaw = proposal?.artifact?.candidateRevision ?? proposal?.artifact?.candidate_revision;
     if (wfId && baseRevRaw) {
       const baseNum = Number(baseRevRaw);
@@ -536,7 +558,7 @@ export async function renderAipEvolvePage(container, ctx) {
         'div',
         { class: 'evolve-row-actions' },
         button('运行图谱', () => loadRunContext(run.id, 'run')),
-        run.proposal_id || run.status === 'proposal_ready' || run.status === 'applied' || run.status === 'stale_base'
+        run.fde_proposal_id || run.proposal_id || run.status === 'proposal_ready' || run.status === 'applied' || run.status === 'stale_base'
           ? button('查看提案', () => loadRunContext(run.id, 'proposal'), 'primary')
           : null,
       );
@@ -833,11 +855,10 @@ export async function renderAipEvolvePage(container, ctx) {
           )
         : empty('未查询到已核准模型，请先为当前账户配置 model_clearances。');
 
-    // Allowed prompt fields checkboxes
+    // Allowed prompt fields checkboxes (strictly aligned with EVOLVE_FLEET_ALLOWED_PROMPT_FIELDS)
     const promptFieldChoices = [
       ['systemPrompt', 'System Prompt（系统提示词）'],
       ['goal', 'Goal（步骤任务提示词）'],
-      ['noToolReminder', 'No-Tool Reminder（无工具提醒）'],
     ];
     const promptCheckboxes = element(
       'div',
@@ -966,13 +987,15 @@ export async function renderAipEvolvePage(container, ctx) {
 
   const renderRunGraphView = () => {
     const detail = ui.activeRunDetail;
-    const run = detail?.run ?? {};
+    const run = detail?.run ?? (detail?.id ? detail : {});
     const graph = ui.activeGraph ?? {};
     const status = formatEvolveStatus(run.status ?? graph.status);
     const nodesRaw = Array.isArray(graph.nodes) ? graph.nodes : Array.isArray(detail?.nodes) ? detail.nodes : [];
     const insights = Array.isArray(graph.insights) ? graph.insights : Array.isArray(detail?.insights) ? detail.insights : [];
     const artifacts = Array.isArray(graph.artifacts) ? graph.artifacts : Array.isArray(detail?.artifacts) ? detail.artifacts : [];
-    const hasProposal = Boolean(detail?.proposal || run.proposal_id || graph.proposal_id);
+    const hasProposal = Boolean(
+      detail?.proposal || run.fde_proposal_id || run.proposal_id || graph.proposal_id || graph.fde_proposal_id,
+    );
 
     const header = heading(
       run.title || `AIP Evolve 运行 ${String(ui.activeRunId ?? '').slice(0, 8)}`,
@@ -1032,12 +1055,26 @@ export async function renderAipEvolvePage(container, ctx) {
 
     // Agent Graph: Orchestrator -> 6 Specialists
     const nodeByRole = new Map(nodesRaw.map((n) => [String(n.role ?? n.specialist_role ?? n.kind ?? '').toLowerCase(), n]));
+    const nodeById = new Map(nodesRaw.filter((n) => n?.id).map((n) => [String(n.id), n]));
+    const resolveLinkedNodeRole = (item, fallback) => {
+      if (item?.specialist_role) return String(item.specialist_role);
+      if (item?.role) return String(item.role);
+      const linked = item?.node_id ? nodeById.get(String(item.node_id)) : null;
+      if (linked) return String(linked.role ?? linked.specialist_role ?? linked.kind ?? fallback);
+      return fallback;
+    };
     const rootRole = EVOLVE_SPECIALIST_ROLES[0];
     const rootNode = nodeByRole.get(rootRole.id) ?? {};
     const specialistRoles = EVOLVE_SPECIALIST_ROLES.slice(1);
 
     const renderNodeCard = (roleDef, nodeData) => {
       const nStatus = formatEvolveStatus(nodeData?.status || 'created');
+      const threadRef =
+        nodeData?.session_thread_id ||
+        nodeData?.specialist_session_id ||
+        nodeData?.thread_id ||
+        nodeData?.child_session_id ||
+        null;
       return element(
         'div',
         { class: `evolve-agent-node ${roleDef.isRoot ? 'evolve-agent-root' : ''}`, 'data-role': roleDef.id },
@@ -1048,8 +1085,8 @@ export async function renderAipEvolvePage(container, ctx) {
           statusPill(element, nodeData?.status ? nStatus.label : '待调度', nodeData?.status ? nStatus.tone : 'neutral'),
         ),
         element('p', { class: 'subtle' }, nodeData?.goal || nodeData?.summary || '等待编排器分派任务'),
-        nodeData?.thread_id || nodeData?.child_session_id
-          ? element('small', { class: 'mono' }, `thread: ${String(nodeData.thread_id || nodeData.child_session_id).slice(0, 12)}`)
+        threadRef
+          ? element('small', { class: 'mono' }, `thread: ${String(threadRef).slice(0, 12)}`)
           : null,
       );
     };
@@ -1075,15 +1112,17 @@ export async function renderAipEvolvePage(container, ctx) {
         ? element(
             'ul',
             { class: 'evolve-item-list' },
-            insights.map((ins) =>
-              element(
+            insights.map((ins) => {
+              const roleBadge = resolveLinkedNodeRole(ins, ins.category || 'analysis');
+              return element(
                 'li',
                 {},
-                statusPill(element, ins.specialist_role || ins.role || 'analysis', 'info'),
+                statusPill(element, roleBadge, 'info'),
+                ins.category && ins.category !== roleBadge ? statusPill(element, ins.category, 'neutral') : null,
                 element('strong', {}, ins.title || ins.category || '洞察'),
                 element('span', {}, `：${ins.summary || ins.content || ins.detail || ''}`),
-              ),
-            ),
+              );
+            }),
           )
         : empty('尚无专家分析洞察。'),
     );
@@ -1094,15 +1133,17 @@ export async function renderAipEvolvePage(container, ctx) {
         ? element(
             'ul',
             { class: 'evolve-item-list' },
-            artifacts.map((art) =>
-              element(
+            artifacts.map((art) => {
+              const roleBadge = resolveLinkedNodeRole(art, '');
+              return element(
                 'li',
                 {},
-                statusPill(element, art.kind || art.artifact_kind || 'artifact', 'neutral'),
+                statusPill(element, art.artifact_kind || art.kind || 'artifact', 'neutral'),
+                roleBadge ? statusPill(element, roleBadge, 'info') : null,
                 element('strong', {}, art.title || art.name || art.id || '产物'),
                 art.digest ? element('code', { class: 'mono' }, ` ${String(art.digest).slice(0, 14)}…`) : null,
-              ),
-            ),
+              );
+            }),
           )
         : empty('尚无已记录产物。'),
     );
@@ -1119,7 +1160,7 @@ export async function renderAipEvolvePage(container, ctx) {
 
   const renderProposalView = () => {
     const detail = ui.activeRunDetail;
-    const run = detail?.run ?? {};
+    const run = detail?.run ?? (detail?.id ? detail : {});
     const proposal = detail?.proposal ?? null;
     const artifact = proposal?.artifact ?? {};
     const evolveResult = proposal?.evolve_result ?? {};
@@ -1298,10 +1339,21 @@ export async function renderAipEvolvePage(container, ctx) {
       else pair.candidate = cell;
     }
 
+    const formatCaseOutput = (value) => {
+      if (value === undefined || value === null) return null;
+      if (typeof value === 'string') return value;
+      try {
+        return JSON.stringify(value, null, 2);
+      } catch {
+        return String(value);
+      }
+    };
+
     const renderCaseCell = (label, cell) => {
       if (!cell) return element('div', { class: 'evolve-case-col' }, element('strong', {}, label), element('p', { class: 'subtle' }, '无记录'));
       const valPassed = Boolean(cell.validation?.passed ?? cell.validation_passed);
       const diffSummary = cell.stepDiff?.summary ?? cell.scenarioDiff?.summary ?? null;
+      const finalOutputText = formatCaseOutput(cell.finalOutput ?? cell.final_output);
       return element(
         'div',
         { class: 'evolve-case-col' },
@@ -1318,6 +1370,14 @@ export async function renderAipEvolvePage(container, ctx) {
           { class: 'subtle' },
           `延迟 ${cell.latencyMs ?? cell.latency_ms ?? '—'}ms · 成本 $${cell.costUsd ?? cell.cost_usd ?? 0} · 工具调用 ${(cell.toolTrace ?? []).length} 次`,
         ),
+        finalOutputText !== null
+          ? element(
+              'div',
+              { class: 'evolve-case-output-wrap' },
+              element('div', { class: 'subtle' }, '最终输出（Final Output）'),
+              element('pre', { class: 'mono evolve-case-output' }, finalOutputText),
+            )
+          : null,
         diffSummary
           ? element(
               'div',
@@ -1399,13 +1459,10 @@ export async function renderAipEvolvePage(container, ctx) {
       type: 'password',
       value: ui.reviewerToken,
       placeholder: '独立审阅人令牌（仅需以不同审阅人身份批准时填写）',
-      oninput: (ev) => {
-        ui.reviewerToken = ev.target.value;
-      },
     });
     const commentInput = element('input', {
       value: ui.reviewComment,
-      placeholder: '审阅意见 / 发布备注（可选）',
+      placeholder: '审阅意见 / 驳回原因（驳回时必填）',
       oninput: (ev) => {
         ui.reviewComment = ev.target.value;
       },
@@ -1414,30 +1471,52 @@ export async function renderAipEvolvePage(container, ctx) {
     const approveBtn = button(
       'Approve（四眼批准）',
       async () => {
+        const comment = ui.reviewComment.trim();
         await aifdeFetch(`/proposals/${encodeURIComponent(proposal.id)}/approve`, {
           method: 'POST',
-          body: ui.reviewComment ? { comment: ui.reviewComment } : {},
-          headers: ui.reviewerToken.trim() ? { 'X-Foundry-Reviewer-Token': ui.reviewerToken.trim() } : {},
+          body: comment ? { comment } : {},
+          headers: ui.reviewerToken.trim() ? { 'X-Reviewer-Authorization': ui.reviewerToken.trim() } : {},
         });
         notice('提案已通过独立审阅人批准');
         await loadRunContext(ui.activeRunId, 'proposal');
       },
       'primary',
     );
-    approveBtn.disabled = !perms.canApprove;
-    if (perms.approveDisabledReason) approveBtn.title = perms.approveDisabledReason;
 
     const rejectBtn = button('Reject（驳回）', async () => {
+      const reason = ui.reviewComment.trim();
+      if (!reason) {
+        notice('驳回提案时请填写驳回原因。', true);
+        return;
+      }
       await aifdeFetch(`/proposals/${encodeURIComponent(proposal.id)}/reject`, {
         method: 'POST',
-        body: ui.reviewComment ? { comment: ui.reviewComment } : {},
-        headers: ui.reviewerToken.trim() ? { 'X-Foundry-Reviewer-Token': ui.reviewerToken.trim() } : {},
+        body: { reason },
+        headers: ui.reviewerToken.trim() ? { 'X-Reviewer-Authorization': ui.reviewerToken.trim() } : {},
       });
       notice('提案已驳回');
       await loadRunContext(ui.activeRunId, 'proposal');
     });
-    rejectBtn.disabled = !perms.canReject;
-    if (perms.approveDisabledReason) rejectBtn.title = perms.approveDisabledReason;
+
+    const syncReviewButtons = () => {
+      const nextPerms = computeProposalPermissions({
+        proposal,
+        run,
+        currentOwner: state.identity?.owner ?? state.membership?.owner ?? '',
+        membership: state.membership,
+        reviewerTokenProvided: Boolean(ui.reviewerToken.trim()),
+        reviewerTokenConfigured: Boolean(ui.aifdeStatus?.reviewerTokenConfigured),
+      });
+      approveBtn.disabled = !nextPerms.canApprove;
+      rejectBtn.disabled = !nextPerms.canReject;
+      approveBtn.title = nextPerms.approveDisabledReason ?? '';
+      rejectBtn.title = nextPerms.approveDisabledReason ?? '';
+    };
+    reviewerTokenInput.addEventListener('input', (ev) => {
+      ui.reviewerToken = ev.target.value;
+      syncReviewButtons();
+    });
+    syncReviewButtons();
 
     const applyBtn = button(
       'Apply: publish（发布候选版本）',

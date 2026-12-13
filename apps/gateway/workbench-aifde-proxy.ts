@@ -725,6 +725,7 @@ const aifdeModeSchema = z.enum([
   'workshop_builder',
   'governance_triage',
   'exploration',
+  'evolve',
 ]);
 
 const createSessionBodySchema = z
@@ -4034,7 +4035,7 @@ export function mountWorkbenchAiFdeProxy(
     const config = getConfig();
     await forwardUpstream(req, res, config, {
       method: 'GET',
-      apiPath: '/api/packs',
+      apiPath: '/api/workflow-packs/installations',
       authHeader: resolveOperatorAuthHeader(req, config),
       actor: principal(req),
     });
