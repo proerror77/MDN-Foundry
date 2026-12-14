@@ -6,7 +6,20 @@ import type { Database } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 
 export type FunctionInvocationMetrics = {
-  modelUsage?: {alias:string;provider:string;model:string;calls:number;reportedCalls:number;inputTokens:number;outputTokens:number}[];
+  /** Logical Function API name for this invocation (reclaim-stable scope for nested model egress). */
+  functionName?: string;
+  /** Reclaim-stable logical Function invocation slot (e.g. `step:0:fn:1:FnA`; never embeds `attempt`). */
+  invocationKey?: string;
+  modelUsage?: {
+    alias: string;
+    provider: string;
+    model: string;
+    calls: number;
+    reportedCalls: number;
+    inputTokens: number;
+    outputTokens: number;
+    ledgerEntryIds?: string[];
+  }[];
   fuelUsed?: number;
   hostMs?: number;
   callbacks: Record<string, { count: number; durationMs: number }>;
@@ -59,10 +72,21 @@ export async function flushFunctionInvocations(db: Database) {
 export class FunctionInvocations {
   constructor(private readonly db: Database) {}
 
-  async measure<T>(model: PublishedOntology, name: string, version: string | undefined, principal: Principal,
-    signal: AbortSignal, run: (metrics: FunctionInvocationMetrics) => Promise<T>) {
+  async measure<T>(
+    model: PublishedOntology,
+    name: string,
+    version: string | undefined,
+    principal: Principal,
+    signal: AbortSignal,
+    run: (metrics: FunctionInvocationMetrics) => Promise<T>,
+    options?: { invocationKey?: string },
+  ) {
     const start = performance.now(), startedAt = new Date();
-    const metrics: FunctionInvocationMetrics = { callbacks: {} };
+    const metrics: FunctionInvocationMetrics = {
+      functionName: name,
+      ...(options?.invocationKey ? { invocationKey: options.invocationKey } : {}),
+      callbacks: {},
+    };
     let errorCode: string | null = null;
     try { return await run(metrics); }
     catch (error) { errorCode = codeOf(error, signal); throw error; }

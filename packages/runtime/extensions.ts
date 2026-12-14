@@ -1,6 +1,8 @@
 import type { Database } from './database.js';
 import type { ComponentModels } from './component-models.js';
 import type { ComputeRegistry } from './compute-registry.js';
+import type { ModelEgressGateway } from './model-egress.js';
+import type { ProviderResilience } from './provider-budgets.js';
 import type { ScenarioDecisionSupport } from './scenarios.js';
 import type { ConfiguredComponentSources } from './component-source-egress.js';
 import { isAbsolute } from 'node:path';
@@ -17,6 +19,8 @@ export interface RuntimeExtensions {
   componentSources?: ConfiguredComponentSources;
   componentModels?: (db: Database) => ComponentModels;
   computeRegistry?: ComputeRegistry;
+  resilience?: ProviderResilience;
+  modelEgress?: ModelEgressGateway;
 }
 /** Operator-configured, trusted deployment code. Never accepts a request-supplied module path. */
 export async function loadExtensions(path?: string): Promise<RuntimeExtensions> {
