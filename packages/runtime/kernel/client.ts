@@ -405,7 +405,7 @@ export async function evaluateWithKernel(kernel: KernelClient, model: PublishedO
   if (!shown) return { items: [] as ObjectData[], total: 0, elapsedMs: 0 };
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
-  const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set) : undefined;
+  const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set, undefined, graph.effectiveReadScopes) : undefined;
   const hydrateClassified = pushdown?.readStored ? new Set([pushdown.targetType]) : true;
   const plan = await compileSet(model, access, graph, input.set, undefined, {
     protocol,
@@ -701,7 +701,7 @@ export async function aggregateWithKernel(kernel: KernelClient, model: Published
   }
   const version = await versionOf(kernel, model, access, graph);
   if (!version) return undefined;
-  const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set, input) : undefined;
+  const pushdown = protocol >= 3 ? storedPushdown(model, access, input.set, input, graph.effectiveReadScopes) : undefined;
   const aggregateStored = Boolean(pushdown?.aggregateStored);
   const plan = await compileSet(model, access, graph, input.set, undefined, {
     protocol,

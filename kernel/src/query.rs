@@ -2051,13 +2051,27 @@ fn hydrate_from_single_owner(
   Ok(Some(out))
 }
 
+/// Stored pushdowns in PostgreSQL decline when the seed or any hop target has no readable scope
+/// (`Objects.storedSelection` / `Objects.storedSetSelection`), falling back to bounded complete evaluation.
+fn has_empty_scope(owner: &Ctx, node: &SetNode) -> bool {
+  match node {
+    SetNode::Empty => false,
+    SetNode::Scan { r#type, .. } => owner.scopes_for(r#type).is_empty(),
+    SetNode::Refs { refs, .. } => refs.iter().any(|r| owner.scopes_for(&r.r#type).is_empty()),
+    SetNode::Union { sets } | SetNode::Intersect { sets } => sets.iter().any(|s| has_empty_scope(owner, s)),
+    SetNode::Except { left, right } => has_empty_scope(owner, left) || has_empty_scope(owner, right),
+    SetNode::Traverse { set, steps } | SetNode::BoundedTraverse { set, steps, .. } => {
+      has_empty_scope(owner, set)
+        || steps
+          .iter()
+          .flatten()
+          .any(|m| owner.scopes_for(&m.source).is_empty() || owner.scopes_for(&m.target).is_empty())
+    }
+  }
+}
+
 pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<Arc<Overlay>>) -> Result<Value, Failure> {
   let started = Instant::now();
-  let maximum = match request.set_bounds {
-    Some(SetBounds::Complete | SetBounds::StoredPage) => Some(COMPLETE_SET_LIMIT),
-    _ => None,
-  };
-  let bound_groups = request.set_bounds.is_some();
   let want_hydrate = request.hydrate;
   let scopes = if request.scopes.is_empty() {
     vec![request.owner.clone()]
@@ -2075,12 +2089,23 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
     reads: Default::default(),
     scenario: overlay.map(|o| (o, request.scenario.map(|s| s.single).unwrap_or_default())),
   };
+  let set_bounds = match request.set_bounds {
+    Some(SetBounds::StoredPage | SetBounds::StoredAggregate) if has_empty_scope(&owner, &request.set) => {
+      Some(SetBounds::Complete)
+    }
+    other => other,
+  };
+  let maximum = match set_bounds {
+    Some(SetBounds::Complete | SetBounds::StoredPage) => Some(COMPLETE_SET_LIMIT),
+    _ => None,
+  };
+  let bound_groups = set_bounds.is_some();
 
   // Single-pass fast path when the root set is `SetNode::Scan`: materialize ONLY needed columns ONCE,
   // reusing them across `read_stats`, `Output::Page`, `Output::Query` (sorting + hydration), and `Output::Aggregate`!
   if let SetNode::Scan { r#type: scan_type, filter, candidates } = &request.set {
     let projected_cols = scan_needed_columns(snapshot, &owner, scan_type, &request.members, &request.output, want_hydrate);
-    if matches!(request.set_bounds, Some(SetBounds::Complete)) && *candidates {
+    if matches!(set_bounds, Some(SetBounds::Complete)) && *candidates {
       check_scan_candidates(snapshot, &owner, scan_type).await?;
     }
     let matched_batches = objects_batches(snapshot, &owner, scan_type, filter.as_ref(), projected_cols.as_deref(), maximum).await?;
@@ -2106,7 +2131,7 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
   }
 
   // General path for composite sets (`Traverse`, `Union`, `Intersect`, `Except`, `Refs`, `Empty`).
-  let frame = set_frame(snapshot, &owner, &request.set, request.set_bounds).await?;
+  let frame = set_frame(snapshot, &owner, &request.set, set_bounds).await?;
   let set_batches = collect_bounded(frame, maximum, COMPLETE_SET_OVERFLOW).await?;
   enrich(snapshot, &owner).await?;
   let reads = read_stats(snapshot, &owner, &request.members).await?;

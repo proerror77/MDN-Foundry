@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Database } from '../../packages/runtime/database.js';
 import { loadInstallation } from '../../packages/runtime/installation.js';
-import { evaluateWithKernel, KernelClient, queryWithKernel } from '../../packages/runtime/kernel/client.js';
+import { aggregateWithKernel, evaluateWithKernel, KernelClient, queryWithKernel } from '../../packages/runtime/kernel/client.js';
+import { storedPushdown } from '../../packages/runtime/kernel/plan.js';
 import { kernelCursor } from '../../packages/runtime/kernel/routing.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
 import { ObjectSets, type SetExpression } from '../../packages/runtime/object-sets.js';
@@ -170,6 +171,14 @@ test('Object Set page limits count visible members and each selected frontier', 
         derived: {op: 'add', left: {op: 'property', property: 'ordinal'}, right: {op: 'literal', value: 0}}},
     };
     document.objectTypes.push(candidateType);
+    const orgType = structuredClone(document.objectTypes.find(type => type.apiName === 'TestRecord')!);
+    orgType.apiName = 'OrgRecord';
+    orgType.displayName = 'Organization record';
+    orgType.scope = 'organization';
+    document.objectTypes.push(orgType);
+    document.linkTypes.push({apiName: 'TestRecordOrgChildren', description: 'Synthetic organization-scoped child link',
+      from: {type: 'TestRecord', name: 'orgChildren', cardinality: 'many'},
+      to: {type: 'OrgRecord', name: 'testParents', cardinality: 'many'}});
     const metadata = new Metadata(db, document.id);
     await setGrants(db, 'publisher', [{resource: document.id, permission: 'manage_definition'}]);
     const model = await metadata.publish(document, installation.assemble(db), await Access.load(db, {owner: 'publisher', scopes: []}));
@@ -202,6 +211,12 @@ test('Object Set page limits count visible members and each selected frontier', 
       SELECT $1,$2,'CandidateRecord',i::text,jsonb_build_object('id',i::text,'name','candidate',
         'state',CASE WHEN i=1 THEN 'open' ELSE 'closed' END,'ordinal',i)
       FROM generate_series(1,10001) i`, [model.projection, principal.owner]);
+    await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+      VALUES($1,'org:other','OrgRecord','org-1',jsonb_build_object('id','org-1','name','org-child','state','open'))`,
+      [model.projection]);
+    await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,to_scope)
+      VALUES($1,$2,'TestRecordOrgChildren','TestRecord','visible-00001','OrgRecord','org-1',false,false,'org:other')`,
+      [model.projection, principal.owner]);
     await db.query(`ANALYZE ${db.schema}.objects, ${db.schema}.links`);
     kernel = await KernelClient.start(binary!);
     await kernel.load(db, model, url);
@@ -291,6 +306,72 @@ test('Object Set page limits count visible members and each selected frontier', 
       await assert.rejects(aggregate(reference, ['id']), error);
       await assert.rejects(aggregate(routed, ['id']), error);
       assert.equal((await kernel!.health()).fallbacks, after.fallbacks! + 1);
+    });
+
+    await t.test('empty organization hop scope preserves seed and intermediate limits for evaluate and aggregate', async () => {
+      const complete = limitError(/complete evaluation limit/, 10_000);
+      const overLimitSingleHop: SetExpression = {op: 'traverse', set: fullScan, path: [{link: 'orgChildren'}]};
+      const overLimitMultiHop: SetExpression = {
+        op: 'traverse',
+        set: {op: 'query', query: {type: 'TestRecord', where: {id: 'root'}}},
+        path: [{link: 'children'}, {link: 'orgChildren'}],
+      };
+      const underLimitSingleHop = (size: number): SetExpression => ({
+        op: 'traverse',
+        set: scan(size),
+        path: [{link: 'orgChildren'}],
+      });
+      const evalOrg = async (sets: ObjectSets, set: SetExpression) =>
+        sets.evaluate(await Access.load(db, principal), model, {set, view: 'OrgRecord', limit: 2});
+      const aggOrg = async (sets: ObjectSets, set: SetExpression, groupBy: string[] = []) =>
+        sets.aggregate(await Access.load(db, principal), model, {
+          set,
+          groupBy,
+          metrics: {members: {op: 'count'}},
+        });
+
+      const readerForPlan = await Access.load(db, principal);
+      assert.equal(storedPushdown(model, readerForPlan, overLimitSingleHop, undefined, readerForPlan.readableScopes), undefined);
+      assert.equal(storedPushdown(model, readerForPlan, overLimitMultiHop,
+        {groupBy: [], metrics: {members: {op: 'count'}}}, readerForPlan.readableScopes), undefined);
+
+      // Over-limit single-hop (10,001 visible seeds) & multi-hop (1 -> 10,001 -> empty org hop)
+      // must fail closed with 409 LIMIT_EXCEEDED for both evaluate_set and aggregate_set.
+      for (const set of [overLimitSingleHop, overLimitMultiHop]) {
+        for (const sets of [reference, unavailable, routed]) {
+          await assert.rejects(evalOrg(sets, set), complete);
+          await assert.rejects(aggOrg(sets, set, []), complete);
+          await assert.rejects(aggOrg(sets, set, ['name']), complete);
+        }
+        await kernelDeclines(set);
+        const aggReader = await Access.load(db, principal);
+        const before = (await kernel!.health()).fallbacks!;
+        assert.equal(
+          await aggregateWithKernel(kernel!, model, aggReader, new Objects(db, model, aggReader),
+            {set, groupBy: [], metrics: {members: {op: 'count'}}}),
+          undefined,
+        );
+        assert.equal((await kernel!.health()).fallbacks, before + 1, 'Rust declined aggregate before returning 0');
+      }
+
+      // Under-limit control (<= 10,000 visible seeds with empty caller org membership) returns 200 empty 0 cleanly.
+      for (const size of [5, 10_000]) {
+        const set = underLimitSingleHop(size);
+        const expectedPage = await evalOrg(reference, set);
+        assert.deepEqual(expectedPage, {items: [], total: 0, cursor: undefined});
+        const expectedAgg = await aggOrg(reference, set, []);
+        assert.deepEqual(expectedAgg, {count: 0, items: [{group: {}, metrics: {members: 0}}]});
+        const expectedGroupedAgg = await aggOrg(reference, set, ['name']);
+        assert.deepEqual(expectedGroupedAgg, {count: 0, items: []});
+
+        const before = await kernel!.health();
+        assert.deepEqual(await evalOrg(routed, set), expectedPage);
+        assert.deepEqual(await aggOrg(routed, set, []), expectedAgg);
+        assert.deepEqual(await aggOrg(routed, set, ['name']), expectedGroupedAgg);
+        const after = await kernel!.health();
+        assert.equal(after.queries, before.queries! + 3);
+        assert.equal(after.fallbacks, before.fallbacks);
+      }
     });
 
     await t.test('tenant and row filters precede any visible member or frontier limit', async () => {
