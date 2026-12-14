@@ -764,7 +764,7 @@ export function ontologyServices(
     'Replay immutable persisted ModelEgress facts or (with dedicated budget:reconcile:override scope) settle an unknown-outcome reservation for a verified local handle matching caller owner and tenant.',
     z.strictObject({
       reservationId: z.string().min(1).max(200),
-      outcome: z.enum(['succeeded', 'failed_unbilled', 'unsent', 'outcome_unknown']).optional(),
+      outcome: z.enum(['succeeded', 'failed', 'canceled', 'failed_unbilled', 'unsent', 'outcome_unknown']).optional(),
       actual: z.strictObject({
         input_tokens: z.number().int().nonnegative(),
         output_tokens: z.number().int().nonnegative(),

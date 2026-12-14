@@ -169,6 +169,11 @@ export const budgetLedgerEntryReadbackSchema = z.object({
 }).passthrough();
 export type BudgetLedgerEntryReadback = z.output<typeof budgetLedgerEntryReadbackSchema>;
 
+export type BudgetLedgerEntryLookupResult =
+  | { status: 'found'; entry: BudgetLedgerEntryReadback }
+  | { status: 'not_found' }
+  | { status: 'lookup_failed'; errorCode: string; statusCode?: number; message: string };
+
 export const budgetReservationReadbackSchema = z.object({
   reservation_id: z.string().min(1).max(200),
   idempotency_key: z.string().min(1).max(256).optional(),
@@ -1175,21 +1180,30 @@ export class AgentsBudgetLedgerClient {
   }
 
   /**
-   * Best-effort readback of an authoritative settled entry from `GET /v1/budgets/ledger`
-   * (supported by live MDN-Agents). Queries `?reservation_id=...&limit=200` first, and if
-   * talking to an older server/mock that ignores `reservation_id` and returns a full page,
-   * paginates cleanly via `next_cursor`/`cursor` or `offset` (capped at 25 pages = 5,000
-   * entries, stopping immediately on short pages or repeated entry IDs). Never throws;
-   * returns `null` when unsupported (404), unavailable, or not found.
+   * Authoritative readback of a settled entry from `GET /v1/budgets/ledger` (supported by live
+   * MDN-Agents). Queries `?reservation_id=...&limit=200` first, and if talking to an older
+   * server/mock that ignores `reservation_id` and returns a full page, paginates cleanly via
+   * `next_cursor`/`cursor` or `offset` (capped at 25 pages = 5,000 entries).
+   *
+   * Returns a strict 3-state discriminated result so callers NEVER mistake transient lookup errors
+   * (`503`, `429`, timeouts, transport/parse errors, `401`/`403`, or truncated pagination) for a
+   * confirmed `not_found`:
+   *   - `{ status: 'found', entry }`
+   *   - `{ status: 'not_found' }` (explicit `200` exhausted with 0 matches, or explicit `404`/`405`/`501` unsupported)
+   *   - `{ status: 'lookup_failed', errorCode, statusCode?, message }`
    */
   async findLedgerEntryByReservation(
     reservationId: string,
     meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
     signal?: AbortSignal,
-  ): Promise<BudgetLedgerEntryReadback | null> {
+  ): Promise<BudgetLedgerEntryLookupResult> {
     const cleanId = reservationId.trim();
     if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
-      return null;
+      return {
+        status: 'lookup_failed',
+        errorCode: 'ledger_invalid_reservation_id',
+        message: 'Invalid reservation ID for authoritative ledger lookup',
+      };
     }
     const pageSize = 200;
     const maxPages = 25;
@@ -1204,7 +1218,13 @@ export class AgentsBudgetLedgerClient {
 
     try {
       for (let page = 0; page < maxPages; page += 1) {
-        if (signal?.aborted) return null;
+        if (signal?.aborted) {
+          return {
+            status: 'lookup_failed',
+            errorCode: 'ledger_lookup_aborted',
+            message: 'Authoritative ledger lookup aborted or timed out',
+          };
+        }
         const query = new URLSearchParams({
           reservation_id: cleanId,
           limit: String(pageSize),
@@ -1216,17 +1236,53 @@ export class AgentsBudgetLedgerClient {
         }
         const url = this.resolveTargetUrl(`/v1/budgets/ledger?${query.toString()}`, meta);
         const response = await this.sendHttpJson('GET', url, undefined, headers, meta, signal);
-        if (response.status !== 200) return null;
-        const parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
-        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) return null;
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          return { status: 'not_found' };
+        }
+        if (response.status !== 200) {
+          return {
+            status: 'lookup_failed',
+            errorCode: `ledger_lookup_http_${response.status}`,
+            statusCode: response.status,
+            message: `Authoritative ledger lookup returned HTTP ${response.status}`,
+          };
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+        } catch {
+          return {
+            status: 'lookup_failed',
+            errorCode: 'ledger_lookup_malformed_response',
+            statusCode: response.status,
+            message: 'Authoritative ledger lookup returned malformed JSON',
+          };
+        }
+        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+          return {
+            status: 'lookup_failed',
+            errorCode: 'ledger_lookup_malformed_response',
+            statusCode: response.status,
+            message: 'Authoritative ledger lookup returned non-object payload',
+          };
+        }
         const payload = parsedJson as {
           entries?: unknown;
           next_cursor?: unknown;
           cursor?: unknown;
         };
-        if (!Array.isArray(payload.entries)) return null;
+        if (!Array.isArray(payload.entries)) {
+          return {
+            status: 'lookup_failed',
+            errorCode: 'ledger_lookup_malformed_response',
+            statusCode: response.status,
+            message: 'Authoritative ledger lookup response missing entries array',
+          };
+        }
         const entries = payload.entries;
-        if (entries.length === 0) return null;
+        if (entries.length === 0) {
+          return { status: 'not_found' };
+        }
 
         let newlySeen = 0;
         for (const raw of entries) {
@@ -1247,31 +1303,59 @@ export class AgentsBudgetLedgerClient {
           if (!checked.success) continue;
           if (checked.data.reservation_id !== cleanId) continue;
           if (tenantId && checked.data.tenant_id && checked.data.tenant_id !== tenantId) continue;
-          return checked.data;
+          return { status: 'found', entry: checked.data };
         }
 
-        // Stop immediately if server ignored offset/cursor and repeated already-seen entries.
-        if (newlySeen === 0) return null;
+        // Server ignored offset/cursor and repeated already-seen entries without exhausting pages.
+        if (newlySeen === 0) {
+          return {
+            status: 'lookup_failed',
+            errorCode: 'ledger_lookup_truncated',
+            statusCode: response.status,
+            message: 'Authoritative ledger pagination repeated seen entries without exhausting results',
+          };
+        }
 
         const rawNextCursor = typeof payload.next_cursor === 'string' && payload.next_cursor.trim().length > 0
           ? payload.next_cursor.trim()
           : (typeof payload.cursor === 'string' && payload.cursor.trim().length > 0 ? payload.cursor.trim() : null);
 
         if (rawNextCursor) {
-          if (seenCursors.has(rawNextCursor)) return null;
+          if (seenCursors.has(rawNextCursor)) {
+            return {
+              status: 'lookup_failed',
+              errorCode: 'ledger_lookup_truncated',
+              statusCode: response.status,
+              message: 'Authoritative ledger pagination repeated cursor without exhausting results',
+            };
+          }
           seenCursors.add(rawNextCursor);
           cursor = rawNextCursor;
           continue;
         }
 
-        // No cursor: only keep paginating via offset if the server returned a full page.
-        if (entries.length < pageSize) return null;
+        // No cursor and short page => confirmed full exhaustion with 0 matches.
+        if (entries.length < pageSize) {
+          return { status: 'not_found' };
+        }
         offset += entries.length;
         cursor = null;
       }
-      return null;
-    } catch {
-      return null;
+      return {
+        status: 'lookup_failed',
+        errorCode: 'ledger_lookup_truncated',
+        statusCode: 200,
+        message: `Authoritative ledger lookup reached page cap (${maxPages} pages) without exhausting results`,
+      };
+    } catch (error) {
+      const errorCode = error instanceof LedgerHttpTimeoutError
+        ? 'ledger_lookup_timeout'
+        : (error instanceof LedgerHttpRedirectError ? 'ledger_lookup_redirect_blocked' : 'ledger_lookup_transport_error');
+      return {
+        status: 'lookup_failed',
+        errorCode,
+        message: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 
@@ -1280,7 +1364,8 @@ export class AgentsBudgetLedgerClient {
     meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
     signal?: AbortSignal,
   ): Promise<BudgetLedgerEntryReadback | null> {
-    return this.findLedgerEntryByReservation(reservationId, meta, signal);
+    const result = await this.findLedgerEntryByReservation(reservationId, meta, signal);
+    return result.status === 'found' ? result.entry : null;
   }
 }
 

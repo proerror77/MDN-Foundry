@@ -1247,7 +1247,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
             AND (
               provider_request_id IS NOT NULL
               OR status IN ('settled', 'released')
-              OR outcome IN ('succeeded', 'failed_unbilled', 'unsent')
+              OR outcome IN ('succeeded', 'failed', 'canceled', 'failed_unbilled', 'unsent')
             )`,
       );
     },
