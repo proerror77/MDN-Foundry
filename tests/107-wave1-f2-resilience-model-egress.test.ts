@@ -99,7 +99,13 @@ type MockReconcileMode =
     };
 
 type MockReservationGetMode =
-  | { kind: 'enabled'; useNestedActualSettled?: boolean; corruptTerminal?: boolean; overrideResponse?: Record<string, unknown> }
+  | {
+      kind: 'enabled';
+      useNestedActualSettled?: boolean;
+      corruptTerminal?: boolean;
+      overrideResponse?: Record<string, unknown>;
+      beforeRespond?: (reservationId: string) => Promise<void>;
+    }
   | { kind: 'http_error'; status: number }
   | { kind: 'malformed_json' };
 
@@ -446,6 +452,9 @@ async function startMockAgentsLedger(t: TestContext) {
         return;
       }
       const reservationId = decodeURIComponent(getMatch[1]!);
+      if (reservationGetMode.beforeRespond) {
+        await reservationGetMode.beforeRespond(reservationId);
+      }
       if (reservationGetMode.overrideResponse) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(reservationGetMode.overrideResponse));
@@ -9054,7 +9063,13 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
       const snap = await makeFreshGw().client.getReservationById(TENANT_UUID, resId);
       assert.equal(snap.status, 'lookup_failed', `GET ${tc.label} must return lookup_failed`);
 
-      // Trigger 409 recovery -> MUST NOT CAS-clear X-nested or claim_token!
+      // Trigger an actual server 409 using exact sealed `X-nested` so the request reaches the server,
+      // runs authoritative GET recovery, and rejects nested/inline settlement without CAS-clearing X-nested!
+      ledger.setReconcileMode({
+        kind: 'http_error',
+        status: 409,
+      });
+      const getsBeforeNested409 = ledger.reservationGetRequests.length;
       await assert.rejects(
         makeFreshGw().gw.reconcileReservation({
           reservationId: resId,
@@ -9062,9 +9077,14 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
           authorizedOverride: true,
           outcome: 'failed',
           actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
-          providerRequestId: 'wrong-nested-trigger',
+          providerRequestId: 'X-nested',
         }),
         (err: { code?: string }) => err.code === 'CONFLICT',
+      );
+      ledger.setReconcileMode({ kind: 'ok' });
+      assert.ok(
+        ledger.reservationGetRequests.length > getsBeforeNested409,
+        `GET ${tc.label} must actually be queried during server 409 recovery`,
       );
       const pgStill = await inspectPg(resId);
       assert.equal(pgStill?.provider_request_id, 'X-nested', `GET ${tc.label} MUST preserve X-nested`);
@@ -9571,5 +9591,682 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
     });
     assert.equal(overOk.ledgerStatus, 'settled');
     assert.deepEqual(overOk.reconciliation?.released, { tokens: 0, cost_microusd: 0 });
+  }
+});
+
+test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified session.fail/cancel authoritative GET gate, atomic terminal CAS under concurrent session.succeed vs refresh GET, pre-forward & commit provider_request_id enforcement, parent & fresh incomplete mirror hydration without premature NULL sealing, duplicate ledger released/held validation, PG CHECK metadata fallback stays pending & repairable, and incomplete mirror CHECK no-op fails closed', async t => {
+  const distRoot = resolve('dist/engine');
+  const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
+  const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
+  const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
+
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+
+  const schema = `eigos_f2_r14_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const adminDb = new distDbMod.Database(url, schema);
+  t.after(async () => {
+    try {
+      await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`);
+    } finally {
+      await adminDb.close();
+    }
+  });
+  await adminDb.initialize();
+  await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
+
+  const ledger = await startMockAgentsLedger(t);
+
+  const makeFreshGw = (targetDb = adminDb) => {
+    const client = new distLedgerMod.AgentsBudgetLedgerClient({
+      baseUrl: ledger.baseUrl,
+      authToken: DEV_TOKEN,
+      tenantId: TENANT_UUID,
+      timeoutMs: 8_000,
+      reconcileMaxRetries: 0,
+    });
+    return {
+      client,
+      gw: new distEgressMod.ModelEgressGateway({
+        db: targetDb,
+        ledger: client,
+        reconcileTimeoutMs: 8_000,
+      }),
+    };
+  };
+
+  type PgRow = {
+    status: string;
+    outcome: string | null;
+    reconcile_pending: boolean;
+    actual_input_tokens: number | null;
+    actual_output_tokens: number | null;
+    actual_cost_microusd: number | null;
+    reserved_tokens: number | null;
+    reserved_cost_microusd: number | null;
+    ledger_entry_id: string | null;
+    provider_request_id: string | null;
+    provider_request_id_bound: boolean;
+    provider_request_id_claim_token: string | null;
+    error_code: string | null;
+  };
+  const inspectPg = async (resId: string, targetDb = adminDb): Promise<PgRow | null> => {
+    const { rows } = await targetDb.query<PgRow>(
+      `SELECT status, outcome, reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
+              reserved_tokens, reserved_cost_microusd, ledger_entry_id, provider_request_id,
+              provider_request_id_bound, provider_request_id_claim_token, error_code
+         FROM ${targetDb.schema}.model_egress_reconciliations
+        WHERE reservation_id = $1`,
+      [resId],
+    );
+    return rows[0] ?? null;
+  };
+
+  const openDispatchedSession = async (tag: string, targetDb = adminDb) => {
+    const { gw, client } = makeFreshGw(targetDb);
+    const idempotencyKey = `r14-${tag}-${randomUUID()}`;
+    const session = await gw.begin({
+      route: 'compute_registry',
+      provider: 'mock',
+      model: 'llm',
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      idempotencyKey,
+      estimate: { input_tokens: 60, max_output_tokens: 40, estimated_cost_microusd: 312 },
+    });
+    await session.markDispatching();
+    return { gw, client, session, resId: session.reservation!.reservation_id, idempotencyKey };
+  };
+
+  const actual88 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+
+  // --- 23a. P1-1: Dispatched session.fail & session.cancel share the authoritative GET verification gate ---
+  for (const mode of ['fail', 'cancel'] as const) {
+    const { session, resId } = await openDispatchedSession(`p1-1-session-${mode}`);
+    // Server snapshot is still held_unknown, while POST /reconcile maliciously replies replayed:true failed_unbilled 0/0/0!
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      overrideResponse: {
+        reservation_id: resId,
+        tenant_id: TENANT_UUID,
+        status: 'held_unknown',
+        provider_request_id: null,
+        provider_request_id_bound: false,
+        reserved_tokens: 100,
+        reserved_cost_microusd: 312,
+      },
+    });
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: `le_spoof_${mode}`,
+        reservation_id: resId,
+        status: 'settled',
+        outcome: 'failed_unbilled',
+        replayed: true,
+        settled: { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 },
+        released: { tokens: 100, cost_microusd: 312 },
+        held: { tokens: 0, cost_microusd: 0 },
+        reserved_held: 0,
+        actual_settled: 0,
+      },
+    });
+    const getsBefore = ledger.reservationGetRequests.length;
+    const settlement = mode === 'fail'
+      ? await session.fail(new Error('provider socket hangup'))
+      : await session.cancel('caller_aborted_after_send');
+    assert.ok(ledger.reservationGetRequests.length > getsBefore, `session.${mode} MUST query authoritative GET before finalizing`);
+    assert.equal(settlement.reconcilePending, true, `session.${mode} must stay reconcilePending=true when GET is held_unknown`);
+    assert.equal(settlement.reconcileFailed, true);
+    assert.equal(settlement.ledgerEntryId, null);
+    assert.equal(settlement.unknownError?.code, 'BUDGET_RECONCILE_PENDING');
+
+    const pgAfter = await inspectPg(resId);
+    assert.equal(pgAfter?.status, 'dispatched', `session.${mode} must NOT mark PG released when GET is still held_unknown`);
+    assert.equal(pgAfter?.reconcile_pending, true);
+    assert.equal(pgAfter?.ledger_entry_id, null);
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+  }
+
+  // --- 23b. P1-2: Atomic terminal SQL CAS prevents split state when session.succeed races an in-flight refresh GET ---
+  {
+    const { session, resId } = await openDispatchedSession('p1-2-atomic-cas-race');
+    let getEnteredResolve!: () => void;
+    const getEntered = new Promise<void>(resolve => { getEnteredResolve = resolve; });
+    let releaseGetResolve!: () => void;
+    const releaseGet = new Promise<void>(resolve => { releaseGetResolve = resolve; });
+
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: 'le_r14_stale_rel',
+        reservation_id: resId,
+        status: 'settled',
+        outcome: 'failed_unbilled',
+        replayed: true,
+        settled: { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 },
+        released: { tokens: 100, cost_microusd: 312 },
+        held: { tokens: 0, cost_microusd: 0 },
+        reserved_held: 0,
+        actual_settled: 0,
+      },
+    });
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      beforeRespond: async () => {
+        getEnteredResolve();
+        await releaseGet;
+      },
+      overrideResponse: {
+        reservation_id: resId,
+        tenant_id: TENANT_UUID,
+        status: 'settled',
+        settled_outcome: 'failed_unbilled',
+        ledger_entry_id: 'le_r14_stale_rel',
+        actual_input_tokens: 0,
+        actual_output_tokens: 0,
+        actual_cost_microusd: 0,
+        reserved_tokens: 100,
+        reserved_cost_microusd: 312,
+        provider_request_id: null,
+        provider_request_id_bound: true,
+      },
+    });
+
+    const staleRefreshPromise = makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      outcome: 'outcome_unknown',
+    });
+
+    await getEntered;
+
+    // While refresh GET is paused, session.succeed persists outcome='succeeded', actual=17/23/88 to PG and hits HTTP 503!
+    ledger.setReconcileMode({ kind: 'http_error', status: 503 });
+    await assert.rejects(
+      session.succeed({ ...actual88, providerRequestId: 'X-succeed-race' }),
+      (err: { code?: string }) => err.code === 'BUDGET_RECONCILE_PENDING',
+    );
+    const pgMidRace = await inspectPg(resId);
+    assert.equal(pgMidRace?.status, 'dispatched');
+    assert.equal(pgMidRace?.outcome, 'succeeded');
+    assert.equal(Number(pgMidRace?.actual_cost_microusd), 88);
+    assert.equal(pgMidRace?.reconcile_pending, true);
+
+    // Release paused GET -> stale refresh MUST fail closed via atomic SQL CAS and NEVER leave split state!
+    releaseGetResolve();
+    await assert.rejects(
+      staleRefreshPromise,
+      (err: { code?: string }) => err.code === 'CONFLICT',
+      'Stale failed_unbilled refresh racing persisted succeeded actuals must fail closed with CONFLICT',
+    );
+    const pgAfterRace = await inspectPg(resId);
+    assert.equal(pgAfterRace?.status, 'dispatched', 'PG status must remain dispatched (NEVER split status=released + outcome=succeeded!)');
+    assert.equal(pgAfterRace?.outcome, 'succeeded');
+    assert.equal(Number(pgAfterRace?.actual_input_tokens), 17);
+    assert.equal(Number(pgAfterRace?.actual_output_tokens), 23);
+    assert.equal(Number(pgAfterRace?.actual_cost_microusd), 88);
+    assert.equal(pgAfterRace?.provider_request_id, 'X-succeed-race');
+    assert.equal(pgAfterRace?.ledger_entry_id, null);
+    assert.equal(pgAfterRace?.reconcile_pending, true);
+
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+  }
+
+  // --- 23c. P2-1: Enforce PG provider_request_id binding BEFORE forwarding in session.succeed AND at commit on refresh race ---
+  {
+    // Part 1: session.succeed('Y') against held row with sealed 'X' MUST reject locally BEFORE HTTP!
+    const { session, resId } = await openDispatchedSession('p2-1-session-sealed-x');
+    await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'outcome_unknown',
+      providerRequestId: 'X-sealed',
+    });
+    const wireBefore = ledger.reconcileWireLog.filter(w => w.reservationId === resId).length;
+    await assert.rejects(
+      session.succeed({ ...actual88, providerRequestId: 'Y-conflict' }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'CONFLICT' && err.details?.reason === 'reconcile_facts_immutable',
+    );
+    assert.equal(
+      ledger.reconcileWireLog.filter(w => w.reservationId === resId).length,
+      wireBefore,
+      'session.succeed(Y) against sealed X must reject locally with 0 HTTP calls',
+    );
+    const pgStillX = await inspectPg(resId);
+    assert.equal(pgStillX?.provider_request_id, 'X-sealed');
+    assert.equal(pgStillX?.reconcile_pending, true);
+    assert.equal(pgStillX?.status, 'held_unknown');
+
+    // Part 2: Refresh whose GET races a concurrent new 'X-concurrent' binding MUST fail closed at commit!
+    const { resId: raceId } = await openDispatchedSession('p2-1-refresh-race-x');
+    let getHitResolve!: () => void;
+    const getHit = new Promise<void>(resolve => { getHitResolve = resolve; });
+    let releaseGet2Resolve!: () => void;
+    const releaseGet2 = new Promise<void>(resolve => { releaseGet2Resolve = resolve; });
+
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: 'le_r14_race_y',
+        reservation_id: raceId,
+        status: 'settled',
+        outcome: 'failed_unbilled',
+        replayed: true,
+        provider_request_id: 'Y-stale',
+        settled: { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 },
+        released: { tokens: 100, cost_microusd: 312 },
+        held: { tokens: 0, cost_microusd: 0 },
+        reserved_held: 0,
+        actual_settled: 0,
+      },
+    });
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      beforeRespond: async () => {
+        getHitResolve();
+        await releaseGet2;
+      },
+      overrideResponse: {
+        reservation_id: raceId,
+        tenant_id: TENANT_UUID,
+        status: 'settled',
+        settled_outcome: 'failed_unbilled',
+        ledger_entry_id: 'le_r14_race_y',
+        actual_input_tokens: 0,
+        actual_output_tokens: 0,
+        actual_cost_microusd: 0,
+        reserved_tokens: 100,
+        reserved_cost_microusd: 312,
+        provider_request_id: 'Y-stale',
+        provider_request_id_bound: true,
+      },
+    });
+
+    const refreshYPromise = makeFreshGw().gw.reconcileReservation({
+      reservationId: raceId,
+      owner: principal.owner,
+      outcome: 'outcome_unknown',
+    });
+    await getHit;
+
+    // Concurrent caller binds X-concurrent in PG while refresh GET is paused!
+    ledger.setReconcileMode({ kind: 'ok' });
+    await makeFreshGw().gw.reconcileReservation({
+      reservationId: raceId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'outcome_unknown',
+      providerRequestId: 'X-concurrent',
+    });
+    releaseGet2Resolve();
+
+    await assert.rejects(
+      refreshYPromise,
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'CONFLICT' && err.details?.reason === 'provider_request_id_mismatch',
+      'Refresh returning Y after concurrent X binding must fail closed (NEVER return Y with pending=false!)',
+    );
+    const pgRaceFinal = await inspectPg(raceId);
+    assert.equal(pgRaceFinal?.provider_request_id, 'X-concurrent');
+    assert.equal(pgRaceFinal?.reconcile_pending, true);
+    assert.equal(pgRaceFinal?.status, 'held_unknown');
+    ledger.setReservationGetMode({ kind: 'enabled' });
+  }
+
+  // --- 23d. P2-2: Parent-created & fresh incomplete `settled` mirrors hydrate remote identity without premature NULL sealing ---
+  {
+    // Part 1: Parent-created incomplete mirror (status='settled', all facts NULL, provider_request_id=NULL, provider_request_id_bound=true)
+    const { resId: parentResId, idempotencyKey: parentIdem } = await openDispatchedSession('p2-2-parent-mirror');
+    const remoteSettled = await makeFreshGw().gw.reconcileReservation({
+      reservationId: parentResId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-parent-mirror',
+      errorCode: 'err',
+    });
+    assert.equal(remoteSettled.ledgerStatus, 'settled');
+
+    const parentMirrorSchema = `eigos_f2_r14p_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+    const parentMirrorDb = new distDbMod.Database(url, parentMirrorSchema);
+    t.after(async () => {
+      try {
+        await parentMirrorDb.query(`DROP SCHEMA IF EXISTS ${parentMirrorDb.schema} CASCADE`);
+      } finally {
+        await parentMirrorDb.close();
+      }
+    });
+    await parentMirrorDb.initialize();
+    await distUpgradeMod.upgradePublicationStorage(parentMirrorDb, { mode: 'online' });
+    await parentMirrorDb.query(
+      `INSERT INTO ${parentMirrorDb.schema}.model_egress_reconciliations
+         (reservation_id, idempotency_key, owner, tenant_id, route, provider, model, status, outcome,
+          reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
+          reserved_tokens, reserved_cost_microusd, ledger_entry_id, provider_request_id,
+          provider_request_id_bound, provider_request_id_claim_token, error_code, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'compute_registry', 'mock', 'llm', 'settled', NULL,
+               false, NULL, NULL, NULL, 100, 312, NULL, NULL, true, NULL, NULL, clock_timestamp(), clock_timestamp())`,
+      [parentResId, parentIdem, principal.owner, TENANT_UUID],
+    );
+
+    // Valid X-parent-mirror MUST NOT be rejected before HTTP and MUST hydrate cleanly!
+    const parentHydrated = await makeFreshGw(parentMirrorDb).gw.reconcileReservation({
+      reservationId: parentResId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-parent-mirror',
+      errorCode: 'err',
+    });
+    assert.equal(parentHydrated.ledgerEntryId, remoteSettled.ledgerEntryId);
+    const parentPg = await inspectPg(parentResId, parentMirrorDb);
+    assert.equal(parentPg?.status, 'settled');
+    assert.equal(parentPg?.outcome, 'failed');
+    assert.equal(parentPg?.ledger_entry_id, remoteSettled.ledgerEntryId);
+    assert.equal(parentPg?.provider_request_id, 'X-parent-mirror');
+    assert.equal(parentPg?.provider_request_id_bound, true);
+    assert.equal(parentPg?.reconcile_pending, false);
+
+    // Part 2: Fresh incomplete mirror with OMITTED providerRequestId MUST hydrate remote X from snapshot (NEVER seal NULL!)
+    const { resId: omitResId, idempotencyKey: omitIdem } = await openDispatchedSession('p2-2-omit-mirror');
+    const omitRemote = await makeFreshGw().gw.reconcileReservation({
+      reservationId: omitResId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-remote-snap',
+      errorCode: 'err',
+    });
+    const omitMirrorSchema = `eigos_f2_r14o_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+    const omitMirrorDb = new distDbMod.Database(url, omitMirrorSchema);
+    t.after(async () => {
+      try {
+        await omitMirrorDb.query(`DROP SCHEMA IF EXISTS ${omitMirrorDb.schema} CASCADE`);
+      } finally {
+        await omitMirrorDb.close();
+      }
+    });
+    await omitMirrorDb.initialize();
+    await distUpgradeMod.upgradePublicationStorage(omitMirrorDb, { mode: 'online' });
+    await assert.rejects(
+      makeFreshGw(omitMirrorDb).gw.begin({
+        route: 'compute_registry',
+        provider: 'mock',
+        model: 'llm',
+        owner: principal.owner,
+        tenantId: TENANT_UUID,
+        idempotencyKey: omitIdem,
+        estimate: { input_tokens: 60, max_output_tokens: 40, estimated_cost_microusd: 312 },
+      }),
+      (err: { code?: string }) => err.code === 'OUTCOME_UNKNOWN',
+    );
+    const omitBefore = await inspectPg(omitResId, omitMirrorDb);
+    assert.equal(omitBefore?.provider_request_id, null);
+    assert.equal(omitBefore?.provider_request_id_bound, false);
+
+    // If GET is temporarily 503, omitted providerRequestId MUST fail closed WITHOUT sealing bound-absent NULL!
+    ledger.setReservationGetMode({ kind: 'http_error', status: 503 });
+    ledger.setLedgerListMode({ kind: 'http_error', status: 503 });
+    await assert.rejects(
+      makeFreshGw(omitMirrorDb).gw.reconcileReservation({
+        reservationId: omitResId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        errorCode: 'err',
+      }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_lookup_failed',
+    );
+    const omitAfter503 = await inspectPg(omitResId, omitMirrorDb);
+    assert.equal(omitAfter503?.provider_request_id_bound, false, '503 during incomplete mirror hydration must NOT seal bound-absent NULL');
+    assert.equal(omitAfter503?.provider_request_id, null);
+
+    // Once GET recovers (with POST response omitting provider_request_id like real Agents!), MUST hydrate X-remote-snap!
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    const omitHydrated = await makeFreshGw(omitMirrorDb).gw.reconcileReservation({
+      reservationId: omitResId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      errorCode: 'err',
+    });
+    assert.equal(omitHydrated.ledgerEntryId, omitRemote.ledgerEntryId);
+    const omitAfterOk = await inspectPg(omitResId, omitMirrorDb);
+    assert.equal(omitAfterOk?.status, 'settled');
+    assert.equal(omitAfterOk?.outcome, 'failed');
+    assert.equal(omitAfterOk?.ledger_entry_id, omitRemote.ledgerEntryId);
+    assert.equal(omitAfterOk?.provider_request_id, 'X-remote-snap', 'Omitted providerRequestId on incomplete mirror must hydrate remote X from snapshot');
+    assert.equal(omitAfterOk?.provider_request_id_bound, true);
+    assert.equal(omitAfterOk?.reconcile_pending, false);
+
+    // Once hydrated, immutability MUST hold against conflicting providerRequestId!
+    await assert.rejects(
+      makeFreshGw(omitMirrorDb).gw.reconcileReservation({
+        reservationId: omitResId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        providerRequestId: 'Y-after-hydrate',
+      }),
+      (err: { code?: string }) => err.code === 'CONFLICT',
+    );
+  }
+
+  // --- 23e. P2-3: Duplicate ledger rows omitting `reserved` with conflicting `released` (or `held`) MUST return lookup_failed ---
+  {
+    const { client } = makeFreshGw();
+    const dupId = `res_r14_dup_rel_${randomUUID()}`;
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: TENANT_UUID,
+        has_more: false,
+        entries: [
+          {
+            ledger_entry_id: 'le_r14_dup',
+            reservation_id: dupId,
+            tenant_id: TENANT_UUID,
+            outcome: 'failed',
+            settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+            released: { tokens: 60, cost_microusd: 224 },
+            provider_request_id: 'X-dup',
+            error_code: 'err',
+          },
+          {
+            ledger_entry_id: 'le_r14_dup',
+            reservation_id: dupId,
+            tenant_id: TENANT_UUID,
+            outcome: 'failed',
+            settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+            released: { tokens: 100, cost_microusd: 312 },
+            provider_request_id: 'X-dup',
+            error_code: 'err',
+          },
+        ],
+      },
+    });
+    const dupRes = await client.findLedgerEntryByReservation(
+      dupId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(dupRes.status, 'lookup_failed', 'Duplicate ledger rows with conflicting released (60/224 vs 100/312) must fail closed');
+    assert.equal(dupRes.errorCode, 'ledger_lookup_contradictory_entries');
+
+    // Single ledger row omitting `reserved` whose `released` contradicts PG expectedReserved (100/312 - 40/88 = 60/224, NOT 100/312)!
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: TENANT_UUID,
+        has_more: false,
+        entries: [
+          {
+            ledger_entry_id: 'le_r14_bad_rel',
+            reservation_id: dupId,
+            tenant_id: TENANT_UUID,
+            outcome: 'failed',
+            settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+            released: { tokens: 100, cost_microusd: 312 },
+            provider_request_id: 'X-dup',
+            error_code: 'err',
+          },
+        ],
+      },
+    });
+    const badRelVsPg = await client.findLedgerEntryByReservation(
+      dupId,
+      {
+        provider: 'mock',
+        model: 'llm',
+        route: 'compute_registry',
+        tenantId: TENANT_UUID,
+        expectedReserved: { tokens: 100, cost_microusd: 312 },
+      },
+    );
+    assert.equal(badRelVsPg.status, 'lookup_failed', 'Ledger row omitting reserved with released != PG reserved-settled must fail closed');
+    ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+
+  // --- 23f. P2-4: PG CHECK rejecting non-null cost after successful POST keeps pending=true & allows full repair on replay ---
+  {
+    const { session, resId } = await openDispatchedSession('p2-4-check-actual-cost');
+    const tableName = `${adminDb.schema}.model_egress_reconciliations`;
+    await adminDb.query(
+      `ALTER TABLE ${tableName} ADD CONSTRAINT r14_reject_cost_for_res CHECK (reservation_id <> '${resId}' OR actual_cost_microusd IS NULL)`,
+    );
+    try {
+      await assert.rejects(
+        session.succeed({ ...actual88, providerRequestId: 'X-p2-4' }),
+        (err: { code?: string }) => err.code === 'BUDGET_RECONCILE_PENDING',
+        'PG CHECK rejecting non-null cost after 200 POST must fail closed (NEVER return pending=false with NULL actuals!)',
+      );
+      const pgDuringCheck = await inspectPg(resId);
+      assert.equal(pgDuringCheck?.status, 'dispatched', 'Metadata fallback must remain non-terminal dispatched');
+      assert.equal(pgDuringCheck?.reconcile_pending, true, 'Metadata fallback must remain reconcile_pending=true');
+      assert.equal(pgDuringCheck?.actual_cost_microusd, null);
+      assert.equal(pgDuringCheck?.ledger_entry_id, null);
+    } finally {
+      await adminDb.query(`ALTER TABLE ${tableName} DROP CONSTRAINT IF EXISTS r14_reject_cost_for_res`);
+    }
+
+    // Once constraint clears, replay MUST populate all missing terminal columns cleanly!
+    const repaired = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual: actual88,
+      providerRequestId: 'X-p2-4',
+    });
+    assert.equal(repaired.ledgerStatus, 'settled');
+    assert.equal(repaired.reconcilePending, false);
+    assert.ok(repaired.ledgerEntryId);
+    const pgRepaired = await inspectPg(resId);
+    assert.equal(pgRepaired?.status, 'settled');
+    assert.equal(pgRepaired?.outcome, 'succeeded');
+    assert.equal(Number(pgRepaired?.actual_input_tokens), 17);
+    assert.equal(Number(pgRepaired?.actual_output_tokens), 23);
+    assert.equal(Number(pgRepaired?.actual_cost_microusd), 88);
+    assert.equal(pgRepaired?.ledger_entry_id, repaired.ledgerEntryId);
+    assert.equal(pgRepaired?.reconcile_pending, false);
+  }
+
+  // --- 23g. P2-5: PG CHECK rejecting ledger_entry_id during incomplete mirror hydration MUST fail closed (NEVER return L/pending=false!) ---
+  {
+    const { resId, idempotencyKey } = await openDispatchedSession('p2-5-mirror-check-fail');
+    const settledRemote = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-p2-5',
+      errorCode: 'err',
+    });
+    assert.ok(settledRemote.ledgerEntryId);
+
+    const mSchema = `eigos_f2_r14c_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+    const mDb = new distDbMod.Database(url, mSchema);
+    t.after(async () => {
+      try {
+        await mDb.query(`DROP SCHEMA IF EXISTS ${mDb.schema} CASCADE`);
+      } finally {
+        await mDb.close();
+      }
+    });
+    await mDb.initialize();
+    await distUpgradeMod.upgradePublicationStorage(mDb, { mode: 'online' });
+    await assert.rejects(
+      makeFreshGw(mDb).gw.begin({
+        route: 'compute_registry',
+        provider: 'mock',
+        model: 'llm',
+        owner: principal.owner,
+        tenantId: TENANT_UUID,
+        idempotencyKey,
+        estimate: { input_tokens: 60, max_output_tokens: 40, estimated_cost_microusd: 312 },
+      }),
+      (err: { code?: string }) => err.code === 'OUTCOME_UNKNOWN',
+    );
+
+    const mTable = `${mDb.schema}.model_egress_reconciliations`;
+    await mDb.query(
+      `ALTER TABLE ${mTable} ADD CONSTRAINT r14_reject_le_id CHECK (ledger_entry_id IS NULL)`,
+    );
+    try {
+      await assert.rejects(
+        makeFreshGw(mDb).gw.reconcileReservation({
+          reservationId: resId,
+          owner: principal.owner,
+          authorizedOverride: true,
+          outcome: 'failed',
+          actual: actual88,
+          providerRequestId: 'X-p2-5',
+          errorCode: 'err',
+        }),
+        (err: { code?: string; details?: { reason?: string } }) =>
+          err.code === 'UNAVAILABLE' && err.details?.reason === 'pg_outbox_persist_failed',
+        'Incomplete mirror hydration rejected by PG CHECK must fail closed (NEVER return L with pending=false!)',
+      );
+      const pgStillNull = await inspectPg(resId, mDb);
+      assert.equal(pgStillNull?.ledger_entry_id, null);
+      assert.equal(pgStillNull?.outcome, null);
+    } finally {
+      await mDb.query(`ALTER TABLE ${mTable} DROP CONSTRAINT IF EXISTS r14_reject_le_id`);
+    }
+
+    // Once constraint clears, hydration succeeds completely!
+    const okHydrate = await makeFreshGw(mDb).gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-p2-5',
+      errorCode: 'err',
+    });
+    assert.equal(okHydrate.ledgerEntryId, settledRemote.ledgerEntryId);
+    assert.equal(okHydrate.reconcilePending, false);
+    const pgDone = await inspectPg(resId, mDb);
+    assert.equal(pgDone?.ledger_entry_id, settledRemote.ledgerEntryId);
+    assert.equal(pgDone?.outcome, 'failed');
+    assert.equal(Number(pgDone?.actual_cost_microusd), 88);
+    assert.equal(pgDone?.reconcile_pending, false);
   }
 });

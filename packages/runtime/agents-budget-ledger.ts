@@ -154,11 +154,19 @@ function isExactNonEmptyUnpaddedId(value: unknown): value is string {
 }
 
 function ledgerEntriesEquivalent(a: BudgetLedgerEntryReadback, b: BudgetLedgerEntryReadback): boolean {
-  const aRes = extractConsistentReservedAmounts(a as Record<string, unknown>);
-  const bRes = extractConsistentReservedAmounts(b as Record<string, unknown>);
+  const aRaw = a as Record<string, unknown>;
+  const bRaw = b as Record<string, unknown>;
+  const aRes = extractConsistentReservedAmounts(aRaw);
+  const bRes = extractConsistentReservedAmounts(bRaw);
   if (!aRes.ok || !bRes.ok) return false;
-  const aId = (a as Record<string, unknown>).id;
-  const bId = (b as Record<string, unknown>).id;
+  const aRel = extractConsistentReleasedAmounts(aRaw);
+  const bRel = extractConsistentReleasedAmounts(bRaw);
+  if (!aRel.ok || !bRel.ok) return false;
+  const aHeld = extractConsistentHeldAmounts(aRaw);
+  const bHeld = extractConsistentHeldAmounts(bRaw);
+  if (!aHeld.ok || !bHeld.ok) return false;
+  const aId = aRaw.id;
+  const bId = bRaw.id;
   const aCanonicalId = typeof aId === 'string' && aId.length > 0 ? aId : a.ledger_entry_id;
   const bCanonicalId = typeof bId === 'string' && bId.length > 0 ? bId : b.ledger_entry_id;
   return a.ledger_entry_id === b.ledger_entry_id
@@ -172,7 +180,11 @@ function ledgerEntriesEquivalent(a: BudgetLedgerEntryReadback, b: BudgetLedgerEn
     && a.settled.output_tokens === b.settled.output_tokens
     && a.settled.actual_cost_microusd === b.settled.actual_cost_microusd
     && aRes.reserved.tokens === bRes.reserved.tokens
-    && aRes.reserved.cost_microusd === bRes.reserved.cost_microusd;
+    && aRes.reserved.cost_microusd === bRes.reserved.cost_microusd
+    && aRel.released.tokens === bRel.released.tokens
+    && aRel.released.cost_microusd === bRel.released.cost_microusd
+    && aHeld.held.tokens === bHeld.held.tokens
+    && aHeld.held.cost_microusd === bHeld.held.cost_microusd;
 }
 
 export interface ValidatedSettledBreakdown {
@@ -312,6 +324,95 @@ export function extractConsistentReleasedAmounts(
   return {
     ok: true,
     released: {
+      tokens: tokenVals.length > 0 ? tokenVals[0]! : null,
+      cost_microusd: costVals.length > 0 ? costVals[0]! : null,
+    },
+  };
+}
+
+export function extractConsistentHeldAmounts(
+  raw: Record<string, unknown>,
+): { ok: true; held: ConsistentTokenCostAmounts } | { ok: false; message: string } {
+  const tokenVals: number[] = [];
+  const costVals: number[] = [];
+
+  if (raw.held !== undefined && raw.held !== null) {
+    if (!isPlainRecord(raw.held)) {
+      return { ok: false, message: 'Invalid non-object held representation' };
+    }
+    if (raw.held.tokens !== undefined && raw.held.tokens !== null) {
+      if (!isNonNegSafeInt(raw.held.tokens)) {
+        return { ok: false, message: 'Invalid held.tokens' };
+      }
+      tokenVals.push(raw.held.tokens);
+    }
+    if (raw.held.cost_microusd !== undefined && raw.held.cost_microusd !== null) {
+      if (!isNonNegSafeInt(raw.held.cost_microusd)) {
+        return { ok: false, message: 'Invalid held.cost_microusd' };
+      }
+      costVals.push(raw.held.cost_microusd);
+    }
+    if (raw.held.microusd !== undefined && raw.held.microusd !== null) {
+      if (!isNonNegSafeInt(raw.held.microusd)) {
+        return { ok: false, message: 'Invalid held.microusd' };
+      }
+      costVals.push(raw.held.microusd);
+    }
+  }
+  if (raw.reserved_held !== undefined && raw.reserved_held !== null) {
+    if (typeof raw.reserved_held === 'number') {
+      if (!isNonNegSafeInt(raw.reserved_held)) {
+        return { ok: false, message: 'Invalid reserved_held' };
+      }
+      costVals.push(raw.reserved_held);
+    } else if (isPlainRecord(raw.reserved_held)) {
+      if (raw.reserved_held.tokens !== undefined && raw.reserved_held.tokens !== null) {
+        if (!isNonNegSafeInt(raw.reserved_held.tokens)) {
+          return { ok: false, message: 'Invalid reserved_held.tokens' };
+        }
+        tokenVals.push(raw.reserved_held.tokens);
+      }
+      for (const key of ['cost_microusd', 'microusd'] as const) {
+        const val = raw.reserved_held[key];
+        if (val === undefined || val === null) continue;
+        if (!isNonNegSafeInt(val)) {
+          return { ok: false, message: `Invalid reserved_held.${key}` };
+        }
+        costVals.push(val);
+      }
+    } else {
+      return { ok: false, message: 'Invalid reserved_held type' };
+    }
+  }
+  if (raw.held_tokens !== undefined && raw.held_tokens !== null) {
+    if (!isNonNegSafeInt(raw.held_tokens)) {
+      return { ok: false, message: 'Invalid held_tokens' };
+    }
+    tokenVals.push(raw.held_tokens);
+  }
+  for (const key of ['held_cost_microusd', 'held_microusd'] as const) {
+    const val = raw[key];
+    if (val === undefined || val === null) continue;
+    if (!isNonNegSafeInt(val)) {
+      return { ok: false, message: `Invalid ${key}` };
+    }
+    costVals.push(val);
+  }
+
+  for (let i = 1; i < tokenVals.length; i += 1) {
+    if (tokenVals[i] !== tokenVals[0]) {
+      return { ok: false, message: 'Conflicting held token representations' };
+    }
+  }
+  for (let i = 1; i < costVals.length; i += 1) {
+    if (costVals[i] !== costVals[0]) {
+      return { ok: false, message: 'Conflicting held cost representations' };
+    }
+  }
+
+  return {
+    ok: true,
+    held: {
       tokens: tokenVals.length > 0 ? tokenVals[0]! : null,
       cost_microusd: costVals.length > 0 ? costVals[0]! : null,
     },
@@ -2496,7 +2597,13 @@ export class AgentsBudgetLedgerClient {
    */
   async findLedgerEntryByReservation(
     reservationId: string,
-    meta: { provider: string; model: string; route: ModelEgressRoute; tenantId?: string },
+    meta: {
+      provider: string;
+      model: string;
+      route: ModelEgressRoute;
+      tenantId?: string;
+      expectedReserved?: ConsistentTokenCostAmounts;
+    },
     signal?: AbortSignal,
   ): Promise<BudgetLedgerEntryLookupResult> {
     const cleanId = reservationId.trim();
@@ -2745,6 +2852,26 @@ export class AgentsBudgetLedgerClient {
                 statusCode: response.status,
                 message: 'Authoritative ledger entry for reservation has incomplete or corrupt terminal facts',
               };
+            }
+            if (meta.expectedReserved) {
+              const acctErr = validateTerminalAccountingFields(
+                parsedEntry as Record<string, unknown>,
+                {
+                  input_tokens: parsedEntry.settled.input_tokens,
+                  output_tokens: parsedEntry.settled.output_tokens,
+                  total_tokens: parsedEntry.settled.input_tokens + parsedEntry.settled.output_tokens,
+                  actual_cost_microusd: parsedEntry.settled.actual_cost_microusd,
+                },
+                meta.expectedReserved,
+              );
+              if (acctErr) {
+                return {
+                  status: 'lookup_failed',
+                  errorCode: 'ledger_lookup_corrupt_entry',
+                  statusCode: response.status,
+                  message: acctErr,
+                };
+              }
             }
             if (matchedEntry === null) {
               matchedEntry = parsedEntry;
