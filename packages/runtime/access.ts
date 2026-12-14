@@ -2,6 +2,7 @@ import { isScenarioReviewAction } from '../ontology/scenario-definition.js';
 import { accountActionsGroup, accountGroup } from './accounts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
+import { jcsCanonicalJson, jcsDigest } from '../core/canonical-json.js';
 import { digest, LimitExceededError, PermissionDenied, type Principal } from '../core/identity.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
@@ -52,6 +53,7 @@ export interface PolicyRuleSummary {
   usesMember: boolean;
   usesMarkings: boolean;
   hasUnknownRule: boolean;
+  policyDigest?: string;
 }
 export interface CapturedSetQuery {
   ontology: string;
@@ -64,12 +66,19 @@ export function mergePolicyRuleSummary(
   a?: Partial<PolicyRuleSummary>,
   b?: Partial<PolicyRuleSummary>,
 ): PolicyRuleSummary {
+  let policyDigest: string | undefined;
+  if (a?.policyDigest && b?.policyDigest) {
+    policyDigest = a.policyDigest === b.policyDigest ? a.policyDigest : 'conflict';
+  } else {
+    policyDigest = a?.policyDigest ?? b?.policyDigest;
+  }
   return {
     hasPolicy: Boolean(a?.hasPolicy || b?.hasPolicy),
     usesSubject: Boolean(a?.usesSubject || b?.usesSubject),
     usesMember: Boolean(a?.usesMember || b?.usesMember),
     usesMarkings: Boolean(a?.usesMarkings || b?.usesMarkings),
     hasUnknownRule: Boolean(a?.hasUnknownRule || b?.hasUnknownRule),
+    ...(policyDigest !== undefined ? { policyDigest } : {}),
   };
 }
 function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarkings = false): PolicyRuleSummary {
@@ -115,6 +124,21 @@ function normalizeExpression(expression: ObjectPolicy['read']): ObjectPolicy['re
     all: Array.isArray(expression.all) ? expression.all : [],
     any: Array.isArray(expression.any) ? expression.any : [],
   };
+}
+
+function canonicalPolicyExpression(expression: ObjectPolicy['read']): { all: unknown[]; any: unknown[] } | null {
+  const normalized = normalizeExpression(expression);
+  if (!normalized) return null;
+  const sortConditions = (items: unknown[]) =>
+    [...items].sort((left, right) => {
+      const a = jcsCanonicalJson(left);
+      const b = jcsCanonicalJson(right);
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  const all = Array.isArray(normalized.all) ? sortConditions(normalized.all) : [];
+  const any = Array.isArray(normalized.any) ? sortConditions(normalized.any) : [];
+  if (!all.length && !any.length) return null;
+  return { all, any };
 }
 
 const businessOntology = 'Eigos';
@@ -481,9 +505,7 @@ export class Access {
         entry.fields.push(field);
       }
       const propPolicy = this.propertyPolicySummary(model, type, field);
-      if (propPolicy.hasPolicy) {
-        entry.propertyPolicies[field] = mergePolicyRuleSummary(entry.propertyPolicies[field], propPolicy);
-      }
+      entry.propertyPolicies[field] = mergePolicyRuleSummary(entry.propertyPolicies[field], propPolicy);
     }
     entry.fields.sort();
   }
@@ -980,6 +1002,32 @@ export class Access {
     if (!properties || typeof properties !== 'object' || !Object.hasOwn(properties, field)) return undefined;
     return normalizeExpression(properties[field]);
   }
+  private rowPolicyDigestPayload(model: Ontology, type: string): Record<string, unknown> {
+    const policy = this.policies.get(model.document.id + '/' + type);
+    const def = model.objects.get(type);
+    const payload: Record<string, unknown> = {
+      kind: 'row',
+      read: canonicalPolicyExpression(policy?.read),
+      markingsProperty: policy?.markingsProperty ?? null,
+      classificationProperty: def?.classificationProperty ?? null,
+    };
+    if (type === documentChunkType && model.objects.has(documentType)) {
+      payload.documentRow = this.rowPolicyDigestPayload(model, documentType);
+      payload.documentExtractedText = this.propertyPolicyDigestPayload(model, documentType, 'extractedText');
+    }
+    const log = processLogTarget(model, type);
+    if (log && model.objects.has(log.objectType)) {
+      payload.processRow = this.rowPolicyDigestPayload(model, log.objectType);
+      payload.processProperty = this.propertyPolicyDigestPayload(model, log.objectType, log.property);
+    }
+    return payload;
+  }
+  private propertyPolicyDigestPayload(model: Ontology, type: string, field: string): Record<string, unknown> {
+    return {
+      kind: 'property',
+      policy: canonicalPolicyExpression(this.propertyPolicy(model.document.id, type, field)),
+    };
+  }
   rowPolicySummary(model: Ontology, type: string): PolicyRuleSummary {
     const policy = this.policies.get(model.document.id + '/' + type);
     const usesMarkings = Boolean(policy?.markingsProperty) || Boolean(model.objects.get(type)?.classificationProperty);
@@ -993,10 +1041,16 @@ export class Access {
       summary = mergePolicyRuleSummary(summary, this.rowPolicySummary(model, log.objectType));
       summary = mergePolicyRuleSummary(summary, this.propertyPolicySummary(model, log.objectType, log.property));
     }
-    return summary;
+    return {
+      ...summary,
+      policyDigest: jcsDigest(this.rowPolicyDigestPayload(model, type)),
+    };
   }
   propertyPolicySummary(model: Ontology, type: string, field: string): PolicyRuleSummary {
-    return summarizePolicyExpression(this.propertyPolicy(model.document.id, type, field), false);
+    return {
+      ...summarizePolicyExpression(this.propertyPolicy(model.document.id, type, field), false),
+      policyDigest: jcsDigest(this.propertyPolicyDigestPayload(model, type, field)),
+    };
   }
   /** A cell's visibility as `cellRule` decides it, without recording the check. */
   cellVisibility(model: Ontology, type: string, field: string): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
@@ -1045,25 +1099,27 @@ export class Access {
     if (!this.allows({ ontology: model.document.id, permission: 'view_property', resource: target })) return false;
     this.require(model.document.id, 'view_property', target, true); return true;
   }
-  adoptReads(other: Access) {
-    if (other.actorOwner !== this.actorOwner || (other.principal.owner !== this.principal.owner && !this.canReadScope(other.principal.owner)))
-      throw new PermissionDenied('Read context owner differs');
-    for(const [key,value] of other.data)this.recordData(key,structuredClone(value));
-    for(const [key,value] of other.required)this.required.set(key,structuredClone(value));
-    for(const marking of other.readMarkings)this.readMarkings.add(marking);
+  private mergeCapturedProvenance(other: Access, throwOnOverflow: boolean): void {
+    for (const [key, value] of other.data) this.recordData(key, structuredClone(value));
+    for (const [key, value] of other.required) this.required.set(key, structuredClone(value));
+    for (const marking of other.readMarkings) this.readMarkings.add(marking);
     this.observeClassification(other.observedClassification);
     if (other.capturedProvenanceOverflow && !this.capturedProvenanceOverflow) {
       this.capturedProvenanceOverflow = { ...other.capturedProvenanceOverflow };
     }
+    let overflowToThrow: { message: string; limit: number } | undefined;
     if (this.capturedObjectReads && other.capturedObjectReads) {
       for (const [key, entry] of other.capturedObjectReads) {
         const existing = this.capturedObjectReads.get(key);
         if (!existing) {
           if (this.capturedObjectReads.size >= MAX_CAPTURED_OBJECT_READS) {
-            this.failProvenanceOverflow(
-              `Captured object read provenance exceeds limit (${MAX_CAPTURED_OBJECT_READS})`,
-              MAX_CAPTURED_OBJECT_READS,
-            );
+            const overflow = {
+              message: `Captured object read provenance exceeds limit (${MAX_CAPTURED_OBJECT_READS})`,
+              limit: MAX_CAPTURED_OBJECT_READS,
+            };
+            this.capturedProvenanceOverflow ??= overflow;
+            overflowToThrow ??= overflow;
+            break;
           }
           this.capturedObjectReads.set(key, structuredClone(entry));
         } else {
@@ -1086,10 +1142,13 @@ export class Access {
         const existing = this.capturedSetQueries.get(key);
         if (!existing) {
           if (this.capturedSetQueries.size >= MAX_CAPTURED_SET_QUERIES) {
-            this.failProvenanceOverflow(
-              `Captured set query provenance exceeds limit (${MAX_CAPTURED_SET_QUERIES})`,
-              MAX_CAPTURED_SET_QUERIES,
-            );
+            const overflow = {
+              message: `Captured set query provenance exceeds limit (${MAX_CAPTURED_SET_QUERIES})`,
+              limit: MAX_CAPTURED_SET_QUERIES,
+            };
+            this.capturedProvenanceOverflow ??= overflow;
+            overflowToThrow ??= overflow;
+            break;
           }
           this.capturedSetQueries.set(key, structuredClone(entry));
         } else {
@@ -1104,6 +1163,30 @@ export class Access {
         }
       }
     }
+    if (throwOnOverflow) {
+      if (overflowToThrow) {
+        this.failProvenanceOverflow(overflowToThrow.message, overflowToThrow.limit);
+      }
+      if (this.capturedProvenanceOverflow) {
+        this.assertProvenanceComplete();
+      }
+    }
+  }
+  adoptReads(other: Access) {
+    if (other.actorOwner !== this.actorOwner || (other.principal.owner !== this.principal.owner && !this.canReadScope(other.principal.owner)))
+      throw new PermissionDenied('Read context owner differs');
+    this.mergeCapturedProvenance(other, true);
+  }
+  /**
+   * Safe `finally`-path propagation of captured provenance, requirements, markings, and overflow flags
+   * from a forked `Access` without throwing and masking an in-flight error.
+   */
+  adoptCapturedProvenance(other: Access): void {
+    if (!this.capturingObjectReads) return;
+    if (other.actorOwner !== this.actorOwner || (other.principal.owner !== this.principal.owner && !this.canReadScope(other.principal.owner))) {
+      return;
+    }
+    this.mergeCapturedProvenance(other, false);
   }
   readMarkingsSnapshot(): string[] {
     return [...this.readMarkings].sort();

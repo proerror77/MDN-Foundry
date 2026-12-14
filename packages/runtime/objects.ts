@@ -709,7 +709,12 @@ export class Objects {
    * from one read. Undefined when the target type needs the per-source path: it has derived properties, row
    * policies of its own kind, or the relationship is too large to hold at once.
    */
-  async linkedTargets(sources: readonly ObjectRef[], link: string, as?: string): Promise<Map<string, ObjectData[]> | undefined> {
+  async linkedTargets(
+    sources: readonly ObjectRef[],
+    link: string,
+    as?: string,
+    linkedFields: readonly string[] = [],
+  ): Promise<Map<string, ObjectData[]> | undefined> {
     const sourceType = sources[0]?.type;
     if (!sourceType || sources.some(source => source.type !== sourceType) || processLogTarget(this.model, sourceType)) return undefined;
     const nav = this.model.navigation(sourceType, link, as), target = nav.target;
@@ -742,6 +747,8 @@ export class Objects {
     const targetScopesParam = bind(targetScopes);
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [target, sourceType]);
     const policy = this.access.rowSql(this.model, target, values, 'o.properties');
+    if (linkedFields.length) this.observeQueryFields(target, [target], linkedFields);
+    this.recordSetQueryFields(target, [target], linkedFields);
     const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C")
         l.${from}_id AS source_id,o.type,o.id,o.revision,o.properties
       FROM ${tables.links} l JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.type=l.${to}_type AND o.id=l.${to}_id
@@ -754,10 +761,27 @@ export class Objects {
     const fields = Object.keys(this.model.object(target).properties);
     for (const { source, object } of records) {
       this.access.readRow(this.model, object.ref.type, object.properties);
+      if (linkedFields.length) this.checkQueryCells(object, target, linkedFields);
       targets.get(key(source))?.push({ ...object, properties: Object.fromEntries(fields.map(field => [field,
         this.storedViewValue(object, target, field, field)])) });
     }
     return targets;
+  }
+  /** Records property-level cell rules, set-query provenance, and per-row cell checks for linked derived expressions. */
+  observeLinkedProperty(target: string, field: string, objects: readonly ObjectData[]): void {
+    if (!this.model.objects.has(target) || !this.access.canRead(this.model, target)) return;
+    const root = field.split('.')[0]!;
+    if (!Object.hasOwn(this.model.object(target).properties, root)) return;
+    this.observeQueryFields(target, [target], [root]);
+    this.recordSetQueryFields(target, [target], [root]);
+    const pk = this.model.object(target).primaryKey;
+    for (const object of objects) {
+      if (object.ref.type !== target) continue;
+      const cellProps = object.properties[pk] === null || object.properties[pk] === undefined
+        ? { ...object.properties, [pk]: object.ref.id }
+        : object.properties;
+      this.access.cell(this.model, target, root, cellProps);
+    }
   }
   async propertyVisible(ref:ObjectRef,field:string):Promise<boolean> {
     const object=await this.stored(ref);
@@ -779,15 +803,21 @@ export class Objects {
     }
     if (this.client === this.db.pool && [...byType.keys()].some(type => Object.values(this.model.object(type).properties).some(property => property.derived))) {
       const access = await this.access.fork();
-      const result = await this.db.transaction(async client => {
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-        const child = new Objects(this.db, this.model, access, client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.readBatch(refs);
-      });
-      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);
-      return result;
+      let adopted = false;
+      try {
+        const result = await this.db.transaction(async client => {
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+          const child = new Objects(this.db, this.model, access, client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.readBatch(refs);
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     const visible: ObjectData[] = [];
     for (const [type, ids] of byType) {
@@ -829,14 +859,21 @@ export class Objects {
   private async readObject(input: ObjectRef): Promise<ObjectData> {
     if(this.client===this.db.pool&&Object.values(this.model.object(input.type).properties).some(property=>property.derived)) {
       const access=await this.access.fork();
-      const result=await this.db.transaction(async client=>{
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
-        const child = new Objects(this.db,this.model,access,client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.read(input);
-      });
-      if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);return result;
+      let adopted = false;
+      try {
+        const result=await this.db.transaction(async client=>{
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
+          const child = new Objects(this.db,this.model,access,client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.read(input);
+        });
+        if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     return new DerivedProperties(this).enrich(await this.readStored(input));
   }
@@ -908,11 +945,17 @@ export class Objects {
    */
   private async kernelQuery(kernel: KernelClient, args: z.output<typeof querySchema>, offset: number) {
     const fork = await this.access.fork();
-    const result = await queryWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { query: args, offset });
-    if (!result) return undefined;
-    if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Query permissions changed');
-    this.access.adoptReads(fork);
-    return result;
+    let adopted = false;
+    try {
+      const result = await queryWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { query: args, offset });
+      if (!result) return undefined;
+      if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Query permissions changed');
+      this.access.adoptReads(fork);
+      adopted = true;
+      return result;
+    } finally {
+      if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(fork);
+    }
   }
   private shadowQuery(kernels: KernelUse, args: z.output<typeof querySchema>) {
     const offset = args.cursor ? referenceOffset(args.cursor) : 0;
@@ -964,14 +1007,21 @@ export class Objects {
     if(!args.filter&&!args.orderBy&&!derived&&!fields.some(field=>field.includes('.')))return this.queryStored(args, among);
     if(this.client===this.db.pool) {
       const access=await this.access.fork();
-      const result=await this.db.transaction(async client=>{
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
-        const child = new Objects(this.db,this.model,access,client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.queryObjects(args,complete,among);
-      });
-      if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Query permissions changed');
-      this.access.adoptReads(access);return result;
+      let adopted = false;
+      try {
+        const result=await this.db.transaction(async client=>{
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
+          const child = new Objects(this.db,this.model,access,client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.queryObjects(args,complete,among);
+        });
+        if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Query permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     const evaluator = new DerivedProperties(this);
     const definitions = this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties;
@@ -1543,11 +1593,17 @@ export class Objects {
   /** The targets from the kernel, read with a fork of the access as `kernelQuery` reads a page. */
   private async kernelFollow(kernel: KernelClient, ref: ObjectRef, link: string, view: string, maximum: number) {
     const fork = await this.access.fork();
-    const targets = await followWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { ref, link, view, maximum });
-    if (!targets) return undefined;
-    if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Derived result permissions changed');
-    this.access.adoptReads(fork);
-    return targets;
+    let adopted = false;
+    try {
+      const targets = await followWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { ref, link, view, maximum });
+      if (!targets) return undefined;
+      if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Derived result permissions changed');
+      this.access.adoptReads(fork);
+      adopted = true;
+      return targets;
+    } finally {
+      if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(fork);
+    }
   }
   /** A mandatory relationship guard needs to distinguish a complete empty result from filtered targets. */
   async readCompleteRelationship(ref: ObjectRef, link: string): Promise<{ items: ObjectData[]; complete: boolean }> {
@@ -1580,14 +1636,21 @@ export class Objects {
     const nav = this.model.navigation(ref.type, link, view);
     if(this.client===this.db.pool&&[ref.type,nav.target].some(type=>Object.values(this.model.object(type).properties).some(property=>property.derived))) {
       const access=await this.access.fork();
-      const result=await this.db.transaction(async client=>{
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
-        const child = new Objects(this.db,this.model,access,client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.follow(ref,link,view,maximum);
-      });
-      if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);return result;
+      let adopted = false;
+      try {
+        const result=await this.db.transaction(async client=>{
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
+          const child = new Objects(this.db,this.model,access,client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.follow(ref,link,view,maximum);
+        });
+        if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     this.lastReadOwner = undefined;
     await this.read(ref); this.access.read(this.model, nav.target); this.access.rowRule(this.model, nav.target); this.access.definition(this.model, 'link', nav.link);
@@ -1655,15 +1718,21 @@ export class Objects {
       )
     ) {
       const access = await this.access.fork();
-      const result = await this.db.transaction(async client => {
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-        const child = new Objects(this.db, this.model, access, client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.followPageObjects(ref, link, view, controls);
-      });
-      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);
-      return result;
+      let adopted = false;
+      try {
+        const result = await this.db.transaction(async client => {
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+          const child = new Objects(this.db, this.model, access, client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.followPageObjects(ref, link, view, controls);
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
 
     this.lastReadOwner = undefined;
@@ -2130,15 +2199,21 @@ export class Objects {
       && Object.values(this.model.object(sourceType).properties).some(property => property.derived);
     if (this.client === this.db.pool && (targetHasDerived || (!options.sourcesVerified && sourceHasDerived))) {
       const access = await this.access.fork();
-      const result = await this.db.transaction(async client => {
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-        const child = new Objects(this.db, this.model, access, client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.followBatch(sources, link, sourceType, effectiveView, options);
-      });
-      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);
-      return result;
+      let adopted = false;
+      try {
+        const result = await this.db.transaction(async client => {
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+          const child = new Objects(this.db, this.model, access, client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.followBatch(sources, link, sourceType, effectiveView, options);
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     this.access.read(this.model, sourceType);
     if (sourceType !== scenarioMetadataType) this.access.rowRule(this.model, sourceType);

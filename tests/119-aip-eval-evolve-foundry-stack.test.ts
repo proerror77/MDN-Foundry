@@ -4263,3 +4263,878 @@ test('14. [P1-4A/P1-4B] FORCE RLS trial receipt authorization closes zero-row ne
   )).items.length;
   assert.equal(afterCount, beforeCount, 'Provenance capture LimitExceededError must NOT persist a partial receipt');
 });
+
+test('15. [P1-5A/P1-5B/P1-5C] FORCE RLS trial receipt authorization closes fork-throw provenance drops (X6 regex deadline oracle, X5 caught forked >2000-row overflow), Step 8b multi-team/per-user/equals creator self-lockout (X1a, X1c) while preserving TightenRecord tightening, ObjectSets.referenceAggregate (X2a/X2b/X2c), and derived linkedTargets (X3)', async t => {
+  setPublishedMode(t);
+  const f = await fixture();
+  t.after(f.close);
+
+  const document = structuredClone(f.model.document);
+  document.version = '6';
+  document.objectTypes = [
+    {
+      apiName: 'TestRecord',
+      displayName: 'TestRecord',
+      description: 'Multi-team op:member row-policy record',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        name: { description: 'Name', required: true, schema: { type: 'string' } },
+        team: { description: 'Team policy key', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'OwnedRecord',
+      displayName: 'OwnedRecord',
+      description: 'Per-user op:subject row-policy record',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        owner: { description: 'Owner subject', required: true, schema: { type: 'string' } },
+        note: { description: 'Owner note', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'EqualsRecord',
+      displayName: 'EqualsRecord',
+      description: 'Static op:equals row-policy record',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        status: { description: 'Status', required: true, schema: { type: 'string' } },
+        note: { description: 'Note', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'PropPolicyRecord',
+      displayName: 'PropPolicyRecord',
+      description: 'Per-row object_policies.properties.secretNote gated on team=public OR member(team)',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        team: { description: 'Team policy key', required: true, schema: { type: 'string' } },
+        secretNote: { description: 'Optional secret note', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'GlobalPropSecRecord',
+      displayName: 'GlobalPropSecRecord',
+      description: 'Global property_security on optional secretCode',
+      primaryKey: 'id',
+      titleProperty: 'label',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        label: { description: 'Label', required: true, schema: { type: 'string' } },
+        secretCode: { description: 'Optional secret code', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'TightenRecord',
+      displayName: 'TightenRecord',
+      description: 'Initially unprotected record tightened post-trial',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        team: { description: 'Team', required: true, schema: { type: 'string' } },
+        note: { description: 'Tightened note', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'SecretChild',
+      displayName: 'SecretChild',
+      description: 'Row-policy protected child for derived linkedTargets X3 probe',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        team: { description: 'Team policy key', required: true, schema: { type: 'string' } },
+        secretNote: { description: 'Child secret note', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'DerivedHost',
+      displayName: 'DerivedHost',
+      description: 'Host object with derived count over row-policy protected SecretChild',
+      primaryKey: 'id',
+      titleProperty: 'label',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        label: { description: 'Label', required: true, schema: { type: 'string' } },
+        secretChildCount: {
+          description: 'Derived count of authorized SecretChild links',
+          required: false,
+          schema: { type: 'integer' },
+          derived: {
+            op: 'linked',
+            path: [{ link: 'secretChildren' }],
+            aggregate: 'count',
+          },
+        },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'DerivedPropHost',
+      displayName: 'DerivedPropHost',
+      description: 'Host object with derived linked select property over PropPolicyRecord',
+      primaryKey: 'id',
+      titleProperty: 'label',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        label: { description: 'Label', required: true, schema: { type: 'string' } },
+        primarySecretNote: {
+          description: 'Derived secretNote from linked PropPolicyRecord',
+          required: false,
+          schema: { type: 'string' },
+          derived: {
+            op: 'linked',
+            path: [{ link: 'primaryProp' }],
+            aggregate: 'select',
+            property: 'secretNote',
+          },
+        },
+      },
+      interfaces: {},
+    },
+  ];
+  document.linkTypes = [
+    {
+      apiName: 'HasSecretChild',
+      description: 'Links DerivedHost to SecretChild',
+      from: { type: 'DerivedHost', name: 'secretChildren', cardinality: 'many' },
+      to: { type: 'SecretChild', name: 'host', cardinality: 'many' },
+    },
+    {
+      apiName: 'HasPrimaryProp',
+      description: 'To-one link from DerivedPropHost to PropPolicyRecord',
+      from: { type: 'DerivedPropHost', name: 'primaryProp', cardinality: 'one' },
+      to: { type: 'PropPolicyRecord', name: 'propHosts', cardinality: 'many' },
+    },
+  ];
+  document.dataSources = [];
+  document.functionTypes = [
+    {
+      apiName: 'ValidateEdit',
+      description: 'Validates TestRecord edit',
+      parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+      returns: { type: 'boolean' },
+    },
+    {
+      apiName: 'RunProbeQuery',
+      description: 'Runs an arbitrary Objects.query probe inside the trial Scenario',
+      parameters: {
+        type: 'object',
+        properties: {
+          object: objectParameter,
+          probeQuery: { type: 'object' },
+        },
+        required: ['object', 'probeQuery'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+    {
+      apiName: 'RunProbeAggregate',
+      description: 'Runs an arbitrary ObjectSets.aggregate probe inside the trial Scenario',
+      parameters: {
+        type: 'object',
+        properties: {
+          object: objectParameter,
+          probeAggregate: { type: 'object' },
+        },
+        required: ['object', 'probeAggregate'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+    {
+      apiName: 'CatchingForkedOverflow',
+      description: 'Runs a forked query exceeding 2,000 rows and catches or wraps the LimitExceededError',
+      parameters: {
+        type: 'object',
+        properties: {
+          object: objectParameter,
+          rethrowWrapped: { type: 'boolean' },
+        },
+        required: ['object'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+  ];
+  document.actionTypes = [
+    {
+      apiName: 'StageEdit',
+      description: 'Stage edit on TestRecord in Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' } },
+        required: ['object', 'revision'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'TestRecord' },
+      submissionCriteria: [],
+      result: { type: 'TestRecord', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'object' },
+          expectedRevision: { parameter: 'revision' },
+          properties: { name: { literal: 'isolated edit' } },
+        },
+      ],
+    },
+    {
+      apiName: 'MergeEdit',
+      description: 'Merge TestRecord Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' }, scenarioId: { type: 'string' } },
+        required: ['object', 'revision', 'scenarioId'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'TestRecord' },
+      submissionCriteria: [],
+      result: { type: 'TestRecord', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'applyScenario',
+          scenario: { parameter: 'scenarioId' },
+          expectedRevision: { parameter: 'revision' },
+          objectTypes: ['TestRecord'],
+          linkTypes: [],
+        },
+      ],
+    },
+  ];
+
+  const capabilities = {
+    ...assembleRuntime(
+      f.db,
+      document.functionTypes,
+      new Map<string, FunctionHandler>([
+        [
+          'ValidateEdit',
+          async (input, context) => {
+            const obj = await context.objects.read(input.object as { type: string; id: string });
+            return obj.properties.name === 'isolated edit';
+          },
+        ],
+        [
+          'RunProbeQuery',
+          async (input, context) => {
+            const target = await context.objects.read(input.object as { type: string; id: string });
+            const res = await context.objects.query(input.probeQuery as any);
+            return {
+              passed: target.properties.name === 'isolated edit',
+              score: 1.0,
+              count: res.items.length,
+              ids: res.items.map(item => item.ref.id),
+              props: res.items.map(item => item.properties),
+            };
+          },
+        ],
+        [
+          'RunProbeAggregate',
+          async (input, context) => {
+            const target = await context.objects.read(input.object as { type: string; id: string });
+            const agg = await new ObjectSets((context.objects as Objects).db).aggregate(
+              context.objects.access,
+              context.objects.model,
+              input.probeAggregate,
+            );
+            return {
+              passed: target.properties.name === 'isolated edit',
+              score: 1.0,
+              count: agg.count,
+              items: agg.items,
+            };
+          },
+        ],
+        [
+          'CatchingForkedOverflow',
+          async (input, context) => {
+            const target = await context.objects.read(input.object as { type: string; id: string });
+            try {
+              // orderBy forces Objects.queryObjects to fork this.access before reading >2,000 rows.
+              await context.objects.query({
+                type: 'GlobalPropSecRecord',
+                orderBy: [{ property: 'label', direction: 'asc' }],
+                limit: 100,
+              });
+              return { passed: target.properties.name === 'isolated edit', score: 1.0, caught: false };
+            } catch (error) {
+              if (input.rethrowWrapped === true) {
+                throw new Error(`wrapped-non-provenance: ${error instanceof Error ? error.message : String(error)}`);
+              }
+              return {
+                passed: target.properties.name === 'isolated edit',
+                score: 1.0,
+                caught: true,
+                caughtMessage: error instanceof Error ? error.message : String(error),
+              };
+            }
+          },
+        ],
+      ]),
+    ),
+    projectTaskResult: (result: unknown) => result,
+  };
+
+  const parsedDoc = ontologySchema.safeParse(document);
+  assert.ok(parsedDoc.success, JSON.stringify(parsedDoc.error?.issues));
+  const model = await f.metadata.publish(document, capabilities, f.publisher);
+
+  const orgId = 'acme';
+  const orgOwner = `org:${orgId}`;
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.organizations(id, display_name, status, created_by)
+     VALUES ($1, 'Acme Corp', 'active', 'alice') ON CONFLICT DO NOTHING`,
+    [orgId],
+  );
+  for (const [member, role] of [['alice', 'admin'], ['bob', 'editor'], ['carol', 'editor']] as const) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.organization_members(organization_id, member_owner, role, added_by)
+       VALUES ($1, $2, $3, 'alice') ON CONFLICT DO NOTHING`,
+      [orgId, member, role],
+    );
+  }
+
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy)
+     VALUES
+       ($1, 'TestRecord', $2::jsonb),
+       ($1, 'OwnedRecord', $3::jsonb),
+       ($1, 'EqualsRecord', $4::jsonb),
+       ($1, 'PropPolicyRecord', $5::jsonb),
+       ($1, 'SecretChild', $6::jsonb)`,
+    [
+      document.id,
+      JSON.stringify({
+        read: {
+          all: [],
+          any: [
+            { op: 'equals', property: 'team', value: 'public' },
+            { op: 'member', property: 'team' },
+          ],
+        },
+        properties: {},
+      }),
+      JSON.stringify({
+        read: {
+          all: [{ op: 'subject', property: 'owner' }],
+          any: [],
+        },
+        properties: {},
+      }),
+      JSON.stringify({
+        read: {
+          all: [{ op: 'equals', property: 'status', value: 'active' }],
+          any: [],
+        },
+        properties: {},
+      }),
+      JSON.stringify({
+        properties: {
+          secretNote: {
+            all: [],
+            any: [
+              { op: 'equals', property: 'team', value: 'public' },
+              { op: 'member', property: 'team' },
+            ],
+          },
+        },
+      }),
+      JSON.stringify({
+        read: {
+          all: [],
+          any: [
+            { op: 'equals', property: 'team', value: 'public' },
+            { op: 'member', property: 'team' },
+          ],
+        },
+        properties: {},
+      }),
+    ],
+  );
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.property_security(ontology, type, property)
+     VALUES ($1, 'GlobalPropSecRecord', 'secretCode')`,
+    [document.id],
+  );
+
+  // alice: full grants + GlobalPropSecRecord/secretCode + group exec.
+  await setGrants(f.db, 'alice', [
+    ...businessGrants(model),
+    { resource: document.id, permission: 'manage_definition' },
+    { resource: `${document.id}/property/GlobalPropSecRecord/secretCode`, permission: 'view_property' },
+  ]);
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+     VALUES ('alice', 'group', 'exec'), ('bob', 'group', 'legal')
+     ON CONFLICT DO NOTHING`,
+  );
+
+  // bob & carol: edit_definition + view_objects on all types + functions + actions, NO exec group, NO GlobalPropSecRecord/secretCode grant.
+  const memberGrants = [
+    { resource: document.id, permission: 'edit_definition' as const },
+    { resource: `${document.id}/object/TestRecord`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/OwnedRecord`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/EqualsRecord`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/PropPolicyRecord`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/GlobalPropSecRecord`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/TightenRecord`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/SecretChild`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/DerivedHost`, permission: 'view_objects' as const },
+    { resource: `${document.id}/object/DerivedPropHost`, permission: 'view_objects' as const },
+    { resource: `${document.id}/function/ValidateEdit`, permission: 'execute_function' as const },
+    { resource: `${document.id}/function/RunProbeQuery`, permission: 'execute_function' as const },
+    { resource: `${document.id}/function/RunProbeAggregate`, permission: 'execute_function' as const },
+    { resource: `${document.id}/function/CatchingForkedOverflow`, permission: 'execute_function' as const },
+    { resource: `${document.id}/action/StageEdit`, permission: 'apply_action' as const },
+    { resource: `${document.id}/action/MergeEdit`, permission: 'apply_action' as const },
+  ];
+  await setGrants(f.db, 'bob', memberGrants);
+  await setGrants(f.db, 'carol', memberGrants);
+
+  await setModelClearance(f.db, {
+    owner: orgOwner,
+    provider: baselineModel.provider,
+    model: baselineModel.name,
+    active: true,
+    clearance: { sensitivity: 'CONFIDENTIAL', compartments: [...ownerClassification.compartments] },
+  });
+
+  const fixtureObj = { ...f, document, model, capabilities, grantClearance: async () => {} };
+  const rlsDb = await createForceRlsDb(t, fixtureObj as unknown as Awaited<ReturnType<typeof setupEvolveInstallation>>);
+  const { driver } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, fixtureObj as unknown as Awaited<ReturnType<typeof setupEvolveInstallation>>, {
+    db: rlsDb,
+    driver,
+    extraTokens: {
+      'alice-token': { owner: 'alice', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'bob-token': { owner: 'bob', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'carol-token': { owner: 'carol', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+    },
+  });
+
+  const aliceOrgAccess = (await rlsDb.withOwner('alice', () =>
+    Access.load(rlsDb, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] }, undefined, [document.id]),
+  )).forOrganization(orgId);
+  const bobOrgAccess = (await rlsDb.withOwner('bob', () =>
+    Access.load(rlsDb, { owner: 'bob', scopes: ['ontology:read', 'ontology:write'] }, undefined, [document.id]),
+  )).forOrganization(orgId);
+  const aliceSeed = new Objects(rlsDb, model, aliceOrgAccess);
+  const bobSeed = new Objects(rlsDb, model, bobOrgAccess);
+
+  await rlsDb.withOwner('alice', async () => {
+    await aliceSeed.create({ type: 'TestRecord', id: 'public-1' }, { id: 'public-1', team: 'public', name: 'public-1' });
+    await aliceSeed.create({ type: 'TestRecord', id: 'secret-row' }, { id: 'secret-row', team: 'exec', name: 'EXEC-ROW-SECRET' });
+    await aliceSeed.create({ type: 'OwnedRecord', id: 'o-alice' }, { id: 'o-alice', owner: 'alice', note: 'ALICE-OWNED' });
+    await aliceSeed.create({ type: 'EqualsRecord', id: 'e-active' }, { id: 'e-active', status: 'active', note: 'ACTIVE-1' });
+    await aliceSeed.create({ type: 'PropPolicyRecord', id: 'p-exec' }, { id: 'p-exec', team: 'exec', secretNote: 'LAUNCH-CODE-999' });
+    await aliceSeed.create({ type: 'PropPolicyRecord', id: 'p-empty' }, { id: 'p-empty', team: 'exec' });
+    await aliceSeed.create({ type: 'PropPolicyRecord', id: 'p-public' }, { id: 'p-public', team: 'public', secretNote: 'PUBLIC-NOTE-1' });
+    await aliceSeed.create({ type: 'PropPolicyRecord', id: 'p-backtrack' }, { id: 'p-backtrack', team: 'exec', secretNote: `${'a'.repeat(30)}!` });
+    await aliceSeed.create({ type: 'GlobalPropSecRecord', id: 'g-empty' }, { id: 'g-empty', label: 'g-empty' });
+    await aliceSeed.create({ type: 'TightenRecord', id: 't-exec' }, { id: 't-exec', team: 'exec', note: 'TIGHTEN-SECRET-1' });
+    await aliceSeed.create({ type: 'DerivedHost', id: 'host-0' }, { id: 'host-0', label: 'host-zero-children' });
+    await aliceSeed.create({ type: 'DerivedPropHost', id: 'prop-host-0' }, { id: 'prop-host-0', label: 'host-zero-props' });
+    await aliceSeed.create({ type: 'DerivedPropHost', id: 'prop-host-empty' }, { id: 'prop-host-empty', label: 'host-p-empty' });
+    await aliceSeed.link({
+      type: 'HasPrimaryProp',
+      from: { type: 'DerivedPropHost', id: 'prop-host-empty' },
+      to: { type: 'PropPolicyRecord', id: 'p-empty' },
+    });
+  });
+  await rlsDb.withOwner('bob', async () => {
+    await bobSeed.create({ type: 'TestRecord', id: 'legal-1' }, { id: 'legal-1', team: 'legal', name: 'LEGAL-ROW-1' });
+    await bobSeed.create({ type: 'OwnedRecord', id: 'o-bob' }, { id: 'o-bob', owner: 'bob', note: 'BOB-OWNED' });
+    await bobSeed.create({ type: 'PropPolicyRecord', id: 'p-legal' }, { id: 'p-legal', team: 'legal', secretNote: 'LEGAL-SECRET-1' });
+    await bobSeed.create({ type: 'SecretChild', id: 'sc-legal' }, { id: 'sc-legal', team: 'legal', secretNote: 'LEGAL-CHILD-1' });
+  });
+  // Insert an inactive EqualsRecord directly in org scope to verify op:'equals' never locks out creator.
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.objects(projection, owner, type, id, revision, properties)
+     VALUES ($1, $2, 'EqualsRecord', 'e-inactive', 1, $3::jsonb)`,
+    [model.projection, orgOwner, JSON.stringify({ id: 'e-inactive', status: 'inactive', note: 'INACTIVE-1' })],
+  );
+
+  const wf = await gw.callService<{ id: string; revision: number }>(
+    'save_workflow',
+    {
+      _organization: orgId,
+      name: 'Round5 Guard WF',
+      steps: [],
+      proposal: {
+        name: 'ProposeEdit',
+        goal: baseGoal,
+        actions: ['StageEdit'],
+        functions: ['ValidateEdit'],
+        mergeAction: 'MergeEdit',
+        mergeObjectParameter: 'object',
+        validation: { function: 'ValidateEdit', objectParameter: 'object' },
+        reviewers: ['independent-reviewer'],
+        llm: baselineLlm,
+      },
+    },
+    200,
+    'alice-token',
+  );
+  await gw.callService('publish_workflow', { _organization: orgId, id: wf.id, revision: 1, targetType: 'TestRecord' }, 200, 'alice-token');
+
+  const assertReadableAndListed = async (label: string, receipt: any, actorToken: string) => {
+    const httpGet = await gw.callService<any>(
+      'get_trial_workflow_receipt',
+      { _organization: orgId, receiptId: receipt.receiptId },
+      200,
+      actorToken,
+    );
+    assert.deepEqual(httpGet, receipt, `${label}: HTTP getReceipt must return 200 with exact receipt`);
+    const mcpGet = await gw.callMcpTool<any>(
+      'ontology_get_trial_workflow_receipt',
+      { _organization: orgId, receiptId: receipt.receiptId },
+      actorToken,
+    );
+    assert.equal(mcpGet.isError, undefined, `${label}: MCP getReceipt must succeed`);
+    assert.deepEqual(mcpGet.data, receipt, `${label}: MCP getReceipt must return exact receipt`);
+
+    const httpList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+      'list_trial_workflow_receipts',
+      { _organization: orgId, workflowId: wf.id, limit: 100 },
+      200,
+      actorToken,
+    );
+    assert.equal(
+      httpList.items.some(item => item.receiptId === receipt.receiptId),
+      true,
+      `${label}: HTTP listReceipts must include ${receipt.receiptId}`,
+    );
+    const mcpList = await gw.callMcpTool<{ items: Array<{ receiptId: string }> }>(
+      'ontology_list_trial_workflow_receipts',
+      { _organization: orgId, workflowId: wf.id, limit: 100 },
+      actorToken,
+    );
+    assert.equal(mcpList.isError, undefined, `${label}: MCP listReceipts must succeed`);
+    assert.equal(
+      mcpList.data.items.some(item => item.receiptId === receipt.receiptId),
+      true,
+      `${label}: MCP listReceipts must include ${receipt.receiptId}`,
+    );
+  };
+
+  const assertBlockedAndExcluded = async (label: string, receiptId: string, actorToken: string) => {
+    await gw.callService<any>(
+      'get_trial_workflow_receipt',
+      { _organization: orgId, receiptId },
+      403,
+      actorToken,
+    );
+    const mcpGet = await gw.callMcpTool<any>(
+      'ontology_get_trial_workflow_receipt',
+      { _organization: orgId, receiptId },
+      actorToken,
+    );
+    assert.equal(mcpGet.isError, true, `${label}: MCP getReceipt must return isError=true`);
+
+    const httpList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+      'list_trial_workflow_receipts',
+      { _organization: orgId, workflowId: wf.id, limit: 100 },
+      200,
+      actorToken,
+    );
+    assert.equal(
+      httpList.items.some(item => item.receiptId === receiptId),
+      false,
+      `${label}: HTTP listReceipts must exclude ${receiptId}`,
+    );
+    const mcpList = await gw.callMcpTool<{ items: Array<{ receiptId: string }> }>(
+      'ontology_list_trial_workflow_receipts',
+      { _organization: orgId, workflowId: wf.id, limit: 100 },
+      actorToken,
+    );
+    assert.equal(mcpList.isError, undefined);
+    assert.equal(
+      mcpList.data.items.some(item => item.receiptId === receiptId),
+      false,
+      `${label}: MCP listReceipts must exclude ${receiptId}`,
+    );
+  };
+
+  const runQueryTrial = async (name: string, probeQuery: Record<string, unknown>, actorToken = 'alice-token') =>
+    gw.callService<any>(
+      'trial_workflow_step',
+      {
+        _organization: orgId,
+        workflowId: wf.id,
+        baseRevision: 1,
+        cases: [{
+          name,
+          object: { type: 'TestRecord', id: 'public-1' },
+          evalFunctions: [{ functionName: 'RunProbeQuery', input: { probeQuery } }],
+        }],
+      },
+      200,
+      actorToken,
+    );
+
+  const runAggregateTrial = async (name: string, probeAggregate: Record<string, unknown>, actorToken = 'alice-token') =>
+    gw.callService<any>(
+      'trial_workflow_step',
+      {
+        _organization: orgId,
+        workflowId: wf.id,
+        baseRevision: 1,
+        cases: [{
+          name,
+          object: { type: 'TestRecord', id: 'public-1' },
+          evalFunctions: [{ functionName: 'RunProbeAggregate', input: { probeAggregate } }],
+        }],
+      },
+      200,
+      actorToken,
+    );
+
+  // [P1-5B] X1a: multi-team op:'member' org with bob's legal-1 row already present (and legal-2 added later).
+  const receiptX1a = await runQueryTrial('x1a-multi-team-member', {
+    type: 'TestRecord',
+    where: { id: 'secret-row', name: 'WRONG-NAME' },
+    select: ['id'],
+  });
+  assert.equal(receiptX1a.results[0].evalFunctions[0].output.count, 0);
+  await assertReadableAndListed('X1a alice with legal-1', receiptX1a, 'alice-token');
+  await assertBlockedAndExcluded('X1a carol blocked', receiptX1a.receiptId, 'carol-token');
+  await assertBlockedAndExcluded('X1a bob blocked', receiptX1a.receiptId, 'bob-token');
+  await rlsDb.withOwner('bob', async () => {
+    await bobSeed.create({ type: 'TestRecord', id: 'legal-2' }, { id: 'legal-2', team: 'legal', name: 'LEGAL-ROW-2' });
+  });
+  await assertReadableAndListed('X1a alice after legal-2 inserted', receiptX1a, 'alice-token');
+  await assertBlockedAndExcluded('X1a carol still blocked after legal-2', receiptX1a.receiptId, 'carol-token');
+
+  // [P1-5B] X1c: per-user op:'subject' org with bob's o-bob row present.
+  const receiptX1c = await runQueryTrial('x1c-subject-org', {
+    type: 'OwnedRecord',
+    where: { id: 'o-alice' },
+    select: ['id'],
+  });
+  assert.deepEqual(receiptX1c.results[0].evalFunctions[0].output.ids, ['o-alice']);
+  await assertReadableAndListed('X1c alice with o-bob', receiptX1c, 'alice-token');
+  await assertBlockedAndExcluded('X1c bob blocked', receiptX1c.receiptId, 'bob-token');
+  await assertBlockedAndExcluded('X1c carol blocked', receiptX1c.receiptId, 'carol-token');
+
+  // [P1-5B] op:'equals' org with inactive row e-inactive present.
+  const receiptEquals = await runQueryTrial('x1d-equals-org', {
+    type: 'EqualsRecord',
+    where: { id: 'e-active' },
+    select: ['id'],
+  });
+  assert.deepEqual(receiptEquals.results[0].evalFunctions[0].output.ids, ['e-active']);
+  await assertReadableAndListed('EqualsRecord alice with e-inactive', receiptEquals, 'alice-token');
+
+  // [P1-5B] Post-trial policy tightening (TightenRecord): policyDigest change MUST still trigger SQL check and block carol!
+  const receiptTighten = await runQueryTrial('r5-post-trial-tighten', {
+    type: 'TightenRecord',
+    where: { id: 't-exec', note: null },
+    select: ['id'],
+  }, 'carol-token');
+  assert.equal(receiptTighten.results[0].evalFunctions[0].output.count, 0);
+  await assertReadableAndListed('TightenRecord carol before tightening', receiptTighten, 'carol-token');
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy)
+     VALUES ($1, 'TightenRecord', $2::jsonb)`,
+    [
+      document.id,
+      JSON.stringify({
+        properties: {
+          note: {
+            all: [],
+            any: [
+              { op: 'equals', property: 'team', value: 'public' },
+              { op: 'member', property: 'team' },
+            ],
+          },
+        },
+      }),
+    ],
+  );
+  await assertReadableAndListed('TightenRecord alice after tightening', receiptTighten, 'alice-token');
+  await assertBlockedAndExcluded('TightenRecord carol blocked after tightening', receiptTighten.receiptId, 'carol-token');
+
+  // [P1-5A] X6: regex deadline error-oracle inside forked queryObjects on PropPolicyRecord.secretNote.
+  const receiptX6 = await runQueryTrial('x6-regex-deadline-oracle', {
+    type: 'PropPolicyRecord',
+    filter: { op: 'regex', property: 'secretNote', value: '^(a+)+$' },
+    select: ['id'],
+  });
+  assert.ok(
+    /regular expression|timed out|deadline/i.test(String(receiptX6.results[0].evalFunctions[0].error ?? '')),
+    `X6 expected regex timeout error in evalFunctions[0].error, got: ${JSON.stringify(receiptX6.results[0].evalFunctions[0])}`,
+  );
+  await assertReadableAndListed('X6 alice with p-legal present', receiptX6, 'alice-token');
+  await assertBlockedAndExcluded('X6 carol blocked', receiptX6.receiptId, 'carol-token');
+
+  // [P1-5C] X2a: ObjectSets.aggregate fallback on PropPolicyRecord p-empty (secretNote absent).
+  const receiptX2a = await runAggregateTrial('x2a-agg-prop-policy-p-empty', {
+    set: { op: 'query', query: { type: 'PropPolicyRecord', where: { id: 'p-empty' } } },
+    metrics: { noteCount: { op: 'count', property: 'secretNote' } },
+  });
+  assert.equal(receiptX2a.results[0].evalFunctions[0].output.count, 1);
+  assert.equal(receiptX2a.results[0].evalFunctions[0].output.items[0].metrics.noteCount, 0);
+  await assertReadableAndListed('X2a alice pre-update', receiptX2a, 'alice-token');
+  await assertBlockedAndExcluded('X2a carol pre-update', receiptX2a.receiptId, 'carol-token');
+
+  // [P1-5C] X2b: ObjectSets.aggregate composite union on GlobalPropSecRecord g-empty (secretCode absent).
+  const receiptX2b = await runAggregateTrial('x2b-agg-union-global-g-empty', {
+    set: {
+      op: 'union',
+      sets: [
+        { op: 'refs', objects: [{ type: 'GlobalPropSecRecord', id: 'g-empty' }] },
+        { op: 'query', query: { type: 'GlobalPropSecRecord', where: { id: 'g-empty' } } },
+      ],
+    },
+    metrics: { codeCount: { op: 'count', property: 'secretCode' } },
+  });
+  assert.equal(receiptX2b.results[0].evalFunctions[0].output.count, 1);
+  assert.equal(receiptX2b.results[0].evalFunctions[0].output.items[0].metrics.codeCount, 0);
+  await assertReadableAndListed('X2b alice pre-update', receiptX2b, 'alice-token');
+  await assertBlockedAndExcluded('X2b carol pre-update', receiptX2b.receiptId, 'carol-token');
+
+  // [P1-5C] X2c: 0-row ObjectSets.aggregate on PropPolicyRecord.
+  const receiptX2c = await runAggregateTrial('x2c-agg-zero-row-prop-policy', {
+    set: { op: 'query', query: { type: 'PropPolicyRecord', where: { id: 'p-exec', secretNote: null } } },
+    metrics: { noteCount: { op: 'count', property: 'secretNote' } },
+  });
+  assert.equal(receiptX2c.results[0].evalFunctions[0].output.count, 0);
+  await assertReadableAndListed('X2c alice pre-update', receiptX2c, 'alice-token');
+  await assertBlockedAndExcluded('X2c carol pre-update', receiptX2c.receiptId, 'carol-token');
+
+  // [P1-5C] X3: DerivedProperties.prefetch -> Objects.linkedTargets 0-count oracle on SecretChild
+  // and linked expression.property oracle on PropPolicyRecord (0-row + p-empty).
+  const receiptX3 = await runQueryTrial('x3-derived-linked-targets-zero-count', {
+    type: 'DerivedHost',
+    where: { id: 'host-0' },
+  });
+  assert.equal(receiptX3.results[0].evalFunctions[0].output.count, 1);
+  assert.equal(receiptX3.results[0].evalFunctions[0].output.props[0].secretChildCount, 0);
+  await assertReadableAndListed('X3 alice with sc-legal present', receiptX3, 'alice-token');
+  await assertBlockedAndExcluded('X3 carol blocked', receiptX3.receiptId, 'carol-token');
+
+  const receiptX3PropZero = await runQueryTrial('x3-derived-linked-prop-zero', {
+    type: 'DerivedPropHost',
+    where: { id: 'prop-host-0' },
+  });
+  assert.equal(receiptX3PropZero.results[0].evalFunctions[0].output.props[0].primarySecretNote, null);
+  await assertReadableAndListed('X3 linked prop zero alice', receiptX3PropZero, 'alice-token');
+  await assertBlockedAndExcluded('X3 linked prop zero carol blocked', receiptX3PropZero.receiptId, 'carol-token');
+
+  const receiptX3PropEmpty = await runQueryTrial('x3-derived-linked-prop-empty', {
+    type: 'DerivedPropHost',
+    where: { id: 'prop-host-empty' },
+  });
+  assert.equal(receiptX3PropEmpty.results[0].evalFunctions[0].output.props[0].primarySecretNote, null);
+  await assertReadableAndListed('X3 linked prop p-empty alice pre-update', receiptX3PropEmpty, 'alice-token');
+  await assertBlockedAndExcluded('X3 linked prop p-empty carol pre-update', receiptX3PropEmpty.receiptId, 'carol-token');
+
+  // Post-update check for X2a/X2b/X2c and X3 linked prop: populate p-empty & g-empty -> carol stays 403/excluded, alice stays 200.
+  await rlsDb.withOwner('alice', async () => {
+    const livePEmpty = await aliceSeed.read({ type: 'PropPolicyRecord', id: 'p-empty' });
+    await aliceSeed.edit({ type: 'PropPolicyRecord', id: 'p-empty' }, livePEmpty.revision, { secretNote: 'LATER-EXEC-NOTE' });
+    const liveGEmpty = await aliceSeed.read({ type: 'GlobalPropSecRecord', id: 'g-empty' });
+    await aliceSeed.edit({ type: 'GlobalPropSecRecord', id: 'g-empty' }, liveGEmpty.revision, { secretCode: 'LATER-GLOBAL-CODE' });
+  });
+  for (const [label, receipt] of [
+    ['X2a post-update', receiptX2a],
+    ['X2b post-update', receiptX2b],
+    ['X2c post-update', receiptX2c],
+    ['X3 linked prop p-empty post-update', receiptX3PropEmpty],
+  ] as const) {
+    await assertReadableAndListed(`${label} alice`, receipt, 'alice-token');
+    await assertBlockedAndExcluded(`${label} carol`, receipt.receiptId, 'carol-token');
+  }
+
+  // Non-regression: point-read receiptPublic remains 200 & listed for carol.
+  const receiptPublic = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'r5-point-read-public-ok',
+        object: { type: 'TestRecord', id: 'public-1' },
+        assertions: [{
+          kind: 'object_property',
+          object: { type: 'PropPolicyRecord', id: 'p-public' },
+          property: 'secretNote',
+          equals: 'PUBLIC-NOTE-1',
+        }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  await assertReadableAndListed('receiptPublic alice', receiptPublic, 'alice-token');
+  await assertReadableAndListed('receiptPublic carol', receiptPublic, 'carol-token');
+
+  // [P1-5A] X5: caught forked query exceeding 2,000 rows MUST fail closed (409 LimitExceededError) and persist 0 receipts
+  // BOTH when caught and swallowed AND when caught and rethrown as a wrapped non-provenance Error!
+  const beforeX5Count = (await gw.callService<{ items: Array<{ receiptId: string }> }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id, limit: 100 },
+    200,
+    'alice-token',
+  )).items.length;
+
+  await rlsDb.withOwner('alice', async () => {
+    const bulk = Array.from({ length: 2005 }, (_, idx) => ({
+      ref: { type: 'GlobalPropSecRecord', id: `x5-bulk-${idx}` },
+      properties: { id: `x5-bulk-${idx}`, label: `x5-bulk-${idx}` },
+    }));
+    await aliceSeed.createBatch(bulk);
+  });
+
+  for (const [caseName, rethrowWrapped] of [
+    ['x5-caught-forked-swallowed', false],
+    ['x5-caught-forked-wrapped', true],
+  ] as const) {
+    const res = await gw.callService<{ error?: string }>(
+      'trial_workflow_step',
+      {
+        _organization: orgId,
+        workflowId: wf.id,
+        baseRevision: 1,
+        cases: [{
+          name: caseName,
+          object: { type: 'TestRecord', id: 'public-1' },
+          evalFunctions: [{ functionName: 'CatchingForkedOverflow', input: { rethrowWrapped } }],
+        }],
+      },
+      409,
+      'alice-token',
+    );
+    assert.ok(
+      String(res.error ?? '').includes('Captured object read provenance exceeds limit'),
+      `${caseName}: expected 409 provenance LimitExceededError, got: ${JSON.stringify(res)}`,
+    );
+  }
+
+  const afterX5Count = (await gw.callService<{ items: Array<{ receiptId: string }> }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id, limit: 100 },
+    200,
+    'alice-token',
+  )).items.length;
+  assert.equal(afterX5Count, beforeX5Count, 'X5 caught forked provenance overflow must persist 0 receipts');
+});

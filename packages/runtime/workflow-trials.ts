@@ -429,6 +429,7 @@ const workflowTrialQueriedObjectTypeSchema = z.object({
   usesMember: z.boolean().default(false),
   usesMarkings: z.boolean().default(false),
   hasUnknownRule: z.boolean().default(false),
+  policyDigest: z.string().min(1).optional(),
 });
 
 const workflowTrialQueriedPropertySchema = z.object({
@@ -439,6 +440,7 @@ const workflowTrialQueriedPropertySchema = z.object({
   usesMember: z.boolean().default(false),
   usesMarkings: z.boolean().default(false),
   hasUnknownRule: z.boolean().default(false),
+  policyDigest: z.string().min(1).optional(),
 });
 
 const workflowTrialCreatorSecuritySchema = z.object({
@@ -1735,6 +1737,7 @@ export class WorkflowTrials {
               && (validationOutput as Record<string, unknown>).valid === true);
         } catch (error) {
           if (isProvenanceLimitError(error)) throw error;
+          branchAccess.assertProvenanceComplete();
           validationPassed = false;
           validationError = error instanceof Error ? error.message : String(error);
         }
@@ -1765,6 +1768,7 @@ export class WorkflowTrials {
             );
           } catch (error) {
             if (isProvenanceLimitError(error)) throw error;
+            branchAccess.assertProvenanceComplete();
             evalFunctionResults.push({
               functionName: ef.functionName,
               kind: 'other',
@@ -1832,6 +1836,13 @@ export class WorkflowTrials {
           if (fatalError === undefined) fatalError = error;
           batchAbort.abort(error);
           throw error;
+        }
+        try {
+          branchAccess.assertProvenanceComplete();
+        } catch (provenanceError) {
+          if (fatalError === undefined) fatalError = provenanceError;
+          batchAbort.abort(provenanceError);
+          throw provenanceError;
         }
         return {
           caseName: caseItem.name,
@@ -2656,7 +2667,7 @@ export class WorkflowTrials {
       classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
       const def = model.objects.get(snap.type);
       if (def) {
-        const fieldsForCls = snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties);
+        const fieldsForCls = snap.fields !== undefined ? snap.fields : Object.keys(snap.properties);
         for (const field of fieldsForCls) {
           classifications.push(def.properties[field]?.classification);
         }
@@ -2737,7 +2748,9 @@ export class WorkflowTrials {
     const liveObjects = new Map<string, { type: string; id: string }>();
     const snapshots = new Map<string, WorkflowTrialObjectSnapshot>();
     const propertiesByObject = new Map<string, Set<string>>();
+    const objectsWithExplicitFields = new Set<string>();
     const propertiesByType = new Map<string, Set<string>>();
+    const legacyMissingPerRowFields = !ctx.creatorSecurity;
 
     const addPropertyGrant = (type: string, property: string) => {
       objectTypes.add(type);
@@ -2776,9 +2789,12 @@ export class WorkflowTrials {
       if (!props) return;
       objectTypes.add(refObj.type);
       const effectiveFields = fields !== undefined ? [...new Set(fields)].sort() : undefined;
-      if (effectiveFields && effectiveFields.length > 0) {
-        addObjectFields(refObj.type, refObj.id, effectiveFields);
-      } else if (effectiveFields === undefined) {
+      if (effectiveFields !== undefined) {
+        objectsWithExplicitFields.add(`${refObj.type}\0${refObj.id}`);
+        if (effectiveFields.length > 0) {
+          addObjectFields(refObj.type, refObj.id, effectiveFields);
+        }
+      } else {
         addObjectFields(refObj.type, refObj.id, Object.keys(props));
       }
       const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
@@ -2933,7 +2949,9 @@ export class WorkflowTrials {
       classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
       const def = model.objects.get(snap.type);
       if (def) {
-        const fieldsForCls = snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties);
+        const fieldsForCls = !legacyMissingPerRowFields && snap.fields !== undefined
+          ? snap.fields
+          : (snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties));
         for (const field of fieldsForCls) {
           classifications.push(def.properties[field]?.classification);
         }
@@ -2952,7 +2970,9 @@ export class WorkflowTrials {
 
     // 7. Row-level object policies and property security on all embedded snapshots
     //    (snapshotCellAllowed avoids registering fictitious live-row deps for scenario-created synthetic fixtures).
-    //    [P1-3A] Always union propertiesByType into fieldsToCheck and never skip when snap.fields is [].
+    //    For Round-4+ receipts (with creatorSecurity), snap.fields captures the exact per-row visible cells
+    //    (preventing multi-team self-lockout when another team's row had a hidden property masked to null).
+    //    Legacy receipts lacking creatorSecurity retain fail-closed propertiesByType unioning.
     for (const snap of snapshots.values()) {
       if (!access.rowAllowed(model, snap.type, snap.properties)) {
         throw new PermissionDenied('Object policy denied access to trial receipt');
@@ -2960,9 +2980,11 @@ export class WorkflowTrials {
       const def = model.objects.get(snap.type)!;
       const typeCheckedFields = propertiesByType.get(snap.type);
       const fieldsToCheck = new Set<string>(
-        snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties),
+        !legacyMissingPerRowFields && snap.fields !== undefined
+          ? snap.fields
+          : (snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties)),
       );
-      if (typeCheckedFields) {
+      if (legacyMissingPerRowFields && typeCheckedFields) {
         for (const field of typeCheckedFields) fieldsToCheck.add(field);
       }
       for (const field of fieldsToCheck) {
@@ -3007,11 +3029,14 @@ export class WorkflowTrials {
         if (dynamicCls) {
           access.requireDataClassification(dynamicCls);
         }
-        const objFields = propertiesByObject.get(`${typeName}\0${liveRow.id}`);
+        const objKey = `${typeName}\0${liveRow.id}`;
+        const objFields = propertiesByObject.get(objKey);
         const fieldsToCheck = new Set<string>(
-          objFields && objFields.size > 0 ? objFields : Object.keys(liveRow.properties),
+          !legacyMissingPerRowFields && objectsWithExplicitFields.has(objKey)
+            ? (objFields ?? [])
+            : (objFields && objFields.size > 0 ? objFields : Object.keys(liveRow.properties)),
         );
-        if (typeCheckedFields) {
+        if (legacyMissingPerRowFields && typeCheckedFields) {
           for (const field of typeCheckedFields) fieldsToCheck.add(field);
         }
         for (const field of fieldsToCheck) {
@@ -3082,6 +3107,8 @@ export class WorkflowTrials {
       if (!effectiveRowPolicy.hasPolicy) continue;
       assertCreatorSuperset(effectiveRowPolicy, 'Object policy denied access to trial receipt');
       if (!currentRowPolicy.hasPolicy || !isLiveStoredType(typeName)) continue;
+      const rowPolicyChanged = !trialRowPolicy.policyDigest || trialRowPolicy.policyDigest !== currentRowPolicy.policyDigest;
+      if (!rowPolicyChanged) continue;
       const scopes = access.readScopesForType(model, typeName);
       if (!scopes.length) {
         throw new PermissionDenied(`Read scope denied for object type "${typeName}"`);
@@ -3114,6 +3141,8 @@ export class WorkflowTrials {
       const denialMsg = `Property security denied access to "${typeName}.${propName}" on trial receipt`;
       assertCreatorSuperset(effectivePropPolicy, denialMsg);
       if (!currentPropPolicy.hasPolicy || !isLiveStoredType(typeName)) continue;
+      const propPolicyChanged = !trialPolicy.policyDigest || trialPolicy.policyDigest !== currentPropPolicy.policyDigest;
+      if (!propPolicyChanged) continue;
       const scopes = access.readScopesForType(model, typeName);
       if (!scopes.length) {
         throw new PermissionDenied(`Read scope denied for object type "${typeName}"`);
