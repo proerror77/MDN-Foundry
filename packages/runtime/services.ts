@@ -154,6 +154,7 @@ import {
 } from './component-packages.js';
 import { listAppliedSchemaMigrations } from './online-migration.js';
 import {
+  DATA_HEALTH_DELIVERY_WRITE_SCOPE,
   DataHealthEngine,
   deleteDataHealthCheckSchema,
   evaluateDataHealthCheckSchema,
@@ -163,7 +164,7 @@ import {
   listDataHealthChecksSchema,
   listDataHealthEvaluationsSchema,
   readDataHealthMetricsSchema,
-  recordAlertDeliveryOutcomeSchema,
+  recordAlertDeliveryServiceSchema,
   registerDataHealthCheckServiceSchema,
   sweepPendingDataHealthAlertsSchema,
 } from './data-health.js';
@@ -566,10 +567,15 @@ export function ontologyServices(
     schema: S,
     write: boolean,
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
-    options?: { mcpOperatorRead?: true; httpOnly?: true },
+    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[] },
   ) => {
     const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
+      if (options?.requiredScopes) {
+        for (const scope of options.requiredScopes) {
+          requireScope(principal, scope);
+        }
+      }
       let access = await Access.load(db, principal);
       if (organizationId !== undefined) {
         access = access.forOrganization(organizationId);
@@ -2148,10 +2154,11 @@ export function ontologyServices(
   );
   register(
     'record_data_health_alert_delivery',
-    'Record an external egress delivery attempt outcome (reserved for F3 adapters) preserving immutable deliveryId, incrementing attempt count, rejecting HTTP 200 business errors, and keeping disconnects in reconcilable delivery_unknown.',
-    recordAlertDeliveryOutcomeSchema,
+    'Trusted delivery-adapter endpoint (requires data_health:delivery:write scope) to record external egress delivery attempt outcomes with bound deliveryId, attemptId, HTTP 2xx status, provider receipt, and structured businessCode verification.',
+    recordAlertDeliveryServiceSchema,
     true,
     async (a, input) => dataHealth.recordAlertDeliveryOutcome(a, await active(), input),
+    { httpOnly: true, requiredScopes: [DATA_HEALTH_DELIVERY_WRITE_SCOPE] },
   );
   return services;
 }

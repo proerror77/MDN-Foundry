@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
-import { Conflict, InvalidInput, NotFound } from '../packages/core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../packages/core/identity.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { timeSeriesRefJsonSchema } from '../packages/ontology/time-series.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -14,12 +14,15 @@ import { ChangeSubscriptions } from '../packages/runtime/change-subscriptions.js
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import {
   DATA_HEALTH_DELIVERY_SEMANTICS,
+  DATA_HEALTH_DELIVERY_WRITE_SCOPE,
   DATA_HEALTH_NOTIFY_CHANNEL,
   DATA_HEALTH_STATUS_CODE,
   DATA_HEALTH_TABLES,
   DATA_HEALTH_TIME_SERIES_SYNC,
   DATA_HEALTH_WAKE_PAYLOAD,
+  DataHealthDeliveryProofError,
   DataHealthEngine,
+  UnresolvedDataHealthDeliveriesError,
   dataHealthDedupKey,
   dataHealthDeliveryId,
   dataHealthSeriesId,
@@ -1161,10 +1164,17 @@ test('9. Regression (High): NOTIFY eigos_data_health emits ONLY opaque sensitive
   assert.ok(evaluation.alert.deliveryId);
 
   // Wait up to 3s for the PG NOTIFY broadcast.
-  await Promise.race([
-    notifyPromise,
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for PG NOTIFY')), 3000)),
-  ]);
+  let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      notifyPromise,
+      new Promise<never>((_, reject) => {
+        notifyTimer = setTimeout(() => reject(new Error('Timed out waiting for PG NOTIFY')), 3000);
+      }),
+    ]);
+  } finally {
+    if (notifyTimer) clearTimeout(notifyTimer);
+  }
 
   assert.equal(received.length, 1);
   assert.equal(received[0]!.channel, DATA_HEALTH_NOTIFY_CHANNEL);
@@ -1391,7 +1401,30 @@ test('11. Regression (Medium): Eliminate 200-row build history truncation — pr
   assert.equal(eval250.details.lastSuccessAt, successFinishedAt.toISOString());
   assert.equal(eval250.details.consecutiveFailures, 250);
 
-  // Verify earliest still-running build older than 250+ failed builds is still detected as STUCK_BUILD!
+  // Round-2 Fix #4: Add 70 more failed builds (320 total real consecutive failures > threshold 250) ->
+  // MUST report exact 320 (NO 251 cap distortion!) in measuredValue, details, message, and TimeSeries!
+  await insertFailedBatch(70, 15_000);
+  const eval320 = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: check.id },
+    { now: new Date(tEval.getTime() + 1_500) },
+  );
+  assert.equal(eval320.status, 'critical');
+  assert.equal(eval320.statusCode, 2);
+  assert.equal(eval320.reasonCode, 'LAST_BUILD_FAILED');
+  assert.equal(eval320.measuredValue, 320);
+  assert.equal(eval320.threshold, 250);
+  assert.equal(eval320.details.consecutiveFailures, 320);
+  assert.equal(eval320.details.lastSuccessAt, successFinishedAt.toISOString());
+  assert.ok(eval320.message.includes('320'));
+  const tsFailures320 = await health.readMetrics(env.access, env.model, {
+    checkId: check.id,
+    metric: 'consecutive_failures',
+  });
+  assert.equal(tsFailures320.points?.at(-1)?.value, 320);
+
+  // Verify earliest still-running build older than 320+ failed builds is still detected as STUCK_BUILD!
   const stuckBuildId = randomUUID();
   const stuckStartedAt = new Date(tEval.getTime() - 5_000_000); // 5000s > 3600s timeout
   await env.db.query(
@@ -1431,7 +1464,7 @@ test('11. Regression (Medium): Eliminate 200-row build history truncation — pr
     target: { kind: 'pipeline', pipelineId: pipeline.id },
     config: { maxStalenessSeconds: 3600, maxConsecutiveFailures: 1000 },
   });
-  await insertFailedBatch(749, 20_000); // 250 + 749 = 999 failed builds after fresh success
+  await insertFailedBatch(679, 25_000); // 320 + 679 = 999 failed builds after fresh success
   const eval999 = await health.evaluateCheck(
     env.access,
     env.model,
@@ -1443,7 +1476,7 @@ test('11. Regression (Medium): Eliminate 200-row build history truncation — pr
   assert.equal(eval999.details.lastSuccessAt, successFinishedAt.toISOString());
 });
 
-test('12. Notification status boundary, immutable delivery_id, external egress failure states, and offline RLS-scoped pending backlog sweep', async t => {
+test('12. Trusted delivery authority (403), mandatory delivery proof (422) & bound deliveryId (409), external failure states, and offline RLS sweep', async t => {
   const env = await setupEnv();
   t.after(env.close);
   await installOwnerIsolation(env.db);
@@ -1468,7 +1501,30 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   const healthRls = new DataHealthEngine(rlsDb);
   const accessA = await Access.load(rlsDb, testPrincipal);
   const accessB = await Access.load(rlsDb, secondPrincipal);
+  const deliveryPrincipalA = {
+    ...testPrincipal,
+    scopes: [...testPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  };
+  const deliveryPrincipalB = {
+    ...secondPrincipal,
+    scopes: [...secondPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  };
+  const deliveryAccessA = await Access.load(rlsDb, deliveryPrincipalA);
+  const deliveryAccessB = await Access.load(rlsDb, deliveryPrincipalB);
   const modelRls = await new Metadata(rlsDb, healthOntology.id).active();
+
+  // Verify service-level gate: httpOnly + requires dedicated `data_health:delivery:write` scope!
+  const services = ontologyServices(
+    rlsDb,
+    new Metadata(rlsDb, healthOntology.id),
+    env.capabilities,
+    env.capabilities.functions,
+    env.capabilities.effects,
+    env.capabilities.actions,
+    healthOntology.id,
+  );
+  const deliverySvc = services.get('record_data_health_alert_delivery')!;
+  assert.equal(deliverySvc.httpOnly, true);
 
   // A. Local in-app-only check (no egressTarget): `delivered` ONLY for local inbox persistence.
   const localCheck = await healthRls.registerCheck(accessA, modelRls, {
@@ -1486,13 +1542,16 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
     evalLocal.alert.deliveryId,
     dataHealthDeliveryId(testPrincipal.owner, healthOntology.id, localCheck.id, evalLocal.alert.dedupKey!, 1),
   );
-  // External delivery outcome recording is rejected for local-inbox-only alerts.
+  // External delivery outcome recording is rejected for local-inbox-only alerts even by trusted delivery authority.
   await assert.rejects(
     () =>
-      healthRls.recordAlertDeliveryOutcome(accessA, modelRls, {
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
         alertId: evalLocal.alert.alertId!,
+        deliveryId: evalLocal.alert.deliveryId!,
+        attemptId: 'att-local-1',
         outcome: 'accepted',
         httpStatus: 200,
+        receiptId: 'rcpt-local',
       }),
     Conflict,
   );
@@ -1540,12 +1599,112 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   });
   assert.equal(sweptB.length, 0);
 
+  // B2. Security gate (403): ordinary business write operator MUST be rejected (service AND engine) and alert MUST stay `pending`!
+  await assert.rejects(
+    () => deliverySvc.invoke(testPrincipal, { alertId: evalExt.alert.alertId!, outcome: 'accepted' }),
+    PermissionDenied,
+  );
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(accessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        attemptId: 'att-unauthorized',
+        outcome: 'accepted',
+        httpStatus: 200,
+        businessCode: 0,
+        receiptId: 'om_fake',
+      }),
+    PermissionDenied,
+  );
+  assert.equal((await healthRls.sweepPendingAlerts(accessA, modelRls, { checkId: externalCheck.id })).length, 1);
+
+  // B3. Mandatory proof validation (422) & bound deliveryId (409) for trusted delivery authority!
+  // Bare `{ alertId, outcome: 'accepted' }` -> 422 DataHealthDeliveryProofError, alert stays `pending`!
+  await assert.rejects(
+    () => healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, { alertId: evalExt.alert.alertId!, outcome: 'accepted' }),
+    DataHealthDeliveryProofError,
+  );
+  // Missing attemptId -> 422
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        outcome: 'accepted',
+        httpStatus: 200,
+        businessCode: 0,
+        receiptId: 'om_missing_attempt',
+      }),
+    DataHealthDeliveryProofError,
+  );
+  // Missing httpStatus -> 422
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        attemptId: 'att-no-http',
+        outcome: 'accepted',
+        businessCode: 0,
+        receiptId: 'om_missing_http',
+      }),
+    DataHealthDeliveryProofError,
+  );
+  // Missing provider receipt -> 422
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        attemptId: 'att-no-receipt',
+        outcome: 'accepted',
+        httpStatus: 200,
+        businessCode: 0,
+      }),
+    DataHealthDeliveryProofError,
+  );
+  // Missing explicit businessCode === 0 on structured Feishu sink -> 422
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        attemptId: 'att-no-bizcode',
+        outcome: 'accepted',
+        httpStatus: 200,
+        receiptId: 'om_no_bizcode',
+      }),
+    DataHealthDeliveryProofError,
+  );
+  // Wrong deliveryId -> 409 Conflict!
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        deliveryId: 'dh_del_00000000000000000000000000000000',
+        attemptId: 'att-wrong-delivery-id',
+        outcome: 'accepted',
+        httpStatus: 200,
+        businessCode: 0,
+        receiptId: 'om_wrong_id',
+      }),
+    Conflict,
+  );
+  // Confirm ZERO state mutation after all rejected calls: alert is STILL `pending` with 0 attempts!
+  const stillPending = await healthRls.sweepPendingAlerts(accessA, modelRls, { checkId: externalCheck.id });
+  assert.equal(stillPending.length, 1);
+  assert.equal(stillPending[0]!.deliveryState, 'pending');
+  assert.equal(stillPending[0]!.deliveryAttemptCount, 0);
+
   // C. Attempt 1: HTTP 200 with explicit business rejection (e.g., Feishu code !== 0) is NEVER `delivered`!
   const attempt1 = await healthRls.recordAlertDeliveryOutcome(
-    accessA,
+    deliveryAccessA,
     modelRls,
     {
       alertId: evalExt.alert.alertId!,
+      deliveryId: expectedDeliveryId,
+      attemptId: 'att-1',
       outcome: 'accepted', // even if transport layer saw HTTP 200, non-zero businessCode forces `rejected`!
       httpStatus: 200,
       businessCode: 19024,
@@ -1556,16 +1715,19 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   assert.equal(attempt1.deliveryState, 'rejected');
   assert.equal(attempt1.deliveredAt, null);
   assert.equal(attempt1.deliveryAttemptCount, 1);
+  assert.equal(attempt1.lastDeliveryAttemptId, 'att-1');
   assert.equal(attempt1.deliveryHttpStatus, 200);
   assert.equal(attempt1.deliveryBusinessCode, '19024');
   assert.equal(attempt1.deliveryId, expectedDeliveryId);
 
   // D. Attempt 2: Post-accept disconnect / lost receipt stays in reconcilable `delivery_unknown`!
   const attempt2 = await healthRls.recordAlertDeliveryOutcome(
-    accessA,
+    deliveryAccessA,
     modelRls,
     {
       alertId: evalExt.alert.alertId!,
+      deliveryId: expectedDeliveryId,
+      attemptId: 'att-2',
       outcome: 'disconnect_after_send',
       error: 'Socket closed before response receipt',
     },
@@ -1574,6 +1736,7 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   assert.equal(attempt2.deliveryState, 'delivery_unknown');
   assert.equal(attempt2.deliveredAt, null);
   assert.equal(attempt2.deliveryAttemptCount, 2);
+  assert.equal(attempt2.lastDeliveryAttemptId, 'att-2');
   assert.equal(attempt2.deliveryId, expectedDeliveryId);
 
   // `delivery_unknown` remains queryable for reconciliation sweeps!
@@ -1586,10 +1749,12 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
 
   // E. Attempt 3: HTTP 200 with unconfirmed receipt (`receiptConfirmed: false`) ALSO stays `delivery_unknown`!
   const attempt3 = await healthRls.recordAlertDeliveryOutcome(
-    accessA,
+    deliveryAccessA,
     modelRls,
     {
       alertId: evalExt.alert.alertId!,
+      deliveryId: expectedDeliveryId,
+      attemptId: 'att-3',
       outcome: 'accepted',
       httpStatus: 200,
       receiptConfirmed: false,
@@ -1599,19 +1764,21 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   assert.equal(attempt3.deliveryState, 'delivery_unknown');
   assert.equal(attempt3.deliveredAt, null);
   assert.equal(attempt3.deliveryAttemptCount, 3);
+  assert.equal(attempt3.lastDeliveryAttemptId, 'att-3');
   assert.equal(attempt3.deliveryId, expectedDeliveryId);
 
-  // F. Attempt 4: Verified external receipt (`httpStatus: 200, businessCode: 0, receiptConfirmed: true`) -> `delivered`!
-  // Stable `deliveryId` stays invariant across all 4 attempts, cleanly separating attempt count (4)
-  // from receiver-deduplicated effective count (1 on idempotent sinks; at-least-once risk documented for non-idempotent sinks).
+  // F. Attempt 4: Verified external receipt (`deliveryId`, `attemptId`, `httpStatus: 200`, `businessCode: 0`, `receiptId`) -> `delivered`!
   const attempt4 = await healthRls.recordAlertDeliveryOutcome(
-    accessA,
+    deliveryAccessA,
     modelRls,
     {
       alertId: evalExt.alert.alertId!,
+      deliveryId: expectedDeliveryId,
+      attemptId: 'att-4',
       outcome: 'accepted',
       httpStatus: 200,
       businessCode: 0,
+      receiptId: 'om_feishu_receipt_004',
       receiptConfirmed: true,
     },
     { now: new Date('2026-12-14T14:00:04.400Z') },
@@ -1619,6 +1786,8 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   assert.equal(attempt4.deliveryState, 'delivered');
   assert.equal(attempt4.deliveredAt, '2026-12-14T14:00:04.400Z');
   assert.equal(attempt4.deliveryAttemptCount, 4);
+  assert.equal(attempt4.lastDeliveryAttemptId, 'att-4');
+  assert.equal(attempt4.deliveryReceiptId, 'om_feishu_receipt_004');
   assert.equal(attempt4.deliveryId, expectedDeliveryId);
   assert.equal(attempt4.deliverySemantics, 'at_least_once');
 
@@ -1630,20 +1799,26 @@ test('12. Notification status boundary, immutable delivery_id, external egress f
   // Finalized `delivered` alert cannot be overwritten or regressed.
   await assert.rejects(
     () =>
-      healthRls.recordAlertDeliveryOutcome(accessA, modelRls, {
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessA, modelRls, {
         alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        attemptId: 'att-5',
         outcome: 'transport_rejected',
         httpStatus: 500,
       }),
     Conflict,
   );
-  // Cross-tenant delivery recording is blocked by RLS.
+  // Cross-tenant trusted delivery recording is blocked by RLS.
   await assert.rejects(
     () =>
-      healthRls.recordAlertDeliveryOutcome(accessB, modelRls, {
+      healthRls.recordAlertDeliveryOutcome(deliveryAccessB, modelRls, {
         alertId: evalExt.alert.alertId!,
+        deliveryId: expectedDeliveryId,
+        attemptId: 'att-cross-tenant',
         outcome: 'accepted',
         httpStatus: 200,
+        businessCode: 0,
+        receiptId: 'om_cross_tenant',
       }),
     NotFound,
   );
@@ -1816,4 +1991,189 @@ test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORC
   } finally {
     await roClient.query('ROLLBACK');
   }
+});
+
+test('14. Regression (Round 2 #2): delete_data_health_check returns 409 on unresolved pending/delivery_unknown alerts and preserves historical audit rows (check_id IS NULL) once settled', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const deliveryAccess = await Access.load(env.db, {
+    ...testPrincipal,
+    scopes: [...testPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  });
+
+  const check = await health.registerCheck(env.access, env.model, {
+    name: 'delete-guard-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:delete-guard',
+  });
+
+  const emitted = await health.evaluateCheck(env.access, env.model, { checkId: check.id });
+  assert.equal(emitted.alert.action, 'emitted');
+  assert.equal(emitted.alert.deliveryState, 'pending');
+  const alertId = emitted.alert.alertId!;
+  const deliveryId = emitted.alert.deliveryId!;
+
+  // 1. Delete while `pending` -> MUST fail with 409 UnresolvedDataHealthDeliveriesError (`unresolved_data_health_deliveries`)!
+  await assert.rejects(
+    () => health.deleteCheck(env.access, env.model, { checkId: check.id }),
+    err => err instanceof UnresolvedDataHealthDeliveriesError && err.reason === 'unresolved_data_health_deliveries',
+  );
+  // Both check AND pending alert MUST remain intact in sweep!
+  assert.equal((await health.getCheck(env.access, env.model, { checkId: check.id })).id, check.id);
+  const sweptPending = await health.sweepPendingAlerts(env.access, env.model, { checkId: check.id });
+  assert.equal(sweptPending.length, 1);
+  assert.equal(sweptPending[0]!.id, alertId);
+
+  // 2. Transition alert to `delivery_unknown` -> delete MUST STILL fail with 409!
+  const unknownRec = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId,
+    deliveryId,
+    attemptId: 'att-del-unknown',
+    outcome: 'disconnect_after_send',
+  });
+  assert.equal(unknownRec.deliveryState, 'delivery_unknown');
+  await assert.rejects(
+    () => health.deleteCheck(env.access, env.model, { checkId: check.id }),
+    err => err instanceof UnresolvedDataHealthDeliveriesError && err.reason === 'unresolved_data_health_deliveries',
+  );
+  const sweptUnknown = await health.sweepPendingAlerts(env.access, env.model, {
+    checkId: check.id,
+    states: ['pending', 'delivery_unknown'],
+  });
+  assert.equal(sweptUnknown.length, 1);
+  assert.equal(sweptUnknown[0]!.deliveryState, 'delivery_unknown');
+
+  // 3. Settle alert to `delivered` with full delivery proof -> now deleteCheck succeeds AND preserves historical alert audit row!
+  const delivered = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId,
+    deliveryId,
+    attemptId: 'att-del-settled',
+    outcome: 'delivered',
+    httpStatus: 200,
+    businessCode: 0,
+    providerMessageId: 'om_feishu_settled_99',
+  });
+  assert.equal(delivered.deliveryState, 'delivered');
+  assert.equal(delivered.deliveryReceiptId, 'om_feishu_settled_99');
+
+  const delRes = await health.deleteCheck(env.access, env.model, { checkId: check.id });
+  assert.deepEqual(delRes, { checkId: check.id, deleted: true });
+  await assert.rejects(() => health.getCheck(env.access, env.model, { checkId: check.id }), NotFound);
+
+  // Historical alert audit row MUST be preserved with `checkId === null` (`ON DELETE SET NULL`) and preserved `checkName`!
+  const historicalAlerts = await health.listAlerts(env.access, env.model, {});
+  const preserved = historicalAlerts.find(a => a.id === alertId);
+  assert.ok(preserved, 'Settled alert audit row must be preserved after check deletion');
+  assert.equal(preserved!.checkId, null);
+  assert.equal(preserved!.evaluationId, null);
+  assert.equal(preserved!.checkName, 'delete-guard-check');
+  assert.equal(preserved!.deliveryId, deliveryId);
+  assert.equal(preserved!.deliveryState, 'delivered');
+  assert.equal(preserved!.deliveryReceiptId, 'om_feishu_settled_99');
+});
+
+test('15. Regression (Round 2 #3): Route-scoped cooldown emits immediately when switching local -> feishu:new and suppresses repeats on same route', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const { pipeline } = await createSamplePipeline(env, 'route-switch-pipe', 'id,name\n1,A\n');
+
+  // 1. Register local in-app check with 3600s cooldown and emit initial critical NEVER_SYNCED alert
+  const localCheck = await health.registerCheck(env.access, env.model, {
+    name: 'route-switch-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: { maxStalenessSeconds: 60 },
+    cooldownSeconds: 3600,
+    egressTarget: null,
+  });
+  const t0 = new Date('2026-12-14T15:00:00.000Z');
+  const evLocal = await health.evaluateCheck(env.access, env.model, { checkId: localCheck.id }, { now: t0 });
+  assert.equal(evLocal.status, 'critical');
+  assert.equal(evLocal.alert.action, 'emitted');
+  assert.equal(evLocal.alert.egressTarget, null);
+  assert.equal(evLocal.alert.deliveryState, 'delivered');
+  assert.equal(evLocal.alert.dedupKey, dataHealthDedupKey(healthOntology.id, localCheck.id, 'critical', null));
+  assert.equal((await health.sweepPendingAlerts(env.access, env.model, { checkId: localCheck.id })).length, 0);
+
+  // 2. Exact `add route` scenario: switch the SAME check to `feishu:new` during the 3600s local cooldown!
+  const routedCheck = await health.registerCheck(env.access, env.model, {
+    name: 'route-switch-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: { maxStalenessSeconds: 60 },
+    cooldownSeconds: 3600,
+    egressTarget: 'feishu:new',
+  });
+  assert.equal(routedCheck.id, localCheck.id);
+  assert.equal(routedCheck.egressTarget, 'feishu:new');
+
+  // Re-evaluate only 10s later (well inside 3600s local cooldown) -> MUST emit into `feishu:new` pending sweep!
+  const t1 = new Date(t0.getTime() + 10_000);
+  const evAddedRoute = await health.evaluateCheck(env.access, env.model, { checkId: routedCheck.id }, { now: t1 });
+  assert.equal(evAddedRoute.status, 'critical');
+  assert.equal(evAddedRoute.alert.action, 'emitted');
+  assert.equal(evAddedRoute.alert.egressTarget, 'feishu:new');
+  assert.equal(evAddedRoute.alert.deliveryState, 'pending');
+  assert.equal(
+    evAddedRoute.alert.dedupKey,
+    dataHealthDedupKey(healthOntology.id, routedCheck.id, 'critical', 'feishu:new'),
+  );
+  assert.notEqual(evAddedRoute.alert.dedupKey, evLocal.alert.dedupKey);
+  assert.notEqual(evAddedRoute.alert.deliveryId, evLocal.alert.deliveryId);
+
+  const sweepAfterAdd = await health.sweepPendingAlerts(env.access, env.model, { checkId: routedCheck.id });
+  assert.equal(sweepAfterAdd.length, 1);
+  assert.equal(sweepAfterAdd[0]!.egressTarget, 'feishu:new');
+  assert.equal(sweepAfterAdd[0]!.deliveryState, 'pending');
+  assert.equal(sweepAfterAdd[0]!.deliveryId, evAddedRoute.alert.deliveryId);
+
+  // 3. Repeated evaluations on the SAME `feishu:new` target within 3600s MUST still honor cooldown (`suppressed`)!
+  const evSameRoute1 = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: routedCheck.id },
+    { now: new Date(t1.getTime() + 10_000) },
+  );
+  const evSameRoute2 = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: routedCheck.id },
+    { now: new Date(t1.getTime() + 20_000) },
+  );
+  assert.equal(evSameRoute1.alert.action, 'suppressed');
+  assert.equal(evSameRoute1.alert.suppressedCount, 1);
+  assert.equal(evSameRoute2.alert.action, 'suppressed');
+  assert.equal(evSameRoute2.alert.suppressedCount, 2);
+  assert.equal((await health.sweepPendingAlerts(env.access, env.model, { checkId: routedCheck.id })).length, 1);
+
+  // 4. Switching to ANOTHER external route (`feishu:escalation`) during 3600s cooldown ALSO emits promptly!
+  await health.registerCheck(env.access, env.model, {
+    name: 'route-switch-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: { maxStalenessSeconds: 60 },
+    cooldownSeconds: 3600,
+    egressTarget: 'feishu:escalation',
+  });
+  const evSecondRoute = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: routedCheck.id },
+    { now: new Date(t1.getTime() + 30_000) },
+  );
+  assert.equal(evSecondRoute.alert.action, 'emitted');
+  assert.equal(evSecondRoute.alert.egressTarget, 'feishu:escalation');
+  assert.equal(evSecondRoute.alert.deliveryState, 'pending');
+  const sweepEscalation = await health.sweepPendingAlerts(env.access, env.model, {
+    checkId: routedCheck.id,
+    egressTarget: 'feishu:escalation',
+  });
+  assert.equal(sweepEscalation.length, 1);
+  assert.equal(sweepEscalation[0]!.deliveryId, evSecondRoute.alert.deliveryId);
 });

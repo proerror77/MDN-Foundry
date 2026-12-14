@@ -132,6 +132,10 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   const model = await metadata.publish(e2eOntology, capabilities, publisher);
 
   const principal = { owner: 'e2e-operator', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
+  const trustedDeliveryPrincipal = {
+    owner: 'e2e-operator',
+    scopes: ['ontology:read', 'ontology:write', 'data_health:delivery:write'],
+  };
   await setGrants(db, principal.owner, [
     ...businessGrants(model),
     { resource: e2eOntology.id, permission: 'edit_definition' },
@@ -139,6 +143,7 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   ]);
 
   const token = 'dh-e2e-bearer-token-' + randomUUID();
+  const deliveryToken = 'dh-e2e-delivery-token-' + randomUUID();
   const config = readConfig({
     DATABASE_URL: url,
     EIGOS_PG_SCHEMA: schema,
@@ -152,6 +157,7 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
     capabilities,
     e2eOntology.id,
     async rawToken => {
+      if (rawToken === deliveryToken) return trustedDeliveryPrincipal;
       assert.equal(rawToken, token);
       return principal;
     },
@@ -169,18 +175,31 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   const addr = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-  const svc = async <T = Record<string, unknown>>(op: string, body: Record<string, unknown> = {}): Promise<T> => {
+  const svcRaw = async (
+    op: string,
+    body: Record<string, unknown> = {},
+    bearer: string = token,
+  ): Promise<{ status: number; json: Record<string, unknown> }> => {
     const res = await fetch(`${baseUrl}/ontology/services/${op}`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${bearer}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
     });
     const text = await res.text();
-    assert.ok(res.ok, `POST /ontology/services/${op} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as T;
+    return { status: res.status, json: JSON.parse(text) as Record<string, unknown> };
+  };
+
+  const svc = async <T = Record<string, unknown>>(
+    op: string,
+    body: Record<string, unknown> = {},
+    bearer: string = token,
+  ): Promise<T> => {
+    const { status, json } = await svcRaw(op, body, bearer);
+    assert.ok(status >= 200 && status < 300, `POST /ontology/services/${op} failed (${status}): ${JSON.stringify(json)}`);
+    return json as T;
   };
 
   // 1. Register data connection, pipeline, capture snapshot, and run initial healthy build via compiled HTTP gateway
@@ -334,8 +353,12 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   assert.equal(missingResult?.status, 'error');
   assert.equal(missingResult?.reasonCode, 'CHECK_EVALUATION_ERROR');
 
-  // 7b. External egress contract via compiled HTTP gateway: pending backlog sweep, HTTP 200 business rejection,
-  //     post-accept disconnect (`delivery_unknown`), and verified delivery with immutable `deliveryId`
+  // 7b. External egress contract via compiled HTTP gateway:
+  //     - ordinary operator gets 403;
+  //     - trusted delivery caller passing bare `{ alertId, outcome: 'accepted' }` gets 422 (stays pending);
+  //     - wrong deliveryId gets 409;
+  //     - delete_data_health_check gets 409 (`unresolved_data_health_deliveries`) while pending/unknown;
+  //     - valid trusted delivery proof settles cleanly and delete preserves historical audit row (`checkId: null`)!
   const extCheck = await svc<{ id: string; egressTarget: string | null }>('register_data_health_check', {
     name: 'telemetry-external-egress',
     kind: 'freshness',
@@ -362,30 +385,131 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   assert.equal(swept.items[0]!.id, extEval.alert.alertId);
   assert.equal(swept.items[0]!.deliveryId, extEval.alert.deliveryId);
 
+  // Ordinary business operator MUST receive 403 and alert MUST remain pending in sweep!
+  const unauthDelivery = await svcRaw(
+    'record_data_health_alert_delivery',
+    { alertId: extEval.alert.alertId, outcome: 'accepted' },
+    token,
+  );
+  assert.equal(unauthDelivery.status, 403);
+  assert.equal(
+    (await svc<{ items: unknown[] }>('sweep_data_health_alert_backlog', { checkId: extCheck.id })).items.length,
+    1,
+  );
+
+  // Trusted delivery caller with bare `{ alertId, outcome: 'accepted' }` (missing deliveryId/attemptId/httpStatus/receipt) MUST get 422!
+  const bareAccepted = await svcRaw(
+    'record_data_health_alert_delivery',
+    { alertId: extEval.alert.alertId, outcome: 'accepted' },
+    deliveryToken,
+  );
+  assert.equal(bareAccepted.status, 422);
+  assert.equal(
+    (await svc<{ items: unknown[] }>('sweep_data_health_alert_backlog', { checkId: extCheck.id })).items.length,
+    1,
+  );
+
+  // Wrong deliveryId MUST get 409!
+  const wrongDeliveryId = await svcRaw(
+    'record_data_health_alert_delivery',
+    {
+      alertId: extEval.alert.alertId,
+      deliveryId: 'dh_del_00000000000000000000000000000000',
+      attemptId: 'e2e-att-wrong',
+      outcome: 'accepted',
+      httpStatus: 200,
+      businessCode: 0,
+      receiptId: 'om_e2e_wrong',
+    },
+    deliveryToken,
+  );
+  assert.equal(wrongDeliveryId.status, 409);
+
+  // Delete check while pending MUST get 409 with `unresolved_data_health_deliveries`!
+  const blockedDeletePending = await svcRaw('delete_data_health_check', { checkId: extCheck.id });
+  assert.equal(blockedDeletePending.status, 409);
+  assert.equal(blockedDeletePending.json.reason, 'unresolved_data_health_deliveries');
+
+  // HTTP 200 + Feishu businessCode 19024 -> `rejected` (NEVER `delivered`)
   const bizRej = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string }>(
     'record_data_health_alert_delivery',
-    { alertId: extEval.alert.alertId, outcome: 'accepted', httpStatus: 200, businessCode: 19024 },
+    {
+      alertId: extEval.alert.alertId,
+      deliveryId: extEval.alert.deliveryId,
+      attemptId: 'e2e-att-1',
+      outcome: 'accepted',
+      httpStatus: 200,
+      businessCode: 19024,
+    },
+    deliveryToken,
   );
   assert.equal(bizRej.deliveryState, 'rejected');
   assert.equal(bizRej.deliveryAttemptCount, 1);
   assert.equal(bizRej.deliveryId, extEval.alert.deliveryId);
 
+  // Post-accept disconnect -> `delivery_unknown` (delete STILL blocked with 409!)
   const lostReceipt = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string }>(
     'record_data_health_alert_delivery',
-    { alertId: extEval.alert.alertId, outcome: 'disconnect_after_send' },
+    {
+      alertId: extEval.alert.alertId,
+      deliveryId: extEval.alert.deliveryId,
+      attemptId: 'e2e-att-2',
+      outcome: 'disconnect_after_send',
+    },
+    deliveryToken,
   );
   assert.equal(lostReceipt.deliveryState, 'delivery_unknown');
   assert.equal(lostReceipt.deliveryAttemptCount, 2);
   assert.equal(lostReceipt.deliveryId, extEval.alert.deliveryId);
+  const blockedDeleteUnknown = await svcRaw('delete_data_health_check', { checkId: extCheck.id });
+  assert.equal(blockedDeleteUnknown.status, 409);
+  assert.equal(blockedDeleteUnknown.json.reason, 'unresolved_data_health_deliveries');
 
-  const delivered = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string; deliveredAt: string | null }>(
+  // Valid trusted call with bound deliveryId, attemptId, HTTP 200, businessCode 0, receiptId -> `delivered`!
+  const delivered = await svc<{
+    deliveryState: string;
+    deliveryAttemptCount: number;
+    deliveryId: string;
+    deliveryReceiptId: string | null;
+    deliveredAt: string | null;
+  }>(
     'record_data_health_alert_delivery',
-    { alertId: extEval.alert.alertId, outcome: 'accepted', httpStatus: 200, businessCode: 0, receiptConfirmed: true },
+    {
+      alertId: extEval.alert.alertId,
+      deliveryId: extEval.alert.deliveryId,
+      attemptId: 'e2e-att-3',
+      outcome: 'accepted',
+      httpStatus: 200,
+      businessCode: 0,
+      receiptId: 'om_e2e_feishu_receipt_3',
+      receiptConfirmed: true,
+    },
+    deliveryToken,
   );
   assert.equal(delivered.deliveryState, 'delivered');
   assert.equal(delivered.deliveryAttemptCount, 3);
   assert.equal(delivered.deliveryId, extEval.alert.deliveryId);
+  assert.equal(delivered.deliveryReceiptId, 'om_e2e_feishu_receipt_3');
   assert.ok(delivered.deliveredAt);
+  assert.equal(
+    (await svc<{ items: unknown[] }>('sweep_data_health_alert_backlog', { checkId: extCheck.id })).items.length,
+    0,
+  );
+
+  // Now delete_data_health_check succeeds and historical alert audit row is preserved with checkId === null!
+  const deletedExt = await svc<{ checkId: string; deleted: boolean }>('delete_data_health_check', {
+    checkId: extCheck.id,
+  });
+  assert.equal(deletedExt.deleted, true);
+  const allAlertsAfterDel = await svc<{
+    items: Array<{ id: string; checkId: string | null; checkName: string; deliveryState: string; deliveryReceiptId: string | null }>;
+  }>('list_data_health_alerts', {});
+  const preservedAlert = allAlertsAfterDel.items.find(a => a.id === extEval.alert.alertId);
+  assert.ok(preservedAlert);
+  assert.equal(preservedAlert!.checkId, null);
+  assert.equal(preservedAlert!.checkName, 'telemetry-external-egress');
+  assert.equal(preservedAlert!.deliveryState, 'delivered');
+  assert.equal(preservedAlert!.deliveryReceiptId, 'om_e2e_feishu_receipt_3');
 
   // 8. Hard Zero-LLM invariant proof across entire compiled gateway E2E!
   assert.equal(llmCalls, 0);
