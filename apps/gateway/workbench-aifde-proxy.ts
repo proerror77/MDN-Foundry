@@ -2335,10 +2335,17 @@ export function mountWorkbenchAiFdeProxy(
     }
     const result = JSON.parse(JSON.stringify(receipt.result ?? null));
     const confirmsReceipt = (data: unknown): boolean => {
-      if (!isPlainObject(data) || data.id !== proposalId || data.status !== receipt.outcome) return false;
+      if (!isPlainObject(data) || data.id !== proposalId) return false;
       const executionReceipt = data.execution_receipt;
-      return isPlainObject(executionReceipt)
-        && executionReceipt.outcome === receipt.outcome
+      if (!isPlainObject(executionReceipt)) return false;
+      const statusAccepted =
+        data.status === receipt.outcome ||
+        (receipt.outcome === 'applied' &&
+          data.status === 'awaiting_verification' &&
+          (executionReceipt.verification_status === 'awaiting_verification' ||
+            executionReceipt.verification_status === 'verification_mismatch'));
+      if (!statusAccepted) return false;
+      return executionReceipt.outcome === receipt.outcome
         && executionReceipt.digest_verified === true
         && executionReceipt.artifact_digest === artifactDigest
         && executionReceipt.expected_artifact_digest === artifactDigest
@@ -3853,6 +3860,28 @@ export function mountWorkbenchAiFdeProxy(
     } finally {
       inFlightApplies.delete(id);
     }
+  });
+
+  router.post('/proposals/:id/verify-apply', async (req, res) => {
+    const config = getConfig();
+    const id = assertValidResourceId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的提案 ID。' });
+      return;
+    }
+    const body = req.body === undefined || req.body === '' ? {} : req.body;
+    const parsed = jsonObjectSchema.safeParse(body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'verify-apply 请求体必须是 JSON 对象。' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'POST',
+      apiPath: `/api/fde/proposals/${id}/verify-apply`,
+      body: parsed.data,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
   });
 
   router.post('/proposals/:id/:action', async (req, res) => {

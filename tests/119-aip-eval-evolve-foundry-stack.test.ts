@@ -714,17 +714,40 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
       const p = proposals.get(receiptMatch[1]!);
       if (p) {
         const expectedDigest = String(jsonBody?.expected_artifact_digest ?? p.artifact_digest ?? '');
+        const deferred = p._deferVerification === true && jsonBody?.outcome === 'applied';
         const execReceipt = {
           ...jsonBody,
           digest_verified: expectedDigest === p.artifact_digest,
           artifact_digest: p.artifact_digest,
           expected_artifact_digest: expectedDigest,
+          ...(deferred ? { verification_status: 'awaiting_verification', verified_by_readback: false } : {}),
         };
-        p.status = jsonBody?.outcome === 'applied' ? 'applied' : 'execution_failed';
+        p.status = deferred
+          ? 'awaiting_verification'
+          : jsonBody?.outcome === 'applied'
+            ? 'applied'
+            : 'execution_failed';
         p.execution_receipt = execReceipt;
         return send(200, p);
       }
       return send(404, { error: 'not found' });
+    }
+    const verifyApplyMatch = /^\/api\/fde\/proposals\/([^/]+)\/verify-apply$/.exec(url.pathname);
+    if (req.method === 'POST' && verifyApplyMatch) {
+      evolveRequests.push({ method: 'POST', url: url.pathname, body: jsonBody, auth: req.headers.authorization });
+      const p = proposals.get(verifyApplyMatch[1]!);
+      if (!p) return send(404, { error: 'not found' });
+      const expectedDigest = jsonBody?.expected_artifact_digest;
+      if (typeof expectedDigest === 'string' && expectedDigest !== p.artifact_digest) {
+        return send(409, { error: 'artifact_digest_mismatch' });
+      }
+      p.status = 'applied';
+      p.execution_receipt = {
+        ...((p.execution_receipt as Record<string, unknown> | undefined) ?? {}),
+        verification_status: 'verified',
+        verified_by_readback: true,
+      };
+      return send(200, p);
     }
     return send(404, { error: 'unhandled ' + url.pathname });
   });
@@ -969,6 +992,70 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
     revision: 2,
   });
   assert.equal(nextHumanSave.revision, 4);
+
+  // 7. Deferred readback verification (`awaiting_verification`) + `POST /workbench/aifde/proposals/:id/verify-apply` proxy!
+  const cand2 = await gw.callMcpTool('ontology_create_workflow_candidate_revision', {
+    workflowId: wf.id,
+    baseRevision: 3,
+    candidateStepConfig: {
+      stepId: 'ProposeConsultationEdit',
+      llm: { model: candidateModel, systemPrompt: 'Deferred verification candidate prompt.' },
+    },
+    sourceRef: 'evolve-run-2',
+  });
+  assert.equal(cand2.isError, undefined, JSON.stringify(cand2.data));
+  const artifactDeferred = {
+    kind: 'workflow_revision',
+    workflowId: wf.id,
+    baseRevision: 3,
+    candidateRevision: cand2.data.candidateRevision,
+    candidateStepConfig: {
+      stepId: 'ProposeConsultationEdit',
+      llm: { model: candidateModel, systemPrompt: 'Deferred verification candidate prompt.' },
+    },
+    target_ontology: f.model.document.id,
+    evolveRunId: 'evolve-run-2',
+  };
+  const digestDeferred = computeCanonicalArtifactDigest(artifactDeferred);
+  proposals.set('prop-wf-awaiting', {
+    id: 'prop-wf-awaiting',
+    status: 'approved',
+    created_by: principal.owner,
+    approved_by: 'independent-approver',
+    artifact: artifactDeferred,
+    artifact_digest: digestDeferred,
+    _deferVerification: true,
+  });
+  const deferredApplyRes = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-awaiting/apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digestDeferred }),
+  });
+  assert.equal(deferredApplyRes.status, 200);
+  const deferredApplyBody = (await deferredApplyRes.json()) as any;
+  assert.equal(deferredApplyBody.ok, true);
+  assert.equal(deferredApplyBody.receiptRecorded, true, 'awaiting_verification with verified digest/result MUST confirm receipt cleanly');
+  assert.equal((await outbox.summary()).recorded, 2);
+
+  // Proxy verify-apply promotes awaiting_verification -> applied!
+  const verifyApplyRes = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-awaiting/verify-apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ expected_artifact_digest: digestDeferred }),
+  });
+  assert.equal(verifyApplyRes.status, 200);
+  const verifiedProp = (await verifyApplyRes.json()) as any;
+  assert.equal(verifiedProp.status, 'applied');
+  assert.equal(verifiedProp.execution_receipt.verified_by_readback, true);
+  assert.ok(evolveRequests.some(r => r.url === '/api/fde/proposals/prop-wf-awaiting/verify-apply'));
+
+  // Reject invalid proposal ID fail-closed on verify-apply!
+  const badVerifyId = await fetch(`${gw.origin}/workbench/aifde/proposals/invalid%20id/verify-apply`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(badVerifyId.status, 400);
 });
 
 test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/specialists, role gating, and static asset serving', async t => {
