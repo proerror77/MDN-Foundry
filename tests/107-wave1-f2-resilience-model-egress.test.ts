@@ -120,6 +120,7 @@ type MockLedgerListMode =
       omitProviderRequestIdForReservationId?: string;
       zeroActualBillableForReservationId?: string;
       overrideResponse?: Record<string, unknown>;
+      overrideHandler?: (parsedUrl: URL) => Record<string, unknown>;
     };
 
 interface RecordedReservation {
@@ -518,12 +519,17 @@ async function startMockAgentsLedger(t: TestContext) {
         res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Ledger list disabled on mock' } }));
         return;
       }
+      const parsedUrl = new URL(url, 'http://127.0.0.1');
+      if (ledgerListMode.overrideHandler) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(ledgerListMode.overrideHandler(parsedUrl)));
+        return;
+      }
       if (ledgerListMode.overrideResponse) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(ledgerListMode.overrideResponse));
         return;
       }
-      const parsedUrl = new URL(url, 'http://127.0.0.1');
       const incomingCursor = parsedUrl.searchParams.get('cursor');
       if (Object.prototype.hasOwnProperty.call(ledgerListMode, 'rawEmptyPageNextCursor')) {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -657,6 +663,13 @@ async function startMockAgentsLedger(t: TestContext) {
       const settlementSig = digest({ outcome: body.outcome, actual: body.actual });
       const incomingProviderReqId = body.provider_request_id ?? null;
 
+      if (reconcileMode.kind === 'override_response_once' && reconcileMode.remaining > 0) {
+        reconcileMode.remaining -= 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reconcileMode.payload));
+        return;
+      }
+
       if (entry.status === 'settled' || entry.status === 'released') {
         const existingProviderReqId = entry.providerRequestId ?? null;
         const providerIdConflict =
@@ -776,13 +789,6 @@ async function startMockAgentsLedger(t: TestContext) {
           reserved_held: 0,
           actual_settled: 0,
         }));
-        return;
-      }
-
-      if (reconcileMode.kind === 'override_response_once' && reconcileMode.remaining > 0) {
-        reconcileMode.remaining -= 1;
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(reconcileMode.payload));
         return;
       }
 
@@ -8123,5 +8129,634 @@ test('20. Round-11 P1/P2 regressions (compiled dist/engine + PG17): affirmative 
     });
     assert.equal(refreshed.ledgerStatus, 'held_unknown');
     assert.equal(refreshed.reconcilePending, true);
+  }
+});
+
+test('21. Round-12 P1/P2 regressions (compiled dist/engine + PG17): full-page ledger pagination exhaustion & boolean has_more, hold-only outcome_unknown receipts & zero bogus non-terminal ledger_entry_id, cross-field outcome/usage/status consistency, duplicate reserved mismatch, and terminal ledger_entry_id immutability', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+  const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
+  const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
+  const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
+
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+
+  const schema = `eigos_f2_r12_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const adminDb = new distDbMod.Database(url, schema);
+  t.after(async () => {
+    try {
+      await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`);
+    } finally {
+      await adminDb.close();
+    }
+  });
+  await adminDb.initialize();
+  await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
+
+  const ledger = await startMockAgentsLedger(t);
+  const OTHER_TENANT_UUID = '22222222-2222-4222-8222-222222222222';
+  const makeFreshGw = () => {
+    const client = new distLedgerMod.AgentsBudgetLedgerClient({
+      baseUrl: ledger.baseUrl,
+      authToken: 'r12-test-token',
+      tenantId: TENANT_UUID,
+      timeoutMs: 2_500,
+      reconcileMaxRetries: 0,
+    });
+    const gw = new distEgressMod.ModelEgressGateway({
+      db: adminDb,
+      ledger: client,
+      reconcileTimeoutMs: 2_500,
+    });
+    return { client, gw };
+  };
+
+  const inspectPg = async (reservationId: string) => {
+    const res = await adminDb.query<{
+      status: string;
+      outcome: string | null;
+      reconcile_pending: boolean;
+      actual_input_tokens: string | null;
+      actual_output_tokens: string | null;
+      actual_cost_microusd: string | null;
+      ledger_entry_id: string | null;
+      provider_request_id: string | null;
+      provider_request_id_bound: boolean;
+      provider_request_id_claim_token: string | null;
+    }>(
+      `SELECT status, outcome, reconcile_pending, actual_input_tokens, actual_output_tokens,
+              actual_cost_microusd, ledger_entry_id, provider_request_id, provider_request_id_bound,
+              provider_request_id_claim_token
+         FROM ${adminDb.schema}.model_egress_reconciliations
+        WHERE reservation_id = $1`,
+      [reservationId],
+    );
+    return res.rows[0] ?? null;
+  };
+
+  const seedDispatched = async (tag: string) => {
+    ledger.setMode({ kind: 'allow' });
+    ledger.setDispatchMode({ kind: 'ok' });
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    const { gw } = makeFreshGw();
+    const session = await gw.begin({
+      route: 'compute_registry',
+      provider: 'mock',
+      model: 'llm',
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      idempotencyKey: `r12-${tag}-${randomUUID()}`,
+      estimate: { input_tokens: 60, max_output_tokens: 40, estimated_cost_microusd: 312 },
+    });
+    await session.markDispatching();
+    const resId = session.reservation!.reservation_id;
+    await session.release();
+    return resId;
+  };
+
+  const makeDummyEntry = (idx: number) => ({
+    ledger_entry_id: `le_r12_dummy_${String(idx).padStart(4, '0')}`,
+    reservation_id: `res_r12_dummy_${String(idx).padStart(4, '0')}`,
+    tenant_id: TENANT_UUID,
+    outcome: 'succeeded',
+    settled: { input_tokens: 1, output_tokens: 1, total_tokens: 2, actual_cost_microusd: 1 },
+    reserved: { tokens: 10, cost_microusd: 10 },
+    provider_request_id: `dummy-r12-${idx}`,
+    error_code: null,
+  });
+
+  // --- 21a. P1-1: Full 200-row page + offset exhaustion catching page-2 conflict, non-boolean has_more, contradictory has_more=false+cursor, and page-cap truncation ---
+  {
+    const { client } = makeFreshGw();
+    const resId = `res_r12_p1_1_${randomUUID()}`;
+    const validMatch = {
+      ledger_entry_id: 'le_r12_p1_1_valid',
+      reservation_id: resId,
+      tenant_id: TENANT_UUID,
+      outcome: 'failed',
+      settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+      reserved: { tokens: 100, cost_microusd: 312 },
+      provider_request_id: 'X-r12',
+      error_code: 'err',
+    };
+
+    const page0Full = [validMatch, ...Array.from({ length: 199 }, (_, i) => makeDummyEntry(i))];
+    const page2Conflicts: Array<{ label: string; secondEntry: Record<string, unknown>; expectedCode: string }> = [
+      {
+        label: 'page-2 wrong-tenant entry',
+        secondEntry: { ...validMatch, ledger_entry_id: 'le_r12_wrong_tenant', tenant_id: OTHER_TENANT_UUID },
+        expectedCode: 'ledger_lookup_tenant_mismatch',
+      },
+      {
+        label: 'page-2 conflicting provider_request_id',
+        secondEntry: { ...validMatch, ledger_entry_id: 'le_r12_pid_conflict', provider_request_id: 'Y-r12' },
+        expectedCode: 'ledger_lookup_contradictory_entries',
+      },
+      {
+        label: 'page-2 conflicting cost/outcome',
+        secondEntry: {
+          ...validMatch,
+          ledger_entry_id: 'le_r12_cost_conflict',
+          outcome: 'succeeded',
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 99 },
+        },
+        expectedCode: 'ledger_lookup_contradictory_entries',
+      },
+    ];
+
+    for (const tc of page2Conflicts) {
+      ledger.ledgerListRequests.length = 0;
+      ledger.setLedgerListMode({
+        kind: 'enabled',
+        overrideHandler: parsedUrl => {
+          const offset = Number(parsedUrl.searchParams.get('offset') ?? '0') || 0;
+          if (offset === 0) {
+            return { tenant_id: TENANT_UUID, entries: page0Full };
+          }
+          return { tenant_id: TENANT_UUID, entries: [tc.secondEntry] };
+        },
+      });
+      const lookup = await client.findLedgerEntryByReservation(
+        resId,
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      );
+      assert.equal(lookup.status, 'lookup_failed', `${tc.label}: full 200-row page MUST scan page 2 and fail closed`);
+      assert.equal(lookup.errorCode, tc.expectedCode, `${tc.label}: unexpected errorCode`);
+      assert.equal(ledger.ledgerListRequests.length, 2, `${tc.label}: must fetch page 2 via offset=200`);
+    }
+
+    // Full 200-row page followed by genuine empty page 2 MUST exhaust cleanly and return found!
+    ledger.ledgerListRequests.length = 0;
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideHandler: parsedUrl => {
+        const offset = Number(parsedUrl.searchParams.get('offset') ?? '0') || 0;
+        return { tenant_id: TENANT_UUID, entries: offset === 0 ? page0Full : [] };
+      },
+    });
+    const cleanExhausted = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(cleanExhausted.status, 'found');
+    assert.equal(cleanExhausted.entry.ledger_entry_id, 'le_r12_p1_1_valid');
+    assert.equal(ledger.ledgerListRequests.length, 2);
+
+    // Non-boolean has_more ("true", 1, null) MUST fail closed as lookup_failed!
+    for (const badHasMore of ['true', 'false', 1, 0, null]) {
+      ledger.setLedgerListMode({
+        kind: 'enabled',
+        overrideResponse: { tenant_id: TENANT_UUID, entries: [validMatch], has_more: badHasMore },
+      });
+      const resBad = await client.findLedgerEntryByReservation(
+        resId,
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      );
+      assert.equal(resBad.status, 'lookup_failed', `Non-boolean has_more=${JSON.stringify(badHasMore)} must return lookup_failed`);
+      assert.equal(resBad.errorCode, 'ledger_lookup_malformed_response');
+    }
+
+    // Contradictory has_more=false with non-empty next_cursor on full page MUST return lookup_failed!
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: TENANT_UUID,
+        entries: page0Full,
+        has_more: false,
+        next_cursor: 'cursor-page-2',
+      },
+    });
+    const resContradictoryCursor = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(resContradictoryCursor.status, 'lookup_failed');
+    assert.equal(resContradictoryCursor.errorCode, 'ledger_lookup_malformed_response');
+
+    // Safety cap hit before exhaustion (even when matchedEntry found on page 0!) MUST return lookup_failed!
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideHandler: parsedUrl => {
+        const offset = Number(parsedUrl.searchParams.get('offset') ?? '0') || 0;
+        return {
+          tenant_id: TENANT_UUID,
+          entries: [offset === 0 ? validMatch : makeDummyEntry(10_000 + offset)],
+          has_more: true,
+        };
+      },
+    });
+    const resTruncated = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(resTruncated.status, 'lookup_failed');
+    assert.equal(resTruncated.errorCode, 'ledger_lookup_truncated');
+    ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+
+  // --- 21b. P1-2: Hold-only receipts on outcome_unknown refresh & zero bogus ledger_entry_id on non-terminal holds ---
+  {
+    const resId = await seedDispatched('p1-2-hold-only');
+    // Put row into held_unknown first via legitimate refresh
+    const hold1 = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'outcome_unknown',
+      providerRequestId: 'X-hold',
+    });
+    assert.equal(hold1.ledgerStatus, 'held_unknown');
+    assert.equal(hold1.ledgerEntryId, null);
+
+    // Non-replayed failed_unbilled / released response on outcome_unknown refresh MUST be rejected fail-closed!
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: 'le_rogue_release',
+        reservation_id: resId,
+        status: 'released',
+        outcome: 'failed_unbilled',
+        replayed: false,
+        settled: { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 },
+        released: { tokens: 100, cost_microusd: 312 },
+        reserved_held: 0,
+        actual_settled: 0,
+      },
+    });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+      }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    const pgAfterRogueRelease = await inspectPg(resId);
+    assert.equal(pgAfterRogueRelease?.status, 'held_unknown', 'Non-replayed release on outcome_unknown MUST NOT release PG hold');
+    assert.equal(pgAfterRogueRelease?.reconcile_pending, true);
+    assert.equal(pgAfterRogueRelease?.ledger_entry_id, null);
+
+    // Non-terminal held_unknown response carrying bogus ledger_entry_id MUST be rejected and NEVER poison PG!
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: 'le_bogus_non_terminal',
+        reservation_id: resId,
+        status: 'held_unknown',
+        outcome: 'outcome_unknown',
+        replayed: true,
+        held: { tokens: 100, cost_microusd: 312 },
+        settled: { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 },
+        released: { tokens: 0, cost_microusd: 0 },
+        reserved_held: 312,
+        actual_settled: 0,
+      },
+    });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+      }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    const pgAfterBogusId = await inspectPg(resId);
+    assert.equal(pgAfterBogusId?.status, 'held_unknown');
+    assert.equal(pgAfterBogusId?.reconcile_pending, true);
+    assert.equal(pgAfterBogusId?.ledger_entry_id, null, 'Bogus non-terminal ledger_entry_id must NEVER persist to PG');
+
+    // Subsequent truthful settlement L persists exact L cleanly (no bogus ID survived)!
+    ledger.setReconcileMode({ kind: 'ok' });
+    const settled = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+      providerRequestId: 'X-hold',
+      errorCode: 'stream_abort',
+    });
+    assert.ok(settled.ledgerEntryId && settled.ledgerEntryId !== 'le_bogus_non_terminal');
+    const pgSettled = await inspectPg(resId);
+    assert.equal(pgSettled?.status, 'settled');
+    assert.equal(pgSettled?.reconcile_pending, false);
+    assert.equal(pgSettled?.ledger_entry_id, settled.ledgerEntryId);
+  }
+
+  // --- 21c. P1-3: Cross-check EVERY supplied outcome, settled usage, and status<->outcome<->usage representation ---
+  {
+    const { client } = makeFreshGw();
+    const resId = await seedDispatched('p1-3-cross-field');
+
+    // 1. Conflicting outcome fields (`settled_outcome: "failed"` vs `outcome: "succeeded"`) on GET /reservations/{id}
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      overrideResponse: {
+        reservation_id: resId,
+        tenant_id: TENANT_UUID,
+        status: 'settled',
+        settled_outcome: 'failed',
+        outcome: 'succeeded',
+        ledger_entry_id: 'le_conflict_outcome',
+        provider_request_id: 'X-cf',
+        provider_request_id_bound: true,
+        actual_input_tokens: 17,
+        actual_output_tokens: 23,
+        actual_cost_microusd: 88,
+      },
+    });
+    const resOutcomeConflict = await client.getReservationById(TENANT_UUID, resId);
+    assert.equal(resOutcomeConflict.status, 'lookup_failed', 'Conflicting settled_outcome vs outcome must fail closed');
+
+    // 2. Conflicting nested `actual_settled` (89) vs `settled` (88) on GET /reservations/{id}
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      overrideResponse: {
+        reservation_id: resId,
+        tenant_id: TENANT_UUID,
+        status: 'settled',
+        settled_outcome: 'failed',
+        ledger_entry_id: 'le_conflict_nested',
+        provider_request_id: 'X-cf',
+        provider_request_id_bound: true,
+        actual_settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 89 },
+        settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+      },
+    });
+    const resNestedConflict = await client.getReservationById(TENANT_UUID, resId);
+    assert.equal(resNestedConflict.status, 'lookup_failed', 'Conflicting actual_settled (89) vs settled (88) must fail closed');
+
+    // 3. Incompatible `status: "released"` with billable `outcome: "failed"` (or non-zero settled usage) on GET /reservations/{id}
+    for (const billableOutcome of ['failed', 'succeeded', 'canceled'] as const) {
+      ledger.setReservationGetMode({
+        kind: 'enabled',
+        overrideResponse: {
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          status: 'released',
+          settled_outcome: billableOutcome,
+          ledger_entry_id: `le_rel_${billableOutcome}`,
+          provider_request_id: 'Y-bad',
+          provider_request_id_bound: true,
+          actual_input_tokens: 17,
+          actual_output_tokens: 23,
+          actual_cost_microusd: 88,
+        },
+      });
+      const resBadRel = await client.getReservationById(TENANT_UUID, resId);
+      assert.equal(resBadRel.status, 'lookup_failed', `status=released with billable outcome=${billableOutcome} must fail closed`);
+    }
+    ledger.setReservationGetMode({ kind: 'enabled' });
+
+    // Same cross-field checks on GET /v1/budgets/ledger
+    const badLedgerEntries: Array<{ label: string; entry: Record<string, unknown> }> = [
+      {
+        label: 'ledger outcome vs settled_outcome conflict',
+        entry: {
+          ledger_entry_id: 'le_l_out',
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          outcome: 'succeeded',
+          settled_outcome: 'failed',
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+          provider_request_id: 'X-cf',
+        },
+      },
+      {
+        label: 'ledger actual_settled (89) vs settled (88) conflict',
+        entry: {
+          ledger_entry_id: 'le_l_use',
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          outcome: 'failed',
+          actual_settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 89 },
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+          provider_request_id: 'X-cf',
+        },
+      },
+      {
+        label: 'ledger status=released with billable outcome=failed',
+        entry: {
+          ledger_entry_id: 'le_l_rel',
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          status: 'released',
+          outcome: 'failed',
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+          provider_request_id: 'Y-bad',
+        },
+      },
+    ];
+    for (const tc of badLedgerEntries) {
+      ledger.setLedgerListMode({
+        kind: 'enabled',
+        overrideResponse: { tenant_id: TENANT_UUID, entries: [tc.entry] },
+      });
+      const lookup = await client.findLedgerEntryByReservation(
+        resId,
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      );
+      assert.equal(lookup.status, 'lookup_failed', `${tc.label}: must return lookup_failed`);
+    }
+    ledger.setLedgerListMode({ kind: 'enabled' });
+
+    // Same cross-field checks on POST /reconcile: status=released + outcome=failed AND actual_settled 89 vs settled 88 AND settled_outcome conflict!
+    const badPostPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      {
+        label: 'POST reconcile status=released + outcome=failed',
+        payload: {
+          ledger_entry_id: 'le_post_rel_fail',
+          reservation_id: resId,
+          status: 'released',
+          outcome: 'failed',
+          replayed: false,
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+          released: { tokens: 60, cost_microusd: 224 },
+          reserved_held: 0,
+          actual_settled: 88,
+        },
+      },
+      {
+        label: 'POST reconcile actual_settled 89 vs settled 88',
+        payload: {
+          ledger_entry_id: 'le_post_usage_diff',
+          reservation_id: resId,
+          status: 'settled',
+          outcome: 'failed',
+          replayed: false,
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+          actual_settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 89 },
+          released: { tokens: 60, cost_microusd: 224 },
+          reserved_held: 0,
+        },
+      },
+      {
+        label: 'POST reconcile outcome=failed vs settled_outcome=succeeded',
+        payload: {
+          ledger_entry_id: 'le_post_outcome_diff',
+          reservation_id: resId,
+          status: 'settled',
+          outcome: 'failed',
+          settled_outcome: 'succeeded',
+          replayed: false,
+          settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+          released: { tokens: 60, cost_microusd: 224 },
+          reserved_held: 0,
+          actual_settled: 88,
+        },
+      },
+    ];
+    for (const tc of badPostPayloads) {
+      ledger.setReconcileMode({ kind: 'override_response_once', remaining: 1, payload: tc.payload });
+      await assert.rejects(
+        makeFreshGw().gw.reconcileReservation({
+          reservationId: resId,
+          owner: principal.owner,
+          authorizedOverride: true,
+          outcome: 'failed',
+          actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+          providerRequestId: 'X-cf',
+        }),
+        (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+        `${tc.label}: must reject fail-closed`,
+      );
+      const pgCheck = await inspectPg(resId);
+      assert.equal(pgCheck?.reconcile_pending, true, `${tc.label}: PG must remain non-terminal pending=true`);
+      assert.equal(pgCheck?.ledger_entry_id, null);
+    }
+    ledger.setReconcileMode({ kind: 'ok' });
+  }
+
+  // --- 21d. P2-1: Duplicate ledger entries with different `reserved` (100/312 vs 200/900) MUST return lookup_failed ---
+  {
+    const { client } = makeFreshGw();
+    const resId = `res_r12_p2_1_${randomUUID()}`;
+    const entryResA = {
+      ledger_entry_id: 'le_r12_dup_res',
+      reservation_id: resId,
+      tenant_id: TENANT_UUID,
+      outcome: 'failed',
+      settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+      reserved: { tokens: 100, cost_microusd: 312 },
+      provider_request_id: 'X-dup',
+      error_code: 'err',
+    };
+    const entryResB = {
+      ...entryResA,
+      reserved: { tokens: 200, cost_microusd: 900 },
+    };
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: { tenant_id: TENANT_UUID, entries: [entryResA, entryResB] },
+    });
+    const dupResLookup = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(dupResLookup.status, 'lookup_failed', 'Duplicate entries with reserved 100/312 vs 200/900 must return lookup_failed');
+    assert.equal(dupResLookup.errorCode, 'ledger_lookup_contradictory_entries');
+
+    // Also reject single entry with internally conflicting `reserved` vs `reserved_tokens`/`reserved_microusd`!
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: TENANT_UUID,
+        entries: [{ ...entryResA, reserved_tokens: 200, reserved_microusd: 900 }],
+      },
+    });
+    const internalResConflict = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(internalResConflict.status, 'lookup_failed');
+    assert.equal(internalResConflict.errorCode, 'ledger_lookup_corrupt_entry');
+    ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+
+  // --- 21e. P2-2: Reject terminal `ledger_entry_id` mismatch (L2 vs immutable PG L) ---
+  {
+    const resId = await seedDispatched('p2-2-ledger-id-immutability');
+    const actual88 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+
+    // First settle cleanly to immutable PG row with ledger_entry_id = L
+    const first = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-imm',
+      errorCode: 'stream_abort',
+    });
+    const ledgerEntryIdL = first.ledgerEntryId!;
+    assert.ok(ledgerEntryIdL);
+    const pgL = await inspectPg(resId);
+    assert.equal(pgL?.status, 'settled');
+    assert.equal(pgL?.ledger_entry_id, ledgerEntryIdL);
+
+    // Replayed reconcile returning different ledger_entry_id = L2 for identical failed 17/23/88 MUST throw fail-closed!
+    const ledgerEntryIdL2 = `le_mismatch_L2_${randomUUID().slice(0, 8)}`;
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: ledgerEntryIdL2,
+        reservation_id: resId,
+        status: 'settled',
+        outcome: 'failed',
+        replayed: true,
+        settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+        released: { tokens: 60, cost_microusd: 224 },
+        reserved_held: 0,
+        actual_settled: 88,
+      },
+    });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        providerRequestId: 'X-imm',
+        errorCode: 'stream_abort',
+      }),
+      (err: { code?: string; details?: { reason?: string; persistedLedgerEntryId?: string; returnedLedgerEntryId?: string } }) =>
+        err.code === 'CONFLICT'
+        && err.details?.reason === 'ledger_entry_id_mismatch'
+        && err.details?.persistedLedgerEntryId === ledgerEntryIdL
+        && err.details?.returnedLedgerEntryId === ledgerEntryIdL2,
+      'Replayed reconcile with mismatched ledger_entry_id L2 vs PG L must fail closed',
+    );
+    // PG must remain untouched with L!
+    const pgAfterL2 = await inspectPg(resId);
+    assert.equal(pgAfterL2?.status, 'settled');
+    assert.equal(pgAfterL2?.ledger_entry_id, ledgerEntryIdL);
+
+    // Positive control: identical replay returning exact matching L succeeds cleanly!
+    ledger.setReconcileMode({ kind: 'ok' });
+    const replayOk = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X-imm',
+      errorCode: 'stream_abort',
+    });
+    assert.equal(replayOk.ledgerEntryId, ledgerEntryIdL);
+    assert.equal(replayOk.reconciliation?.replayed, true);
   }
 });
