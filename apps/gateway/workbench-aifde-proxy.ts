@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
+import { jcsCanonicalJson } from '../../packages/core/canonical-json.js';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 import type { Principal } from '../../packages/core/identity.js';
 import {
@@ -436,26 +438,11 @@ function constantTimeEqualStrings(a: string | undefined, b: string | undefined):
 }
 
 /**
- * Deterministic canonical JSON serialization with lexicographically sorted object keys
- * (matching MDN-Agents canonical artifact digest serialization).
+ * `mdn-jcs-v1` (RFC 8785) canonical JSON of a proposal artifact. MDN-Agents computes the upstream
+ * `artifact_digest` with the same contract, so the anti-TOCTOU check compares like with like.
  */
 export function canonicalizeArtifactJson(value: unknown): string {
-  const normalize = (item: unknown): unknown => {
-    if (Array.isArray(item)) return item.map(normalize);
-    if (item && typeof item === 'object') {
-      const record = item as Record<string, unknown>;
-      const sorted: Record<string, unknown> = {};
-      for (const key of Object.keys(record).sort()) {
-        const val = record[key];
-        if (val !== undefined) {
-          sorted[key] = normalize(val);
-        }
-      }
-      return sorted;
-    }
-    return item;
-  };
-  return JSON.stringify(normalize(value));
+  return jcsCanonicalJson(value);
 }
 
 /**
@@ -463,6 +450,45 @@ export function canonicalizeArtifactJson(value: unknown): string {
  */
 export function computeCanonicalArtifactDigest(artifact: unknown): string {
   return createHash('sha256').update(canonicalizeArtifactJson(artifact), 'utf8').digest('hex');
+}
+
+class LegacyArtifactNumber {
+  constructor(readonly value: number, readonly source: string) {}
+}
+
+function serializeLegacyArtifact(value: unknown): string {
+  if (value instanceof LegacyArtifactNumber) {
+    // Agents serializes floats as round-trippable doubles. An integer outside JS's
+    // safe range may instead be an exact i64/u64 that Foundry cannot apply faithfully.
+    if (!Number.isFinite(value.value) || (!/[.eE]/.test(value.source) && !Number.isSafeInteger(value.value))) {
+      throw new Error('Legacy artifact number cannot be applied losslessly');
+    }
+    return value.source;
+  }
+  if (Array.isArray(value)) return `[${value.map(serializeLegacyArtifact).join(',')}]`;
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${serializeLegacyArtifact(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function matchesLegacyArtifactDigest(rawProposal: string, expectedDigest: string): boolean {
+  try {
+    // Use number tokens from the authenticated Agents proposal detail response.
+    // JSON.parse followed by JSON.stringify cannot recover serde_json's 1.0 or 1e+20.
+    const proposal = JSON.parse(rawProposal, (_key, value: unknown, context?: { source: string }) => {
+      if (typeof value !== 'number') return value;
+      if (!context) throw new Error('Legacy artifact lost its numeric source');
+      return new LegacyArtifactNumber(value, context.source);
+    });
+    if (!isPlainObject(proposal) || !isPlainObject(proposal.artifact)) return false;
+    const serialized = serializeLegacyArtifact(proposal.artifact);
+    const digest = createHash('sha256').update(serialized, 'utf8').digest('hex');
+    return constantTimeEqualStrings(digest, expectedDigest);
+  } catch {
+    return false;
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -2170,7 +2196,7 @@ export function mountWorkbenchAiFdeProxy(
       extraHeaders?: Record<string, string>;
     },
   ): Promise<
-    | { ok: true; status: number; data: unknown }
+    | { ok: true; status: number; data: unknown; rawText: string }
     | { ok: false; status: number; error: string; code: string; data?: unknown }
   > => {
     if (!config.configured || !config.baseUrl) {
@@ -2238,7 +2264,7 @@ export function mountWorkbenchAiFdeProxy(
           data: parsed,
         };
       }
-      return { ok: true, status: upstream.status, data: parsed };
+      return { ok: true, status: upstream.status, data: parsed, rawText };
     } catch (error) {
       const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
       return {
@@ -2253,55 +2279,62 @@ export function mountWorkbenchAiFdeProxy(
   const recordApplyReceiptUpstream = async (
     config: ResolvedAiFdeConfig,
     proposalId: string,
+    artifactDigest: string,
     receiptPayload: Record<string, unknown>,
     authHeader: string | undefined,
     actor: Principal,
     idempotencyKey?: string,
-  ): Promise<{ recorded: boolean; endpoint: 'apply-receipt' | 'continue' | null; status?: number; error?: string }> => {
+  ): Promise<{ recorded: boolean; endpoint: 'apply-receipt' | null; status?: number; error?: string }> => {
     const extraHeaders = idempotencyKey
       ? { 'Idempotency-Key': idempotencyKey, 'X-Idempotency-Key': idempotencyKey }
       : undefined;
+    // Keep the stored payload and its identity stable, including rows written by
+    // older gateways. Translate the digest field on every delivery attempt.
+    const { artifact_digest: storedDigest, ...receipt } = receiptPayload;
+    if (storedDigest !== artifactDigest || (receipt.outcome !== 'applied' && receipt.outcome !== 'execution_failed')) {
+      return { recorded: false, endpoint: null, error: 'Invalid Foundry apply receipt' };
+    }
+    const result = JSON.parse(JSON.stringify(receipt.result ?? null));
+    const confirmsReceipt = (data: unknown): boolean => {
+      if (!isPlainObject(data) || data.id !== proposalId || data.status !== receipt.outcome) return false;
+      const executionReceipt = data.execution_receipt;
+      return isPlainObject(executionReceipt)
+        && executionReceipt.outcome === receipt.outcome
+        && executionReceipt.digest_verified === true
+        && executionReceipt.artifact_digest === artifactDigest
+        && executionReceipt.expected_artifact_digest === artifactDigest
+        && isDeepStrictEqual(executionReceipt.result, result);
+    };
+    const proposalPath = `/api/fde/proposals/${proposalId}`;
     const primary = await fetchUpstreamJson(config, {
       method: 'POST',
-      apiPath: `/api/fde/proposals/${proposalId}/apply-receipt`,
-      body: receiptPayload,
+      apiPath: `${proposalPath}/apply-receipt`,
+      body: { ...receipt, expected_artifact_digest: artifactDigest },
       authHeader,
       actor,
       extraHeaders,
     });
-    if (primary.ok) {
+    if (primary.ok && confirmsReceipt(primary.data)) {
       return { recorded: true, endpoint: 'apply-receipt', status: primary.status };
     }
-    if (primary.status === 404 || primary.status === 405 || primary.status === 501) {
-      const fallback = await fetchUpstreamJson(config, {
-        method: 'POST',
-        apiPath: `/api/fde/proposals/${proposalId}/continue`,
-        body: {
-          note:
-            typeof receiptPayload.note === 'string' && receiptPayload.note.trim()
-              ? receiptPayload.note.trim()
-              : `Governed apply ${String(receiptPayload.outcome ?? 'applied')} (digest ${String(receiptPayload.artifact_digest ?? '').slice(0, 12)})`,
-          apply_receipt: receiptPayload,
-        },
+    if (primary.ok || primary.status === 409) {
+      // The write may have committed before the response was lost. Agents rejects
+      // a repeated POST, so reconcile by reading the same immutable receipt.
+      const readback = await fetchUpstreamJson(config, {
+        method: 'GET',
+        apiPath: proposalPath,
         authHeader,
         actor,
-        extraHeaders,
       });
-      if (fallback.ok) {
-        return { recorded: true, endpoint: 'continue', status: fallback.status };
+      if (readback.ok && confirmsReceipt(readback.data)) {
+        return { recorded: true, endpoint: 'apply-receipt', status: readback.status };
       }
-      return {
-        recorded: false,
-        endpoint: null,
-        status: fallback.status,
-        error: `HTTP ${fallback.status}: ${fallback.error}`,
-      };
     }
     return {
       recorded: false,
       endpoint: null,
       status: primary.status,
-      error: `HTTP ${primary.status}: ${primary.error}`,
+      error: primary.ok ? 'Agents did not confirm the matching apply receipt' : `HTTP ${primary.status}: ${primary.error}`,
     };
   };
 
@@ -2337,6 +2370,7 @@ export function mountWorkbenchAiFdeProxy(
     const rec = await recordApplyReceiptUpstream(
       params.config,
       params.proposalId,
+      params.artifactDigest,
       params.receiptPayload,
       params.operatorAuth,
       params.actor,
@@ -2435,6 +2469,7 @@ export function mountWorkbenchAiFdeProxy(
         const rec = await recordApplyReceiptUpstream(
           params.config,
           row.proposalId,
+          row.artifactDigest,
           row.receiptPayload,
           params.authHeader,
           params.actor,
@@ -2699,11 +2734,11 @@ export function mountWorkbenchAiFdeProxy(
 
       // Pre-Flight 2: Verify proposal.status === 'approved' and reject replay of already-applied proposals.
       const proposalStatus = typeof proposal.status === 'string' ? proposal.status.trim() : '';
-      const existingReceipt = isPlainObject(proposal.apply_receipt) ? proposal.apply_receipt : undefined;
+      const existingReceipt = proposal.execution_receipt ?? proposal.apply_receipt;
       if (
         proposalStatus === 'applied' ||
         proposalStatus === 'completed' ||
-        existingReceipt?.outcome === 'applied'
+        (isPlainObject(existingReceipt) && existingReceipt.outcome === 'applied')
       ) {
         res.status(409).json({
           error: '该提案已完成受控落地，禁止重复执行（防重放保护）。',
@@ -2747,8 +2782,9 @@ export function mountWorkbenchAiFdeProxy(
       }
       const trackedCreator = proposalCreators.get(id);
       if (
-        (createdBy && constantTimeEqualStrings(createdBy, approvedBy)) ||
-        (trackedCreator && constantTimeEqualStrings(trackedCreator, approvedBy))
+        !createdBy ||
+        createdBy.toLowerCase() === approvedBy.toLowerCase() ||
+        trackedCreator?.toLowerCase() === approvedBy.toLowerCase()
       ) {
         res.status(403).json({
           error: '四眼原则冲突：批准人（approved_by）与发起人（created_by）相同，拒绝执行受控落地。',
@@ -2771,7 +2807,8 @@ export function mountWorkbenchAiFdeProxy(
       if (
         !upstreamArtifactDigest ||
         !constantTimeEqualStrings(expectedArtifactDigest, upstreamArtifactDigest) ||
-        !constantTimeEqualStrings(recomputedDigest, expectedArtifactDigest)
+        (!constantTimeEqualStrings(recomputedDigest, expectedArtifactDigest) &&
+          (proposal.id !== id || !matchesLegacyArtifactDigest(upstreamFetch.rawText, expectedArtifactDigest)))
       ) {
         res.status(409).json({
           error: '防篡改摘要校验失败（Anti-TOCTOU）：提案产物摘要与预期摘要或本地重算摘要不匹配，已中止落地。',
@@ -3047,7 +3084,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry register_function_component 执行失败（HTTP ${regFnRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3056,14 +3093,14 @@ export function mountWorkbenchAiFdeProxy(
             result: { name: fnName },
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(regFnRes.status >= 400 && regFnRes.status < 600 ? regFnRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_register_function_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3090,7 +3127,7 @@ export function mountWorkbenchAiFdeProxy(
         };
         const successReceipt = {
           outcome: 'applied' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3101,7 +3138,7 @@ export function mountWorkbenchAiFdeProxy(
         const responseBody = await finalizeAppliedProposal({
           proposalId: id,
           artifactKind: 'wasm_function',
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
@@ -3172,7 +3209,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry save_workshop_view 执行失败（HTTP ${saveRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3181,14 +3218,14 @@ export function mountWorkbenchAiFdeProxy(
             result: { solution_id: norm.id },
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(saveRes.status >= 400 && saveRes.status < 600 ? saveRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_save_workshop_view_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3249,7 +3286,7 @@ export function mountWorkbenchAiFdeProxy(
         };
         const successReceipt = {
           outcome: 'applied' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3260,7 +3297,7 @@ export function mountWorkbenchAiFdeProxy(
         const responseBody = await finalizeAppliedProposal({
           proposalId: id,
           artifactKind: 'workshop_view',
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
@@ -3306,7 +3343,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry register_pipeline 执行失败（HTTP ${regRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3315,14 +3352,14 @@ export function mountWorkbenchAiFdeProxy(
             result: {},
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(regRes.status >= 400 && regRes.status < 600 ? regRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_register_pipeline_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3344,7 +3381,7 @@ export function mountWorkbenchAiFdeProxy(
         };
         const successReceipt = {
           outcome: 'applied' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3355,7 +3392,7 @@ export function mountWorkbenchAiFdeProxy(
         const responseBody = await finalizeAppliedProposal({
           proposalId: id,
           artifactKind: 'pipeline_draft',
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
@@ -3472,7 +3509,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry review_branch 校验失败（HTTP ${reviewRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3481,14 +3518,14 @@ export function mountWorkbenchAiFdeProxy(
             result: { branch_id: branchId },
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(reviewRes.status >= 400 && reviewRes.status < 600 ? reviewRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_review_branch_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3517,7 +3554,7 @@ export function mountWorkbenchAiFdeProxy(
             : `Foundry merge_branch 执行失败（HTTP ${mergeRes.status}）。`;
         const failedReceipt = {
           outcome: 'execution_failed' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3526,14 +3563,14 @@ export function mountWorkbenchAiFdeProxy(
           result: { branch_id: branchId },
           error: errMsg,
         };
-        const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+        const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
         res.status(mergeRes.status >= 400 && mergeRes.status < 600 ? mergeRes.status : 502).json({
           ok: false,
           proposalId: id,
           outcome: 'execution_failed',
           code: 'foundry_merge_branch_failed',
           error: errMsg,
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           receiptRecorded: rec.recorded,
         });
         return;
@@ -3551,7 +3588,7 @@ export function mountWorkbenchAiFdeProxy(
       };
       const successReceipt = {
         outcome: 'applied' as const,
-        artifact_digest: recomputedDigest,
+        artifact_digest: expectedArtifactDigest,
         base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
         applied_by: actor.owner,
         approved_by: approvedBy,
@@ -3562,7 +3599,7 @@ export function mountWorkbenchAiFdeProxy(
       const responseBody = await finalizeAppliedProposal({
         proposalId: id,
         artifactKind: 'ontology_branch',
-        artifactDigest: recomputedDigest,
+        artifactDigest: expectedArtifactDigest,
         baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
         appliedBy: actor.owner,
         approvedBy,

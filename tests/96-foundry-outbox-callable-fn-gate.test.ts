@@ -107,7 +107,7 @@ async function startMockMdnAgents(options: {
   proposals: Map<string, MockProposal>;
   initialReceiptMode?: 'ok' | 'fail_500';
 }) {
-  let receiptMode: 'ok' | 'fail_500' = options.initialReceiptMode ?? 'ok';
+  let receiptMode: 'ok' | 'fail_500' | 'committed_500' = options.initialReceiptMode ?? 'ok';
   const receiptAttempts: ReceivedReceipt[] = [];
   const recordedReceipts: ReceivedReceipt[] = [];
 
@@ -170,9 +170,20 @@ async function startMockMdnAgents(options: {
         sendJson(404, { error: 'Proposal not found' });
         return;
       }
-      proposal.status = 'applied';
+      if (proposal.status !== 'approved' || parsedBody.expected_artifact_digest !== proposal.artifact_digest) {
+        sendJson(409, { error: 'Cannot record apply receipt' });
+        return;
+      }
+      Object.assign(proposal, {
+        status: 'applied',
+        execution_receipt: { ...parsedBody, artifact_digest: proposal.artifact_digest, digest_verified: true },
+      });
       recordedReceipts.push(entry);
-      sendJson(200, { ok: true, proposal, receiptRecorded: true });
+      if (receiptMode === 'committed_500') {
+        sendJson(500, { error: 'Simulated error after persisting immutable receipt' });
+        return;
+      }
+      sendJson(200, proposal);
       return;
     }
 
@@ -184,7 +195,7 @@ async function startMockMdnAgents(options: {
   const port = (server.address() as AddressInfo).port;
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    setReceiptMode(mode: 'ok' | 'fail_500') {
+    setReceiptMode(mode: typeof receiptMode) {
       receiptMode = mode;
     },
     receiptAttempts,
@@ -462,7 +473,8 @@ test('Item #90.1 — Durable PG Apply Receipt Outbox: 500 upstream failure -> re
   // Verify durable PostgreSQL row exists
   const dbRows = (
     await f.db.query<Record<string, unknown>>(
-      `SELECT proposal_id, artifact_digest, artifact_kind, applied_by, receipt_status, attempt_count, next_retry_at, recorded_at
+      `SELECT proposal_id, artifact_digest, artifact_kind, applied_by, receipt_status, attempt_count, next_retry_at, recorded_at,
+              receipt_payload_json
        FROM ${f.db.schema}.aifde_apply_outbox
        WHERE proposal_id = $1 AND artifact_digest = $2`,
       ['prop-outbox-1', artifactDigest],
@@ -473,6 +485,8 @@ test('Item #90.1 — Durable PG Apply Receipt Outbox: 500 upstream failure -> re
   assert.equal(Number(dbRows[0]!.attempt_count), 1);
   assert.ok(dbRows[0]!.next_retry_at !== null);
   assert.equal(dbRows[0]!.recorded_at, null);
+  assert.equal((dbRows[0]!.receipt_payload_json as Record<string, unknown>).artifact_digest, artifactDigest);
+  assert.equal((dbRows[0]!.receipt_payload_json as Record<string, unknown>).expected_artifact_digest, undefined);
 
   // Inspect GET /workbench/aifde/apply-outbox on instance #1
   const outbox1Res = await fetch(`${gw1.baseUrl}/workbench/aifde/apply-outbox`, {
@@ -541,9 +555,7 @@ test('Item #90.1 — Durable PG Apply Receipt Outbox: 500 upstream failure -> re
   assert.equal(recFail.results[0]?.attemptCount, 2);
   assert.ok(recFail.results[0]?.nextRetryAt);
 
-  // Flip MDN-Agents to healthy (HTTP 200) and reconcile -> delivers receipt with idempotency key!
-  mockAgents.setReceiptMode('ok');
-  const recOkRes = await fetch(`${gw2.baseUrl}/workbench/aifde/apply-outbox/reconcile`, {
+  const reconcile = () => fetch(`${gw2.baseUrl}/workbench/aifde/apply-outbox/reconcile`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${adminToken}`,
@@ -551,6 +563,20 @@ test('Item #90.1 — Durable PG Apply Receipt Outbox: 500 upstream failure -> re
     },
     body: JSON.stringify({ dueOnly: false }),
   });
+  mockAgents.setReceiptMode('committed_500');
+  const commit = await reconcile();
+  assert.equal((await commit.json()).pendingCount, 1);
+  assert.equal(proposals.get('prop-outbox-1')?.status, 'applied');
+
+  // The receipt already committed. A replay POST returns 409 and the retry must read it back.
+  mockAgents.setReceiptMode('ok');
+  const appliedProposal = proposals.get('prop-outbox-1')!;
+  const originalReceipt = Reflect.get(appliedProposal, 'execution_receipt');
+  Reflect.set(appliedProposal, 'execution_receipt', { ...originalReceipt, result: { installation_id: 'another-installation' } });
+  const wrong = await reconcile();
+  assert.equal((await wrong.json()).pendingCount, 1);
+  Reflect.set(appliedProposal, 'execution_receipt', originalReceipt);
+  const recOkRes = await reconcile();
   assert.equal(recOkRes.status, 200);
   const recOk = (await recOkRes.json()) as {
     attempted: number;
@@ -574,6 +600,10 @@ test('Item #90.1 — Durable PG Apply Receipt Outbox: 500 upstream failure -> re
   assert.ok(delivered.idempotencyKey && delivered.idempotencyKey.startsWith('aifde-receipt:'));
   assert.equal(delivered.idempotencyKey, delivered.xIdempotencyKey);
   assert.equal(mockAgents.receiptAttempts[0]?.idempotencyKey, delivered.idempotencyKey);
+  for (const attempt of mockAgents.receiptAttempts) {
+    assert.equal(attempt.body.expected_artifact_digest, artifactDigest);
+    assert.equal(attempt.body.artifact_digest, undefined);
+  }
 
   // Verify GET /workbench/aifde/apply-outbox now confirms 0 pending receipts!
   const outboxFinalRes = await fetch(`${gw2.baseUrl}/workbench/aifde/apply-outbox`, {
