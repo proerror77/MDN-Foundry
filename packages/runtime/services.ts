@@ -79,6 +79,8 @@ import {
 } from './decision-loop.js';
 import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
 import { asOfSchema } from './bitemporal.js';
+import { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, MAX_FOLLOW_CURSOR_BYTES, MAX_FOLLOW_LINKS_LIMIT } from './follow-cursor.js';
+import { orderSchema } from './query-filter.js';
 import { Materializations, materializationInputSchema } from './materializations.js';
 import { EditHistory, conflictPolicySchema, setConflictPolicy } from './edit-history.js';
 import { ExecutionTrace, executionTraceSchema, recordTraceCorrelationSchema } from './execution-trace.js';
@@ -155,6 +157,21 @@ import {
   registerFunctionComponentSchema,
 } from './component-packages.js';
 import { listAppliedSchemaMigrations } from './online-migration.js';
+import {
+  DATA_HEALTH_DELIVERY_WRITE_SCOPE,
+  DataHealthEngine,
+  deleteDataHealthCheckSchema,
+  evaluateDataHealthCheckSchema,
+  evaluateDataHealthChecksSchema,
+  getDataHealthCheckSchema,
+  listDataHealthAlertsSchema,
+  listDataHealthChecksSchema,
+  listDataHealthEvaluationsSchema,
+  readDataHealthMetricsSchema,
+  recordAlertDeliveryServiceSchema,
+  registerDataHealthCheckServiceSchema,
+  sweepPendingDataHealthAlertsSchema,
+} from './data-health.js';
 import {
   ResourceCatalog,
   listResourcesSchema,
@@ -363,7 +380,27 @@ const editPolicySchema = z.strictObject({ type: z.string(), policy: conflictPoli
 const effectStatusSchema = z.strictObject({ requestId: z.string().min(1).max(128) });
 const retryEffectSchema = z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/) });
 const readObjectSchema = z.strictObject({ object: objectRefSchema, scenarioId: z.uuid().optional() });
-const followLinksSchema = z.strictObject({ object: objectRefSchema, link: z.string(), scenarioId: z.uuid().optional() });
+const followPageFields = {
+  limit: z.number().int().min(1).max(MAX_FOLLOW_LINKS_LIMIT).optional(),
+  cursor: z.string().min(1).max(MAX_FOLLOW_CURSOR_BYTES).optional(),
+  orderBy: orderSchema.optional(),
+  truncate: z.boolean().optional(),
+  complete: z.boolean().optional(),
+};
+const followLinksSchema = z.strictObject({
+  object: objectRefSchema,
+  link: z.string(),
+  as: z.string().min(1).optional(),
+  scenarioId: z.uuid().optional(),
+  ...followPageFields,
+});
+const followAsOfSchema = z.strictObject({
+  object: objectRefSchema,
+  link: z.string().min(1),
+  as: z.string().min(1).optional(),
+  asOf: asOfSchema,
+  ...followPageFields,
+});
 const objectViewInputSchema = z.strictObject({ type: z.string() });
 const exploreGraphSchema = graphSchema.extend({ scenarioId: z.uuid().optional() });
 const mapObjectsSchema = mapSchema.extend({ scenarioId: z.uuid().optional() });
@@ -556,10 +593,15 @@ export function ontologyServices(
     schema: S,
     write: boolean,
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
-    options?: { mcpOperatorRead?: true; httpOnly?: true },
+    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[] },
   ) => {
     const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
+      if (options?.requiredScopes) {
+        for (const scope of options.requiredScopes) {
+          requireScope(principal, scope);
+        }
+      }
       let access = await Access.load(db, principal);
       if (organizationId !== undefined) {
         access = access.forOrganization(organizationId);
@@ -861,10 +903,15 @@ export function ontologyServices(
   );
   register(
     'follow_as_of',
-    'Traverse links of an object at a bi-temporal (knowledgeAt / commitSeq, validAt) coordinate under current permissions.',
-    z.strictObject({ object: objectRefSchema, link: z.string().min(1), as: z.string().min(1).optional(), asOf: asOfSchema }),
+    'Read an array of related objects at a bi-temporal coordinate under current permissions. Set limit, cursor, orderBy, truncate, or complete to request a page (default limit 50, max 500).',
+    followAsOfSchema,
     false,
-    async (a, input) => new Objects(db, await active(), a).follow(input.object, input.link, input.as ?? input.object.type, undefined, input.asOf),
+    async (a, { object, link, as = object.type, asOf, ...page }) => {
+      const graph = new Objects(db, await active(), a);
+      return Object.values(page).some(value => value !== undefined)
+        ? graph.followPage(object, link, as, page, asOf)
+        : graph.follow(object, link, as, undefined, asOf);
+    },
   );
   register(
     'materialize',
@@ -1054,10 +1101,15 @@ export function ontologyServices(
   );
   register(
     'follow_links',
-    'Read up to 100 objects related by a published Link. Use query_ontology with from and cursor for larger relationships.',
+    'Read an array of up to 100 related objects, with an error on overflow. Set limit, cursor, orderBy, truncate, or complete to request a page (default limit 50, max 500).',
     followLinksSchema,
     false,
-    async (a, input) => new Objects(db, await view(a, input.scenarioId), a).follow(input.object, input.link, input.object.type, 100),
+    async (a, { object, link, as = object.type, scenarioId, ...page }) => {
+      const graph = new Objects(db, await view(a, scenarioId), a);
+      return Object.values(page).some(value => value !== undefined)
+        ? graph.followPage(object, link, as, page)
+        : graph.follow(object, link, as, DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT);
+    },
   );
   register(
     'object_view',
@@ -2086,6 +2138,86 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return { items: await listAppliedSchemaMigrations(db) };
     },
+  );
+  // Wave 2 F5: Native Data Health (Freshness/Stall, Quarantine Spike, Consumer Lag, TimeSeries & Zero-LLM Alerting)
+  const dataHealth = new DataHealthEngine(db);
+  register(
+    'register_data_health_check',
+    'Register or update a declarative Palantir-native Data Health check (freshness/stall, quarantine spike, or consumer lag) with cooldown-deduplicated zero-LLM alerting.',
+    registerDataHealthCheckServiceSchema,
+    true,
+    async (a, input) => dataHealth.registerCheck(a, await active(), input),
+  );
+  register(
+    'get_data_health_check',
+    'Read a registered Data Health check by checkId or name, including current status, cooldown state, and native TimeSeries refs.',
+    getDataHealthCheckSchema,
+    false,
+    async (a, input) => dataHealth.getCheck(a, await active(), input),
+  );
+  register(
+    'list_data_health_checks',
+    'List registered Data Health checks in the active owner or Organization and Ontology scope.',
+    listDataHealthChecksSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.listChecks(a, await active(), input) }),
+  );
+  register(
+    'delete_data_health_check',
+    'Delete a registered Data Health check by checkId in the active scope.',
+    deleteDataHealthCheckSchema,
+    true,
+    async (a, input) => dataHealth.deleteCheck(a, await active(), input),
+  );
+  register(
+    'evaluate_data_health_check',
+    'Deterministically evaluate a Data Health check with zero LLM calls, write numeric metrics to native TimeSeries, and emit or suppress cooldown-deduplicated alerts.',
+    evaluateDataHealthCheckSchema,
+    true,
+    async (a, input) => dataHealth.evaluateCheck(a, await active(), input),
+  );
+  register(
+    'evaluate_data_health_checks',
+    'Deterministically evaluate all enabled (or selected) Data Health checks in the active scope with zero LLM calls and return an aggregate health summary.',
+    evaluateDataHealthChecksSchema,
+    true,
+    async (a, input) => dataHealth.evaluateAll(a, await active(), input),
+  );
+  register(
+    'list_data_health_evaluations',
+    'List historical Data Health evaluation records in the active scope, newest first.',
+    listDataHealthEvaluationsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.listEvaluations(a, await active(), input) }),
+  );
+  register(
+    'read_data_health_metrics',
+    'Read historical Data Health metrics (status_code, staleness_seconds, quarantined_rows, consumer_lag_commits, consumer_lag_age_seconds) from Foundry native TimeSeries.',
+    readDataHealthMetricsSchema,
+    false,
+    async (a, input) => dataHealth.readMetrics(a, await active(), input),
+  );
+  register(
+    'list_data_health_alerts',
+    'List deterministic Data Health alert records with dedupKey, deliveryId, deliveryState, notificationId, suppressedCount, cooldownUntil, and recovery status.',
+    listDataHealthAlertsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.listAlerts(a, await active(), input) }),
+  );
+  register(
+    'sweep_data_health_alert_backlog',
+    'RLS-scoped FIFO startup/periodic sweep for persisted undelivered external Data Health alerts (pending / delivery_unknown / rejected), excluding closed deleted-check alerts before LIMIT without requiring a NOTIFY broadcast.',
+    sweepPendingDataHealthAlertsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.sweepPendingAlerts(a, await active(), input) }),
+  );
+  register(
+    'record_data_health_alert_delivery',
+    'Trusted delivery-adapter endpoint (requires data_health:delivery:write scope) to record external egress delivery attempt outcomes with bound deliveryId, attemptId, HTTP 2xx status, provider receipt, and structured businessCode verification.',
+    recordAlertDeliveryServiceSchema,
+    true,
+    async (a, input) => dataHealth.recordAlertDeliveryOutcome(a, await active(), input),
+    { httpOnly: true, requiredScopes: [DATA_HEALTH_DELIVERY_WRITE_SCOPE] },
   );
   return services;
 }

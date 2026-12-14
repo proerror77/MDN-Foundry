@@ -12,6 +12,7 @@ const readSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('object'), ref: objectRefSchema }),
   z.strictObject({ kind: z.literal('stored'), ref: objectRefSchema }),
   z.strictObject({ kind: z.literal('follow'), ref: objectRefSchema, link: z.string(), as: z.string(), maximum: z.number().int().min(1).max(1000).optional() }),
+  z.strictObject({ kind: z.literal('follow_page'), ref: objectRefSchema, link: z.string(), as: z.string(), options: z.record(z.string(), z.unknown()) }),
   z.strictObject({ kind: z.literal('query'), input: z.record(z.string(), z.unknown()) }),
   z.strictObject({ kind: z.literal('source'), ref: objectRefSchema, source: z.string() }),
   z.strictObject({ kind: z.literal('set'), input: z.record(z.string(), z.unknown()), maximum: z.number().int().min(1).max(10000) }),
