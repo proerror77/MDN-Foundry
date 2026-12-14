@@ -19,7 +19,9 @@ import {
   AgentsBudgetLedgerClient,
   MDN_BUDGET_LEDGER_CONTRACT_VERSION,
   configuredAgentsBudgetLedger,
+  extractConsistentReservedAmounts,
   normalizeOptionalUuid,
+  validateTerminalAccountingFields,
   type AgentsBudgetLedgerClientOptions,
   type BudgetDispatchResponse,
   type BudgetLedgerEntryLookupResult,
@@ -427,6 +429,121 @@ function assertValidRawReconcileResponse(
   }
 }
 
+function isPostDispatchHandleStatus(status: BudgetReservationStatus): boolean {
+  return status === 'dispatching' || status === 'dispatched' || status === 'held_unknown' || status === 'expired_held_unknown';
+}
+
+function isIncompleteTerminalMirror(handle: ModelEgressReconciliationHandle): boolean {
+  return (handle.status === 'settled' || handle.status === 'released')
+    && handle.outcome === null
+    && handle.ledgerEntryId === null
+    && handle.actualInputTokens === null
+    && handle.actualOutputTokens === null
+    && handle.actualCostMicrousd === null;
+}
+
+function assertWireProviderRequestIdMatches(params: {
+  response: BudgetReconcileResponse;
+  expectedProviderRequestId: string | null;
+  bindingEnforced: boolean;
+  reservationId: string;
+}): void {
+  const { response, expectedProviderRequestId, bindingEnforced, reservationId } = params;
+  if (!bindingEnforced) return;
+  const rawRecord = response as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(rawRecord, 'provider_request_id')) return;
+  const wireVal = rawRecord.provider_request_id;
+  if (wireVal === undefined) return;
+  if (
+    wireVal !== null
+    && (
+      typeof wireVal !== 'string'
+      || wireVal.length === 0
+      || wireVal.trim().length === 0
+      || wireVal !== wireVal.trim()
+      || wireVal.length > 256
+    )
+  ) {
+    throw new ServiceUnavailable('Agents budget reconcile returned invalid wire provider_request_id', {
+      retryable: false,
+      details: {
+        failClosed: true,
+        reason: 'ledger_malformed_response',
+        reservationId,
+      },
+    });
+  }
+  const normalizedWire = wireVal;
+  if (normalizedWire !== expectedProviderRequestId) {
+    throw new Conflict(
+      `Budget reconciliation wire provider_request_id '${normalizedWire ?? 'null'}' conflicts with sealed PG provider_request_id '${expectedProviderRequestId ?? 'null'}'`,
+      {
+        code: 'CONFLICT',
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'provider_request_id_mismatch',
+          ledgerCode: 'RECONCILE_CONFLICT',
+          reservationId,
+          expectedProviderRequestId,
+          returnedProviderRequestId: normalizedWire,
+        },
+      },
+    );
+  }
+}
+
+function assertAccountingMatchesPg(params: {
+  rawResponse: Record<string, unknown>;
+  isTerminal: boolean;
+  settled: ValidatedSettledBreakdown | null;
+  pgReservedTokens: number | null;
+  pgReservedCostMicrousd: number | null;
+  reservationId: string;
+  provider: string;
+  model: string;
+  route: ModelEgressRoute;
+}): void {
+  const { rawResponse, isTerminal, settled, pgReservedTokens, pgReservedCostMicrousd, reservationId, provider, model, route } = params;
+  const expectedReserved = {
+    tokens: pgReservedTokens,
+    cost_microusd: pgReservedCostMicrousd,
+  };
+  if (isTerminal && settled) {
+    const err = validateTerminalAccountingFields(rawResponse, settled, expectedReserved);
+    if (err) {
+      throw new ServiceUnavailable(`Agents budget reconcile returned invalid terminal accounting: ${err}`, {
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'ledger_malformed_response',
+          reservationId,
+          provider,
+          model,
+          route,
+        },
+      });
+    }
+    return;
+  }
+  const reservedCheck = extractConsistentReservedAmounts(rawResponse);
+  if (!reservedCheck.ok) {
+    throw new ServiceUnavailable(`Agents budget reconcile returned invalid reserved amounts: ${reservedCheck.message}`, {
+      retryable: false,
+      details: { failClosed: true, reason: 'ledger_malformed_response', reservationId, provider, model, route },
+    });
+  }
+  if (
+    (pgReservedTokens !== null && reservedCheck.reserved.tokens !== null && reservedCheck.reserved.tokens !== pgReservedTokens)
+    || (pgReservedCostMicrousd !== null && reservedCheck.reserved.cost_microusd !== null && reservedCheck.reserved.cost_microusd !== pgReservedCostMicrousd)
+  ) {
+    throw new ServiceUnavailable('Agents budget reconcile wire reserved amounts disagree with persisted PG reserved amounts', {
+      retryable: false,
+      details: { failClosed: true, reason: 'ledger_malformed_response', reservationId, provider, model, route },
+    });
+  }
+}
+
 function assertTerminalResponseMatchesPersistedHandle(params: {
   persisted: ModelEgressReconciliationHandle;
   reservationId: string;
@@ -439,6 +556,9 @@ function assertTerminalResponseMatchesPersistedHandle(params: {
   providerRequestId?: string | null;
 }): void {
   const { persisted, reservationId, status, outcome, ledgerEntryId, inputTokens, outputTokens, costMicrousd, providerRequestId } = params;
+  if (isIncompleteTerminalMirror(persisted)) {
+    return;
+  }
   const persistedIsTerminal = persisted.status === 'settled' || persisted.status === 'released';
   if (!persistedIsTerminal && persisted.ledgerEntryId === null) {
     return;
@@ -909,16 +1029,16 @@ export class ModelEgressGateway {
     if (!this.db) return { updated: false };
     const run = async (): Promise<{ updated: boolean }> => {
       await this.ensureOutboxStrict();
+      const isTerminalWrite = params.status === 'settled' || params.status === 'released';
+      const hasConcreteTerminalFacts = isTerminalWrite && params.outcome != null && params.ledgerEntryId != null;
       const providerRequestIdBound = params.providerRequestIdBound === true
         || (params.providerRequestId != null && params.providerRequestId !== '')
-        || params.status === 'settled'
-        || params.status === 'released'
+        || hasConcreteTerminalFacts
         || (params.outcome != null && params.outcome !== 'outcome_unknown');
       const clearClaimToken = params.clearClaimToken === true
-        || params.status === 'settled'
-        || params.status === 'released';
-      const isTerminalWrite = params.status === 'settled' || params.status === 'released';
+        || isTerminalWrite;
       const safeLedgerEntryId = isTerminalWrite ? (params.ledgerEntryId ?? null) : null;
+      const canHydrateIncompleteMirror = isTerminalWrite && params.outcome != null && safeLedgerEntryId !== null;
       const enforceExpectedBinding = params.expectedBinding !== undefined;
       const expectedClaimToken = params.expectedBinding?.claimToken ?? null;
       const expectedBound = params.expectedBinding?.providerRequestIdBound ?? false;
@@ -979,7 +1099,17 @@ export class ModelEgressGateway {
            END,
            expires_at = COALESCE(${this.db!.schema}.model_egress_reconciliations.expires_at, EXCLUDED.expires_at),
            updated_at = clock_timestamp()
-         WHERE ${this.db!.schema}.model_egress_reconciliations.status NOT IN ('settled', 'released')
+         WHERE (
+             ${this.db!.schema}.model_egress_reconciliations.status NOT IN ('settled', 'released')
+             OR (
+               $26::boolean
+               AND ${this.db!.schema}.model_egress_reconciliations.outcome IS NULL
+               AND ${this.db!.schema}.model_egress_reconciliations.ledger_entry_id IS NULL
+               AND ${this.db!.schema}.model_egress_reconciliations.actual_input_tokens IS NULL
+               AND ${this.db!.schema}.model_egress_reconciliations.actual_output_tokens IS NULL
+               AND ${this.db!.schema}.model_egress_reconciliations.actual_cost_microusd IS NULL
+             )
+           )
            AND (
              NOT $20::boolean
              OR (
@@ -1014,6 +1144,7 @@ export class ModelEgressGateway {
           expectedProviderRequestId,
           params.reservedTokens ?? null,
           params.reservedCostMicrousd ?? null,
+          canHydrateIncompleteMirror,
         ],
       );
       return { updated: (result.rowCount ?? 0) > 0 };
@@ -1056,7 +1187,16 @@ export class ModelEgressGateway {
         WHERE owner = $1
           AND tenant_id = $2
           AND reservation_id = $3
-          AND status NOT IN ('settled', 'released')`,
+          AND (
+            status NOT IN ('settled', 'released')
+            OR (
+              outcome IS NULL
+              AND ledger_entry_id IS NULL
+              AND actual_input_tokens IS NULL
+              AND actual_output_tokens IS NULL
+              AND actual_cost_microusd IS NULL
+            )
+          )`,
       [
         existing.owner,
         existing.tenantId,
@@ -1141,11 +1281,11 @@ export class ModelEgressGateway {
     ledgerEntryId?: string | null;
     providerRequestId?: string | null;
     errorCode?: string | null;
-  }): Promise<void> {
-    if (!this.db) return;
+  }): Promise<{ updated: boolean }> {
+    if (!this.db) return { updated: false };
     const isTerminalStatus = params.status === 'settled' || params.status === 'released';
     const safeLedgerEntryId = isTerminalStatus ? (params.ledgerEntryId ?? null) : null;
-    await this.db.query(
+    const result = await this.db.query(
       `UPDATE ${this.db.schema}.model_egress_reconciliations
           SET status = $4,
               outcome = CASE
@@ -1189,7 +1329,8 @@ export class ModelEgressGateway {
         params.providerRequestId ?? null,
         params.errorCode ?? null,
       ],
-    ).catch(() => {});
+    ).catch(() => ({ rowCount: 0 }));
+    return { updated: (result.rowCount ?? 0) > 0 };
   }
 
   private resolveLedgerState(): { ledger?: AgentsBudgetLedgerClient; enforced: boolean } {
@@ -1300,6 +1441,8 @@ export class ModelEgressGateway {
 
     // Step 2: Synchronous fail-closed budget reservation + durable PG pre-send fence.
     let reservation: BudgetReservationResponse | undefined;
+    let reservedTokens: number | null = null;
+    let reservedCostMicrousd: number | null = null;
     if (enforced) {
       if (!ledger) {
         permit.recordNeutral();
@@ -1398,10 +1541,10 @@ export class ModelEgressGateway {
         throw error;
       }
 
-      const reservedTokens = typeof reservation.reserved?.tokens === 'number' && Number.isFinite(reservation.reserved.tokens)
+      reservedTokens = typeof reservation.reserved?.tokens === 'number' && Number.isFinite(reservation.reserved.tokens)
         ? Math.max(0, Math.trunc(reservation.reserved.tokens))
         : (estimate.input_tokens + estimate.max_output_tokens);
-      const reservedCostMicrousd = typeof reservation.reserved?.cost_microusd === 'number' && Number.isFinite(reservation.reserved.cost_microusd)
+      reservedCostMicrousd = typeof reservation.reserved?.cost_microusd === 'number' && Number.isFinite(reservation.reserved.cost_microusd)
         ? Math.max(0, Math.trunc(reservation.reserved.cost_microusd))
         : (typeof reservation.reserved_held === 'number' && Number.isFinite(reservation.reserved_held)
           ? Math.max(0, Math.trunc(reservation.reserved_held))
@@ -1623,7 +1766,39 @@ export class ModelEgressGateway {
             });
           }
         }
-        let settleWriteResult = { updated: true };
+        if (dispatched && reconciliation.outcome === 'unsent') {
+          throw new Conflict('Cannot settle an already-dispatched ModelEgress reservation as unsent', {
+            code: 'CONFLICT',
+            retryable: false,
+            details: {
+              failClosed: true,
+              reason: 'dispatched_unsent_forbidden',
+              ledgerCode: 'RECONCILE_CONFLICT',
+              reservationId: reservation.reservation_id,
+            },
+          });
+        }
+        assertAccountingMatchesPg({
+          rawResponse: rawReconciliation as Record<string, unknown>,
+          isTerminal: !stillPending,
+          settled: settledBreakdown,
+          pgReservedTokens: reservedTokens,
+          pgReservedCostMicrousd: reservedCostMicrousd,
+          reservationId: reservation.reservation_id,
+          provider,
+          model,
+          route,
+        });
+        if (!stillPending) {
+          assertWireProviderRequestIdMatches({
+            response: reconciliation,
+            expectedProviderRequestId: cleanProviderReqId,
+            bindingEnforced: true,
+            reservationId: reservation.reservation_id,
+          });
+        }
+        let settleWriteResult = { updated: false };
+        let pgFallbackThrown = false;
         try {
           settleWriteResult = await this.upsertOutboxHandle(
             {
@@ -1647,8 +1822,28 @@ export class ModelEgressGateway {
             },
             true,
           );
-        } catch {
-          await this.fallbackUpdateOutboxMetadataOnly({
+        } catch (pgWriteError) {
+          pgFallbackThrown = true;
+          if (!stillPending && settledBreakdown && this.db) {
+            const persistedBeforeFallback = await this.getReconciliationHandle(reservation.reservation_id, {
+              owner: request.owner,
+              tenantId,
+            }).catch(() => null);
+            if (persistedBeforeFallback) {
+              assertTerminalResponseMatchesPersistedHandle({
+                persisted: persistedBeforeFallback,
+                reservationId: reservation.reservation_id,
+                status: reconciliation.status,
+                outcome: reconciliation.outcome,
+                ledgerEntryId,
+                inputTokens: settledBreakdown.input_tokens,
+                outputTokens: settledBreakdown.output_tokens,
+                costMicrousd: settledBreakdown.actual_cost_microusd,
+                providerRequestId: cleanProviderReqId,
+              });
+            }
+          }
+          settleWriteResult = await this.fallbackUpdateOutboxMetadataOnly({
             reservationId: reservation.reservation_id,
             owner: request.owner,
             tenantId,
@@ -1659,8 +1854,41 @@ export class ModelEgressGateway {
             providerRequestId: cleanProviderReqId,
             errorCode: cleanErrorCode ?? 'pg_actuals_persist_failed',
           });
+          if (!stillPending && settledBreakdown && this.db) {
+            const persistedAfterFallback = await this.getReconciliationHandle(reservation.reservation_id, {
+              owner: request.owner,
+              tenantId,
+            }).catch(() => null);
+            if (persistedAfterFallback) {
+              assertTerminalResponseMatchesPersistedHandle({
+                persisted: persistedAfterFallback,
+                reservationId: reservation.reservation_id,
+                status: reconciliation.status,
+                outcome: reconciliation.outcome,
+                ledgerEntryId,
+                inputTokens: settledBreakdown.input_tokens,
+                outputTokens: settledBreakdown.output_tokens,
+                costMicrousd: settledBreakdown.actual_cost_microusd,
+                providerRequestId: cleanProviderReqId,
+              });
+              if (!settleWriteResult.updated && persistedAfterFallback.ledgerEntryId !== ledgerEntryId) {
+                throw new ServiceUnavailable('ModelEgress failed to persist terminal reconciliation handle in PG', {
+                  retryable: false,
+                  cause: pgWriteError,
+                  details: {
+                    failClosed: true,
+                    reason: 'pg_outbox_persist_failed',
+                    reservationId: reservation.reservation_id,
+                    provider,
+                    model,
+                    route,
+                  },
+                });
+              }
+            }
+          }
         }
-        if (!stillPending && !settleWriteResult.updated && settledBreakdown && this.db) {
+        if (!stillPending && (!settleWriteResult.updated || pgFallbackThrown) && settledBreakdown && this.db) {
           const persistedAfterNoop = await this.getReconciliationHandle(reservation.reservation_id, {
             owner: request.owner,
             tenantId,
@@ -2530,7 +2758,19 @@ export class ModelEgressGateway {
                   updated_at = clock_timestamp()
             WHERE owner = $1 AND tenant_id = $2 AND reservation_id = $3
               AND (
-                (provider_request_id_bound = false AND status NOT IN ('settled', 'released'))
+                (
+                  provider_request_id_bound = false
+                  AND (
+                    status NOT IN ('settled', 'released')
+                    OR (
+                      outcome IS NULL
+                      AND ledger_entry_id IS NULL
+                      AND actual_input_tokens IS NULL
+                      AND actual_output_tokens IS NULL
+                      AND actual_cost_microusd IS NULL
+                    )
+                  )
+                )
                 OR provider_request_id = $4
               )
             RETURNING provider_request_id, provider_request_id_bound, provider_request_id_claim_token, status`,
@@ -2694,6 +2934,15 @@ export class ModelEgressGateway {
             // Incomplete/corrupt terminal facts: FAIL CLOSED and preserve PG non-terminal pending state!
             throw reconcileError;
           }
+          if (isPostDispatchHandleStatus(existing.status) && facts.outcome === 'unsent') {
+            throw reconcileError;
+          }
+          if (
+            (existing.reservedTokens !== null && facts.reservedTokens !== null && facts.reservedTokens !== existing.reservedTokens)
+            || (existing.reservedCostMicrousd !== null && facts.reservedCostMicrousd !== null && facts.reservedCostMicrousd !== existing.reservedCostMicrousd)
+          ) {
+            throw reconcileError;
+          }
           await this.healOutboxFromAuthoritativeTerminalFacts({ existing, facts }).catch(() => null);
           const authoritativeBillable = isBillableOutcome(facts.outcome);
           const callerMatchesAuthoritative = callerOmittedProviderRequestId
@@ -2747,10 +2996,25 @@ export class ModelEgressGateway {
 
         if (resLookup.status === 'found') {
           const remoteRes = resLookup.reservation;
-          if (remoteRes.reservation_id !== existing.reservationId || remoteRes.tenant_id !== tenantId) {
+          if (
+            remoteRes.reservation_id !== existing.reservationId
+            || remoteRes.tenant_id !== tenantId
+            || (existing.reservedTokens !== null && remoteRes.reserved_tokens !== null && remoteRes.reserved_tokens !== existing.reservedTokens)
+            || (existing.reservedCostMicrousd !== null && remoteRes.reserved_cost_microusd !== null && remoteRes.reserved_cost_microusd !== existing.reservedCostMicrousd)
+          ) {
             throw reconcileError;
           }
           if (remoteRes.status === 'settled' || remoteRes.status === 'released') {
+            const remoteTotal = (remoteRes.actual_input_tokens ?? 0) + (remoteRes.actual_output_tokens ?? 0);
+            const remoteCost = remoteRes.actual_cost_microusd ?? 0;
+            const effResTokens = existing.reservedTokens ?? remoteRes.reserved_tokens;
+            const effResCost = existing.reservedCostMicrousd ?? remoteRes.reserved_cost_microusd;
+            if (
+              (effResTokens !== null && remoteRes.released_tokens !== undefined && remoteRes.released_tokens !== null && remoteRes.released_tokens !== Math.max(0, effResTokens - remoteTotal))
+              || (effResCost !== null && remoteRes.released_cost_microusd !== undefined && remoteRes.released_cost_microusd !== null && remoteRes.released_cost_microusd !== Math.max(0, effResCost - remoteCost))
+            ) {
+              throw reconcileError;
+            }
             reconciliation = await healAndMaybeReplay({
               outcome: remoteRes.settled_outcome,
               ledgerEntryId: remoteRes.ledger_entry_id,
@@ -2904,6 +3168,19 @@ export class ModelEgressGateway {
             if (authoritativeEntry.reservation_id !== existing.reservationId || authoritativeEntry.tenant_id !== tenantId) {
               throw reconcileError;
             }
+            const ledgerAcctErr = validateTerminalAccountingFields(
+              authoritativeEntry as Record<string, unknown>,
+              {
+                input_tokens: authoritativeEntry.settled.input_tokens,
+                output_tokens: authoritativeEntry.settled.output_tokens,
+                total_tokens: authoritativeEntry.settled.input_tokens + authoritativeEntry.settled.output_tokens,
+                actual_cost_microusd: authoritativeEntry.settled.actual_cost_microusd,
+              },
+              { tokens: existing.reservedTokens, cost_microusd: existing.reservedCostMicrousd },
+            );
+            if (ledgerAcctErr) {
+              throw reconcileError;
+            }
             reconciliation = await healAndMaybeReplay({
               outcome: authoritativeEntry.outcome,
               ledgerEntryId: authoritativeEntry.ledger_entry_id,
@@ -2981,6 +3258,30 @@ export class ModelEgressGateway {
         details: { failClosed: true, reason: 'ledger_malformed_response', provider, model, route },
       });
     }
+    if (existing && isPostDispatchHandleStatus(existing.status) && reconciliation.outcome === 'unsent') {
+      throw new Conflict('Cannot reconcile an already-dispatched ModelEgress reservation as unsent', {
+        code: 'CONFLICT',
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'dispatched_unsent_forbidden',
+          ledgerCode: 'RECONCILE_CONFLICT',
+          reservationId: requestedReservationId,
+          status: existing.status,
+        },
+      });
+    }
+    assertAccountingMatchesPg({
+      rawResponse: reconciliation as Record<string, unknown>,
+      isTerminal: !stillPending,
+      settled: settledBreakdown,
+      pgReservedTokens: existing?.reservedTokens ?? null,
+      pgReservedCostMicrousd: existing?.reservedCostMicrousd ?? null,
+      reservationId: requestedReservationId,
+      provider,
+      model,
+      route,
+    });
     if (effectiveOutcome !== 'outcome_unknown') {
       const expectedBillable = isBillableOutcome(effectiveOutcome);
       const expectedInput = expectedBillable ? inputTokens : 0;
@@ -3009,9 +3310,18 @@ export class ModelEgressGateway {
           },
         });
       }
+      assertWireProviderRequestIdMatches({
+        response: reconciliation,
+        expectedProviderRequestId: providerRequestId,
+        bindingEnforced: true,
+        reservationId: requestedReservationId,
+      });
     } else if (!stillPending && settledBreakdown) {
       // `outcome_unknown` hold refresh observed a `replayed === true` terminal receipt:
-      // cross-check against any persisted PG facts (provider_request_id, outcome, usage) before touching PG!
+      // 1) Reject non-replayed terminal receipts;
+      // 2) Cross-check against persisted PG facts;
+      // 3) Require authoritative GET verification (`/reservations/{id}`, or `/ledger` on 404/405/501)
+      //    confirming exact terminal facts before finalizing a non-terminal / incomplete PG handle!
       if (reconciliation.replayed !== true) {
         throw new ServiceUnavailable('Agents budget reconcile returned non-replayed terminal receipt for outcome_unknown hold refresh', {
           retryable: false,
@@ -3028,26 +3338,12 @@ export class ModelEgressGateway {
         });
       }
       if (existing) {
-        const rawRespProviderReqId = Object.prototype.hasOwnProperty.call(reconciliation, 'provider_request_id')
-          ? (reconciliation as Record<string, unknown>).provider_request_id
-          : undefined;
-        if (
-          rawRespProviderReqId !== undefined
-          && expectedBound
-          && expectedClaimToken === null
-          && rawRespProviderReqId !== expectedProviderRequestId
-        ) {
-          throw new Conflict('Replayed terminal receipt provider_request_id conflicts with immutable persisted PG binding', {
-            code: 'CONFLICT',
-            retryable: false,
-            details: {
-              failClosed: true,
-              reason: 'reconcile_facts_immutable',
-              ledgerCode: 'RECONCILE_CONFLICT',
-              reservationId: requestedReservationId,
-            },
-          });
-        }
+        assertWireProviderRequestIdMatches({
+          response: reconciliation,
+          expectedProviderRequestId,
+          bindingEnforced: expectedBound && expectedClaimToken === null,
+          reservationId: requestedReservationId,
+        });
         if (
           (existing.outcome !== null && existing.outcome !== 'outcome_unknown' && existing.outcome !== reconciliation.outcome)
           || (existing.actualInputTokens !== null && existing.actualInputTokens !== settledBreakdown.input_tokens)
@@ -3065,6 +3361,123 @@ export class ModelEgressGateway {
             },
           });
         }
+      }
+      const needsAuthoritativeGetVerification = !existing
+        || (existing.status !== 'settled' && existing.status !== 'released')
+        || isIncompleteTerminalMirror(existing);
+      if (needsAuthoritativeGetVerification) {
+        let verifiedFacts: AuthoritativeTerminalFacts | null = null;
+        const verifyRes = await ledger.getReservationById(
+          tenantId,
+          requestedReservationId,
+          { provider, model, route },
+          AbortSignal.timeout(Math.min(this.reconcileTimeoutMs, 4_000)),
+        );
+        if (verifyRes.status === 'found') {
+          const snap = verifyRes.reservation;
+          if (
+            snap.reservation_id === requestedReservationId
+            && snap.tenant_id === tenantId
+            && (snap.status === 'settled' || snap.status === 'released')
+          ) {
+            const snapFacts = validateAuthoritativeTerminalFacts({
+              outcome: snap.settled_outcome,
+              ledgerEntryId: snap.ledger_entry_id,
+              inputTokens: snap.actual_input_tokens,
+              outputTokens: snap.actual_output_tokens,
+              costMicrousd: snap.actual_cost_microusd,
+              providerRequestId: snap.provider_request_id,
+              errorCode: snap.error_code,
+              reservedTokens: snap.reserved_tokens,
+              reservedCostMicrousd: snap.reserved_cost_microusd,
+            });
+            if (snapFacts) {
+              const effResTokens = existing?.reservedTokens ?? snapFacts.reservedTokens;
+              const effResCost = existing?.reservedCostMicrousd ?? snapFacts.reservedCostMicrousd;
+              const snapTotal = snapFacts.inputTokens + snapFacts.outputTokens;
+              const reservedMismatch =
+                (existing?.reservedTokens !== null && existing?.reservedTokens !== undefined && snapFacts.reservedTokens !== null && snapFacts.reservedTokens !== existing.reservedTokens)
+                || (existing?.reservedCostMicrousd !== null && existing?.reservedCostMicrousd !== undefined && snapFacts.reservedCostMicrousd !== null && snapFacts.reservedCostMicrousd !== existing.reservedCostMicrousd);
+              const releasedMismatch =
+                (effResTokens !== null && snap.released_tokens !== undefined && snap.released_tokens !== null && snap.released_tokens !== Math.max(0, effResTokens - snapTotal))
+                || (effResCost !== null && snap.released_cost_microusd !== undefined && snap.released_cost_microusd !== null && snap.released_cost_microusd !== Math.max(0, effResCost - snapFacts.costMicrousd));
+              if (!reservedMismatch && !releasedMismatch) {
+                verifiedFacts = snapFacts;
+              }
+            }
+          }
+        } else if (
+          verifyRes.status === 'lookup_failed'
+          && (verifyRes.statusCode === 404 || verifyRes.statusCode === 405 || verifyRes.statusCode === 501)
+        ) {
+          const verifyLedger = await ledger.findLedgerEntryByReservation(
+            requestedReservationId,
+            { provider, model, route, tenantId },
+            AbortSignal.timeout(Math.min(this.reconcileTimeoutMs, 4_000)),
+          );
+          if (verifyLedger.status === 'found') {
+            const ent = verifyLedger.entry;
+            const entAcctErr = validateTerminalAccountingFields(
+              ent as Record<string, unknown>,
+              {
+                input_tokens: ent.settled.input_tokens,
+                output_tokens: ent.settled.output_tokens,
+                total_tokens: ent.settled.input_tokens + ent.settled.output_tokens,
+                actual_cost_microusd: ent.settled.actual_cost_microusd,
+              },
+              { tokens: existing?.reservedTokens ?? null, cost_microusd: existing?.reservedCostMicrousd ?? null },
+            );
+            if (ent.reservation_id === requestedReservationId && ent.tenant_id === tenantId && !entAcctErr) {
+              verifiedFacts = validateAuthoritativeTerminalFacts({
+                outcome: ent.outcome,
+                ledgerEntryId: ent.ledger_entry_id,
+                inputTokens: ent.settled.input_tokens,
+                outputTokens: ent.settled.output_tokens,
+                costMicrousd: ent.settled.actual_cost_microusd,
+                providerRequestId: ent.provider_request_id,
+                errorCode: ent.error_code ?? null,
+                reservedTokens: ent.reserved?.tokens ?? null,
+                reservedCostMicrousd: ent.reserved?.cost_microusd ?? null,
+              });
+            }
+          }
+        }
+
+        const verifiedMatchesPost = verifiedFacts !== null
+          && !(existing && isPostDispatchHandleStatus(existing.status) && verifiedFacts.outcome === 'unsent')
+          && terminalStatusForOutcome(verifiedFacts.outcome) === reconciliation.status
+          && verifiedFacts.outcome === reconciliation.outcome
+          && verifiedFacts.ledgerEntryId === ledgerEntryId
+          && verifiedFacts.inputTokens === settledBreakdown.input_tokens
+          && verifiedFacts.outputTokens === settledBreakdown.output_tokens
+          && verifiedFacts.costMicrousd === settledBreakdown.actual_cost_microusd
+          && (!expectedBound || expectedClaimToken !== null || verifiedFacts.providerRequestId === expectedProviderRequestId);
+
+        if (!verifiedMatchesPost || !verifiedFacts) {
+          throw new ServiceUnavailable(
+            'Agents budget outcome_unknown refresh returned terminal replay that failed authoritative GET verification',
+            {
+              retryable: false,
+              details: {
+                failClosed: true,
+                reason: 'ledger_malformed_response',
+                reservationId: requestedReservationId,
+                requestedOutcome: effectiveOutcome,
+                returnedOutcome: reconciliation.outcome,
+                provider,
+                model,
+                route,
+              },
+            },
+          );
+        }
+        assertWireProviderRequestIdMatches({
+          response: reconciliation,
+          expectedProviderRequestId: verifiedFacts.providerRequestId,
+          bindingEnforced: true,
+          reservationId: requestedReservationId,
+        });
+        providerRequestId = verifiedFacts.providerRequestId;
       }
     }
     if (!stillPending && settledBreakdown && existing) {
@@ -3128,6 +3541,25 @@ export class ModelEgressGateway {
             costMicrousd: settledBreakdown.actual_cost_microusd,
             providerRequestId,
           });
+          assertWireProviderRequestIdMatches({
+            response: reconciliation,
+            expectedProviderRequestId: authoritativeHandle.providerRequestId,
+            bindingEnforced: authoritativeHandle.providerRequestIdBound,
+            reservationId: requestedReservationId,
+          });
+          if (authoritativeHandle.status !== 'settled' && authoritativeHandle.status !== 'released') {
+            throw new ServiceUnavailable('ModelEgress failed to persist terminal reconciliation handle in PG', {
+              retryable: false,
+              details: {
+                failClosed: true,
+                reason: 'pg_outbox_persist_failed',
+                reservationId: requestedReservationId,
+                provider,
+                model,
+                route,
+              },
+            });
+          }
         }
       }
     }

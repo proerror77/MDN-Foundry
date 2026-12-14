@@ -182,14 +182,14 @@ export interface ValidatedSettledBreakdown {
   actual_cost_microusd: number;
 }
 
-interface ConsistentReservedAmounts {
+export interface ConsistentTokenCostAmounts {
   tokens: number | null;
   cost_microusd: number | null;
 }
 
-function extractConsistentReservedAmounts(
+export function extractConsistentReservedAmounts(
   raw: Record<string, unknown>,
-): { ok: true; reserved: ConsistentReservedAmounts } | { ok: false; message: string } {
+): { ok: true; reserved: ConsistentTokenCostAmounts } | { ok: false; message: string } {
   const tokenVals: number[] = [];
   const costVals: number[] = [];
 
@@ -252,6 +252,149 @@ function extractConsistentReservedAmounts(
       cost_microusd: costVals.length > 0 ? costVals[0]! : null,
     },
   };
+}
+
+export function extractConsistentReleasedAmounts(
+  raw: Record<string, unknown>,
+): { ok: true; released: ConsistentTokenCostAmounts } | { ok: false; message: string } {
+  const tokenVals: number[] = [];
+  const costVals: number[] = [];
+
+  if (raw.released !== undefined && raw.released !== null) {
+    if (!isPlainRecord(raw.released)) {
+      return { ok: false, message: 'Invalid non-object released representation' };
+    }
+    if (raw.released.tokens !== undefined && raw.released.tokens !== null) {
+      if (!isNonNegSafeInt(raw.released.tokens)) {
+        return { ok: false, message: 'Invalid released.tokens' };
+      }
+      tokenVals.push(raw.released.tokens);
+    }
+    if (raw.released.cost_microusd !== undefined && raw.released.cost_microusd !== null) {
+      if (!isNonNegSafeInt(raw.released.cost_microusd)) {
+        return { ok: false, message: 'Invalid released.cost_microusd' };
+      }
+      costVals.push(raw.released.cost_microusd);
+    }
+    if (raw.released.microusd !== undefined && raw.released.microusd !== null) {
+      if (!isNonNegSafeInt(raw.released.microusd)) {
+        return { ok: false, message: 'Invalid released.microusd' };
+      }
+      costVals.push(raw.released.microusd);
+    }
+  }
+  if (raw.released_tokens !== undefined && raw.released_tokens !== null) {
+    if (!isNonNegSafeInt(raw.released_tokens)) {
+      return { ok: false, message: 'Invalid released_tokens' };
+    }
+    tokenVals.push(raw.released_tokens);
+  }
+  for (const key of ['released_cost_microusd', 'released_microusd'] as const) {
+    const val = raw[key];
+    if (val === undefined || val === null) continue;
+    if (!isNonNegSafeInt(val)) {
+      return { ok: false, message: `Invalid ${key}` };
+    }
+    costVals.push(val);
+  }
+
+  for (let i = 1; i < tokenVals.length; i += 1) {
+    if (tokenVals[i] !== tokenVals[0]) {
+      return { ok: false, message: 'Conflicting released token representations' };
+    }
+  }
+  for (let i = 1; i < costVals.length; i += 1) {
+    if (costVals[i] !== costVals[0]) {
+      return { ok: false, message: 'Conflicting released cost representations' };
+    }
+  }
+
+  return {
+    ok: true,
+    released: {
+      tokens: tokenVals.length > 0 ? tokenVals[0]! : null,
+      cost_microusd: costVals.length > 0 ? costVals[0]! : null,
+    },
+  };
+}
+
+export function validateTerminalAccountingFields(
+  raw: Record<string, unknown>,
+  settled: ValidatedSettledBreakdown,
+  expectedReserved?: ConsistentTokenCostAmounts,
+): string | null {
+  const reservedCheck = extractConsistentReservedAmounts(raw);
+  if (!reservedCheck.ok) {
+    return reservedCheck.message;
+  }
+  if (expectedReserved) {
+    if (
+      expectedReserved.tokens !== null
+      && reservedCheck.reserved.tokens !== null
+      && reservedCheck.reserved.tokens !== expectedReserved.tokens
+    ) {
+      return `Wire reserved.tokens (${reservedCheck.reserved.tokens}) disagrees with persisted reserved_tokens (${expectedReserved.tokens})`;
+    }
+    if (
+      expectedReserved.cost_microusd !== null
+      && reservedCheck.reserved.cost_microusd !== null
+      && reservedCheck.reserved.cost_microusd !== expectedReserved.cost_microusd
+    ) {
+      return `Wire reserved.cost_microusd (${reservedCheck.reserved.cost_microusd}) disagrees with persisted reserved_cost_microusd (${expectedReserved.cost_microusd})`;
+    }
+  }
+
+  if (raw.held !== undefined && raw.held !== null) {
+    if (!isPlainRecord(raw.held)) {
+      return 'Terminal response contains invalid non-object held field';
+    }
+    for (const [k, v] of Object.entries(raw.held)) {
+      if (v !== 0) {
+        return `Terminal response cannot carry non-zero held.${k} (${String(v)})`;
+      }
+    }
+  }
+  if (raw.reserved_held !== undefined && raw.reserved_held !== null) {
+    if (typeof raw.reserved_held === 'number') {
+      if (raw.reserved_held !== 0) {
+        return `Terminal response cannot carry non-zero reserved_held (${raw.reserved_held})`;
+      }
+    } else if (isPlainRecord(raw.reserved_held)) {
+      for (const [k, v] of Object.entries(raw.reserved_held)) {
+        if (v !== 0) {
+          return `Terminal response cannot carry non-zero reserved_held.${k} (${String(v)})`;
+        }
+      }
+    } else {
+      return 'Terminal response contains invalid reserved_held field';
+    }
+  }
+  for (const key of ['held_tokens', 'held_cost_microusd', 'held_microusd'] as const) {
+    const val = raw[key];
+    if (val !== undefined && val !== null && val !== 0) {
+      return `Terminal response cannot carry non-zero ${key} (${String(val)})`;
+    }
+  }
+
+  const releasedCheck = extractConsistentReleasedAmounts(raw);
+  if (!releasedCheck.ok) {
+    return releasedCheck.message;
+  }
+  const effectiveReservedTokens = expectedReserved?.tokens ?? reservedCheck.reserved.tokens;
+  const effectiveReservedCost = expectedReserved?.cost_microusd ?? reservedCheck.reserved.cost_microusd;
+  if (effectiveReservedTokens !== null && releasedCheck.released.tokens !== null) {
+    const expectedReleasedTokens = Math.max(0, effectiveReservedTokens - settled.total_tokens);
+    if (releasedCheck.released.tokens !== expectedReleasedTokens) {
+      return `Terminal response released.tokens (${releasedCheck.released.tokens}) does not match expected max(0, ${effectiveReservedTokens} - ${settled.total_tokens}) = ${expectedReleasedTokens}`;
+    }
+  }
+  if (effectiveReservedCost !== null && releasedCheck.released.cost_microusd !== null) {
+    const expectedReleasedCost = Math.max(0, effectiveReservedCost - settled.actual_cost_microusd);
+    if (releasedCheck.released.cost_microusd !== expectedReleasedCost) {
+      return `Terminal response released.cost_microusd (${releasedCheck.released.cost_microusd}) does not match expected max(0, ${effectiveReservedCost} - ${settled.actual_cost_microusd}) = ${expectedReleasedCost}`;
+    }
+  }
+  return null;
 }
 
 function extractStrictSettledBreakdown(raw: unknown): ValidatedSettledBreakdown | null {
@@ -515,6 +658,15 @@ function validateNonTerminalHoldFields(
   if (raw.settled_at !== undefined && raw.settled_at !== null) {
     return `Non-terminal status (${status}) cannot carry non-null settled_at`;
   }
+  if (raw.settlement !== undefined && raw.settlement !== null) {
+    return `Non-terminal status (${status}) cannot carry non-null settlement evidence`;
+  }
+  for (const key of ['settlement_id', 'settlement_proof', 'settled_by', 'actual'] as const) {
+    const val = raw[key];
+    if (val !== undefined && val !== null) {
+      return `Non-terminal status (${status}) cannot carry non-null ${key}`;
+    }
+  }
   const outcomeCheck = extractConsistentOutcome(raw, { requireTerminal: false });
   if (!outcomeCheck.ok) {
     return outcomeCheck.message;
@@ -555,6 +707,12 @@ function validateNonTerminalHoldFields(
   if (raw.released !== undefined && raw.released !== null) {
     if (!isPlainRecord(raw.released) || Object.values(raw.released).some(v => v !== 0)) {
       return `Non-terminal status (${status}) cannot carry non-zero released amounts`;
+    }
+  }
+  for (const key of ['released_tokens', 'released_cost_microusd', 'released_microusd'] as const) {
+    const val = raw[key];
+    if (val !== undefined && val !== null && val !== 0) {
+      return `Non-terminal status (${status}) cannot carry non-zero ${key}`;
     }
   }
   return null;
@@ -639,6 +797,35 @@ export const budgetReconcileResponseSchema = z.object({
       path: ['status'],
       message: compatErr,
     });
+    return;
+  }
+
+  const accountingErr = validateTerminalAccountingFields(raw, settled);
+  if (accountingErr) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['released'],
+      message: accountingErr,
+    });
+  }
+
+  if (Object.prototype.hasOwnProperty.call(raw, 'provider_request_id') && raw.provider_request_id !== undefined) {
+    if (
+      raw.provider_request_id !== null
+      && (
+        typeof raw.provider_request_id !== 'string'
+        || raw.provider_request_id.length === 0
+        || raw.provider_request_id.trim().length === 0
+        || raw.provider_request_id !== raw.provider_request_id.trim()
+        || raw.provider_request_id.length > 256
+      )
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['provider_request_id'],
+        message: 'Terminal budget reconciliation returned invalid provider_request_id',
+      });
+    }
   }
 });
 export type BudgetReconcileResponse = z.output<typeof budgetReconcileResponseSchema>;
@@ -712,6 +899,8 @@ export interface BudgetReservationAuthoritativeReadback {
   error_code: string | null;
   reserved_tokens: number | null;
   reserved_cost_microusd: number | null;
+  released_tokens?: number | null;
+  released_cost_microusd?: number | null;
 }
 
 export type BudgetReservationLookupResult =
@@ -768,6 +957,9 @@ function parseStrictLedgerEntryReadback(raw: unknown): BudgetLedgerEntryReadback
     explicitStatus = raw.status;
   }
   if (validateTerminalStatusOutcomeUsage(explicitStatus, outcomeCheck.outcome, usageCheck.breakdown)) {
+    return null;
+  }
+  if (validateTerminalAccountingFields(raw, usageCheck.breakdown)) {
     return null;
   }
   const candidate: Record<string, unknown> = {
@@ -980,6 +1172,29 @@ function parseAuthoritativeReservationReadback(
         message: compatErr,
       };
     }
+    if (settledOutcome === 'unsent' && raw.dispatched_at !== undefined && raw.dispatched_at !== null) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_corrupt_record',
+        message: 'Post-dispatch reservation (non-null dispatched_at) cannot carry terminal outcome unsent',
+      };
+    }
+    const accountingErr = validateTerminalAccountingFields(raw, breakdown);
+    if (accountingErr) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_corrupt_record',
+        message: accountingErr,
+      };
+    }
+    const releasedCheck = extractConsistentReleasedAmounts(raw);
+    if (!releasedCheck.ok) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_corrupt_record',
+        message: releasedCheck.message,
+      };
+    }
 
     return {
       ok: true,
@@ -998,6 +1213,8 @@ function parseAuthoritativeReservationReadback(
         error_code: errorCode,
         reserved_tokens: reservedTokens,
         reserved_cost_microusd: reservedCostMicrousd,
+        released_tokens: releasedCheck.released.tokens,
+        released_cost_microusd: releasedCheck.released.cost_microusd,
       },
     };
   }
@@ -2301,7 +2518,6 @@ export class AgentsBudgetLedgerClient {
     let offset = 0;
     let cursor: string | null = null;
     let usedCursorPagination = false;
-    let prevPageSize = 0;
     let matchedEntry: BudgetLedgerEntryReadback | null = null;
 
     try {
@@ -2466,7 +2682,6 @@ export class AgentsBudgetLedgerClient {
         }
 
         let newlySeen = 0;
-        let sawOtherReservation = false;
         for (const raw of entries) {
           if (!isPlainRecord(raw)) {
             return {
@@ -2541,8 +2756,6 @@ export class AgentsBudgetLedgerClient {
                 message: 'Authoritative ledger lookup returned contradictory entries for the same reservation_id',
               };
             }
-          } else {
-            sawOtherReservation = true;
           }
           const dedupKey = (() => {
             if (typeof raw.ledger_entry_id === 'string' && raw.ledger_entry_id.length > 0) {
@@ -2581,7 +2794,6 @@ export class AgentsBudgetLedgerClient {
           }
           seenCursors.add(rawNextCursor);
           cursor = rawNextCursor;
-          prevPageSize = entries.length;
           continue;
         }
 
@@ -2599,18 +2811,9 @@ export class AgentsBudgetLedgerClient {
           }
           return matchedEntry ? { status: 'found', entry: matchedEntry } : { status: 'not_found' };
         }
-        // Offset pagination (no cursor): never short-circuit `found` if additional pages may exist!
-        // Continue advancing offset whenever `has_more === true`, a full `pageSize` page was returned,
-        // the server returned a clamped full page (`entries.length >= prevPageSize` on page > 0),
-        // or page 0 was unfiltered (`sawOtherReservation`) so the server's page-size clamp is not yet known.
-        const pageMightHaveMore = payload.has_more === true
-          || entries.length >= pageSize
-          || (page > 0 && entries.length >= prevPageSize)
-          || (page === 0 && sawOtherReservation);
-        if (matchedEntry !== null && !pageMightHaveMore) {
-          return { status: 'found', entry: matchedEntry };
-        }
-        prevPageSize = entries.length;
+        // Offset pagination (no cursor): ALWAYS advance until explicit exhaustion
+        // (`entries.length === 0` or `has_more === false`). Never stop early on clamped
+        // or shrinking pages (e.g. size 1 or 200 -> 100); if maxPages is hit first, fail closed.
         offset += entries.length;
         cursor = null;
       }
