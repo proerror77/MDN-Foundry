@@ -1962,11 +1962,16 @@ export class DataHealthEngine {
 
   /**
    * RLS-scoped startup / periodic backlog sweep for persisted undelivered external alerts
-   * (`pending` by default, or `['pending', 'delivery_unknown']` for reconciliation).
+   * (`pending` by default, or `['pending', 'delivery_unknown']` / `['rejected']` for reconciliation).
    *
    * PostgreSQL `NOTIFY` is non-durable; alerts persisted while ZERO listener is connected
    * remain directly queryable via this FIFO sweep on consumer startup/restart without
    * requiring a second `NOTIFY` broadcast.
+   *
+   * Closed alerts whose parent check was deleted (`check_id IS NULL AND delivery_state IN
+   * ('rejected', 'delivered')`) and local in-app-only alerts (`egress_target IS NULL`) are
+   * excluded in SQL BEFORE `LIMIT` so historical closed rows can never starve active alerts
+   * (historical audit rows remain fully readable via `listAlerts`).
    */
   async sweepPendingAlerts(
     access: Access,
@@ -1979,7 +1984,13 @@ export class DataHealthEngine {
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
-    const clauses = ['a.owner=$1', 'a.ontology=$2', 'a.delivery_state = ANY($3::text[])'];
+    const clauses = [
+      'a.owner=$1',
+      'a.ontology=$2',
+      'a.delivery_state = ANY($3::text[])',
+      'a.egress_target IS NOT NULL',
+      "NOT (a.check_id IS NULL AND a.delivery_state IN ('rejected', 'delivered'))",
+    ];
     const values: unknown[] = [scopeOwner, model.document.id, input.states];
     if (input.egressTarget) {
       values.push(input.egressTarget);
@@ -2000,7 +2011,7 @@ export class DataHealthEngine {
          FROM ${this.db.schema}.data_health_alerts a
          LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
          WHERE ${clauses.join(' AND ')}
-         ORDER BY a.emitted_at ASC, a.alert_sequence ASC
+         ORDER BY a.emitted_at ASC, a.alert_sequence ASC, a.id ASC
          LIMIT $${values.length}`,
         values,
       );

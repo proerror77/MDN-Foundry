@@ -2179,7 +2179,7 @@ export function ontologyServices(
   );
   register(
     'sweep_data_health_alert_backlog',
-    'RLS-scoped FIFO startup/periodic sweep for persisted undelivered external Data Health alerts (pending / delivery_unknown / rejected) without requiring a NOTIFY broadcast.',
+    'RLS-scoped FIFO startup/periodic sweep for persisted undelivered external Data Health alerts (pending / delivery_unknown / rejected), excluding closed deleted-check alerts before LIMIT without requiring a NOTIFY broadcast.',
     sweepPendingDataHealthAlertsSchema,
     false,
     async (a, input) => ({ items: await dataHealth.sweepPendingAlerts(a, await active(), input) }),

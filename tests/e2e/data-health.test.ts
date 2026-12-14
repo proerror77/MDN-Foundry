@@ -668,6 +668,126 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   assert.equal(lateAfterDelete.status, 409);
   assert.equal(lateAfterDelete.json.reason, 'check_deleted_alert_closed');
 
+  // Round-4 P2 E2E: Closed deleted-check `rejected` rows MUST be excluded BEFORE LIMIT on BOTH
+  // small pages (`limit=1`) and full 200-row closed backlog pages across `rejected` and mixed sweeps!
+  const activeClosedRouteRejCheck = await svc<{ id: string }>('register_data_health_check', {
+    name: 'telemetry-active-rejected-same-route',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:e2e-closed',
+  });
+  const activeClosedRouteRejEval = await svc<{ alert: { alertId: string; deliveryId: string } }>(
+    'evaluate_data_health_check',
+    { checkId: activeClosedRouteRejCheck.id },
+  );
+  await svc(
+    'record_data_health_alert_delivery',
+    {
+      alertId: activeClosedRouteRejEval.alert.alertId,
+      deliveryId: activeClosedRouteRejEval.alert.deliveryId,
+      attemptId: 'e2e-active-rej-1',
+      outcome: 'business_rejected',
+      httpStatus: 200,
+      businessCode: 19024,
+    },
+    deliveryToken,
+  );
+
+  const activeClosedRoutePendingCheck = await svc<{ id: string }>('register_data_health_check', {
+    name: 'telemetry-active-pending-same-route',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:e2e-closed',
+  });
+  const activeClosedRoutePendingEval = await svc<{ alert: { alertId: string; deliveryId: string } }>(
+    'evaluate_data_health_check',
+    { checkId: activeClosedRoutePendingCheck.id },
+  );
+
+  // Small-page (limit=1) HTTP sweeps MUST immediately skip older closed deleted-check alert!
+  for (const activeOnly of [false, true]) {
+    const httpRej1 = await svc<{ items: Array<{ id: string }> }>('sweep_data_health_alert_backlog', {
+      states: ['rejected'],
+      egressTarget: 'feishu:e2e-closed',
+      activeOnly,
+      limit: 1,
+    });
+    assert.deepEqual(
+      httpRej1.items.map(i => i.id),
+      [activeClosedRouteRejEval.alert.alertId],
+    );
+    const httpMixed1 = await svc<{ items: Array<{ id: string }> }>('sweep_data_health_alert_backlog', {
+      states: ['pending', 'rejected'],
+      egressTarget: 'feishu:e2e-closed',
+      activeOnly,
+      limit: 1,
+    });
+    assert.deepEqual(
+      httpMixed1.items.map(i => i.id),
+      [activeClosedRouteRejEval.alert.alertId],
+    );
+  }
+
+  // Full-page (1 real + 199 synthetic older closed deleted-check rows = 200 closed rows):
+  // HTTP sweeps MUST exclude all 200 closed rows BEFORE LIMIT!
+  await db.query(
+    `INSERT INTO ${schema}.data_health_alerts (
+       id, owner, ontology, check_id, check_name, evaluation_id, notification_id,
+       delivery_id, egress_target, delivery_state, delivery_attempt_count,
+       last_delivery_attempt_id, delivery_http_status, delivery_business_code,
+       last_delivery_attempt_at, delivered_at,
+       dedup_key, alert_sequence, status, previous_status, reason_code,
+       measured_value, threshold, message, suppressed_count, cooldown_until,
+       details, emitted_at, last_seen_at
+     )
+     SELECT
+       gen_random_uuid(), $1, $2, NULL, 'e2e-closed-synth-' || gs, NULL, gen_random_uuid(),
+       'dh_del_e2e_closed_' || lpad(gs::text, 4, '0'), 'feishu:e2e-closed', 'rejected', 1,
+       'e2e-closed-synth-att-' || gs, 200, '19024',
+       ('2026-01-01T00:00:00.000Z'::timestamptz + make_interval(secs => gs)), NULL,
+       'data_health:' || $2 || ':e2e-deleted:' || gs, 1, 'error', NULL, 'CHECK_EVALUATION_ERROR',
+       NULL, NULL, 'Synthetic closed deleted-check alert #' || gs, 0,
+       ('2026-01-01T00:05:00.000Z'::timestamptz + make_interval(secs => gs)),
+       '{}'::jsonb,
+       ('2026-01-01T00:00:00.000Z'::timestamptz + make_interval(secs => gs)),
+       ('2026-01-01T00:00:00.000Z'::timestamptz + make_interval(secs => gs))
+     FROM generate_series(1, 199) AS gs`,
+    [principal.owner, e2eOntology.id],
+  );
+
+  for (const activeOnly of [false, true]) {
+    const httpRej200 = await svc<{ items: Array<{ id: string }> }>('sweep_data_health_alert_backlog', {
+      states: ['rejected'],
+      egressTarget: 'feishu:e2e-closed',
+      activeOnly,
+      limit: 200,
+    });
+    assert.deepEqual(
+      httpRej200.items.map(i => i.id),
+      [activeClosedRouteRejEval.alert.alertId],
+    );
+    const httpMixed200 = await svc<{ items: Array<{ id: string }> }>('sweep_data_health_alert_backlog', {
+      states: ['pending', 'delivery_unknown', 'rejected'],
+      egressTarget: 'feishu:e2e-closed',
+      activeOnly,
+      limit: 200,
+    });
+    assert.deepEqual(
+      httpMixed200.items.map(i => i.id),
+      [activeClosedRouteRejEval.alert.alertId, activeClosedRoutePendingEval.alert.alertId],
+    );
+  }
+
+  // Historical closed deleted-check alert STILL readable via `list_data_health_alerts`!
+  const histClosedList = await svc<{ items: Array<{ id: string; checkId: string | null; deliveryState: string }> }>(
+    'list_data_health_alerts',
+    { egressTarget: 'feishu:e2e-closed', deliveryState: 'rejected', limit: 200 },
+  );
+  assert.equal(histClosedList.items.length, 200);
+  assert.ok(histClosedList.items.some(a => a.id === closedEval.alert.alertId && a.checkId === null));
+
   // 8. Hard Zero-LLM invariant proof across entire compiled gateway E2E!
   assert.equal(llmCalls, 0);
   assert.equal(egressCalls, 0);

@@ -2585,3 +2585,183 @@ test('18. Regression (Round 3 Static-1 & Static-2): Historical evaluation snapsh
   assert.equal(h3.alert.suppressedCount, 2);
   assert.equal(h3.alert.cooldownUntil, ev1.alert.cooldownUntil);
 });
+
+test('19. Regression (Round 4 P2): Sweep excludes closed deleted-check rejected rows BEFORE LIMIT on small (limit=1) and full (200 closed rows) pages while preserving listAlerts history', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const deliveryAccess = await Access.load(env.db, {
+    ...testPrincipal,
+    scopes: [...testPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  });
+
+  const targetRoute = 'feishu:sweep-p2-filter';
+  const tClosed = new Date('2026-12-14T17:00:00.000Z');
+  const tActiveRej = new Date('2026-12-14T17:10:00.000Z');
+  const tActivePend = new Date('2026-12-14T17:20:00.000Z');
+
+  // 1. Real closed deleted-check rejected alert (older than active alerts!)
+  const closedCheck = await health.registerCheck(env.access, env.model, {
+    name: 'p2-closed-deleted-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: targetRoute,
+  });
+  const evClosed = await health.evaluateCheck(env.access, env.model, { checkId: closedCheck.id }, { now: tClosed });
+  await health.recordAlertDeliveryOutcome(
+    deliveryAccess,
+    env.model,
+    {
+      alertId: evClosed.alert.alertId!,
+      deliveryId: evClosed.alert.deliveryId!,
+      attemptId: 'p2-closed-att',
+      outcome: 'business_rejected',
+      httpStatus: 200,
+      businessCode: 19024,
+    },
+    { now: new Date(tClosed.getTime() + 1_000) },
+  );
+  await health.deleteCheck(env.access, env.model, { checkId: closedCheck.id });
+
+  // 2. Active check #1 with a newer `rejected` alert, and Active check #2 with a newer `pending` alert.
+  const activeRejCheck = await health.registerCheck(env.access, env.model, {
+    name: 'p2-active-rejected-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: targetRoute,
+  });
+  const evActiveRej = await health.evaluateCheck(env.access, env.model, { checkId: activeRejCheck.id }, { now: tActiveRej });
+  await health.recordAlertDeliveryOutcome(
+    deliveryAccess,
+    env.model,
+    {
+      alertId: evActiveRej.alert.alertId!,
+      deliveryId: evActiveRej.alert.deliveryId!,
+      attemptId: 'p2-active-rej-att',
+      outcome: 'business_rejected',
+      httpStatus: 200,
+      businessCode: 19024,
+    },
+    { now: new Date(tActiveRej.getTime() + 1_000) },
+  );
+
+  const activePendingCheck = await health.registerCheck(env.access, env.model, {
+    name: 'p2-active-pending-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: targetRoute,
+  });
+  const evActivePend = await health.evaluateCheck(env.access, env.model, { checkId: activePendingCheck.id }, { now: tActivePend });
+
+  // 3. Small page (`limit=1`): BOTH `states=['rejected']` and mixed `states=['pending','rejected']`
+  //    (with both `activeOnly: false` and `activeOnly: true`) MUST skip the older closed deleted-check row!
+  for (const activeOnly of [false, true]) {
+    const rej1 = await health.sweepPendingAlerts(env.access, env.model, {
+      states: ['rejected'],
+      egressTarget: targetRoute,
+      activeOnly,
+      limit: 1,
+    });
+    assert.deepEqual(
+      rej1.map(a => a.id),
+      [evActiveRej.alert.alertId!],
+      `states=['rejected'] limit=1 activeOnly=${activeOnly} must return active rejected alert`,
+    );
+
+    const mixed1 = await health.sweepPendingAlerts(env.access, env.model, {
+      states: ['pending', 'rejected'],
+      egressTarget: targetRoute,
+      activeOnly,
+      limit: 1,
+    });
+    assert.deepEqual(
+      mixed1.map(a => a.id),
+      [evActiveRej.alert.alertId!],
+      `mixed states limit=1 activeOnly=${activeOnly} must skip closed deleted-check alert`,
+    );
+  }
+
+  // Historical closed row MUST remain 100% readable via listAlerts!
+  const histSmall = await health.listAlerts(env.access, env.model, { egressTarget: targetRoute });
+  assert.equal(histSmall.length, 3);
+  const closedInHist = histSmall.find(a => a.id === evClosed.alert.alertId!);
+  assert.ok(closedInHist);
+  assert.equal(closedInHist!.checkId, null);
+  assert.equal(closedInHist!.deliveryState, 'rejected');
+
+  // 4. Full page (`200` older closed deleted-check rows = 1 real + 199 synthetic closed rows):
+  //    MUST exclude all 200 closed rows BEFORE LIMIT so active alerts are never starved at limit=50 or limit=200!
+  await env.db.query(
+    `INSERT INTO ${env.db.schema}.data_health_alerts (
+       id, owner, ontology, check_id, check_name, evaluation_id, notification_id,
+       delivery_id, egress_target, delivery_state, delivery_attempt_count,
+       last_delivery_attempt_id, delivery_http_status, delivery_business_code,
+       last_delivery_attempt_at, delivered_at,
+       dedup_key, alert_sequence, status, previous_status, reason_code,
+       measured_value, threshold, message, suppressed_count, cooldown_until,
+       details, emitted_at, last_seen_at
+     )
+     SELECT
+       gen_random_uuid(), $1, $2, NULL, 'p2-closed-synth-' || gs, NULL, gen_random_uuid(),
+       'dh_del_p2_closed_' || lpad(gs::text, 4, '0'), $3, 'rejected', 1,
+       'p2-closed-synth-att-' || gs, 200, '19024',
+       ($4::timestamptz + make_interval(secs => gs)), NULL,
+       'data_health:' || $2 || ':deleted:' || gs, 1, 'error', NULL, 'CHECK_EVALUATION_ERROR',
+       NULL, NULL, 'Synthetic closed deleted-check alert #' || gs, 0,
+       ($4::timestamptz + make_interval(secs => gs + 300)),
+       '{}'::jsonb,
+       ($4::timestamptz + make_interval(secs => gs)),
+       ($4::timestamptz + make_interval(secs => gs))
+     FROM generate_series(1, 199) AS gs`,
+    [testPrincipal.owner, healthOntology.id, targetRoute, tClosed.toISOString()],
+  );
+
+  for (const activeOnly of [false, true]) {
+    const rej200 = await health.sweepPendingAlerts(env.access, env.model, {
+      states: ['rejected'],
+      egressTarget: targetRoute,
+      activeOnly,
+      limit: 200,
+    });
+    assert.deepEqual(
+      rej200.map(a => a.id),
+      [evActiveRej.alert.alertId!],
+      `states=['rejected'] limit=200 activeOnly=${activeOnly} must filter all 200 closed rows before LIMIT`,
+    );
+
+    const mixed200 = await health.sweepPendingAlerts(env.access, env.model, {
+      states: ['pending', 'delivery_unknown', 'rejected'],
+      egressTarget: targetRoute,
+      activeOnly,
+      limit: 200,
+    });
+    assert.deepEqual(
+      mixed200.map(a => a.id),
+      [evActiveRej.alert.alertId!, evActivePend.alert.alertId!],
+      `mixed sweep limit=200 activeOnly=${activeOnly} must return only active alerts`,
+    );
+
+    const mixedDefault = await health.sweepPendingAlerts(env.access, env.model, {
+      states: ['pending', 'delivery_unknown', 'rejected'],
+      egressTarget: targetRoute,
+      activeOnly,
+    });
+    assert.deepEqual(
+      mixedDefault.map(a => a.id),
+      [evActiveRej.alert.alertId!, evActivePend.alert.alertId!],
+    );
+  }
+
+  // listAlerts still surfaces historical closed deleted-check rows!
+  const histFull = await health.listAlerts(env.access, env.model, {
+    egressTarget: targetRoute,
+    deliveryState: 'rejected',
+    limit: 200,
+  });
+  assert.equal(histFull.length, 200);
+  assert.ok(histFull.some(a => a.checkId === null && a.deliveryState === 'rejected'));
+});
