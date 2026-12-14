@@ -747,7 +747,7 @@ export class Objects {
     const targetScopesParam = bind(targetScopes);
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [target, sourceType]);
     const policy = this.access.rowSql(this.model, target, values, 'o.properties');
-    if (linkedFields.length) this.observeQueryFields(target, [target], linkedFields);
+    if (this.access.capturingObjectReads && linkedFields.length) this.observeQueryFields(target, [target], linkedFields);
     this.recordSetQueryFields(target, [target], linkedFields);
     const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C")
         l.${from}_id AS source_id,o.type,o.id,o.revision,o.properties
@@ -761,14 +761,15 @@ export class Objects {
     const fields = Object.keys(this.model.object(target).properties);
     for (const { source, object } of records) {
       this.access.readRow(this.model, object.ref.type, object.properties);
-      if (linkedFields.length) this.checkQueryCells(object, target, linkedFields);
+      if (this.access.capturingObjectReads && linkedFields.length) this.checkQueryCells(object, target, linkedFields);
       targets.get(key(source))?.push({ ...object, properties: Object.fromEntries(fields.map(field => [field,
         this.storedViewValue(object, target, field, field)])) });
     }
     return targets;
   }
-  /** Records property-level cell rules, set-query provenance, and per-row cell checks for linked derived expressions. */
+  /** Records property-level cell rules, set-query provenance, and per-row cell checks for linked derived expressions when provenance capture is active. */
   observeLinkedProperty(target: string, field: string, objects: readonly ObjectData[]): void {
+    if (!this.access.capturingObjectReads) return;
     if (!this.model.objects.has(target) || !this.access.canRead(this.model, target)) return;
     const root = field.split('.')[0]!;
     if (!Object.hasOwn(this.model.object(target).properties, root)) return;

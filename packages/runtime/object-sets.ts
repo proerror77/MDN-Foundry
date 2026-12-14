@@ -545,7 +545,7 @@ export class ObjectSets {
       const types = new Set(input.view ? [input.view] : all.map(object => object.ref.type));
       if (!types.size && input.set.op === 'query') types.add(input.set.query.type);
       for (const type of types) for (const field of fields) model.propertyPath(type, field);
-      if (allowedView) {
+      if (allowedView && access.capturingObjectReads) {
         const rootFields = [...new Set([...fields].map(name => name.split('.')[0]!))];
         const setTargetTypes = this.collectSetTargetTypes(model, input.set, savedCache);
         const concreteTypes = new Set<string>();
