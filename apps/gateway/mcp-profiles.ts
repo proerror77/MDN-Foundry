@@ -87,7 +87,7 @@ export function parseMcpProfile(raw: string, source = 'MCP profile'): McpProfile
 }
 
 export function isMcpPath(path: string): boolean {
-  return path === '/mcp' || /^\/mcp\/[^/]+$/.test(path);
+  return path === '/mcp' || path === '/mcp/' || /^\/mcp\/[^/]+\/?$/.test(path);
 }
 
 export function isToolAllowedInProfile(profile: McpProfileName, toolName: string): boolean {

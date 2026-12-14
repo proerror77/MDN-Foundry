@@ -967,6 +967,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         ontologyId: member ? 'Eigos' : ontologyId,
         principal: p,
         member,
+        activeProfile,
         readScope,
         operatorCatalogAllowed: requestedOntology =>
           Boolean((requestedOntology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),

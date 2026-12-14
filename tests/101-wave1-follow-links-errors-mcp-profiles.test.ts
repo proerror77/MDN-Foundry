@@ -19,6 +19,7 @@ import {
   SolutionActivationConflict,
   TimeoutError,
   Unauthorized,
+  normalizeRetryAfterSeconds,
   type Principal,
 } from '../packages/core/identity.js';
 import { foundryEngineVersion } from '../packages/core/version.js';
@@ -29,6 +30,7 @@ import { Access, businessGrants, setGrants, TaskResult } from '../packages/runti
 import { OntologyAgent, type AgentDriver } from '../packages/runtime/agent.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
+import { followLinksAsOfPage } from '../packages/runtime/bitemporal.js';
 import { Database } from '../packages/runtime/database.js';
 import { MAX_FOLLOW_CURSOR_BYTES } from '../packages/runtime/follow-cursor.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -39,8 +41,9 @@ import { PARequests } from '../packages/runtime/pa.js';
 import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { Tasks } from '../packages/runtime/tasks.js';
+import { OntologyHttpError } from '../packages/sdk/client.js';
 import { createHostApp } from '../apps/gateway/host.js';
-import { MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
+import { isMcpPath, MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
 import { publicError } from '../apps/gateway/public-error.js';
 import { Worker } from '../apps/worker/worker.js';
 import { fixture } from './platform-fixture.js';
@@ -104,6 +107,37 @@ function buildWave1Ontology(): OntologyDocument {
         },
         interfaces: {},
       },
+      {
+        apiName: 'SecretVault',
+        displayName: 'Secret Vault',
+        description: 'Unauthorized target type for pre-authorization orderBy oracle regression tests',
+        scope: 'organization',
+        bitemporal: true,
+        primaryKey: 'id',
+        titleProperty: 'secretCode',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          secretCode: { description: 'Comparable scalar secret code', schema: { type: 'string' }, required: true },
+          secretTags: { description: 'Non-scalar tags', schema: { type: 'array', items: { type: 'string' } }, required: false },
+        },
+        interfaces: {},
+      },
+      {
+        apiName: 'ClassifiedVault',
+        displayName: 'Classified Vault',
+        description: 'Restricted-classification target type for clearance-hidden oracle regression tests',
+        scope: 'organization',
+        bitemporal: true,
+        classification: { sensitivity: 'RESTRICTED', compartments: [] },
+        primaryKey: 'id',
+        titleProperty: 'classifiedCode',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          classifiedCode: { description: 'Comparable scalar classified code', schema: { type: 'string' }, required: true },
+          classifiedTags: { description: 'Non-scalar tags', schema: { type: 'array', items: { type: 'string' } }, required: false },
+        },
+        interfaces: {},
+      },
     ],
     interfaceTypes: [],
     linkTypes: [
@@ -118,6 +152,18 @@ function buildWave1Ontology(): OntologyDocument {
         description: 'Links a PrivateNote to a Hub',
         from: { type: 'PrivateNote', name: 'hubs', cardinality: 'many' },
         to: { type: 'Hub', name: 'privateNotes', cardinality: 'many' },
+      },
+      {
+        apiName: 'HubVaults',
+        description: 'Links a Hub to its SecretVaults',
+        from: { type: 'Hub', name: 'vaults', cardinality: 'many' },
+        to: { type: 'SecretVault', name: 'hub', cardinality: 'many' },
+      },
+      {
+        apiName: 'HubClassifiedVaults',
+        description: 'Links a Hub to its ClassifiedVaults',
+        from: { type: 'Hub', name: 'classifiedVaults', cardinality: 'many' },
+        to: { type: 'ClassifiedVault', name: 'hub', cardinality: 'many' },
       },
     ],
     actionTypes: [
@@ -470,6 +516,39 @@ test('Part B: publicError maps all structured error codes, retryable flags, retr
   assert.equal(internal.retryable, false);
   assert.equal(internal.details, undefined);
   assert.ok(internal.requestId);
+
+  // P2-1: SDK OntologyHttpError guards against out-of-range Date timestamps and -0
+  const hugeRetry = new OntologyHttpError(429, { error: 'rate', retryAfter: 1e20 });
+  assert.equal(hugeRetry.retryAfterSeconds, 1e20);
+  assert.equal(hugeRetry.retryAfter, undefined);
+  const negZeroRetry = new OntologyHttpError(429, { error: 'rate', retryAfter: -0 });
+  assert.equal(Object.is(negZeroRetry.retryAfterSeconds, 0), true);
+  assert.equal(typeof negZeroRetry.retryAfter, 'string');
+  const hugeHeaderRetry = new OntologyHttpError(
+    429,
+    { error: 'rate' },
+    { headers: new Headers({ 'retry-after': '99999999999999999999' }) },
+  );
+  assert.equal(hugeHeaderRetry.retryAfter, undefined);
+
+  // P2-2: normalizeRetryAfterSeconds rejects negative numeric strings and normalizes -0 to +0
+  assert.equal(normalizeRetryAfterSeconds('-5'), undefined);
+  assert.equal(normalizeRetryAfterSeconds('-0'), undefined);
+  assert.equal(normalizeRetryAfterSeconds('-12.5'), undefined);
+  assert.equal(normalizeRetryAfterSeconds(-5), undefined);
+  assert.equal(Object.is(normalizeRetryAfterSeconds(-0), 0), true);
+  assert.equal(Object.is(normalizeRetryAfterSeconds(0), 0), true);
+  assert.equal(normalizeRetryAfterSeconds('12.1'), 13);
+
+  // P2-3: isMcpPath aligns trailing-slash handling with Express /mcp and /mcp/:profile routing
+  assert.equal(isMcpPath('/mcp'), true);
+  assert.equal(isMcpPath('/mcp/'), true);
+  assert.equal(isMcpPath('/mcp/agent-core'), true);
+  assert.equal(isMcpPath('/mcp/agent-core/'), true);
+  assert.equal(isMcpPath('/mcp/ingest/'), true);
+  assert.equal(isMcpPath('/mcp/agent-core/extra'), false);
+  assert.equal(isMcpPath('/mcp//'), false);
+  assert.equal(isMcpPath('/ontology/query'), false);
 });
 
 test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validation, NOSUPERUSER NOBYPASSRLS Owner+Org RLS, follow_as_of, Agent tool, Machinery maxFanOut, structured errors, and /mcp profiles', async t => {
@@ -515,9 +594,14 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     };
 
     const grants = businessGrants(model);
-    for (const owner of [alice, carol, bob]) {
+    for (const owner of [alice, bob]) {
       await setGrants(f.db, owner, grants);
     }
+    // Carol has NO grants on SecretVault or HubVaults (verifying P1-2 zero schema metadata oracle!).
+    const carolGrants = grants.filter(
+      g => !g.resource.endsWith('/SecretVault') && !g.resource.endsWith('/HubVaults'),
+    );
+    await setGrants(f.db, carol, carolGrants);
 
     // Create two organizations: org-alpha (Alice=admin, Carol=viewer) and org-beta (Bob=admin)
     const orgs = new Organizations(f.db);
@@ -618,6 +702,14 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         await privateGraph.link({ type: 'HubPrivateNotes', from: { type: 'PrivateNote', id }, to: hubRef });
       }
 
+      // Seed SecretVault & ClassifiedVault linked to hub-main and hub-bt for P1-2 oracle regression tests
+      const vaultRef = { type: 'SecretVault', id: 'vault-001' };
+      const classifiedRef = { type: 'ClassifiedVault', id: 'classified-001' };
+      await orgGraph.create(vaultRef, { id: 'vault-001', secretCode: 'TOP-001', secretTags: ['restricted'] });
+      await orgGraph.create(classifiedRef, { id: 'classified-001', classifiedCode: 'CLS-001', classifiedTags: ['secret'] });
+      await orgGraph.link({ type: 'HubVaults', from: hubRef, to: vaultRef });
+      await orgGraph.link({ type: 'HubClassifiedVaults', from: hubRef, to: classifiedRef });
+
       // Record K1 timestamp right after all 175 items are linked!
       const { rows: [nowRow] } = await rlsDb!.query<{ ts: string }>('SELECT (clock_timestamp() + interval \'5 milliseconds\')::text AS ts');
       k1Timestamp = new Date(Date.parse(nowRow!.ts) + 10).toISOString();
@@ -631,6 +723,8 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         btLinks.push({ type: 'HubItems', from: btHubRef, to: { type: 'HubItem', id } });
       }
       await orgGraph.linkBatch(btLinks);
+      await orgGraph.link({ type: 'HubVaults', from: btHubRef, to: vaultRef });
+      await orgGraph.link({ type: 'HubClassifiedVaults', from: btHubRef, to: classifiedRef });
       const { rows: [btNow] } = await rlsDb!.query<{ ts: string }>('SELECT clock_timestamp()::text AS ts');
       k1Timestamp = new Date(Date.parse(btNow!.ts) + 15).toISOString();
       await new Promise(resolve => setTimeout(resolve, 35));
@@ -667,6 +761,10 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       ['tok-agent-core', restrictedAgentPrincipal],
       ['tok-agent-core-no-tasks', { ...restrictedAgentPrincipal, scopes: ['ontology:read'] }],
       ['tok-scope-ingest', scopeRestrictedPrincipal],
+      ['tok-admin-client', { ...alicePrincipal, clientId: 'admin-client' }],
+      ['tok-other-admin-client', { ...alicePrincipal, clientId: 'other-admin-client' }],
+      ['tok-ingest-client', { ...alicePrincipal, clientId: 'ingest-client', mcpProfile: 'ingest' }],
+      ['tok-agent-client', { ...alicePrincipal, clientId: 'agent-client', mcpProfile: 'agent-core' }],
     ]);
     const host = createHostApp(
       readConfig({
@@ -1181,12 +1279,16 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       const task = await rlsDb!.withOwner(alice, () =>
         tasks.submit(alicePrincipal, { requestId: `agent-follow-${randomUUID()}`, message: 'Inspect all hub items' }),
       );
-      const claimed = await tasks.claim('interactive');
-      assert.ok(claimed && claimed.id === task.id);
-      await assert.rejects(
-        () => rlsDb!.withOwner(alice, () => agent.run(claimed, AbortSignal.timeout(30_000))),
-        /Collected 175 linked items cleanly/,
-      );
+      try {
+        const claimed = await tasks.claim('interactive');
+        assert.ok(claimed && claimed.id === task.id);
+        await assert.rejects(
+          () => rlsDb!.withOwner(alice, () => agent.run(claimed, AbortSignal.timeout(60_000))),
+          /Collected 175 linked items cleanly/,
+        );
+      } finally {
+        await f.db.query(`UPDATE ${f.db.schema}.tasks SET state='canceled', token=NULL, lease_until=NULL WHERE id=$1`, [task.id]);
+      }
       assert.equal(observedFirstTruncated, true);
       assert.equal(collectedViaAgent.length, 175);
       assert.equal(new Set(collectedViaAgent).size, 175);
@@ -1681,6 +1783,271 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         assert.equal(((listRes.json as { result: { tools: unknown[] } }).result.tools).length, MCP_AGENT_CORE_TOOLS.size);
       } finally {
         await new Promise<void>(resolve => serverDefault.close(() => resolve()));
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // 8. Fix Round 1 Regression Tests (P1-1 MCP Tasks gating & paClient ownership, P1-2 pre-auth schema oracle, P1-3 cursor NUL byte)
+    // ------------------------------------------------------------------
+    await t.test('P1-1: MCP Tasks protocol methods enforce profile allowlists and OAuth client ownership fail-closed', async () => {
+      // 8a. Verify initialize capability advertisement matches each profile
+      const initParams = {
+        protocolVersion: '2025-11-25',
+        capabilities: { tasks: {} },
+        clientInfo: { name: 'p1-1-probe', version: '1.0.0' },
+      };
+      const adminInit = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-admin-client', {
+        jsonrpc: '2.0', id: 301, method: 'initialize', params: initParams,
+      });
+      assert.equal(adminInit.status, 200);
+      const adminCaps = (adminInit.json as { result: { capabilities: { tasks?: { list?: unknown; cancel?: unknown } } } }).result.capabilities;
+      assert.ok(adminCaps.tasks?.list, '/mcp/admin must advertise tasks.list');
+      assert.ok(adminCaps.tasks?.cancel, '/mcp/admin must advertise tasks.cancel');
+
+      const agentInit = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+        jsonrpc: '2.0', id: 302, method: 'initialize', params: initParams,
+      });
+      assert.equal(agentInit.status, 200);
+      const agentCaps = (agentInit.json as { result: { capabilities: { tasks?: { list?: unknown; cancel?: unknown } } } }).result.capabilities;
+      assert.ok(agentCaps.tasks, '/mcp/agent-core advertises tasks read capability');
+      assert.equal(agentCaps.tasks?.list, undefined, '/mcp/agent-core must NOT advertise tasks.list');
+      assert.equal(agentCaps.tasks?.cancel, undefined, '/mcp/agent-core must NOT advertise tasks.cancel');
+
+      const ingestInit = await callMcpJsonRpc(`${baseUrl}/mcp/ingest`, 'tok-ingest-client', {
+        jsonrpc: '2.0', id: 303, method: 'initialize', params: initParams,
+      });
+      assert.equal(ingestInit.status, 200);
+      const ingestCaps = (ingestInit.json as { result: { capabilities: { tasks?: unknown } } }).result.capabilities;
+      assert.equal(ingestCaps.tasks, undefined, '/mcp/ingest must NOT advertise tasks capability');
+
+      // 8b. Admin submits a task owned by clientId='admin-client'
+      const submitAdmin = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-admin-client', {
+        jsonrpc: '2.0',
+        id: 304,
+        method: 'tools/call',
+        params: {
+          name: 'submit_task',
+          arguments: { requestId: `p1-1-admin-${randomUUID()}`, message: 'Admin task protected from restricted profiles' },
+        },
+      });
+      assert.equal(submitAdmin.status, 200);
+      const adminTask = JSON.parse(
+        ((submitAdmin.json as { result: { content: Array<{ text: string }> } }).result.content[0]!).text,
+      ) as { id: string; state: string };
+      assert.equal(adminTask.state, 'submitted');
+
+      let agentTaskId: string | undefined;
+      try {
+        // 8c. Restricted ingest principal gets 403 FORBIDDEN on ALL 4 MCP Tasks methods
+        for (const [method, params] of [
+          ['tasks/list', {}],
+          ['tasks/get', { taskId: adminTask.id }],
+          ['tasks/result', { taskId: adminTask.id }],
+          ['tasks/cancel', { taskId: adminTask.id }],
+          ['tasks/get', { taskId: 'not-a-uuid' }],
+        ] as Array<[string, Record<string, unknown>]>) {
+          const denied = await callMcpJsonRpc(`${baseUrl}/mcp/ingest`, 'tok-ingest-client', {
+            jsonrpc: '2.0', id: 310, method, params,
+          });
+          assert.equal(denied.status, 200);
+          const err = (denied.json as { error?: { data?: { status?: number; code?: string; retryable?: boolean } } }).error;
+          assert.ok(err, `Expected MCP error on /mcp/ingest ${method}`);
+          assert.equal(err.data?.status, 403, `Expected 403 on /mcp/ingest ${method}, got ${JSON.stringify(err)}`);
+          assert.equal(err.data?.code, 'FORBIDDEN');
+          assert.equal(err.data?.retryable, false);
+        }
+
+        // 8d. Restricted agent-core principal gets 403 FORBIDDEN on tasks/list & tasks/cancel, and 404 on admin-client's tasks/get & tasks/result
+        for (const [method, params] of [
+          ['tasks/list', {}],
+          ['tasks/cancel', { taskId: adminTask.id }],
+        ] as Array<[string, Record<string, unknown>]>) {
+          const denied = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+            jsonrpc: '2.0', id: 320, method, params,
+          });
+          assert.equal(denied.status, 200);
+          const err = (denied.json as { error?: { data?: { status?: number; code?: string; retryable?: boolean } } }).error;
+          assert.ok(err, `Expected MCP error on /mcp/agent-core ${method}`);
+          assert.equal(err.data?.status, 403, `Expected 403 on /mcp/agent-core ${method}, got ${JSON.stringify(err)}`);
+          assert.equal(err.data?.code, 'FORBIDDEN');
+          assert.equal(err.data?.retryable, false);
+        }
+        for (const method of ['tasks/get', 'tasks/result'] as const) {
+          const crossClientRead = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+            jsonrpc: '2.0', id: 325, method, params: { taskId: adminTask.id },
+          });
+          assert.equal(crossClientRead.status, 200);
+          const err = (crossClientRead.json as { error?: { data?: { status?: number; code?: string } } }).error;
+          assert.ok(err, `Expected cross-client denial on /mcp/agent-core ${method}`);
+          assert.equal(err.data?.status, 404);
+          assert.equal(err.data?.code, 'NOT_FOUND');
+        }
+
+        // 8e. agent-core CAN read its own execute_ontology_action task via tasks/get & tasks/result, but still cannot cancel via tasks/cancel
+        const agentExec = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+          jsonrpc: '2.0',
+          id: 328,
+          method: 'tools/call',
+          params: {
+            name: 'execute_ontology_action',
+            arguments: {
+              requestId: `p1-1-agent-own-${randomUUID()}`,
+              code: `async ({ applyAction }) => { await applyAction(${JSON.stringify({
+                action: 'CreateHub',
+                input: { id: `p1-1-hub-${randomUUID()}`, title: 'Agent Own Hub' },
+              })}); return { ok: true }; }`,
+            },
+          },
+        });
+        assert.equal(agentExec.status, 200);
+        const agentExecBody = JSON.parse(
+          ((agentExec.json as { result: { content: Array<{ text: string }> } }).result.content[0]!).text,
+        ) as { task: { id: string } };
+        agentTaskId = agentExecBody.task.id;
+
+        const ownGet = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+          jsonrpc: '2.0', id: 329, method: 'tasks/get', params: { taskId: agentTaskId },
+        });
+        assert.equal((ownGet.json as { result?: { taskId: string; status: string } }).result?.taskId, agentTaskId);
+        const ownResult = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+          jsonrpc: '2.0', id: 330, method: 'tasks/result', params: { taskId: agentTaskId },
+        });
+        assert.equal(
+          (ownResult.json as { result?: { structuredContent?: { id: string } } }).result?.structuredContent?.id,
+          agentTaskId,
+        );
+        const ownCancelDenied = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', {
+          jsonrpc: '2.0', id: 331, method: 'tasks/cancel', params: { taskId: agentTaskId },
+        });
+        assert.equal((ownCancelDenied.json as { error?: { data?: { status?: number; code?: string } } }).error?.data?.status, 403);
+        assert.equal((ownCancelDenied.json as { error?: { data?: { code?: string } } }).error?.data?.code, 'FORBIDDEN');
+
+        // 8f. Another OAuth client on /mcp/admin (clientId='other-admin-client') CANNOT cancel admin-client's task!
+        const crossClientCancel = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-other-admin-client', {
+          jsonrpc: '2.0', id: 332, method: 'tasks/cancel', params: { taskId: adminTask.id },
+        });
+        assert.equal(crossClientCancel.status, 200);
+        const crossErr = (crossClientCancel.json as { error?: { data?: { status?: number; code?: string } } }).error;
+        assert.equal(crossErr?.data?.status, 404);
+        assert.equal(crossErr?.data?.code, 'NOT_FOUND');
+
+        const httpCrossCancel = await fetch(`${baseUrl}/tasks/${adminTask.id}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer tok-other-admin-client' },
+        });
+        assert.equal(httpCrossCancel.status, 404);
+
+        // 8g. Original admin-client on /mcp/admin keeps full tasks/list, tasks/get, tasks/result, tasks/cancel parity!
+        const adminList = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-admin-client', {
+          jsonrpc: '2.0', id: 333, method: 'tasks/list', params: { limit: 20 },
+        });
+        const listedIds = ((adminList.json as { result?: { tasks: Array<{ taskId: string }> } }).result?.tasks ?? []).map(x => x.taskId);
+        assert.ok(listedIds.includes(adminTask.id), 'admin tasks/list must include adminTask');
+
+        const adminGet = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-admin-client', {
+          jsonrpc: '2.0', id: 334, method: 'tasks/get', params: { taskId: adminTask.id },
+        });
+        assert.equal((adminGet.json as { result?: { status: string } }).result?.status, 'working');
+
+        const adminCancel = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-admin-client', {
+          jsonrpc: '2.0', id: 335, method: 'tasks/cancel', params: { taskId: adminTask.id },
+        });
+        assert.equal((adminCancel.json as { result?: { taskId: string; status: string } }).result?.status, 'cancelled');
+      } finally {
+        for (const id of [adminTask.id, agentTaskId]) {
+          if (id) {
+            await f.db.query(`UPDATE ${f.db.schema}.tasks SET state='canceled', token=NULL, lease_until=NULL WHERE id=$1`, [id]);
+          }
+        }
+      }
+    });
+
+    await t.test('P1-2: follow_links and follow_as_of enforce authorization and classification before orderBy/cursor validation (zero schema oracle)', async () => {
+      const orderByProbes = [
+        [{ property: 'nonExistentProp', direction: 'asc' }],
+        [{ property: 'secretTags', direction: 'asc' }],
+        [{ property: 'secretCode', direction: 'asc' }],
+      ] as const;
+
+      // 8h. Unauthorized Carol (zero grants on SecretVault / HubVaults) receives identical 403 FORBIDDEN for all 3 orderBy probes and bad cursor on BOTH follow_links & follow_as_of!
+      for (const [operation, baseInput] of [
+        ['follow_links', { _organization: 'org-alpha', object: hubRef, link: 'vaults', limit: 5 }],
+        ['follow_as_of', { _organization: 'org-alpha', object: btHubRef, link: 'vaults', asOf: { knowledgeAt: k1Timestamp }, limit: 5 }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const observedErrors: string[] = [];
+        for (const orderBy of orderByProbes) {
+          const res = await postService('tok-carol', operation, { ...baseInput, orderBy });
+          assert.equal(res.status, 403, `Expected 403 on ${operation} with ${JSON.stringify(orderBy)}, got ${res.status}: ${JSON.stringify(res.body)}`);
+          assert.equal(res.body.code, 'FORBIDDEN');
+          assert.equal(res.body.retryable, false);
+          assert.ok(!String(res.body.error).includes('SecretVault'), `Error must never leak target type name: ${res.body.error}`);
+          observedErrors.push(String(res.body.error));
+        }
+        assert.equal(new Set(observedErrors).size, 1, `All 3 orderBy probes on ${operation} must return identical 403 error message`);
+
+        const cursorProbe = await postService('tok-carol', operation, { ...baseInput, cursor: 'malformed-cursor!!!' });
+        assert.equal(cursorProbe.status, 403, `Expected 403 before cursor validation on ${operation}, got ${cursorProbe.status}`);
+        assert.equal(cursorProbe.body.code, 'FORBIDDEN');
+      }
+
+      // 8i. Classification-hidden target (ClassifiedVault sensitivity=RESTRICTED under clearance=INTERNAL) returns identical empty page regardless of orderBy on BOTH followPage & followLinksAsOfPage!
+      await rlsDb!.withOwner(alice, async () => {
+        const aliceOrgAccess = (await Access.load(rlsDb!, alicePrincipal)).forOrganization('org-alpha');
+        const graph = new Objects(rlsDb!, model, aliceOrgAccess);
+        const classifiedProbes = [
+          [{ property: 'nonExistentProp', direction: 'asc' as const }],
+          [{ property: 'classifiedTags', direction: 'asc' as const }],
+          [{ property: 'classifiedCode', direction: 'asc' as const }],
+        ];
+        for (const orderBy of classifiedProbes) {
+          const liveHidden = await aliceOrgAccess.measureEgress(
+            () => graph.followPage(hubRef, 'classifiedVaults', 'Hub', { limit: 5, orderBy }),
+            { sensitivity: 'INTERNAL', compartments: [] },
+          );
+          assert.deepEqual(liveHidden.result, { items: [], truncated: false, limit: 5, totalHint: 0 });
+
+          const btHidden = await aliceOrgAccess.measureEgress(
+            () => followLinksAsOfPage(graph, btHubRef, 'classifiedVaults', 'Hub', { knowledgeAt: k1Timestamp }, { limit: 5, orderBy }),
+            { sensitivity: 'INTERNAL', compartments: [] },
+          );
+          assert.deepEqual(btHidden.result, { items: [], truncated: false, limit: 5, totalHint: 0 });
+        }
+      });
+    });
+
+    await t.test('P1-3: tampered follow cursors containing NUL bytes (\\u0000) fail closed with HTTP 400 INVALID_INPUT instead of PG 22021 / 500', async () => {
+      const tamperCursor = (token: string, mutate: (payload: { v: number; b: string; id: string; vals?: unknown[] }) => void) => {
+        const payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as { v: number; b: string; id: string; vals?: unknown[] };
+        mutate(payload);
+        return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+      };
+
+      for (const [operation, baseInput] of [
+        ['follow_links', { _organization: 'org-alpha', object: hubRef, link: 'items', limit: 5 }],
+        ['follow_as_of', { _organization: 'org-alpha', object: btHubRef, link: 'items', asOf: { knowledgeAt: k1Timestamp }, limit: 5 }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        // Default id ordering: inject \u0000 into cursor.id
+        const page1 = await postService('tok-alice', operation, baseInput);
+        assert.equal(page1.status, 200);
+        const badIdCursor = tamperCursor(String(page1.body.cursor), p => {
+          p.id = `${p.id}\u0000evil`;
+        });
+        const badIdRes = await postService('tok-alice', operation, { ...baseInput, cursor: badIdCursor });
+        assert.equal(badIdRes.status, 400, `Expected 400 for NUL in cursor.id on ${operation}, got ${badIdRes.status}: ${JSON.stringify(badIdRes.body)}`);
+        assert.equal(badIdRes.body.code, 'INVALID_INPUT');
+        assert.equal(badIdRes.body.retryable, false);
+
+        // String orderBy: inject \u0000 into cursor.vals[0]
+        const orderedInput = { ...baseInput, orderBy: [{ property: 'title', direction: 'asc' }] };
+        const ordPage1 = await postService('tok-alice', operation, orderedInput);
+        assert.equal(ordPage1.status, 200);
+        const badValCursor = tamperCursor(String(ordPage1.body.cursor), p => {
+          p.vals = [`${String(p.vals?.[0] ?? 'Title')}\u0000evil`];
+        });
+        const badValRes = await postService('tok-alice', operation, { ...orderedInput, cursor: badValCursor });
+        assert.equal(badValRes.status, 400, `Expected 400 for NUL in cursor.vals on ${operation}, got ${badValRes.status}: ${JSON.stringify(badValRes.body)}`);
+        assert.equal(badValRes.body.code, 'INVALID_INPUT');
+        assert.equal(badValRes.body.retryable, false);
       }
     });
 

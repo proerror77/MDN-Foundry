@@ -645,6 +645,18 @@ export async function followLinksAsOfPage(
   const { isComplete, limit, orderBy, cursor } = resolveFollowPageControls(options);
   if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
   const nav = graph.model.navigation(ref.type, link, view);
+
+  await readObjectAsOf(graph, ref, asOf);
+  graph.access.read(graph.model, nav.target);
+  const targetRowRule = graph.access.rowRule(graph.model, nav.target);
+  graph.access.definition(graph.model, 'link', nav.link);
+  const label = graph.model.links.get(nav.link)?.classification;
+  if (!graph.access.canSeeModelData(label) || targetRowRule.kind === 'deny') {
+    return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
+  }
+  graph.access.observeClassification(label);
+  assertBitemporalTypeAllowed(graph, nav.target, asOf);
+
   const orderKeys = resolveFollowOrderKeys(graph.model, nav.target, orderBy);
   const normalizedOrderBy = orderKeys.map(k => ({ property: k.property, direction: k.direction }));
   const binding = digest({
@@ -663,17 +675,6 @@ export async function followLinksAsOfPage(
     orderBy: normalizedOrderBy,
   });
   const decodedCursor = cursor !== undefined ? decodeFollowCursor(cursor, binding, orderKeys) : undefined;
-
-  await readObjectAsOf(graph, ref, asOf);
-  assertBitemporalTypeAllowed(graph, nav.target, asOf);
-  graph.access.read(graph.model, nav.target);
-  graph.access.rowRule(graph.model, nav.target);
-  graph.access.definition(graph.model, 'link', nav.link);
-  const label = graph.model.links.get(nav.link)?.classification;
-  if (!graph.access.canSeeModelData(label)) {
-    return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
-  }
-  graph.access.observeClassification(label);
   if (!graph.effectiveReadScopes.length) {
     return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
   }

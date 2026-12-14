@@ -43,11 +43,12 @@ export interface DecodedFollowCursor {
   vals: FollowCursorScalar[];
 }
 
-const cursorScalarSchema = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
+const cursorStringSchema = z.string().refine(v => !v.includes('\u0000'), 'Cursor value cannot contain NUL byte');
+const cursorScalarSchema = z.union([cursorStringSchema, z.number().finite(), z.boolean(), z.null()]);
 const followCursorPayloadSchema = z.strictObject({
   v: z.literal(1),
   b: z.string().regex(/^[0-9a-f]{64}$/),
-  id: z.string(),
+  id: cursorStringSchema,
   vals: z.array(cursorScalarSchema).max(5).optional(),
 });
 

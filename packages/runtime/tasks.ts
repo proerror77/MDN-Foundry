@@ -334,7 +334,24 @@ export class Tasks {
   async cancel(principal: Principal, id: string): Promise<Task> {
     requireScope(principal, 'tasks:write'); z.uuid().parse(id);
     const task = await this.db.transaction(async client => {
-      const result = await this.db.query<Task>(`UPDATE ${this.db.schema}.tasks SET state='canceled',token=NULL,lease_until=NULL,updated_at=now() WHERE owner=$1 AND id=$2 AND state IN('submitted','working','input-required') RETURNING *`, [principal.owner, id], client);
+      const table = `${this.db.schema}.tasks`;
+      const existing = (await this.db.query<Task>(
+        `SELECT * FROM ${table} WHERE owner=$1 AND id=$2 FOR UPDATE`,
+        [principal.owner, id],
+        client,
+      )).rows[0];
+      if (!existing) throw new Conflict('Task is unavailable or already terminal');
+      if (existing.input.paClient && existing.input.paClient !== principal.clientId) {
+        throw new NotFound('Task belongs to the original client');
+      }
+      if (!['submitted', 'working', 'input-required'].includes(existing.state)) {
+        throw new Conflict('Task is unavailable or already terminal');
+      }
+      const result = await this.db.query<Task>(
+        `UPDATE ${table} SET state='canceled',token=NULL,lease_until=NULL,updated_at=now() WHERE owner=$1 AND id=$2 AND state IN('submitted','working','input-required') RETURNING *`,
+        [principal.owner, id],
+        client,
+      );
       const canceled = result.rows[0];
       if (!canceled) throw new Conflict('Task is unavailable or already terminal');
       const continuation = canceled.input.placeContinuation;
