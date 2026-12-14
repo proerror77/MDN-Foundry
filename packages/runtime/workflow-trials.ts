@@ -22,8 +22,9 @@ import {
   marksClassification,
   type Classification,
 } from '../ontology/classification.js';
+import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, ontologyName, type LinkData, type ObjectRef } from '../ontology/schema.js';
-import type { Access } from './access.js';
+import type { Access, CapturedObjectRead, Requirement } from './access.js';
 import type { Actions } from './actions.js';
 import { runCognitiveStepTrial, type CognitiveTrialToolTraceEntry } from './agent.js';
 import {
@@ -371,27 +372,58 @@ export interface WorkflowTrialReceipt {
   results: TrialCellResult[];
 }
 
+interface WorkflowTrialObjectSnapshot {
+  type: string;
+  id: string;
+  properties: Record<string, unknown>;
+  fields?: string[];
+}
+
 interface WorkflowTrialAccessContext {
   objectTypes: string[];
   linkTypes: string[];
+  functionNames: string[];
+  propertyGrants: Array<{ type: string; property: string }>;
   markings: string[];
   classification: Classification;
   liveObjects: Array<{ type: string; id: string }>;
-  objectSnapshots: Array<{ type: string; id: string; properties: Record<string, unknown> }>;
+  scenarioCreatedObjects: Array<{ type: string; id: string }>;
+  objectSnapshots: WorkflowTrialObjectSnapshot[];
 }
 
 const workflowTrialAccessContextSchema = z.object({
   objectTypes: z.array(z.string()).default([]),
   linkTypes: z.array(z.string()).default([]),
+  functionNames: z.array(z.string()).default([]),
+  propertyGrants: z.array(z.object({ type: z.string(), property: z.string() })).default([]),
   markings: z.array(z.string()).default([]),
-  classification: classificationSchema.optional(),
+  classification: classificationSchema,
   liveObjects: z.array(z.object({ type: z.string(), id: z.string() })).default([]),
+  scenarioCreatedObjects: z.array(z.object({ type: z.string(), id: z.string() })).default([]),
   objectSnapshots: z.array(z.object({
     type: z.string(),
     id: z.string(),
     properties: z.record(z.string(), z.unknown()),
+    fields: z.array(z.string()).optional(),
   })).default([]),
 });
+
+interface CellAccessRecord {
+  classification: Classification;
+  markings: string[];
+  requirements: Requirement[];
+  capturedReads: CapturedObjectRead[];
+  liveObjects: Array<{ type: string; id: string }>;
+  syntheticObjects: Array<{ type: string; id: string }>;
+  snapshots: WorkflowTrialObjectSnapshot[];
+}
+
+function nonNullPropertyNames(properties: Record<string, unknown>): string[] {
+  return Object.entries(properties)
+    .filter(([, value]) => value !== null && value !== undefined)
+    .map(([key]) => key)
+    .sort();
+}
 
 export async function initializeWorkflowTrials(db: Database, client?: Sql): Promise<void> {
   const s = db.schema;
@@ -1244,6 +1276,9 @@ export class WorkflowTrials {
     }
     this.validateCases(access, model, input.cases);
 
+    // Enable opt-in object read capture across pre-trial reads and all forked trial cells.
+    access.enableObjectReadCapture();
+
     // Pre-verify object read permissions and classification clearance on all declared trial object types.
     const preTrialTypes = new Set<string>();
     if (base.targetType) preTrialTypes.add(base.targetType);
@@ -1260,6 +1295,14 @@ export class WorkflowTrials {
           preTrialTypes.add(fe.link.to.type);
         } else {
           preTrialTypes.add(fe.object.type);
+        }
+      }
+      for (const assertion of caseItem.assertions) {
+        if (assertion.kind === 'object_property' && assertion.object?.type) {
+          preTrialTypes.add(assertion.object.type);
+        } else if (assertion.kind === 'link_exists') {
+          if (assertion.from?.type) preTrialTypes.add(assertion.from.type);
+          if (assertion.to?.type) preTrialTypes.add(assertion.to.type);
         }
       }
     }
@@ -1279,16 +1322,28 @@ export class WorkflowTrials {
     // Pre-verify declared case evidence objects under caller access + FORCE RLS before launching cells.
     const declaredEvidenceVersions = new Map<string, TrialCaseObjectVersion>();
     const observedLiveObjects = new Map<string, { type: string; id: string }>();
-    const observedSnapshots = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>();
+    const observedSnapshots = new Map<string, WorkflowTrialObjectSnapshot>();
     const recordSnapshot = (
-      target: Map<string, { type: string; id: string; properties: Record<string, unknown> }>,
+      target: Map<string, WorkflowTrialObjectSnapshot>,
       refObj: { type: string; id: string },
       properties: Record<string, unknown> | null | undefined,
+      fields?: readonly string[],
     ) => {
       if (!properties) return;
+      const effectiveFields = fields !== undefined ? [...new Set(fields)].sort() : undefined;
       const key = `${refObj.type}\0${refObj.id}\0${digest(properties)}`;
-      if (!target.has(key)) {
-        target.set(key, { type: refObj.type, id: refObj.id, properties: structuredClone(properties) });
+      const existing = target.get(key);
+      if (!existing) {
+        target.set(key, {
+          type: refObj.type,
+          id: refObj.id,
+          properties: structuredClone(properties),
+          ...(effectiveFields !== undefined ? { fields: effectiveFields } : {}),
+        });
+      } else if (effectiveFields !== undefined) {
+        existing.fields = existing.fields !== undefined
+          ? [...new Set([...existing.fields, ...effectiveFields])].sort()
+          : effectiveFields;
       }
     };
     const liveEvidenceGraph = new Objects(this.db, model, access);
@@ -1303,7 +1358,7 @@ export class WorkflowTrials {
           revision: readObj.revision,
         });
         observedLiveObjects.set(`${readObj.ref.type}\0${readObj.ref.id}`, { type: readObj.ref.type, id: readObj.ref.id });
-        recordSnapshot(observedSnapshots, readObj.ref, readObj.properties);
+        recordSnapshot(observedSnapshots, readObj.ref, readObj.properties, nonNullPropertyNames(readObj.properties));
       }
     }
 
@@ -1327,12 +1382,7 @@ export class WorkflowTrials {
     }
 
     const results: TrialCellResult[] = new Array(workItems.length);
-    const cellAccessRecords: Array<{
-      classification: Classification;
-      markings: string[];
-      liveObjects: Array<{ type: string; id: string }>;
-      snapshots: Array<{ type: string; id: string; properties: Record<string, unknown> }>;
-    } | undefined> = new Array(workItems.length);
+    const cellAccessRecords: Array<CellAccessRecord | undefined> = new Array(workItems.length);
     const batchAbort = new AbortController();
     let fatalError: unknown = undefined;
     let nextIndex = 0;
@@ -1452,11 +1502,13 @@ export class WorkflowTrials {
 
       const cellStart = performance.now();
       const branchAccess = await access.fork();
+      branchAccess.enableObjectReadCapture();
       const session = await this.scenarios.openSession(branchAccess, TRIAL_SCENARIO_TTL_SECONDS);
       let trialScenarioId: string | null = null;
+      let cellScenarioDiff: TrialScenarioDiffSnapshot | null = null;
       const contextRevisions = new Map<string, { object: ObjectRef; revision: number }>();
       const cellLiveObjects = new Map<string, { type: string; id: string }>();
-      const cellSnapshots = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>();
+      const cellSnapshots = new Map<string, WorkflowTrialObjectSnapshot>();
 
       try {
         const created = await this.scenarios.create(branchAccess, model, {
@@ -1513,7 +1565,7 @@ export class WorkflowTrials {
         const targetData = await preStepGraph.read(inputObjectCandidate);
         contextRevisions.set(digest(targetData.ref), { object: targetData.ref, revision: targetData.revision });
         cellLiveObjects.set(`${targetData.ref.type}\0${targetData.ref.id}`, { type: targetData.ref.type, id: targetData.ref.id });
-        recordSnapshot(cellSnapshots, targetData.ref, targetData.properties);
+        recordSnapshot(cellSnapshots, targetData.ref, targetData.properties, nonNullPropertyNames(targetData.properties));
         const preStepDiff = toScenarioDiffSnapshot(await this.scenarios.inspect(branchAccess, model, trialScenarioId));
 
         // Execute the real cognitive step through AgentRuntime (prompt assembly, tools, driver, fail-closed ModelEgress).
@@ -1543,6 +1595,7 @@ export class WorkflowTrials {
 
         const postStepInspect = await this.scenarios.inspect(branchAccess, model, trialScenarioId);
         const scenarioDiff = toScenarioDiffSnapshot(postStepInspect);
+        cellScenarioDiff = scenarioDiff;
         const stepDiff = computeStepDiff(preStepDiff, scenarioDiff);
         const postStepView = await this.scenarios.view(branchAccess, model, trialScenarioId);
 
@@ -1729,10 +1782,99 @@ export class WorkflowTrials {
           costUsd: 0,
         };
       } finally {
+        const cellSyntheticCreated = new Set<string>();
+        if (trialScenarioId) {
+          try {
+            await this.db.withOwner(branchAccess.actorOwner, async () => {
+              const { rows: stagedSynthetic } = await this.db.query<{ type: string; id: string }>(
+                `SELECT type, id
+                   FROM ${this.db.schema}.scenario_objects
+                  WHERE scenario_id = $1 AND owner = $2
+                    AND base_revision IS NULL AND base_properties IS NULL`,
+                [trialScenarioId, branchAccess.principal.owner],
+              );
+              if (stagedSynthetic.length > 0) {
+                const candidateByType = new Map<string, string[]>();
+                for (const row of stagedSynthetic) {
+                  let ids = candidateByType.get(row.type);
+                  if (!ids) {
+                    ids = [];
+                    candidateByType.set(row.type, ids);
+                  }
+                  ids.push(row.id);
+                }
+                for (const [typeName, ids] of candidateByType) {
+                  const uniqueIds = [...new Set(ids)];
+                  const scopes = branchAccess.readScopesForType(model, typeName);
+                  const existingLiveIds = new Set<string>();
+                  if (scopes.length > 0) {
+                    const { rows: existingLive } = await this.db.query<{ id: string }>(
+                      `SELECT DISTINCT id
+                         FROM ${this.db.schema}.objects
+                        WHERE projection = $1 AND owner = ANY($2::text[]) AND type = $3 AND id = ANY($4::text[])`,
+                      [model.projection, [...scopes], typeName, uniqueIds],
+                    );
+                    for (const liveRow of existingLive) existingLiveIds.add(liveRow.id);
+                  }
+                  for (const id of uniqueIds) {
+                    if (!existingLiveIds.has(id)) {
+                      cellSyntheticCreated.add(`${typeName}\0${id}`);
+                    }
+                  }
+                }
+              }
+            });
+          } catch {
+            // Fail closed: treat observed objects as live if synthetic status cannot be verified.
+            cellSyntheticCreated.clear();
+          }
+        }
+
+        const capturedReads = branchAccess.capturedObjectReadsSnapshot();
+        const cellRequirements = branchAccess.requirements();
+        const cellLive = new Map<string, { type: string; id: string }>();
+        const cellSynthetic = new Map<string, { type: string; id: string }>();
+        const classifyRef = (type: string, id: string, forceLive = false) => {
+          if (type === 'OntologyScenario' || processLogTarget(model, type)) return;
+          const key = `${type}\0${id}`;
+          if (!forceLive && cellSyntheticCreated.has(key)) {
+            if (!cellLive.has(key)) cellSynthetic.set(key, { type, id });
+          } else {
+            cellSynthetic.delete(key);
+            cellLive.set(key, { type, id });
+          }
+        };
+
+        for (const read of capturedReads) {
+          if (read.ontology !== model.document.id) continue;
+          classifyRef(read.type, read.id);
+          recordSnapshot(cellSnapshots, { type: read.type, id: read.id }, read.properties, read.fields);
+        }
+        for (const req of cellRequirements) {
+          if (req.ontology !== model.document.id) continue;
+          if (req.row) {
+            classifyRef(req.row.type, req.row.id);
+          }
+        }
+        for (const lo of cellLiveObjects.values()) {
+          classifyRef(lo.type, lo.id);
+        }
+        for (const rev of contextRevisions.values()) {
+          classifyRef(rev.object.type, rev.object.id);
+        }
+        if (cellScenarioDiff) {
+          for (const obj of cellScenarioDiff.objects) {
+            classifyRef(obj.ref.type, obj.ref.id, obj.before !== null);
+          }
+        }
+
         cellAccessRecords[item.index] = {
           classification: branchAccess.exportedClassification(),
           markings: branchAccess.readMarkingsSnapshot(),
-          liveObjects: [...cellLiveObjects.values()],
+          requirements: cellRequirements,
+          capturedReads,
+          liveObjects: [...cellLive.values()],
+          syntheticObjects: [...cellSynthetic.values()],
           snapshots: [...cellSnapshots.values()],
         };
         // Always close & clean up the temporary trial Scenario session; never route to reviewers or merge!
@@ -1974,6 +2116,8 @@ export class WorkflowTrials {
       model,
       access,
       receipt,
+      input.cases,
+      variants,
       preTrialTypes,
       observedLiveObjects,
       observedSnapshots,
@@ -2019,101 +2163,287 @@ export class WorkflowTrials {
   ): Classification | undefined {
     const def = model.objects.get(type);
     const key = def?.classificationProperty;
-    if (!key || properties[key] === undefined) return undefined;
+    if (!key || properties[key] === undefined || properties[key] === null) return undefined;
     const parsed = classificationSchema.safeParse(properties[key]);
-    return parsed.success ? parsed.data : undefined;
+    if (!parsed.success) {
+      throw new PermissionDenied('Object classification metadata is unreadable');
+    }
+    return parsed.data;
   }
 
   private buildReceiptAccessContext(
     model: PublishedOntology,
     access: Access,
     receipt: WorkflowTrialReceipt,
+    cases: z.output<typeof trialWorkflowStepSchema>['cases'],
+    variants: ReadonlyArray<ResolvedTrialVariant>,
     preTrialTypes: ReadonlySet<string>,
     observedLiveObjects: ReadonlyMap<string, { type: string; id: string }>,
-    observedSnapshots: ReadonlyMap<string, { type: string; id: string; properties: Record<string, unknown> }>,
-    cellAccessRecords: ReadonlyArray<{
-      classification: Classification;
-      markings: string[];
-      liveObjects: Array<{ type: string; id: string }>;
-      snapshots: Array<{ type: string; id: string; properties: Record<string, unknown> }>;
-    } | undefined>,
+    observedSnapshots: ReadonlyMap<string, WorkflowTrialObjectSnapshot>,
+    cellAccessRecords: ReadonlyArray<CellAccessRecord | undefined>,
   ): WorkflowTrialAccessContext {
+    const ont = model.document.id;
+    const objPrefix = `${ont}/object/`;
+    const propPrefix = `${ont}/property/`;
+    const fnPrefix = `${ont}/function/`;
+    const linkPrefix = `${ont}/link/`;
+    const isLiveStoredType = (type: string) => type !== 'OntologyScenario' && !processLogTarget(model, type);
+
     const objectTypes = new Set<string>(preTrialTypes);
     const linkTypes = new Set<string>();
+    const functionNames = new Set<string>();
+    const propertyGrantMap = new Map<string, { type: string; property: string }>();
     const markings = new Set<string>(access.readMarkingsSnapshot());
-    const liveObjectMap = new Map<string, { type: string; id: string }>(observedLiveObjects);
-    const snapshotMap = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>(observedSnapshots);
+    const liveObjectMap = new Map<string, { type: string; id: string }>();
+    const scenarioCreatedMap = new Map<string, { type: string; id: string }>();
+    const snapshotMap = new Map<string, WorkflowTrialObjectSnapshot>();
     const classifications: Array<Classification | undefined> = [
       internalClassification,
       model.document.classification,
       access.exportedClassification(),
     ];
 
-    const addSnapshot = (refObj: { type: string; id: string }, props: Record<string, unknown> | null | undefined) => {
-      if (!props) return;
-      objectTypes.add(refObj.type);
-      const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
-      if (!snapshotMap.has(key)) {
-        snapshotMap.set(key, { type: refObj.type, id: refObj.id, properties: structuredClone(props) });
+    const addPropertyGrant = (type: string, property: string) => {
+      objectTypes.add(type);
+      const def = model.objects.get(type);
+      if (def && Object.hasOwn(def.properties, property)) {
+        propertyGrantMap.set(`${type}\0${property}`, { type, property });
       }
     };
 
+    const addLiveObject = (refObj: { type: string; id: string }) => {
+      objectTypes.add(refObj.type);
+      if (!isLiveStoredType(refObj.type)) return;
+      const key = `${refObj.type}\0${refObj.id}`;
+      scenarioCreatedMap.delete(key);
+      liveObjectMap.set(key, { type: refObj.type, id: refObj.id });
+    };
+
+    const addScenarioCreated = (refObj: { type: string; id: string }) => {
+      objectTypes.add(refObj.type);
+      if (!isLiveStoredType(refObj.type)) return;
+      const key = `${refObj.type}\0${refObj.id}`;
+      if (!liveObjectMap.has(key)) {
+        scenarioCreatedMap.set(key, { type: refObj.type, id: refObj.id });
+      }
+    };
+
+    const addSnapshot = (
+      refObj: { type: string; id: string },
+      props: Record<string, unknown> | null | undefined,
+      fields?: readonly string[],
+    ) => {
+      if (!props) return;
+      objectTypes.add(refObj.type);
+      const effectiveFields = fields !== undefined ? [...new Set(fields)].sort() : undefined;
+      if (effectiveFields) {
+        for (const field of effectiveFields) {
+          addPropertyGrant(refObj.type, field);
+        }
+      }
+      const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
+      const existing = snapshotMap.get(key);
+      if (!existing) {
+        snapshotMap.set(key, {
+          type: refObj.type,
+          id: refObj.id,
+          properties: structuredClone(props),
+          ...(effectiveFields !== undefined ? { fields: effectiveFields } : {}),
+        });
+      } else if (effectiveFields !== undefined) {
+        existing.fields = existing.fields !== undefined
+          ? [...new Set([...existing.fields, ...effectiveFields])].sort()
+          : effectiveFields;
+      }
+    };
+
+    const consumeRequirement = (req: Requirement, fromPreTrialLive = false) => {
+      if (req.ontology !== ont) return;
+      if (req.permission === 'view_objects' && req.resource.startsWith(objPrefix)) {
+        const typeName = req.resource.slice(objPrefix.length);
+        if (typeName) objectTypes.add(typeName);
+      } else if (req.permission === 'view_property' && req.resource.startsWith(propPrefix)) {
+        const rest = req.resource.slice(propPrefix.length);
+        const slash = rest.indexOf('/');
+        if (slash > 0 && slash < rest.length - 1) {
+          addPropertyGrant(rest.slice(0, slash), rest.slice(slash + 1));
+        }
+      } else if (req.permission === 'execute_function' && req.resource.startsWith(fnPrefix)) {
+        const fnName = req.resource.slice(fnPrefix.length);
+        if (fnName) functionNames.add(fnName);
+      } else if (req.permission === 'view_definition' && req.resource.startsWith(linkPrefix)) {
+        const linkName = req.resource.slice(linkPrefix.length);
+        if (linkName) linkTypes.add(linkName);
+      }
+      if (req.row) {
+        objectTypes.add(req.row.type);
+        for (const field of req.row.fields) {
+          addPropertyGrant(req.row.type, field);
+        }
+        if (fromPreTrialLive) {
+          addLiveObject({ type: req.row.type, id: req.row.id });
+        }
+      }
+    };
+
+    // 1. Pre-trial evidence live objects, snapshots, requirements, and captured reads.
+    for (const lo of observedLiveObjects.values()) addLiveObject(lo);
+    for (const snap of observedSnapshots.values()) addSnapshot(snap, snap.properties, snap.fields);
+    for (const req of access.requirements()) consumeRequirement(req, true);
+    for (const read of access.capturedObjectReadsSnapshot()) {
+      if (read.ontology !== ont) continue;
+      addLiveObject({ type: read.type, id: read.id });
+      addSnapshot({ type: read.type, id: read.id }, read.properties, read.fields);
+      if (read.classification) classifications.push(read.classification);
+      for (const m of read.markings) markings.add(m);
+    }
+
+    // 2. Explicit scan of variants (validationFn + step functions) and cases (assertions, evalFunctions, fixtures).
+    for (const variant of variants) {
+      functionNames.add(variant.step.validation.function);
+      for (const fnName of variant.step.functions) functionNames.add(fnName);
+    }
+    for (const caseItem of cases) {
+      const caseTargetType = caseItem.object?.type
+        ?? (caseItem.inputs.object && typeof caseItem.inputs.object === 'object' && 'type' in caseItem.inputs.object
+          ? String((caseItem.inputs.object as { type?: unknown }).type ?? '') || undefined
+          : undefined)
+        ?? caseItem.evidence?.[0]?.object.type
+        ?? receipt.targetType
+        ?? undefined;
+      for (const ef of caseItem.evalFunctions) {
+        functionNames.add(ef.functionName);
+      }
+      for (const fe of caseItem.fixtureEdits) {
+        if (fe.op === 'link' || fe.op === 'unlink') {
+          linkTypes.add(fe.link.type);
+          objectTypes.add(fe.link.from.type);
+          objectTypes.add(fe.link.to.type);
+        } else {
+          objectTypes.add(fe.object.type);
+        }
+      }
+      for (const assertion of caseItem.assertions) {
+        if (assertion.kind === 'object_property') {
+          const assertType = assertion.object?.type ?? caseTargetType;
+          if (assertType && model.objects.has(assertType)) {
+            objectTypes.add(assertType);
+            const def = model.object(assertType);
+            if (
+              Object.hasOwn(def.properties, assertion.property)
+              && access.allows({
+                ontology: ont,
+                permission: 'view_property',
+                resource: `${ont}/property/${assertType}/${assertion.property}`,
+              })
+            ) {
+              addPropertyGrant(assertType, assertion.property);
+            }
+          }
+        } else if (assertion.kind === 'link_exists') {
+          if (assertion.from?.type && model.objects.has(assertion.from.type)) {
+            objectTypes.add(assertion.from.type);
+          }
+          if (assertion.to?.type && model.objects.has(assertion.to.type)) {
+            objectTypes.add(assertion.to.type);
+          }
+          if (model.links.has(assertion.linkType)) {
+            linkTypes.add(assertion.linkType);
+          }
+          const fromType = assertion.from?.type ?? caseTargetType;
+          if (fromType && model.objects.has(fromType)) {
+            try {
+              const nav = model.navigation(fromType, assertion.linkType, fromType);
+              linkTypes.add(nav.link);
+              if (model.objects.has(nav.target)) objectTypes.add(nav.target);
+            } catch {
+              // Ignore invalid navigation names; evaluateAssertions reports assertion failure.
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Per-cell branchAccess provenance (ALL resource requirements, captured object reads, live vs synthetic).
+    for (const rec of cellAccessRecords) {
+      if (!rec) continue;
+      classifications.push(rec.classification);
+      for (const m of rec.markings) markings.add(m);
+      for (const req of rec.requirements) consumeRequirement(req, false);
+      for (const read of rec.capturedReads) {
+        if (read.ontology !== ont) continue;
+        if (read.classification) classifications.push(read.classification);
+        for (const m of read.markings) markings.add(m);
+        addSnapshot({ type: read.type, id: read.id }, read.properties, read.fields);
+      }
+      for (const lo of rec.liveObjects) addLiveObject(lo);
+      for (const sc of rec.syntheticObjects) addScenarioCreated(sc);
+      for (const snap of rec.snapshots) addSnapshot(snap, snap.properties, snap.fields);
+    }
+
+    // 4. Receipt payload defense-in-depth scan (respecting scenarioCreatedMap so synthetic fixtures stay synthetic).
+    const maybeAddReceiptRef = (refObj: { type: string; id: string }, forceLive = false) => {
+      objectTypes.add(refObj.type);
+      if (!isLiveStoredType(refObj.type)) return;
+      const key = `${refObj.type}\0${refObj.id}`;
+      if (forceLive || !scenarioCreatedMap.has(key)) {
+        addLiveObject(refObj);
+      }
+    };
     if (receipt.targetType) objectTypes.add(receipt.targetType);
     for (const cov of receipt.caseObjectVersions) {
-      objectTypes.add(cov.object.type);
-      liveObjectMap.set(`${cov.object.type}\0${cov.object.id}`, { type: cov.object.type, id: cov.object.id });
+      maybeAddReceiptRef(cov.object);
     }
     for (const cell of receipt.results) {
-      if (cell.targetObject) {
-        objectTypes.add(cell.targetObject.type);
-        liveObjectMap.set(`${cell.targetObject.type}\0${cell.targetObject.id}`, {
-          type: cell.targetObject.type,
-          id: cell.targetObject.id,
-        });
-      }
-      for (const rev of cell.contextRevisionsRead) {
-        objectTypes.add(rev.object.type);
-        liveObjectMap.set(`${rev.object.type}\0${rev.object.id}`, { type: rev.object.type, id: rev.object.id });
-      }
-      for (const diff of [cell.scenarioDiff, cell.stepDiff]) {
-        if (!diff) continue;
-        for (const obj of diff.objects) {
-          objectTypes.add(obj.ref.type);
-          liveObjectMap.set(`${obj.ref.type}\0${obj.ref.id}`, { type: obj.ref.type, id: obj.ref.id });
-          addSnapshot(obj.ref, obj.before);
-          addSnapshot(obj.ref, obj.after);
+      if (cell.validation?.functionName) functionNames.add(cell.validation.functionName);
+      for (const ef of cell.evalFunctions) functionNames.add(ef.functionName);
+      if (cell.targetObject) maybeAddReceiptRef(cell.targetObject);
+      for (const rev of cell.contextRevisionsRead) maybeAddReceiptRef(rev.object);
+      if (cell.scenarioDiff) {
+        for (const obj of cell.scenarioDiff.objects) {
+          maybeAddReceiptRef(obj.ref, obj.before !== null);
+          if (obj.before) addSnapshot(obj.ref, obj.before, nonNullPropertyNames(obj.before));
+          if (obj.after) addSnapshot(obj.ref, obj.after, nonNullPropertyNames(obj.after));
         }
-        for (const lnk of diff.links) {
+        for (const lnk of cell.scenarioDiff.links) {
+          linkTypes.add(lnk.type);
+          objectTypes.add(lnk.from.type);
+          objectTypes.add(lnk.to.type);
+        }
+      }
+      if (cell.stepDiff) {
+        for (const obj of cell.stepDiff.objects) {
+          maybeAddReceiptRef(obj.ref, false);
+          if (obj.before) addSnapshot(obj.ref, obj.before, nonNullPropertyNames(obj.before));
+          if (obj.after) addSnapshot(obj.ref, obj.after, nonNullPropertyNames(obj.after));
+        }
+        for (const lnk of cell.stepDiff.links) {
           linkTypes.add(lnk.type);
           objectTypes.add(lnk.from.type);
           objectTypes.add(lnk.to.type);
         }
       }
     }
-    for (const rec of cellAccessRecords) {
-      if (!rec) continue;
-      classifications.push(rec.classification);
-      for (const m of rec.markings) markings.add(m);
-      for (const lo of rec.liveObjects) {
-        objectTypes.add(lo.type);
-        liveObjectMap.set(`${lo.type}\0${lo.id}`, lo);
-      }
-      for (const snap of rec.snapshots) {
-        addSnapshot(snap, snap.properties);
-      }
-    }
 
+    // 5. Combine static, dynamic, function, link, property, and marking classifications.
     for (const typeName of objectTypes) {
       classifications.push(model.objects.get(typeName)?.classification);
     }
     for (const linkName of linkTypes) {
       classifications.push(model.links.get(linkName)?.classification);
     }
+    for (const fnName of functionNames) {
+      classifications.push(model.functions.get(fnName)?.classification);
+    }
+    for (const { type: typeName, property: propName } of propertyGrantMap.values()) {
+      classifications.push(model.objects.get(typeName)?.properties[propName]?.classification);
+    }
     for (const snap of snapshotMap.values()) {
       classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
       const def = model.objects.get(snap.type);
       if (def) {
-        for (const field of Object.keys(snap.properties)) {
+        const fieldsForCls = snap.fields ?? Object.keys(snap.properties);
+        for (const field of fieldsForCls) {
           classifications.push(def.properties[field]?.classification);
         }
       }
@@ -2126,9 +2456,16 @@ export class WorkflowTrials {
     return {
       objectTypes: [...objectTypes].sort(),
       linkTypes: [...linkTypes].sort(),
+      functionNames: [...functionNames].sort(),
+      propertyGrants: [...propertyGrantMap.values()].sort(
+        (a, b) => a.type.localeCompare(b.type, 'en') || a.property.localeCompare(b.property, 'en'),
+      ),
       markings: sortedMarkings,
       classification: combineClassification(...classifications),
       liveObjects: [...liveObjectMap.values()].sort(
+        (a, b) => a.type.localeCompare(b.type, 'en') || a.id.localeCompare(b.id, 'en'),
+      ),
+      scenarioCreatedObjects: [...scenarioCreatedMap.values()].sort(
         (a, b) => a.type.localeCompare(b.type, 'en') || a.id.localeCompare(b.id, 'en'),
       ),
       objectSnapshots: [...snapshotMap.values()],
@@ -2142,75 +2479,144 @@ export class WorkflowTrials {
     storedClassification: unknown,
     storedAccessContext: unknown,
   ): Promise<void> {
-    const parsedCtx = storedAccessContext != null ? workflowTrialAccessContextSchema.safeParse(storedAccessContext) : undefined;
-    if (storedAccessContext != null && !parsedCtx?.success) {
+    // [P1-2C] Fail closed on missing or malformed security provenance metadata.
+    if (storedAccessContext == null || storedClassification == null) {
+      throw new PermissionDenied('Trial receipt lacks required security provenance metadata');
+    }
+    const parsedCtx = workflowTrialAccessContextSchema.safeParse(storedAccessContext);
+    if (!parsedCtx.success) {
       throw new PermissionDenied('Trial receipt access metadata is unreadable');
     }
-    const ctx = parsedCtx?.success ? parsedCtx.data : undefined;
+    const ctx = parsedCtx.data;
 
-    const parsedStoredCls = storedClassification != null ? classificationSchema.safeParse(storedClassification) : undefined;
-    if (storedClassification != null && !parsedStoredCls?.success) {
+    const parsedStoredCls = classificationSchema.safeParse(storedClassification);
+    if (!parsedStoredCls.success) {
       throw new PermissionDenied('Trial receipt classification metadata is unreadable');
     }
 
-    const objectTypes = new Set<string>(ctx?.objectTypes ?? []);
-    const linkTypes = new Set<string>(ctx?.linkTypes ?? []);
-    const markings = new Set<string>(ctx?.markings ?? []);
+    const isLiveStoredType = (type: string) => type !== 'OntologyScenario' && !processLogTarget(model, type);
+    const objectTypes = new Set<string>(ctx.objectTypes);
+    const linkTypes = new Set<string>(ctx.linkTypes);
+    const functionNames = new Set<string>(ctx.functionNames);
+    const propertyGrants = new Map<string, { type: string; property: string }>();
+    const markings = new Set<string>(ctx.markings);
+    const scenarioCreatedSet = new Set<string>(
+      ctx.scenarioCreatedObjects.map(o => `${o.type}\0${o.id}`),
+    );
     const liveObjects = new Map<string, { type: string; id: string }>();
-    const snapshots = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>();
+    const snapshots = new Map<string, WorkflowTrialObjectSnapshot>();
+    const propertiesByObject = new Map<string, Set<string>>();
     const propertiesByType = new Map<string, Set<string>>();
 
-    const addProps = (type: string, props: Record<string, unknown>) => {
-      let fields = propertiesByType.get(type);
-      if (!fields) {
-        fields = new Set<string>();
-        propertiesByType.set(type, fields);
+    const addPropertyGrant = (type: string, property: string) => {
+      objectTypes.add(type);
+      propertyGrants.set(`${type}\0${property}`, { type, property });
+      let typeFields = propertiesByType.get(type);
+      if (!typeFields) {
+        typeFields = new Set<string>();
+        propertiesByType.set(type, typeFields);
       }
-      for (const field of Object.keys(props)) fields.add(field);
+      typeFields.add(property);
     };
-    const addSnap = (refObj: { type: string; id: string }, props: Record<string, unknown> | null | undefined) => {
-      if (!props) return;
-      objectTypes.add(refObj.type);
-      addProps(refObj.type, props);
-      const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
-      if (!snapshots.has(key)) {
-        snapshots.set(key, { type: refObj.type, id: refObj.id, properties: props });
+
+    const addObjectFields = (type: string, id: string, fields: readonly string[]) => {
+      const objKey = `${type}\0${id}`;
+      let objFields = propertiesByObject.get(objKey);
+      if (!objFields) {
+        objFields = new Set<string>();
+        propertiesByObject.set(objKey, objFields);
+      }
+      let typeFields = propertiesByType.get(type);
+      if (!typeFields) {
+        typeFields = new Set<string>();
+        propertiesByType.set(type, typeFields);
+      }
+      for (const field of fields) {
+        objFields.add(field);
+        typeFields.add(field);
       }
     };
 
-    for (const lo of ctx?.liveObjects ?? []) {
+    const addSnap = (
+      refObj: { type: string; id: string },
+      props: Record<string, unknown> | null | undefined,
+      fields?: readonly string[],
+    ) => {
+      if (!props) return;
+      objectTypes.add(refObj.type);
+      const effectiveFields = fields !== undefined ? [...new Set(fields)].sort() : undefined;
+      addObjectFields(refObj.type, refObj.id, effectiveFields ?? Object.keys(props));
+      const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
+      const existing = snapshots.get(key);
+      if (!existing) {
+        snapshots.set(key, {
+          type: refObj.type,
+          id: refObj.id,
+          properties: props,
+          ...(effectiveFields !== undefined ? { fields: effectiveFields } : {}),
+        });
+      } else if (effectiveFields !== undefined) {
+        existing.fields = existing.fields !== undefined
+          ? [...new Set([...existing.fields, ...effectiveFields])].sort()
+          : effectiveFields;
+      }
+    };
+
+    for (const pg of ctx.propertyGrants) {
+      addPropertyGrant(pg.type, pg.property);
+    }
+    for (const lo of ctx.liveObjects) {
       objectTypes.add(lo.type);
-      liveObjects.set(`${lo.type}\0${lo.id}`, lo);
+      if (isLiveStoredType(lo.type)) {
+        liveObjects.set(`${lo.type}\0${lo.id}`, lo);
+      }
     }
-    for (const snap of ctx?.objectSnapshots ?? []) {
-      addSnap(snap, snap.properties);
+    for (const sc of ctx.scenarioCreatedObjects) {
+      objectTypes.add(sc.type);
     }
+    for (const snap of ctx.objectSnapshots) {
+      addSnap(snap, snap.properties, snap.fields);
+    }
+
+    const maybeAddLiveFromReceipt = (refObj: { type: string; id: string }, forceLive = false) => {
+      objectTypes.add(refObj.type);
+      if (!isLiveStoredType(refObj.type)) return;
+      const key = `${refObj.type}\0${refObj.id}`;
+      if (forceLive || !scenarioCreatedSet.has(key)) {
+        liveObjects.set(key, { type: refObj.type, id: refObj.id });
+      }
+    };
+
     if (receipt.targetType) objectTypes.add(receipt.targetType);
     for (const cov of receipt.caseObjectVersions ?? []) {
-      objectTypes.add(cov.object.type);
-      liveObjects.set(`${cov.object.type}\0${cov.object.id}`, { type: cov.object.type, id: cov.object.id });
+      maybeAddLiveFromReceipt(cov.object);
     }
     for (const cell of receipt.results ?? []) {
-      if (cell.targetObject) {
-        objectTypes.add(cell.targetObject.type);
-        liveObjects.set(`${cell.targetObject.type}\0${cell.targetObject.id}`, {
-          type: cell.targetObject.type,
-          id: cell.targetObject.id,
-        });
+      if (cell.validation?.functionName) functionNames.add(cell.validation.functionName);
+      for (const ef of cell.evalFunctions ?? []) {
+        if (ef.functionName) functionNames.add(ef.functionName);
       }
-      for (const rev of cell.contextRevisionsRead ?? []) {
-        objectTypes.add(rev.object.type);
-        liveObjects.set(`${rev.object.type}\0${rev.object.id}`, { type: rev.object.type, id: rev.object.id });
-      }
-      for (const diff of [cell.scenarioDiff, cell.stepDiff]) {
-        if (!diff) continue;
-        for (const obj of diff.objects) {
-          objectTypes.add(obj.ref.type);
-          liveObjects.set(`${obj.ref.type}\0${obj.ref.id}`, { type: obj.ref.type, id: obj.ref.id });
-          addSnap(obj.ref, obj.before);
-          addSnap(obj.ref, obj.after);
+      if (cell.targetObject) maybeAddLiveFromReceipt(cell.targetObject);
+      for (const rev of cell.contextRevisionsRead ?? []) maybeAddLiveFromReceipt(rev.object);
+      if (cell.scenarioDiff) {
+        for (const obj of cell.scenarioDiff.objects) {
+          maybeAddLiveFromReceipt(obj.ref, obj.before !== null);
+          if (obj.before) addSnap(obj.ref, obj.before, nonNullPropertyNames(obj.before));
+          if (obj.after) addSnap(obj.ref, obj.after, nonNullPropertyNames(obj.after));
         }
-        for (const lnk of diff.links) {
+        for (const lnk of cell.scenarioDiff.links) {
+          linkTypes.add(lnk.type);
+          objectTypes.add(lnk.from.type);
+          objectTypes.add(lnk.to.type);
+        }
+      }
+      if (cell.stepDiff) {
+        for (const obj of cell.stepDiff.objects) {
+          maybeAddLiveFromReceipt(obj.ref, false);
+          if (obj.before) addSnap(obj.ref, obj.before, nonNullPropertyNames(obj.before));
+          if (obj.after) addSnap(obj.ref, obj.after, nonNullPropertyNames(obj.after));
+        }
+        for (const lnk of cell.stepDiff.links) {
           linkTypes.add(lnk.type);
           objectTypes.add(lnk.from.type);
           objectTypes.add(lnk.to.type);
@@ -2221,8 +2627,8 @@ export class WorkflowTrials {
     const classifications: Array<Classification | undefined> = [
       internalClassification,
       model.document.classification,
-      parsedStoredCls?.success ? parsedStoredCls.data : undefined,
-      ctx?.classification,
+      parsedStoredCls.data,
+      ctx.classification,
     ];
 
     // 1. Object-type read grants (view_definition + view_objects + sandbox availability).
@@ -2240,15 +2646,41 @@ export class WorkflowTrials {
       if (!model.links.has(linkName) || !access.canDefine(model, 'link', linkName)) {
         throw new PermissionDenied(`Trial receipt references unauthorized link type "${linkName}"`);
       }
+      access.definition(model, 'link', linkName, true);
       classifications.push(model.links.get(linkName)?.classification);
     }
 
-    // 3. Property & dynamic row classifications on all embedded snapshots.
+    // 3. Function execution grants (validation, evalFunctions, cognitive step & invoked functions).
+    for (const fnName of functionNames) {
+      const fnDef = model.functions.get(fnName);
+      if (!fnDef) {
+        throw new PermissionDenied(`Trial receipt references function "${fnName}" unavailable in this release`);
+      }
+      access.function(model, fnName);
+      access.require(model.document.id, 'execute_function', `${model.document.id}/function/${fnName}`, true);
+      classifications.push(fnDef.classification);
+    }
+
+    // 4. Property-level view_property grants & static property classifications.
+    for (const { type: typeName, property: propName } of propertyGrants.values()) {
+      const def = model.objects.get(typeName);
+      if (!def || !Object.hasOwn(def.properties, propName)) {
+        throw new PermissionDenied(`Trial receipt references property "${typeName}.${propName}" unavailable in this release`);
+      }
+      const propCls = def.properties[propName]?.classification;
+      if (propCls) classifications.push(propCls);
+      if (!access.canSeeModelData(propCls) || !access.property(model, typeName, propName)) {
+        throw new PermissionDenied(`Property security denied access to "${typeName}.${propName}" on trial receipt`);
+      }
+    }
+
+    // 5. Property & dynamic row classifications on all embedded snapshots.
     for (const snap of snapshots.values()) {
       classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
       const def = model.objects.get(snap.type);
       if (def) {
-        for (const field of Object.keys(snap.properties)) {
+        const fieldsForCls = snap.fields ?? Object.keys(snap.properties);
+        for (const field of fieldsForCls) {
           classifications.push(def.properties[field]?.classification);
         }
       }
@@ -2258,27 +2690,29 @@ export class WorkflowTrials {
       classifications.push(marksClassification(requiredMarkings));
     }
 
-    // 4. Data classification compartment clearance & exact raw security markings.
+    // 6. Data classification compartment clearance & exact raw security markings.
     access.requireDataClassification(combineClassification(...classifications));
     if (requiredMarkings.length > 0) {
       await access.restoreReads([], requiredMarkings);
     }
 
-    // 5. Row-level object policies and property security on all embedded snapshots.
+    // 7. Row-level object policies and property security on all embedded snapshots
+    //    (snapshotCellAllowed avoids registering fictitious live-row deps for scenario-created synthetic fixtures).
     for (const snap of snapshots.values()) {
       if (!access.rowAllowed(model, snap.type, snap.properties)) {
         throw new PermissionDenied('Object policy denied access to trial receipt');
       }
       const def = model.objects.get(snap.type)!;
-      for (const field of Object.keys(snap.properties)) {
+      const fieldsToCheck = snap.fields ?? Object.keys(snap.properties);
+      for (const field of fieldsToCheck) {
         if (!Object.hasOwn(def.properties, field)) continue;
-        if (!access.cell(model, snap.type, field, snap.properties)) {
+        if (!access.snapshotCellAllowed(model, snap.type, field, snap.properties)) {
           throw new PermissionDenied('Property security denied access to trial receipt');
         }
       }
     }
 
-    // 6. Live object policy & classification re-verification for any referenced objects present in live storage.
+    // 8. [P1-2B] Fail-closed live object existence, policy, dynamic classification, and property re-verification.
     const idsByType = new Map<string, string[]>();
     for (const lo of liveObjects.values()) {
       let ids = idsByType.get(lo.type);
@@ -2288,30 +2722,36 @@ export class WorkflowTrials {
       }
       ids.push(lo.id);
     }
-    for (const [typeName, ids] of idsByType) {
+    for (const [typeName, rawIds] of idsByType) {
+      const uniqueIds = [...new Set(rawIds)];
       const scopes = access.readScopesForType(model, typeName);
       if (!scopes.length) {
         throw new PermissionDenied(`Read scope denied for object type "${typeName}"`);
       }
       const { rows: liveRows } = await this.db.query<{ id: string; properties: Record<string, unknown> }>(
-        `SELECT id, properties
+        `SELECT DISTINCT ON (id COLLATE "C") id, properties
            FROM ${this.db.schema}.objects
-          WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3 AND id=ANY($4::text[])`,
-        [model.projection, [...scopes], typeName, ids],
+          WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3 AND id=ANY($4::text[])
+          ORDER BY id COLLATE "C", array_position($2::text[], owner)`,
+        [model.projection, [...scopes], typeName, uniqueIds],
       );
+      if (liveRows.length !== uniqueIds.length) {
+        throw new PermissionDenied(`Referenced live object of type "${typeName}" is no longer accessible for this trial receipt`);
+      }
       const def = model.objects.get(typeName)!;
-      const checkedFields = propertiesByType.get(typeName);
+      const typeCheckedFields = propertiesByType.get(typeName);
       for (const liveRow of liveRows) {
-        if (!access.rowAllowed(model, typeName, liveRow.properties)) {
-          throw new PermissionDenied('Object policy denied access to trial receipt');
-        }
+        access.readRow(model, typeName, liveRow.properties, true);
         const dynamicCls = this.extractDynamicClassification(model, typeName, liveRow.properties);
         if (dynamicCls) {
           access.requireDataClassification(dynamicCls);
         }
-        const fieldsToCheck = checkedFields && checkedFields.size > 0
-          ? [...checkedFields]
-          : Object.keys(liveRow.properties);
+        const objFields = propertiesByObject.get(`${typeName}\0${liveRow.id}`);
+        const fieldsToCheck = objFields && objFields.size > 0
+          ? [...objFields]
+          : (typeCheckedFields && typeCheckedFields.size > 0
+            ? [...typeCheckedFields]
+            : Object.keys(liveRow.properties));
         for (const field of fieldsToCheck) {
           if (!Object.hasOwn(def.properties, field)) continue;
           if (!access.cell(model, typeName, field, liveRow.properties)) {
@@ -2321,7 +2761,10 @@ export class WorkflowTrials {
       }
     }
 
-    await access.refresh();
+    // 9. Final re-verification of all accumulated grants, security digests, and live row dependencies.
+    if (!(await access.canReturn(access.dataRequirements()))) {
+      throw new PermissionDenied('Trial receipt permissions changed');
+    }
   }
 
   async getReceipt(access: Access, model: PublishedOntology, raw: unknown): Promise<WorkflowTrialReceipt> {
@@ -2362,7 +2805,7 @@ export class WorkflowTrials {
       const clauses = [
         'owner=$1',
         'ontology=$2',
-        `(classification IS NULL OR ${access.dataClassificationSql(params, 'classification')})`,
+        `classification IS NOT NULL AND access_context IS NOT NULL AND ${access.dataClassificationSql(params, 'classification')}`,
       ];
       if (input.workflowId) {
         params.push(input.workflowId);
@@ -2425,6 +2868,7 @@ export class WorkflowTrials {
         const probe = await access.fork();
         try {
           await this.authorizeReceiptRead(probe, model, row.receipt, row.classification, row.access_context);
+          if (!(await probe.canReturn(probe.dataRequirements()))) continue;
         } catch (error) {
           if (error instanceof PermissionDenied) continue;
           throw error;

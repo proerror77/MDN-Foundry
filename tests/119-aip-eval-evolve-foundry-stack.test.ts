@@ -2099,20 +2099,35 @@ test('10. [P1-2] FORCE RLS org trial receipt authorization: blocks view_definiti
   assert.equal(daveList.items.length, 1);
   assert.equal(daveList.items[0]!.receiptId, receipt.receiptId);
 
-  // 7. Legacy row fallback (classification=NULL, access_context=NULL): carol STILL gets 403 and alice STILL gets 200!
+  // 7. [P1-2C] Legacy/NULL provenance rows (classification=NULL or access_context=NULL) MUST fail closed (403) and be excluded from listReceipts!
   await f.db.query(
     `UPDATE ${f.db.schema}.workflow_trial_receipts SET classification=NULL, access_context=NULL WHERE id=$1`,
     [receipt.receiptId],
   );
   await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receipt.receiptId }, 403, 'carol-token');
   await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receipt.receiptId }, 403, 'eve-token');
-  const legacyAliceGet = await gw.callService<any>(
-    'get_trial_workflow_receipt',
+  await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receipt.receiptId }, 403, 'alice-token');
+  const legacyAliceMcp = await gw.callMcpTool<any>(
+    'ontology_get_trial_workflow_receipt',
     { _organization: orgId, receiptId: receipt.receiptId },
+    'alice-token',
+  );
+  assert.equal(legacyAliceMcp.isError, true);
+  assert.equal(JSON.stringify(legacyAliceMcp.data).includes(secretPayload), false);
+  const legacyAliceList = await gw.callService<{ items: unknown[] }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
     200,
     'alice-token',
   );
-  assert.deepEqual(legacyAliceGet, receipt);
+  assert.equal(legacyAliceList.items.length, 0, 'NULL classification/access_context receipt MUST be excluded from listReceipts');
+  const legacyCarolList = await gw.callService<{ items: unknown[] }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    200,
+    'carol-token',
+  );
+  assert.equal(legacyCarolList.items.length, 0, 'NULL classification/access_context receipt MUST be excluded from carol listReceipts');
 });
 
 test('11. [P2-1 & P2-2] AI FDE Evolve proxy strict payload validation, scoped /evolve/runs list filtering, and malformed percent-encoding 400 (0 upstream requests)', async t => {
@@ -2162,6 +2177,14 @@ test('11. [P2-1 & P2-2] AI FDE Evolve proxy strict payload validation, scoped /e
     ['/workbench/aifde/evolve/runs/run-1/execute', { base_url: 'http://169.254.169.254/' }],
     ['/workbench/aifde/proposals/prop-1/verify-apply', { base_url: 'http://169.254.169.254/' }],
     ['/workbench/aifde/proposals/prop-1/verify-apply', { unexpected_field: 'forged' }],
+    [
+      '/workbench/aifde/evolve/runs',
+      (() => {
+        let deep: Record<string, unknown> = { base_url: 'http://169.254.169.254/' };
+        for (let i = 0; i < 15; i += 1) deep = { nested: deep };
+        return { target: { workflow_id: randomUUID(), base_revision: '1' }, extra: deep };
+      })(),
+    ],
   ] as const) {
     const res = await fetch(`${gw.origin}${path}`, {
       method: 'POST',
@@ -2197,4 +2220,758 @@ test('11. [P2-1 & P2-2] AI FDE Evolve proxy strict payload validation, scoped /e
   assert.equal(listRes.status, 200);
   const listBody = (await listRes.json()) as { items: Array<{ id: string }> };
   assert.deepEqual(listBody.items.map(item => item.id), ['run-in-scope']);
+});
+
+test('12. [P1-2A/2B/2C] FORCE RLS full trial provenance: blocks A1/A2 assertions, B1/B2 evalFunctions, B3 agent tools, D1/D2 deleted live objects, and partial NULL provenance while preserving JCS digests & synthetic fixtures', async t => {
+  setPublishedMode(t);
+  const f = await fixture();
+  t.after(f.close);
+
+  const anyRefParam = {
+    type: 'object',
+    properties: { type: { type: 'string' }, id: { type: 'string' } },
+    required: ['type', 'id'],
+    additionalProperties: false,
+  } as const;
+  const docObjectParam = {
+    type: 'object',
+    properties: { type: { const: 'ClassifiedDoc' }, id: { type: 'string' } },
+    required: ['type', 'id'],
+    additionalProperties: false,
+  } as const;
+
+  const document = structuredClone(f.model.document);
+  document.version = '3';
+  document.objectTypes = [
+    {
+      apiName: 'TestRecord',
+      displayName: 'TestRecord',
+      description: 'Policy-bound record with row-level team access',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        name: { description: 'Name', required: true, schema: { type: 'string' } },
+        team: { description: 'Team policy key', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'Dossier',
+      displayName: 'Dossier',
+      description: 'Restricted type without view_objects grant for carol',
+      primaryKey: 'id',
+      titleProperty: 'title',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        title: { description: 'Title', required: true, schema: { type: 'string' } },
+        secretBody: { description: 'Secret dossier content', required: true, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'Vault',
+      displayName: 'Vault',
+      description: 'Type with property_security on secretCode',
+      primaryKey: 'id',
+      titleProperty: 'label',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        label: { description: 'Label', required: true, schema: { type: 'string' } },
+        secretCode: { description: 'Protected vault code', required: true, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'ClassifiedDoc',
+      displayName: 'ClassifiedDoc',
+      description: 'Dynamic classificationProperty type WITHOUT object_policies',
+      primaryKey: 'id',
+      titleProperty: 'title',
+      classificationProperty: 'secClass',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        title: { description: 'Title', required: true, schema: { type: 'string' } },
+        secClass: {
+          description: 'Dynamic row classification',
+          required: false,
+          schema: {
+            type: 'object',
+            properties: {
+              sensitivity: { type: 'string' },
+              compartments: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['sensitivity'],
+          },
+        },
+      },
+      interfaces: {},
+    },
+  ];
+  document.linkTypes = [];
+  document.dataSources = [];
+  document.functionTypes = [
+    {
+      apiName: 'ValidateEdit',
+      description: 'Validates TestRecord edit',
+      parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+      returns: { type: 'boolean' },
+    },
+    {
+      apiName: 'ValidateDocEdit',
+      description: 'Validates ClassifiedDoc edit',
+      parameters: { type: 'object', properties: { object: docObjectParam }, required: ['object'], additionalProperties: false },
+      returns: { type: 'boolean' },
+    },
+    {
+      apiName: 'ScoreEditStruct',
+      description: 'Eval function reading optional cross-object probeRef',
+      parameters: {
+        type: 'object',
+        properties: {
+          object: objectParameter,
+          probeRef: anyRefParam,
+        },
+        required: ['object'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+    {
+      apiName: 'InspectRef',
+      description: 'Agent read helper reading an arbitrary object ref via context.objects.read',
+      parameters: {
+        type: 'object',
+        properties: { ref: anyRefParam },
+        required: ['ref'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+  ];
+  document.actionTypes = [
+    {
+      apiName: 'StageEdit',
+      description: 'Stage edit on TestRecord in Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' } },
+        required: ['object', 'revision'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'TestRecord' },
+      submissionCriteria: [],
+      result: { type: 'TestRecord', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'object' },
+          expectedRevision: { parameter: 'revision' },
+          properties: { name: { literal: 'isolated edit' } },
+        },
+      ],
+    },
+    {
+      apiName: 'MergeEdit',
+      description: 'Merge TestRecord Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' }, scenarioId: { type: 'string' } },
+        required: ['object', 'revision', 'scenarioId'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'TestRecord' },
+      submissionCriteria: [],
+      result: { type: 'TestRecord', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'applyScenario',
+          scenario: { parameter: 'scenarioId' },
+          expectedRevision: { parameter: 'revision' },
+          objectTypes: ['TestRecord'],
+          linkTypes: [],
+        },
+      ],
+    },
+    {
+      apiName: 'StageDocEdit',
+      description: 'Stage edit on ClassifiedDoc in Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: docObjectParam, revision: { type: 'integer' } },
+        required: ['object', 'revision'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'ClassifiedDoc' },
+      submissionCriteria: [],
+      result: { type: 'ClassifiedDoc', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'object' },
+          expectedRevision: { parameter: 'revision' },
+          properties: { title: { literal: 'isolated doc edit' } },
+        },
+      ],
+    },
+    {
+      apiName: 'MergeDocEdit',
+      description: 'Merge ClassifiedDoc Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: docObjectParam, revision: { type: 'integer' }, scenarioId: { type: 'string' } },
+        required: ['object', 'revision', 'scenarioId'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'ClassifiedDoc' },
+      submissionCriteria: [],
+      result: { type: 'ClassifiedDoc', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'applyScenario',
+          scenario: { parameter: 'scenarioId' },
+          expectedRevision: { parameter: 'revision' },
+          objectTypes: ['ClassifiedDoc'],
+          linkTypes: [],
+        },
+      ],
+    },
+  ];
+
+  const capabilities = {
+    ...assembleRuntime(
+      f.db,
+      document.functionTypes,
+      new Map<string, FunctionHandler>([
+        [
+          'ValidateEdit',
+          async (input, context) => {
+            const obj = await context.objects.read(input.object as { type: string; id: string });
+            return obj.properties.name === 'isolated edit';
+          },
+        ],
+        [
+          'ValidateDocEdit',
+          async (input, context) => {
+            const obj = await context.objects.read(input.object as { type: string; id: string });
+            return obj.properties.title === 'isolated doc edit';
+          },
+        ],
+        [
+          'ScoreEditStruct',
+          async (input, context) => {
+            const target = await context.objects.read(input.object as { type: string; id: string });
+            const probed = input.probeRef
+              ? await context.objects.read(input.probeRef as { type: string; id: string })
+              : target;
+            const observedName = probed.properties.name ?? probed.properties.secretBody ?? probed.properties.secretCode ?? null;
+            return { passed: target.properties.name === 'isolated edit', score: 1.0, observedName };
+          },
+        ],
+        [
+          'InspectRef',
+          async (input, context) => {
+            const read = await context.objects.read(input.ref as { type: string; id: string });
+            return { ref: read.ref, properties: read.properties };
+          },
+        ],
+      ]),
+    ),
+    projectTaskResult: (result: unknown) => result,
+  };
+
+  const parsedDoc = ontologySchema.safeParse(document);
+  assert.ok(parsedDoc.success, JSON.stringify(parsedDoc.error?.issues));
+  const model = await f.metadata.publish(document, capabilities, f.publisher);
+
+  const orgId = 'acme';
+  const orgOwner = `org:${orgId}`;
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.organizations(id, display_name, status, created_by)
+     VALUES ($1, 'Acme Corp', 'active', 'alice') ON CONFLICT DO NOTHING`,
+    [orgId],
+  );
+  for (const [member, role] of [['alice', 'admin'], ['carol', 'editor']] as const) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.organization_members(organization_id, member_owner, role, added_by)
+       VALUES ($1, $2, $3, 'alice') ON CONFLICT DO NOTHING`,
+      [orgId, member, role],
+    );
+  }
+
+  // Row policy on TestRecord (team='public' OR group member of row.team), property_security on Vault.secretCode,
+  // and intentionally NO object_policies on ClassifiedDoc (dynamic classificationProperty only!).
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy)
+     VALUES ($1, 'TestRecord', $2::jsonb)`,
+    [
+      document.id,
+      JSON.stringify({
+        read: {
+          all: [],
+          any: [
+            { op: 'equals', property: 'team', value: 'public' },
+            { op: 'member', property: 'team' },
+          ],
+        },
+        properties: {},
+      }),
+    ],
+  );
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.property_security(ontology, type, property)
+     VALUES ($1, 'Vault', 'secretCode')`,
+    [document.id],
+  );
+
+  // alice: manage_definition + view_objects on ALL 4 types + view_property on Vault/secretCode + group exec + marking evolve-suite
+  await setGrants(f.db, 'alice', [
+    ...businessGrants(model),
+    { resource: document.id, permission: 'manage_definition' },
+    { resource: `${document.id}/property/Vault/secretCode`, permission: 'view_property' },
+  ]);
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+     VALUES ('alice', 'group', 'exec'), ('alice', 'marking', $1)
+     ON CONFLICT DO NOTHING`,
+    [ownerClassification.compartments[0]],
+  );
+
+  // carol: edit_definition + view_objects on TestRecord, Vault, ClassifiedDoc ONLY (NO Dossier, NO Vault/secretCode, NO exec group, NO evolve-suite marking!)
+  await setGrants(f.db, 'carol', [
+    { resource: document.id, permission: 'edit_definition' },
+    { resource: `${document.id}/object/TestRecord`, permission: 'view_objects' },
+    { resource: `${document.id}/object/Vault`, permission: 'view_objects' },
+    { resource: `${document.id}/object/ClassifiedDoc`, permission: 'view_objects' },
+    { resource: `${document.id}/function/ValidateEdit`, permission: 'execute_function' },
+    { resource: `${document.id}/function/ValidateDocEdit`, permission: 'execute_function' },
+    { resource: `${document.id}/function/ScoreEditStruct`, permission: 'execute_function' },
+    { resource: `${document.id}/function/InspectRef`, permission: 'execute_function' },
+    { resource: `${document.id}/action/StageEdit`, permission: 'apply_action' },
+    { resource: `${document.id}/action/MergeEdit`, permission: 'apply_action' },
+    { resource: `${document.id}/action/StageDocEdit`, permission: 'apply_action' },
+    { resource: `${document.id}/action/MergeDocEdit`, permission: 'apply_action' },
+  ]);
+
+  await setModelClearance(f.db, {
+    owner: orgOwner,
+    provider: baselineModel.provider,
+    model: baselineModel.name,
+    active: true,
+    clearance: { sensitivity: 'CONFIDENTIAL', compartments: [...ownerClassification.compartments] },
+  });
+
+  const fixtureObj = { ...f, document, model, capabilities, grantClearance: async () => {} };
+  const rlsDb = await createForceRlsDb(t, fixtureObj as unknown as Awaited<ReturnType<typeof setupEvolveInstallation>>);
+
+  // Driver that stages edits and, when goal mentions INSPECT_SECRET_3, invokes agent tool evaluate_function(InspectRef) on TestRecord/secret-3!
+  const driver: WorkflowLlmDriver = {
+    model: baselineModel.name,
+    provider: baselineModel.provider,
+    supportedModels: [baselineModel],
+    async run() {
+      throw new Error('Expected runConfigured');
+    },
+    async runConfigured(prompt, tools, _signal, _configuration, authorizeSend) {
+      await authorizeSend();
+      const lines = prompt.split('\n');
+      const payload = JSON.parse(lines[lines.length - 1]!) as {
+        scenarioId: string;
+        object: { type: string; id: string };
+        revision: number;
+        goal: string;
+      };
+      if (payload.goal.includes('INSPECT_SECRET_3')) {
+        await tools.get('evaluate_function')!.invoke({
+          function: 'InspectRef',
+          scenarioId: payload.scenarioId,
+          input: { ref: { type: 'TestRecord', id: 'secret-3' } },
+        });
+      }
+      const actionName = payload.object.type === 'ClassifiedDoc' ? 'StageDocEdit' : 'StageEdit';
+      await tools.get('apply_action')!.invoke({
+        action: actionName,
+        scenarioId: payload.scenarioId,
+        input: { object: payload.object, revision: payload.revision },
+      });
+      await tools.get('submit_workflow_proposal')!.invoke({});
+      return { inputTokens: 100, outputTokens: 40, totalTokens: 140, costUsd: 0.001, turns: 1 };
+    },
+  };
+
+  const gw = await startGateway(t, fixtureObj as unknown as Awaited<ReturnType<typeof setupEvolveInstallation>>, {
+    db: rlsDb,
+    driver,
+    extraTokens: {
+      'alice-token': { owner: 'alice', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'carol-token': { owner: 'carol', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+    },
+  });
+
+  // Seed live org:acme objects under alice's org access.
+  const aliceOrgAccess = (await rlsDb.withOwner('alice', () =>
+    Access.load(rlsDb, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] }, undefined, [document.id]),
+  )).forOrganization(orgId);
+  const seedObjects = new Objects(rlsDb, model, aliceOrgAccess);
+  const secretRowPolicyPayload = 'TOP-SECRET-ROWPOLICY-9903';
+  const secretDossierPayload = 'TOP-SECRET-DOSSIER-9904';
+  const secretVaultPayload = 'TOP-SECRET-VAULT-9905';
+  const deletedDocPayload = 'DELETED-CLASSIFIEDDOC-9909';
+  const deletedRecordPayload = 'TEMP-DELETE-RECORD-9910';
+
+  await rlsDb.withOwner('alice', async () => {
+    await seedObjects.create({ type: 'TestRecord', id: 'public-1' }, { id: 'public-1', team: 'public', name: 'public-1' });
+    await seedObjects.create({ type: 'TestRecord', id: 'secret-3' }, { id: 'secret-3', team: 'exec', name: secretRowPolicyPayload });
+    await seedObjects.create({ type: 'TestRecord', id: 'temp-delete' }, { id: 'temp-delete', team: 'public', name: deletedRecordPayload });
+    await seedObjects.create({ type: 'Dossier', id: 'd-1' }, { id: 'd-1', title: 'd-1', secretBody: secretDossierPayload });
+    await seedObjects.create({ type: 'Vault', id: 'v-1' }, { id: 'v-1', label: 'v-1', secretCode: secretVaultPayload });
+    await seedObjects.create(
+      { type: 'ClassifiedDoc', id: 'cd-del-1' },
+      { id: 'cd-del-1', title: deletedDocPayload, secClass: { sensitivity: 'INTERNAL', compartments: [] } },
+    );
+  });
+
+  const saveAndPublishWf = async (name: string, opts: { target: string; action: string; merge: string; validate: string; goal: string; fns: string[] }) => {
+    const wf = await gw.callService<{ id: string; revision: number }>(
+      'save_workflow',
+      {
+        _organization: orgId,
+        name,
+        steps: [],
+        proposal: {
+          name: 'ProposeEdit',
+          goal: opts.goal,
+          actions: [opts.action],
+          functions: opts.fns,
+          mergeAction: opts.merge,
+          mergeObjectParameter: 'object',
+          validation: { function: opts.validate, objectParameter: 'object' },
+          reviewers: ['independent-reviewer'],
+          llm: baselineLlm,
+        },
+      },
+      200,
+      'alice-token',
+    );
+    await gw.callService('publish_workflow', { _organization: orgId, id: wf.id, revision: 1, targetType: opts.target }, 200, 'alice-token');
+    return wf;
+  };
+
+  const wfRecord = await saveAndPublishWf('Record Trial WF', {
+    target: 'TestRecord',
+    action: 'StageEdit',
+    merge: 'MergeEdit',
+    validate: 'ValidateEdit',
+    goal: baseGoal,
+    fns: ['ValidateEdit', 'InspectRef'],
+  });
+  const wfAgentTool = await saveAndPublishWf('Agent Tool Trial WF', {
+    target: 'TestRecord',
+    action: 'StageEdit',
+    merge: 'MergeEdit',
+    validate: 'ValidateEdit',
+    goal: 'INSPECT_SECRET_3 before staging edit.',
+    fns: ['ValidateEdit', 'InspectRef'],
+  });
+  const wfDoc = await saveAndPublishWf('Doc Trial WF', {
+    target: 'ClassifiedDoc',
+    action: 'StageDocEdit',
+    merge: 'MergeDocEdit',
+    validate: 'ValidateDocEdit',
+    goal: 'Edit the classified doc in Scenario.',
+    fns: ['ValidateDocEdit'],
+  });
+
+  const assertCarolBlocked = async (label: string, workflowId: string, receiptId: string, secretNeedle: string) => {
+    const httpGet = await gw.callService<any>(
+      'get_trial_workflow_receipt',
+      { _organization: orgId, receiptId },
+      403,
+      'carol-token',
+    );
+    assert.equal(JSON.stringify(httpGet).includes(secretNeedle), false, `${label}: HTTP 403 body must not leak secret`);
+
+    const mcpGet = await gw.callMcpTool<any>(
+      'ontology_get_trial_workflow_receipt',
+      { _organization: orgId, receiptId },
+      'carol-token',
+    );
+    assert.equal(mcpGet.isError, true, `${label}: MCP getReceipt must return isError=true`);
+    assert.equal(JSON.stringify(mcpGet.data).includes(secretNeedle), false, `${label}: MCP error must not leak secret`);
+
+    const httpList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+      'list_trial_workflow_receipts',
+      { _organization: orgId, workflowId },
+      200,
+      'carol-token',
+    );
+    assert.equal(
+      httpList.items.some(item => item.receiptId === receiptId),
+      false,
+      `${label}: HTTP listReceipts must exclude unauthorized receipt ${receiptId}`,
+    );
+
+    const mcpList = await gw.callMcpTool<{ items: Array<{ receiptId: string }> }>(
+      'ontology_list_trial_workflow_receipts',
+      { _organization: orgId, workflowId },
+      'carol-token',
+    );
+    assert.equal(mcpList.isError, undefined);
+    assert.equal(
+      mcpList.data.items.some(item => item.receiptId === receiptId),
+      false,
+      `${label}: MCP listReceipts must exclude unauthorized receipt ${receiptId}`,
+    );
+  };
+
+  const assertAliceReadableWithIntactDigests = async (label: string, receipt: any) => {
+    const got = await gw.callService<any>(
+      'get_trial_workflow_receipt',
+      { _organization: orgId, receiptId: receipt.receiptId },
+      200,
+      'alice-token',
+    );
+    assert.deepEqual(got, receipt, `${label}: alice must read exact persisted receipt`);
+    assert.equal(got.configDigest, receipt.configDigest);
+    assert.equal(got.inputDigest, receipt.inputDigest);
+    assert.equal(got.resultDigest, receipt.resultDigest);
+    assert.equal(got.receiptDigest, receipt.receiptDigest);
+    assert.equal(
+      got.receiptDigest,
+      jcsDigest({
+        version: 'mdn-workflow-trial-receipt-v1',
+        receiptId: got.receiptId,
+        ontology: got.ontology,
+        release: got.release,
+        workflowId: got.workflowId,
+        baseRevision: got.baseRevision,
+        inputDigest: got.inputDigest,
+        resultDigest: got.resultDigest,
+      }),
+      `${label}: JCS receiptDigest must remain byte-identical`,
+    );
+  };
+
+  // Exploit A1: object_property assertion reading row-policy TestRecord/secret-3 (team='exec').
+  const receiptA1 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'a1-row-policy',
+        object: { type: 'TestRecord', id: 'public-1' },
+        assertions: [{ kind: 'object_property', object: { type: 'TestRecord', id: 'secret-3' }, property: 'name', exists: true }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptA1).includes(secretRowPolicyPayload));
+  await assertAliceReadableWithIntactDigests('A1', receiptA1);
+  await assertCarolBlocked('A1', wfRecord.id, receiptA1.receiptId, secretRowPolicyPayload);
+
+  // Exploit A2: object_property assertion reading unauthorized type Dossier/d-1.
+  const receiptA2 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'a2-unauthorized-type',
+        object: { type: 'TestRecord', id: 'public-1' },
+        assertions: [{ kind: 'object_property', object: { type: 'Dossier', id: 'd-1' }, property: 'secretBody', exists: true }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptA2).includes(secretDossierPayload));
+  await assertAliceReadableWithIntactDigests('A2', receiptA2);
+  await assertCarolBlocked('A2', wfRecord.id, receiptA2.receiptId, secretDossierPayload);
+
+  // Property security check: object_property assertion reading protected Vault/v-1.secretCode.
+  const receiptPropSec = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'prop-sec-vault',
+        object: { type: 'TestRecord', id: 'public-1' },
+        assertions: [{ kind: 'object_property', object: { type: 'Vault', id: 'v-1' }, property: 'secretCode', exists: true }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptPropSec).includes(secretVaultPayload));
+  await assertAliceReadableWithIntactDigests('Vault property_security', receiptPropSec);
+  await assertCarolBlocked('Vault property_security', wfRecord.id, receiptPropSec.receiptId, secretVaultPayload);
+
+  // Exploit B1: evalFunctions (ScoreEditStruct) reading row-policy TestRecord/secret-3.
+  const receiptB1 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'b1-evalfn-row-policy',
+        object: { type: 'TestRecord', id: 'public-1' },
+        evalFunctions: [{ functionName: 'ScoreEditStruct', input: { probeRef: { type: 'TestRecord', id: 'secret-3' } } }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptB1).includes(secretRowPolicyPayload));
+  await assertAliceReadableWithIntactDigests('B1', receiptB1);
+  await assertCarolBlocked('B1', wfRecord.id, receiptB1.receiptId, secretRowPolicyPayload);
+
+  // Exploit B2: evalFunctions (ScoreEditStruct) reading unauthorized type Dossier/d-1.
+  const receiptB2 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'b2-evalfn-dossier',
+        object: { type: 'TestRecord', id: 'public-1' },
+        evalFunctions: [{ functionName: 'ScoreEditStruct', input: { probeRef: { type: 'Dossier', id: 'd-1' } } }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptB2).includes(secretDossierPayload));
+  await assertAliceReadableWithIntactDigests('B2', receiptB2);
+  await assertCarolBlocked('B2', wfRecord.id, receiptB2.receiptId, secretDossierPayload);
+
+  // Exploit B3: Agent tool evaluate_function (InspectRef) reading TestRecord/secret-3 into toolTrace.
+  const receiptB3 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfAgentTool.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'b3-agent-tool-read',
+        object: { type: 'TestRecord', id: 'public-1' },
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptB3.results[0].toolTrace).includes(secretRowPolicyPayload));
+  await assertAliceReadableWithIntactDigests('B3', receiptB3);
+  await assertCarolBlocked('B3', wfAgentTool.id, receiptB3.receiptId, secretRowPolicyPayload);
+
+  // Exploit D1: Dynamic-classification ClassifiedDoc (NO object_policies) -> tighten to CONFIDENTIAL/evolve-suite -> DELETE!
+  const receiptD1 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfDoc.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'd1-dynamic-cls-delete',
+        object: { type: 'ClassifiedDoc', id: 'cd-del-1' },
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptD1).includes(deletedDocPayload));
+  await assertAliceReadableWithIntactDigests('D1 pre-delete', receiptD1);
+  // Tighten dynamic classification first, then delete live ClassifiedDoc/cd-del-1.
+  await rlsDb.withOwner('alice', async () => {
+    const liveDoc = await seedObjects.read({ type: 'ClassifiedDoc', id: 'cd-del-1' });
+    await seedObjects.edit(
+      { type: 'ClassifiedDoc', id: 'cd-del-1' },
+      liveDoc.revision,
+      { secClass: { sensitivity: 'CONFIDENTIAL', compartments: [...ownerClassification.compartments] } },
+    );
+  });
+  await assertCarolBlocked('D1 tightened-before-delete', wfDoc.id, receiptD1.receiptId, deletedDocPayload);
+  await rlsDb.withOwner('alice', async () => {
+    const liveDoc = await seedObjects.read({ type: 'ClassifiedDoc', id: 'cd-del-1' });
+    await seedObjects.remove({ type: 'ClassifiedDoc', id: 'cd-del-1' }, liveDoc.revision);
+  });
+  await assertCarolBlocked('D1 deleted-after-tighten', wfDoc.id, receiptD1.receiptId, deletedDocPayload);
+
+  // Exploit D2: Policy-bound TestRecord/temp-delete -> DELETE live object -> BOTH getReceipt (403) AND listReceipts (excluded)!
+  const receiptD2 = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'd2-policy-record-delete',
+        object: { type: 'TestRecord', id: 'temp-delete' },
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.ok(JSON.stringify(receiptD2).includes(deletedRecordPayload));
+  await assertAliceReadableWithIntactDigests('D2 pre-delete', receiptD2);
+  await rlsDb.withOwner('alice', async () => {
+    const liveRec = await seedObjects.read({ type: 'TestRecord', id: 'temp-delete' });
+    await seedObjects.remove({ type: 'TestRecord', id: 'temp-delete' }, liveRec.revision);
+  });
+  await assertCarolBlocked('D2 deleted-record', wfRecord.id, receiptD2.receiptId, deletedRecordPayload);
+
+  // Non-regression: scenario-created synthetic fixture object (never in live objects!) on policy-bound TestRecord MUST still allow authorized reads (200) & listReceipts!
+  const receiptSynthetic = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wfRecord.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'synthetic-fixture-ok',
+        fixtureEdits: [{
+          op: 'create',
+          object: { type: 'TestRecord', id: 'synth-only-1' },
+          properties: { id: 'synth-only-1', team: 'public', name: 'synthetic-initial' },
+        }],
+        assertions: [{ kind: 'object_property', property: 'name', equals: 'isolated edit' }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  await assertAliceReadableWithIntactDigests('Synthetic fixture alice', receiptSynthetic);
+  const carolSyntheticGet = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receiptSynthetic.receiptId },
+    200,
+    'carol-token',
+  );
+  assert.deepEqual(carolSyntheticGet, receiptSynthetic, 'carol must read authorized public synthetic fixture receipt (200)');
+  const carolSyntheticList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wfRecord.id },
+    200,
+    'carol-token',
+  );
+  assert.deepEqual(
+    carolSyntheticList.items.map(item => item.receiptId),
+    [receiptSynthetic.receiptId],
+    'carol listReceipts must contain ONLY the authorized synthetic fixture receipt (0 leaked unauthorized/deleted receipts)',
+  );
+
+  // [P1-2C] Partial NULL provenance: classification=NULL OR access_context=NULL MUST both fail closed (403 & excluded from list)!
+  await f.db.query(
+    `UPDATE ${f.db.schema}.workflow_trial_receipts SET access_context=NULL WHERE id=$1`,
+    [receiptSynthetic.receiptId],
+  );
+  await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receiptSynthetic.receiptId }, 403, 'alice-token');
+  await assertCarolBlocked('NULL access_context', wfRecord.id, receiptSynthetic.receiptId, 'synthetic-initial');
 });

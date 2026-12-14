@@ -37,6 +37,15 @@ export type Permission = z.infer<typeof permissionSchema>;
 export const grantSchema = z.strictObject({ resource: z.string().min(1).max(300), permission: permissionSchema });
 export type Grant = z.infer<typeof grantSchema>;
 export interface RowRequirement { projection: string; type: string; id: string; fields: string[]; scenario?: string }
+export interface CapturedObjectRead {
+  ontology: string;
+  type: string;
+  id: string;
+  properties: Record<string, unknown>;
+  fields: string[];
+  classification?: Classification;
+  markings: string[];
+}
 type ScenarioRequirement = { id: string; release: string; merged?: true };
 export type Requirement = Grant & { ontology: string; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
@@ -146,6 +155,7 @@ export class Access {
   private properties = new Set<string>();
   private required = new Map<string, Requirement>();
   private data = new Map<string, Requirement>();
+  private capturedObjectReads?: Map<string, CapturedObjectRead>;
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
@@ -346,8 +356,56 @@ export class Access {
   private modelClearance() { return this.egress.getStore()?.clearance ?? this.inheritedClearance; }
   async fork(client?: Sql) {
     const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
+    if (this.capturedObjectReads) child.capturedObjectReads = new Map();
     await child.refresh(client);
     return child;
+  }
+  /** Enables opt-in capture of all object rows and visible fields read through this Access (and its forks). */
+  enableObjectReadCapture(): void {
+    if (!this.capturedObjectReads) this.capturedObjectReads = new Map();
+  }
+  /** Returns a snapshot of all object rows and visible fields captured while object read capture is enabled. */
+  capturedObjectReadsSnapshot(): CapturedObjectRead[] {
+    return this.capturedObjectReads ? structuredClone([...this.capturedObjectReads.values()]) : [];
+  }
+  private recordCapturedRead(model: Ontology, type: string, properties: Record<string, unknown>, field?: string): void {
+    if (!this.capturedObjectReads) return;
+    const def = model.objects.get(type);
+    if (!def) return;
+    const rawId = properties[def.primaryKey];
+    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId)
+      ? String(rawId)
+      : (typeof rawId === 'string' ? rawId : undefined);
+    if (id === undefined) return;
+    const key = `${model.document.id}\0${type}\0${id}\0${digest(properties)}`;
+    let entry = this.capturedObjectReads.get(key);
+    if (!entry) {
+      const clsKey = def.classificationProperty;
+      const dynamic = clsKey && properties[clsKey] !== undefined && properties[clsKey] !== null
+        ? classificationSchema.safeParse(properties[clsKey])
+        : undefined;
+      const rowMarkings = [...new Set(markingsOf(this.policies.get(model.document.id + '/' + type), properties))].sort();
+      const rowCls = combineClassification(
+        model.document.classification,
+        def.classification,
+        dynamic?.success ? dynamic.data : undefined,
+        rowMarkings.length ? marksClassification(rowMarkings) : undefined,
+      );
+      entry = {
+        ontology: model.document.id,
+        type,
+        id,
+        properties: structuredClone(properties),
+        fields: [],
+        classification: rowCls,
+        markings: rowMarkings,
+      };
+      this.capturedObjectReads.set(key, entry);
+    }
+    if (field && Object.hasOwn(def.properties, field) && !entry.fields.includes(field)) {
+      entry.fields.push(field);
+      entry.fields.sort();
+    }
   }
   canSeeModelData(label?: Classification): boolean {
     const clearance = this.modelClearance();
@@ -844,6 +902,26 @@ export class Access {
     for(const [key,value] of other.required)this.required.set(key,structuredClone(value));
     for(const marking of other.readMarkings)this.readMarkings.add(marking);
     this.observeClassification(other.observedClassification);
+    if (this.capturedObjectReads && other.capturedObjectReads) {
+      for (const [key, entry] of other.capturedObjectReads) {
+        const existing = this.capturedObjectReads.get(key);
+        if (!existing) {
+          this.capturedObjectReads.set(key, structuredClone(entry));
+        } else {
+          for (const field of entry.fields) {
+            if (!existing.fields.includes(field)) existing.fields.push(field);
+          }
+          existing.fields.sort();
+          for (const marking of entry.markings) {
+            if (!existing.markings.includes(marking)) existing.markings.push(marking);
+          }
+          existing.markings.sort();
+          if (entry.classification) {
+            existing.classification = combineClassification(existing.classification, entry.classification);
+          }
+        }
+      }
+    }
   }
   readMarkingsSnapshot(): string[] {
     return [...this.readMarkings].sort();
@@ -944,11 +1022,13 @@ export class Access {
     this.observeRowClassification(model, type, properties);
     this.trackRow(model, type, properties, undefined, track);
     for (const marking of markingsOf(this.policies.get(model.document.id+'/'+type),properties)) this.readMarkings.add(marking);
+    this.recordCapturedRead(model, type, properties);
   }
   sourceRow(model: Ontology, type: string, properties: Record<string,unknown>) {
     this.read(model,type);
     if (!this.rowAllowed(model,type,properties)) throw new PermissionDenied('Source object policy denied access');
     this.trackRow(model,type,properties);
+    this.recordCapturedRead(model, type, properties);
   }
   private visibleCell(model: Ontology, type: string, field: string, properties: Record<string,unknown>) {
     const classification = model.object(type).properties[field]?.classification;
@@ -956,9 +1036,18 @@ export class Access {
     if (allowed) this.observeClassification(classification);
     return allowed;
   }
+  /** Checks property permission, classification, and per-row property policy on a snapshot without registering a live-row dependency. */
+  snapshotCellAllowed(model: Ontology, type: string, field: string, properties: Record<string,unknown>): boolean {
+    const allowed = this.visibleCell(model, type, field, properties);
+    if (allowed) this.recordCapturedRead(model, type, properties, field);
+    return allowed;
+  }
   cell(model: Ontology, type: string, field: string, properties: Record<string,unknown>) {
     const allowed = this.visibleCell(model,type,field,properties);
-    if (allowed) this.trackRow(model,type,properties,field);
+    if (allowed) {
+      this.trackRow(model,type,properties,field);
+      this.recordCapturedRead(model, type, properties, field);
+    }
     return allowed;
   }
   /** A locked historical draft snapshot has current policy dependencies, not a fictitious live row. */
@@ -967,8 +1056,13 @@ export class Access {
     if (!this.rowAllowed(model,type,properties)) return null;
     this.observeRowClassification(model,type,properties);
     for (const marking of markingsOf(this.policies.get(model.document.id+'/'+type),properties)) this.readMarkings.add(marking);
+    this.recordCapturedRead(model, type, properties);
     return Object.fromEntries(Object.entries(properties).filter(([field])=>model.object(type).properties[field])
-      .map(([field,value])=>[field,this.visibleCell(model,type,field,properties)?value:null]));
+      .map(([field,value])=>{
+        const ok = this.visibleCell(model,type,field,properties);
+        if (ok) this.recordCapturedRead(model, type, properties, field);
+        return [field, ok ? value : null];
+      }));
   }
   rowSql(model: Ontology, type: string, values: unknown[], column = 'properties') {
     this.trackSecurity(model,type);

@@ -691,8 +691,11 @@ function buildSafeUpstreamUrl(
 }
 
 function containsForbiddenOverrideKey(value: unknown, depth = 0, budget = { remaining: 1024 }): boolean {
-  if (depth > 12 || budget.remaining <= 0 || value === null || typeof value !== 'object') {
+  if (value === null || typeof value !== 'object') {
     return false;
+  }
+  if (depth > 12 || budget.remaining <= 0) {
+    return true;
   }
   budget.remaining -= 1;
   if (Array.isArray(value)) {
