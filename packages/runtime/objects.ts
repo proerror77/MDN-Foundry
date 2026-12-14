@@ -341,7 +341,7 @@ export class Objects {
     return this.effectiveReadScopes.filter(scope => allowed.has(scope));
   }
   private kernelContextAllowed(): boolean {
-    return !this.scopeRestriction && this.db.readsAsOwner(this.access.actorOwner);
+    return !this.scopeRestriction && !this.access.capturingObjectReads && this.db.readsAsOwner(this.access.actorOwner);
   }
   /** Object-scoped commits lock each object before reading (shared) or writing it or its relationships (exclusive). */
   protected lockObjects(refs: readonly ObjectRef[], mode: 'shared' | 'exclusive', scopeOwner = this.owner) {
@@ -843,7 +843,17 @@ export class Objects {
   async query(input: Query): Promise<{ items: ObjectData[]; cursor?: string }> {
     this.requireExclusive('set query');
     const args = querySchema.parse(input);
-    if (args.asOf) return queryObjectsAsOf(this, args, args.asOf);
+    if (args.asOf) {
+      const result = await queryObjectsAsOf(this, args, args.asOf);
+      const viewLabel = this.model.interfaces.get(args.type)?.classification;
+      if (this.access.canSeeModelData(viewLabel)) {
+        const fields = queryFields(args);
+        const types = this.model.concreteTypes(args.type).filter(type => this.access.canRead(this.model, type));
+        this.observeQueryFields(args.type, types, fields);
+        this.recordSetQueryFields(args.type, types, fields);
+      }
+      return result;
+    }
     return observeDecisionRead(this, { kind: 'query', input: args }, () => this.queryPage(args), observedPage);
   }
   /**
@@ -983,7 +993,11 @@ export class Objects {
       const candidates: ObjectData[] = [], all: ObjectData[] = [];
       let cursor: string | undefined;
       do {
-        const page = await this.queryStored({ type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor }, among);
+        const page = await this.queryStoredWithFields(
+          { type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor },
+          among,
+          fields,
+        );
         for (const item of page.items) {
           candidates.push(args.type === item.ref.type ? item : await this.readStored(item.ref));
           if (candidates.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 complete candidate objects', { details: { limit: 10000 } });
@@ -1022,6 +1036,41 @@ export class Objects {
     if (!this.access.canSeeModelData(label)) return false;
     this.access.observeClassification(label);
     return true;
+  }
+  private observeQueryFields(view: string, types: readonly string[], fields: readonly string[]) {
+    const roots = [...new Set(fields.map(field => field.split('.')[0]!))];
+    for (const root of roots) {
+      if (!this.visibleViewField(view, root)) continue;
+      for (const type of types) {
+        const local = this.model.propertyName(type, view, root);
+        if (local !== undefined) {
+          this.access.cellRule(this.model, type, local);
+        }
+      }
+    }
+  }
+  private recordSetQueryFields(view: string, types: readonly string[], fields: readonly string[]) {
+    if (!this.access.capturingObjectReads) return;
+    const roots = [...new Set(fields.map(field => field.split('.')[0]!))];
+    for (const type of types) {
+      const locals: string[] = [];
+      for (const root of roots) {
+        if (!this.visibleViewField(view, root)) continue;
+        const local = this.model.propertyName(type, view, root);
+        if (local !== undefined) locals.push(local);
+      }
+      this.access.recordSetQuery(this.model, type, locals);
+    }
+  }
+  private checkQueryCells(record: ObjectData, view: string, fields: readonly string[]) {
+    const roots = [...new Set(fields.map(field => field.split('.')[0]!))];
+    for (const root of roots) {
+      if (!this.visibleViewField(view, root)) continue;
+      const local = this.model.propertyName(record.ref.type, view, root);
+      if (local !== undefined) {
+        this.access.cell(this.model, record.ref.type, local, record.properties);
+      }
+    }
   }
   private mayUseStoredFields(view: string, types: string[], fields: string[]) {
     return types.every(type => type !== scenarioMetadataType && !processLogTarget(this.model, type)
@@ -1139,16 +1188,18 @@ export class Objects {
       && args.orderBy.every(item => supportsStoredOrder(this.model.propertyPath(args.type, item.property)));
   }
 
-  /** PostgreSQL checks each stored ORDER BY cell before it reads any rows, including for an empty result. */
+  /** Query execution checks each referenced ORDER BY cell before it reads any rows, including for an empty result. */
   recordsStoredOrderFields(args: z.output<typeof querySchema>) {
-    const types = this.model.concreteTypes(args.type);
-    return this.supportsScalarFilter(args, types) && this.supportsScalarOrder(args, types);
+    return Boolean(args.orderBy?.length);
   }
   private async scalarCandidates(args: z.output<typeof querySchema>, among?: readonly string[]) {
     const types = this.model.concreteTypes(args.type);
     if (!this.supportsScalarFilter(args, types)) return undefined;
     const selection = await this.storedSelection(args, false, among);
     if (!selection) return { objects: [], ordered: true };
+    const fields = queryFields(args);
+    this.observeQueryFields(args.type, selection.types, fields);
+    this.recordSetQueryFields(args.type, selection.types, fields);
     const { values, bind, clauses, property, tables } = selection;
     if (args.filter) clauses.push(storedPredicate(args.filter, property, bind));
     const ordered = this.supportsScalarOrder(args, types);
@@ -1160,10 +1211,20 @@ export class Objects {
     if (result.rows.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 matching objects', { details: { limit: 10000 } });
     const records = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(records);
-    return { objects: records.map(record => this.visible(record)), ordered };
+    return {
+      objects: records.map(record => {
+        const visible = this.visible(record);
+        this.checkQueryCells(record, args.type, fields);
+        return visible;
+      }),
+      ordered,
+    };
   }
   /** `among` restricts the query to those object ids of its type. */
   async queryStored(input: Query, among?: readonly string[]):Promise<{items:ObjectData[];cursor?:string}> {
+    return this.queryStoredWithFields(input, among, []);
+  }
+  private async queryStoredWithFields(input: Query, among?: readonly string[], extraFields: readonly string[] = []):Promise<{items:ObjectData[];cursor?:string}> {
     if (input.type === scenarioMetadataType || input.type === scenarioInterfaceName && this.model.interfaces.has(scenarioInterfaceName)) {
       this.requireExclusive('set query');
       if (input.intervalOverlap) throw new Conflict('Time windows require stored date-time properties');
@@ -1174,6 +1235,9 @@ export class Objects {
     if (!args.from) this.requireExclusive('set query');
     const selection = await this.storedSelection(args, false, among);
     if (!selection) return { items: [], cursor: undefined };
+    const referencedFields = [...new Set([...queryFields(args), ...extraFields])];
+    this.observeQueryFields(args.type, selection.types, referencedFields);
+    this.recordSetQueryFields(args.type, selection.types, referencedFields);
     if (args.from) await this.lockRelationshipTargets(args.from.object, args.from.link, args.from.as);
     const { values, bind, clauses, tables, types } = selection;
     const queryDigest = digest({ ...args, cursor: undefined, owner: this.owner, scopes: this.effectiveReadScopes, release: this.model.release, scenario: this.model.scenario ?? null });
@@ -1186,20 +1250,9 @@ export class Objects {
     const records = result.rows.slice(0, args.limit).map(row => this.row(row));
     await this.linkedSecurityReads(records);
     const fields = args.select ?? Object.keys(this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties).filter(field=>types.some(type=>{const local=this.model.propertyName(type,args.type,field);return local&&!this.model.object(type).properties[local]?.derived;}));
-    const filteredFields = [
-      ...Object.keys(args.where),
-      ...(args.intervalOverlap ? [args.intervalOverlap.start, args.intervalOverlap.end] : []),
-    ];
     const items = records.map(object => {
       this.access.readRow(this.model, object.ref.type, object.properties);
-      for (const field of filteredFields) {
-        const root = field.split('.')[0]!;
-        if (!this.visibleViewField(args.type, root)) continue;
-        const local = this.model.propertyName(object.ref.type, args.type, root);
-        if (local !== undefined) {
-          this.access.cell(this.model, object.ref.type, local, object.properties);
-        }
-      }
+      this.checkQueryCells(object, args.type, referencedFields);
       return {
         ...object,
         properties: Object.fromEntries(fields.flatMap(field => {
@@ -1237,6 +1290,8 @@ export class Objects {
     for (const field of fields) this.model.propertyPath(start, field);
     const selection = await this.storedSelection(args, hops.length > 0);
     if (!selection) return undefined;
+    this.observeQueryFields(start, selection.types, fields);
+    this.recordSetQueryFields(start, selection.types, fields);
     const { values, bind, clauses, tables } = selection;
     if (this.access.canSeeModelData(this.model.document.classification)) {
       this.access.observeClassification(this.model.document.classification);
@@ -1255,6 +1310,7 @@ export class Objects {
         if (as) this.access.definition(this.model, 'interface', as, true);
         this.access.definition(this.model, 'link', nav.link, true);
         this.access.read(this.model, nav.target);
+        this.recordSetQueryFields(nav.target, [nav.target], []);
         const hopScopes = this.scopesForType(nav.target);
         if (!hopScopes.length) return undefined;
         const hopScopesParam = bind(hopScopes);
@@ -1291,6 +1347,8 @@ export class Objects {
   }
   async readStoredSet(input: Query, path: readonly { link: string; as?: string }[], limit: number) {
     this.requireExclusive('set query');
+    const args = querySchema.parse(input);
+    const fields = queryFields(args);
     const selection = await this.storedSetSelection(input, path);
     if (!selection || Object.values(this.model.object(selection.type).properties).some(property => property.derived)) return undefined;
     const { prefix, relation, filter, values, bind } = selection;
@@ -1298,7 +1356,12 @@ export class Objects {
       ${filter} LIMIT ${bind(limit + 1)}`, values, path.length > 0);
     if (result.rows.length > limit) throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit } });
     this.recordSetRead();
-    return result.rows.map(row => this.visible(this.row(row)));
+    return result.rows.map(row => {
+      const record = this.row(row);
+      const visible = this.visible(record);
+      if (!path.length) this.checkQueryCells(record, args.type, fields);
+      return visible;
+    });
   }
   /** Keep eligible set membership and reduction inside PostgreSQL. */
   async aggregateStored(input: Query, view: string | undefined, groupBy: string[], metrics: Record<string, Metric>, groupLimit: number,
@@ -1314,6 +1377,8 @@ export class Objects {
     if (!this.mayUseStoredFields(outputView, [type], groupFields)) return undefined;
     for (const field of groupFields) this.model.propertyPath(outputView, field);
     if (metricEntries.some(([, metric]) => metric.op !== 'count' && !isNumeric(this.model.propertyPath(outputView, metric.property)))) return undefined;
+    this.observeQueryFields(outputView, [type], groupFields);
+    this.recordSetQueryFields(outputView, [type], groupFields);
     const groups = groupBy.map((field, index) => `NULLIF(${property(field, outputView)},'null'::jsonb) AS g${index}`);
     const aggregates = metricEntries.map(([, metric], index) => {
       const field = metric.property ? `NULLIF(${property(metric.property, outputView)},'null'::jsonb)` : '*';
@@ -1366,6 +1431,7 @@ export class Objects {
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
     const sourcePolicy = this.access.rowSql(this.model, sourceType, values, 's.properties');
     const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    this.recordSetQueryFields(nav.target, [nav.target], []);
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C") o.type,o.id,o.revision,o.properties
       FROM ${tables.links} l
       JOIN ${tables.objects} s ON s.projection=l.projection AND s.owner=COALESCE(l.${from}_scope, l.owner) AND s.owner=ANY($8::text[]) AND (s.type,s.id)=(l.${from}_type,l.${from}_id)
@@ -1559,6 +1625,7 @@ export class Objects {
     const sourceOwner = await this.sourceOwnerFor(ref);
     const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes, ...(sourceOwner ? [sourceOwner] : [])];
     const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    this.recordSetQueryFields(nav.target, [nav.target], []);
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
     const limit = values.push(maximum + 1);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
@@ -1651,6 +1718,8 @@ export class Objects {
 
     // Check whether all requested orderBy keys can be pushed into PostgreSQL keyset pagination.
     const orderProps = orderKeys.filter(k => k.kind !== 'ref_id').map(k => k.property);
+    this.observeQueryFields(nav.target, [nav.target], orderProps);
+    this.recordSetQueryFields(nav.target, [nav.target], orderProps);
     const canSqlOrder = orderKeys.every(k => !k.derived)
       && (orderProps.length === 0 || this.mayUseStoredFields(nav.target, [nav.target], orderProps));
 
@@ -1784,7 +1853,11 @@ export class Objects {
     const pageRows = resultRows.slice(0, controls.limit);
     const rawRecords = pageRows.map(row => this.row(row));
     await this.linkedSecurityReads(rawRecords);
-    const visibleTargets = rawRecords.map(record => this.visible(record));
+    const visibleTargets = rawRecords.map(record => {
+      const visible = this.visible(record);
+      this.checkQueryCells(record, nav.target, orderProps);
+      return visible;
+    });
     let items = visibleTargets;
     const hasDerived = Object.values(this.model.object(nav.target).properties).some(property => property.derived);
     if (hasDerived && visibleTargets.length) {
@@ -1960,8 +2033,13 @@ export class Objects {
     }
     const rawRecords = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(rawRecords);
+    const orderProps = orderKeys.filter(k => k.kind !== 'ref_id').map(k => k.property);
     const evaluator = new DerivedProperties(this);
-    const visibleTargets = rawRecords.map(record => this.visible(record));
+    const visibleTargets = rawRecords.map(record => {
+      const visible = this.visible(record);
+      this.checkQueryCells(record, nav.target, orderProps);
+      return visible;
+    });
     await evaluator.prefetch(visibleTargets);
     const enriched = await Promise.all(visibleTargets.map(object => evaluator.enrich(object)));
     enriched.sort((left, right) => compareFollowObjects(left, right, orderKeys));
@@ -2066,6 +2144,7 @@ export class Objects {
     if (sourceType !== scenarioMetadataType) this.access.rowRule(this.model, sourceType);
     this.access.read(this.model, nav.target);
     this.access.definition(this.model, 'link', nav.link);
+    if (nav.target !== scenarioMetadataType) this.recordSetQueryFields(nav.target, [nav.target], []);
     const label = this.model.links.get(nav.link)?.classification;
     if (!this.access.canSeeModelData(label)) return { bySource, targetOwners, truncated: false };
     this.access.observeClassification(label);

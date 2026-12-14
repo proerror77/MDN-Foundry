@@ -6,6 +6,7 @@ import {
   BudgetExceededError,
   Conflict,
   InvalidInput,
+  LimitExceededError,
   NotFound,
   PermissionDenied,
   RateLimitedError,
@@ -24,7 +25,16 @@ import {
 } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, ontologyName, type LinkData, type ObjectRef } from '../ontology/schema.js';
-import { permissionSchema, type Access, type CapturedObjectRead, type Permission, type Requirement } from './access.js';
+import {
+  mergePolicyRuleSummary,
+  permissionSchema,
+  type Access,
+  type CapturedObjectRead,
+  type CapturedSetQuery,
+  type Permission,
+  type PolicyRuleSummary,
+  type Requirement,
+} from './access.js';
 import type { Actions } from './actions.js';
 import { runCognitiveStepTrial, type CognitiveTrialToolTraceEntry } from './agent.js';
 import {
@@ -379,6 +389,21 @@ interface WorkflowTrialObjectSnapshot {
   fields?: string[];
 }
 
+interface WorkflowTrialQueriedObjectType extends PolicyRuleSummary {
+  type: string;
+}
+
+interface WorkflowTrialQueriedProperty extends PolicyRuleSummary {
+  type: string;
+  property: string;
+}
+
+interface WorkflowTrialCreatorSecurity {
+  actorOwner: string;
+  groups: string[];
+  markings: string[];
+}
+
 interface WorkflowTrialAccessContext {
   objectTypes: string[];
   linkTypes: string[];
@@ -386,12 +411,41 @@ interface WorkflowTrialAccessContext {
   sourceNames: string[];
   extraGrants: Array<{ ontology: string; permission: Permission; resource: string }>;
   propertyGrants: Array<{ type: string; property: string }>;
+  queriedObjectTypes: string[];
+  queriedObjectTypePolicies: WorkflowTrialQueriedObjectType[];
+  queriedPolicyProperties: WorkflowTrialQueriedProperty[];
+  creatorSecurity: WorkflowTrialCreatorSecurity;
   markings: string[];
   classification: Classification;
   liveObjects: Array<{ type: string; id: string }>;
   scenarioCreatedObjects: Array<{ type: string; id: string }>;
   objectSnapshots: WorkflowTrialObjectSnapshot[];
 }
+
+const workflowTrialQueriedObjectTypeSchema = z.object({
+  type: z.string(),
+  hasPolicy: z.boolean().default(false),
+  usesSubject: z.boolean().default(false),
+  usesMember: z.boolean().default(false),
+  usesMarkings: z.boolean().default(false),
+  hasUnknownRule: z.boolean().default(false),
+});
+
+const workflowTrialQueriedPropertySchema = z.object({
+  type: z.string(),
+  property: z.string(),
+  hasPolicy: z.boolean().default(false),
+  usesSubject: z.boolean().default(false),
+  usesMember: z.boolean().default(false),
+  usesMarkings: z.boolean().default(false),
+  hasUnknownRule: z.boolean().default(false),
+});
+
+const workflowTrialCreatorSecuritySchema = z.object({
+  actorOwner: z.string().min(1),
+  groups: z.array(z.string()).default([]),
+  markings: z.array(z.string()).default([]),
+});
 
 const workflowTrialAccessContextSchema = z.object({
   objectTypes: z.array(z.string()).default([]),
@@ -404,6 +458,10 @@ const workflowTrialAccessContextSchema = z.object({
     resource: z.string(),
   })).default([]),
   propertyGrants: z.array(z.object({ type: z.string(), property: z.string() })).default([]),
+  queriedObjectTypes: z.array(z.string()).default([]),
+  queriedObjectTypePolicies: z.array(workflowTrialQueriedObjectTypeSchema).default([]),
+  queriedPolicyProperties: z.array(workflowTrialQueriedPropertySchema).default([]),
+  creatorSecurity: workflowTrialCreatorSecuritySchema.optional(),
   markings: z.array(z.string()).default([]),
   classification: classificationSchema,
   liveObjects: z.array(z.object({ type: z.string(), id: z.string() })).default([]),
@@ -422,6 +480,9 @@ interface CellAccessRecord {
   requirements: Requirement[];
   dataRequirements: Requirement[];
   capturedReads: CapturedObjectRead[];
+  capturedSetQueries: CapturedSetQuery[];
+  actorGroups: string[];
+  actorMarkings: string[];
   liveObjects: Array<{ type: string; id: string }>;
   syntheticObjects: Array<{ type: string; id: string }>;
   snapshots: WorkflowTrialObjectSnapshot[];
@@ -643,6 +704,10 @@ function isFailClosedBudgetError(error: unknown): boolean {
     || error instanceof OutcomeUnknownError
     || (error instanceof ServiceUnavailable && error.details?.failClosed === true)
   );
+}
+
+function isProvenanceLimitError(error: unknown): boolean {
+  return error instanceof LimitExceededError && error.details?.provenanceCapture === true;
 }
 
 export class WorkflowTrials {
@@ -1184,6 +1249,7 @@ export class WorkflowTrials {
             actual,
           });
         } catch (error) {
+          if (isProvenanceLimitError(error)) throw error;
           results.push({
             kind: assertion.kind,
             ...(assertion.name ? { name: assertion.name } : {}),
@@ -1206,6 +1272,7 @@ export class WorkflowTrials {
             actual: found,
           });
         } catch (error) {
+          if (isProvenanceLimitError(error)) throw error;
           results.push({
             kind: assertion.kind,
             ...(assertion.name ? { name: assertion.name } : {}),
@@ -1613,6 +1680,7 @@ export class WorkflowTrials {
         const postStepView = await this.scenarios.view(branchAccess, model, trialScenarioId);
 
         if (exec.status === 'blocked') {
+          branchAccess.assertProvenanceComplete();
           return {
             caseName: caseItem.name,
             variantName: variant.name,
@@ -1666,6 +1734,7 @@ export class WorkflowTrials {
               && 'valid' in (validationOutput as Record<string, unknown>)
               && (validationOutput as Record<string, unknown>).valid === true);
         } catch (error) {
+          if (isProvenanceLimitError(error)) throw error;
           validationPassed = false;
           validationError = error instanceof Error ? error.message : String(error);
         }
@@ -1695,6 +1764,7 @@ export class WorkflowTrials {
               interpretEvalFunctionOutput(ef.functionName, rawOut, Math.round(performance.now() - fnStart)),
             );
           } catch (error) {
+            if (isProvenanceLimitError(error)) throw error;
             evalFunctionResults.push({
               functionName: ef.functionName,
               kind: 'other',
@@ -1721,6 +1791,7 @@ export class WorkflowTrials {
             stepDiff,
           },
         );
+        branchAccess.assertProvenanceComplete();
 
         return {
           caseName: caseItem.name,
@@ -1757,7 +1828,7 @@ export class WorkflowTrials {
           costUsd: exec.costUsd,
         };
       } catch (error) {
-        if (isFailClosedBudgetError(error)) {
+        if (isFailClosedBudgetError(error) || isProvenanceLimitError(error)) {
           if (fatalError === undefined) fatalError = error;
           batchAbort.abort(error);
           throw error;
@@ -1844,6 +1915,7 @@ export class WorkflowTrials {
         }
 
         const capturedReads = branchAccess.capturedObjectReadsSnapshot();
+        const capturedSetQueries = branchAccess.capturedSetQueriesSnapshot();
         const cellRequirements = branchAccess.requirements();
         const cellDataRequirements = branchAccess.dataRequirements();
         const cellLive = new Map<string, { type: string; id: string }>();
@@ -1888,6 +1960,9 @@ export class WorkflowTrials {
           requirements: cellRequirements,
           dataRequirements: cellDataRequirements,
           capturedReads,
+          capturedSetQueries,
+          actorGroups: [...branchAccess.securityGroups],
+          actorMarkings: [...branchAccess.securityMarkings],
           liveObjects: [...cellLive.values()],
           syntheticObjects: [...cellSynthetic.values()],
           snapshots: [...cellSnapshots.values()],
@@ -2197,6 +2272,7 @@ export class WorkflowTrials {
     observedSnapshots: ReadonlyMap<string, WorkflowTrialObjectSnapshot>,
     cellAccessRecords: ReadonlyArray<CellAccessRecord | undefined>,
   ): WorkflowTrialAccessContext {
+    access.assertProvenanceComplete();
     const ont = model.document.id;
     const objPrefix = `${ont}/object/`;
     const propPrefix = `${ont}/property/`;
@@ -2213,6 +2289,10 @@ export class WorkflowTrials {
     const sourceNames = new Set<string>();
     const extraGrantMap = new Map<string, { ontology: string; permission: Permission; resource: string }>();
     const propertyGrantMap = new Map<string, { type: string; property: string }>();
+    const queriedObjectTypeMap = new Map<string, WorkflowTrialQueriedObjectType>();
+    const queriedPropertyMap = new Map<string, WorkflowTrialQueriedProperty>();
+    const creatorGroups = new Set<string>(access.securityGroups);
+    const creatorMarkings = new Set<string>(access.securityMarkings);
     const markings = new Set<string>(access.readMarkingsSnapshot());
     const liveObjectMap = new Map<string, { type: string; id: string }>();
     const scenarioCreatedMap = new Map<string, { type: string; id: string }>();
@@ -2284,6 +2364,28 @@ export class WorkflowTrials {
         permission: req.permission,
         resource: req.resource,
       });
+    };
+
+    const consumeSetQuery = (sq: CapturedSetQuery) => {
+      if (sq.ontology !== ont) return;
+      objectTypes.add(sq.type);
+      const existingType = queriedObjectTypeMap.get(sq.type);
+      queriedObjectTypeMap.set(sq.type, {
+        type: sq.type,
+        ...mergePolicyRuleSummary(existingType, sq.rowPolicy),
+      });
+      const def = model.objects.get(sq.type);
+      if (!def) return;
+      for (const prop of sq.fields) {
+        if (!Object.hasOwn(def.properties, prop)) continue;
+        const propKey = `${sq.type}\0${prop}`;
+        const existingProp = queriedPropertyMap.get(propKey);
+        queriedPropertyMap.set(propKey, {
+          type: sq.type,
+          property: prop,
+          ...mergePolicyRuleSummary(existingProp, sq.propertyPolicies[prop]),
+        });
+      }
     };
 
     const consumeRequirement = (req: Requirement, fromPreTrialLive = false, isDataRequirement = false) => {
@@ -2400,6 +2502,9 @@ export class WorkflowTrials {
       if (read.classification) classifications.push(read.classification);
       for (const m of read.markings) markings.add(m);
     }
+    for (const sq of access.capturedSetQueriesSnapshot()) {
+      consumeSetQuery(sq);
+    }
 
     // 2. Explicit scan of variants (validationFn + step functions) and cases (assertions, evalFunctions, fixtures).
     for (const variant of variants) {
@@ -2480,6 +2585,11 @@ export class WorkflowTrials {
         for (const m of read.markings) markings.add(m);
         addSnapshot({ type: read.type, id: read.id }, read.properties, read.fields);
       }
+      for (const sq of rec.capturedSetQueries) {
+        consumeSetQuery(sq);
+      }
+      for (const g of rec.actorGroups) creatorGroups.add(g);
+      for (const m of rec.actorMarkings) creatorMarkings.add(m);
       for (const lo of rec.liveObjects) addLiveObject(lo);
       for (const sc of rec.syntheticObjects) addScenarioCreated(sc);
       for (const snap of rec.snapshots) addSnapshot(snap, snap.properties, snap.fields);
@@ -2571,6 +2681,16 @@ export class WorkflowTrials {
       propertyGrants: [...propertyGrantMap.values()].sort(
         (a, b) => a.type.localeCompare(b.type, 'en') || a.property.localeCompare(b.property, 'en'),
       ),
+      queriedObjectTypes: [...queriedObjectTypeMap.keys()].sort((a, b) => a.localeCompare(b, 'en')),
+      queriedObjectTypePolicies: [...queriedObjectTypeMap.values()].sort((a, b) => a.type.localeCompare(b.type, 'en')),
+      queriedPolicyProperties: [...queriedPropertyMap.values()].sort(
+        (a, b) => a.type.localeCompare(b.type, 'en') || a.property.localeCompare(b.property, 'en'),
+      ),
+      creatorSecurity: {
+        actorOwner: access.actorOwner,
+        groups: [...creatorGroups].sort((a, b) => a.localeCompare(b, 'en')),
+        markings: [...creatorMarkings].sort((a, b) => a.localeCompare(b, 'en')),
+      },
       markings: sortedMarkings,
       classification: combineClassification(...classifications),
       liveObjects: [...liveObjectMap.values()].sort(
@@ -2679,6 +2799,15 @@ export class WorkflowTrials {
 
     for (const pg of ctx.propertyGrants) {
       addPropertyGrant(pg.type, pg.property);
+    }
+    for (const typeName of ctx.queriedObjectTypes) {
+      objectTypes.add(typeName);
+    }
+    for (const entry of ctx.queriedObjectTypePolicies) {
+      objectTypes.add(entry.type);
+    }
+    for (const entry of ctx.queriedPolicyProperties) {
+      objectTypes.add(entry.type);
     }
     for (const lo of ctx.liveObjects) {
       objectTypes.add(lo.type);
@@ -2891,6 +3020,119 @@ export class WorkflowTrials {
             throw new PermissionDenied('Property security denied access to trial receipt');
           }
         }
+      }
+    }
+
+    // 8b. [P1-4B] Close zero-row negative-predicate query oracles & post-trial policy tightening
+    //     for all set-queried object types (object_policies.read / markings / classificationProperty)
+    //     and set-queried properties (object_policies.properties[prop]).
+    const queriedTypeRules = new Map<string, PolicyRuleSummary>();
+    for (const typeName of ctx.queriedObjectTypes) {
+      queriedTypeRules.set(typeName, mergePolicyRuleSummary(queriedTypeRules.get(typeName)));
+    }
+    for (const entry of ctx.queriedObjectTypePolicies) {
+      queriedTypeRules.set(entry.type, mergePolicyRuleSummary(queriedTypeRules.get(entry.type), entry));
+    }
+    const queriedPropRules = new Map<string, { type: string; property: string; trialPolicy: PolicyRuleSummary }>();
+    for (const entry of ctx.queriedPolicyProperties) {
+      const key = `${entry.type}\0${entry.property}`;
+      const prev = queriedPropRules.get(key);
+      queriedPropRules.set(key, {
+        type: entry.type,
+        property: entry.property,
+        trialPolicy: mergePolicyRuleSummary(prev?.trialPolicy, entry),
+      });
+      if (!queriedTypeRules.has(entry.type)) {
+        queriedTypeRules.set(entry.type, mergePolicyRuleSummary());
+      }
+    }
+
+    const assertCreatorSuperset = (policy: PolicyRuleSummary, denialMessage: string) => {
+      if (!policy.hasPolicy) return;
+      const creator = ctx.creatorSecurity;
+      if (!creator) {
+        throw new PermissionDenied(denialMessage);
+      }
+      if (policy.usesSubject && access.actorOwner !== creator.actorOwner) {
+        throw new PermissionDenied(denialMessage);
+      }
+      if (policy.usesMember) {
+        const readerGroups = new Set(access.securityGroups);
+        if (creator.groups.some(group => !readerGroups.has(group))) {
+          throw new PermissionDenied(denialMessage);
+        }
+      }
+      if (policy.usesMarkings) {
+        const readerMarkings = new Set(access.securityMarkings);
+        if (creator.markings.some(marking => !readerMarkings.has(marking))) {
+          throw new PermissionDenied(denialMessage);
+        }
+      }
+      if (policy.hasUnknownRule && access.actorOwner !== creator.actorOwner) {
+        throw new PermissionDenied(denialMessage);
+      }
+    };
+
+    for (const [typeName, trialRowPolicy] of queriedTypeRules) {
+      if (!model.objects.has(typeName)) {
+        throw new PermissionDenied(`Trial receipt references object type "${typeName}" unavailable in this release`);
+      }
+      const currentRowPolicy = access.rowPolicySummary(model, typeName);
+      const effectiveRowPolicy = mergePolicyRuleSummary(trialRowPolicy, currentRowPolicy);
+      if (!effectiveRowPolicy.hasPolicy) continue;
+      assertCreatorSuperset(effectiveRowPolicy, 'Object policy denied access to trial receipt');
+      if (!currentRowPolicy.hasPolicy || !isLiveStoredType(typeName)) continue;
+      const scopes = access.readScopesForType(model, typeName);
+      if (!scopes.length) {
+        throw new PermissionDenied(`Read scope denied for object type "${typeName}"`);
+      }
+      const values: unknown[] = [model.projection, [...scopes], typeName];
+      const rowSql = access.rowSql(model, typeName, values, 'o.properties');
+      const { rows } = await this.db.query(
+        `WITH live_rows AS (
+           SELECT DISTINCT ON (id COLLATE "C") properties
+             FROM ${this.db.schema}.objects
+            WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3
+            ORDER BY id COLLATE "C", array_position($2::text[], owner)
+         )
+         SELECT 1 FROM live_rows o WHERE (${rowSql}) IS NOT TRUE LIMIT 1`,
+        values,
+      );
+      if (rows.length > 0) {
+        throw new PermissionDenied('Object policy denied access to trial receipt');
+      }
+    }
+
+    for (const { type: typeName, property: propName, trialPolicy } of queriedPropRules.values()) {
+      const def = model.objects.get(typeName);
+      if (!def || !Object.hasOwn(def.properties, propName)) {
+        throw new PermissionDenied(`Trial receipt references property "${typeName}.${propName}" unavailable in this release`);
+      }
+      const currentPropPolicy = access.propertyPolicySummary(model, typeName, propName);
+      const effectivePropPolicy = mergePolicyRuleSummary(trialPolicy, currentPropPolicy);
+      if (!effectivePropPolicy.hasPolicy) continue;
+      const denialMsg = `Property security denied access to "${typeName}.${propName}" on trial receipt`;
+      assertCreatorSuperset(effectivePropPolicy, denialMsg);
+      if (!currentPropPolicy.hasPolicy || !isLiveStoredType(typeName)) continue;
+      const scopes = access.readScopesForType(model, typeName);
+      if (!scopes.length) {
+        throw new PermissionDenied(`Read scope denied for object type "${typeName}"`);
+      }
+      const values: unknown[] = [model.projection, [...scopes], typeName];
+      const rowSql = access.rowSql(model, typeName, values, 'o.properties');
+      const cellSql = access.cellSql(model, typeName, propName, values, 'o.properties');
+      const { rows } = await this.db.query(
+        `WITH live_rows AS (
+           SELECT DISTINCT ON (id COLLATE "C") properties
+             FROM ${this.db.schema}.objects
+            WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3
+            ORDER BY id COLLATE "C", array_position($2::text[], owner)
+         )
+         SELECT 1 FROM live_rows o WHERE ((${rowSql}) IS TRUE) AND ((${cellSql}) IS NOT TRUE) LIMIT 1`,
+        values,
+      );
+      if (rows.length > 0) {
+        throw new PermissionDenied(denialMsg);
       }
     }
 

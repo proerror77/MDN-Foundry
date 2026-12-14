@@ -46,6 +46,52 @@ export interface CapturedObjectRead {
   classification?: Classification;
   markings: string[];
 }
+export interface PolicyRuleSummary {
+  hasPolicy: boolean;
+  usesSubject: boolean;
+  usesMember: boolean;
+  usesMarkings: boolean;
+  hasUnknownRule: boolean;
+}
+export interface CapturedSetQuery {
+  ontology: string;
+  type: string;
+  fields: string[];
+  rowPolicy: PolicyRuleSummary;
+  propertyPolicies: Record<string, PolicyRuleSummary>;
+}
+export function mergePolicyRuleSummary(
+  a?: Partial<PolicyRuleSummary>,
+  b?: Partial<PolicyRuleSummary>,
+): PolicyRuleSummary {
+  return {
+    hasPolicy: Boolean(a?.hasPolicy || b?.hasPolicy),
+    usesSubject: Boolean(a?.usesSubject || b?.usesSubject),
+    usesMember: Boolean(a?.usesMember || b?.usesMember),
+    usesMarkings: Boolean(a?.usesMarkings || b?.usesMarkings),
+    hasUnknownRule: Boolean(a?.hasUnknownRule || b?.hasUnknownRule),
+  };
+}
+function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarkings = false): PolicyRuleSummary {
+  const all = Array.isArray(expression?.all) ? expression.all : [];
+  const any = Array.isArray(expression?.any) ? expression.any : [];
+  const conditions = [...all, ...any];
+  let usesSubject = false;
+  let usesMember = false;
+  let hasUnknownRule = false;
+  for (const cond of conditions) {
+    if (cond.op === 'subject') usesSubject = true;
+    else if (cond.op === 'member') usesMember = true;
+    else if (cond.op !== 'equals') hasUnknownRule = true;
+  }
+  return {
+    hasPolicy: conditions.length > 0 || usesMarkings,
+    usesSubject,
+    usesMember,
+    usesMarkings,
+    hasUnknownRule,
+  };
+}
 type ScenarioRequirement = { id: string; release: string; merged?: true };
 export type Requirement = Grant & { ontology: string; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
@@ -87,6 +133,7 @@ const accountActionPermissions = new Set<Permission>(['view_objects', 'apply_act
 
 const MAX_ACCESS_CACHE_ENTRIES = 256;
 const MAX_CAPTURED_OBJECT_READS = 2_000;
+const MAX_CAPTURED_SET_QUERIES = 500;
 
 interface AccessSnapshot {
   epoch: string;
@@ -158,6 +205,8 @@ export class Access {
   private data = new Map<string, Requirement>();
   private capturedObjectReads?: Map<string, CapturedObjectRead>;
   private capturedReadByRef?: WeakMap<Record<string, unknown>, { ontology: string; type: string; id: string; entry: CapturedObjectRead }>;
+  private capturedSetQueries?: Map<string, CapturedSetQuery>;
+  private capturedProvenanceOverflow?: { message: string; limit: number };
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
@@ -192,6 +241,12 @@ export class Access {
   }
   get securityGroups(): readonly string[] {
     return this.security.groups;
+  }
+  get securityMarkings(): readonly string[] {
+    return this.security.markings;
+  }
+  get capturingObjectReads(): boolean {
+    return Boolean(this.capturedObjectReads);
   }
   organizationRole(organizationId: string): OrganizationRole | undefined {
     return this.orgMemberships.get(organizationId);
@@ -361,20 +416,76 @@ export class Access {
     if (this.capturedObjectReads) {
       child.capturedObjectReads = new Map();
       child.capturedReadByRef = new WeakMap();
+      child.capturedSetQueries = new Map();
     }
     await child.refresh(client);
     return child;
   }
-  /** Enables opt-in capture of all object rows and visible fields read through this Access (and its forks). */
+  /** Enables opt-in capture of all object rows, visible fields, and set queries read through this Access (and its forks). */
   enableObjectReadCapture(): void {
     if (!this.capturedObjectReads) {
       this.capturedObjectReads = new Map();
       this.capturedReadByRef = new WeakMap();
+      this.capturedSetQueries = new Map();
     }
   }
   /** Returns a snapshot of all object rows and visible fields captured while object read capture is enabled. */
   capturedObjectReadsSnapshot(): CapturedObjectRead[] {
     return this.capturedObjectReads ? structuredClone([...this.capturedObjectReads.values()]) : [];
+  }
+  /** Returns a snapshot of all set queries captured while object read capture is enabled. */
+  capturedSetQueriesSnapshot(): CapturedSetQuery[] {
+    return this.capturedSetQueries ? structuredClone([...this.capturedSetQueries.values()]) : [];
+  }
+  /** Throws fail-closed if provenance capture ever overflowed, even if an intermediate caller caught the error. */
+  assertProvenanceComplete(): void {
+    if (this.capturedProvenanceOverflow) {
+      throw new LimitExceededError(this.capturedProvenanceOverflow.message, {
+        details: { limit: this.capturedProvenanceOverflow.limit, provenanceCapture: true },
+      });
+    }
+  }
+  private failProvenanceOverflow(message: string, limit: number): never {
+    this.capturedProvenanceOverflow ??= { message, limit };
+    throw new LimitExceededError(message, { details: { limit, provenanceCapture: true } });
+  }
+  /** Records a set query (never point reads) for a concrete type and explicitly referenced local properties. */
+  recordSetQuery(model: Ontology, type: string, fields: Iterable<string> = []): void {
+    if (!this.capturedSetQueries) return;
+    const def = model.objects.get(type);
+    if (!def) return;
+    const key = `${model.document.id}\0${type}`;
+    let entry = this.capturedSetQueries.get(key);
+    const rowPolicy = this.rowPolicySummary(model, type);
+    if (!entry) {
+      if (this.capturedSetQueries.size >= MAX_CAPTURED_SET_QUERIES) {
+        this.failProvenanceOverflow(
+          `Captured set query provenance exceeds limit (${MAX_CAPTURED_SET_QUERIES})`,
+          MAX_CAPTURED_SET_QUERIES,
+        );
+      }
+      entry = {
+        ontology: model.document.id,
+        type,
+        fields: [],
+        rowPolicy,
+        propertyPolicies: {},
+      };
+      this.capturedSetQueries.set(key, entry);
+    } else {
+      entry.rowPolicy = mergePolicyRuleSummary(entry.rowPolicy, rowPolicy);
+    }
+    for (const field of fields) {
+      if (!Object.hasOwn(def.properties, field)) continue;
+      if (!entry.fields.includes(field)) {
+        entry.fields.push(field);
+      }
+      const propPolicy = this.propertyPolicySummary(model, type, field);
+      if (propPolicy.hasPolicy) {
+        entry.propertyPolicies[field] = mergePolicyRuleSummary(entry.propertyPolicies[field], propPolicy);
+      }
+    }
+    entry.fields.sort();
   }
   private recordCapturedRead(model: Ontology, type: string, properties: Record<string, unknown>, field?: string): void {
     if (!this.capturedObjectReads) return;
@@ -394,9 +505,9 @@ export class Access {
       entry = this.capturedObjectReads.get(key);
       if (!entry) {
         if (this.capturedObjectReads.size >= MAX_CAPTURED_OBJECT_READS) {
-          throw new LimitExceededError(
+          this.failProvenanceOverflow(
             `Captured object read provenance exceeds limit (${MAX_CAPTURED_OBJECT_READS})`,
-            { details: { limit: MAX_CAPTURED_OBJECT_READS } },
+            MAX_CAPTURED_OBJECT_READS,
           );
         }
         const clsKey = def.classificationProperty;
@@ -869,6 +980,24 @@ export class Access {
     if (!properties || typeof properties !== 'object' || !Object.hasOwn(properties, field)) return undefined;
     return normalizeExpression(properties[field]);
   }
+  rowPolicySummary(model: Ontology, type: string): PolicyRuleSummary {
+    const policy = this.policies.get(model.document.id + '/' + type);
+    const usesMarkings = Boolean(policy?.markingsProperty) || Boolean(model.objects.get(type)?.classificationProperty);
+    let summary = summarizePolicyExpression(policy?.read, usesMarkings);
+    if (type === documentChunkType && model.objects.has(documentType)) {
+      summary = mergePolicyRuleSummary(summary, this.rowPolicySummary(model, documentType));
+      summary = mergePolicyRuleSummary(summary, this.propertyPolicySummary(model, documentType, 'extractedText'));
+    }
+    const log = processLogTarget(model, type);
+    if (log && model.objects.has(log.objectType)) {
+      summary = mergePolicyRuleSummary(summary, this.rowPolicySummary(model, log.objectType));
+      summary = mergePolicyRuleSummary(summary, this.propertyPolicySummary(model, log.objectType, log.property));
+    }
+    return summary;
+  }
+  propertyPolicySummary(model: Ontology, type: string, field: string): PolicyRuleSummary {
+    return summarizePolicyExpression(this.propertyPolicy(model.document.id, type, field), false);
+  }
   /** A cell's visibility as `cellRule` decides it, without recording the check. */
   cellVisibility(model: Ontology, type: string, field: string): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
     const classification = model.object(type).properties[field]?.classification;
@@ -923,14 +1052,17 @@ export class Access {
     for(const [key,value] of other.required)this.required.set(key,structuredClone(value));
     for(const marking of other.readMarkings)this.readMarkings.add(marking);
     this.observeClassification(other.observedClassification);
+    if (other.capturedProvenanceOverflow && !this.capturedProvenanceOverflow) {
+      this.capturedProvenanceOverflow = { ...other.capturedProvenanceOverflow };
+    }
     if (this.capturedObjectReads && other.capturedObjectReads) {
       for (const [key, entry] of other.capturedObjectReads) {
         const existing = this.capturedObjectReads.get(key);
         if (!existing) {
           if (this.capturedObjectReads.size >= MAX_CAPTURED_OBJECT_READS) {
-            throw new LimitExceededError(
+            this.failProvenanceOverflow(
               `Captured object read provenance exceeds limit (${MAX_CAPTURED_OBJECT_READS})`,
-              { details: { limit: MAX_CAPTURED_OBJECT_READS } },
+              MAX_CAPTURED_OBJECT_READS,
             );
           }
           this.capturedObjectReads.set(key, structuredClone(entry));
@@ -945,6 +1077,29 @@ export class Access {
           existing.markings.sort();
           if (entry.classification) {
             existing.classification = combineClassification(existing.classification, entry.classification);
+          }
+        }
+      }
+    }
+    if (this.capturedSetQueries && other.capturedSetQueries) {
+      for (const [key, entry] of other.capturedSetQueries) {
+        const existing = this.capturedSetQueries.get(key);
+        if (!existing) {
+          if (this.capturedSetQueries.size >= MAX_CAPTURED_SET_QUERIES) {
+            this.failProvenanceOverflow(
+              `Captured set query provenance exceeds limit (${MAX_CAPTURED_SET_QUERIES})`,
+              MAX_CAPTURED_SET_QUERIES,
+            );
+          }
+          this.capturedSetQueries.set(key, structuredClone(entry));
+        } else {
+          existing.rowPolicy = mergePolicyRuleSummary(existing.rowPolicy, entry.rowPolicy);
+          for (const field of entry.fields) {
+            if (!existing.fields.includes(field)) existing.fields.push(field);
+          }
+          existing.fields.sort();
+          for (const [field, propPolicy] of Object.entries(entry.propertyPolicies)) {
+            existing.propertyPolicies[field] = mergePolicyRuleSummary(existing.propertyPolicies[field], propPolicy);
           }
         }
       }
