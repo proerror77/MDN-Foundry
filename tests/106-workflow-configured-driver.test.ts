@@ -311,7 +311,7 @@ test('configured Rules pin exact reminders through draft edits, worker deferral,
     const denial = await call('save_workflow', {
       ...validBody, proposal: { ...validBody.proposal, llm: { ...baseline, noToolReminder: invalid } },
     }, 400);
-    assert.deepEqual(denial, { error: 'Invalid request' });
+    assert.deepEqual(denial, { status: 400, error: 'Invalid request', code: 'INVALID_INPUT', retryable: false });
   }
   const original = await call('save_workflow', validBody);
   assert.deepEqual(original.proposal.llm, baseline);

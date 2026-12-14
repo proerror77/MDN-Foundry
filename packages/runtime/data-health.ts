@@ -78,7 +78,7 @@ export const DATA_HEALTH_TABLES = [
  * `delivery_state` unchanged in the sweep queue.
  */
 export class DataHealthDeliveryProofError extends InvalidInput {
-  readonly code = 'INVALID_DELIVERY_PROOF' as const;
+  readonly reason = 'INVALID_DELIVERY_PROOF' as const;
 }
 
 /**

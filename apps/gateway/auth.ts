@@ -1,8 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { z } from 'zod';
-import { digest, type Principal } from '../../packages/core/identity.js';
+import { digest, type McpProfileName, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
+import { parseMcpProfile } from './mcp-profiles.js';
 
 export type VerifyToken = (token: string) => Promise<Principal>;
 export const developmentPrincipal: Principal = { owner: 'local-developer', scopes: ['tasks:read', 'tasks:write', 'ontology:read', 'ontology:write', 'sources:Didi:read'] };
@@ -13,7 +14,20 @@ export function jwtVerifier(issuer: string, audience: string, keys: JWTVerifyGet
     const tenant = z.string().min(1).parse(payload[tenantClaim]);
     const clientId = z.string().min(1).max(200).safeParse(payload.client_id ?? payload.azp);
     const forMember = memberAudience && (typeof payload.aud === 'string' ? payload.aud === memberAudience : payload.aud?.includes(memberAudience));
-    return { owner: digest([issuer, tenant, claims.sub]), issuedAt: claims.iat, ...(forMember ? { memberAudience: true } : {}), scopes: claims.scope.split(/\s+/).filter(Boolean), ...(clientId.success ? { clientId: clientId.data } : {}) };
+    const rawMcpProfile = payload.foundry_mcp_profile ?? payload.mcp_profile;
+    let mcpProfile: McpProfileName | undefined;
+    if (rawMcpProfile !== undefined) {
+      if (typeof rawMcpProfile !== 'string') throw new Error('Invalid MCP profile claim');
+      mcpProfile = parseMcpProfile(rawMcpProfile, 'JWT mcp_profile claim');
+    }
+    return {
+      owner: digest([issuer, tenant, claims.sub]),
+      issuedAt: claims.iat,
+      ...(forMember ? { memberAudience: true } : {}),
+      scopes: claims.scope.split(/\s+/).filter(Boolean),
+      ...(clientId.success ? { clientId: clientId.data } : {}),
+      ...(mcpProfile ? { mcpProfile } : {}),
+    };
   };
 }
 export function verifier(config: Config): VerifyToken {
