@@ -104,6 +104,22 @@ node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install 
 | D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `list_solution_install_jobs`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations`, `align_solution_installation`, `get_solution_installation_alignment`, `prepare_solution_rollback` | `resolveSolutionForCustomer`, `installSolutionPackage`, `listSolutionInstallJobs`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations`, `alignSolutionInstallation`, `getSolutionInstallationAlignment`, `prepareSolutionRollback` |
 | 跨系统追踪 | `record_trace_correlation`, `execution_trace`（支持 `externalRunId` / `pipelineBuildId`） | `recordTraceCorrelation`, `executionTrace` |
 
+### Typed SDK 对象分页
+
+`TypedOntologyClient.objectSet(type)` 提供以下读取方法。查询条件、排序、投影、起始游标和请求选项会用于分页；`.limit(n)` 设置每页大小。
+
+- `fetch(options?)` 只请求一页，返回 `{ items, cursor? }`。
+- `pages(options?)` 按需逐页返回相同结构。短页或空页仍可带有后续游标。SDK 在游标结束时停止，检测到游标停滞或循环时抛出错误。
+- `iterate(options?)` 按页顺序逐个返回对象。对任一异步迭代使用 `break`，SDK 就不会请求下一页。可通过 `options.signal` 取消。
+- `all(options?)` 返回完整数组，默认最多 **1,000 个对象**和 **4 MiB**。调用方可通过 `maxObjects`（非负安全整数）和 `maxBytes`（至少为 2 的安全整数）覆盖相应默认值。任一预算超出时抛出 `TypedObjectSetBudgetError`，包含 `budget`、`limit` 和 `attempted`，且不会返回部分数组。字节预算估算结果数组序列化为 JSON 后的 UTF-8 大小，含括号和逗号。实际堆占用和单页 HTTP 响应大小各自独立。较大的读取可使用 `pages()` 或 `iterate()` 逐步处理。
+
+```ts
+const items = typed.objectSet('Item').select(['name']).limit(50);
+for await (const item of items.iterate({ signal })) {
+  await processItem(item);
+}
+```
+
 ---
 
 ## 6. 维护留存清理（`DeliveryArtifactRetention`）
