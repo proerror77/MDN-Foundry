@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest, requireScope } from '../core/identity.js';
 import type { Access } from './access.js';
+import { tryComputeWorkflowConfigDigest } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
 import { readWorkflowRevision, readWorkflowRevisionWithMeta, type WorkflowRevisionSource } from './workflow-records.js';
@@ -172,7 +173,14 @@ export class WorkflowHistory {
     return this.read(access, input, 'revision', async (client, owner) => {
       const row = await readWorkflowRevision(this.db, { id: input.id, owner, ontology: this.ontology }, input.revision, client);
       if (!row) throw new NotFound('Workflow revision is absent from recorded history');
-      return { revision: row.revision, body: row.body, bodyDigest: row.body_digest, savedBy: row.saved_by };
+      const configDigest = tryComputeWorkflowConfigDigest(row.body);
+      return {
+        revision: row.revision,
+        body: row.body,
+        bodyDigest: row.body_digest,
+        ...(configDigest ? { configDigest } : {}),
+        savedBy: row.saved_by,
+      };
     });
   }
 
@@ -242,24 +250,47 @@ export class WorkflowHistory {
       access.requireWriteScope(owner);
       if (!head) throw new NotFound('Workflow is unavailable');
 
-      const { rows: revisionRows } = await this.db.query<{
+      const { rows: rawRevisionRows } = await this.db.query<{
         revision: number;
+        body: unknown;
         bodyDigest: string;
         savedBy: string | null;
         source: WorkflowRevisionSource;
         sourceRef: string | null;
         baseRevision: number | null;
       }>(`
-        SELECT revision, body_digest AS "bodyDigest", saved_by AS "savedBy",
+        SELECT revision, body, body_digest AS "bodyDigest", saved_by AS "savedBy",
                source, source_ref AS "sourceRef", base_revision AS "baseRevision"
         FROM ${this.db.schema}.workflow_revisions
         WHERE workflow_id=$1 AND owner=$2 AND ontology=$3
         ORDER BY revision DESC LIMIT $4`, [input.workflowId, owner, ontology, input.limit], client);
 
+      const revisionRows = rawRevisionRows.map(({ body, ...meta }) => ({
+        ...meta,
+        configDigest: tryComputeWorkflowConfigDigest(body),
+      }));
+
+      let publishedConfigDigest: string | null = null;
+      if (head.publishedRevision !== null) {
+        const listedPublished = revisionRows.find(row => row.revision === head.publishedRevision);
+        if (listedPublished) {
+          publishedConfigDigest = listedPublished.configDigest;
+        } else {
+          const pubRow = await readWorkflowRevision(
+            this.db,
+            { id: input.workflowId, owner, ontology },
+            head.publishedRevision,
+            client,
+          );
+          publishedConfigDigest = pubRow ? tryComputeWorkflowConfigDigest(pubRow.body) : null;
+        }
+      }
+
       let snapshot: {
         revision: number;
         body: unknown;
         bodyDigest: string;
+        configDigest: string | null;
         savedBy: string | null;
         source: WorkflowRevisionSource;
         sourceRef: string | null;
@@ -277,6 +308,7 @@ export class WorkflowHistory {
           revision: row.revision,
           body: row.body,
           bodyDigest: row.body_digest,
+          configDigest: tryComputeWorkflowConfigDigest(row.body),
           savedBy: row.saved_by,
           source: row.source,
           sourceRef: row.source_ref,
@@ -320,6 +352,7 @@ export class WorkflowHistory {
         name: head.name,
         draftRevision: head.draftRevision,
         publishedRevision: head.publishedRevision,
+        publishedConfigDigest,
         publishedRelease: head.publishedRelease,
         publishedTarget: head.publishedTarget,
         publicationGeneration: head.publicationGeneration,

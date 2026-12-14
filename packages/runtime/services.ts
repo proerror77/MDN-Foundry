@@ -536,7 +536,6 @@ export function ontologyServices(
     return model;
   };
   const evaluations = new ScenarioEvaluations(db, actions, functions);
-  const workflowTrials = new WorkflowTrials(db, metadata, actions, functions, serviceOptions?.workflowLlmDriver);
   const workflowHistory = new WorkflowHistory(db, metadata, ontologyId);
   const applications = new Applications(db),
     automation = new Automation(db, metadata, actions, serviceOptions?.workflowLlmDriver),
@@ -583,6 +582,14 @@ export function ontologyServices(
     modelEgress: activeModelEgress,
     sandbox: db.sandboxEnabled,
   });
+  const workflowTrials = new WorkflowTrials(
+    db,
+    metadata,
+    actions,
+    functions,
+    serviceOptions?.workflowLlmDriver,
+    activeModelEgress,
+  );
   const resourceCatalog = new ResourceCatalog(db);
   const requireSnapshots = () => {
     if (!inputSnapshots) {

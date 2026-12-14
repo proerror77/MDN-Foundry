@@ -3023,6 +3023,9 @@ export function mountWorkbenchAiFdeProxy(
         const expectedBodyDigest = extractOptionalSha256(
           artifact.candidateBodyDigest ?? artifact.candidate_body_digest ?? artifact.bodyDigest ?? artifact.body_digest,
         );
+        const expectedConfigDigest = extractOptionalSha256(
+          artifact.expectedConfigDigest ?? artifact.expected_config_digest ?? artifact.configDigest ?? artifact.config_digest,
+        );
 
         // Fail-closed actor role check: publishing a workflow candidate requires manage_definition.
         if (accessRes.data.canPublishWorkflows !== true) {
@@ -3045,6 +3048,7 @@ export function mountWorkbenchAiFdeProxy(
           ...(candidateStepConfig ? { candidateStepConfig } : {}),
           ...(targetType ? { targetType } : {}),
           ...(expectedBodyDigest ? { expectedBodyDigest } : {}),
+          ...(expectedConfigDigest ? { expectedConfigDigest } : {}),
           sourceRef: id,
         };
         const pubRes = await callFoundryService(req, 'publish_workflow_candidate', publishPayload, config.timeoutMs);
@@ -3101,6 +3105,7 @@ export function mountWorkbenchAiFdeProxy(
           parsePositiveInt(pubRes.data.publishedRevision ?? pubRes.data.candidateRevision) ?? candidateRevision ?? baseRevision;
         const resolvedCandidateRev = parsePositiveInt(pubRes.data.candidateRevision) ?? publishedRev;
         const bodyDigest = typeof pubRes.data.bodyDigest === 'string' ? pubRes.data.bodyDigest : undefined;
+        const configDigest = typeof pubRes.data.configDigest === 'string' ? pubRes.data.configDigest : undefined;
         const configurationDigest =
           typeof pubRes.data.configurationDigest === 'string' ? pubRes.data.configurationDigest : undefined;
         const publishedTarget = typeof pubRes.data.targetType === 'string' ? pubRes.data.targetType : targetType;
@@ -3118,6 +3123,7 @@ export function mountWorkbenchAiFdeProxy(
           published_revision: publishedRev,
           publishedRevision: publishedRev,
           ...(bodyDigest ? { body_digest: bodyDigest, bodyDigest } : {}),
+          ...(configDigest ? { config_digest: configDigest, configDigest } : {}),
           ...(configurationDigest ? { configuration_digest: configurationDigest, configurationDigest } : {}),
           ...(publishedTarget ? { target_type: publishedTarget, targetType: publishedTarget } : {}),
           ...(publicationGeneration

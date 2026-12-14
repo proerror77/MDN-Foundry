@@ -1,5 +1,6 @@
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { randomUUID } from 'node:crypto';
+import { jcsDigest } from '../core/canonical-json.js';
 import { foundryEnv } from '../core/env-compat.js';
 import { withOperationTiming } from '../core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
@@ -216,11 +217,41 @@ export const publishWorkflowCandidateSchema = z.strictObject({
   candidateStepConfig: candidateStepConfigSchema.optional(),
   targetType: ontologyName.optional(),
   expectedBodyDigest: z.string().regex(/^[a-f0-9]{64}$/i).transform(v => v.toLowerCase()).optional(),
+  expectedConfigDigest: z.string().regex(/^[a-f0-9]{64}$/i).transform(v => v.toLowerCase()).optional(),
   sourceRef: z.string().min(1).max(200).optional(),
 }).refine(
   input => input.candidateRevision !== undefined || input.candidateStepConfig !== undefined,
   'Publishing a workflow candidate requires candidateRevision or candidateStepConfig',
 );
+
+/**
+ * Deterministic RFC 8785 JCS (`mdn-jcs-v1`) digest of a workflow cognitive step configuration.
+ * Identical across candidate staging, offline trial receipts, candidate publishing, and revision readback.
+ */
+export function computeWorkflowConfigDigest(
+  proposal: Pick<CognitiveStep, 'name' | 'goal' | 'llm'>,
+): string {
+  return jcsDigest({
+    stepName: proposal.name,
+    goal: proposal.goal,
+    llm: proposal.llm
+      ? {
+          model: { provider: proposal.llm.model.provider, name: proposal.llm.model.name },
+          systemPrompt: proposal.llm.systemPrompt,
+          ...(proposal.llm.noToolReminder !== undefined ? { noToolReminder: proposal.llm.noToolReminder } : {}),
+        }
+      : null,
+  });
+}
+
+/** Safely extracts the canonical JCS `configDigest` from a persisted workflow body if it has a cognitive proposal. */
+export function tryComputeWorkflowConfigDigest(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const rawProposal = (body as { proposal?: unknown }).proposal;
+  if (!rawProposal) return null;
+  const parsed = cognitiveStepSchema.safeParse(rawProposal);
+  return parsed.success ? computeWorkflowConfigDigest(parsed.data) : null;
+}
 
 export function mergeWorkflowLlmOverride(
   baseLlm: WorkflowLlm | undefined,
@@ -242,7 +273,7 @@ export function mergeWorkflowLlmOverride(
   });
 }
 
-function assertOnlyCognitiveConfigChanged(
+export function assertOnlyCognitiveConfigChanged(
   baseDefinition: z.output<typeof configuredWorkflowSchema>,
   candidateDefinition: z.output<typeof configuredWorkflowSchema>,
 ) {
@@ -1158,11 +1189,15 @@ export class Automation {
         sourceRef: input.sourceRef ?? null,
       });
       await access.refresh(client);
+      const configDigest = candidateDefinition.proposal
+        ? computeWorkflowConfigDigest(candidateDefinition.proposal)
+        : null;
       return {
         workflowId: input.workflowId,
         baseRevision: input.baseRevision,
         candidateRevision: created.revision,
         bodyDigest: created.bodyDigest,
+        configDigest,
         configurationDigest: candidateDefinition.proposal?.llm ? digest(candidateDefinition.proposal.llm) : null,
         targetType: head.published_target,
         release: model.release,
@@ -1260,6 +1295,15 @@ export class Automation {
           'Candidate workflow body digest does not match expectedBodyDigest',
         );
       }
+      const candidateConfigDigest = candidateDefinition.proposal
+        ? computeWorkflowConfigDigest(candidateDefinition.proposal)
+        : null;
+      if (input.expectedConfigDigest && candidateConfigDigest !== input.expectedConfigDigest) {
+        throw new WorkflowCandidateConflict(
+          'candidate_mismatch',
+          'Candidate workflow configDigest does not match expectedConfigDigest',
+        );
+      }
 
       await this.admitWorkflowPublication(access, model, client, head.owner, targetType, candidateDefinition);
       await access.refresh(client);
@@ -1298,6 +1342,7 @@ export class Automation {
         candidateRevision,
         publishedRevision: candidateRevision,
         bodyDigest: candidateBodyDigest,
+        configDigest: candidateConfigDigest,
         configurationDigest: candidateDefinition.proposal?.llm ? digest(candidateDefinition.proposal.llm) : null,
         release: model.release,
         targetType,

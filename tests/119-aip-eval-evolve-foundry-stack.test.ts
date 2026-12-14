@@ -16,9 +16,16 @@ import { ontologySchema } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { InMemoryAiFdeApplyOutboxStore } from '../packages/runtime/aifde-apply-outbox.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Database } from '../packages/runtime/database.js';
 import type { FunctionHandler } from '../packages/runtime/functions.js';
-import { setModelClearance } from '../packages/runtime/model-egress.js';
+import {
+  AgentsBudgetLedgerClient,
+  ModelEgressGateway,
+  setModelClearance,
+} from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
+import { ObjectSets } from '../packages/runtime/object-sets.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import type { WorkflowLlm, WorkflowLlmDriver, WorkflowLlmDriverConfiguration } from '../packages/runtime/workflow-llm.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -290,6 +297,7 @@ async function startGateway(
   f: Awaited<ReturnType<typeof setupEvolveInstallation>>,
   options?: {
     driver?: WorkflowLlmDriver;
+    modelEgress?: ModelEgressGateway;
     aiFde?: import('../apps/gateway/workbench-aifde-proxy.js').WorkbenchAiFdeProxyOptions;
   },
 ) {
@@ -318,6 +326,7 @@ async function startGateway(
       licenseGate: false,
       warmKernel: false,
       workflowLlmDriver: options?.driver,
+      modelEgress: options?.modelEgress,
       aiFde: options?.aiFde,
     },
   );
@@ -1110,4 +1119,490 @@ test('Workbench aip-evolve.js module: zero-XSS static check, Palantir goals/spec
   assert.equal(jsRes.status, 200);
   const servedJs = await jsRes.text();
   assert.match(servedJs, /export async function renderAipEvolvePage/);
+});
+
+test('6. Stage-1 closed-loop: MCP profile gating, candidateRevision trial & JCS configDigest binding, FORCE RLS receipt isolation, expectedConfigDigest publish & inspect readback', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await installOwnerIsolation(f.db);
+  await f.grantClearance(baselineModel, true);
+  await f.grantClearance(candidateModel, true);
+  const { driver, calls } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, f, { driver });
+
+  // A03: Full/admin MCP exposes all 6+1 new tools; publish_workflow_candidate remains httpOnly; restricted profiles do not leak them.
+  const adminListed = await gw.callMcp<{ tools: Array<{ name: string }> }>('tools/list', {});
+  const adminToolNames = new Set(adminListed.tools.map(item => item.name));
+  for (const requiredTool of [
+    'ontology_inspect_workflow_revisions',
+    'ontology_check_model_clearance',
+    'ontology_list_cleared_models',
+    'ontology_trial_workflow_step',
+    'ontology_get_trial_workflow_receipt',
+    'ontology_list_trial_workflow_receipts',
+    'ontology_create_workflow_candidate_revision',
+  ]) {
+    assert.ok(adminToolNames.has(requiredTool), `Admin MCP tools/list must expose ${requiredTool}`);
+  }
+  assert.equal(adminToolNames.has('ontology_publish_workflow_candidate'), false, 'publish_workflow_candidate must remain httpOnly');
+
+  for (const profilePath of ['/mcp/agent-core', '/mcp/ingest']) {
+    const res = await fetch(`${gw.origin}${profilePath}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list', params: {} }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { result: { tools: Array<{ name: string }> } };
+    const profileTools = new Set(body.result.tools.map(item => item.name));
+    assert.equal(profileTools.has('ontology_trial_workflow_step'), false, `${profilePath} must not expose ontology_trial_workflow_step`);
+    assert.equal(profileTools.has('ontology_create_workflow_candidate_revision'), false, `${profilePath} must not expose ontology_create_workflow_candidate_revision`);
+  }
+
+  // Save + publish rev 1, then create an unpublished human draft at rev 2 so we verify human draft stays untouched.
+  const wf1 = await gw.callService<{ id: string; revision: number }>('save_workflow', workflowBody(baselineLlm, baseGoal));
+  await gw.callService('publish_workflow', { id: wf1.id, revision: wf1.revision, targetType });
+  const humanDraftGoal = 'Human draft work in progress — must never be overwritten';
+  const wf2Draft = await gw.callService<{ id: string; revision: number }>('save_workflow', {
+    ...workflowBody(baselineLlm, humanDraftGoal),
+    id: wf1.id,
+    revision: wf1.revision,
+  });
+  assert.equal(wf2Draft.revision, 2);
+
+  // A10: Create immutable evolve_candidate revision against published baseRevision=1.
+  const staged = await gw.callMcpTool<{
+    workflowId: string;
+    baseRevision: number;
+    candidateRevision: number;
+    bodyDigest: string;
+    configDigest: string;
+    source: string;
+  }>('ontology_create_workflow_candidate_revision', {
+    workflowId: wf1.id,
+    baseRevision: 1,
+    candidateStepConfig: {
+      llm: candidateLlm,
+      goal: 'Candidate goal evaluated via exact candidateRevision.',
+    },
+    sourceRef: 'stage1-closed-loop-e2e',
+  });
+  assert.equal(staged.isError, undefined);
+  assert.equal(staged.data.baseRevision, 1);
+  assert.equal(staged.data.candidateRevision, 3);
+  assert.match(staged.data.configDigest, /^[a-f0-9]{64}$/);
+  assert.equal(staged.data.source, 'evolve_candidate');
+
+  // Verify conflicting inline override alongside candidateRevision fails closed with candidate_mismatch!
+  const mismatchCall = await gw.callMcpTool('ontology_trial_workflow_step', {
+    workflowId: wf1.id,
+    baseRevision: 1,
+    candidateRevision: staged.data.candidateRevision,
+    variants: [{ name: 'wrong_inline', llm: { systemPrompt: 'Contradicts immutable candidate revision' } }],
+    cases: [{ name: 'case-mismatch', fixtureActions: [{ action: 'SeedRecord', input: { id: 'm-1', name: 'seed' } }] }],
+  });
+  assert.equal(mismatchCall.isError, true, 'Contradictory inline overrides alongside candidateRevision must fail closed');
+
+  // A06 / A11: Trial exact persisted candidateRevision via MCP and read back JCS-bound receipt!
+  const trialCall = await gw.callMcpTool<any>('ontology_trial_workflow_step', {
+    workflowId: wf1.id,
+    baseRevision: 1,
+    candidateRevision: staged.data.candidateRevision,
+    cases: [
+      {
+        name: 'case-cand-1',
+        fixtureActions: [{ action: 'SeedRecord', input: { id: 'cand-rec-1', name: 'before' }, as: 'rec' }],
+        inputs: { object: { $ref: 'rec' } },
+        assertions: [{ kind: 'validation_passed', expected: true }],
+      },
+    ],
+  });
+  assert.equal(trialCall.isError, undefined, JSON.stringify(trialCall.data));
+  const receipt = trialCall.data;
+  assert.equal(receipt.digestAlgorithm, 'mdn-jcs-v1');
+  assert.equal(receipt.workflowId, wf1.id);
+  assert.equal(receipt.baseRevision, 1);
+  assert.equal(receipt.candidateRevision, staged.data.candidateRevision);
+  assert.equal(receipt.candidateConfigDigest, staged.data.configDigest);
+  assert.equal(receipt.configDigest, staged.data.configDigest);
+  assert.equal(receipt.variants.length, 2);
+  assert.equal(receipt.variants[0].isBaseline, true);
+  assert.equal(receipt.variants[0].configDigest, receipt.baseConfigDigest);
+  assert.equal(receipt.variants[1].candidateRevision, staged.data.candidateRevision);
+  assert.equal(receipt.variants[1].configDigest, staged.data.configDigest);
+  assert.ok(Array.isArray(receipt.caseObjectVersions) && receipt.caseObjectVersions.length >= 1);
+  assert.equal(receipt.datasetSnapshot.caseCount, 1);
+  assert.match(receipt.datasetSnapshot.digest, /^[a-f0-9]{64}$/);
+  assert.equal(calls.length, 2, 'Baseline + persisted candidateRevision must each execute once');
+  assert.deepEqual(
+    calls.map(c => c.configuration.workflow.revision).sort((a, b) => a - b),
+    [1, staged.data.candidateRevision],
+    'Driver must receive exact baseRevision and candidateRevision workflow revisions',
+  );
+
+  // Read back receipt via MCP and verify FORCE RLS tenant/owner isolation!
+  const fetched = await gw.callMcpTool<any>('ontology_get_trial_workflow_receipt', { receiptId: receipt.receiptId });
+  assert.equal(fetched.isError, undefined);
+  assert.deepEqual(fetched.data, receipt);
+
+  const foreignFetch = await gw.callMcpTool<any>(
+    'ontology_get_trial_workflow_receipt',
+    { receiptId: receipt.receiptId },
+    'other-owner-token',
+  );
+  assert.equal(foreignFetch.isError, true, 'Cross-owner get_trial_workflow_receipt must fail closed');
+
+  // Verify real PostgreSQL FORCE ROW LEVEL SECURITY + ownerIsolation=true on workflow_trial_receipts!
+  await f.db.query(`ALTER TABLE ${f.db.schema}.workflow_trial_receipts FORCE ROW LEVEL SECURITY`);
+  const roleInfo = (await f.db.query<{ rolsuper: boolean; rolcreaterole: boolean }>(
+    `SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = current_user`,
+  )).rows[0]!;
+  let rlsDb: Database;
+  if (roleInfo.rolsuper || roleInfo.rolcreaterole) {
+    const rlsRole = `stage1_rls_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    await f.db.query(`
+      CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${rlsRole}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+    `);
+    const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    rlsUrl.username = rlsRole;
+    rlsUrl.password = 'synthetic-only';
+    rlsDb = new Database(rlsUrl.href, f.schema, f.db.runtimeId, undefined, true);
+    t.after(async () => {
+      await rlsDb.close();
+      await f.db.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ${f.db.schema} FROM "${rlsRole}"; REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${f.db.schema} FROM "${rlsRole}"; REVOKE USAGE ON SCHEMA ${f.db.schema} FROM "${rlsRole}"; DROP ROLE IF EXISTS "${rlsRole}";`).catch(() => {});
+    });
+    await assertOwnerIsolation(rlsDb);
+  } else {
+    rlsDb = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema, f.db.runtimeId, undefined, true);
+    t.after(() => rlsDb.close());
+  }
+  const ownerVisibleRows = await rlsDb.withOwner(principal.owner, async () =>
+    (await rlsDb.query(`SELECT id FROM ${f.db.schema}.workflow_trial_receipts WHERE id=$1`, [receipt.receiptId])).rows,
+  );
+  assert.equal(ownerVisibleRows.length, 1, 'Owner must see own workflow_trial_receipt under FORCE RLS');
+  const rlsLeakRows = await rlsDb.withOwner('other-owner', async () =>
+    (await rlsDb.query(`SELECT id FROM ${f.db.schema}.workflow_trial_receipts WHERE id=$1`, [receipt.receiptId])).rows,
+  );
+  assert.equal(rlsLeakRows.length, 0, 'FORCE RLS must prevent cross-owner reads of workflow_trial_receipts');
+
+  // A15: publish_workflow_candidate rejects mismatched expectedConfigDigest with 409 candidate_mismatch!
+  const wrongDigestRes = await gw.callService<{ reason: string; code: string }>(
+    'publish_workflow_candidate',
+    {
+      workflowId: wf1.id,
+      baseRevision: 1,
+      candidateRevision: staged.data.candidateRevision,
+      expectedConfigDigest: '0'.repeat(64),
+    },
+    409,
+  );
+  assert.equal(wrongDigestRes.reason, 'candidate_mismatch');
+
+  // Succeed with exact baseRevision + candidateRevision + expectedConfigDigest!
+  const published = await gw.callService<{
+    publishedRevision: number;
+    candidateRevision: number;
+    baseRevision: number;
+    configDigest: string;
+  }>('publish_workflow_candidate', {
+    workflowId: wf1.id,
+    baseRevision: 1,
+    candidateRevision: staged.data.candidateRevision,
+    expectedConfigDigest: staged.data.configDigest,
+  });
+  assert.equal(published.publishedRevision, staged.data.candidateRevision);
+  assert.equal(published.candidateRevision, staged.data.candidateRevision);
+  assert.equal(published.baseRevision, 1);
+  assert.equal(published.configDigest, staged.data.configDigest);
+
+  // Stale baseRevision (still 1 after publishing 3) fails closed with 409 stale_base!
+  const staleRes = await gw.callService<{ reason: string }>(
+    'publish_workflow_candidate',
+    {
+      workflowId: wf1.id,
+      baseRevision: 1,
+      candidateRevision: staged.data.candidateRevision,
+      expectedConfigDigest: staged.data.configDigest,
+    },
+    409,
+  );
+  assert.equal(staleRes.reason, 'stale_base');
+
+  // A17: Independent ontology_inspect_workflow_revisions readback confirms publishedRevision, matching configDigest, and untouched human draft!
+  const inspected = await gw.callMcpTool<{
+    draftRevision: number;
+    publishedRevision: number;
+    publishedConfigDigest: string;
+    revisions: Array<{ revision: number; configDigest: string | null }>;
+    snapshot: { revision: number; configDigest: string; body: { proposal: { goal: string } } };
+  }>('ontology_inspect_workflow_revisions', {
+    workflowId: wf1.id,
+    revision: published.publishedRevision,
+  });
+  assert.equal(inspected.isError, undefined);
+  assert.equal(inspected.data.draftRevision, 2, 'Human draft revision must remain untouched after candidate publish');
+  assert.equal(inspected.data.publishedRevision, published.publishedRevision);
+  assert.equal(inspected.data.publishedConfigDigest, staged.data.configDigest);
+  assert.equal(inspected.data.snapshot.configDigest, staged.data.configDigest);
+  const revRow = inspected.data.revisions.find(r => r.revision === published.publishedRevision);
+  assert.equal(revRow?.configDigest, staged.data.configDigest);
+
+  const draftSnapshot = await gw.callMcpTool<{ snapshot: { body: { proposal: { goal: string } } } }>(
+    'ontology_inspect_workflow_revisions',
+    { workflowId: wf1.id, revision: 2 },
+  );
+  assert.equal(draftSnapshot.data.snapshot.body.proposal.goal, humanDraftGoal);
+});
+
+test('7. A07: evaluation_cases_from_set enforces FORCE RLS, emits object ID/version provenance + snapshotDigest, and binds directly into trial_workflow_step', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await installOwnerIsolation(f.db);
+  await f.grantClearance(baselineModel, true);
+  const { driver } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, f, { driver });
+
+  const ownerAccess = await Access.load(f.db, principal);
+  const objects = new Objects(f.db, f.model, ownerAccess);
+  await objects.create(ref('os-rec-1'), { id: 'os-rec-1', name: 'alpha' });
+  await objects.create(ref('os-rec-2'), { id: 'os-rec-2', name: 'beta' });
+  const sets = new ObjectSets(f.db);
+  const savedSet = await sets.save(ownerAccess, f.model, {
+    requestId: randomUUID(),
+    name: 'EvalCasesSet',
+    mode: 'static',
+    set: { op: 'refs', objects: [ref('os-rec-1'), ref('os-rec-2')] },
+    readers: [principal.owner],
+  });
+
+  // Foreign owner cannot extract cases from owner's saved Object Set under FORCE RLS!
+  const foreignCases = await gw.callMcpTool(
+    'ontology_evaluation_cases_from_set',
+    { set: savedSet.id, parameter: 'object', limit: 4 },
+    'other-owner-token',
+  );
+  assert.equal(foreignCases.isError, true, 'Foreign owner must not read cases from another owner saved Object Set');
+
+  // Authorized owner extracts cases with full provenance!
+  const extracted = await gw.callMcpTool<{
+    cases: Array<{ name: string; inputs: Record<string, unknown>; evidence: Array<{ object: { type: string; id: string }; revision: number }> }>;
+    total: number;
+    objectSetId: string;
+    ontology: string;
+    release: string;
+    caseObjectVersions: Array<{ caseName: string; object: { type: string; id: string }; revision: number }>;
+    snapshotDigest: string;
+  }>('ontology_evaluation_cases_from_set', { set: savedSet.id, parameter: 'object', limit: 4 });
+  assert.equal(extracted.isError, undefined, JSON.stringify(extracted.data));
+  assert.equal(extracted.data.total, 2);
+  assert.equal(extracted.data.objectSetId, savedSet.id);
+  assert.equal(extracted.data.ontology, f.model.document.id);
+  assert.equal(extracted.data.release, f.model.release);
+  assert.equal(extracted.data.caseObjectVersions.length, 2);
+  assert.deepEqual(extracted.data.caseObjectVersions.map(v => v.object.id), ['os-rec-1', 'os-rec-2']);
+  assert.deepEqual(extracted.data.caseObjectVersions.map(v => v.revision), [1, 1]);
+  assert.match(extracted.data.snapshotDigest, /^[a-f0-9]{64}$/);
+
+  const wf = await gw.callService<{ id: string; revision: number }>('save_workflow', workflowBody(baselineLlm, baseGoal));
+  await gw.callService('publish_workflow', { id: wf.id, revision: wf.revision, targetType });
+
+  // Pipe extracted cases + datasetSnapshot directly into ontology_trial_workflow_step!
+  const trialRes = await gw.callMcpTool<any>('ontology_trial_workflow_step', {
+    workflowId: wf.id,
+    baseRevision: wf.revision,
+    cases: extracted.data.cases,
+    datasetSnapshot: {
+      objectSetId: extracted.data.objectSetId,
+      snapshotDigest: extracted.data.snapshotDigest,
+    },
+  });
+  assert.equal(trialRes.isError, undefined, JSON.stringify(trialRes.data));
+  assert.equal(trialRes.data.status, 'completed');
+  assert.equal(trialRes.data.datasetSnapshot.objectSetId, savedSet.id);
+  assert.equal(trialRes.data.datasetSnapshot.digest, extracted.data.snapshotDigest);
+  assert.deepEqual(trialRes.data.caseObjectVersions, extracted.data.caseObjectVersions);
+
+  // Tampered snapshotDigest fails closed!
+  const tamperedRes = await gw.callMcpTool<any>('ontology_trial_workflow_step', {
+    workflowId: wf.id,
+    baseRevision: wf.revision,
+    cases: extracted.data.cases,
+    datasetSnapshot: {
+      objectSetId: extracted.data.objectSetId,
+      snapshotDigest: 'f'.repeat(64),
+    },
+  });
+  assert.equal(tamperedRes.isError, true, 'Mismatched dataset snapshotDigest must fail closed');
+});
+
+test('8. Wave 1 F2 (#117) zero-bypass: multi-case trial_workflow_step enforces fail-closed Agents budget ledger reserve/dispatch/reconcile & kill-switch with 0 provider calls', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(baselineModel, true);
+  await f.grantClearance(candidateModel, true);
+
+  let killSwitchActive = false;
+  const reservations: Array<{ reservationId: string; reservedTokens: number; reservedCost: number; body: any }> = [];
+  const dispatches: Array<{ reservationId: string }> = [];
+  const reconciles: Array<{ reservationId: string; ledgerEntryId: string; body: any }> = [];
+  const ledgerServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && url.pathname === '/v1/budgets/reservations') {
+        if (killSwitchActive) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({
+            error: {
+              code: 'KILL_SWITCH_ACTIVE',
+              reason: 'kill_switch_active',
+              scope_level: 'global',
+              retryable: false,
+              message: 'Global AI kill switch active',
+            },
+          }));
+          return;
+        }
+        const reservationId = `res_${randomUUID()}`;
+        const reservedTokens = body.estimate.input_tokens + body.estimate.max_output_tokens;
+        const reservedCost = Math.max(1, body.estimate.estimated_cost_microusd || 1);
+        reservations.push({ reservationId, reservedTokens, reservedCost, body });
+        res.statusCode = 201;
+        res.end(JSON.stringify({
+          reservation_id: reservationId,
+          status: 'reserved',
+          replayed: false,
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+          reserved: {
+            tokens: reservedTokens,
+            cost_microusd: reservedCost,
+          },
+        }));
+        return;
+      }
+      const dispatchMatch = url.pathname.match(/^\/v1\/budgets\/reservations\/([^/]+)\/dispatch$/);
+      if (req.method === 'POST' && dispatchMatch) {
+        dispatches.push({ reservationId: decodeURIComponent(dispatchMatch[1]!) });
+        res.statusCode = 200;
+        res.end(JSON.stringify({
+          reservation_id: decodeURIComponent(dispatchMatch[1]!),
+          status: 'dispatched',
+          replayed: false,
+          dispatched_at: new Date().toISOString(),
+        }));
+        return;
+      }
+      const reconcileMatch = url.pathname.match(/^\/v1\/budgets\/reservations\/([^/]+)\/reconcile$/);
+      if (req.method === 'POST' && reconcileMatch) {
+        const reservationId = decodeURIComponent(reconcileMatch[1]!);
+        const ledgerEntryId = `le_${randomUUID()}`;
+        reconciles.push({ reservationId, ledgerEntryId, body });
+        const reserved = reservations.find(r => r.reservationId === reservationId);
+        const actualIn = body.actual?.input_tokens ?? 100;
+        const actualOut = body.actual?.output_tokens ?? 40;
+        const settledTokens = actualIn + actualOut;
+        const actualCost = body.actual?.actual_cost_microusd ?? 100;
+        res.statusCode = 200;
+        res.end(JSON.stringify({
+          reservation_id: reservationId,
+          status: 'settled',
+          outcome: body.outcome ?? 'succeeded',
+          ledger_entry_id: ledgerEntryId,
+          replayed: false,
+          settled: {
+            tokens: settledTokens,
+            input_tokens: actualIn,
+            output_tokens: actualOut,
+            total_tokens: settledTokens,
+            cost_microusd: actualCost,
+            actual_cost_microusd: actualCost,
+          },
+          released: {
+            tokens: Math.max(0, (reserved?.reservedTokens ?? settledTokens) - settledTokens),
+            cost_microusd: Math.max(0, (reserved?.reservedCost ?? actualCost) - actualCost),
+          },
+          reserved_held: 0,
+          actual_settled: actualCost,
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  ledgerServer.listen(0, '127.0.0.1');
+  await once(ledgerServer, 'listening');
+  t.after(() => new Promise<void>(resolve => ledgerServer.close(() => resolve())));
+  const ledgerUrl = `http://127.0.0.1:${(ledgerServer.address() as AddressInfo).port}`;
+
+  const ledgerClient = new AgentsBudgetLedgerClient({
+    baseUrl: ledgerUrl,
+    tenantId: randomUUID(),
+    timeoutMs: 3000,
+    reconcileMaxRetries: 0,
+  });
+  const modelEgress = new ModelEgressGateway({ db: f.db, ledger: ledgerClient, defaultLeaseTtlSeconds: 60 });
+  const { driver, calls } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, f, { driver, modelEgress });
+
+  const wf = await gw.callService<{ id: string; revision: number }>('save_workflow', workflowBody(baselineLlm, baseGoal));
+  await gw.callService('publish_workflow', { id: wf.id, revision: wf.revision, targetType });
+
+  // Happy path: multi-case trial traverses reserve -> dispatch -> driver -> reconcile with route='trial_workflow_step'!
+  const okTrial = await gw.callService<any>('trial_workflow_step', {
+    workflowId: wf.id,
+    baseRevision: wf.revision,
+    variants: [{ name: 'fast', llm: candidateLlm }],
+    cases: [{ name: 'budget-c1', fixtureActions: [{ action: 'SeedRecord', input: { id: 'b-1', name: 'before' } }] }],
+  });
+  assert.equal(okTrial.status, 'completed');
+  assert.equal(calls.length, 2);
+  assert.equal(reservations.length, 2);
+  assert.equal(dispatches.length, 2);
+  assert.equal(reconciles.length, 2);
+  for (const r of reservations) {
+    assert.equal(r.body.context.route, 'trial_workflow_step');
+  }
+  const reservationIds = new Set(reservations.map(r => r.reservationId));
+  const reconcileByRes = new Map(reconciles.map(r => [r.reservationId, r.ledgerEntryId]));
+  for (const cell of okTrial.results) {
+    assert.ok(reservationIds.has(cell.budgetReservationId), 'Cell budgetReservationId must come from ledger reservation');
+    assert.equal(cell.ledgerEntryId, reconcileByRes.get(cell.budgetReservationId));
+  }
+  assert.notEqual(okTrial.results[0].budgetReservationId, okTrial.results[1].budgetReservationId);
+
+  const trace = await gw.callService<{ events: Array<Record<string, unknown>> }>('execution_trace', {
+    externalRunId: okTrial.receiptId,
+  });
+  assert.ok(
+    trace.events.some(ev => ev.kind === 'model-egress' && ev.route === 'trial_workflow_step' && ev.ledgerEntryId === reconciles[0]!.ledgerEntryId),
+    'execution_trace must record model-egress ledgerEntryId for multi-case trial_workflow_step',
+  );
+
+  // Kill-switch active: fails closed with HTTP 429 BUDGET_EXCEEDED (kill_switch_active) and 0 additional driver invocations!
+  killSwitchActive = true;
+  const callsBeforeKillSwitch = calls.length;
+  const blocked = await gw.callService<{ code: string; reason: string; retryable: boolean }>(
+    'trial_workflow_step',
+    {
+      workflowId: wf.id,
+      baseRevision: wf.revision,
+      cases: [{ name: 'budget-c2', fixtureActions: [{ action: 'SeedRecord', input: { id: 'b-2', name: 'before' } }] }],
+    },
+    429,
+  );
+  assert.equal(blocked.code, 'BUDGET_EXCEEDED');
+  assert.equal(blocked.reason, 'kill_switch_active');
+  assert.equal(blocked.retryable, false);
+  assert.equal(calls.length, callsBeforeKillSwitch, 'Kill-switch must block before invoking WorkflowLlmDriver (0 provider calls)');
 });

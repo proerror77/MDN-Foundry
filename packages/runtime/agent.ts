@@ -178,6 +178,8 @@ export interface CognitiveTrialExecutionResult {
   error: string | null;
   effectiveModel: { provider: string; name: string };
   configurationDigest: string | null;
+  budgetReservationId?: string | null;
+  ledgerEntryId?: string | null;
   submittedProposal: boolean;
   finalOutput: unknown;
   toolTrace: CognitiveTrialToolTraceEntry[];
@@ -190,8 +192,9 @@ export interface CognitiveTrialExecutionResult {
 /**
  * Execute a cognitive workflow step inside an isolated trial Scenario using the exact same prompt
  * assembly, cognitive tool allowlist, installed driver (`runConfigured` / `run`), `ModelEgress`
- * enforcement, and published validation function as production — while NEVER enqueuing production
- * tasks, NEVER routing to reviewers, and NEVER executing the merge action.
+ * enforcement (including Wave 1 F2 fail-closed AiBudgetGate + AgentsBudgetLedger), and published
+ * validation function as production — while NEVER enqueuing production tasks, NEVER routing to
+ * reviewers, and NEVER executing the merge action.
  */
 export async function runCognitiveStepTrial(params: {
   db: Database;
@@ -200,6 +203,9 @@ export async function runCognitiveStepTrial(params: {
   access: Access;
   capabilities: Pick<Capabilities, 'actions' | 'functions'>;
   driver: WorkflowLlmDriver;
+  modelEgress?: ModelEgressGateway;
+  receiptId?: string;
+  budgetIdempotencyKey?: string;
   trialId: string;
   workflowId: string;
   revision: number;
@@ -257,7 +263,14 @@ export async function runCognitiveStepTrial(params: {
   if (params.signal) signals.push(params.signal);
   const signal = AbortSignal.any(signals);
   const scenarios = new Scenarios(db);
-  const egress = new ModelEgress(db, access.principal.owner, effectiveModel.name, configuration ? configuration.model.provider : driver.provider);
+  const egressGateway = params.modelEgress ?? configuredModelEgress(db, { resilience: capabilities.functions.providerResilience });
+  const egress = new ModelEgress(
+    db,
+    access.principal.owner,
+    effectiveModel.name,
+    configuration ? configuration.model.provider : driver.provider,
+    egressGateway,
+  );
   const assertActive = async () => {
     if ((await metadata.active(model.document.id)).release !== model.release) {
       throw new Conflict('Trial requires its original active Ontology release');
@@ -542,17 +555,64 @@ export async function runCognitiveStepTrial(params: {
     turns += 1;
   };
 
+  const anchor = {
+    owner: access.principal.owner,
+    release: model.release,
+    projection: model.projection,
+    scenarioId,
+    requestId: `trial-workflow-step:${params.receiptId ?? trialId}`,
+    externalRunId: params.receiptId ?? trialId,
+  };
+  const attempt = randomUUID();
+  const estInputTokens = Math.max(
+    1,
+    Math.ceil(
+      (Buffer.byteLength(prompt, 'utf8') + (configuration?.systemPrompt ? Buffer.byteLength(configuration.systemPrompt, 'utf8') : 0)) / 4,
+    ),
+  );
+  const estimatedMaxOutputTokens = 4096;
+  const budgetIdempotencyKey = params.budgetIdempotencyKey
+    ?? `foundry:trial_workflow_step:${digest([access.principal.owner, params.workflowId, params.revision, trialId]).slice(0, 48)}`;
+
+  let egressSession: ModelEgressSession | undefined;
   let driverUsage: WorkflowLlmDriverUsage | undefined;
+  let driverModelUsage: ModelUsageReport | undefined;
   let executionError: unknown = null;
-  const execution = Promise.resolve().then(async () => {
-    await authorizeSend();
-    const res = configuration
-      ? await configuredDriver(driver)!.runConfigured(prompt, tools, signal, configuration, authorizeSend)
-      : await driver.run(prompt, tools, signal);
-    driverUsage = toWorkflowLlmDriverUsage(res);
-  });
+  let execution: Promise<void> = Promise.resolve();
 
   try {
+    await authorizeSend();
+    // Step 1 & 2: Local AiBudgetGate + synchronous fail-closed MDN-Agents budget ledger reservation BEFORE driver invocation.
+    egressSession = await egress.begin({
+      route: 'trial_workflow_step',
+      provider: effectiveModel.provider,
+      ontologyId: model.document.id,
+      workflowId: params.workflowId,
+      stepId: step.name,
+      actorId: access.principal.owner,
+      agentId: 'eigos-evolve-trial:' + effectiveModel.name,
+      sessionId: null,
+      runId: params.receiptId ?? trialId,
+      idempotencyKey: budgetIdempotencyKey,
+      estimate: {
+        input_tokens: estInputTokens,
+        max_output_tokens: estimatedMaxOutputTokens,
+        estimated_cost_microusd: estimateCostMicrousd(estInputTokens, estimatedMaxOutputTokens),
+      },
+      operation: step.name,
+      signal,
+    });
+    // Step 2b: Durable PG pre-send dispatch fence (fail-closed BEFORE driver invocation -> releases as unsent on error).
+    await egressSession.markDispatching(signal);
+
+    execution = Promise.resolve().then(async () => {
+      const res = configuration
+        ? await configuredDriver(driver)!.runConfigured(prompt, tools, signal, configuration, authorizeSend)
+        : await driver.run(prompt, tools, signal);
+      driverUsage = toWorkflowLlmDriverUsage(res);
+      driverModelUsage = toModelUsageReport(res);
+    });
+
     await Promise.race([
       completedPromise.then(async () => {
         // Give the driver a brief window to return optional usage metadata cleanly after submit.
@@ -577,7 +637,6 @@ export async function runCognitiveStepTrial(params: {
   const hasDriverUsage = Boolean(
     usage && (usage.inputTokens !== undefined || usage.outputTokens !== undefined || usage.totalTokens !== undefined),
   );
-  const estInputTokens = Math.max(1, Math.ceil((Buffer.byteLength(prompt, 'utf8') + (configuration?.systemPrompt ? Buffer.byteLength(configuration.systemPrompt, 'utf8') : 0)) / 4));
   const estOutputTokens = Math.max(0, Math.ceil(Buffer.byteLength(JSON.stringify(toolTrace), 'utf8') / 4));
   const inputTokens = hasDriverUsage ? Math.max(0, Math.trunc(usage!.inputTokens ?? 0)) : estInputTokens;
   const outputTokens = hasDriverUsage ? Math.max(0, Math.trunc(usage!.outputTokens ?? 0)) : estOutputTokens;
@@ -591,33 +650,172 @@ export async function runCognitiveStepTrial(params: {
     ? usage.turns
     : turns;
 
-  if (submittedProposal) {
+  const isFailClosedBudgetError = (err: unknown): boolean =>
+    err instanceof BudgetExceededError
+    || err instanceof RateLimitedError
+    || err instanceof OutcomeUnknownError
+    || (err instanceof ServiceUnavailable && err.details?.failClosed === true);
+
+  try {
+    if (submittedProposal) {
+      const actualCostMicrousd = driverModelUsage?.actualCostMicrousd
+        ?? (costUsd > 0 ? Math.round(costUsd * 1_000_000) : estimateCostMicrousd(inputTokens, outputTokens));
+      const settlement = egressSession
+        ? await egressSession.succeed({
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            actual_cost_microusd: actualCostMicrousd,
+            providerRequestId: driverModelUsage?.providerRequestId ?? null,
+          })
+        : undefined;
+      if (settlement?.ledgerEntryId || settlement?.reservationId) {
+        await appendTrace(db, anchor, {
+          kind: 'model',
+          state: 'completed',
+          model: effectiveModel.name,
+          attempt,
+          durationMs: latencyMs,
+          ...(settlement.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+          ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+        }).catch(() => {});
+        if (settlement.ledgerEntryId) {
+          await appendTrace(db, anchor, {
+            kind: 'model-egress',
+            route: 'trial_workflow_step',
+            provider: effectiveModel.provider,
+            model: effectiveModel.name,
+            outcome: 'succeeded',
+            ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+            ...(egressSession?.idempotencyKey ? { idempotencyKey: egressSession.idempotencyKey } : {}),
+            ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
+            ledgerEntryId: settlement.ledgerEntryId,
+            inputTokens,
+            outputTokens,
+            actualCostMicrousd,
+          }).catch(() => {});
+        }
+      }
+      return {
+        status: 'completed',
+        blockedReason: null,
+        blockedMessage: null,
+        error: null,
+        effectiveModel,
+        configurationDigest,
+        ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+        ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+        submittedProposal: true,
+        finalOutput: completedValue,
+        toolTrace,
+        tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+        latencyMs,
+        costUsd,
+        turns: finalTurns,
+      };
+    }
+
+    let err: unknown = terminalError ?? executionError;
+    let settlement: Awaited<ReturnType<ModelEgressSession['fail']>> | undefined;
+    if (err instanceof OutcomeUnknownError) {
+      if (egressSession?.ledgerActive || err.reservationId) {
+        await appendTrace(db, anchor, {
+          kind: 'model-egress',
+          route: 'trial_workflow_step',
+          provider: effectiveModel.provider,
+          model: effectiveModel.name,
+          outcome: 'outcome_unknown',
+          budgetReservationId: err.reservationId,
+          idempotencyKey: err.idempotencyKey,
+          ledgerStatus: (err.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+          reconcilePending: err.code === 'BUDGET_RECONCILE_PENDING',
+        }).catch(() => {});
+      }
+      throw err;
+    }
+    if (egressSession) {
+      const failErr = err ?? new Error('Agent ended without calling submit_workflow_proposal');
+      settlement = await egressSession.fail(failErr, {
+        canceled: Boolean(params.signal?.aborted),
+        callerSignal: params.signal,
+        httpStatus: extractErrorHttpStatus(failErr),
+        recordProviderError: !(
+          failErr instanceof ModelEgressDenied
+          || failErr instanceof ProviderBudgetExceeded
+          || failErr instanceof BudgetExceededError
+          || failErr instanceof RateLimitedError
+        ),
+      }).catch(() => undefined);
+      if (egressSession.ledgerActive && settlement) {
+        await appendTrace(db, anchor, {
+          kind: 'model-egress',
+          route: 'trial_workflow_step',
+          provider: effectiveModel.provider,
+          model: effectiveModel.name,
+          outcome: settlement.outcome,
+          ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+          idempotencyKey: egressSession.idempotencyKey,
+          ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
+          ...(settlement.reconcilePending ? { reconcilePending: true } : {}),
+          ...(settlement.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+        }).catch(() => {});
+        if (settlement.unknownError) {
+          err = settlement.unknownError;
+        }
+      }
+    }
+
+    if (isFailClosedBudgetError(err)) {
+      throw err;
+    }
+
+    if (err instanceof ModelEgressDenied) {
+      return {
+        status: 'blocked',
+        blockedReason: 'egress_policy_denied',
+        blockedMessage: err.message,
+        error: null,
+        effectiveModel,
+        configurationDigest,
+        ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+        ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+        submittedProposal: false,
+        finalOutput: { submitted: false },
+        toolTrace,
+        tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+        latencyMs,
+        costUsd,
+        turns: finalTurns,
+      };
+    }
+    if (err instanceof ProviderBudgetExceeded) {
+      return {
+        status: 'blocked',
+        blockedReason: 'provider_budget_exceeded',
+        blockedMessage: err.message,
+        error: null,
+        effectiveModel,
+        configurationDigest,
+        ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+        ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+        submittedProposal: false,
+        finalOutput: { submitted: false },
+        toolTrace,
+        tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
+        latencyMs,
+        costUsd,
+        turns: finalTurns,
+      };
+    }
+
     return {
-      status: 'completed',
+      status: 'failed',
       blockedReason: null,
       blockedMessage: null,
-      error: null,
+      error: err instanceof Error ? err.message : (err ? String(err) : 'Agent ended without calling submit_workflow_proposal'),
       effectiveModel,
       configurationDigest,
-      submittedProposal: true,
-      finalOutput: completedValue,
-      toolTrace,
-      tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
-      latencyMs,
-      costUsd,
-      turns: finalTurns,
-    };
-  }
-
-  const err = terminalError ?? executionError;
-  if (err instanceof ModelEgressDenied) {
-    return {
-      status: 'blocked',
-      blockedReason: 'egress_policy_denied',
-      blockedMessage: err.message,
-      error: null,
-      effectiveModel,
-      configurationDigest,
+      ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+      ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
       submittedProposal: false,
       finalOutput: { submitted: false },
       toolTrace,
@@ -626,40 +824,9 @@ export async function runCognitiveStepTrial(params: {
       costUsd,
       turns: finalTurns,
     };
+  } finally {
+    await egressSession?.release();
   }
-  if (err instanceof ProviderBudgetExceeded) {
-    return {
-      status: 'blocked',
-      blockedReason: 'provider_budget_exceeded',
-      blockedMessage: err.message,
-      error: null,
-      effectiveModel,
-      configurationDigest,
-      submittedProposal: false,
-      finalOutput: { submitted: false },
-      toolTrace,
-      tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
-      latencyMs,
-      costUsd,
-      turns: finalTurns,
-    };
-  }
-
-  return {
-    status: 'failed',
-    blockedReason: null,
-    blockedMessage: null,
-    error: err instanceof Error ? err.message : (err ? String(err) : 'Agent ended without calling submit_workflow_proposal'),
-    effectiveModel,
-    configurationDigest,
-    submittedProposal: false,
-    finalOutput: { submitted: false },
-    toolTrace,
-    tokens: { input: inputTokens, output: outputTokens, total: totalTokens, source: hasDriverUsage ? 'driver' : 'estimated' },
-    latencyMs,
-    costUsd,
-    turns: finalTurns,
-  };
 }
 
 export class OntologyAgent {

@@ -2,13 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { jcsDigest } from '../core/canonical-json.js';
 import { foundryEnv } from '../core/env-compat.js';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
+import {
+  BudgetExceededError,
+  Conflict,
+  InvalidInput,
+  NotFound,
+  PermissionDenied,
+  RateLimitedError,
+  ServiceUnavailable,
+  WorkflowCandidateConflict,
+  digest,
+  requireScope,
+} from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { objectRefSchema, ontologyName, type LinkData, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Actions } from './actions.js';
 import { runCognitiveStepTrial, type CognitiveTrialToolTraceEntry } from './agent.js';
 import {
+  assertOnlyCognitiveConfigChanged,
+  computeWorkflowConfigDigest,
   configuredWorkflowSchema,
   mergeWorkflowLlmOverride,
   positiveRevisionInputSchema,
@@ -18,7 +31,12 @@ import { workflowLlmClassification } from './configured-workflow.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
-import { readModelClearance } from './model-egress.js';
+import {
+  OutcomeUnknownError,
+  configuredModelEgress,
+  readModelClearance,
+  type ModelEgressGateway,
+} from './model-egress.js';
 import { Objects } from './objects.js';
 import { Scenarios } from './scenarios.js';
 import { stageLink, stageObject } from './scenario-store.js';
@@ -30,7 +48,7 @@ import {
   type WorkflowLlmDriver,
   type WorkflowLlmDriverConfiguration,
 } from './workflow-llm.js';
-import { readWorkflowRevision } from './workflow-records.js';
+import { readWorkflowRevision, readWorkflowRevisionWithMeta } from './workflow-records.js';
 
 const MAX_TRIAL_CASES = 50;
 const MAX_TRIAL_VARIANTS = 8;
@@ -139,8 +157,14 @@ const trialEvalFunctionSchema = z.strictObject({
 
 const trialVariantInputSchema = z.strictObject({
   name: labelSchema,
+  candidateRevision: positiveRevisionInputSchema.optional(),
   llm: workflowLlmOverrideSchema.optional(),
   goal: z.string().trim().min(1).max(2000).optional(),
+});
+
+const trialCaseEvidenceSchema = z.strictObject({
+  object: objectRefSchema,
+  revision: z.number().int().positive(),
 });
 
 const trialCaseInputSchema = z.strictObject({
@@ -149,6 +173,7 @@ const trialCaseInputSchema = z.strictObject({
   fixtureActions: z.array(fixtureActionSchema).max(20).default([]),
   fixtureEdits: z.array(fixtureEditSchema).max(30).default([]),
   inputs: z.record(z.string(), z.unknown()).default({}),
+  evidence: z.array(trialCaseEvidenceSchema).max(20).optional(),
   assertions: z.array(trialAssertionSchema).max(20).default([]),
   evalFunctions: z.array(trialEvalFunctionSchema).max(12).default([]),
 });
@@ -159,14 +184,21 @@ const trialBudgetSchema = z.strictObject({
   maxConcurrency: z.number().int().min(1).max(MAX_TRIAL_CONCURRENCY).default(2),
 });
 
+const trialDatasetSnapshotInputSchema = z.strictObject({
+  objectSetId: z.uuid().transform(id => id.toLowerCase()).optional(),
+  snapshotDigest: z.string().regex(/^[a-f0-9]{64}$/i).transform(v => v.toLowerCase()).optional(),
+});
+
 export const trialWorkflowStepSchema = z.strictObject({
   workflowId: z.uuid().transform(id => id.toLowerCase()),
   baseRevision: positiveRevisionInputSchema,
+  candidateRevision: positiveRevisionInputSchema.optional(),
   variants: z.array(trialVariantInputSchema).max(MAX_TRIAL_VARIANTS).default([])
     .refine(items => distinct(items.map(item => item.name)), 'Variant names must be distinct'),
   cases: z.array(trialCaseInputSchema).min(1).max(MAX_TRIAL_CASES)
     .refine(items => distinct(items.map(item => item.name)), 'Case names must be distinct'),
   budget: trialBudgetSchema.optional(),
+  datasetSnapshot: trialDatasetSnapshotInputSchema.optional(),
 });
 
 export const getTrialWorkflowReceiptSchema = z.strictObject({
@@ -176,6 +208,7 @@ export const getTrialWorkflowReceiptSchema = z.strictObject({
 export const listTrialWorkflowReceiptsSchema = z.strictObject({
   workflowId: z.uuid().transform(id => id.toLowerCase()).optional(),
   baseRevision: positiveRevisionInputSchema.optional(),
+  candidateRevision: positiveRevisionInputSchema.optional(),
   limit: z.number().int().min(1).max(100).default(25),
 });
 
@@ -219,10 +252,25 @@ export interface TrialScenarioDiffSnapshot {
   };
 }
 
+export interface TrialCaseObjectVersion {
+  caseName: string;
+  object: ObjectRef;
+  revision: number;
+}
+
+export interface TrialDatasetSnapshot {
+  objectSetId: string | null;
+  release: string;
+  caseCount: number;
+  caseObjectVersions: TrialCaseObjectVersion[];
+  digest: string;
+}
+
 export interface TrialCellResult {
   caseName: string;
   variantName: string;
   isBaseline: boolean;
+  candidateRevision: number | null;
   status: 'completed' | 'failed' | 'blocked';
   blockedReason: TrialBlockedReason | null;
   blockedMessage: string | null;
@@ -231,7 +279,10 @@ export interface TrialCellResult {
   targetObject: ObjectRef | null;
   contextRevisionsRead: Array<{ object: ObjectRef; revision: number }>;
   effectiveModel: { provider: string; name: string } | null;
+  configDigest: string;
   configurationDigest: string | null;
+  budgetReservationId?: string | null;
+  ledgerEntryId?: string | null;
   toolTrace: CognitiveTrialToolTraceEntry[];
   finalOutput: unknown;
   scenarioDiff: TrialScenarioDiffSnapshot | null;
@@ -253,7 +304,9 @@ export interface TrialCellResult {
 export interface TrialVariantSummary {
   name: string;
   isBaseline: boolean;
+  candidateRevision: number | null;
   effectiveModel: { provider: string; name: string } | null;
+  configDigest: string;
   configurationDigest: string | null;
   goal: string;
   totalCases: number;
@@ -278,6 +331,10 @@ export interface WorkflowTrialReceipt {
   workflowId: string;
   workflowName: string;
   baseRevision: number;
+  candidateRevision: number | null;
+  baseConfigDigest: string;
+  candidateConfigDigest: string | null;
+  configDigest: string;
   targetType: string | null;
   stepName: string;
   status: 'completed' | 'partial_blocked' | 'blocked' | 'failed';
@@ -285,6 +342,8 @@ export interface WorkflowTrialReceipt {
   inputDigest: string;
   resultDigest: string;
   receiptDigest: string;
+  caseObjectVersions: TrialCaseObjectVersion[];
+  datasetSnapshot: TrialDatasetSnapshot;
   createdAt: string;
   budget: {
     maxCalls: number;
@@ -307,12 +366,31 @@ export interface WorkflowTrialReceipt {
 
 export async function initializeWorkflowTrials(db: Database, client?: Sql): Promise<void> {
   const s = db.schema;
+  const schemaName = s.replace(/^"|"$/g, '').replaceAll('""', '"');
   const exists = (await db.query<{ reg: string | null }>(
     `SELECT to_regclass($1) AS reg`,
     [`${s}.workflow_trial_receipts`],
     client,
   )).rows[0]?.reg;
-  if (exists) return;
+  if (exists) {
+    const hasCandidateCol = (await db.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema=$1 AND table_name='workflow_trial_receipts' AND column_name='candidate_revision'
+       ) AS ok`,
+      [schemaName],
+      client,
+    )).rows[0]?.ok;
+    if (!hasCandidateCol) {
+      await db.query(
+        `ALTER TABLE ${s}.workflow_trial_receipts
+           ADD COLUMN IF NOT EXISTS candidate_revision integer CHECK (candidate_revision IS NULL OR candidate_revision > 0)`,
+        [],
+        client,
+      );
+    }
+    return;
+  }
   await db.query(
     `CREATE TABLE IF NOT EXISTS ${s}.workflow_trial_receipts (
        id uuid PRIMARY KEY,
@@ -322,6 +400,7 @@ export async function initializeWorkflowTrials(db: Database, client?: Sql): Prom
        release text NOT NULL REFERENCES ${s}.releases(digest),
        workflow_id uuid NOT NULL REFERENCES ${s}.workflows(id),
        base_revision integer NOT NULL CHECK (base_revision > 0),
+       candidate_revision integer CHECK (candidate_revision IS NULL OR candidate_revision > 0),
        input_digest text NOT NULL,
        result_digest text NOT NULL,
        receipt_digest text NOT NULL,
@@ -461,22 +540,36 @@ function interpretEvalFunctionOutput(
 interface ResolvedTrialVariant {
   name: string;
   isBaseline: boolean;
+  candidateRevision: number | null;
   step: CognitiveStep;
   llm?: WorkflowLlm;
   configuration?: WorkflowLlmDriverConfiguration;
+  configDigest: string;
   configurationDigest: string | null;
+}
+
+function isFailClosedBudgetError(error: unknown): boolean {
+  return (
+    error instanceof BudgetExceededError
+    || error instanceof RateLimitedError
+    || error instanceof OutcomeUnknownError
+    || (error instanceof ServiceUnavailable && error.details?.failClosed === true)
+  );
 }
 
 export class WorkflowTrials {
   private readonly scenarios: Scenarios;
+  private readonly modelEgress: ModelEgressGateway;
   constructor(
     private readonly db: Database,
     private readonly metadata: Metadata,
     private readonly actions: Actions,
     private readonly functions: Functions,
     private readonly workflowLlmDriver?: WorkflowLlmDriver,
+    modelEgress?: ModelEgressGateway,
   ) {
     this.scenarios = new Scenarios(db);
+    this.modelEgress = modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   }
 
   private assertTrialAuthorized(access: Access, model: PublishedOntology) {
@@ -509,107 +602,290 @@ export class WorkflowTrials {
   ) {
     const owner = access.principal.owner;
     const ontology = model.document.id;
-    const { rows: [head] } = await this.db.query<{
-      id: string;
-      name: string;
-      body: unknown;
-      revision: number;
-      published_body: unknown;
-      published_revision: number | null;
-      published_target: string | null;
-    }>(
-      `SELECT id, name, body, revision, published_body, published_revision, published_target
-         FROM ${this.db.schema}.workflows
-        WHERE id=$1 AND owner=$2 AND ontology=$3 AND body->>'kind' IS NULL`,
-      [workflowId, owner, ontology],
-    );
-    if (!head) throw new NotFound('Workflow is unavailable');
+    return this.db.withOwner(access.actorOwner, async () => {
+      const { rows: [head] } = await this.db.query<{
+        id: string;
+        name: string;
+        body: unknown;
+        revision: number;
+        published_body: unknown;
+        published_revision: number | null;
+        published_target: string | null;
+      }>(
+        `SELECT id, name, body, revision, published_body, published_revision, published_target
+           FROM ${this.db.schema}.workflows
+          WHERE id=$1 AND owner=$2 AND ontology=$3 AND body->>'kind' IS NULL`,
+        [workflowId, owner, ontology],
+      );
+      if (!head) throw new NotFound('Workflow is unavailable');
 
-    const stored = await readWorkflowRevision(this.db, { id: workflowId, owner, ontology }, baseRevision);
-    let body: unknown;
-    if (stored) {
-      if (stored.body_digest !== digest(stored.body)) {
-        throw new Conflict('Workflow base revision does not match immutable history');
+      const stored = await readWorkflowRevision(this.db, { id: workflowId, owner, ontology }, baseRevision);
+      let body: unknown;
+      if (stored) {
+        if (stored.body_digest !== digest(stored.body)) {
+          throw new Conflict('Workflow base revision does not match immutable history');
+        }
+        body = stored.body;
+      } else if (head.published_revision === baseRevision && head.published_body != null) {
+        body = head.published_body;
+      } else if (head.revision === baseRevision && head.body != null) {
+        body = head.body;
+      } else {
+        throw new NotFound(`Workflow revision ${baseRevision} is unavailable`);
       }
-      body = stored.body;
-    } else if (head.published_revision === baseRevision && head.published_body != null) {
-      body = head.published_body;
-    } else if (head.revision === baseRevision && head.body != null) {
-      body = head.body;
-    } else {
-      throw new NotFound(`Workflow revision ${baseRevision} is unavailable`);
-    }
 
-    const definition = configuredWorkflowSchema.parse(body);
-    if (!definition.proposal) {
-      throw new Conflict('Workflow has no cognitive proposal step to trial');
-    }
-    return {
-      workflowName: head.name,
-      targetType: head.published_target ?? null,
-      definition,
-      proposal: definition.proposal,
-    };
+      const definition = configuredWorkflowSchema.parse(body);
+      if (!definition.proposal) {
+        throw new Conflict('Workflow has no cognitive proposal step to trial');
+      }
+      return {
+        workflowName: head.name,
+        targetType: head.published_target ?? null,
+        definition,
+        proposal: definition.proposal,
+      };
+    });
   }
 
-  private resolveVariants(
+  private async loadCandidateWorkflowRevision(
     access: Access,
     model: PublishedOntology,
     workflowId: string,
     baseRevision: number,
+    baseDefinition: z.output<typeof configuredWorkflowSchema>,
+    candidateRevision: number,
+  ) {
+    const owner = access.principal.owner;
+    const ontology = model.document.id;
+    return this.db.withOwner(access.actorOwner, async () => {
+      const stored = await readWorkflowRevisionWithMeta(
+        this.db,
+        { id: workflowId, owner, ontology },
+        candidateRevision,
+      );
+      if (!stored) {
+        throw new NotFound(`Candidate workflow revision ${candidateRevision} is absent from recorded history`);
+      }
+      if (stored.body_digest !== digest(stored.body)) {
+        throw new Conflict('Candidate workflow revision does not match immutable history');
+      }
+      if (stored.base_revision !== null && stored.base_revision !== baseRevision) {
+        throw new WorkflowCandidateConflict(
+          'stale_base',
+          `Candidate revision ${stored.revision} targets base revision ${stored.base_revision}, not ${baseRevision}`,
+        );
+      }
+      const candidateDefinition = configuredWorkflowSchema.parse(stored.body);
+      assertOnlyCognitiveConfigChanged(baseDefinition, candidateDefinition);
+      const proposal = candidateDefinition.proposal!;
+      authorizeCognitive(access, model, proposal);
+      return {
+        revision: stored.revision,
+        bodyDigest: stored.body_digest,
+        configDigest: computeWorkflowConfigDigest(proposal),
+        proposal,
+      };
+    });
+  }
+
+  private async resolveVariants(
+    access: Access,
+    model: PublishedOntology,
+    workflowId: string,
+    baseRevision: number,
+    baseDefinition: z.output<typeof configuredWorkflowSchema>,
     baseStep: CognitiveStep,
     rawVariants: z.output<typeof trialWorkflowStepSchema>['variants'],
-  ): ResolvedTrialVariant[] {
-    const buildConfig = (step: CognitiveStep, llm: WorkflowLlm | undefined): WorkflowLlmDriverConfiguration | undefined =>
+    topCandidateRevision?: number,
+  ): Promise<{
+    variants: ResolvedTrialVariant[];
+    resolvedCandidateRevision: number | null;
+    resolvedCandidateConfigDigest: string | null;
+  }> {
+    const buildConfig = (
+      step: CognitiveStep,
+      llm: WorkflowLlm | undefined,
+      effectiveRevision: number,
+    ): WorkflowLlmDriverConfiguration | undefined =>
       llm
         ? Object.freeze({
             ...llm,
             model: Object.freeze({ ...llm.model }),
-            workflow: Object.freeze({ id: workflowId, revision: baseRevision, step: step.name }),
+            workflow: Object.freeze({ id: workflowId, revision: effectiveRevision, step: step.name }),
           })
         : undefined;
 
     const baselineEntry = rawVariants.find(v => v.name === 'baseline');
-    if (baselineEntry && (baselineEntry.llm !== undefined || baselineEntry.goal !== undefined)) {
+    if (
+      baselineEntry
+      && (baselineEntry.llm !== undefined
+        || baselineEntry.goal !== undefined
+        || baselineEntry.candidateRevision !== undefined)
+    ) {
       throw new InvalidInput('The baseline variant must reflect baseRevision without overrides');
     }
 
-    const baselineConfig = buildConfig(baseStep, baseStep.llm);
+    const baseConfigDigest = computeWorkflowConfigDigest(baseStep);
+    const baselineConfig = buildConfig(baseStep, baseStep.llm, baseRevision);
     const resolved: ResolvedTrialVariant[] = [{
       name: 'baseline',
       isBaseline: true,
+      candidateRevision: null,
       step: baseStep,
       llm: baseStep.llm,
       configuration: baselineConfig,
+      configDigest: baseConfigDigest,
       configurationDigest: baseStep.llm ? digest(baseStep.llm) : null,
     }];
 
-    for (const candidate of rawVariants) {
-      if (candidate.name === 'baseline') continue;
-      const mergedLlm = mergeWorkflowLlmOverride(baseStep.llm, candidate.llm);
-      const stepCandidate = cognitiveStepSchema.parse({
-        ...baseStep,
-        ...(candidate.goal !== undefined ? { goal: candidate.goal } : {}),
-        ...(mergedLlm !== undefined ? { llm: mergedLlm } : {}),
-      });
-      if (mergedLlm === undefined) {
-        delete (stepCandidate as { llm?: WorkflowLlm }).llm;
+    const candidateCache = new Map<number, Awaited<ReturnType<WorkflowTrials['loadCandidateWorkflowRevision']>>>();
+    const loadCandidate = async (rev: number) => {
+      let cached = candidateCache.get(rev);
+      if (!cached) {
+        cached = await this.loadCandidateWorkflowRevision(access, model, workflowId, baseRevision, baseDefinition, rev);
+        candidateCache.set(rev, cached);
       }
-      authorizeCognitive(access, model, stepCandidate);
+      return cached;
+    };
+
+    const topCandidate = topCandidateRevision !== undefined
+      ? await loadCandidate(topCandidateRevision)
+      : undefined;
+
+    const nonBaselineRaw = rawVariants.filter(v => v.name !== 'baseline');
+    if (topCandidate && nonBaselineRaw.length === 0) {
       resolved.push({
-        name: candidate.name,
+        name: 'candidate',
         isBaseline: false,
-        step: stepCandidate,
-        llm: mergedLlm,
-        configuration: buildConfig(stepCandidate, mergedLlm),
-        configurationDigest: mergedLlm ? digest(mergedLlm) : null,
+        candidateRevision: topCandidate.revision,
+        step: topCandidate.proposal,
+        llm: topCandidate.proposal.llm,
+        configuration: buildConfig(topCandidate.proposal, topCandidate.proposal.llm, topCandidate.revision),
+        configDigest: topCandidate.configDigest,
+        configurationDigest: topCandidate.proposal.llm ? digest(topCandidate.proposal.llm) : null,
       });
+    } else {
+      let topCandidateBound = false;
+      for (const candidate of nonBaselineRaw) {
+        const explicitRev = candidate.candidateRevision;
+        const hasInlineOverride = candidate.llm !== undefined || candidate.goal !== undefined;
+
+        if (explicitRev !== undefined) {
+          const loaded = await loadCandidate(explicitRev);
+          if (hasInlineOverride) {
+            const mergedLlm = mergeWorkflowLlmOverride(baseStep.llm, candidate.llm);
+            const inlineStep = cognitiveStepSchema.parse({
+              ...baseStep,
+              ...(candidate.goal !== undefined ? { goal: candidate.goal } : {}),
+              ...(mergedLlm !== undefined ? { llm: mergedLlm } : {}),
+            });
+            if (mergedLlm === undefined) delete (inlineStep as { llm?: WorkflowLlm }).llm;
+            if (computeWorkflowConfigDigest(inlineStep) !== loaded.configDigest) {
+              throw new WorkflowCandidateConflict(
+                'candidate_mismatch',
+                `Variant "${candidate.name}" inline overrides do not match immutable candidateRevision ${loaded.revision}`,
+              );
+            }
+          }
+          if (topCandidate && loaded.revision === topCandidate.revision) topCandidateBound = true;
+          resolved.push({
+            name: candidate.name,
+            isBaseline: false,
+            candidateRevision: loaded.revision,
+            step: loaded.proposal,
+            llm: loaded.proposal.llm,
+            configuration: buildConfig(loaded.proposal, loaded.proposal.llm, loaded.revision),
+            configDigest: loaded.configDigest,
+            configurationDigest: loaded.proposal.llm ? digest(loaded.proposal.llm) : null,
+          });
+          continue;
+        }
+
+        if (topCandidate && !hasInlineOverride) {
+          topCandidateBound = true;
+          resolved.push({
+            name: candidate.name,
+            isBaseline: false,
+            candidateRevision: topCandidate.revision,
+            step: topCandidate.proposal,
+            llm: topCandidate.proposal.llm,
+            configuration: buildConfig(topCandidate.proposal, topCandidate.proposal.llm, topCandidate.revision),
+            configDigest: topCandidate.configDigest,
+            configurationDigest: topCandidate.proposal.llm ? digest(topCandidate.proposal.llm) : null,
+          });
+          continue;
+        }
+
+        const mergedLlm = mergeWorkflowLlmOverride(baseStep.llm, candidate.llm);
+        const stepCandidate = cognitiveStepSchema.parse({
+          ...baseStep,
+          ...(candidate.goal !== undefined ? { goal: candidate.goal } : {}),
+          ...(mergedLlm !== undefined ? { llm: mergedLlm } : {}),
+        });
+        if (mergedLlm === undefined) {
+          delete (stepCandidate as { llm?: WorkflowLlm }).llm;
+        }
+        authorizeCognitive(access, model, stepCandidate);
+        const variantConfigDigest = computeWorkflowConfigDigest(stepCandidate);
+        if (topCandidate && nonBaselineRaw.length === 1) {
+          if (variantConfigDigest !== topCandidate.configDigest) {
+            throw new WorkflowCandidateConflict(
+              'candidate_mismatch',
+              `Variant "${candidate.name}" inline overrides do not match top-level candidateRevision ${topCandidate.revision}`,
+            );
+          }
+          topCandidateBound = true;
+        }
+        resolved.push({
+          name: candidate.name,
+          isBaseline: false,
+          candidateRevision: topCandidate && nonBaselineRaw.length === 1 ? topCandidate.revision : null,
+          step: stepCandidate,
+          llm: mergedLlm,
+          configuration: buildConfig(
+            stepCandidate,
+            mergedLlm,
+            topCandidate && nonBaselineRaw.length === 1 ? topCandidate.revision : baseRevision,
+          ),
+          configDigest: variantConfigDigest,
+          configurationDigest: mergedLlm ? digest(mergedLlm) : null,
+        });
+      }
+
+      if (topCandidate && !topCandidateBound) {
+        const autoName = resolved.some(v => v.name === 'candidate')
+          ? `candidate-rev-${topCandidate.revision}`
+          : 'candidate';
+        resolved.push({
+          name: autoName,
+          isBaseline: false,
+          candidateRevision: topCandidate.revision,
+          step: topCandidate.proposal,
+          llm: topCandidate.proposal.llm,
+          configuration: buildConfig(topCandidate.proposal, topCandidate.proposal.llm, topCandidate.revision),
+          configDigest: topCandidate.configDigest,
+          configurationDigest: topCandidate.proposal.llm ? digest(topCandidate.proposal.llm) : null,
+        });
+      }
     }
 
     if (resolved.length > MAX_TRIAL_VARIANTS) {
       throw new InvalidInput(`At most ${MAX_TRIAL_VARIANTS} variants (including baseline) may be trialed per call`);
     }
-    return resolved;
+
+    const candidateVariantsWithRev = resolved.filter(v => !v.isBaseline && v.candidateRevision !== null);
+    const resolvedCandidateRevision = topCandidate
+      ? topCandidate.revision
+      : (candidateVariantsWithRev.length === 1 ? candidateVariantsWithRev[0]!.candidateRevision : null);
+    const resolvedCandidateConfigDigest = topCandidate
+      ? topCandidate.configDigest
+      : (candidateVariantsWithRev.length === 1 ? candidateVariantsWithRev[0]!.configDigest : null);
+
+    return {
+      variants: resolved,
+      resolvedCandidateRevision,
+      resolvedCandidateConfigDigest,
+    };
   }
 
   private validateCases(
@@ -857,6 +1133,7 @@ export class WorkflowTrials {
       caseName: params.caseName,
       variantName: params.variant.name,
       isBaseline: params.variant.isBaseline,
+      candidateRevision: params.variant.candidateRevision,
       status: 'blocked',
       blockedReason: params.reason,
       blockedMessage: params.message,
@@ -865,6 +1142,7 @@ export class WorkflowTrials {
       targetObject: null,
       contextRevisionsRead: [],
       effectiveModel: params.effectiveModel,
+      configDigest: params.variant.configDigest,
       configurationDigest: params.variant.configurationDigest,
       toolTrace: [],
       finalOutput: null,
@@ -892,19 +1170,42 @@ export class WorkflowTrials {
 
     const base = await this.loadBaseWorkflowRevision(access, model, input.workflowId, input.baseRevision);
     authorizeCognitive(access, model, base.proposal);
-    const variants = this.resolveVariants(
+    const baseConfigDigest = computeWorkflowConfigDigest(base.proposal);
+    const {
+      variants,
+      resolvedCandidateRevision,
+      resolvedCandidateConfigDigest,
+    } = await this.resolveVariants(
       access,
       model,
       input.workflowId,
       input.baseRevision,
+      base.definition,
       base.proposal,
       input.variants,
+      input.candidateRevision,
     );
     const totalCells = input.cases.length * variants.length;
     if (totalCells > MAX_TRIAL_MATRIX_CELLS) {
       throw new InvalidInput(`Trial matrix (${input.cases.length} cases × ${variants.length} variants = ${totalCells}) exceeds cap of ${MAX_TRIAL_MATRIX_CELLS}`);
     }
     this.validateCases(access, model, input.cases);
+
+    // Pre-verify declared case evidence objects under caller access + FORCE RLS before launching cells.
+    const declaredEvidenceVersions = new Map<string, TrialCaseObjectVersion>();
+    const liveEvidenceGraph = new Objects(this.db, model, access);
+    for (const caseItem of input.cases) {
+      if (!caseItem.evidence?.length) continue;
+      for (const ev of caseItem.evidence) {
+        const readObj = await liveEvidenceGraph.read(ev.object);
+        const key = `${caseItem.name}\0${ev.object.type}\0${ev.object.id}`;
+        declaredEvidenceVersions.set(key, {
+          caseName: caseItem.name,
+          object: readObj.ref,
+          revision: readObj.revision,
+        });
+      }
+    }
 
     const maxCalls = Math.min(input.budget?.maxCalls ?? totalCells, MAX_TRIAL_MATRIX_CELLS);
     const maxCostUsd = input.budget?.maxCostUsd ?? 10;
@@ -926,6 +1227,8 @@ export class WorkflowTrials {
     }
 
     const results: TrialCellResult[] = new Array(workItems.length);
+    const batchAbort = new AbortController();
+    let fatalError: unknown = undefined;
     let nextIndex = 0;
     let callsUsed = 0;
     let costUsedUsd = 0;
@@ -969,6 +1272,7 @@ export class WorkflowTrials {
         ?? (caseItem.inputs.object && typeof caseItem.inputs.object === 'object' && 'type' in caseItem.inputs.object
           ? String((caseItem.inputs.object as { type?: unknown }).type ?? '') || undefined
           : undefined)
+        ?? caseItem.evidence?.[0]?.object.type
         ?? base.targetType
         ?? undefined;
 
@@ -1085,14 +1389,15 @@ export class WorkflowTrials {
           if (touched && fe.op !== 'delete') lastTouchedRef = touched;
         }
 
-        // Resolve target object for the cognitive step.
+        // Resolve target object for the cognitive step (supports explicit object, inputs.object, evidence[0], or fixture target).
         const inputObjectCandidate = caseItem.object
           ?? (caseItem.inputs.object !== undefined
             ? objectRefSchema.parse(resolveFixtureBindings(caseItem.inputs.object, fixtureRefs))
             : undefined)
+          ?? caseItem.evidence?.[0]?.object
           ?? lastTouchedRef;
         if (!inputObjectCandidate) {
-          throw new InvalidInput(`Case "${caseItem.name}" must specify object, inputs.object, or a fixture creating a target object`);
+          throw new InvalidInput(`Case "${caseItem.name}" must specify object, inputs.object, evidence, or a fixture creating a target object`);
         }
 
         const preStepView = await this.scenarios.view(branchAccess, model, trialScenarioId);
@@ -1101,7 +1406,7 @@ export class WorkflowTrials {
         contextRevisions.set(digest(targetData.ref), { object: targetData.ref, revision: targetData.revision });
         const preStepDiff = toScenarioDiffSnapshot(await this.scenarios.inspect(branchAccess, model, trialScenarioId));
 
-        // Execute the real cognitive step through AgentRuntime (prompt assembly, tools, driver, ModelEgress).
+        // Execute the real cognitive step through AgentRuntime (prompt assembly, tools, driver, fail-closed ModelEgress).
         const exec = await runCognitiveStepTrial({
           db: this.db,
           metadata: this.metadata,
@@ -1109,15 +1414,19 @@ export class WorkflowTrials {
           access: branchAccess,
           capabilities: { actions: this.actions, functions: this.functions },
           driver: driver!,
+          modelEgress: this.modelEgress,
+          receiptId,
+          budgetIdempotencyKey: `foundry:trial_workflow_step:${receiptId}:cell:${item.index}:${variant.name}`,
           trialId: `${receiptId}:${caseItem.name}:${variant.name}`,
           workflowId: input.workflowId,
-          revision: input.baseRevision,
+          revision: variant.candidateRevision ?? input.baseRevision,
           step: variant.step,
           scenarioId: trialScenarioId,
           object: targetData.ref,
           objectRevision: targetData.revision,
           configuration: variant.configuration,
           sandbox: this.db.sandboxEnabled,
+          signal: batchAbort.signal,
         });
 
         costUsedUsd = Number((costUsedUsd + exec.costUsd).toFixed(6));
@@ -1132,6 +1441,7 @@ export class WorkflowTrials {
             caseName: caseItem.name,
             variantName: variant.name,
             isBaseline: variant.isBaseline,
+            candidateRevision: variant.candidateRevision,
             status: 'blocked',
             blockedReason: exec.blockedReason ?? 'egress_policy_denied',
             blockedMessage: exec.blockedMessage,
@@ -1140,7 +1450,10 @@ export class WorkflowTrials {
             targetObject: targetData.ref,
             contextRevisionsRead: [...contextRevisions.values()],
             effectiveModel: exec.effectiveModel,
+            configDigest: variant.configDigest,
             configurationDigest: exec.configurationDigest,
+            ...(exec.budgetReservationId ? { budgetReservationId: exec.budgetReservationId } : {}),
+            ...(exec.ledgerEntryId ? { ledgerEntryId: exec.ledgerEntryId } : {}),
             toolTrace: exec.toolTrace,
             finalOutput: exec.finalOutput,
             scenarioDiff,
@@ -1237,6 +1550,7 @@ export class WorkflowTrials {
           caseName: caseItem.name,
           variantName: variant.name,
           isBaseline: variant.isBaseline,
+          candidateRevision: variant.candidateRevision,
           status: exec.status,
           blockedReason: null,
           blockedMessage: null,
@@ -1245,7 +1559,10 @@ export class WorkflowTrials {
           targetObject: targetData.ref,
           contextRevisionsRead: [...contextRevisions.values()],
           effectiveModel: exec.effectiveModel,
+          configDigest: variant.configDigest,
           configurationDigest: exec.configurationDigest,
+          ...(exec.budgetReservationId ? { budgetReservationId: exec.budgetReservationId } : {}),
+          ...(exec.ledgerEntryId ? { ledgerEntryId: exec.ledgerEntryId } : {}),
           toolTrace: exec.toolTrace,
           finalOutput: exec.finalOutput,
           scenarioDiff,
@@ -1264,10 +1581,16 @@ export class WorkflowTrials {
           costUsd: exec.costUsd,
         };
       } catch (error) {
+        if (isFailClosedBudgetError(error)) {
+          if (fatalError === undefined) fatalError = error;
+          batchAbort.abort(error);
+          throw error;
+        }
         return {
           caseName: caseItem.name,
           variantName: variant.name,
           isBaseline: variant.isBaseline,
+          candidateRevision: variant.candidateRevision,
           status: 'failed',
           blockedReason: null,
           blockedMessage: null,
@@ -1276,6 +1599,7 @@ export class WorkflowTrials {
           targetObject: null,
           contextRevisionsRead: [...contextRevisions.values()],
           effectiveModel,
+          configDigest: variant.configDigest,
           configurationDigest: variant.configurationDigest,
           toolTrace: [],
           finalOutput: null,
@@ -1304,13 +1628,23 @@ export class WorkflowTrials {
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (true) {
+          if (fatalError !== undefined || batchAbort.signal.aborted) break;
           const current = nextIndex++;
           if (current >= workItems.length) break;
           const item = workItems[current]!;
-          results[item.index] = await runCell(item);
+          try {
+            results[item.index] = await runCell(item);
+          } catch (error) {
+            if (fatalError === undefined) fatalError = error;
+            batchAbort.abort(error);
+            break;
+          }
         }
       }),
     );
+    if (fatalError !== undefined) {
+      throw fatalError;
+    }
 
     // Aggregate per-variant metrics & explicit block counts.
     const blockedCounts = { total: 0, egress: 0, clearance: 0, unsupportedModel: 0, budget: 0 };
@@ -1357,7 +1691,9 @@ export class WorkflowTrials {
       return {
         name: variant.name,
         isBaseline: variant.isBaseline,
+        candidateRevision: variant.candidateRevision,
         effectiveModel: sampleModel,
+        configDigest: variant.configDigest,
         configurationDigest: variant.configurationDigest,
         goal: variant.step.goal,
         totalCases: cells.length,
@@ -1375,6 +1711,50 @@ export class WorkflowTrials {
       };
     });
 
+    // Build deterministic caseObjectVersions & datasetSnapshot across all cases.
+    const caseVersionMap = new Map<string, TrialCaseObjectVersion>(declaredEvidenceVersions);
+    for (const cell of results) {
+      for (const readRev of cell.contextRevisionsRead) {
+        const key = `${cell.caseName}\0${readRev.object.type}\0${readRev.object.id}`;
+        if (!caseVersionMap.has(key)) {
+          caseVersionMap.set(key, {
+            caseName: cell.caseName,
+            object: readRev.object,
+            revision: readRev.revision,
+          });
+        }
+      }
+    }
+    const caseObjectVersions = [...caseVersionMap.values()].sort(
+      (a, b) =>
+        a.caseName.localeCompare(b.caseName, 'en')
+        || a.object.type.localeCompare(b.object.type, 'en')
+        || a.object.id.localeCompare(b.object.id, 'en'),
+    );
+    const datasetSnapshotDigest = jcsDigest({
+      objectSetId: input.datasetSnapshot?.objectSetId ?? null,
+      ontology: model.document.id,
+      release: model.release,
+      caseObjectVersions,
+    });
+    if (
+      input.datasetSnapshot?.snapshotDigest
+      && input.datasetSnapshot.snapshotDigest !== datasetSnapshotDigest
+    ) {
+      throw new Conflict('Trial dataset snapshotDigest does not match current authorized object versions');
+    }
+    const datasetSnapshot: TrialDatasetSnapshot = {
+      objectSetId: input.datasetSnapshot?.objectSetId ?? null,
+      release: model.release,
+      caseCount: input.cases.length,
+      caseObjectVersions,
+      digest: datasetSnapshotDigest,
+    };
+
+    const nonBaselineSummaries = variantSummaries.filter(v => !v.isBaseline);
+    const topConfigDigest = resolvedCandidateConfigDigest
+      ?? (nonBaselineSummaries.length === 1 ? nonBaselineSummaries[0]!.configDigest : baseConfigDigest);
+
     const overallStatus: WorkflowTrialReceipt['status'] =
       blockedCounts.total === results.length
         ? 'blocked'
@@ -1389,27 +1769,36 @@ export class WorkflowTrials {
       release: model.release,
       workflowId: input.workflowId,
       baseRevision: input.baseRevision,
+      candidateRevision: resolvedCandidateRevision,
+      baseConfigDigest,
+      candidateConfigDigest: resolvedCandidateConfigDigest,
       variants: variants.map(v => ({
         name: v.name,
         isBaseline: v.isBaseline,
+        candidateRevision: v.candidateRevision,
+        configDigest: v.configDigest,
         configurationDigest: v.configurationDigest,
         goal: v.step.goal,
         model: v.llm?.model ?? null,
       })),
       cases: input.cases,
+      datasetSnapshot,
       budget: { maxCalls, maxCostUsd, maxConcurrency },
     });
     const resultDigest = jcsDigest({
       blockedCounts,
+      datasetSnapshot,
       variants: variantSummaries,
       results: results.map(r => ({
         caseName: r.caseName,
         variantName: r.variantName,
+        candidateRevision: r.candidateRevision,
         status: r.status,
         blockedReason: r.blockedReason,
         error: r.error,
         targetObject: r.targetObject,
         effectiveModel: r.effectiveModel,
+        configDigest: r.configDigest,
         configurationDigest: r.configurationDigest,
         finalOutput: r.finalOutput,
         scenarioDiff: r.scenarioDiff,
@@ -1438,6 +1827,10 @@ export class WorkflowTrials {
       workflowId: input.workflowId,
       workflowName: base.workflowName,
       baseRevision: input.baseRevision,
+      candidateRevision: resolvedCandidateRevision,
+      baseConfigDigest,
+      candidateConfigDigest: resolvedCandidateConfigDigest,
+      configDigest: topConfigDigest,
       targetType: base.targetType,
       stepName: base.proposal.name,
       status: overallStatus,
@@ -1445,6 +1838,8 @@ export class WorkflowTrials {
       inputDigest,
       resultDigest,
       receiptDigest,
+      caseObjectVersions,
+      datasetSnapshot,
       createdAt,
       budget: {
         maxCalls,
@@ -1463,9 +1858,9 @@ export class WorkflowTrials {
       await initializeWorkflowTrials(this.db);
       await this.db.query(
         `INSERT INTO ${this.db.schema}.workflow_trial_receipts
-           (id, owner, actor_owner, ontology, release, workflow_id, base_revision,
+           (id, owner, actor_owner, ontology, release, workflow_id, base_revision, candidate_revision,
             input_digest, result_digest, receipt_digest, digest_algorithm, status, receipt, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'mdn-jcs-v1',$11,$12::jsonb,$13::timestamptz)`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'mdn-jcs-v1',$12,$13::jsonb,$14::timestamptz)`,
         [
           receiptId,
           access.principal.owner,
@@ -1474,6 +1869,7 @@ export class WorkflowTrials {
           model.release,
           input.workflowId,
           input.baseRevision,
+          resolvedCandidateRevision,
           inputDigest,
           resultDigest,
           receiptDigest,
@@ -1490,15 +1886,19 @@ export class WorkflowTrials {
   async getReceipt(access: Access, model: PublishedOntology, raw: unknown): Promise<WorkflowTrialReceipt> {
     requireScope(access.principal, 'ontology:read');
     access.require(model.document.id, 'view_definition', model.document.id);
+    access.requireReadScope(access.principal.owner);
     const input = getTrialWorkflowReceiptSchema.parse(raw);
     return this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);
-      const { rows: [row] } = await this.db.query<{ receipt: WorkflowTrialReceipt }>(
-        `SELECT receipt FROM ${this.db.schema}.workflow_trial_receipts
+      const { rows: [row] } = await this.db.query<{ receipt: WorkflowTrialReceipt; receipt_digest: string }>(
+        `SELECT receipt, receipt_digest FROM ${this.db.schema}.workflow_trial_receipts
           WHERE id=$1 AND owner=$2 AND ontology=$3`,
         [input.receiptId, access.principal.owner, model.document.id],
       );
       if (!row) throw new NotFound('Workflow trial receipt is unavailable');
+      if (row.receipt.receiptDigest !== row.receipt_digest) {
+        throw new Conflict('Persisted workflow trial receipt failed digest integrity verification');
+      }
       return row.receipt;
     });
   }
@@ -1506,6 +1906,7 @@ export class WorkflowTrials {
   async listReceipts(access: Access, model: PublishedOntology, raw: unknown) {
     requireScope(access.principal, 'ontology:read');
     access.require(model.document.id, 'view_definition', model.document.id);
+    access.requireReadScope(access.principal.owner);
     const input = listTrialWorkflowReceiptsSchema.parse(raw);
     return this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);
@@ -1519,11 +1920,16 @@ export class WorkflowTrials {
         params.push(input.baseRevision);
         clauses.push(`base_revision=$${params.length}`);
       }
+      if (input.candidateRevision !== undefined) {
+        params.push(input.candidateRevision);
+        clauses.push(`candidate_revision=$${params.length}`);
+      }
       params.push(input.limit);
       const { rows } = await this.db.query<{
         id: string;
         workflow_id: string;
         base_revision: number;
+        candidate_revision: number | null;
         release: string;
         status: string;
         input_digest: string;
@@ -1532,7 +1938,7 @@ export class WorkflowTrials {
         receipt: WorkflowTrialReceipt;
         created_at: Date;
       }>(
-        `SELECT id, workflow_id, base_revision, release, status, input_digest, result_digest, receipt_digest, receipt, created_at
+        `SELECT id, workflow_id, base_revision, candidate_revision, release, status, input_digest, result_digest, receipt_digest, receipt, created_at
            FROM ${this.db.schema}.workflow_trial_receipts
           WHERE ${clauses.join(' AND ')}
           ORDER BY created_at DESC
@@ -1545,6 +1951,10 @@ export class WorkflowTrials {
           workflowId: row.workflow_id,
           workflowName: row.receipt.workflowName,
           baseRevision: row.base_revision,
+          candidateRevision: row.candidate_revision ?? row.receipt.candidateRevision ?? null,
+          baseConfigDigest: row.receipt.baseConfigDigest ?? null,
+          candidateConfigDigest: row.receipt.candidateConfigDigest ?? null,
+          configDigest: row.receipt.configDigest ?? null,
           release: row.release,
           status: row.status,
           digestAlgorithm: row.receipt.digestAlgorithm ?? 'mdn-jcs-v1',
