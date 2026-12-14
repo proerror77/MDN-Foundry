@@ -20,6 +20,7 @@ import {
   DATA_HEALTH_TABLES,
   DATA_HEALTH_TIME_SERIES_SYNC,
   DATA_HEALTH_WAKE_PAYLOAD,
+  DataHealthDeliveryConflictError,
   DataHealthDeliveryProofError,
   DataHealthEngine,
   UnresolvedDataHealthDeliveriesError,
@@ -1095,6 +1096,7 @@ test('8. Owner RLS isolation (non-owner role + assertOwnerIsolation) and online 
   await assert.rejects(() => healthRls.deleteCheck(accessB, modelRls, { checkId: checkA.id }), /not found/i);
 
   // Verify online upgrade step 0.20.2-native-data-health applies cleanly from pre-step state and is idempotent!
+  await env.db.query(`DROP TABLE IF EXISTS ${env.db.schema}.data_health_delivery_attempts CASCADE`);
   await env.db.query(`DROP TABLE IF EXISTS ${env.db.schema}.data_health_alerts CASCADE`);
   await env.db.query(`DROP TABLE IF EXISTS ${env.db.schema}.data_health_evaluations CASCADE`);
   await env.db.query(`DROP TABLE IF EXISTS ${env.db.schema}.data_health_checks CASCADE`);
@@ -1872,6 +1874,7 @@ test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORC
   });
 
   // Simulate pre-step DB and apply online upgrade step `0.20.2-native-data-health`.
+  await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_delivery_attempts CASCADE`);
   await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_alerts CASCADE`);
   await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_evaluations CASCADE`);
   await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_checks CASCADE`);
@@ -1881,7 +1884,8 @@ test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORC
   assert.ok(up.applied.includes('0.20.2-native-data-health'));
   await assertOwnerIsolation(appDb);
 
-  // Verify RLS + FORCE RLS + exact privilege parity on all 3 Data Health tables!
+  // Verify RLS + FORCE RLS + exact privilege parity on all 4 Data Health tables (including data_health_delivery_attempts)!
+  assert.ok(DATA_HEALTH_TABLES.includes('data_health_delivery_attempts'));
   for (const tbl of DATA_HEALTH_TABLES) {
     const meta = (
       await env.db.query<{
@@ -1917,10 +1921,18 @@ test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORC
     assert.equal(meta.ro_delete, false, `${roRole} must have ZERO DELETE privilege on ${tbl}`);
   }
 
-  // Seed data for both Tenant A and Tenant B via appDb (non-owner runtime role).
+  // Seed data for both Tenant A and Tenant B via appDb (non-owner runtime role), including delivery attempts!
   const healthApp = new DataHealthEngine(appDb);
   const accessA = await Access.load(appDb, testPrincipal);
   const accessB = await Access.load(appDb, secondPrincipal);
+  const deliveryAccessA = await Access.load(appDb, {
+    ...testPrincipal,
+    scopes: [...testPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  });
+  const deliveryAccessB = await Access.load(appDb, {
+    ...secondPrincipal,
+    scopes: [...secondPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  });
   const modelApp = await new Metadata(appDb, healthOntology.id).active();
 
   const checkA = await healthApp.registerCheck(accessA, modelApp, {
@@ -1928,18 +1940,38 @@ test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORC
     kind: 'freshness',
     target: { kind: 'pipeline', pipelineId: randomUUID() },
     config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:ro-a',
   });
-  await healthApp.evaluateCheck(accessA, modelApp, { checkId: checkA.id }); // emits check + evaluation + alert
+  const evalA = await healthApp.evaluateCheck(accessA, modelApp, { checkId: checkA.id });
+  await healthApp.recordAlertDeliveryOutcome(deliveryAccessA, modelApp, {
+    alertId: evalA.alert.alertId!,
+    deliveryId: evalA.alert.deliveryId!,
+    attemptId: 'ro-att-a',
+    outcome: 'accepted',
+    httpStatus: 200,
+    businessCode: 0,
+    receiptId: 'om_ro_a',
+  });
 
   const checkB = await healthApp.registerCheck(accessB, modelApp, {
     name: 'ro-parity-tenant-b',
     kind: 'freshness',
     target: { kind: 'pipeline', pipelineId: randomUUID() },
     config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:ro-b',
   });
-  await healthApp.evaluateCheck(accessB, modelApp, { checkId: checkB.id });
+  const evalB = await healthApp.evaluateCheck(accessB, modelApp, { checkId: checkB.id });
+  await healthApp.recordAlertDeliveryOutcome(deliveryAccessB, modelApp, {
+    alertId: evalB.alert.alertId!,
+    deliveryId: evalB.alert.deliveryId!,
+    attemptId: 'ro-att-b',
+    outcome: 'accepted',
+    httpStatus: 200,
+    businessCode: 0,
+    receiptId: 'om_ro_b',
+  });
 
-  // 1. Read-only role MUST fail closed with 42501 on ANY write attempt across all 3 tables.
+  // 1. Read-only role MUST fail closed with 42501 on ANY write attempt across all 4 tables.
   await assert.rejects(
     () =>
       roClient.query(
@@ -1955,6 +1987,10 @@ test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORC
   );
   await assert.rejects(
     () => roClient.query(`DELETE FROM ${s}.data_health_alerts`),
+    (err: { code?: string }) => err.code === '42501',
+  );
+  await assert.rejects(
+    () => roClient.query(`DELETE FROM ${s}.data_health_delivery_attempts`),
     (err: { code?: string }) => err.code === '42501',
   );
 
@@ -2176,4 +2212,376 @@ test('15. Regression (Round 2 #3): Route-scoped cooldown emits immediately when 
   });
   assert.equal(sweepEscalation.length, 1);
   assert.equal(sweepEscalation[0]!.deliveryId, evSecondRoute.alert.deliveryId);
+});
+
+test('16. Regression (Round 3 #1 & #2): Immutable per-(deliveryId, attemptId) ledger, idempotent replay, conflict rejection, per-attempt receipt binding, monotonic delivery_unknown, and closed-check delete boundary', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const deliveryAccess = await Access.load(env.db, {
+    ...testPrincipal,
+    scopes: [...testPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  });
+
+  const check = await health.registerCheck(env.access, env.model, {
+    name: 'attempt-ledger-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:ledger-ops',
+  });
+  const ev = await health.evaluateCheck(env.access, env.model, { checkId: check.id });
+  const alertId = ev.alert.alertId!;
+  const deliveryId = ev.alert.deliveryId!;
+
+  // 1. Two concurrent identical rejections for attemptId = 'A' with receiptId = 'old-rejection' ->
+  //    BOTH succeed, exactly ONE is replayed: true, attempt_count === 1!
+  const payloadA = {
+    alertId,
+    deliveryId,
+    attemptId: 'A',
+    outcome: 'accepted' as const,
+    httpStatus: 200,
+    businessCode: 19024,
+    receiptId: 'old-rejection',
+  };
+  const [par1, par2] = await Promise.all([
+    health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadA),
+    health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadA),
+  ]);
+  assert.equal(par1.deliveryState, 'rejected');
+  assert.equal(par2.deliveryState, 'rejected');
+  assert.equal(par1.deliveryAttemptCount, 1);
+  assert.equal(par2.deliveryAttemptCount, 1);
+  assert.deepEqual([par1.replayed, par2.replayed].sort(), [false, true]);
+  assert.equal(par1.deliveryReceiptId, 'old-rejection');
+  assert.equal(par2.deliveryReceiptId, 'old-rejection');
+
+  // 2. Attempt 'B' (disconnect_after_send, NO receipt) ->
+  //    deliveryState === 'delivery_unknown', attemptCount === 2, lastDeliveryAttemptId === 'B',
+  //    and deliveryReceiptId === null (ZERO receipt mixing from 'A'!).
+  const recB = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId,
+    deliveryId,
+    attemptId: 'B',
+    outcome: 'disconnect_after_send',
+  });
+  assert.equal(recB.replayed, false);
+  assert.equal(recB.deliveryState, 'delivery_unknown');
+  assert.equal(recB.deliveryAttemptCount, 2);
+  assert.equal(recB.lastDeliveryAttemptId, 'B');
+  assert.equal(recB.deliveryReceiptId, null);
+
+  // Verify attempt ledger preserves A's 'old-rejection' AND B's null receipt independently!
+  const ledgerAfterB = await health.listAlertDeliveryAttempts(env.access, env.model, { alertId });
+  assert.equal(ledgerAfterB.length, 2);
+  assert.equal(ledgerAfterB[0]!.attemptId, 'A');
+  assert.equal(ledgerAfterB[0]!.attemptSequence, 1);
+  assert.equal(ledgerAfterB[0]!.receiptId, 'old-rejection');
+  assert.equal(ledgerAfterB[1]!.attemptId, 'B');
+  assert.equal(ledgerAfterB[1]!.attemptSequence, 2);
+  assert.equal(ledgerAfterB[1]!.receiptId, null);
+
+  // 3. Stale replay of attempt 'A' (rejected) AFTER 'B' (delivery_unknown) ->
+  //    returns 200 with replayed: true, ZERO attempt_count bump, ZERO overwrite of B's delivery_unknown,
+  //    and delete_data_health_check STILL fails closed with 409!
+  const staleReplayA = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadA);
+  assert.equal(staleReplayA.replayed, true);
+  assert.equal(staleReplayA.deliveryState, 'delivery_unknown');
+  assert.equal(staleReplayA.lastDeliveryAttemptId, 'B');
+  assert.equal(staleReplayA.deliveryAttemptCount, 2);
+  assert.equal(staleReplayA.deliveryReceiptId, null);
+  assert.equal(staleReplayA.attempt.attemptId, 'A');
+  assert.equal(staleReplayA.attempt.receiptId, 'old-rejection');
+  await assert.rejects(
+    () => health.deleteCheck(env.access, env.model, { checkId: check.id }),
+    err => err instanceof UnresolvedDataHealthDeliveriesError && err.reason === 'unresolved_data_health_deliveries',
+  );
+
+  // 4. Brand-new rejected attempt 'C' while alert is delivery_unknown ->
+  //    monotonic unresolved protection keeps alert in delivery_unknown (delete STILL 409)!
+  const recC = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId,
+    deliveryId,
+    attemptId: 'C',
+    outcome: 'transport_rejected',
+    httpStatus: 503,
+  });
+  assert.equal(recC.replayed, false);
+  assert.equal(recC.deliveryState, 'delivery_unknown');
+  assert.equal(recC.deliveryAttemptCount, 3);
+  assert.equal(recC.lastDeliveryAttemptId, 'C');
+  assert.equal(recC.deliveryReceiptId, null);
+  assert.equal(recC.attempt.resultingDeliveryState, 'rejected');
+  await assert.rejects(
+    () => health.deleteCheck(env.access, env.model, { checkId: check.id }),
+    err => err instanceof UnresolvedDataHealthDeliveriesError && err.reason === 'unresolved_data_health_deliveries',
+  );
+
+  // 5. Same attemptId 'A' with contradictory accepted payload -> MUST fail closed with 409 delivery_attempt_conflict!
+  await assert.rejects(
+    () =>
+      health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+        alertId,
+        deliveryId,
+        attemptId: 'A',
+        outcome: 'accepted',
+        httpStatus: 200,
+        businessCode: 0,
+        receiptId: 'om_contradictory_a',
+      }),
+    err => err instanceof DataHealthDeliveryConflictError && err.reason === 'delivery_attempt_conflict',
+  );
+
+  // 6. Winning attempt 'D' -> transitions to delivered; exact replay of 'D' returns 200 replayed: true (NOT 409!);
+  //    brand-new attempt 'E' rejects with 409 alert_already_delivered!
+  const payloadD = {
+    alertId,
+    deliveryId,
+    attemptId: 'D',
+    outcome: 'accepted' as const,
+    httpStatus: 200,
+    businessCode: 0,
+    receiptId: 'om_feishu_win_d',
+  };
+  const winD = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadD);
+  assert.equal(winD.replayed, false);
+  assert.equal(winD.deliveryState, 'delivered');
+  assert.equal(winD.deliveryAttemptCount, 4);
+  assert.equal(winD.deliveryReceiptId, 'om_feishu_win_d');
+
+  const replayD = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadD);
+  assert.equal(replayD.replayed, true);
+  assert.equal(replayD.deliveryState, 'delivered');
+  assert.equal(replayD.deliveryAttemptCount, 4);
+  assert.equal(replayD.deliveryReceiptId, 'om_feishu_win_d');
+
+  await assert.rejects(
+    () =>
+      health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+        alertId,
+        deliveryId,
+        attemptId: 'E',
+        outcome: 'transport_rejected',
+        httpStatus: 500,
+      }),
+    err => err instanceof DataHealthDeliveryConflictError && err.reason === 'alert_already_delivered',
+  );
+
+  // 7. Deleted-check closed-alert boundary: after deleting a check whose alert is `rejected`,
+  //    a brand-new `disconnect_after_send` attempt MUST fail with 409 `check_deleted_alert_closed`
+  //    (zero orphaned `delivery_unknown` rows), while exact replay of recorded attempt still succeeds!
+  const check2 = await health.registerCheck(env.access, env.model, {
+    name: 'deleted-check-closed-alert',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:closed-check',
+  });
+  const ev2 = await health.evaluateCheck(env.access, env.model, { checkId: check2.id });
+  const payloadR1 = {
+    alertId: ev2.alert.alertId!,
+    deliveryId: ev2.alert.deliveryId!,
+    attemptId: 'R1',
+    outcome: 'business_rejected' as const,
+    httpStatus: 200,
+    businessCode: 19024,
+  };
+  const rej2 = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadR1);
+  assert.equal(rej2.deliveryState, 'rejected');
+
+  await health.deleteCheck(env.access, env.model, { checkId: check2.id });
+
+  // Exact replay of R1 still returns 200 replayed: true cleanly!
+  const replayR1 = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, payloadR1);
+  assert.equal(replayR1.replayed, true);
+  assert.equal(replayR1.checkId, null);
+  assert.equal(replayR1.deliveryState, 'rejected');
+
+  // Brand-new attempt R2 (disconnect_after_send) MUST reject with 409 check_deleted_alert_closed!
+  await assert.rejects(
+    () =>
+      health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+        alertId: ev2.alert.alertId!,
+        deliveryId: ev2.alert.deliveryId!,
+        attemptId: 'R2',
+        outcome: 'disconnect_after_send',
+      }),
+    err => err instanceof DataHealthDeliveryConflictError && err.reason === 'check_deleted_alert_closed',
+  );
+  const sweptOrphans = await health.sweepPendingAlerts(env.access, env.model, {
+    states: ['pending', 'delivery_unknown'],
+    egressTarget: 'feishu:closed-check',
+  });
+  assert.equal(sweptOrphans.length, 0);
+});
+
+test('17. Regression (Round 3 #3): Structured sinks (feishu:*) strictly require numeric businessCode === 0 and reject "OK"/"ok"/"0"/null/undefined with 422 INVALID_DELIVERY_PROOF', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const deliveryAccess = await Access.load(env.db, {
+    ...testPrincipal,
+    scopes: [...testPrincipal.scopes, DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+  });
+
+  const feishuCheck = await health.registerCheck(env.access, env.model, {
+    name: 'strict-feishu-zero',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:test',
+  });
+  const evFeishu = await health.evaluateCheck(env.access, env.model, { checkId: feishuCheck.id });
+  const alertId = evFeishu.alert.alertId!;
+  const deliveryId = evFeishu.alert.deliveryId!;
+
+  // All non-numeric / string / null / missing businessCode proofs MUST fail closed with 422 INVALID_DELIVERY_PROOF!
+  for (const [idx, badCode] of ['OK', 'ok', '0', '', null, undefined].entries()) {
+    await assert.rejects(
+      () =>
+        health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+          alertId,
+          deliveryId,
+          attemptId: `bad-code-${idx}`,
+          outcome: 'accepted',
+          httpStatus: 200,
+          ...(badCode !== undefined ? { businessCode: badCode } : {}),
+          receiptId: `om_bad_${idx}`,
+        }),
+      err => err instanceof DataHealthDeliveryProofError && err.reason === 'INVALID_DELIVERY_PROOF',
+      `Structured sink feishu:test must reject businessCode=${JSON.stringify(badCode)} with 422`,
+    );
+  }
+  // Alert MUST remain untouched in pending sweep with 0 attempts!
+  const stillPending = await health.sweepPendingAlerts(env.access, env.model, { checkId: feishuCheck.id });
+  assert.equal(stillPending.length, 1);
+  assert.equal(stillPending[0]!.deliveryState, 'pending');
+  assert.equal(stillPending[0]!.deliveryAttemptCount, 0);
+  assert.equal((await health.listAlertDeliveryAttempts(env.access, env.model, { alertId })).length, 0);
+
+  // Explicit numeric 19024 still records `rejected` cleanly.
+  const numRej = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId,
+    deliveryId,
+    attemptId: 'num-rej-1',
+    outcome: 'accepted',
+    httpStatus: 200,
+    businessCode: 19024,
+  });
+  assert.equal(numRej.deliveryState, 'rejected');
+
+  // Explicit numeric 0 with 200 + receiptId transitions to `delivered`!
+  const numOk = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId,
+    deliveryId,
+    attemptId: 'num-ok-2',
+    outcome: 'accepted',
+    httpStatus: 200,
+    businessCode: 0,
+    receiptId: 'om_numeric_zero_ok',
+  });
+  assert.equal(numOk.deliveryState, 'delivered');
+  assert.equal(numOk.deliveryReceiptId, 'om_numeric_zero_ok');
+
+  // Generic HTTP-only webhook (non-structured sink) still accepts 2xx + receiptId without businessCode!
+  const webhookCheck = await health.registerCheck(env.access, env.model, {
+    name: 'generic-http-webhook',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'webhook:ops-alert',
+  });
+  const evWebhook = await health.evaluateCheck(env.access, env.model, { checkId: webhookCheck.id });
+  const whDelivered = await health.recordAlertDeliveryOutcome(deliveryAccess, env.model, {
+    alertId: evWebhook.alert.alertId!,
+    deliveryId: evWebhook.alert.deliveryId!,
+    attemptId: 'wh-att-1',
+    outcome: 'accepted',
+    httpStatus: 202,
+    receiptId: 'wh_receipt_1',
+  });
+  assert.equal(whDelivered.deliveryState, 'delivered');
+});
+
+test('18. Regression (Round 3 Static-1 & Static-2): Historical evaluation snapshots survive check kind mutation and suppressed readback matches immediate result 100%', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const { pipeline } = await createSamplePipeline(env, 'snap-pipe', 'id,name\n1,A\n');
+
+  const check = await health.registerCheck(env.access, env.model, {
+    name: 'snapshot-kind-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: { maxStalenessSeconds: 60 },
+    cooldownSeconds: 3600,
+    egressTarget: 'feishu:snapshot-route',
+  });
+
+  const t0 = new Date('2026-12-14T16:00:00.250Z');
+  const t1 = new Date('2026-12-14T16:01:00.500Z');
+  const t2 = new Date('2026-12-14T16:02:00.750Z');
+  const ev1 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t0 });
+  const ev2 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t1 });
+  const ev3 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t2 });
+
+  assert.equal(ev1.alert.action, 'emitted');
+  assert.equal(ev1.alert.suppressedCount, 0);
+  assert.equal(ev2.alert.action, 'suppressed');
+  assert.equal(ev2.alert.suppressedCount, 1);
+  assert.equal(ev3.alert.action, 'suppressed');
+  assert.equal(ev3.alert.suppressedCount, 2);
+
+  // Verify suppressed readback matches immediate evaluations 100% (including count, cooldownUntil ms, egressTarget)!
+  const readBeforeMutate = await health.listEvaluations(env.access, env.model, { checkId: check.id });
+  assert.equal(readBeforeMutate.length, 3);
+  assert.deepEqual(readBeforeMutate.find(e => e.id === ev1.id), ev1);
+  assert.deepEqual(readBeforeMutate.find(e => e.id === ev2.id), ev2);
+  assert.deepEqual(readBeforeMutate.find(e => e.id === ev3.id), ev3);
+
+  // Mutate the SAME check name from `freshness` -> `quarantine_spike`!
+  const mutated = await health.registerCheck(env.access, env.model, {
+    name: 'snapshot-kind-check',
+    kind: 'quarantine_spike',
+    target: { kind: 'ontology' },
+    config: { criticalThreshold: 5 },
+    cooldownSeconds: 300,
+    egressTarget: null,
+  });
+  assert.equal(mutated.id, check.id);
+  assert.equal(mutated.kind, 'quarantine_spike');
+
+  const t3 = new Date('2026-12-14T16:03:00.000Z');
+  const ev4 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t3 });
+  assert.equal(ev4.kind, 'quarantine_spike');
+  assert.equal(ev4.targetType, 'ontology');
+  assert.ok(ev4.timeSeriesRefs.quarantined_rows);
+
+  // Historical `ev1`/`ev2`/`ev3` MUST retain their original `freshness` kind, pipeline target snapshot,
+  // config snapshot, freshness TimeSeries refs, and exact suppressed counts/cooldownUntil timestamps!
+  const readAfterMutate = await health.listEvaluations(env.access, env.model, { checkId: check.id });
+  assert.equal(readAfterMutate.length, 4);
+  const h1 = readAfterMutate.find(e => e.id === ev1.id)!;
+  const h2 = readAfterMutate.find(e => e.id === ev2.id)!;
+  const h3 = readAfterMutate.find(e => e.id === ev3.id)!;
+  const h4 = readAfterMutate.find(e => e.id === ev4.id)!;
+
+  assert.deepEqual(h1, ev1);
+  assert.deepEqual(h2, ev2);
+  assert.deepEqual(h3, ev3);
+  assert.deepEqual(h4, ev4);
+  assert.equal(h1.kind, 'freshness');
+  assert.equal(h1.targetType, 'pipeline');
+  assert.equal(h1.targetId, pipeline.id);
+  assert.equal(h1.configSnapshot.maxStalenessSeconds, 60);
+  assert.ok(h1.timeSeriesRefs.staleness_seconds);
+  assert.equal(h1.timeSeriesRefs.quarantined_rows, undefined);
+  assert.equal(h2.alert.suppressedCount, 1);
+  assert.equal(h2.alert.cooldownUntil, ev1.alert.cooldownUntil);
+  assert.equal(h3.alert.suppressedCount, 2);
+  assert.equal(h3.alert.cooldownUntil, ev1.alert.cooldownUntil);
 });

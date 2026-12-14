@@ -1177,7 +1177,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
   {
     id: '0.20.2-native-data-health',
     phase: 'expand',
-    description: 'Create owner-RLS-protected native Data Health tables (data_health_checks, data_health_evaluations, data_health_alerts) and propagate RLS and non-owner grants',
+    description: 'Create owner-RLS-protected native Data Health tables (data_health_checks, data_health_evaluations, data_health_alerts, data_health_delivery_attempts) and propagate RLS and non-owner grants',
     onlineSafe: true,
     async apply(db, opts) {
       for (const ddl of dataHealthTableStatements(db.schema)) {

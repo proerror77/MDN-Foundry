@@ -31,7 +31,7 @@ const protectedTables = [
   'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations', 'solution_install_jobs', 'solution_installation_alignments',
   'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
-  'data_health_checks', 'data_health_evaluations', 'data_health_alerts',
+  'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>(['inbound_deliveries', 'inbound_stream_batches']);

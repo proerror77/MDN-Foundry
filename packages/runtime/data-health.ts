@@ -69,16 +69,39 @@ export const DATA_HEALTH_TABLES = [
   'data_health_checks',
   'data_health_evaluations',
   'data_health_alerts',
+  'data_health_delivery_attempts',
 ] as const;
 
 /**
  * Thrown when a trusted delivery adapter omits mandatory delivery proof fields
  * (`deliveryId`, `attemptId`, `httpStatus` 2xx, provider receipt `receiptId`/`providerMessageId`,
- * or explicit `businessCode === 0` for structured sinks). Maps to HTTP 422 while leaving alert
+ * or explicit numeric `businessCode === 0` for structured sinks). Maps to HTTP 422 while leaving alert
  * `delivery_state` unchanged in the sweep queue.
  */
 export class DataHealthDeliveryProofError extends InvalidInput {
   readonly reason = 'INVALID_DELIVERY_PROOF' as const;
+}
+
+export type DataHealthDeliveryConflictReason =
+  | 'delivery_attempt_conflict'
+  | 'alert_already_delivered'
+  | 'check_deleted_alert_closed'
+  | 'delivery_id_mismatch'
+  | 'local_inbox_alert_only';
+
+/**
+ * Thrown on immutable delivery attempt conflicts (contradictory payload for the same
+ * `(deliveryId, attemptId)`), brand-new attempts against an already-delivered alert or
+ * closed deleted-check alert, deliveryId mismatch, or external outcome writes to local-only alerts.
+ * Maps to HTTP 409 with machine-readable `reason`.
+ */
+export class DataHealthDeliveryConflictError extends Conflict {
+  constructor(
+    readonly reason: DataHealthDeliveryConflictReason,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 /**
@@ -405,12 +428,14 @@ export const recordAlertDeliveryServiceSchema = z.strictObject({
   attemptId: z.string().max(128).optional(),
   outcome: z.enum(['accepted', 'delivered', 'business_rejected', 'transport_rejected', 'disconnect_after_send']),
   httpStatus: z.number().int().min(100).max(599).optional(),
-  businessCode: z.union([z.number().int(), z.string().max(120)]).optional(),
+  businessCode: z.union([z.number().int(), z.string().max(120)]).nullable().optional(),
   receiptId: z.string().max(256).optional(),
   providerMessageId: z.string().max(256).optional(),
   receiptConfirmed: z.boolean().optional(),
   error: z.string().max(500).optional(),
 });
+
+export type DataHealthDeliveryOutcomeInput = z.output<typeof recordAlertDeliveryServiceSchema>['outcome'];
 
 // --- Output record interfaces ---
 
@@ -465,6 +490,10 @@ export interface DataHealthEvaluationRecord {
   checkId: string;
   checkName: string;
   kind: DataHealthKind;
+  targetType: string | null;
+  targetId: string | null;
+  targetSnapshot: Record<string, unknown>;
+  configSnapshot: Record<string, unknown>;
   status: DataHealthStatus;
   previousStatus: DataHealthStatus | null;
   statusCode: 0 | 1 | 2 | 3;
@@ -477,9 +506,28 @@ export interface DataHealthEvaluationRecord {
   recovered: boolean;
   alert: DataHealthAlertAction;
   timeSeriesWritten: number;
+  timeSeriesSeriesId: string;
   timeSeriesRefs: Record<string, TimeSeriesRef>;
   evaluatedBy: string;
   evaluatedAt: string;
+}
+
+export interface DataHealthDeliveryAttemptRecord {
+  id: string;
+  owner: string;
+  ontology: string;
+  alertId: string;
+  deliveryId: string;
+  attemptId: string;
+  attemptSequence: number;
+  outcome: DataHealthDeliveryOutcomeInput;
+  resultingDeliveryState: Exclude<DataHealthDeliveryState, 'pending'>;
+  httpStatus: number | null;
+  businessCode: string | null;
+  receiptId: string | null;
+  errorCode: string | null;
+  payloadFingerprint: string;
+  recordedAt: string;
 }
 
 export interface DataHealthAlertRecord {
@@ -516,6 +564,11 @@ export interface DataHealthAlertRecord {
   emittedAt: string;
   lastSeenAt: string;
   recoveredAt: string | null;
+}
+
+export interface DataHealthDeliveryRecordResult extends DataHealthAlertRecord {
+  replayed: boolean;
+  attempt: DataHealthDeliveryAttemptRecord;
 }
 
 export interface DataHealthMetricsReadResult {
@@ -612,7 +665,36 @@ export interface ExternalDeliveryClassification {
   deliveryState: Exclude<DataHealthDeliveryState, 'pending'>;
   businessCode: string | null;
   receiptId: string | null;
+  errorCode: string | null;
   reason: string | null;
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint over the canonicalized external delivery
+ * attempt payload so identical retries for `(deliveryId, attemptId)` replay idempotently
+ * while contradictory payloads fail closed with `409 delivery_attempt_conflict`.
+ */
+export function computeDeliveryAttemptFingerprint(
+  input: Omit<z.output<typeof recordAlertDeliveryServiceSchema>, 'alertId' | 'deliveryId' | 'attemptId'>,
+): string {
+  const canonical = {
+    outcome: input.outcome,
+    httpStatus: input.httpStatus ?? null,
+    businessCodeType:
+      input.businessCode === undefined
+        ? 'undefined'
+        : input.businessCode === null
+          ? 'null'
+          : typeof input.businessCode,
+    businessCode:
+      typeof input.businessCode === 'string'
+        ? input.businessCode.trim()
+        : input.businessCode ?? null,
+    receiptId: (input.receiptId ?? input.providerMessageId ?? '').trim() || null,
+    receiptConfirmed: input.receiptConfirmed ?? null,
+    error: input.error !== undefined ? truncateMessage(input.error) : null,
+  };
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
 /**
@@ -621,24 +703,30 @@ export interface ExternalDeliveryClassification {
  * Hard delivery-status invariants:
  * - Post-accept disconnect or unconfirmed/lost receipt NEVER silently transitions to `delivered`
  *   or drops the alert; it remains in reconcilable `delivery_unknown`.
- * - HTTP 200 (or any 2xx) with an explicit non-zero business rejection code (e.g., Feishu
+ * - HTTP 200 (or any 2xx) with an explicit non-zero numeric business rejection code (e.g., Feishu
  *   `code !== 0`) is NEVER recorded as `delivered`; it transitions to `rejected`.
  * - Non-2xx HTTP status or transport failure transitions to `rejected` (never `delivered`).
  * - Finalizing as `delivered` (`outcome = 'accepted' | 'delivered'`) REQUIRES explicit HTTP
  *   status `200..299`, a non-empty provider receipt (`receiptId` or `providerMessageId`), and
- *   for structured business-code sinks (e.g., `feishu:*`) explicit `businessCode === 0`;
- *   missing proof fails closed with `DataHealthDeliveryProofError` (HTTP 422), leaving
- *   `delivery_state` unchanged in the sweep queue.
+ *   for structured business-code sinks (e.g., `feishu:*`) explicit numeric `businessCode === 0`
+ *   (`typeof businessCode === 'number' && businessCode === 0`, strictly rejecting `"OK"`, `"ok"`,
+ *   `"0"`, `null`, `undefined`, etc. with HTTP 422 `INVALID_DELIVERY_PROOF` without mutating
+ *   `delivery_state` in the sweep queue).
  */
 export function classifyExternalDeliveryOutcome(
   input: Omit<z.output<typeof recordAlertDeliveryServiceSchema>, 'alertId' | 'deliveryId' | 'attemptId'>,
   egressTarget?: string | null,
 ): ExternalDeliveryClassification {
-  const rawBusinessCode = input.businessCode !== undefined ? String(input.businessCode).trim() : '';
+  const isStructuredSink = Boolean(egressTarget && requiresStructuredBusinessCode(egressTarget));
+  const rawBusinessCode =
+    input.businessCode !== undefined && input.businessCode !== null ? String(input.businessCode).trim() : '';
   const businessCode = rawBusinessCode.length > 0 ? rawBusinessCode : null;
-  const businessAccepted =
-    businessCode !== null && (businessCode === '0' || businessCode.toLowerCase() === 'ok');
-  const businessRejected = businessCode !== null && !businessAccepted;
+  const isExplicitNumericZero =
+    typeof input.businessCode === 'number' && Number.isInteger(input.businessCode) && input.businessCode === 0;
+  const isExplicitNumericNonZero =
+    typeof input.businessCode === 'number' && Number.isInteger(input.businessCode) && input.businessCode !== 0;
+  const genericBusinessAccepted =
+    isExplicitNumericZero || (businessCode !== null && (businessCode === '0' || businessCode.toLowerCase() === 'ok'));
   const isAcceptedOutcome = input.outcome === 'accepted' || input.outcome === 'delivered';
   const rawReceipt = (input.receiptId ?? input.providerMessageId ?? '').trim();
   const receiptId = rawReceipt.length > 0 ? rawReceipt : null;
@@ -651,6 +739,7 @@ export function classifyExternalDeliveryOutcome(
       deliveryState: 'delivery_unknown',
       businessCode,
       receiptId,
+      errorCode: input.outcome === 'disconnect_after_send' ? 'DISCONNECT_AFTER_SEND' : 'RECEIPT_UNCONFIRMED',
       reason: truncateMessage(
         input.error ??
           'Connection lost or receipt unconfirmed after send; delivery outcome unknown and requires reconciliation',
@@ -658,11 +747,13 @@ export function classifyExternalDeliveryOutcome(
     };
   }
 
-  if (input.outcome === 'business_rejected' || businessRejected) {
+  const genericBusinessRejected = !isStructuredSink && businessCode !== null && !genericBusinessAccepted;
+  if (input.outcome === 'business_rejected' || isExplicitNumericNonZero || genericBusinessRejected) {
     return {
       deliveryState: 'rejected',
       businessCode,
       receiptId,
+      errorCode: businessCode ? `BUSINESS_REJECTED:${businessCode}` : 'BUSINESS_REJECTED',
       reason: truncateMessage(
         input.error ??
           `External sink returned business rejection (httpStatus=${input.httpStatus ?? 'unknown'}, businessCode=${businessCode ?? 'unknown'})`,
@@ -678,6 +769,7 @@ export function classifyExternalDeliveryOutcome(
       deliveryState: 'rejected',
       businessCode,
       receiptId,
+      errorCode: input.httpStatus !== undefined ? `HTTP_${input.httpStatus}` : 'TRANSPORT_REJECTED',
       reason: truncateMessage(
         input.error ?? `External sink rejected delivery (httpStatus=${input.httpStatus ?? 'unknown'})`,
       ),
@@ -695,9 +787,9 @@ export function classifyExternalDeliveryOutcome(
       'Accepted external delivery requires a non-empty provider confirmation receipt (receiptId or providerMessageId)',
     );
   }
-  if (egressTarget && requiresStructuredBusinessCode(egressTarget) && !businessAccepted) {
+  if (isStructuredSink && !isExplicitNumericZero) {
     throw new DataHealthDeliveryProofError(
-      `Accepted external delivery for structured sink "${egressTarget}" requires explicit businessCode === 0`,
+      `Accepted external delivery for structured sink "${egressTarget}" requires explicit numeric businessCode === 0`,
     );
   }
 
@@ -705,6 +797,7 @@ export function classifyExternalDeliveryOutcome(
     deliveryState: 'delivered',
     businessCode,
     receiptId,
+    errorCode: null,
     reason: null,
   };
 }
@@ -840,6 +933,13 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       owner text NOT NULL,
       ontology text NOT NULL,
       check_id uuid NOT NULL REFERENCES ${schema}.data_health_checks(id) ON DELETE CASCADE,
+      check_name text NOT NULL DEFAULT '',
+      check_kind text NOT NULL DEFAULT 'freshness'
+        CHECK (check_kind IN ('freshness', 'quarantine_spike', 'consumer_lag')),
+      target_type text,
+      target_id text,
+      check_target jsonb NOT NULL DEFAULT '{}'::jsonb,
+      check_config jsonb NOT NULL DEFAULT '{}'::jsonb,
       status text NOT NULL CHECK (status IN ('healthy', 'warning', 'critical', 'error')),
       previous_status text CHECK (previous_status IS NULL OR previous_status IN ('healthy', 'warning', 'critical', 'error')),
       status_code smallint NOT NULL CHECK (status_code IN (0, 1, 2, 3)),
@@ -853,7 +953,12 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       alert_action text NOT NULL CHECK (alert_action IN ('none', 'emitted', 'suppressed')),
       dedup_key text,
       notification_id uuid,
+      alert_egress_target text,
+      alert_suppressed_count integer NOT NULL DEFAULT 0 CHECK (alert_suppressed_count >= 0),
+      alert_cooldown_until timestamptz,
       time_series_written integer NOT NULL DEFAULT 0,
+      timeseries_series_id text,
+      time_series_refs jsonb NOT NULL DEFAULT '{}'::jsonb,
       evaluated_by text NOT NULL,
       evaluated_at timestamptz NOT NULL DEFAULT now()
     )`,
@@ -894,6 +999,27 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       UNIQUE (owner, ontology, check_id, alert_sequence),
       UNIQUE (owner, ontology, delivery_id)
     )`,
+    `CREATE TABLE IF NOT EXISTS ${schema}.data_health_delivery_attempts (
+      id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      ontology text NOT NULL,
+      alert_id uuid NOT NULL REFERENCES ${schema}.data_health_alerts(id) ON DELETE CASCADE,
+      delivery_id text NOT NULL,
+      attempt_id text NOT NULL,
+      attempt_sequence integer NOT NULL CHECK (attempt_sequence >= 1),
+      outcome text NOT NULL
+        CHECK (outcome IN ('accepted', 'delivered', 'business_rejected', 'transport_rejected', 'disconnect_after_send')),
+      resulting_delivery_state text NOT NULL
+        CHECK (resulting_delivery_state IN ('delivered', 'delivery_unknown', 'rejected')),
+      http_status integer,
+      business_code text,
+      receipt_id text,
+      error_code text,
+      payload_fingerprint text NOT NULL,
+      recorded_at timestamptz NOT NULL,
+      UNIQUE (owner, alert_id, delivery_id, attempt_id),
+      UNIQUE (owner, alert_id, attempt_sequence)
+    )`,
   ];
 }
 
@@ -922,6 +1048,11 @@ export const DATA_HEALTH_INDEXES: readonly { name: string; table: string; defini
     name: 'data_health_alerts_delivery_backlog_idx',
     table: 'data_health_alerts',
     definition: "(owner, ontology, delivery_state, emitted_at ASC) WHERE delivery_state IN ('pending', 'delivery_unknown')",
+  },
+  {
+    name: 'data_health_delivery_attempts_alert_idx',
+    table: 'data_health_delivery_attempts',
+    definition: '(owner, ontology, alert_id, attempt_sequence ASC)',
   },
 ];
 
@@ -972,6 +1103,57 @@ function mapCheckRow(row: Record<string, unknown>): DataHealthCheckRecord {
     createdBy: String(row.created_by),
     createdAt: iso(row.created_at)!,
     updatedAt: iso(row.updated_at)!,
+  };
+}
+
+function extractTargetIdentity(
+  rawTarget: Record<string, unknown>,
+  ontologyId: string,
+): { targetType: string | null; targetId: string | null } {
+  const kind = typeof rawTarget.kind === 'string' && rawTarget.kind.trim() ? rawTarget.kind.trim() : null;
+  if (!kind) return { targetType: null, targetId: null };
+  switch (kind) {
+    case 'pipeline':
+      return { targetType: kind, targetId: typeof rawTarget.pipelineId === 'string' ? rawTarget.pipelineId : null };
+    case 'data_connection':
+      return { targetType: kind, targetId: typeof rawTarget.connectionName === 'string' ? rawTarget.connectionName : null };
+    case 'object_type':
+      return { targetType: kind, targetId: typeof rawTarget.objectType === 'string' ? rawTarget.objectType : null };
+    case 'datasource':
+      return { targetType: kind, targetId: typeof rawTarget.datasource === 'string' ? rawTarget.datasource : null };
+    case 'ontology':
+      return { targetType: kind, targetId: ontologyId };
+    case 'all_consumers':
+      return { targetType: kind, targetId: 'all' };
+    case 'consumer_kind':
+      return { targetType: kind, targetId: typeof rawTarget.consumerKind === 'string' ? rawTarget.consumerKind : null };
+    case 'consumer': {
+      const ck = typeof rawTarget.consumerKind === 'string' ? rawTarget.consumerKind : '';
+      const cid = typeof rawTarget.consumerId === 'string' ? rawTarget.consumerId : '';
+      return { targetType: kind, targetId: ck && cid ? `${ck}:${cid}` : cid || ck || null };
+    }
+    default:
+      return { targetType: kind, targetId: null };
+  }
+}
+
+function mapDeliveryAttemptRow(row: Record<string, unknown>): DataHealthDeliveryAttemptRecord {
+  return {
+    id: String(row.id),
+    owner: String(row.owner),
+    ontology: String(row.ontology),
+    alertId: String(row.alert_id),
+    deliveryId: String(row.delivery_id),
+    attemptId: String(row.attempt_id),
+    attemptSequence: Number(row.attempt_sequence),
+    outcome: row.outcome as DataHealthDeliveryOutcomeInput,
+    resultingDeliveryState: row.resulting_delivery_state as Exclude<DataHealthDeliveryState, 'pending'>,
+    httpStatus: num(row.http_status),
+    businessCode: row.business_code == null ? null : String(row.business_code),
+    receiptId: row.receipt_id == null ? null : String(row.receipt_id),
+    errorCode: row.error_code == null ? null : String(row.error_code),
+    payloadFingerprint: String(row.payload_fingerprint),
+    recordedAt: iso(row.recorded_at)!,
   };
 }
 
@@ -1537,12 +1719,13 @@ export class DataHealthEngine {
 
     return this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query<Record<string, unknown>>(
-        `SELECT e.*, c.name AS check_name, c.kind AS check_kind,
+        `SELECT e.*,
+                coalesce(nullif(e.check_name, ''), c.name, '') AS resolved_check_name,
+                coalesce(e.check_kind, c.kind, 'freshness') AS resolved_check_kind,
                 a.id AS alert_id, a.delivery_id AS alert_delivery_id,
-                a.delivery_state AS alert_delivery_state, a.egress_target AS alert_egress_target,
-                a.suppressed_count AS alert_suppressed_count, a.cooldown_until AS alert_cooldown_until
+                a.delivery_state AS alert_delivery_state, a.egress_target AS joined_alert_egress_target
          FROM ${this.db.schema}.data_health_evaluations e
-         JOIN ${this.db.schema}.data_health_checks c ON c.id = e.check_id
+         LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = e.check_id
          LEFT JOIN ${this.db.schema}.data_health_alerts a ON a.evaluation_id = e.id
          WHERE ${clauses.join(' AND ')}
          ORDER BY e.evaluated_at DESC, e.id DESC
@@ -1552,14 +1735,34 @@ export class DataHealthEngine {
       return res.rows.map(row => {
         const checkId = String(row.check_id);
         const ontology = String(row.ontology);
-        const kind = row.check_kind as DataHealthKind;
+        const kind = row.resolved_check_kind as DataHealthKind;
+        const storedRefs = asRecord(row.time_series_refs);
+        const timeSeriesRefs =
+          Object.keys(storedRefs).length > 0
+            ? (storedRefs as Record<string, TimeSeriesRef>)
+            : dataHealthTimeSeriesRefs(ontology, checkId, kind);
+        const timeSeriesSeriesId =
+          row.timeseries_series_id == null
+            ? dataHealthSeriesId(ontology, checkId, 'status_code')
+            : String(row.timeseries_series_id);
+        const alertAction = row.alert_action as 'none' | 'emitted' | 'suppressed';
+        const egressTarget =
+          row.alert_egress_target != null
+            ? String(row.alert_egress_target)
+            : row.joined_alert_egress_target != null
+              ? String(row.joined_alert_egress_target)
+              : null;
         return {
           id: String(row.id),
           owner: String(row.owner),
           ontology,
           checkId,
-          checkName: String(row.check_name),
+          checkName: String(row.resolved_check_name ?? ''),
           kind,
+          targetType: row.target_type == null ? null : String(row.target_type),
+          targetId: row.target_id == null ? null : String(row.target_id),
+          targetSnapshot: asRecord(row.check_target),
+          configSnapshot: asRecord(row.check_config),
           status: row.status as DataHealthStatus,
           previousStatus: (row.previous_status as DataHealthStatus | null) ?? null,
           statusCode: Number(row.status_code) as 0 | 1 | 2 | 3,
@@ -1571,18 +1774,19 @@ export class DataHealthEngine {
           details: asRecord(row.details),
           recovered: Boolean(row.recovered),
           alert: {
-            action: row.alert_action as 'none' | 'emitted' | 'suppressed',
+            action: alertAction,
             dedupKey: row.dedup_key == null ? null : String(row.dedup_key),
             alertId: row.alert_id == null ? null : String(row.alert_id),
             notificationId: row.notification_id == null ? null : String(row.notification_id),
             deliveryId: row.alert_delivery_id == null ? null : String(row.alert_delivery_id),
             deliveryState: (row.alert_delivery_state as DataHealthDeliveryState | null) ?? null,
-            egressTarget: row.alert_egress_target == null ? null : String(row.alert_egress_target),
+            egressTarget,
             suppressedCount: Number(row.alert_suppressed_count ?? 0),
             cooldownUntil: iso(row.alert_cooldown_until),
           },
           timeSeriesWritten: Number(row.time_series_written ?? 0),
-          timeSeriesRefs: dataHealthTimeSeriesRefs(ontology, checkId, kind),
+          timeSeriesSeriesId,
+          timeSeriesRefs,
           evaluatedBy: String(row.evaluated_by),
           evaluatedAt: iso(row.evaluated_at)!,
         };
@@ -1805,26 +2009,68 @@ export class DataHealthEngine {
   }
 
   /**
+   * Lists immutable external delivery attempts recorded for an alert in monotonic sequence order.
+   */
+  async listAlertDeliveryAttempts(
+    access: Access,
+    model: PublishedOntology,
+    raw: { alertId: string; limit?: number },
+  ): Promise<DataHealthDeliveryAttemptRecord[]> {
+    this.assertLive(model);
+    const alertId = z.uuid().parse(raw.alertId);
+    const limit = z.number().int().min(1).max(200).default(100).parse(raw.limit);
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query<Record<string, unknown>>(
+        `SELECT *
+         FROM ${this.db.schema}.data_health_delivery_attempts
+         WHERE owner=$1 AND ontology=$2 AND alert_id=$3
+         ORDER BY attempt_sequence ASC
+         LIMIT $4`,
+        [scopeOwner, model.document.id, alertId, limit],
+      );
+      return res.rows.map(mapDeliveryAttemptRow);
+    });
+  }
+
+  /**
    * Records an external egress delivery attempt outcome for a Data Health alert (reserved for F3).
    *
-   * Security & Proof Invariants:
+   * Security, Idempotency & Proof Invariants:
    * - Gated strictly to callers holding the dedicated trusted delivery authority scope
    *   `data_health:delivery:write` (ordinary business operators receive 403 `PermissionDenied`).
    * - Requires bound non-empty `deliveryId` (strictly matched against the alert's immutable
-   *   `delivery_id`, returning 409 on mismatch) and non-empty `attemptId`.
+   *   `delivery_id`, returning 409 `delivery_id_mismatch` on mismatch) and non-empty `attemptId`.
+   * - Persists every distinct `(owner, alert_id, delivery_id, attempt_id)` into the immutable
+   *   `data_health_delivery_attempts` ledger:
+   *   - Identical canonical replay (`payload_fingerprint` match) returns `200` with `replayed: true`,
+   *     current authoritative alert state, ZERO increment to `delivery_attempt_count`, and ZERO
+   *     overwrite of `data_health_alerts` (even after newer attempts or `delivered` finalization).
+   *   - Contradictory payload/outcome for an already-recorded `attemptId` fails closed with
+   *     `409 delivery_attempt_conflict`.
+   *   - Brand-new attempts against an already-`delivered` alert fail closed with
+   *     `409 alert_already_delivered`.
+   *   - Brand-new attempts against a deleted check's closed alert (`check_id IS NULL`) fail closed
+   *     with `409 check_deleted_alert_closed`, preventing orphaned `delivery_unknown` rows.
+   *   - Monotonic unresolved protection: while an alert is `delivery_unknown`, a brand-new `rejected`
+   *     attempt is appended to the ledger without downgrading `delivery_state` from `delivery_unknown`
+   *     to `rejected`, keeping `delete_data_health_check` blocked with `409` until resolved.
+   * - Receipts are strictly bound per attempt (`delivery_receipt_id` is set directly from the new
+   *   attempt's receipt without `COALESCE` inheritance from prior attempts).
    * - Finalizing as `delivered` requires explicit 2xx `httpStatus`, non-empty provider receipt
-   *   (`receiptId` or `providerMessageId`), and for structured business-code sinks (e.g. Feishu)
-   *   explicit `businessCode === 0`; missing proof fails closed with 422
-   *   (`DataHealthDeliveryProofError`), leaving `delivery_state` untouched in the sweep queue.
-   * - HTTP 200 with non-zero business code is NEVER `delivered` (`rejected`); post-accept
-   *   disconnects / unconfirmed receipts remain in reconcilable `delivery_unknown`.
+   *   (`receiptId` or `providerMessageId`), and for structured business-code sinks (e.g. `feishu:*`)
+   *   explicit numeric `businessCode === 0`; missing/invalid proof fails closed with `422
+   *   INVALID_DELIVERY_PROOF`, leaving `delivery_state` and the attempt ledger untouched.
    */
   async recordAlertDeliveryOutcome(
     access: Access,
     model: PublishedOntology,
     raw: unknown,
     options?: EvaluateDataHealthOptions,
-  ): Promise<DataHealthAlertRecord> {
+  ): Promise<DataHealthDeliveryRecordResult> {
     this.assertLive(model);
     requireScope(access.principal, DATA_HEALTH_DELIVERY_WRITE_SCOPE);
     const scopeOwner = access.principal.owner;
@@ -1852,6 +2098,16 @@ export class DataHealthEngine {
 
     const attemptedAt = options?.now ? new Date(options.now.getTime()) : this.clock();
     const attemptedAtIso = attemptedAt.toISOString();
+    const payloadInput = {
+      outcome: input.outcome,
+      httpStatus: input.httpStatus,
+      businessCode: input.businessCode,
+      receiptId: input.receiptId,
+      providerMessageId: input.providerMessageId,
+      receiptConfirmed: input.receiptConfirmed,
+      error: input.error,
+    };
+    const payloadFingerprint = computeDeliveryAttemptFingerprint(payloadInput);
 
     return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
@@ -1868,50 +2124,132 @@ export class DataHealthEngine {
         ).rows[0];
         if (!existing) throw new NotFound('Data health alert not found');
         if (existing.egress_target == null) {
-          throw new Conflict('Cannot record external delivery outcome for a local-inbox-only alert');
+          throw new DataHealthDeliveryConflictError(
+            'local_inbox_alert_only',
+            'Cannot record external delivery outcome for a local-inbox-only alert',
+          );
         }
         if (String(existing.delivery_id) !== deliveryId) {
-          throw new Conflict(
+          throw new DataHealthDeliveryConflictError(
+            'delivery_id_mismatch',
             `Delivery ID mismatch for alert ${input.alertId}: provided "${deliveryId}" does not match persisted delivery_id`,
           );
         }
+
+        // 1. Check immutable per-(owner, alert_id, delivery_id, attempt_id) attempt ledger first!
+        const existingAttempt = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT *
+             FROM ${this.db.schema}.data_health_delivery_attempts
+             WHERE owner=$1 AND alert_id=$2 AND delivery_id=$3 AND attempt_id=$4`,
+            [scopeOwner, input.alertId, deliveryId, attemptId],
+            client,
+          )
+        ).rows[0];
+        if (existingAttempt) {
+          if (String(existingAttempt.payload_fingerprint) !== payloadFingerprint) {
+            throw new DataHealthDeliveryConflictError(
+              'delivery_attempt_conflict',
+              `Delivery attempt "${attemptId}" for delivery "${deliveryId}" was already recorded with a different payload/outcome`,
+            );
+          }
+          // Exact idempotent replay: ZERO attempt_count increment, ZERO overwrite of authoritative alert state!
+          return {
+            ...mapAlertRow(existing),
+            replayed: true,
+            attempt: mapDeliveryAttemptRow(existingAttempt),
+          };
+        }
+
+        // 2. Brand-new attempt boundary guards:
         if (existing.delivery_state === 'delivered') {
-          throw new Conflict('Data health alert delivery is already finalized as delivered');
+          throw new DataHealthDeliveryConflictError(
+            'alert_already_delivered',
+            'Data health alert delivery is already finalized as delivered',
+          );
+        }
+        if (existing.check_id == null) {
+          throw new DataHealthDeliveryConflictError(
+            'check_deleted_alert_closed',
+            `Cannot record new delivery attempt "${attemptId}" for alert ${input.alertId}: parent data health check was deleted and alert is closed`,
+          );
         }
 
         const egressTarget = String(existing.egress_target);
-        const classification = classifyExternalDeliveryOutcome(
-          {
-            outcome: input.outcome,
-            httpStatus: input.httpStatus,
-            businessCode: input.businessCode,
-            receiptId: input.receiptId,
-            providerMessageId: input.providerMessageId,
-            receiptConfirmed: input.receiptConfirmed,
-            error: input.error,
-          },
-          egressTarget,
-        );
+        const classification = classifyExternalDeliveryOutcome(payloadInput, egressTarget);
+
+        // 3. Insert immutable attempt row with strictly monotonic attempt_sequence!
+        const seqStats = (
+          await this.db.query<{ cnt: number; max_seq: number }>(
+            `SELECT count(*)::int AS cnt, coalesce(max(attempt_sequence), 0)::int AS max_seq
+             FROM ${this.db.schema}.data_health_delivery_attempts
+             WHERE owner=$1 AND alert_id=$2`,
+            [scopeOwner, input.alertId],
+            client,
+          )
+        ).rows[0] ?? { cnt: 0, max_seq: 0 };
+        const nextSequence = Number(seqStats.max_seq) + 1;
+        const nextAttemptCount = Number(seqStats.cnt) + 1;
+
+        const insertedAttempt = (
+          await this.db.query<Record<string, unknown>>(
+            `INSERT INTO ${this.db.schema}.data_health_delivery_attempts (
+               id, owner, ontology, alert_id, delivery_id, attempt_id, attempt_sequence,
+               outcome, resulting_delivery_state, http_status, business_code, receipt_id,
+               error_code, payload_fingerprint, recorded_at
+             )
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz)
+             RETURNING *`,
+            [
+              randomUUID(),
+              scopeOwner,
+              model.document.id,
+              input.alertId,
+              deliveryId,
+              attemptId,
+              nextSequence,
+              input.outcome,
+              classification.deliveryState,
+              input.httpStatus ?? null,
+              classification.businessCode,
+              classification.receiptId,
+              classification.errorCode,
+              payloadFingerprint,
+              attemptedAtIso,
+            ],
+            client,
+          )
+        ).rows[0]!;
+
+        // 4. Authoritative alert update:
+        // - Monotonic unresolved protection: NEVER downgrade `delivery_unknown` to `rejected` on a new attempt!
+        // - Per-attempt receipt binding: set `delivery_receipt_id` directly to THIS attempt's receipt (NO COALESCE)!
+        // - `delivery_attempt_count` strictly equals COUNT(*) of distinct recorded attempts!
+        const nextAlertDeliveryState: DataHealthDeliveryState =
+          existing.delivery_state === 'delivery_unknown' && classification.deliveryState === 'rejected'
+            ? 'delivery_unknown'
+            : classification.deliveryState;
 
         const updated = (
           await this.db.query<Record<string, unknown>>(
             `UPDATE ${this.db.schema}.data_health_alerts
              SET delivery_state = $4,
-                 delivery_attempt_count = delivery_attempt_count + 1,
-                 last_delivery_attempt_id = $5,
-                 delivery_receipt_id = COALESCE($6, delivery_receipt_id),
-                 delivery_http_status = $7,
-                 delivery_business_code = $8,
-                 delivery_error = $9,
-                 last_delivery_attempt_at = $10::timestamptz,
-                 delivered_at = CASE WHEN $4 = 'delivered' THEN $10::timestamptz ELSE NULL END
+                 delivery_attempt_count = $5,
+                 last_delivery_attempt_id = $6,
+                 delivery_receipt_id = $7,
+                 delivery_http_status = $8,
+                 delivery_business_code = $9,
+                 delivery_error = $10,
+                 last_delivery_attempt_at = $11::timestamptz,
+                 delivered_at = CASE WHEN $4 = 'delivered' THEN $11::timestamptz ELSE NULL END
              WHERE owner=$1 AND ontology=$2 AND id=$3
              RETURNING *`,
             [
               scopeOwner,
               model.document.id,
               input.alertId,
-              classification.deliveryState,
+              nextAlertDeliveryState,
+              nextAttemptCount,
               attemptId,
               classification.receiptId,
               input.httpStatus ?? null,
@@ -1923,7 +2261,11 @@ export class DataHealthEngine {
           )
         ).rows[0]!;
         this.db.recordTouchedScope(client, scopeOwner);
-        return mapAlertRow({ ...updated, check_name: existing.check_name });
+        return {
+          ...mapAlertRow({ ...updated, check_name: existing.check_name }),
+          replayed: false,
+          attempt: mapDeliveryAttemptRow(insertedAttempt),
+        };
       }),
     );
   }
@@ -2077,19 +2419,43 @@ export class DataHealthEngine {
       }
     }
 
-    // 3. Persist immutable evaluation row first (so `data_health_alerts.evaluation_id` FK resolves).
+    // 3. Persist immutable evaluation row with evaluation-time check/target/config/TimeSeries & alert snapshot!
+    const targetSnapshot = asRecord(checkRow.target);
+    const configSnapshot = asRecord(checkRow.config);
+    const { targetType, targetId } = extractTargetIdentity(targetSnapshot, ontologyId);
+    const evalTimeSeriesSeriesId = dataHealthSeriesId(ontologyId, checkId, 'status_code');
+    const evalTimeSeriesRefs = dataHealthTimeSeriesRefs(ontologyId, checkId, kind);
+    const evalAlertEgressTarget = alertAction === 'none' ? null : egressTarget;
+    const evalAlertCooldownUntil = nextCooldownUntil ? nextCooldownUntil.toISOString() : null;
+
     await this.db.query(
       `INSERT INTO ${this.db.schema}.data_health_evaluations (
-         id, owner, ontology, check_id, status, previous_status, status_code, reason_code,
+         id, owner, ontology, check_id, check_name, check_kind, target_type, target_id,
+         check_target, check_config,
+         status, previous_status, status_code, reason_code,
          measured_value, threshold, unit, message, details, recovered,
-         alert_action, dedup_key, notification_id, time_series_written, evaluated_by, evaluated_at
+         alert_action, dedup_key, notification_id, alert_egress_target, alert_suppressed_count, alert_cooldown_until,
+         time_series_written, timeseries_series_id, time_series_refs, evaluated_by, evaluated_at
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20::timestamptz)`,
+       VALUES (
+         $1,$2,$3,$4,$5,$6,$7,$8,
+         $9::jsonb,$10::jsonb,
+         $11,$12,$13,$14,
+         $15,$16,$17,$18,$19::jsonb,$20,
+         $21,$22,$23,$24,$25,$26::timestamptz,
+         $27,$28,$29::jsonb,$30,$31::timestamptz
+       )`,
       [
         evaluationId,
         scopeOwner,
         ontologyId,
         checkId,
+        checkName,
+        kind,
+        targetType,
+        targetId,
+        JSON.stringify(targetSnapshot),
+        JSON.stringify(configSnapshot),
         outcome.status,
         previousStatus,
         statusCode,
@@ -2103,7 +2469,12 @@ export class DataHealthEngine {
         alertAction,
         dedupKey,
         notificationId,
+        evalAlertEgressTarget,
+        nextSuppressedCount,
+        evalAlertCooldownUntil,
         metricsToWrite.length,
+        evalTimeSeriesSeriesId,
+        JSON.stringify(evalTimeSeriesRefs),
         access.actorOwner,
         tsIso,
       ],
@@ -2291,6 +2662,10 @@ export class DataHealthEngine {
       checkId,
       checkName,
       kind,
+      targetType,
+      targetId,
+      targetSnapshot,
+      configSnapshot,
       status: outcome.status,
       previousStatus,
       statusCode,
@@ -2308,12 +2683,13 @@ export class DataHealthEngine {
         notificationId,
         deliveryId,
         deliveryState: alertDeliveryState,
-        egressTarget: alertAction === 'emitted' ? egressTarget : null,
+        egressTarget: evalAlertEgressTarget,
         suppressedCount: nextSuppressedCount,
-        cooldownUntil: nextCooldownUntil ? nextCooldownUntil.toISOString() : null,
+        cooldownUntil: evalAlertCooldownUntil,
       },
       timeSeriesWritten: metricsToWrite.length,
-      timeSeriesRefs: dataHealthTimeSeriesRefs(ontologyId, checkId, kind),
+      timeSeriesSeriesId: evalTimeSeriesSeriesId,
+      timeSeriesRefs: evalTimeSeriesRefs,
       evaluatedBy: access.actorOwner,
       evaluatedAt: tsIso,
     };

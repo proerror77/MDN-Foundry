@@ -303,14 +303,25 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
 
   // 5. Re-evaluate immediately inside 600s cooldown -> suppressed (still 1 notification in inbox!)
   const evSuppressed = await svc<{
+    id: string;
     status: string;
-    alert: { action: string; suppressedCount: number; notificationId: string | null };
+    alert: { action: string; suppressedCount: number; cooldownUntil: string | null; notificationId: string | null };
   }>('evaluate_data_health_check', { checkId: freshCheck.id });
   assert.equal(evSuppressed.status, 'critical');
   assert.equal(evSuppressed.alert.action, 'suppressed');
   assert.equal(evSuppressed.alert.suppressedCount, 1);
+  assert.ok(evSuppressed.alert.cooldownUntil);
   assert.equal(evSuppressed.alert.notificationId, null);
   assert.equal((await svc<{ items: unknown[] }>('process_notifications', {})).items.length, 1);
+  // Round-3 Static-2 E2E: list_data_health_evaluations readback MUST match suppressed count & cooldownUntil!
+  const evalReadback = await svc<{
+    items: Array<{ id: string; alert: { action: string; suppressedCount: number; cooldownUntil: string | null } }>;
+  }>('list_data_health_evaluations', { checkId: freshCheck.id });
+  const suppressedRow = evalReadback.items.find(e => e.id === evSuppressed.id);
+  assert.ok(suppressedRow);
+  assert.equal(suppressedRow!.alert.action, 'suppressed');
+  assert.equal(suppressedRow!.alert.suppressedCount, 1);
+  assert.equal(suppressedRow!.alert.cooldownUntil, evSuppressed.alert.cooldownUntil);
 
   // 6. Recovery: run a new fresh pipeline build -> evaluate -> healthy + recovered + TimeSeries trend [0, 2, 2, 0]
   const snap2 = await svc<{ id: string }>('capture_input_snapshot', { connectionName: 'telemetry-csv' });
@@ -430,25 +441,72 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   assert.equal(blockedDeletePending.status, 409);
   assert.equal(blockedDeletePending.json.reason, 'unresolved_data_health_deliveries');
 
-  // HTTP 200 + Feishu businessCode 19024 -> `rejected` (NEVER `delivered`)
-  const bizRej = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string }>(
-    'record_data_health_alert_delivery',
-    {
-      alertId: extEval.alert.alertId,
-      deliveryId: extEval.alert.deliveryId,
-      attemptId: 'e2e-att-1',
-      outcome: 'accepted',
-      httpStatus: 200,
-      businessCode: 19024,
-    },
-    deliveryToken,
+  // Round-3 #3: Structured Feishu sink MUST reject string businessCode: "OK" / "0" with 422 INVALID_DELIVERY_PROOF (stays pending!)
+  for (const badCode of ['OK', 'ok', '0']) {
+    const badCodeRes = await svcRaw(
+      'record_data_health_alert_delivery',
+      {
+        alertId: extEval.alert.alertId,
+        deliveryId: extEval.alert.deliveryId,
+        attemptId: `e2e-bad-${badCode}`,
+        outcome: 'accepted',
+        httpStatus: 200,
+        businessCode: badCode,
+        receiptId: 'om_bad_code_str',
+      },
+      deliveryToken,
+    );
+    assert.equal(badCodeRes.status, 422);
+    assert.equal(badCodeRes.json.code, 'INVALID_INPUT');
+    assert.equal(badCodeRes.json.reason, 'INVALID_DELIVERY_PROOF');
+    assert.equal(badCodeRes.json.retryable, false);
+  }
+  assert.equal(
+    (await svc<{ items: unknown[] }>('sweep_data_health_alert_backlog', { checkId: extCheck.id })).items.length,
+    1,
   );
-  assert.equal(bizRej.deliveryState, 'rejected');
-  assert.equal(bizRej.deliveryAttemptCount, 1);
-  assert.equal(bizRej.deliveryId, extEval.alert.deliveryId);
 
-  // Post-accept disconnect -> `delivery_unknown` (delete STILL blocked with 409!)
-  const lostReceipt = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string }>(
+  // Round-3 #1: Two parallel identical rejections for `e2e-att-1` (`receiptId: 'old-rejection'`) ->
+  // BOTH 200, exactly one `replayed: true`, `deliveryAttemptCount === 1`!
+  const att1Payload = {
+    alertId: extEval.alert.alertId,
+    deliveryId: extEval.alert.deliveryId,
+    attemptId: 'e2e-att-1',
+    outcome: 'accepted',
+    httpStatus: 200,
+    businessCode: 19024,
+    receiptId: 'old-rejection',
+  };
+  const [parRej1, parRej2] = await Promise.all([
+    svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string; deliveryReceiptId: string | null; replayed: boolean }>(
+      'record_data_health_alert_delivery',
+      att1Payload,
+      deliveryToken,
+    ),
+    svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string; deliveryReceiptId: string | null; replayed: boolean }>(
+      'record_data_health_alert_delivery',
+      att1Payload,
+      deliveryToken,
+    ),
+  ]);
+  assert.equal(parRej1.deliveryState, 'rejected');
+  assert.equal(parRej2.deliveryState, 'rejected');
+  assert.equal(parRej1.deliveryAttemptCount, 1);
+  assert.equal(parRej2.deliveryAttemptCount, 1);
+  assert.equal(parRej1.deliveryId, extEval.alert.deliveryId);
+  assert.equal(parRej1.deliveryReceiptId, 'old-rejection');
+  assert.deepEqual([parRej1.replayed, parRej2.replayed].sort(), [false, true]);
+
+  // Round-3 #2: Post-accept disconnect (`e2e-att-2`, NO receipt) -> `delivery_unknown` with `deliveryReceiptId === null`
+  // (ZERO receipt inheritance from `e2e-att-1`!) and delete STILL blocked with 409!
+  const lostReceipt = await svc<{
+    deliveryState: string;
+    deliveryAttemptCount: number;
+    lastDeliveryAttemptId: string | null;
+    deliveryReceiptId: string | null;
+    deliveryId: string;
+    replayed: boolean;
+  }>(
     'record_data_health_alert_delivery',
     {
       alertId: extEval.alert.alertId,
@@ -458,39 +516,101 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
     },
     deliveryToken,
   );
+  assert.equal(lostReceipt.replayed, false);
   assert.equal(lostReceipt.deliveryState, 'delivery_unknown');
   assert.equal(lostReceipt.deliveryAttemptCount, 2);
+  assert.equal(lostReceipt.lastDeliveryAttemptId, 'e2e-att-2');
+  assert.equal(lostReceipt.deliveryReceiptId, null);
   assert.equal(lostReceipt.deliveryId, extEval.alert.deliveryId);
+
+  // Round-3 #1: Stale replay of `e2e-att-1` AFTER `e2e-att-2` -> 200 `replayed: true`,
+  // alert stays `delivery_unknown`, `lastDeliveryAttemptId === 'e2e-att-2'`, `deliveryAttemptCount === 2`,
+  // `deliveryReceiptId === null`, and delete STILL returns 409!
+  const staleReplay = await svc<{
+    deliveryState: string;
+    deliveryAttemptCount: number;
+    lastDeliveryAttemptId: string | null;
+    deliveryReceiptId: string | null;
+    replayed: boolean;
+  }>('record_data_health_alert_delivery', att1Payload, deliveryToken);
+  assert.equal(staleReplay.replayed, true);
+  assert.equal(staleReplay.deliveryState, 'delivery_unknown');
+  assert.equal(staleReplay.lastDeliveryAttemptId, 'e2e-att-2');
+  assert.equal(staleReplay.deliveryAttemptCount, 2);
+  assert.equal(staleReplay.deliveryReceiptId, null);
+
+  // Contradictory payload for `e2e-att-1` -> 409 `delivery_attempt_conflict`!
+  const contradictoryAtt1 = await svcRaw(
+    'record_data_health_alert_delivery',
+    {
+      alertId: extEval.alert.alertId,
+      deliveryId: extEval.alert.deliveryId,
+      attemptId: 'e2e-att-1',
+      outcome: 'accepted',
+      httpStatus: 200,
+      businessCode: 0,
+      receiptId: 'om_conflict_1',
+    },
+    deliveryToken,
+  );
+  assert.equal(contradictoryAtt1.status, 409);
+  assert.equal(contradictoryAtt1.json.reason, 'delivery_attempt_conflict');
+
   const blockedDeleteUnknown = await svcRaw('delete_data_health_check', { checkId: extCheck.id });
   assert.equal(blockedDeleteUnknown.status, 409);
   assert.equal(blockedDeleteUnknown.json.reason, 'unresolved_data_health_deliveries');
 
-  // Valid trusted call with bound deliveryId, attemptId, HTTP 200, businessCode 0, receiptId -> `delivered`!
+  // Valid trusted call with bound deliveryId, attemptId, HTTP 200, numeric businessCode 0, receiptId -> `delivered`!
+  const att3Payload = {
+    alertId: extEval.alert.alertId,
+    deliveryId: extEval.alert.deliveryId,
+    attemptId: 'e2e-att-3',
+    outcome: 'accepted',
+    httpStatus: 200,
+    businessCode: 0,
+    receiptId: 'om_e2e_feishu_receipt_3',
+    receiptConfirmed: true,
+  };
   const delivered = await svc<{
     deliveryState: string;
     deliveryAttemptCount: number;
     deliveryId: string;
     deliveryReceiptId: string | null;
     deliveredAt: string | null;
-  }>(
-    'record_data_health_alert_delivery',
-    {
-      alertId: extEval.alert.alertId,
-      deliveryId: extEval.alert.deliveryId,
-      attemptId: 'e2e-att-3',
-      outcome: 'accepted',
-      httpStatus: 200,
-      businessCode: 0,
-      receiptId: 'om_e2e_feishu_receipt_3',
-      receiptConfirmed: true,
-    },
-    deliveryToken,
-  );
+    replayed: boolean;
+  }>('record_data_health_alert_delivery', att3Payload, deliveryToken);
+  assert.equal(delivered.replayed, false);
   assert.equal(delivered.deliveryState, 'delivered');
   assert.equal(delivered.deliveryAttemptCount, 3);
   assert.equal(delivered.deliveryId, extEval.alert.deliveryId);
   assert.equal(delivered.deliveryReceiptId, 'om_e2e_feishu_receipt_3');
   assert.ok(delivered.deliveredAt);
+
+  // Exact replay of winning `e2e-att-3` returns 200 `replayed: true` (NOT 409!), while brand-new `e2e-att-4` returns 409 `alert_already_delivered`!
+  const replayWin = await svc<{
+    deliveryState: string;
+    deliveryAttemptCount: number;
+    deliveryReceiptId: string | null;
+    replayed: boolean;
+  }>('record_data_health_alert_delivery', att3Payload, deliveryToken);
+  assert.equal(replayWin.replayed, true);
+  assert.equal(replayWin.deliveryState, 'delivered');
+  assert.equal(replayWin.deliveryAttemptCount, 3);
+  assert.equal(replayWin.deliveryReceiptId, 'om_e2e_feishu_receipt_3');
+
+  const lateAfterDelivered = await svcRaw(
+    'record_data_health_alert_delivery',
+    {
+      alertId: extEval.alert.alertId,
+      deliveryId: extEval.alert.deliveryId,
+      attemptId: 'e2e-att-4',
+      outcome: 'transport_rejected',
+      httpStatus: 500,
+    },
+    deliveryToken,
+  );
+  assert.equal(lateAfterDelivered.status, 409);
+  assert.equal(lateAfterDelivered.json.reason, 'alert_already_delivered');
   assert.equal(
     (await svc<{ items: unknown[] }>('sweep_data_health_alert_backlog', { checkId: extCheck.id })).items.length,
     0,
@@ -510,6 +630,43 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   assert.equal(preservedAlert!.checkName, 'telemetry-external-egress');
   assert.equal(preservedAlert!.deliveryState, 'delivered');
   assert.equal(preservedAlert!.deliveryReceiptId, 'om_e2e_feishu_receipt_3');
+
+  // Round-3 #1 deleted-check boundary: delete a check whose alert is `rejected`, then brand-new `disconnect_after_send` MUST get 409 `check_deleted_alert_closed`!
+  const closedCheck = await svc<{ id: string }>('register_data_health_check', {
+    name: 'telemetry-closed-after-reject',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:e2e-closed',
+  });
+  const closedEval = await svc<{ alert: { alertId: string; deliveryId: string } }>('evaluate_data_health_check', {
+    checkId: closedCheck.id,
+  });
+  await svc(
+    'record_data_health_alert_delivery',
+    {
+      alertId: closedEval.alert.alertId,
+      deliveryId: closedEval.alert.deliveryId,
+      attemptId: 'e2e-closed-rej',
+      outcome: 'business_rejected',
+      httpStatus: 200,
+      businessCode: 19024,
+    },
+    deliveryToken,
+  );
+  await svc('delete_data_health_check', { checkId: closedCheck.id });
+  const lateAfterDelete = await svcRaw(
+    'record_data_health_alert_delivery',
+    {
+      alertId: closedEval.alert.alertId,
+      deliveryId: closedEval.alert.deliveryId,
+      attemptId: 'e2e-closed-late-unknown',
+      outcome: 'disconnect_after_send',
+    },
+    deliveryToken,
+  );
+  assert.equal(lateAfterDelete.status, 409);
+  assert.equal(lateAfterDelete.json.reason, 'check_deleted_alert_closed');
 
   // 8. Hard Zero-LLM invariant proof across entire compiled gateway E2E!
   assert.equal(llmCalls, 0);
