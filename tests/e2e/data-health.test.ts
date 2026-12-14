@@ -334,6 +334,59 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
   assert.equal(missingResult?.status, 'error');
   assert.equal(missingResult?.reasonCode, 'CHECK_EVALUATION_ERROR');
 
+  // 7b. External egress contract via compiled HTTP gateway: pending backlog sweep, HTTP 200 business rejection,
+  //     post-accept disconnect (`delivery_unknown`), and verified delivery with immutable `deliveryId`
+  const extCheck = await svc<{ id: string; egressTarget: string | null }>('register_data_health_check', {
+    name: 'telemetry-external-egress',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:e2e-ops',
+  });
+  assert.equal(extCheck.egressTarget, 'feishu:e2e-ops');
+  const extEval = await svc<{
+    status: string;
+    alert: { action: string; alertId: string; deliveryId: string; deliveryState: string; egressTarget: string };
+  }>('evaluate_data_health_check', { checkId: extCheck.id });
+  assert.equal(extEval.status, 'error');
+  assert.equal(extEval.alert.action, 'emitted');
+  assert.equal(extEval.alert.deliveryState, 'pending');
+  assert.equal(extEval.alert.egressTarget, 'feishu:e2e-ops');
+  assert.ok(extEval.alert.deliveryId.startsWith('dh_del_'));
+
+  const swept = await svc<{ items: Array<{ id: string; deliveryId: string; deliveryState: string }> }>(
+    'sweep_data_health_alert_backlog',
+    { egressTarget: 'feishu:e2e-ops' },
+  );
+  assert.equal(swept.items.length, 1);
+  assert.equal(swept.items[0]!.id, extEval.alert.alertId);
+  assert.equal(swept.items[0]!.deliveryId, extEval.alert.deliveryId);
+
+  const bizRej = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string }>(
+    'record_data_health_alert_delivery',
+    { alertId: extEval.alert.alertId, outcome: 'accepted', httpStatus: 200, businessCode: 19024 },
+  );
+  assert.equal(bizRej.deliveryState, 'rejected');
+  assert.equal(bizRej.deliveryAttemptCount, 1);
+  assert.equal(bizRej.deliveryId, extEval.alert.deliveryId);
+
+  const lostReceipt = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string }>(
+    'record_data_health_alert_delivery',
+    { alertId: extEval.alert.alertId, outcome: 'disconnect_after_send' },
+  );
+  assert.equal(lostReceipt.deliveryState, 'delivery_unknown');
+  assert.equal(lostReceipt.deliveryAttemptCount, 2);
+  assert.equal(lostReceipt.deliveryId, extEval.alert.deliveryId);
+
+  const delivered = await svc<{ deliveryState: string; deliveryAttemptCount: number; deliveryId: string; deliveredAt: string | null }>(
+    'record_data_health_alert_delivery',
+    { alertId: extEval.alert.alertId, outcome: 'accepted', httpStatus: 200, businessCode: 0, receiptConfirmed: true },
+  );
+  assert.equal(delivered.deliveryState, 'delivered');
+  assert.equal(delivered.deliveryAttemptCount, 3);
+  assert.equal(delivered.deliveryId, extEval.alert.deliveryId);
+  assert.ok(delivered.deliveredAt);
+
   // 8. Hard Zero-LLM invariant proof across entire compiled gateway E2E!
   assert.equal(llmCalls, 0);
   assert.equal(egressCalls, 0);

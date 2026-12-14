@@ -163,7 +163,9 @@ import {
   listDataHealthChecksSchema,
   listDataHealthEvaluationsSchema,
   readDataHealthMetricsSchema,
+  recordAlertDeliveryOutcomeSchema,
   registerDataHealthCheckServiceSchema,
+  sweepPendingDataHealthAlertsSchema,
 } from './data-health.js';
 import {
   ResourceCatalog,
@@ -2132,10 +2134,24 @@ export function ontologyServices(
   );
   register(
     'list_data_health_alerts',
-    'List deterministic Data Health alert records with dedupKey, notificationId, suppressedCount, cooldownUntil, and recovery status.',
+    'List deterministic Data Health alert records with dedupKey, deliveryId, deliveryState, notificationId, suppressedCount, cooldownUntil, and recovery status.',
     listDataHealthAlertsSchema,
     false,
     async (a, input) => ({ items: await dataHealth.listAlerts(a, await active(), input) }),
+  );
+  register(
+    'sweep_data_health_alert_backlog',
+    'RLS-scoped FIFO startup/periodic sweep for persisted undelivered external Data Health alerts (pending / delivery_unknown / rejected) without requiring a NOTIFY broadcast.',
+    sweepPendingDataHealthAlertsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.sweepPendingAlerts(a, await active(), input) }),
+  );
+  register(
+    'record_data_health_alert_delivery',
+    'Record an external egress delivery attempt outcome (reserved for F3 adapters) preserving immutable deliveryId, incrementing attempt count, rejecting HTTP 200 business errors, and keeping disconnects in reconcilable delivery_unknown.',
+    recordAlertDeliveryOutcomeSchema,
+    true,
+    async (a, input) => dataHealth.recordAlertDeliveryOutcome(a, await active(), input),
   );
   return services;
 }

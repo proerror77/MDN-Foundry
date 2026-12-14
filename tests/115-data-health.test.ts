@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { InvalidInput } from '../packages/core/identity.js';
+import pg from 'pg';
+import { Conflict, InvalidInput, NotFound } from '../packages/core/identity.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { timeSeriesRefJsonSchema } from '../packages/ontology/time-series.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -12,10 +13,15 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ChangeSubscriptions } from '../packages/runtime/change-subscriptions.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import {
+  DATA_HEALTH_DELIVERY_SEMANTICS,
+  DATA_HEALTH_NOTIFY_CHANNEL,
   DATA_HEALTH_STATUS_CODE,
+  DATA_HEALTH_TABLES,
   DATA_HEALTH_TIME_SERIES_SYNC,
+  DATA_HEALTH_WAKE_PAYLOAD,
   DataHealthEngine,
   dataHealthDedupKey,
+  dataHealthDeliveryId,
   dataHealthSeriesId,
 } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
@@ -1105,4 +1111,709 @@ test('8. Owner RLS isolation (non-owner role + assertOwnerIsolation) and online 
 
   const up2 = await upgradePublicationStorage(env.db, { mode: 'online' });
   assert.ok(up2.skipped.includes('0.20.2-native-data-health'));
+});
+
+test('9. Regression (High): NOTIFY eigos_data_health emits ONLY opaque sensitive-free wake signal to zero-grant LISTEN role', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  await installOwnerIsolation(env.db);
+
+  // Create a brand-new LOGIN NOSUPERUSER NOBYPASSRLS role with ZERO business or schema grants.
+  const listenerRole = 'dh_listen_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  await env.db.query(`CREATE ROLE ${listenerRole} LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+  const listenerUrl = new URL(env.url);
+  listenerUrl.username = listenerRole;
+  listenerUrl.password = 'synthetic-only';
+  const listenerClient = new pg.Client({ connectionString: listenerUrl.toString() });
+  await listenerClient.connect();
+  t.after(async () => {
+    await listenerClient.end().catch(() => {});
+    await env.db.query(`DROP ROLE IF EXISTS ${listenerRole}`).catch(() => {});
+  });
+
+  const received: Array<{ channel: string; payload: string | undefined }> = [];
+  let resolveNotify: (() => void) | null = null;
+  const notifyPromise = new Promise<void>(resolve => {
+    resolveNotify = resolve;
+  });
+  listenerClient.on('notification', msg => {
+    received.push({ channel: msg.channel, payload: msg.payload });
+    resolveNotify?.();
+  });
+  await listenerClient.query(`LISTEN ${DATA_HEALTH_NOTIFY_CHANNEL}`);
+
+  const health = new DataHealthEngine(env.db);
+  const sensitiveCheckName = 'secret-payroll-freshness';
+  const check = await health.registerCheck(env.access, env.model, {
+    name: sensitiveCheckName,
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    cooldownSeconds: 300,
+  });
+
+  const evaluation = await health.evaluateCheck(env.access, env.model, { checkId: check.id });
+  assert.equal(evaluation.status, 'error');
+  assert.equal(evaluation.alert.action, 'emitted');
+  assert.ok(evaluation.alert.alertId);
+  assert.ok(evaluation.alert.notificationId);
+  assert.ok(evaluation.alert.dedupKey);
+  assert.ok(evaluation.alert.deliveryId);
+
+  // Wait up to 3s for the PG NOTIFY broadcast.
+  await Promise.race([
+    notifyPromise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for PG NOTIFY')), 3000)),
+  ]);
+
+  assert.equal(received.length, 1);
+  assert.equal(received[0]!.channel, DATA_HEALTH_NOTIFY_CHANNEL);
+  const payload = received[0]!.payload ?? '';
+  assert.equal(payload, DATA_HEALTH_WAKE_PAYLOAD);
+
+  const parsed = JSON.parse(payload) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(parsed), ['type']);
+  assert.equal(parsed.type, 'data_health_alert_wake');
+
+  // Verify ZERO tenant/owner/ontology/checkName/IDs/dedupKey/status/reason metadata leaked!
+  for (const forbidden of [
+    testPrincipal.owner,
+    healthOntology.id,
+    check.id,
+    sensitiveCheckName,
+    evaluation.alert.alertId!,
+    evaluation.alert.notificationId!,
+    evaluation.alert.dedupKey!,
+    evaluation.alert.deliveryId!,
+    'owner',
+    'ontology',
+    'checkId',
+    'checkName',
+    'alertId',
+    'notificationId',
+    'dedupKey',
+    'status',
+    'reason',
+    'CHECK_EVALUATION_ERROR',
+    'error',
+  ]) {
+    assert.equal(payload.includes(forbidden), false, `NOTIFY payload must NOT leak "${forbidden}"`);
+  }
+
+  // Zero-grant listener role MUST be denied direct access to RLS-protected alert tables.
+  for (const table of [...DATA_HEALTH_TABLES, 'process_notifications']) {
+    await assert.rejects(
+      () => listenerClient.query(`SELECT count(*) FROM ${env.db.schema}.${table}`),
+      (err: { code?: string }) => err.code === '42501',
+      `Zero-grant role must not read ${table}`,
+    );
+  }
+});
+
+test('10. Regression (Medium): Preserve full Date millisecond precision for 1s cooldown suppression and monotonic evaluations', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const check = await health.registerCheck(env.access, env.model, {
+    name: 'ms-precision-cooldown-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    cooldownSeconds: 1,
+  });
+
+  // Exact sub-second timestamp reproducing the former String(date) truncation bug (.716 -> .000).
+  const t0 = new Date('2026-12-13T19:31:10.716Z');
+  const expectedCooldownUntil = '2026-12-13T19:31:11.716Z';
+
+  // T: emits alert with cooldownUntil = T + 1000ms (.716Z)
+  const ev0 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t0 });
+  assert.equal(ev0.status, 'error');
+  assert.equal(ev0.alert.action, 'emitted');
+  assert.equal(ev0.alert.cooldownUntil, expectedCooldownUntil);
+  assert.equal(ev0.evaluatedAt, '2026-12-13T19:31:10.716Z');
+
+  // T + 480ms (19:31:11.196Z): MUST be suppressed (formerly bypassed cooldown when .716 truncated to .000!)
+  const t480 = new Date(t0.getTime() + 480);
+  const ev480 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t480 });
+  assert.equal(ev480.alert.action, 'suppressed');
+  assert.equal(ev480.alert.suppressedCount, 1);
+  assert.equal(ev480.alert.cooldownUntil, expectedCooldownUntil);
+
+  // Verify suppressed update back to data_health_checks preserved full millisecond precision!
+  const checkAfter480 = await health.getCheck(env.access, env.model, { checkId: check.id });
+  assert.equal(checkAfter480.lastAlertedAt, '2026-12-13T19:31:10.716Z');
+  assert.equal(checkAfter480.cooldownUntil, expectedCooldownUntil);
+  assert.equal(checkAfter480.lastEvaluatedAt, '2026-12-13T19:31:11.196Z');
+
+  // T + 999ms (19:31:11.715Z): STILL suppressed (1ms before cooldown expiry)
+  const t999 = new Date(t0.getTime() + 999);
+  const ev999 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t999 });
+  assert.equal(ev999.alert.action, 'suppressed');
+  assert.equal(ev999.alert.suppressedCount, 2);
+  assert.equal(ev999.alert.cooldownUntil, expectedCooldownUntil);
+
+  // T + 1000ms (19:31:11.716Z): cooldown elapsed -> re-emission allowed!
+  const t1000 = new Date(t0.getTime() + 1000);
+  const ev1000 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: t1000 });
+  assert.equal(ev1000.alert.action, 'emitted');
+  assert.equal(ev1000.alert.suppressedCount, 0);
+  assert.equal(ev1000.alert.cooldownUntil, '2026-12-13T19:31:12.716Z');
+
+  // Also verify line 1060 monotonic same-ms wall-clock path preserves exact milliseconds without overwriting TimeSeries points!
+  const frozenClock = new Date('2026-12-13T19:35:00.716Z');
+  const fixedClockHealth = new DataHealthEngine(env.db, { now: () => new Date(frozenClock.getTime()) });
+  const monoCheck = await fixedClockHealth.registerCheck(env.access, env.model, {
+    name: 'ms-monotonic-eval-check',
+    kind: 'quarantine_spike',
+    target: { kind: 'ontology' },
+    config: { criticalThreshold: 5 },
+  });
+  const m1 = await fixedClockHealth.evaluateCheck(env.access, env.model, { checkId: monoCheck.id });
+  const m2 = await fixedClockHealth.evaluateCheck(env.access, env.model, { checkId: monoCheck.id });
+  const m3 = await fixedClockHealth.evaluateCheck(env.access, env.model, { checkId: monoCheck.id });
+  assert.equal(m1.evaluatedAt, '2026-12-13T19:35:00.716Z');
+  assert.equal(m2.evaluatedAt, '2026-12-13T19:35:00.717Z');
+  assert.equal(m3.evaluatedAt, '2026-12-13T19:35:00.718Z');
+  const monoMetrics = await fixedClockHealth.readMetrics(env.access, env.model, {
+    checkId: monoCheck.id,
+    metric: 'status_code',
+  });
+  assert.deepEqual(
+    monoMetrics.points!.map(p => p.ts),
+    ['2026-12-13T19:35:00.716Z', '2026-12-13T19:35:00.717Z', '2026-12-13T19:35:00.718Z'],
+  );
+});
+
+test('11. Regression (Medium): Eliminate 200-row build history truncation — preserve lastSuccessAt, exact consecutiveFailures, and oldest stuck running build', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+
+  const health = new DataHealthEngine(env.db);
+  const { pipeline, connectionName } = await createSamplePipeline(env, 'high-volume-pipe', 'id,name\n1,RowA\n');
+  const snap = await env.snapshots.capture(env.access, env.model, { connectionName });
+
+  const check = await health.registerCheck(env.access, env.model, {
+    name: 'high-volume-freshness',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: {
+      maxStalenessSeconds: 3600,
+      stuckBuildTimeoutSeconds: 3600,
+      maxConsecutiveFailures: 250,
+    },
+    cooldownSeconds: 300,
+  });
+
+  const tEval = new Date('2026-12-14T12:00:00.000Z');
+  const successStartedAt = new Date(tEval.getTime() - 120_000);
+  const successFinishedAt = new Date(tEval.getTime() - 60_000); // 60s old <= 3600s maxStalenessSeconds
+  const succeededBuildId = randomUUID();
+
+  // 1 fresh succeeded build
+  await env.db.query(
+    `INSERT INTO ${env.db.schema}.pipeline_builds (
+       id, owner, ontology, release, pipeline_id, input_snapshot_ids, mode, state,
+       input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows,
+       expectation_report, index_tx_ids, output_classification, started_by, started_at, finished_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,'full','succeeded',1,0,0,0,1,'[]'::jsonb,'{}'::uuid[],$7,$8,$9::timestamptz,$10::timestamptz)`,
+    [
+      succeededBuildId,
+      testPrincipal.owner,
+      healthOntology.id,
+      env.model.release,
+      pipeline.id,
+      [snap.id],
+      JSON.stringify({ sensitivity: 'INTERNAL', compartments: [] }),
+      testPrincipal.owner,
+      successStartedAt.toISOString(),
+      successFinishedAt.toISOString(),
+    ],
+  );
+
+  // Bulk-insert 200 failed builds AFTER the fresh succeeded build
+  const insertFailedBatch = async (count: number, startOffsetMs: number) => {
+    await env.db.query(
+      `INSERT INTO ${env.db.schema}.pipeline_builds (
+         id, owner, ontology, release, pipeline_id, input_snapshot_ids, mode, state,
+         input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows,
+         expectation_report, index_tx_ids, output_classification, started_by, started_at, finished_at
+       )
+       SELECT
+         gen_random_uuid(),
+         $1, $2, $3, $4, $5::uuid[], 'incremental', 'failed',
+         0, 0, 0, 0, 0,
+         '[]'::jsonb, '{}'::uuid[], $6::jsonb, $1,
+         $7::timestamptz + (g * interval '10 milliseconds'),
+         $7::timestamptz + (g * interval '10 milliseconds') + interval '5 milliseconds'
+       FROM generate_series(1, $8::int) AS g`,
+      [
+        testPrincipal.owner,
+        healthOntology.id,
+        env.model.release,
+        pipeline.id,
+        [snap.id],
+        JSON.stringify({ sensitivity: 'INTERNAL', compartments: [] }),
+        new Date(successFinishedAt.getTime() + startOffsetMs).toISOString(),
+        count,
+      ],
+    );
+  };
+
+  await insertFailedBatch(200, 1_000);
+
+  // Expected: lastSuccessAt preserved (non-null), consecutiveFailures === 200 (< 250), status === 'warning' (NOT critical / NEVER_SYNCED)!
+  const eval200 = await health.evaluateCheck(env.access, env.model, { checkId: check.id }, { now: tEval });
+  assert.equal(eval200.status, 'warning');
+  assert.equal(eval200.statusCode, 1);
+  assert.equal(eval200.reasonCode, 'LAST_BUILD_FAILED');
+  assert.equal(eval200.measuredValue, 200);
+  assert.equal(eval200.threshold, 250);
+  assert.equal(eval200.details.lastSuccessAt, successFinishedAt.toISOString());
+  assert.equal(eval200.details.latestSucceededBuildId, succeededBuildId);
+  assert.equal(eval200.details.consecutiveFailures, 200);
+  assert.equal(eval200.details.stalenessSeconds, 60);
+
+  // Add 50 more failed builds (250 total == maxConsecutiveFailures) -> escalates cleanly to critical while preserving lastSuccessAt!
+  await insertFailedBatch(50, 10_000);
+  const eval250 = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: check.id },
+    { now: new Date(tEval.getTime() + 1_000) },
+  );
+  assert.equal(eval250.status, 'critical');
+  assert.equal(eval250.statusCode, 2);
+  assert.equal(eval250.reasonCode, 'LAST_BUILD_FAILED');
+  assert.equal(eval250.measuredValue, 250);
+  assert.equal(eval250.threshold, 250);
+  assert.equal(eval250.details.lastSuccessAt, successFinishedAt.toISOString());
+  assert.equal(eval250.details.consecutiveFailures, 250);
+
+  // Verify earliest still-running build older than 250+ failed builds is still detected as STUCK_BUILD!
+  const stuckBuildId = randomUUID();
+  const stuckStartedAt = new Date(tEval.getTime() - 5_000_000); // 5000s > 3600s timeout
+  await env.db.query(
+    `INSERT INTO ${env.db.schema}.pipeline_builds (
+       id, owner, ontology, release, pipeline_id, input_snapshot_ids, mode, state,
+       input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows,
+       expectation_report, index_tx_ids, output_classification, started_by, started_at, finished_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,'incremental','running',0,0,0,0,0,'[]'::jsonb,'{}'::uuid[],$7,$8,$9::timestamptz,NULL)`,
+    [
+      stuckBuildId,
+      testPrincipal.owner,
+      healthOntology.id,
+      env.model.release,
+      pipeline.id,
+      [snap.id],
+      JSON.stringify({ sensitivity: 'INTERNAL', compartments: [] }),
+      testPrincipal.owner,
+      stuckStartedAt.toISOString(),
+    ],
+  );
+  const evalStuck = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: check.id },
+    { now: new Date(tEval.getTime() + 2_000) },
+  );
+  assert.equal(evalStuck.status, 'critical');
+  assert.equal(evalStuck.reasonCode, 'STUCK_BUILD');
+  assert.equal(evalStuck.details.runningBuildId, stuckBuildId);
+  assert.equal(evalStuck.details.lastSuccessAt, successFinishedAt.toISOString());
+
+  // Also verify upper-bound maxConsecutiveFailures = 1000 works without truncation!
+  await env.db.query(`DELETE FROM ${env.db.schema}.pipeline_builds WHERE id = $1`, [stuckBuildId]);
+  const check1000 = await health.registerCheck(env.access, env.model, {
+    name: 'high-volume-freshness-1000',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: { maxStalenessSeconds: 3600, maxConsecutiveFailures: 1000 },
+  });
+  await insertFailedBatch(749, 20_000); // 250 + 749 = 999 failed builds after fresh success
+  const eval999 = await health.evaluateCheck(
+    env.access,
+    env.model,
+    { checkId: check1000.id },
+    { now: new Date(tEval.getTime() + 3_000) },
+  );
+  assert.equal(eval999.status, 'warning');
+  assert.equal(eval999.measuredValue, 999);
+  assert.equal(eval999.details.lastSuccessAt, successFinishedAt.toISOString());
+});
+
+test('12. Notification status boundary, immutable delivery_id, external egress failure states, and offline RLS-scoped pending backlog sweep', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  await installOwnerIsolation(env.db);
+
+  const roleName = 'dh_egress_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  await env.db.query(`CREATE ROLE ${roleName} LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+  await env.db.query(`GRANT USAGE ON SCHEMA ${env.db.schema} TO ${roleName}`);
+  await env.db.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${env.db.schema} TO ${roleName}`);
+  await env.db.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${env.db.schema} TO ${roleName}`);
+  const roleUrl = new URL(env.url);
+  roleUrl.username = roleName;
+  roleUrl.password = 'synthetic-only';
+  const rlsDb = new Database(roleUrl.toString(), env.schema, undefined, undefined, true);
+  t.after(async () => {
+    await rlsDb.close();
+    await env.db.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${env.db.schema} FROM ${roleName}`).catch(() => {});
+    await env.db.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${env.db.schema} FROM ${roleName}`).catch(() => {});
+    await env.db.query(`REVOKE USAGE ON SCHEMA ${env.db.schema} FROM ${roleName}`).catch(() => {});
+    await env.db.query(`DROP ROLE IF EXISTS ${roleName}`).catch(() => {});
+  });
+
+  const healthRls = new DataHealthEngine(rlsDb);
+  const accessA = await Access.load(rlsDb, testPrincipal);
+  const accessB = await Access.load(rlsDb, secondPrincipal);
+  const modelRls = await new Metadata(rlsDb, healthOntology.id).active();
+
+  // A. Local in-app-only check (no egressTarget): `delivered` ONLY for local inbox persistence.
+  const localCheck = await healthRls.registerCheck(accessA, modelRls, {
+    name: 'local-inbox-only-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+  });
+  assert.equal(localCheck.egressTarget, null);
+  const evalLocal = await healthRls.evaluateCheck(accessA, modelRls, { checkId: localCheck.id });
+  assert.equal(evalLocal.alert.action, 'emitted');
+  assert.equal(evalLocal.alert.egressTarget, null);
+  assert.equal(evalLocal.alert.deliveryState, 'delivered');
+  assert.equal(
+    evalLocal.alert.deliveryId,
+    dataHealthDeliveryId(testPrincipal.owner, healthOntology.id, localCheck.id, evalLocal.alert.dedupKey!, 1),
+  );
+  // External delivery outcome recording is rejected for local-inbox-only alerts.
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(accessA, modelRls, {
+        alertId: evalLocal.alert.alertId!,
+        outcome: 'accepted',
+        httpStatus: 200,
+      }),
+    Conflict,
+  );
+
+  // B. External egress check (reserved for F3) evaluated while ZERO LISTEN listener is connected!
+  const externalCheck = await healthRls.registerCheck(accessA, modelRls, {
+    name: 'feishu-egress-check',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+    egressTarget: 'feishu:ops-webhook',
+  });
+  assert.equal(externalCheck.egressTarget, 'feishu:ops-webhook');
+
+  const tEmit = new Date('2026-12-14T14:00:00.250Z');
+  const evalExt = await healthRls.evaluateCheck(accessA, modelRls, { checkId: externalCheck.id }, { now: tEmit });
+  assert.equal(evalExt.alert.action, 'emitted');
+  assert.equal(evalExt.alert.egressTarget, 'feishu:ops-webhook');
+  assert.equal(evalExt.alert.deliveryState, 'pending');
+  const expectedDeliveryId = dataHealthDeliveryId(
+    testPrincipal.owner,
+    healthOntology.id,
+    externalCheck.id,
+    evalExt.alert.dedupKey!,
+    1,
+  );
+  assert.equal(evalExt.alert.deliveryId, expectedDeliveryId);
+
+  // Offline catch-up proof: ZERO PG LISTEN client was connected when NOTIFY fired.
+  // A subsequent RLS-scoped startup/periodic sweep MUST pick up the persisted `pending` backlog cleanly!
+  const sweptA = await healthRls.sweepPendingAlerts(accessA, modelRls, {
+    egressTarget: 'feishu:ops-webhook',
+  });
+  assert.equal(sweptA.length, 1);
+  assert.equal(sweptA[0]!.id, evalExt.alert.alertId);
+  assert.equal(sweptA[0]!.deliveryId, expectedDeliveryId);
+  assert.equal(sweptA[0]!.deliveryState, 'pending');
+  assert.equal(sweptA[0]!.deliveryAttemptCount, 0);
+  assert.equal(sweptA[0]!.deliverySemantics, DATA_HEALTH_DELIVERY_SEMANTICS);
+  assert.equal(sweptA[0]!.deliveredAt, null);
+
+  // Tenant B sweep MUST see zero rows of Tenant A under RLS!
+  const sweptB = await healthRls.sweepPendingAlerts(accessB, modelRls, {
+    states: ['pending', 'delivery_unknown', 'rejected'],
+  });
+  assert.equal(sweptB.length, 0);
+
+  // C. Attempt 1: HTTP 200 with explicit business rejection (e.g., Feishu code !== 0) is NEVER `delivered`!
+  const attempt1 = await healthRls.recordAlertDeliveryOutcome(
+    accessA,
+    modelRls,
+    {
+      alertId: evalExt.alert.alertId!,
+      outcome: 'accepted', // even if transport layer saw HTTP 200, non-zero businessCode forces `rejected`!
+      httpStatus: 200,
+      businessCode: 19024,
+      error: 'Feishu webhook business error: Key Words Not Found',
+    },
+    { now: new Date('2026-12-14T14:00:01.100Z') },
+  );
+  assert.equal(attempt1.deliveryState, 'rejected');
+  assert.equal(attempt1.deliveredAt, null);
+  assert.equal(attempt1.deliveryAttemptCount, 1);
+  assert.equal(attempt1.deliveryHttpStatus, 200);
+  assert.equal(attempt1.deliveryBusinessCode, '19024');
+  assert.equal(attempt1.deliveryId, expectedDeliveryId);
+
+  // D. Attempt 2: Post-accept disconnect / lost receipt stays in reconcilable `delivery_unknown`!
+  const attempt2 = await healthRls.recordAlertDeliveryOutcome(
+    accessA,
+    modelRls,
+    {
+      alertId: evalExt.alert.alertId!,
+      outcome: 'disconnect_after_send',
+      error: 'Socket closed before response receipt',
+    },
+    { now: new Date('2026-12-14T14:00:02.200Z') },
+  );
+  assert.equal(attempt2.deliveryState, 'delivery_unknown');
+  assert.equal(attempt2.deliveredAt, null);
+  assert.equal(attempt2.deliveryAttemptCount, 2);
+  assert.equal(attempt2.deliveryId, expectedDeliveryId);
+
+  // `delivery_unknown` remains queryable for reconciliation sweeps!
+  const reconcileSweep = await healthRls.sweepPendingAlerts(accessA, modelRls, {
+    states: ['pending', 'delivery_unknown'],
+  });
+  assert.equal(reconcileSweep.length, 1);
+  assert.equal(reconcileSweep[0]!.id, evalExt.alert.alertId);
+  assert.equal(reconcileSweep[0]!.deliveryState, 'delivery_unknown');
+
+  // E. Attempt 3: HTTP 200 with unconfirmed receipt (`receiptConfirmed: false`) ALSO stays `delivery_unknown`!
+  const attempt3 = await healthRls.recordAlertDeliveryOutcome(
+    accessA,
+    modelRls,
+    {
+      alertId: evalExt.alert.alertId!,
+      outcome: 'accepted',
+      httpStatus: 200,
+      receiptConfirmed: false,
+    },
+    { now: new Date('2026-12-14T14:00:03.300Z') },
+  );
+  assert.equal(attempt3.deliveryState, 'delivery_unknown');
+  assert.equal(attempt3.deliveredAt, null);
+  assert.equal(attempt3.deliveryAttemptCount, 3);
+  assert.equal(attempt3.deliveryId, expectedDeliveryId);
+
+  // F. Attempt 4: Verified external receipt (`httpStatus: 200, businessCode: 0, receiptConfirmed: true`) -> `delivered`!
+  // Stable `deliveryId` stays invariant across all 4 attempts, cleanly separating attempt count (4)
+  // from receiver-deduplicated effective count (1 on idempotent sinks; at-least-once risk documented for non-idempotent sinks).
+  const attempt4 = await healthRls.recordAlertDeliveryOutcome(
+    accessA,
+    modelRls,
+    {
+      alertId: evalExt.alert.alertId!,
+      outcome: 'accepted',
+      httpStatus: 200,
+      businessCode: 0,
+      receiptConfirmed: true,
+    },
+    { now: new Date('2026-12-14T14:00:04.400Z') },
+  );
+  assert.equal(attempt4.deliveryState, 'delivered');
+  assert.equal(attempt4.deliveredAt, '2026-12-14T14:00:04.400Z');
+  assert.equal(attempt4.deliveryAttemptCount, 4);
+  assert.equal(attempt4.deliveryId, expectedDeliveryId);
+  assert.equal(attempt4.deliverySemantics, 'at_least_once');
+
+  // Pending/unknown backlog is now drained!
+  assert.equal(
+    (await healthRls.sweepPendingAlerts(accessA, modelRls, { states: ['pending', 'delivery_unknown'] })).length,
+    0,
+  );
+  // Finalized `delivered` alert cannot be overwritten or regressed.
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(accessA, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        outcome: 'transport_rejected',
+        httpStatus: 500,
+      }),
+    Conflict,
+  );
+  // Cross-tenant delivery recording is blocked by RLS.
+  await assert.rejects(
+    () =>
+      healthRls.recordAlertDeliveryOutcome(accessB, modelRls, {
+        alertId: evalExt.alert.alertId!,
+        outcome: 'accepted',
+        httpStatus: 200,
+      }),
+    NotFound,
+  );
+});
+
+test('13. Upgrade GRANT SELECT parity matches releases read-only role under FORCE ROW LEVEL SECURITY with zero write privileges and zero cross-tenant leaks', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  const s = env.db.schema;
+
+  await installOwnerIsolation(env.db);
+  // Enable FORCE ROW LEVEL SECURITY on peer tables to verify online upgrade propagates FORCE RLS too.
+  await env.db.query(`ALTER TABLE ${s}.objects FORCE ROW LEVEL SECURITY`);
+  await env.db.query(`ALTER TABLE ${s}.pipeline_definitions FORCE ROW LEVEL SECURITY`);
+
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 10);
+  const appRole = `dh_app_${suffix}`;
+  const roRole = `dh_ro_${suffix}`;
+  await env.db.query(`
+    CREATE ROLE ${appRole} LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE ${roRole} LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${s} TO ${appRole}, ${roRole};
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${s} TO ${appRole};
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${s} TO ${appRole};
+    GRANT SELECT ON TABLE ${s}.releases TO ${roRole};
+  `);
+
+  const makeClient = async (role: string) => {
+    const u = new URL(env.url);
+    u.username = role;
+    u.password = 'synthetic-only';
+    const c = new pg.Client({ connectionString: u.toString() });
+    await c.connect();
+    return c;
+  };
+  const appDbUrl = new URL(env.url);
+  appDbUrl.username = appRole;
+  appDbUrl.password = 'synthetic-only';
+  const appDb = new Database(appDbUrl.toString(), env.schema, undefined, undefined, true);
+  const roClient = await makeClient(roRole);
+
+  t.after(async () => {
+    await roClient.end().catch(() => {});
+    await appDb.close().catch(() => {});
+    for (const r of [appRole, roRole]) {
+      await env.db.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await env.db.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await env.db.query(`REVOKE USAGE ON SCHEMA ${s} FROM ${r}`).catch(() => {});
+      await env.db.query(`DROP ROLE IF EXISTS ${r}`).catch(() => {});
+    }
+  });
+
+  // Simulate pre-step DB and apply online upgrade step `0.20.2-native-data-health`.
+  await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_alerts CASCADE`);
+  await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_evaluations CASCADE`);
+  await env.db.query(`DROP TABLE IF EXISTS ${s}.data_health_checks CASCADE`);
+  await env.db.query(`DELETE FROM ${s}.schema_migrations WHERE id = '0.20.2-native-data-health'`);
+
+  const up = await upgradePublicationStorage(env.db, { mode: 'online' });
+  assert.ok(up.applied.includes('0.20.2-native-data-health'));
+  await assertOwnerIsolation(appDb);
+
+  // Verify RLS + FORCE RLS + exact privilege parity on all 3 Data Health tables!
+  for (const tbl of DATA_HEALTH_TABLES) {
+    const meta = (
+      await env.db.query<{
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+        app_crud: boolean;
+        ro_select: boolean;
+        ro_insert: boolean;
+        ro_update: boolean;
+        ro_delete: boolean;
+      }>(
+        `SELECT c.relrowsecurity,
+                c.relforcerowsecurity,
+                (has_table_privilege($2, c.oid, 'SELECT')
+                 AND has_table_privilege($2, c.oid, 'INSERT')
+                 AND has_table_privilege($2, c.oid, 'UPDATE')
+                 AND has_table_privilege($2, c.oid, 'DELETE')) AS app_crud,
+                has_table_privilege($3, c.oid, 'SELECT') AS ro_select,
+                has_table_privilege($3, c.oid, 'INSERT') AS ro_insert,
+                has_table_privilege($3, c.oid, 'UPDATE') AS ro_update,
+                has_table_privilege($3, c.oid, 'DELETE') AS ro_delete
+           FROM pg_class c
+          WHERE c.oid = to_regclass($1)`,
+        [`${s}.${tbl}`, appRole, roRole],
+      )
+    ).rows[0]!;
+    assert.equal(meta.relrowsecurity, true, `${tbl} must have RLS enabled`);
+    assert.equal(meta.relforcerowsecurity, true, `${tbl} must propagate FORCE ROW LEVEL SECURITY`);
+    assert.equal(meta.app_crud, true, `${appRole} must receive CRUD on ${tbl}`);
+    assert.equal(meta.ro_select, true, `${roRole} must match releases SELECT parity on ${tbl}`);
+    assert.equal(meta.ro_insert, false, `${roRole} must have ZERO INSERT privilege on ${tbl}`);
+    assert.equal(meta.ro_update, false, `${roRole} must have ZERO UPDATE privilege on ${tbl}`);
+    assert.equal(meta.ro_delete, false, `${roRole} must have ZERO DELETE privilege on ${tbl}`);
+  }
+
+  // Seed data for both Tenant A and Tenant B via appDb (non-owner runtime role).
+  const healthApp = new DataHealthEngine(appDb);
+  const accessA = await Access.load(appDb, testPrincipal);
+  const accessB = await Access.load(appDb, secondPrincipal);
+  const modelApp = await new Metadata(appDb, healthOntology.id).active();
+
+  const checkA = await healthApp.registerCheck(accessA, modelApp, {
+    name: 'ro-parity-tenant-a',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+  });
+  await healthApp.evaluateCheck(accessA, modelApp, { checkId: checkA.id }); // emits check + evaluation + alert
+
+  const checkB = await healthApp.registerCheck(accessB, modelApp, {
+    name: 'ro-parity-tenant-b',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: randomUUID() },
+    config: { maxStalenessSeconds: 60 },
+  });
+  await healthApp.evaluateCheck(accessB, modelApp, { checkId: checkB.id });
+
+  // 1. Read-only role MUST fail closed with 42501 on ANY write attempt across all 3 tables.
+  await assert.rejects(
+    () =>
+      roClient.query(
+        `INSERT INTO ${s}.data_health_checks (id, owner, ontology, name, kind, target, config, created_by)
+         VALUES ($1,$2,$3,'evil','freshness','{}'::jsonb,'{}'::jsonb,$2)`,
+        [randomUUID(), testPrincipal.owner, healthOntology.id],
+      ),
+    (err: { code?: string }) => err.code === '42501',
+  );
+  await assert.rejects(
+    () => roClient.query(`UPDATE ${s}.data_health_evaluations SET message = 'tampered'`),
+    (err: { code?: string }) => err.code === '42501',
+  );
+  await assert.rejects(
+    () => roClient.query(`DELETE FROM ${s}.data_health_alerts`),
+    (err: { code?: string }) => err.code === '42501',
+  );
+
+  // 2. Under forced RLS: unset eigos.owner sees 0 rows across all 3 tables (zero leak).
+  for (const tbl of DATA_HEALTH_TABLES) {
+    const res = await roClient.query<{ cnt: string }>(`SELECT count(*)::text AS cnt FROM ${s}.${tbl}`);
+    assert.equal(Number(res.rows[0]!.cnt), 0, `${roRole} with unset eigos.owner must see 0 rows in ${tbl}`);
+  }
+
+  // 3. Under forced RLS: scoped to Tenant B sees ONLY Tenant B rows and ZERO Tenant A rows (zero cross-tenant leak).
+  await roClient.query('BEGIN');
+  try {
+    await roClient.query(`SELECT set_config('eigos.owner', $1, true)`, [secondPrincipal.owner]);
+    for (const tbl of DATA_HEALTH_TABLES) {
+      const owners = (await roClient.query<{ owner: string }>(`SELECT DISTINCT owner FROM ${s}.${tbl}`)).rows.map(
+        r => r.owner,
+      );
+      assert.deepEqual(owners, [secondPrincipal.owner], `${roRole} scoped to Tenant B must only see Tenant B in ${tbl}`);
+    }
+  } finally {
+    await roClient.query('ROLLBACK');
+  }
+
+  // 4. Scoped to Tenant A sees ONLY Tenant A rows and ZERO Tenant B rows.
+  await roClient.query('BEGIN');
+  try {
+    await roClient.query(`SELECT set_config('eigos.owner', $1, true)`, [testPrincipal.owner]);
+    for (const tbl of DATA_HEALTH_TABLES) {
+      const owners = (await roClient.query<{ owner: string }>(`SELECT DISTINCT owner FROM ${s}.${tbl}`)).rows.map(
+        r => r.owner,
+      );
+      assert.deepEqual(owners, [testPrincipal.owner], `${roRole} scoped to Tenant A must only see Tenant A in ${tbl}`);
+    }
+  } finally {
+    await roClient.query('ROLLBACK');
+  }
 });
