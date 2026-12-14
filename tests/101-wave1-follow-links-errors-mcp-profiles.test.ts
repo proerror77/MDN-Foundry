@@ -27,12 +27,13 @@ import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import type { InstalledRuntime } from '../packages/runtime/installation.js';
 import { Access, businessGrants, setGrants, TaskResult } from '../packages/runtime/access.js';
+import { Accounts, emailDigest, initializeAccounts } from '../packages/runtime/accounts.js';
 import { OntologyAgent, type AgentDriver } from '../packages/runtime/agent.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
 import { followLinksAsOfPage } from '../packages/runtime/bitemporal.js';
 import { Database } from '../packages/runtime/database.js';
-import { MAX_FOLLOW_CURSOR_BYTES } from '../packages/runtime/follow-cursor.js';
+import { decodeFollowCursor, encodeFollowCursor, MAX_FOLLOW_CURSOR_BYTES } from '../packages/runtime/follow-cursor.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations, orgScopeOwner } from '../packages/runtime/organizations.js';
@@ -42,7 +43,8 @@ import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js'
 import { ontologyServices } from '../packages/runtime/services.js';
 import { Tasks } from '../packages/runtime/tasks.js';
 import { OntologyHttpError } from '../packages/sdk/client.js';
-import { createHostApp } from '../apps/gateway/host.js';
+import { agentCard } from '../apps/gateway/a2a.js';
+import { createHostApp, type BusinessAdapter } from '../apps/gateway/host.js';
 import { isMcpPath, MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
 import { publicError } from '../apps/gateway/public-error.js';
 import { Worker } from '../apps/worker/worker.js';
@@ -427,6 +429,57 @@ async function callMcpJsonRpc(
   return { status: res.status, headers: res.headers, text, json };
 }
 
+async function assertTaskReads(url: string, token: string, taskId: string, expected: 'submitted' | 'input-required' | 'denied', pendingId?: string) {
+  for (const method of ['tools/call', 'tasks/get', 'tasks/result']) {
+    const params = method === 'tools/call' ? { name: 'get_task', arguments: { taskId } } : { taskId };
+    const res = await callMcpJsonRpc(url, token, { jsonrpc: '2.0', id: 1, method, params });
+    assert.equal(res.status, 200);
+    const { result, error } = res.json as {
+      result?: { taskId?: string; status?: string; isError?: boolean; structuredContent?: Record<string, unknown>; content?: { text: string }[] };
+      error?: { data?: Record<string, unknown> };
+    };
+    if (expected === 'denied') {
+      const denial = method === 'tools/call' ? result?.structuredContent : error?.data;
+      assert.equal(denial?.status, 404, method);
+      assert.equal(denial?.code, 'NOT_FOUND');
+      if (pendingId) assert.ok(!res.text.includes(pendingId) && !res.text.includes('synthetic.confirm'));
+    } else if (method === 'tasks/get') {
+      assert.equal(result?.taskId, taskId);
+      assert.equal(result?.status, expected === 'submitted' ? 'working' : 'input_required');
+    } else {
+      assert.equal(error, undefined);
+      // Pending PA clarification text can set isError on the tasks/result payload.
+      if (method === 'tools/call') assert.ok(!result?.isError);
+      const task = method === 'tools/call' ? JSON.parse(result!.content![0]!.text) : result?.structuredContent;
+      assert.equal(task.id, taskId);
+      assert.equal(task.state, expected);
+      if (pendingId) assert.equal(task.result.requestId, pendingId);
+    }
+  }
+}
+
+function corruptUtf8(token: string) {
+  const bytes = Buffer.from(token, 'base64url');
+  const i = bytes.indexOf('!');
+  assert.ok(i >= 0);
+  bytes[i] = 0xff;
+  return bytes.toString('base64url');
+}
+
+test('follow cursor preserves Unicode pairs and rejects malformed UTF-8 and lone surrogates', () => {
+  const binding = 'a'.repeat(64);
+  const keys = [{ property: 'title', direction: 'asc', kind: 'string', derived: false }] as const;
+  const decode = (id: string, value: string, corrupt = false) => {
+    const token = encodeFollowCursor(binding, id, [value]);
+    return decodeFollowCursor(corrupt ? corruptUtf8(token) : token, binding, keys);
+  };
+  assert.deepEqual(decode('🪐', '🌊'), { id: '🪐', vals: ['🌊'] });
+  for (const bad of ['\ud800', '\udfff', '!']) {
+    assert.throws(() => decode(bad, 'valid', bad === '!'), InvalidInput);
+    assert.throws(() => decode('valid', bad, bad === '!'), InvalidInput);
+  }
+});
+
 test('Part B: publicError maps all structured error codes, retryable flags, retryAfter seconds, and sanitizes details', () => {
   const limitErr = publicError(
     new LimitExceededError('Relationship exceeds limit', {
@@ -532,6 +585,8 @@ test('Part B: publicError maps all structured error codes, retryable flags, retr
   assert.equal(hugeHeaderRetry.retryAfter, undefined);
 
   // P2-2: normalizeRetryAfterSeconds rejects negative numeric strings and normalizes -0 to +0
+  assert.equal(normalizeRetryAfterSeconds('-.5'), undefined);
+  assert.equal(normalizeRetryAfterSeconds(' -5. '), undefined);
   assert.equal(normalizeRetryAfterSeconds('-5'), undefined);
   assert.equal(normalizeRetryAfterSeconds('-0'), undefined);
   assert.equal(normalizeRetryAfterSeconds('-12.5'), undefined);
@@ -561,12 +616,19 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     const metadata = new Metadata(f.db, wave1Ontology.id);
     const runtime = makeWave1Runtime(f.db);
     await initializeAutomation(f.db);
+    await initializeAccounts(f.db);
     await setGrants(f.db, 'publisher', [
       { resource: 'PlatformFixture', permission: 'manage_definition' },
       { resource: wave1Ontology.id, permission: 'manage_definition' },
+      { resource: 'Eigos', permission: 'manage_definition' },
     ]);
     const wavePublisher = await Access.load(f.db, { owner: 'publisher', scopes: [] });
     const model = await metadata.publish(wave1Ontology, runtime, wavePublisher);
+
+    await new Metadata(f.db, 'Eigos').publish({
+      id: 'Eigos', version: '1', objectTypes: [wave1Ontology.objectTypes[0]!],
+      interfaceTypes: [], linkTypes: [], actionTypes: [], functionTypes: [], dataSources: [],
+    }, runtime, wavePublisher);
 
     const alice = 'wave1-alice-owner';
     const carol = 'wave1-carol-viewer';
@@ -586,6 +648,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     const restrictedAgentPrincipal: Principal = {
       owner: alice,
       scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+      clientId: 'original-agent-client',
       mcpProfile: 'agent-core',
     };
     const scopeRestrictedPrincipal: Principal = {
@@ -1599,6 +1662,18 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         const request = pending.body.result as { kind: string; requestId: string };
         assert.equal(request.kind, 'pa-request');
         const response = { taskId, requestId: request.requestId, response: { approved: true } };
+        const agentUrl = `${baseUrl}/mcp/agent-core`;
+        await assertTaskReads(agentUrl, 'tok-agent-core', taskId, 'input-required', request.requestId);
+        await assertTaskReads(agentUrl, 'tok-agent-client', taskId, 'denied', request.requestId);
+        await assertTaskReads(`${baseUrl}/mcp/admin`, 'tok-admin-client', taskId, 'input-required', request.requestId);
+        const otherClient = await connectMcp('tok-agent-client', '/agent-core');
+        try {
+          const denied = await callTool(otherClient, 'respond_to_task', response);
+          assert.equal(denied.status, 404);
+          assert.equal(denied.body.code, 'NOT_FOUND');
+        } finally {
+          await otherClient.close();
+        }
         for (const [blocked, status, code] of [[otherOwner, 404, 'NOT_FOUND'], [missingScopes, 403, 'FORBIDDEN']] as const) {
           for (const [tool, input] of [['get_task', { taskId }], ['respond_to_task', response]] as const) {
             const denied = await callTool(blocked, tool, input);
@@ -1624,6 +1699,89 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     });
 
     // ------------------------------------------------------------------
+    await t.test('unbound tasks remain owner-readable by admin and fail closed on every restricted read', async () => {
+      const task = await host.tasks.submit(alicePrincipal, { requestId: randomUUID(), message: 'Legacy unbound task' });
+      try {
+        assert.equal(task.input.paClient, undefined);
+        await assertTaskReads(`${baseUrl}/mcp`, 'tok-alice', task.id, 'submitted');
+        await assertTaskReads(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', task.id, 'denied');
+        await assertTaskReads(`${baseUrl}/mcp/agent-core`, 'tok-alice', task.id, 'denied');
+      } finally {
+        await host.tasks.cancel(alicePrincipal, task.id);
+      }
+    });
+
+    await t.test('member token respects agent-core task limits, while the same account’s operator client retains admin access', async () => {
+      const owner = 'wave1-member';
+      const accounts = new Accounts(f.db, 'open');
+      await accounts.provision(owner, emailDigest('member@example.test'));
+      const token = await accounts.issueAgentToken(owner);
+      assert.ok(token);
+      await setGrants(f.db, owner, [{ resource: 'Eigos', permission: 'view_definition' }]);
+      const business: BusinessAdapter = {
+        card: agentCard('http://127.0.0.1'), profile() {}, mountPortal() {}, mountWorkbench() {},
+        instructions: () => 'Synthetic member test', submitDescription: 'Submit task', taskRead: () => false,
+        validateQuote() {}, mountTasks() {}, registerTools() {},
+      };
+      const memberHost = createHostApp(readConfig({
+        DATABASE_URL: rlsUrl.href, PUBLIC_URL: 'https://127.0.0.1', EIGOS_AUTH_MODE: 'jwt',
+        OAUTH_ISSUER: 'https://issuer.example.test/', OAUTH_AUDIENCE: 'https://127.0.0.1',
+        OAUTH_JWKS_URL: 'https://issuer.example.test/jwks', OAUTH_MEMBER_CLIENT_ID: 'member-portal',
+        OAUTH_MEMBER_CLIENT_SECRET: randomUUID(), OAUTH_MEMBER_MCP_CLIENT_ID: 'member-mcp',
+        OAUTH_EXISTING_CLIENT_IDS: 'operator', EIGOS_PORTAL_SECRET: randomUUID(), EIGOS_ACCOUNT_LINK_SECRET: randomUUID(),
+        EIGOS_ENFORCE_OWNER_RLS: 'true', EIGOS_SIGNUP: 'open',
+      }), rlsDb!, rlsRuntime, 'Eigos', async bearer => {
+        if (bearer !== 'operator-token') throw new Unauthorized('Invalid token');
+        return { ...alicePrincipal, owner, clientId: 'operator' };
+      }, business);
+      const listener = memberHost.app.listen(0, '127.0.0.1');
+      try {
+        await once(listener, 'listening');
+        const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`;
+        const rpc = (path: string, bearer: string, method: string, params: Record<string, unknown>) =>
+          callMcpJsonRpc(url + path, bearer, { jsonrpc: '2.0', id: 1, method, params });
+        const submit = async (bearer: string) => {
+          const res = await rpc('', bearer, 'tools/call', {
+            name: 'submit_task', arguments: { requestId: randomUUID(), message: 'Test task management' },
+          });
+          const result = res.json?.result as { content: { text: string }[]; isError?: boolean };
+          assert.ok(result && !result.isError, res.text);
+          return (JSON.parse(result.content[0]!.text) as { id: string }).id;
+        };
+        const taskId = await submit(token);
+        const operatorId = await submit('operator-token');
+        const init = { protocolVersion: '2025-11-25', capabilities: { tasks: {} }, clientInfo: { name: 'member', version: '1' } };
+        for (const path of ['/agent-core', '']) {
+          const res = await rpc(path, token, 'initialize', init);
+          const caps = (res.json?.result as { capabilities: { tasks: Record<string, unknown> } }).capabilities.tasks;
+          assert.ok(caps.requests);
+          assert.equal(caps.list, undefined);
+          assert.equal(caps.cancel, undefined);
+          for (const method of ['tasks/list', 'tasks/cancel']) {
+            const denied = await rpc(path, token, method, method === 'tasks/list' ? {} : { taskId });
+            const error = denied.json?.error as { data: { status: number; code: string } };
+            assert.equal(error.data.status, 403);
+            assert.equal(error.data.code, 'FORBIDDEN');
+          }
+          await assertTaskReads(url + path, token, taskId, 'submitted');
+          await assertTaskReads(url + path, token, operatorId, 'denied');
+        }
+        const row = (await f.db.query(`SELECT state, input->>'paClient' AS binding FROM ${f.db.schema}.tasks WHERE owner=$1 AND id=$2`, [owner, taskId])).rows[0];
+        assert.deepEqual(row, { state: 'submitted', binding: 'account-token' });
+        assert.equal((await rpc('/admin', token, 'initialize', init)).status, 403);
+        for (const path of ['', '/admin']) {
+          await assertTaskReads(url + path, 'operator-token', taskId, 'submitted');
+          const listed = await rpc(path, 'operator-token', 'tasks/list', {});
+          assert.ok((listed.json?.result as { tasks: { taskId: string }[] }).tasks.some(t => t.taskId === operatorId));
+        }
+        const canceled = await rpc('/admin', 'operator-token', 'tasks/cancel', { taskId: operatorId });
+        assert.equal((canceled.json?.result as { status: string }).status, 'cancelled');
+      } finally {
+        await new Promise<void>(resolve => listener.close(() => resolve()));
+        await f.db.query(`UPDATE ${f.db.schema}.tasks SET state='canceled' WHERE owner=$1 AND state='submitted'`, [owner]);
+      }
+    });
+
     // 7. /mcp Role-Based Profile Tool Pruning, Fail-Closed tools/call Enforcement, Principal Restriction, & Version Sync
     // ------------------------------------------------------------------
     await t.test('/mcp profiles prune tools/list, enforce fail-closed FORBIDDEN on tools/call, prevent principal escalation, reject invalid/conflicting profiles, and report synced package.json version', async () => {
@@ -2015,39 +2173,26 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       });
     });
 
-    await t.test('P1-3: tampered follow cursors containing NUL bytes (\\u0000) fail closed with HTTP 400 INVALID_INPUT instead of PG 22021 / 500', async () => {
-      const tamperCursor = (token: string, mutate: (payload: { v: number; b: string; id: string; vals?: unknown[] }) => void) => {
-        const payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as { v: number; b: string; id: string; vals?: unknown[] };
-        mutate(payload);
-        return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-      };
-
+    await t.test('live and historical cursors reject NUL, lone surrogates and invalid UTF-8 in IDs and sort values', async () => {
       for (const [operation, baseInput] of [
         ['follow_links', { _organization: 'org-alpha', object: hubRef, link: 'items', limit: 5 }],
         ['follow_as_of', { _organization: 'org-alpha', object: btHubRef, link: 'items', asOf: { knowledgeAt: k1Timestamp }, limit: 5 }],
-      ] as Array<[string, Record<string, unknown>]>) {
-        // Default id ordering: inject \u0000 into cursor.id
-        const page1 = await postService('tok-alice', operation, baseInput);
-        assert.equal(page1.status, 200);
-        const badIdCursor = tamperCursor(String(page1.body.cursor), p => {
-          p.id = `${p.id}\u0000evil`;
-        });
-        const badIdRes = await postService('tok-alice', operation, { ...baseInput, cursor: badIdCursor });
-        assert.equal(badIdRes.status, 400, `Expected 400 for NUL in cursor.id on ${operation}, got ${badIdRes.status}: ${JSON.stringify(badIdRes.body)}`);
-        assert.equal(badIdRes.body.code, 'INVALID_INPUT');
-        assert.equal(badIdRes.body.retryable, false);
-
-        // String orderBy: inject \u0000 into cursor.vals[0]
-        const orderedInput = { ...baseInput, orderBy: [{ property: 'title', direction: 'asc' }] };
-        const ordPage1 = await postService('tok-alice', operation, orderedInput);
-        assert.equal(ordPage1.status, 200);
-        const badValCursor = tamperCursor(String(ordPage1.body.cursor), p => {
-          p.vals = [`${String(p.vals?.[0] ?? 'Title')}\u0000evil`];
-        });
-        const badValRes = await postService('tok-alice', operation, { ...orderedInput, cursor: badValCursor });
-        assert.equal(badValRes.status, 400, `Expected 400 for NUL in cursor.vals on ${operation}, got ${badValRes.status}: ${JSON.stringify(badValRes.body)}`);
-        assert.equal(badValRes.body.code, 'INVALID_INPUT');
-        assert.equal(badValRes.body.retryable, false);
+      ] as const) {
+        for (const ordered of [false, true]) {
+          const input = ordered ? { ...baseInput, orderBy: [{ property: 'title', direction: 'asc' }] } : baseInput;
+          const page = await postService('tok-alice', operation, input);
+          assert.equal(page.status, 200);
+          const payload = JSON.parse(Buffer.from(String(page.body.cursor), 'base64url').toString('utf8'));
+          for (const bad of ['\u0000', '\ud800', '\udfff', '!']) {
+            const mutated = ordered ? { ...payload, vals: [bad] } : { ...payload, id: bad };
+            const token = Buffer.from(JSON.stringify(mutated)).toString('base64url');
+            const cursor = bad === '!' ? corruptUtf8(token) : token;
+            const res = await postService('tok-alice', operation, { ...input, cursor });
+            assert.equal(res.status, 400, `${operation} ordered=${ordered} invalid=${JSON.stringify(bad)}`);
+            assert.equal(res.body.code, 'INVALID_INPUT');
+            assert.equal(res.body.retryable, false);
+          }
+        }
       }
     });
 

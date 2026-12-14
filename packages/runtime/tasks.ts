@@ -325,11 +325,14 @@ export class Tasks {
     if (task.result !== null && (!task.result_permissions || !await (await Access.load(this.db, principal)).canReturn(task.result_permissions))) return { ...task, result: null, error: 'Result access is unavailable' };
     return task;
   }
-  async get(principal: Principal, id: string): Promise<Task> {
+  async get(principal: Principal, id: string, scope: 'owner' | 'client' = 'owner'): Promise<Task> {
     requireScope(principal, 'tasks:read'); z.uuid().parse(id);
-    const result = await this.db.query(`SELECT * FROM ${this.db.schema}.tasks WHERE owner=$1 AND id=$2`, [principal.owner, id]);
-    if (!result.rows[0]) throw new NotFound('Task is unavailable');
-    return this.visible(principal, result.rows[0] as Task);
+    const task = (await this.db.query<Task>(`SELECT * FROM ${this.db.schema}.tasks WHERE owner=$1 AND id=$2`, [principal.owner, id])).rows[0];
+    // Legacy tasks without a PA binding are only available to owner-scoped readers.
+    if (!task || (scope === 'client' && (!task.input.paClient || task.input.paClient !== principal.clientId))) {
+      throw new NotFound('Task is unavailable');
+    }
+    return this.visible(principal, task);
   }
   async cancel(principal: Principal, id: string): Promise<Task> {
     requireScope(principal, 'tasks:write'); z.uuid().parse(id);

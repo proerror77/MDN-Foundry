@@ -43,7 +43,9 @@ export interface DecodedFollowCursor {
   vals: FollowCursorScalar[];
 }
 
-const cursorStringSchema = z.string().refine(v => !v.includes('\u0000'), 'Cursor value cannot contain NUL byte');
+const cursorDecoder = new TextDecoder('utf-8', { fatal: true });
+// Unicode mode treats a valid surrogate pair as a single non-surrogate code point.
+const cursorStringSchema = z.string().refine(v => !/[\u0000\ud800-\udfff]/u.test(v), 'Invalid cursor string');
 const cursorScalarSchema = z.union([cursorStringSchema, z.number().finite(), z.boolean(), z.null()]);
 const followCursorPayloadSchema = z.strictObject({
   v: z.literal(1),
@@ -117,7 +119,7 @@ export function decodeFollowCursor(
   }
   let raw: unknown;
   try {
-    raw = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+    raw = JSON.parse(cursorDecoder.decode(Buffer.from(token, 'base64url')));
   } catch {
     throw new InvalidInput('Invalid follow_links cursor');
   }

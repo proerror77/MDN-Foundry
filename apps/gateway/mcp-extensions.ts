@@ -45,6 +45,7 @@ export interface McpExtensionsContext {
   readScope: boolean;
   operatorCatalogAllowed: (ontology?: string) => boolean;
   authorizeMember?: (client: Sql) => Promise<void>;
+  readTask: (id: string) => Promise<Task>;
   publicTask: (task: Task) => unknown;
 }
 
@@ -560,8 +561,8 @@ async function buildGovernedSkillsCatalog(
 export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
   const { server, db, tasks, ontologyId, principal, member, activeProfile, authorizeMember, publicTask } = ctx;
   const underlying = server.server;
-  const allowTaskRead = member || isToolAllowedInProfile(activeProfile, 'get_task');
-  const allowTaskManage = member || activeProfile === 'admin';
+  const allowTaskRead = isToolAllowedInProfile(activeProfile, 'get_task');
+  const allowTaskManage = activeProfile === 'admin';
   const denyTaskMethod = (method: string): never => {
     rethrowAsMcpError(
       new PermissionDenied(
@@ -662,11 +663,7 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
   if (allowTaskRead) {
     underlying.setRequestHandler('tasks/get', { params: taskIdParamsSchema }, async params => {
       try {
-        if (member && authorizeMember) await db.transaction(authorizeMember);
-        const task = await tasks.get(principal, params.taskId);
-        if (!allowTaskManage && task.input.paClient && task.input.paClient !== principal.clientId) {
-          throw new NotFound('Task is unavailable');
-        }
+        const task = await ctx.readTask(params.taskId);
         const projected = publicTask(task);
         return toMcpTask(task, projected);
       } catch (error) {
@@ -676,11 +673,7 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
 
     underlying.setRequestHandler('tasks/result', { params: taskIdParamsSchema }, async params => {
       try {
-        if (member && authorizeMember) await db.transaction(authorizeMember);
-        const task = await tasks.get(principal, params.taskId);
-        if (!allowTaskManage && task.input.paClient && task.input.paClient !== principal.clientId) {
-          throw new NotFound('Task is unavailable');
-        }
+        const task = await ctx.readTask(params.taskId);
         const projected = publicTask(task);
         const text = JSON.stringify(projected);
         const structuredContent = JSON.parse(text) as Record<string, unknown>;

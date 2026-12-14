@@ -67,8 +67,9 @@ export function normalizeRetryAfterSeconds(value?: number | string): number | un
   }
   if (typeof value === 'string' && value.trim()) {
     const trimmed = value.trim();
-    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
-      if (trimmed.startsWith('-')) return undefined;
+    // Date.parse also accepts some negative decimals as calendar dates.
+    if (trimmed.startsWith('-')) return undefined;
+    if (/^\+?\d+(?:\.\d+)?$/.test(trimmed)) {
       const parsedNum = Number(trimmed);
       if (Number.isFinite(parsedNum) && parsedNum >= 0) return Math.ceil(parsedNum) || 0;
       return undefined;
