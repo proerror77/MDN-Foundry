@@ -10,6 +10,8 @@ import { computeOntologyRuntimeId } from './runtime-id.js';
 import type { FunctionHandler } from './functions.js';
 import type { RuntimeExtensions } from './extensions.js';
 import type { AgentDriver, Capabilities } from './agent.js';
+import type { ModelEgressGateway } from './model-egress.js';
+import type { ProviderResilience } from './provider-budgets.js';
 import type { ScheduleTerminal } from './scheduled-actions.js';
 import type { TaskResultProjection } from './tasks.js';
 import type { ScenarioDecisionSupport } from './scenarios.js';
@@ -26,6 +28,8 @@ export interface InstalledRuntime extends Capabilities {
   projectTaskResult: TaskResultProjection;
   scheduledTerminals?: ReadonlyMap<string, ScheduleTerminal>;
   scenarioDecisions?: ScenarioDecisionSupport<Record<string,unknown>,unknown>;
+  resilience?: ProviderResilience;
+  modelEgress?: ModelEgressGateway;
 }
 
 export interface Installation {

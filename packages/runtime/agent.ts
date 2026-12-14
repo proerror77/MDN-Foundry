@@ -1,12 +1,25 @@
 import { ObjectSets, evaluateSetViewSchema, aggregateSetViewSchema, saveSetSchema } from './object-sets.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, digest, InvalidInput, requireScope } from '../core/identity.js';
+import { BudgetExceededError, Conflict, digest, InvalidInput, RateLimitedError, requireScope, ServiceUnavailable, TimeoutError } from '../core/identity.js';
 import { bindOperationTiming, timeOperation } from '../core/operation-timing.js';
 import { combineClassification, internalClassification, isProtected } from '../ontology/classification.js';
 import { appendTrace, type TraceEvent } from './execution-trace.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
-import { ModelEgress, ModelEgressDenied } from './model-egress.js';
+import {
+  ModelEgress,
+  ModelEgressDenied,
+  ModelEgressGateway,
+  OutcomeUnknownError,
+  configuredModelEgress,
+  estimateCostMicrousd,
+  estimateTokensFromText,
+  extractErrorHttpStatus,
+  type BudgetReservationStatus,
+  type ModelEgressRoute,
+  type ModelEgressSession,
+  type ModelUsageReport,
+} from './model-egress.js';
 import { PublishedOntology } from './metadata.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { actionCallSchema as actionCall, functionCallSchema as functionCall, completeWithActionSchema } from '../ontology/invocation.js';
@@ -30,14 +43,22 @@ import { cognitiveContextSchema, requireDecisionVersion, validateCognitive } fro
 import type { AgentTaskPrompt, AgentTaskWorkflow } from './agent-task.js';
 import { catalogue, checkAgentCapability, describeAgentResources, taskCatalogueScope } from './agent-catalogue.js';
 import { resolveConfiguredTask, workflowLlmClassification } from './configured-workflow.js';
-import { configuredDriver, type WorkflowLlmDriver, type WorkflowLlmDriverConfiguration, type WorkflowLlmDriverRunResult, type WorkflowLlmDriverUsage } from './workflow-llm.js';
+import {
+  configuredDriver,
+  toModelUsageReport,
+  toWorkflowLlmDriverUsage,
+  type WorkflowLlmDriver,
+  type WorkflowLlmDriverConfiguration,
+  type WorkflowLlmDriverRunResult,
+  type WorkflowLlmDriverUsage,
+} from './workflow-llm.js';
 import type { CognitiveStep } from './cognitive-workflow.js';
 export { Clarification } from './clarification.js';
 export interface AgentTool { description: string; schema: z.ZodType; invoke(input: unknown): Promise<unknown> }
 export interface AgentDriver {
   readonly model: string;
   readonly provider?: string;
-  run(prompt: string, tools: ReadonlyMap<string, AgentTool>, signal: AbortSignal): Promise<void | WorkflowLlmDriverRunResult>;
+  run(prompt: string, tools: ReadonlyMap<string, AgentTool>, signal: AbortSignal): Promise<void | ModelUsageReport | WorkflowLlmDriverRunResult>;
   /** Optional direct task handler for non-LLM task consumers (e.g., change-subscription bridges). */
   handleTask?(
     task: Task,
@@ -528,9 +549,7 @@ export async function runCognitiveStepTrial(params: {
     const res = configuration
       ? await configuredDriver(driver)!.runConfigured(prompt, tools, signal, configuration, authorizeSend)
       : await driver.run(prompt, tools, signal);
-    if (res && typeof res === 'object' && 'usage' in res) {
-      driverUsage = res.usage;
-    }
+    driverUsage = toWorkflowLlmDriverUsage(res);
   });
 
   try {
@@ -644,9 +663,17 @@ export async function runCognitiveStepTrial(params: {
 }
 
 export class OntologyAgent {
+  private readonly modelEgress: ModelEgressGateway;
   constructor(private readonly db: Database, private readonly metadata: Metadata, private readonly tasks: Tasks,
     private readonly capabilities: Capabilities, private readonly driver: AgentDriver,
-    private readonly options: { sandbox?: boolean; configuredWorkflows?: boolean; onFunctionChunk?: (task: Task, functionName: string, chunk: string) => Promise<void> } = {}) {}
+    private readonly options: {
+      sandbox?: boolean;
+      configuredWorkflows?: boolean;
+      modelEgress?: ModelEgressGateway;
+      onFunctionChunk?: (task: Task, functionName: string, chunk: string) => Promise<void>;
+    } = {}) {
+    this.modelEgress = options.modelEgress ?? configuredModelEgress(db, { resilience: capabilities.functions.providerResilience });
+  }
   run(task: Task, outerSignal: AbortSignal) {
     return currentTaskExecution.run({ task, tasks: this.tasks },
       () => this.db.measureQueries(queryCount => this.execute(task, outerSignal, queryCount)));
@@ -702,7 +729,7 @@ export class OntologyAgent {
         return new TaskResult(direct.result, []);
       }
     }
-    const egress = new ModelEgress(this.db, principal.owner, modelName, provider);
+    const egress = new ModelEgress(this.db, principal.owner, modelName, provider, this.modelEgress);
     const decideEgress = async (required: Classification) => {
       await configured?.assertActive();
       return egress.decide(required, Boolean(configured));
@@ -738,12 +765,22 @@ export class OntologyAgent {
       }
       return documents;
     };
-    const functionContext = async (id?: string, functionName?:string) => ({ ...context, objects: new Objects(this.db,await view(id),access),
-      ...(functionName && this.options.onFunctionChunk ? {onChunk: async (chunk:string) => {
-        if (!(await decideEgress(combineClassification(disclosed,access.exportedClassification()))).allowed) throw new ModelEgressDenied();
+    let logicalFunctionCallSeq = 0;
+    const nextFunctionInvocationKey = (functionName?: string) => {
+      const seq = ++logicalFunctionCallSeq;
+      const stepIndex = task.execution_step ?? 0;
+      return functionName ? `step:${stepIndex}:fn:${seq}:${functionName}` : `step:${stepIndex}:fn:${seq}`;
+    };
+    const functionContext = async (id?: string, functionName?: string, invocationKey?: string) => ({
+      ...context,
+      objects: new Objects(this.db, await view(id), access),
+      invocationKey: invocationKey ?? nextFunctionInvocationKey(functionName),
+      ...(functionName && this.options.onFunctionChunk ? { onChunk: async (chunk: string) => {
+        if (!(await decideEgress(combineClassification(disclosed, access.exportedClassification()))).allowed) throw new ModelEgressDenied();
         await this.tasks.current(task);
-        await this.options.onFunctionChunk!(task,functionName,chunk);
-      }} : {}) });
+        await this.options.onFunctionChunk!(task, functionName, chunk);
+      } } : {}),
+    });
     const checkLegacyEvidence = (client?: import('./database.js').Sql) =>
       cognitive?.evidenceVersion && requireDecisionVersion(this.db, model, task.owner, cognitive.evidenceVersion, client);
     const captureEvidence = <T>(clearance: Classification | undefined, execute: () => Promise<T>) =>
@@ -997,9 +1034,15 @@ export class OntologyAgent {
           requireCapability('function', read.function);
           if (model.functions.get(read.function)?.edits) throw new InvalidInput('Use an Action for editing Functions');
         }
-        const live = await functionContext();
-        const results = await Promise.all(reads.map(async read => ({
-          function: read.function, result: await this.capabilities.functions.invoke(model, read.function, read.input, live),
+        const batchSeq = ++logicalFunctionCallSeq;
+        const stepIndex = task.execution_step ?? 0;
+        const live = await functionContext(undefined, undefined, `step:${stepIndex}:fn:${batchSeq}:batch`);
+        const results = await Promise.all(reads.map(async (read, index) => ({
+          function: read.function,
+          result: await this.capabilities.functions.invoke(model, read.function, read.input, {
+            ...live,
+            invocationKey: `step:${stepIndex}:fn:${batchSeq}:read:${index}:${read.function}`,
+          }),
         })));
         signal.throwIfAborted(); await this.tasks.current(task);
         return completedResult({ results });
@@ -1013,7 +1056,7 @@ export class OntologyAgent {
       z.strictObject({ message: z.string().min(1), choices: z.unknown().optional() }), async ({ message, choices }) => pausedResult(new Clarification(message, choices)));
     if (cognitive) add('submit_workflow_proposal', 'Validate the assigned Scenario and submit it for review.', z.strictObject({}), async () => {
       const { scenarioId, validation, object } = cognitive;
-      const graph = await functionContext(scenarioId);
+      const graph = await functionContext(scenarioId, validation.function);
       const { revision } = await scenarios.inspect(access, model, scenarioId);
       await validateCognitive(this.capabilities.functions, graph, validation, object);
       const current = await scenarios.inspect(access, model, scenarioId);
@@ -1107,32 +1150,228 @@ export class OntologyAgent {
       signal.throwIfAborted();
       if (configured && closing) throw new ModelEgressDenied();
     };
-    const execution = Promise.resolve().then(async () => {
-      await authorizeSend();
-      if (configured) return timeOperation('model_session', async () => {
-        try {
-          await configured.driver.runConfigured(prompt, tools, signal, configured.configuration, authorizeSend);
-        } catch (error) {
-          if (error instanceof ProviderBudgetExceeded || error instanceof ModelEgressDenied) throw error;
-          signal.throwIfAborted();
-          throw new Error('Configured Workflow model session failed');
-        }
-      });
-      return replay ? replay(tools) : timeOperation('model_session', () => this.driver.run(prompt, tools, signal));
-    });
+    const egressRoute: ModelEgressRoute = cognitive ? 'workflow_step' : 'ontology_agent';
+    const estimatedInputTokens = estimateTokensFromText(prompt);
+    const estimatedMaxOutputTokens = 4096;
+    // Stable logical call identity across Worker crash reclaims (NEVER embed `attempts`!).
+    const budgetIdempotencyKey = `foundry:${egressRoute}:${task.id}:step:${task.execution_step ?? 0}`;
+    let egressSession: ModelEgressSession | undefined;
+    let driverUsage: ModelUsageReport | undefined;
+    let execution: Promise<void> = Promise.resolve();
+
     try {
+      if (!replay) {
+        await authorizeSend();
+        // Step 1 & 2: Local AiBudgetGate + synchronous fail-closed MDN-Agents ledger reservation BEFORE driver invocation!
+        egressSession = await egress.begin({
+          route: egressRoute,
+          provider: provider ?? 'local-runtime',
+          ontologyId: model.document.id,
+          workflowId: configured?.configuration.workflow.id ?? null,
+          stepId: configured?.configuration.workflow.step ?? cognitive?.name ?? null,
+          actorId: principal.owner,
+          agentId: 'eigos-ontology:' + modelName,
+          sessionId: task.conversation_id ?? null,
+          runId: cognitive?.runId ?? task.id,
+          idempotencyKey: budgetIdempotencyKey,
+          estimate: {
+            input_tokens: estimatedInputTokens,
+            max_output_tokens: estimatedMaxOutputTokens,
+            estimated_cost_microusd: estimateCostMicrousd(estimatedInputTokens, estimatedMaxOutputTokens),
+          },
+          operation: configured?.configuration.workflow.step ?? egressRoute,
+          signal,
+        });
+        // Step 2b: Pre-send dispatch fence (fail-closed BEFORE driver invocation -> releases as unsent on error).
+        await egressSession.markDispatching(signal);
+      }
+
+      execution = Promise.resolve().then(async () => {
+        if (configured) return timeOperation('model_session', async () => {
+          try {
+            const report = await configured.driver.runConfigured(prompt, tools, signal, configured.configuration, authorizeSend);
+            const normalized = toModelUsageReport(report);
+            if (normalized) driverUsage = normalized;
+          } catch (error) {
+            if (
+              error instanceof ProviderBudgetExceeded
+              || error instanceof ModelEgressDenied
+              || error instanceof BudgetExceededError
+              || error instanceof RateLimitedError
+              || error instanceof OutcomeUnknownError
+              || error instanceof ServiceUnavailable
+              || error instanceof TimeoutError
+            ) throw error;
+            signal.throwIfAborted();
+            const status = extractErrorHttpStatus(error);
+            throw Object.assign(new Error('Configured Workflow model session failed', { cause: error }), {
+              ...(status !== undefined ? { status } : {}),
+            });
+          }
+        });
+        if (replay) return replay(tools);
+        return timeOperation('model_session', async () => {
+          const report = await this.driver.run(prompt, tools, signal);
+          const normalized = toModelUsageReport(report);
+          if (normalized) driverUsage = normalized;
+        });
+      });
+
       const output = await Promise.race([completed, execution.then(() => { throw new Error('Agent ended without returning a Function result or requesting clarification'); })]);
+      stopped.abort();
+      await execution.catch(() => {});
       const result = workflowSession ? await workflowSession.complete(output) : output;
+      const actualInputTokens = driverUsage?.inputTokens ?? estimatedInputTokens;
+      const actualOutputTokens = driverUsage?.outputTokens ?? estimateTokensFromText(JSON.stringify(result ?? ''));
+      const actualCostMicrousd = driverUsage?.actualCostMicrousd ?? estimateCostMicrousd(actualInputTokens, actualOutputTokens);
+      const settlement = egressSession
+        ? await egressSession.succeed({
+            input_tokens: actualInputTokens,
+            output_tokens: actualOutputTokens,
+            actual_cost_microusd: actualCostMicrousd,
+            providerRequestId: driverUsage?.providerRequestId ?? null,
+          })
+        : undefined;
       const durationMs = Math.round(performance.now() - started);
-      await recordModelTrace({ kind: 'model', state: 'completed', model: modelName, attempt, durationMs });
-      return new TaskResult({ ...(result && typeof result === 'object' && !Array.isArray(result) ? result : { value: result }), elapsedMs: Date.now() - task.created_at.getTime(),
-        execution: { model: modelName, release: model.release, durationMs, sqlStatements: queryCount(), steps,
-          ...(configured ? { workflow: configured.configuration.workflow, configurationDigest: configured.configurationDigest,
-            effectiveModel: configured.configuration.model } : {}) } }, await access.finalDataRequirements());
+      await recordModelTrace({
+        kind: 'model',
+        state: 'completed',
+        model: modelName,
+        attempt,
+        durationMs,
+        ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+        ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+      });
+      if (settlement?.ledgerEntryId) {
+        await recordModelTrace({
+          kind: 'model-egress',
+          route: egressRoute,
+          provider: provider ?? 'local-runtime',
+          model: modelName,
+          outcome: 'succeeded',
+          ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+          ...(egressSession?.idempotencyKey ? { idempotencyKey: egressSession.idempotencyKey } : {}),
+          ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
+          ledgerEntryId: settlement.ledgerEntryId,
+          inputTokens: actualInputTokens,
+          outputTokens: actualOutputTokens,
+          actualCostMicrousd,
+        });
+      }
+      return new TaskResult({
+        ...(result && typeof result === 'object' && !Array.isArray(result) ? result : { value: result }),
+        elapsedMs: Date.now() - task.created_at.getTime(),
+        execution: {
+          model: modelName,
+          release: model.release,
+          durationMs,
+          sqlStatements: queryCount(),
+          steps,
+          ...(configured ? {
+            workflow: configured.configuration.workflow,
+            configurationDigest: configured.configurationDigest,
+            effectiveModel: configured.configuration.model,
+          } : {}),
+          ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+          ...(settlement?.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+        },
+      }, await access.finalDataRequirements());
     } catch (error) {
-      const state = error instanceof Clarification || error instanceof ProviderBudgetExceeded ? 'paused' : outerSignal.aborted ? 'canceled' : 'failed';
-      await recordModelTrace({ kind: 'model', state, model: modelName, attempt, durationMs: Math.round(performance.now() - started) });
-      throw error;
-    } finally { stopped.abort(); await execution.catch(() => {}); }
+      stopped.abort();
+      await execution.catch(() => {});
+      let settlement;
+      let thrownError: unknown = error;
+      if (error instanceof OutcomeUnknownError) {
+        if (egressSession?.ledgerActive || error.reservationId) {
+          await recordModelTrace({
+            kind: 'model-egress',
+            route: egressRoute,
+            provider: provider ?? 'local-runtime',
+            model: modelName,
+            outcome: 'outcome_unknown',
+            budgetReservationId: error.reservationId,
+            idempotencyKey: error.idempotencyKey,
+            ledgerStatus: (error.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+            reconcilePending: error.code === 'BUDGET_RECONCILE_PENDING',
+          }).catch(() => {});
+        }
+      } else if (egressSession) {
+        if (error instanceof Clarification) {
+          const actualInputTokens = driverUsage?.inputTokens ?? estimatedInputTokens;
+          const actualOutputTokens = driverUsage?.outputTokens ?? estimateTokensFromText(error.message);
+          try {
+            settlement = await egressSession.succeed({
+              input_tokens: actualInputTokens,
+              output_tokens: actualOutputTokens,
+              actual_cost_microusd: driverUsage?.actualCostMicrousd ?? estimateCostMicrousd(actualInputTokens, actualOutputTokens),
+              providerRequestId: driverUsage?.providerRequestId ?? null,
+            });
+          } catch (reconcileErr) {
+            if (reconcileErr instanceof OutcomeUnknownError) {
+              thrownError = reconcileErr;
+              await recordModelTrace({
+                kind: 'model-egress',
+                route: egressRoute,
+                provider: provider ?? 'local-runtime',
+                model: modelName,
+                outcome: 'outcome_unknown',
+                budgetReservationId: reconcileErr.reservationId,
+                idempotencyKey: reconcileErr.idempotencyKey,
+                ledgerStatus: (reconcileErr.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched',
+                reconcilePending: reconcileErr.code === 'BUDGET_RECONCILE_PENDING',
+              }).catch(() => {});
+            }
+          }
+        } else {
+          settlement = await egressSession.fail(error, {
+            canceled: outerSignal.aborted,
+            callerSignal: outerSignal,
+            httpStatus: extractErrorHttpStatus(error),
+            recordProviderError: !(
+              error instanceof ModelEgressDenied
+              || error instanceof ProviderBudgetExceeded
+              || error instanceof BudgetExceededError
+              || error instanceof RateLimitedError
+            ),
+          }).catch(() => undefined);
+          if (egressSession.ledgerActive && settlement) {
+            await recordModelTrace({
+              kind: 'model-egress',
+              route: egressRoute,
+              provider: provider ?? 'local-runtime',
+              model: modelName,
+              outcome: settlement.outcome,
+              ...(settlement.reservationId ? { budgetReservationId: settlement.reservationId } : {}),
+              idempotencyKey: egressSession.idempotencyKey,
+              ...(settlement.ledgerStatus ? { ledgerStatus: settlement.ledgerStatus } : {}),
+              ...(settlement.reconcilePending ? { reconcilePending: true } : {}),
+              ...(settlement.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+            }).catch(() => {});
+            if (settlement.unknownError) {
+              thrownError = settlement.unknownError;
+            }
+          }
+        }
+      }
+      const state = thrownError instanceof Clarification || thrownError instanceof ProviderBudgetExceeded || thrownError instanceof RateLimitedError
+        ? 'paused'
+        : (thrownError instanceof OutcomeUnknownError ? 'failed' : (outerSignal.aborted ? 'canceled' : 'failed'));
+      await recordModelTrace({
+        kind: 'model',
+        state,
+        model: modelName,
+        attempt,
+        durationMs: Math.round(performance.now() - started),
+        ...(settlement?.ledgerEntryId ? { ledgerEntryId: settlement.ledgerEntryId } : {}),
+        ...(settlement?.reservationId
+          ? { budgetReservationId: settlement.reservationId }
+          : (thrownError instanceof OutcomeUnknownError ? { budgetReservationId: thrownError.reservationId } : {})),
+      });
+      throw thrownError;
+    } finally {
+      stopped.abort();
+      await execution.catch(() => {});
+      await egressSession?.release();
+    }
   }
 }

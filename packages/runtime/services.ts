@@ -18,7 +18,21 @@ import { Applications, objectViewSchema, graphSchema, mapSchema } from './applic
 import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
 import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema, inspectWorkflowRevisionsSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
-import { checkModelClearance, checkModelClearanceSchema, listClearedModels, listClearedModelsSchema } from './model-egress.js';
+import {
+  WorkflowStepTrials,
+  getWorkflowStepTrialReceiptSchema,
+  trialWorkflowStepSchema as singleWorkflowStepTrialSchema,
+} from './workflow-step-trial.js';
+import {
+  MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE,
+  checkModelClearance,
+  checkModelClearanceSchema,
+  configuredModelEgress,
+  listClearedModels,
+  listClearedModelsSchema,
+  modelEgressRouteSchema,
+  type ModelEgressGateway,
+} from './model-egress.js';
 import { WorkflowTrials, trialWorkflowStepSchema, getTrialWorkflowReceiptSchema, listTrialWorkflowReceiptsSchema } from './workflow-trials.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
@@ -226,6 +240,7 @@ export interface OntologyServicesOptions {
   dataConnections?: DataConnectionOptions;
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
+  modelEgress?: ModelEgressGateway;
 }
 
 export type OntologyService = {
@@ -555,10 +570,18 @@ export function ontologyServices(
     ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
     : undefined;
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
+  const activeModelEgress = serviceOptions?.modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
     secrets: connOpts?.secrets,
     allowLocalHttp: connOpts?.allowLocalHttp,
     dnsLookup: connOpts?.dnsLookup,
+    resilience: functions.providerResilience,
+    modelEgress: activeModelEgress,
+  });
+  const workflowStepTrials = new WorkflowStepTrials(db, actions, functions, {
+    driver: serviceOptions?.workflowLlmDriver,
+    modelEgress: activeModelEgress,
+    sandbox: db.sandboxEnabled,
   });
   const resourceCatalog = new ResourceCatalog(db);
   const requireSnapshots = () => {
@@ -593,7 +616,7 @@ export function ontologyServices(
     schema: S,
     write: boolean,
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
-    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[] },
+    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[]; mcpSchema?: z.ZodObject },
   ) => {
     const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
@@ -670,7 +693,7 @@ export function ontologyServices(
     };
     services.set(name, {
       schema,
-      mcpInputSchema: extendMcpServiceSchema(schema),
+      mcpInputSchema: extendMcpServiceSchema(options?.mcpSchema ?? schema),
       description,
       write,
       ...(options?.httpOnly && { httpOnly: true }),
@@ -747,15 +770,105 @@ export function ontologyServices(
   register('list_cleared_models',
     'List active model_clearances grants for the caller and their intersection with models supported by the installed Workflow driver.',
     listClearedModelsSchema, false, async (a, input) => listClearedModels(db, a, await active(), input, serviceOptions?.workflowLlmDriver));
-  register('trial_workflow_step',
+  register(
+    'trial_workflow_step',
     'Run a production-faithful cognitive workflow step trial across baseline and candidate variants in isolated temporary trial Scenarios with custom Ontology Edits evaluation functions and durable JCS receipt.',
-    trialWorkflowStepSchema, true, async (a, input) => workflowTrials.trialWorkflowStep(a, await active(), input));
+    z.union([trialWorkflowStepSchema, singleWorkflowStepTrialSchema]),
+    true,
+    async (a, input) => {
+      if ('cases' in input) {
+        return workflowTrials.trialWorkflowStep(a, await active(), input);
+      }
+      return workflowStepTrials.trialStep(a, await active(), input);
+    },
+    { mcpSchema: trialWorkflowStepSchema },
+  );
   register('get_trial_workflow_receipt',
     'Retrieve a persisted release-bound Workflow trial receipt by receiptId.',
     getTrialWorkflowReceiptSchema, false, async (a, input) => workflowTrials.getReceipt(a, await active(), input));
   register('list_trial_workflow_receipts',
     'List persisted Workflow trial receipts in the active scope.',
     listTrialWorkflowReceiptsSchema, false, async (a, input) => workflowTrials.listReceipts(a, await active(), input));
+  register(
+    'get_workflow_step_trial_receipt',
+    'Read back a persisted immutable Evolve workflow-step trial receipt (including ledgerEntryId and budgetReservationId).',
+    getWorkflowStepTrialReceiptSchema,
+    false,
+    async (a, input) => workflowStepTrials.getReceipt(a, await active(), input),
+    { httpOnly: true },
+  );
+  register(
+    'list_model_egress_reconciliations',
+    'List persisted Foundry ModelEgress reconciliation handles (reservationId, idempotencyKey, tenantId, status, actuals, ledgerEntryId) strictly scoped by caller owner and tenant.',
+    z.strictObject({
+      status: z.enum(['reserved', 'dispatching', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled', 'released']).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+    false,
+    async (a, input) => {
+      const items = await activeModelEgress.listReconciliationHandles(a.principal.owner, input);
+      return { items };
+    },
+    { httpOnly: true },
+  );
+  register(
+    'reconcile_model_egress_reservation',
+    'Replay immutable persisted ModelEgress facts or (with dedicated budget:reconcile:override scope) settle an unknown-outcome reservation for a verified local handle matching caller owner and tenant.',
+    z.strictObject({
+      reservationId: z.string().min(1).max(200),
+      outcome: z.enum(['succeeded', 'failed', 'canceled', 'failed_unbilled', 'unsent', 'outcome_unknown']).optional(),
+      actual: z.strictObject({
+        input_tokens: z.number().int().nonnegative(),
+        output_tokens: z.number().int().nonnegative(),
+        actual_cost_microusd: z.number().int().nonnegative(),
+      }).optional(),
+      providerRequestId: z.string().min(1).max(256).nullable().optional(),
+      errorCode: z.string().min(1).max(160).nullable().optional(),
+      provider: z.string().min(1).max(160).optional(),
+      model: z.string().min(1).max(160).optional(),
+      route: modelEgressRouteSchema.optional(),
+    }),
+    true,
+    async (a, input) => {
+      const tenantId = activeModelEgress.resolveEffectiveTenantId();
+      if (!tenantId) {
+        throw new NotFound('ModelEgress reconciliation handle not found');
+      }
+      const existing = await activeModelEgress.getReconciliationHandle(input.reservationId, {
+        owner: a.principal.owner,
+        tenantId,
+      });
+      if (!existing) {
+        throw new NotFound('ModelEgress reconciliation handle not found');
+      }
+      const authorizedOverride = a.principal.scopes.includes(MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE);
+      const settlement = await activeModelEgress.reconcileReservation({
+        reservationId: input.reservationId,
+        owner: a.principal.owner,
+        tenantId,
+        outcome: input.outcome,
+        actual: input.actual,
+        providerRequestId: input.providerRequestId,
+        errorCode: input.errorCode,
+        provider: input.provider,
+        model: input.model,
+        route: input.route,
+        authorizedOverride,
+      });
+      return {
+        reservationId: settlement.reservationId,
+        idempotencyKey: settlement.idempotencyKey ?? existing.idempotencyKey,
+        tenantId: existing.tenantId,
+        status: settlement.ledgerStatus ?? null,
+        outcome: settlement.outcome,
+        ledgerEntryId: settlement.ledgerEntryId,
+        replayed: settlement.reconciliation?.replayed ?? false,
+        reservedHeld: settlement.reconciliation?.reserved_held ?? null,
+        actualSettled: settlement.reconciliation?.actual_settled ?? null,
+      };
+    },
+    { httpOnly: true },
+  );
   register('run_published_workflow','Execute an exact published Workflow revision against the caller’s authorized object.',
     runPublishedWorkflowSchema,true,async(a,input)=>automation.runPublishedWorkflow(a,await active(),input));
   const view = async (access: Access, scenarioId?: string) => {

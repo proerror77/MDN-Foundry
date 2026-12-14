@@ -3,6 +3,8 @@ export type FoundryErrorCode =
   | 'OPTIMISTIC_LOCK_CONFLICT'
   | 'BUDGET_EXCEEDED'
   | 'RATE_LIMITED'
+  | 'OUTCOME_UNKNOWN'
+  | 'BUDGET_RECONCILE_PENDING'
   | 'INVALID_INPUT'
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
@@ -189,10 +191,74 @@ export class RateLimitedError extends StructuredError {
   }
 }
 
-/** Hard AI/token/cost budget cap tripped (HTTP 429, non-retryable). */
+/** Hard AI/token/cost budget cap or kill switch tripped (HTTP 429, non-retryable). */
 export class BudgetExceededError extends StructuredError {
-  constructor(message: string, options?: StructuredErrorOptions) {
-    super(message, 'BUDGET_EXCEEDED', false, options);
+  readonly reason?: string;
+  readonly scopeLevel?: string;
+
+  constructor(
+    message: string,
+    options?: StructuredErrorOptions & { reason?: string; scopeLevel?: string },
+  ) {
+    const mergedDetails =
+      options?.reason !== undefined || options?.scopeLevel !== undefined
+        ? {
+            ...(options?.details ?? {}),
+            ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+            ...(options?.scopeLevel !== undefined ? { scopeLevel: options.scopeLevel } : {}),
+          }
+        : options?.details;
+    super(message, 'BUDGET_EXCEEDED', false, {
+      ...options,
+      ...(mergedDetails !== undefined ? { details: mergedDetails } : {}),
+    });
+    if (options?.reason !== undefined) this.reason = options.reason;
+    if (options?.scopeLevel !== undefined) this.scopeLevel = options.scopeLevel;
+  }
+}
+
+/**
+ * Post-send model egress outcome is ambiguous (response lost, mid-stream abort, read timeout,
+ * or reconcile timeout after outbound dispatch). Strictly non-retryable to prevent duplicate
+ * provider sends and double billing; reservation stays conservatively held until late settlement.
+ */
+export class OutcomeUnknownError extends StructuredError {
+  readonly reservationId: string;
+  readonly idempotencyKey: string;
+  readonly reason: string;
+  readonly ledgerStatus?: string;
+
+  constructor(
+    message: string,
+    options: StructuredErrorOptions & {
+      reservationId: string;
+      idempotencyKey: string;
+      reason?: string;
+      ledgerStatus?: string;
+    },
+  ) {
+    const code: FoundryErrorCode =
+      options.code === 'BUDGET_RECONCILE_PENDING' ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN';
+    const reason = options.reason ?? (code === 'BUDGET_RECONCILE_PENDING' ? 'budget_reconcile_pending' : 'outcome_unknown');
+    const mergedDetails = {
+      ...(options.details ?? {}),
+      reservationId: options.reservationId,
+      reservation_id: options.reservationId,
+      idempotencyKey: options.idempotencyKey,
+      idempotency_key: options.idempotencyKey,
+      reason,
+      ...(options.ledgerStatus !== undefined ? { ledgerStatus: options.ledgerStatus } : {}),
+    };
+    super(message, code, false, {
+      ...options,
+      code,
+      retryable: false,
+      details: mergedDetails,
+    });
+    this.reservationId = options.reservationId;
+    this.idempotencyKey = options.idempotencyKey;
+    this.reason = reason;
+    if (options.ledgerStatus !== undefined) this.ledgerStatus = options.ledgerStatus;
   }
 }
 

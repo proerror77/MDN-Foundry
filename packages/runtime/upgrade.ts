@@ -1189,6 +1189,116 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await propagateDataHealthRlsAndGrantsOnline(db, opts);
     },
   },
+  {
+    id: '0.20.2-compute-invocation-budget-ledger-entry',
+    phase: 'expand',
+    description: 'Expand compute_invocations with budget_reservation_id and ledger_entry_id provenance columns for MDN-Agents unified budget ledger reconciliation',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const invocationsReg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.compute_invocations`])).rows[0]?.reg;
+      if (invocationsReg) {
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'budget_reservation_id', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'compute_invocations', column: 'ledger_entry_id', definition: 'text' }, opts);
+      }
+    },
+  },
+  {
+    id: '0.20.2-model-egress-reconciliations-outbox',
+    phase: 'expand',
+    description: 'Create model_egress_reconciliations recoverable handle outbox for conservative post-send outcome_unknown holds and late final settlement',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `CREATE TABLE IF NOT EXISTS ${s}.model_egress_reconciliations (
+          reservation_id text PRIMARY KEY,
+          idempotency_key text NOT NULL,
+          owner text NOT NULL,
+          tenant_id text NOT NULL,
+          route text NOT NULL,
+          provider text NOT NULL,
+          model text NOT NULL,
+          status text NOT NULL,
+          outcome text,
+          reconcile_pending boolean NOT NULL DEFAULT false,
+          actual_input_tokens bigint,
+          actual_output_tokens bigint,
+          actual_cost_microusd bigint,
+          reserved_tokens bigint,
+          reserved_cost_microusd bigint,
+          ledger_entry_id text,
+          provider_request_id text,
+          provider_request_id_bound boolean NOT NULL DEFAULT false,
+          provider_request_id_claim_token text,
+          error_code text,
+          expires_at timestamptz,
+          created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+          updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        )`,
+        opts,
+      );
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_input_tokens', definition: 'bigint' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_output_tokens', definition: 'bigint' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'actual_cost_microusd', definition: 'bigint' }, opts);
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'model_egress_reconciliations_owner_status_idx',
+          table: 'model_egress_reconciliations',
+          definition: '(owner, tenant_id, status, updated_at DESC)',
+        },
+        opts,
+      );
+      await createIndexConcurrently(
+        db,
+        {
+          name: 'model_egress_reconciliations_owner_tenant_idem_idx',
+          table: 'model_egress_reconciliations',
+          unique: true,
+          definition: '(owner, tenant_id, idempotency_key)',
+        },
+        opts,
+      );
+    },
+  },
+  {
+    id: '0.20.2-model-egress-reconciliations-request-id-bound',
+    phase: 'expand',
+    description: 'Add 3-state provider_request_id_bound and tentative provider_request_id_claim_token columns to model_egress_reconciliations and backfill existing rows',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.model_egress_reconciliations`])).rows[0]?.reg;
+      if (!reg) return;
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'provider_request_id_bound', definition: 'boolean NOT NULL DEFAULT false' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'provider_request_id_claim_token', definition: 'text' }, opts);
+      await db.query(
+        `UPDATE ${s}.model_egress_reconciliations
+            SET provider_request_id_bound = true
+          WHERE provider_request_id_bound = false
+            AND (
+              provider_request_id IS NOT NULL
+              OR status IN ('settled', 'released')
+              OR outcome IN ('succeeded', 'failed', 'canceled', 'failed_unbilled', 'unsent')
+            )`,
+      );
+    },
+  },
+  {
+    id: '0.20.2-model-egress-reconciliations-reserved-amounts',
+    phase: 'expand',
+    description: 'Add reserved_tokens and reserved_cost_microusd columns to model_egress_reconciliations for exact released breakdown reconstruction',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.model_egress_reconciliations`])).rows[0]?.reg;
+      if (!reg) return;
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'reserved_tokens', definition: 'bigint' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'reserved_cost_microusd', definition: 'bigint' }, opts);
+    },
+  },
 ];
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {

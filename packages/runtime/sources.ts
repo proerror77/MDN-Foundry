@@ -8,6 +8,7 @@ import { Tasks, type Task } from './tasks.js';
 import { Access } from './access.js';
 import type { PublishedOntology } from './metadata.js';
 import { appendTrace } from './execution-trace.js';
+import { activeProviderResilienceScope } from './external-operations.js';
 import { ProviderResilience } from './provider-budgets.js';
 
 export interface SourceReadOptions {
@@ -25,8 +26,11 @@ export class Sources {
     private readonly db: Database,
     private readonly functions: Functions,
     private readonly projections: ReadonlyMap<string, SourceProjection>,
-    private readonly resilience: ProviderResilience = new ProviderResilience(),
+    private readonly resilience: ProviderResilience = new ProviderResilience(undefined, { db }),
   ) {}
+  get providerResilience(): ProviderResilience {
+    return this.resilience;
+  }
   private projection(model: Ontology, name: string) {
     const mapping = model.sources.get(name), projection = mapping && this.projections.get(mapping.apiName);
     if (!mapping) throw new NotFound('Datasource is unavailable');
@@ -62,13 +66,21 @@ export class Sources {
     const invoke = () => this.resilience.execute(
       provider,
       { owner: principal.owner, allowReadReconcile: options?.allowReadReconcile, operation: mapping.function },
-      () => this.functions.invoke(model, mapping.function, input, {
-        principal,
-        objects: new Objects(this.db, model, access),
-        signal,
-        taskId: task?.id,
-        ...(task && tasks ? { execution: { task, tasks } } : {}),
-      }),
+      () => activeProviderResilienceScope.run(
+        {
+          provider,
+          resilience: this.resilience,
+          permitHeld: this.resilience.hasPolicy(provider),
+          signal,
+        },
+        () => this.functions.invoke(model, mapping.function, input, {
+          principal,
+          objects: new Objects(this.db, model, access),
+          signal,
+          taskId: task?.id,
+          ...(task && tasks ? { execution: { task, tasks } } : {}),
+        }),
+      ),
       signal,
     );
     // A new execution step can request a fresh read when a saved observation no longer qualifies.

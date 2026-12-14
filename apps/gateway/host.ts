@@ -5,6 +5,7 @@ import { FunctionInvocations, functionInvocationsQuery } from '../../packages/ru
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import { ComputeRegistry, type ComputeRegistryOptions } from '../../packages/runtime/compute-registry.js';
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
+import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
 import {Applications} from '../../packages/runtime/applications.js';
 import { ontologyServices, OntologyServiceCache, principalScopeFingerprint } from '../../packages/runtime/services.js';
 import { unprofiled } from '../../packages/core/database-profile.js';
@@ -207,8 +208,10 @@ export interface HostAppOptions {
   maxCachedOntologies?: number;
   /** Optional D1/D2 DataConnections & Pipelines runtime options (allowedInputRoots, snapshotStorageRoot, secrets). */
   dataConnections?: DataConnectionOptions;
-  /** Optional ComputeRegistry runtime overrides (secrets, allowLocalHttp, dnsLookup), independent of pipeline snapshots. */
-  compute?: Pick<ComputeRegistryOptions, 'secrets' | 'allowLocalHttp' | 'dnsLookup'>;
+  /** Optional ComputeRegistry runtime overrides (secrets, allowLocalHttp, dnsLookup, modelEgress, resilience), independent of pipeline snapshots. */
+  compute?: Pick<ComputeRegistryOptions, 'secrets' | 'allowLocalHttp' | 'dnsLookup' | 'modelEgress' | 'resilience'>;
+  /** Optional unified fail-closed ModelEgressGateway (defaults to FOUNDRY_AGENTS_BUDGET_* + FOUNDRY_AI_BUDGET_GATE env configuration). */
+  modelEgress?: ModelEgressGateway;
   /** Optional governed AI FDE same-origin proxy configuration (defaults to FOUNDRY_AIFDE_* env vars). */
   aiFde?: WorkbenchAiFdeProxyOptions;
   /** Optional offline Ed25519 commercial license gate (defaults to FOUNDRY_LICENSE_* env vars; pass false to disable). */
@@ -447,10 +450,18 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     options?.compute?.secrets
     ?? configuredDataConnections?.secrets
     ?? configuredComponentSourceSecrets();
+  const gatewayResilience = options?.compute?.resilience ?? capabilities.resilience ?? capabilities.functions.providerResilience;
+  const gatewayModelEgress =
+    options?.modelEgress
+    ?? options?.compute?.modelEgress
+    ?? capabilities.modelEgress
+    ?? configuredModelEgress(db, { resilience: gatewayResilience });
   const computeRegistry = new ComputeRegistry(db, {
     secrets: computeSecrets,
     allowLocalHttp: options?.compute?.allowLocalHttp ?? configuredDataConnections?.allowLocalHttp,
     dnsLookup: options?.compute?.dnsLookup ?? configuredDataConnections?.dnsLookup,
+    resilience: gatewayResilience,
+    modelEgress: gatewayModelEgress,
   });
   capabilities.functions.attachRuntime({ db, computeRegistry });
   const serviceCache = new OntologyServiceCache(
@@ -467,6 +478,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
         computeRegistry,
         workflowLlmDriver: options?.workflowLlmDriver,
+        modelEgress: gatewayModelEgress,
       },
     ),
     options?.maxCachedOntologies,
