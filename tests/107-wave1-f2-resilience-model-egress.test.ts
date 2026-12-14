@@ -75,7 +75,8 @@ type MockDispatchMode =
   | { kind: 'http_error'; status: number; body?: string }
   | { kind: 'hang'; delayMs: number }
   | { kind: 'malformed_json' }
-  | { kind: 'drop_after_commit' };
+  | { kind: 'drop_after_commit' }
+  | { kind: 'override_response'; payload: Record<string, unknown> };
 
 type MockReconcileMode =
   | { kind: 'ok' }
@@ -87,6 +88,7 @@ type MockReconcileMode =
   | { kind: 'omit_settled_once'; remaining: number }
   | { kind: 'return_mismatched_reservation_id'; wrongReservationId: string; remaining: number }
   | { kind: 'return_zero_actual_billable_once'; remaining: number }
+  | { kind: 'override_response_once'; payload: Record<string, unknown>; remaining: number }
   | { kind: 'gate_outcome_unknown'; failedUnbilledStatus?: 'settled' | 'released' }
   | {
       kind: 'delay_outcome_unknown';
@@ -117,6 +119,7 @@ type MockLedgerListMode =
       corruptTargetReservationId?: string;
       omitProviderRequestIdForReservationId?: string;
       zeroActualBillableForReservationId?: string;
+      overrideResponse?: Record<string, unknown>;
     };
 
 interface RecordedReservation {
@@ -393,6 +396,11 @@ async function startMockAgentsLedger(t: TestContext) {
         res.end('{bad-dispatch-json');
         return;
       }
+      if (dispatchMode.kind === 'override_response') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(dispatchMode.payload));
+        return;
+      }
       const entry = activeReservations.get(reservationId);
       if (!entry) {
         res.writeHead(404, { 'content-type': 'application/json' });
@@ -510,21 +518,26 @@ async function startMockAgentsLedger(t: TestContext) {
         res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Ledger list disabled on mock' } }));
         return;
       }
+      if (ledgerListMode.overrideResponse) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(ledgerListMode.overrideResponse));
+        return;
+      }
       const parsedUrl = new URL(url, 'http://127.0.0.1');
       const incomingCursor = parsedUrl.searchParams.get('cursor');
       if (Object.prototype.hasOwnProperty.call(ledgerListMode, 'rawEmptyPageNextCursor')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.rawEmptyPageNextCursor }));
+        res.end(JSON.stringify({ tenant_id: TENANT_UUID, entries: [], next_cursor: ledgerListMode.rawEmptyPageNextCursor }));
         return;
       }
       if (ledgerListMode.repeatEmptyCursor) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.repeatEmptyCursor }));
+        res.end(JSON.stringify({ tenant_id: TENANT_UUID, entries: [], next_cursor: ledgerListMode.repeatEmptyCursor }));
         return;
       }
       if (ledgerListMode.emptyFirstPageNextCursor && !incomingCursor && !parsedUrl.searchParams.get('offset')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.emptyFirstPageNextCursor }));
+        res.end(JSON.stringify({ tenant_id: TENANT_UUID, entries: [], next_cursor: ledgerListMode.emptyFirstPageNextCursor }));
         return;
       }
       const filterReservationId = parsedUrl.searchParams.get('reservation_id');
@@ -604,6 +617,7 @@ async function startMockAgentsLedger(t: TestContext) {
         : null;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
+        tenant_id: TENANT_UUID,
         entries: pageEntries,
         ...(nextCursor ? { next_cursor: nextCursor } : {}),
       }));
@@ -762,6 +776,13 @@ async function startMockAgentsLedger(t: TestContext) {
           reserved_held: 0,
           actual_settled: 0,
         }));
+        return;
+      }
+
+      if (reconcileMode.kind === 'override_response_once' && reconcileMode.remaining > 0) {
+        reconcileMode.remaining -= 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reconcileMode.payload));
         return;
       }
 
@@ -7531,5 +7552,576 @@ test('19. Round-10 P1/P2 regressions (compiled dist/engine + PG17): omitted prov
       assert.equal(lookup.errorCode, 'ledger_lookup_malformed_response');
     }
     ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+});
+
+test('20. Round-11 P1/P2 regressions (compiled dist/engine + PG17): affirmative exact tenant_id on authoritative GETs, wrong-tenant/mixed/contradictory ledger entries fail closed, no .trim() on IDs across all 4 paths, and strict POST /reconcile outcome & usage equality', async t => {
+  const distRoot = resolve('dist/engine');
+  const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
+  const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
+  const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
+
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+
+  const schema = `eigos_f2_r11_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const adminDb = new distDbMod.Database(url, schema);
+  t.after(async () => {
+    try {
+      await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`);
+    } finally {
+      await adminDb.close();
+    }
+  });
+  await adminDb.initialize();
+  await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
+
+  const ledger = await startMockAgentsLedger(t);
+  const OTHER_TENANT_UUID = '22222222-2222-4222-8222-222222222222';
+  const makeFreshGw = () => {
+    const client = new distLedgerMod.AgentsBudgetLedgerClient({
+      baseUrl: ledger.baseUrl,
+      authToken: 'r11-test-token',
+      tenantId: TENANT_UUID,
+      timeoutMs: 2_500,
+      reconcileMaxRetries: 0,
+    });
+    const gw = new distEgressMod.ModelEgressGateway({
+      db: adminDb,
+      ledger: client,
+      reconcileTimeoutMs: 2_500,
+    });
+    return { client, gw };
+  };
+
+  const inspectPg = async (reservationId: string) => {
+    const res = await adminDb.query<{
+      status: string;
+      outcome: string | null;
+      reconcile_pending: boolean;
+      actual_input_tokens: string | null;
+      actual_output_tokens: string | null;
+      actual_cost_microusd: string | null;
+      ledger_entry_id: string | null;
+      provider_request_id: string | null;
+      provider_request_id_bound: boolean;
+      provider_request_id_claim_token: string | null;
+    }>(
+      `SELECT status, outcome, reconcile_pending, actual_input_tokens, actual_output_tokens,
+              actual_cost_microusd, ledger_entry_id, provider_request_id, provider_request_id_bound,
+              provider_request_id_claim_token
+         FROM ${adminDb.schema}.model_egress_reconciliations
+        WHERE reservation_id = $1`,
+      [reservationId],
+    );
+    return res.rows[0] ?? null;
+  };
+
+  const seedDispatched = async (tag: string) => {
+    ledger.setMode({ kind: 'allow' });
+    ledger.setDispatchMode({ kind: 'ok' });
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    const { gw } = makeFreshGw();
+    const session = await gw.begin({
+      route: 'compute_registry',
+      provider: 'mock',
+      model: 'llm',
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      idempotencyKey: `r11-${tag}-${randomUUID()}`,
+      estimate: { input_tokens: 60, max_output_tokens: 40, estimated_cost_microusd: 312 },
+    });
+    await session.markDispatching();
+    const resId = session.reservation!.reservation_id;
+    await session.release();
+    return resId;
+  };
+
+  const seedDroppedClaimX = async (tag: string, claimId = 'X') => {
+    const resId = await seedDispatched(tag);
+    // Server has bound `claimId` on `held_unknown` and socket drops so PG retains tentative claim `claimId` + claim_token!
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+        providerRequestId: claimId,
+        errorCode: 'r11_drop_unknown',
+      }),
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+    const pgAfterDrop = await inspectPg(resId);
+    assert.equal(pgAfterDrop?.provider_request_id, claimId);
+    assert.equal(pgAfterDrop?.provider_request_id_bound, true);
+    assert.ok(pgAfterDrop?.provider_request_id_claim_token, 'Dropped claim must leave non-null tentative claim token');
+    assert.equal(pgAfterDrop?.reconcile_pending, true);
+    return { resId, claimToken: pgAfterDrop!.provider_request_id_claim_token! };
+  };
+
+  // --- 20a. Cases 1 & 2 (P1-1): GET /reservations/{id} held_unknown false/null with missing or null tenant_id -> lookup_failed, X preserved ---
+  {
+    const { resId, claimToken } = await seedDroppedClaimX('p1-1-res-tenant', 'X-r11-res');
+    const { client } = makeFreshGw();
+
+    // Case 1: missing `tenant_id`
+    const missingTenantSnapshot = {
+      reservation_id: resId,
+      status: 'held_unknown',
+      provider_request_id_bound: false,
+      provider_request_id: null,
+      ledger_entry_id: null,
+      settled_outcome: null,
+    };
+    ledger.setReservationGetMode({ kind: 'enabled', overrideResponse: missingTenantSnapshot });
+    ledger.setLedgerListMode({ kind: 'http_error', status: 404 });
+    const missingLookup = await client.getReservationById(TENANT_UUID, resId);
+    assert.equal(missingLookup.status, 'lookup_failed', 'GET /reservations/{id} omitting tenant_id must fail closed');
+    assert.equal(missingLookup.errorCode, 'reservation_lookup_malformed_response');
+
+    // Trigger 409 recovery with conflicting `wrong-X` while GET /reservations returns missing tenant_id -> MUST NOT CAS-clear X!
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+        providerRequestId: 'wrong-X-trigger',
+      }),
+      (err: { code?: string }) => err.code === 'CONFLICT',
+    );
+    // Also trigger 422 recovery with matching claimId -> MUST NOT CAS-clear X!
+    ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed_unbilled',
+        providerRequestId: 'X-r11-res',
+      }),
+    );
+    const pgAfterMissing = await inspectPg(resId);
+    assert.equal(pgAfterMissing?.provider_request_id, 'X-r11-res', 'Missing tenant_id on GET /reservations MUST preserve X');
+    assert.equal(pgAfterMissing?.provider_request_id_bound, true);
+    assert.equal(pgAfterMissing?.provider_request_id_claim_token, claimToken);
+    assert.equal(pgAfterMissing?.reconcile_pending, true);
+
+    // Case 2: `tenant_id: null`
+    const nullTenantSnapshot = { ...missingTenantSnapshot, tenant_id: null };
+    ledger.setReservationGetMode({ kind: 'enabled', overrideResponse: nullTenantSnapshot });
+    const nullLookup = await client.getReservationById(TENANT_UUID, resId);
+    assert.equal(nullLookup.status, 'lookup_failed', 'GET /reservations/{id} with tenant_id:null must fail closed');
+    assert.equal(nullLookup.errorCode, 'reservation_lookup_malformed_response');
+
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed_unbilled',
+        providerRequestId: 'X-r11-res',
+      }),
+    );
+    const pgAfterNull = await inspectPg(resId);
+    assert.equal(pgAfterNull?.provider_request_id, 'X-r11-res', 'tenant_id:null on GET /reservations MUST preserve X');
+    assert.equal(pgAfterNull?.provider_request_id_bound, true);
+    assert.equal(pgAfterNull?.provider_request_id_claim_token, claimToken);
+    assert.equal(pgAfterNull?.reconcile_pending, true);
+
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+
+  // --- 20b. Cases 3, 4 & 5 (P1-1 + P2-1): GET /ledger missing/null tenant_id, wrong-tenant entry alone, mixed page, and contradictory entries ---
+  {
+    const { resId, claimToken } = await seedDroppedClaimX('p1-1-p2-1-ledger', 'X-r11-ledger');
+    const { client } = makeFreshGw();
+    ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
+
+    const baseValidEntry = {
+      ledger_entry_id: `le_r11_valid_${randomUUID().slice(0, 8)}`,
+      reservation_id: resId,
+      tenant_id: TENANT_UUID,
+      outcome: 'failed',
+      settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+      provider_request_id: null,
+      error_code: 'provider_failed',
+    };
+    const entryMissingTenant = { ...baseValidEntry } as Record<string, unknown>;
+    delete entryMissingTenant.tenant_id;
+    const entryNullTenant = { ...baseValidEntry, tenant_id: null };
+    const entryWrongTenant = { ...baseValidEntry, ledger_entry_id: 'le_other_tenant', tenant_id: OTHER_TENANT_UUID };
+    const entryContradictory = {
+      ...baseValidEntry,
+      ledger_entry_id: 'le_contradictory',
+      settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 99 },
+    };
+
+    const ledgerFailCases: Array<{ label: string; payload: Record<string, unknown>; expectedErrorCode: string }> = [
+      {
+        label: 'Case 3a: envelope missing tenant_id',
+        payload: { entries: [baseValidEntry] },
+        expectedErrorCode: 'ledger_lookup_malformed_response',
+      },
+      {
+        label: 'Case 3b: envelope tenant_id:null',
+        payload: { tenant_id: null, entries: [baseValidEntry] },
+        expectedErrorCode: 'ledger_lookup_malformed_response',
+      },
+      {
+        label: 'Case 3c: entry missing tenant_id',
+        payload: { tenant_id: TENANT_UUID, entries: [entryMissingTenant] },
+        expectedErrorCode: 'ledger_lookup_corrupt_entry',
+      },
+      {
+        label: 'Case 3d: entry tenant_id:null',
+        payload: { tenant_id: TENANT_UUID, entries: [entryNullTenant] },
+        expectedErrorCode: 'ledger_lookup_corrupt_entry',
+      },
+      {
+        label: 'Case 4: same-ID wrong-tenant entry alone (MUST be lookup_failed, NEVER not_found)',
+        payload: { tenant_id: TENANT_UUID, entries: [entryWrongTenant] },
+        expectedErrorCode: 'ledger_lookup_tenant_mismatch',
+      },
+      {
+        label: 'Case 5a: mixed page [valid, wrongTenant]',
+        payload: { tenant_id: TENANT_UUID, entries: [baseValidEntry, entryWrongTenant] },
+        expectedErrorCode: 'ledger_lookup_tenant_mismatch',
+      },
+      {
+        label: 'Case 5b: mixed page [wrongTenant, valid]',
+        payload: { tenant_id: TENANT_UUID, entries: [entryWrongTenant, baseValidEntry] },
+        expectedErrorCode: 'ledger_lookup_tenant_mismatch',
+      },
+      {
+        label: 'Case 5c: mixed page [valid, contradictory]',
+        payload: { tenant_id: TENANT_UUID, entries: [baseValidEntry, entryContradictory] },
+        expectedErrorCode: 'ledger_lookup_contradictory_entries',
+      },
+    ];
+
+    for (const tc of ledgerFailCases) {
+      ledger.setLedgerListMode({ kind: 'enabled', overrideResponse: tc.payload });
+      const lookup = await client.findLedgerEntryByReservation(
+        resId,
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      );
+      assert.equal(lookup.status, 'lookup_failed', `${tc.label}: must return lookup_failed`);
+      assert.equal(lookup.errorCode, tc.expectedErrorCode, `${tc.label}: unexpected errorCode`);
+
+      // Trigger fallback recovery through ModelEgressGateway -> MUST NOT seal null/pending=false!
+      ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+      await assert.rejects(
+        makeFreshGw().gw.reconcileReservation({
+          reservationId: resId,
+          owner: principal.owner,
+          authorizedOverride: true,
+          outcome: 'failed_unbilled',
+          providerRequestId: 'X-r11-ledger',
+        }),
+      );
+      const pgRow = await inspectPg(resId);
+      assert.equal(pgRow?.reconcile_pending, true, `${tc.label}: PG must stay reconcile_pending=true`);
+      assert.equal(pgRow?.provider_request_id, 'X-r11-ledger', `${tc.label}: PG must NOT seal null or clear X`);
+      assert.equal(pgRow?.provider_request_id_claim_token, claimToken, `${tc.label}: PG must retain claim_token`);
+      assert.equal(pgRow?.ledger_entry_id, null, `${tc.label}: PG must NOT persist unverified ledger_entry_id`);
+    }
+
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+
+  // --- 20c. Case 6 (P2-2): Padded " resId " / " tenantId " rejected fail-closed on ALL 4 paths ---
+  {
+    const { client } = makeFreshGw();
+
+    // Path 1: dispatch with padded reservation_id AND padded tenant_id
+    const resDispatch = await ledger.baseUrl ? await seedDispatched('p2-2-dispatch-base') : '';
+    assert.ok(resDispatch);
+    ledger.setDispatchMode({
+      kind: 'override_response',
+      payload: { reservation_id: ` ${resDispatch} `, tenant_id: TENANT_UUID, status: 'dispatched', replayed: false },
+    });
+    await assert.rejects(
+      client.dispatch(resDispatch, { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setDispatchMode({
+      kind: 'override_response',
+      payload: { reservation_id: resDispatch, tenant_id: ` ${TENANT_UUID} `, status: 'dispatched', replayed: false },
+    });
+    await assert.rejects(
+      client.dispatch(resDispatch, { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setDispatchMode({ kind: 'ok' });
+
+    // Path 2: reconcile with padded reservation_id AND padded tenant_id
+    const resReconcile = await seedDispatched('p2-2-reconcile');
+    const validFailedBody = {
+      outcome: 'failed' as const,
+      actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 },
+      provider_request_id: 'pad-rec',
+      error_code: 'err',
+    };
+    const baseReconcileResp = {
+      ledger_entry_id: 'le_pad_rec',
+      reservation_id: resReconcile,
+      tenant_id: TENANT_UUID,
+      status: 'settled',
+      outcome: 'failed',
+      replayed: false,
+      settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+      released: { tokens: 60, cost_microusd: 224 },
+      reserved_held: 0,
+      actual_settled: 88,
+    };
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: { ...baseReconcileResp, reservation_id: ` ${resReconcile} ` },
+    });
+    await assert.rejects(
+      client.reconcile(resReconcile, validFailedBody, { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: { ...baseReconcileResp, tenant_id: ` ${TENANT_UUID} ` },
+    });
+    await assert.rejects(
+      client.reconcile(resReconcile, validFailedBody, { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    // Path 3: getReservationById with padded reservation_id AND padded tenant_id
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      overrideResponse: {
+        reservation_id: ` ${resReconcile} `,
+        tenant_id: TENANT_UUID,
+        status: 'held_unknown',
+        provider_request_id: null,
+        provider_request_id_bound: false,
+      },
+    });
+    const padResIdSnap = await client.getReservationById(TENANT_UUID, resReconcile);
+    assert.equal(padResIdSnap.status, 'lookup_failed');
+    assert.equal(padResIdSnap.errorCode, 'reservation_lookup_malformed_response');
+
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      overrideResponse: {
+        reservation_id: resReconcile,
+        tenant_id: ` ${TENANT_UUID} `,
+        status: 'held_unknown',
+        provider_request_id: null,
+        provider_request_id_bound: false,
+      },
+    });
+    const padTenantSnap = await client.getReservationById(TENANT_UUID, resReconcile);
+    assert.equal(padTenantSnap.status, 'lookup_failed');
+    assert.equal(padTenantSnap.errorCode, 'reservation_lookup_tenant_mismatch');
+    ledger.setReservationGetMode({ kind: 'enabled' });
+
+    // Path 4: findLedgerEntryByReservation with padded reservation_id, padded entry tenant_id, AND padded envelope tenant_id
+    const baseLedgerEntry = {
+      ledger_entry_id: 'le_pad_ledger',
+      reservation_id: resReconcile,
+      tenant_id: TENANT_UUID,
+      outcome: 'failed',
+      settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 88 },
+      provider_request_id: 'pad-rec',
+      error_code: null,
+    };
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: TENANT_UUID,
+        entries: [{ ...baseLedgerEntry, reservation_id: ` ${resReconcile} ` }],
+      },
+    });
+    const padLedgerResId = await client.findLedgerEntryByReservation(
+      resReconcile,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(padLedgerResId.status, 'lookup_failed');
+    assert.equal(padLedgerResId.errorCode, 'ledger_lookup_malformed_response');
+
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: TENANT_UUID,
+        entries: [{ ...baseLedgerEntry, tenant_id: ` ${TENANT_UUID} ` }],
+      },
+    });
+    const padLedgerEntryTenant = await client.findLedgerEntryByReservation(
+      resReconcile,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(padLedgerEntryTenant.status, 'lookup_failed');
+    assert.equal(padLedgerEntryTenant.errorCode, 'ledger_lookup_tenant_mismatch');
+
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      overrideResponse: {
+        tenant_id: ` ${TENANT_UUID} `,
+        entries: [baseLedgerEntry],
+      },
+    });
+    const padLedgerEnvTenant = await client.findLedgerEntryByReservation(
+      resReconcile,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(padLedgerEnvTenant.status, 'lookup_failed');
+    assert.equal(padLedgerEnvTenant.errorCode, 'ledger_lookup_tenant_mismatch');
+    ledger.setLedgerListMode({ kind: 'enabled' });
+  }
+
+  // --- 20d. Cases 7 & 8 (P1-2): Strict POST /reconcile outcome & usage equality before PG persistence ---
+  {
+    const actual88 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+
+    // Case 7: POST failed 17/23/88 answered with 200 failed_unbilled 0/0/0 -> fail-closed, PG stays pending=true, valid retry succeeds!
+    const resCase7 = await seedDispatched('p1-2-outcome-mismatch');
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: 'le_spoof_unbilled',
+        reservation_id: resCase7,
+        status: 'released',
+        outcome: 'failed_unbilled',
+        replayed: false,
+        settled: { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 },
+        released: { tokens: 100, cost_microusd: 312 },
+        reserved_held: 0,
+        actual_settled: 0,
+      },
+    });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resCase7,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        providerRequestId: 'p1-2-case7',
+        errorCode: 'provider_stream_aborted',
+      }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    const pgAfterCase7 = await inspectPg(resCase7);
+    assert.equal(pgAfterCase7?.reconcile_pending, true, 'Case 7: PG must stay reconcile_pending=true on outcome mismatch');
+    assert.notEqual(pgAfterCase7?.status, 'settled');
+    assert.notEqual(pgAfterCase7?.status, 'released');
+    assert.equal(pgAfterCase7?.actual_input_tokens, null);
+    assert.equal(pgAfterCase7?.actual_output_tokens, null);
+    assert.equal(pgAfterCase7?.actual_cost_microusd, null);
+    assert.equal(pgAfterCase7?.ledger_entry_id, null);
+
+    // Subsequent valid retry succeeds cleanly!
+    ledger.setReconcileMode({ kind: 'ok' });
+    const recovered7 = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resCase7,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'p1-2-case7',
+      errorCode: 'provider_stream_aborted',
+    });
+    assert.equal(recovered7.ledgerStatus, 'settled');
+    assert.equal(recovered7.outcome, 'failed');
+    assert.equal(recovered7.reconcilePending, false);
+    const pgRecovered7 = await inspectPg(resCase7);
+    assert.equal(pgRecovered7?.status, 'settled');
+    assert.equal(pgRecovered7?.outcome, 'failed');
+    assert.equal(pgRecovered7?.reconcile_pending, false);
+    assert.equal(Number(pgRecovered7?.actual_input_tokens), 17);
+    assert.equal(Number(pgRecovered7?.actual_output_tokens), 23);
+    assert.equal(Number(pgRecovered7?.actual_cost_microusd), 88);
+
+    // Case 8: POST failed 17/23/88 answered with 200 failed 17/23/89 -> fail-closed, PG stays pending=true, valid retry succeeds!
+    const resCase8 = await seedDispatched('p1-2-usage-mismatch');
+    ledger.setReconcileMode({
+      kind: 'override_response_once',
+      remaining: 1,
+      payload: {
+        ledger_entry_id: 'le_spoof_89',
+        reservation_id: resCase8,
+        status: 'settled',
+        outcome: 'failed',
+        replayed: false,
+        settled: { input_tokens: 17, output_tokens: 23, total_tokens: 40, actual_cost_microusd: 89 },
+        released: { tokens: 60, cost_microusd: 223 },
+        reserved_held: 0,
+        actual_settled: 89,
+      },
+    });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resCase8,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        providerRequestId: 'p1-2-case8',
+        errorCode: 'provider_stream_aborted',
+      }),
+      (err: { details?: { reason?: string } }) => err.details?.reason === 'ledger_malformed_response',
+    );
+    const pgAfterCase8 = await inspectPg(resCase8);
+    assert.equal(pgAfterCase8?.reconcile_pending, true, 'Case 8: PG must stay reconcile_pending=true on usage mismatch');
+    assert.notEqual(pgAfterCase8?.status, 'settled');
+    assert.notEqual(pgAfterCase8?.status, 'released');
+    assert.equal(pgAfterCase8?.actual_input_tokens, null);
+    assert.equal(pgAfterCase8?.actual_output_tokens, null);
+    assert.equal(pgAfterCase8?.actual_cost_microusd, null);
+    assert.equal(pgAfterCase8?.ledger_entry_id, null);
+
+    // Subsequent valid retry succeeds cleanly!
+    ledger.setReconcileMode({ kind: 'ok' });
+    const recovered8 = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resCase8,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'p1-2-case8',
+      errorCode: 'provider_stream_aborted',
+    });
+    assert.equal(recovered8.ledgerStatus, 'settled');
+    assert.equal(recovered8.outcome, 'failed');
+    assert.equal(recovered8.reconcilePending, false);
+    const pgRecovered8 = await inspectPg(resCase8);
+    assert.equal(pgRecovered8?.status, 'settled');
+    assert.equal(pgRecovered8?.outcome, 'failed');
+    assert.equal(pgRecovered8?.reconcile_pending, false);
+    assert.equal(Number(pgRecovered8?.actual_input_tokens), 17);
+    assert.equal(Number(pgRecovered8?.actual_output_tokens), 23);
+    assert.equal(Number(pgRecovered8?.actual_cost_microusd), 88);
+
+    // Control: outcome_unknown refresh still works cleanly!
+    const resRefresh = await seedDispatched('p1-2-refresh-control');
+    const refreshed = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resRefresh,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'outcome_unknown',
+    });
+    assert.equal(refreshed.ledgerStatus, 'held_unknown');
+    assert.equal(refreshed.reconcilePending, true);
   }
 });

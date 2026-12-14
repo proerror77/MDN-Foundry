@@ -149,6 +149,22 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function isExactNonEmptyUnpaddedId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 200 && value === value.trim();
+}
+
+function ledgerEntriesEquivalent(a: BudgetLedgerEntryReadback, b: BudgetLedgerEntryReadback): boolean {
+  return a.ledger_entry_id === b.ledger_entry_id
+    && a.reservation_id === b.reservation_id
+    && a.tenant_id === b.tenant_id
+    && a.outcome === b.outcome
+    && a.provider_request_id === b.provider_request_id
+    && (a.error_code ?? null) === (b.error_code ?? null)
+    && a.settled.input_tokens === b.settled.input_tokens
+    && a.settled.output_tokens === b.settled.output_tokens
+    && a.settled.actual_cost_microusd === b.settled.actual_cost_microusd;
+}
+
 export interface ValidatedSettledBreakdown {
   input_tokens: number;
   output_tokens: number;
@@ -441,31 +457,48 @@ function parseAuthoritativeReservationReadback(
       message: 'Authoritative reservation lookup returned non-object payload',
     };
   }
-  const reservationId = typeof raw.reservation_id === 'string' ? raw.reservation_id.trim() : '';
-  if (!reservationId || reservationId !== expectedReservationId) {
+  if (
+    !Object.prototype.hasOwnProperty.call(raw, 'reservation_id')
+    || typeof raw.reservation_id !== 'string'
+    || raw.reservation_id !== expectedReservationId
+  ) {
     return {
       ok: false,
       errorCode: 'reservation_lookup_malformed_response',
-      message: 'Authoritative reservation lookup reservation_id missing or mismatched',
+      message: 'Authoritative reservation lookup reservation_id missing, padded, or mismatched',
     };
   }
+  const reservationId = raw.reservation_id;
   let tenantId: string | undefined;
-  if (raw.tenant_id !== undefined && raw.tenant_id !== null) {
-    if (typeof raw.tenant_id !== 'string' || !raw.tenant_id.trim()) {
+  if (expectedTenantId !== undefined) {
+    if (
+      !Object.prototype.hasOwnProperty.call(raw, 'tenant_id')
+      || typeof raw.tenant_id !== 'string'
+      || raw.tenant_id.length === 0
+    ) {
       return {
         ok: false,
         errorCode: 'reservation_lookup_malformed_response',
-        message: 'Authoritative reservation lookup returned invalid tenant_id',
+        message: 'Authoritative reservation lookup missing exact string tenant_id',
       };
     }
-    tenantId = raw.tenant_id.trim();
-    if (expectedTenantId && tenantId !== expectedTenantId) {
+    if (raw.tenant_id !== expectedTenantId) {
       return {
         ok: false,
         errorCode: 'reservation_lookup_tenant_mismatch',
-        message: 'Authoritative reservation lookup returned mismatched tenant_id',
+        message: 'Authoritative reservation lookup returned padded or mismatched tenant_id',
       };
     }
+    tenantId = raw.tenant_id;
+  } else if (Object.prototype.hasOwnProperty.call(raw, 'tenant_id') && raw.tenant_id !== undefined) {
+    if (!isExactNonEmptyUnpaddedId(raw.tenant_id)) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_malformed_response',
+        message: 'Authoritative reservation lookup returned invalid or padded tenant_id',
+      };
+    }
+    tenantId = raw.tenant_id;
   }
 
   const statusParsed = budgetReservationStatusSchema.safeParse(raw.status);
@@ -1477,13 +1510,23 @@ export class AgentsBudgetLedgerClient {
 
     if (response.status === 200 || response.status === 201) {
       const checked = budgetDispatchResponseSchema.safeParse(parsedJson);
-      const rawTenant = isPlainRecord(parsedJson) ? parsedJson.tenant_id : undefined;
-      const tenantMismatch = rawTenant !== undefined && rawTenant !== null && (
+      const rawResId = isPlainRecord(parsedJson) ? parsedJson.reservation_id : undefined;
+      const hasRawTenant = isPlainRecord(parsedJson)
+        && Object.prototype.hasOwnProperty.call(parsedJson, 'tenant_id')
+        && parsedJson.tenant_id !== undefined;
+      const rawTenant = hasRawTenant ? (parsedJson as Record<string, unknown>).tenant_id : undefined;
+      const tenantMismatch = hasRawTenant && (
         typeof rawTenant !== 'string'
-        || !rawTenant.trim()
-        || (tenantId !== undefined && rawTenant.trim() !== tenantId)
+        || !isExactNonEmptyUnpaddedId(rawTenant)
+        || (tenantId !== undefined && rawTenant !== tenantId)
       );
-      if (!checked.success || checked.data.reservation_id.trim() !== cleanId || tenantMismatch) {
+      if (
+        !checked.success
+        || typeof rawResId !== 'string'
+        || rawResId !== cleanId
+        || checked.data.reservation_id !== cleanId
+        || tenantMismatch
+      ) {
         throw new ServiceUnavailable('Model call blocked: Agents budget dispatch fence returned invalid payload', {
           retryable: false,
           details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, reservationId: cleanId, ...meta },
@@ -1659,8 +1702,9 @@ export class AgentsBudgetLedgerClient {
               details: { failClosed: true, reason: 'ledger_malformed_response', ledgerStatus: response.status, ...meta },
             });
           }
-          if (checked.data.reservation_id.trim() !== cleanId) {
-            throw new ServiceUnavailable('Agents budget reconcile returned mismatched reservation_id', {
+          const rawResId = isPlainRecord(parsedJson) ? parsedJson.reservation_id : undefined;
+          if (typeof rawResId !== 'string' || rawResId !== cleanId || checked.data.reservation_id !== cleanId) {
+            throw new ServiceUnavailable('Agents budget reconcile returned padded or mismatched reservation_id', {
               retryable: false,
               details: {
                 failClosed: true,
@@ -1672,16 +1716,52 @@ export class AgentsBudgetLedgerClient {
               },
             });
           }
-          const rawTenant = isPlainRecord(parsedJson) ? parsedJson.tenant_id : undefined;
-          if (rawTenant !== undefined && rawTenant !== null) {
-            if (typeof rawTenant !== 'string' || !rawTenant.trim() || (tenantId && rawTenant.trim() !== tenantId)) {
-              throw new ServiceUnavailable('Agents budget reconcile returned mismatched tenant_id', {
+          const hasRawTenant = isPlainRecord(parsedJson)
+            && Object.prototype.hasOwnProperty.call(parsedJson, 'tenant_id')
+            && parsedJson.tenant_id !== undefined;
+          if (hasRawTenant) {
+            const rawTenant = (parsedJson as Record<string, unknown>).tenant_id;
+            if (
+              typeof rawTenant !== 'string'
+              || !isExactNonEmptyUnpaddedId(rawTenant)
+              || (tenantId !== undefined && rawTenant !== tenantId)
+            ) {
+              throw new ServiceUnavailable('Agents budget reconcile returned invalid, padded, or mismatched tenant_id', {
                 retryable: false,
                 details: {
                   failClosed: true,
                   reason: 'ledger_malformed_response',
                   ledgerStatus: response.status,
                   reservationId: cleanId,
+                  ...meta,
+                },
+              });
+            }
+          }
+          if (validated.outcome !== 'outcome_unknown') {
+            const expectedInput = validated.actual.input_tokens;
+            const expectedOutput = validated.actual.output_tokens;
+            const expectedTotal = expectedInput + expectedOutput;
+            const expectedCost = validated.actual.actual_cost_microusd;
+            const settled = extractStrictSettledBreakdown(checked.data.settled);
+            if (
+              checked.data.outcome !== validated.outcome
+              || (checked.data.status !== 'settled' && checked.data.status !== 'released')
+              || !settled
+              || settled.input_tokens !== expectedInput
+              || settled.output_tokens !== expectedOutput
+              || settled.total_tokens !== expectedTotal
+              || settled.actual_cost_microusd !== expectedCost
+            ) {
+              throw new ServiceUnavailable('Agents budget reconcile returned mismatched outcome or settled usage', {
+                retryable: false,
+                details: {
+                  failClosed: true,
+                  reason: 'ledger_malformed_response',
+                  ledgerStatus: response.status,
+                  reservationId: cleanId,
+                  requestedOutcome: validated.outcome,
+                  returnedOutcome: checked.data.outcome,
                   ...meta,
                 },
               });
@@ -1792,14 +1872,16 @@ export class AgentsBudgetLedgerClient {
       });
     }
     const parsed = budgetReservationReadbackSchema.parse(parsedJson);
-    const rawTenant = isPlainRecord(parsedJson) ? parsedJson.tenant_id : undefined;
-    const tenantMismatch = rawTenant !== undefined && rawTenant !== null && (
-      typeof rawTenant !== 'string'
-      || !rawTenant.trim()
-      || (tenantId !== undefined && rawTenant.trim() !== tenantId)
-    );
-    if (parsed.reservation_id.trim() !== cleanId || tenantMismatch) {
-      throw new ServiceUnavailable('Agents budget reservation readback returned mismatched reservation_id or tenant_id', {
+    const rawResId = isPlainRecord(parsedJson) ? parsedJson.reservation_id : undefined;
+    const hasRawTenant = isPlainRecord(parsedJson)
+      && Object.prototype.hasOwnProperty.call(parsedJson, 'tenant_id')
+      && parsedJson.tenant_id !== undefined;
+    const rawTenant = hasRawTenant ? (parsedJson as Record<string, unknown>).tenant_id : undefined;
+    const tenantMismatch = tenantId !== undefined
+      ? (!hasRawTenant || typeof rawTenant !== 'string' || rawTenant !== tenantId)
+      : (hasRawTenant && !isExactNonEmptyUnpaddedId(rawTenant));
+    if (typeof rawResId !== 'string' || rawResId !== cleanId || parsed.reservation_id !== cleanId || tenantMismatch) {
+      throw new ServiceUnavailable('Agents budget reservation readback returned padded, missing, or mismatched reservation_id or tenant_id', {
         retryable: false,
         details: {
           failClosed: true,
@@ -1937,6 +2019,7 @@ export class AgentsBudgetLedgerClient {
     let offset = 0;
     let cursor: string | null = null;
     let usedCursorPagination = false;
+    let matchedEntry: BudgetLedgerEntryReadback | null = null;
 
     try {
       for (let page = 0; page < maxPages; page += 1) {
@@ -1992,21 +2075,34 @@ export class AgentsBudgetLedgerClient {
           cursor?: unknown;
           has_more?: unknown;
         };
-        if (payload.tenant_id !== undefined && payload.tenant_id !== null) {
-          if (typeof payload.tenant_id !== 'string' || !payload.tenant_id.trim()) {
+        if (tenantId !== undefined) {
+          if (
+            !Object.prototype.hasOwnProperty.call(payload, 'tenant_id')
+            || typeof payload.tenant_id !== 'string'
+            || payload.tenant_id.length === 0
+          ) {
             return {
               status: 'lookup_failed',
               errorCode: 'ledger_lookup_malformed_response',
               statusCode: response.status,
-              message: 'Authoritative ledger lookup returned invalid tenant_id',
+              message: 'Authoritative ledger lookup missing exact string tenant_id',
             };
           }
-          if (tenantId && payload.tenant_id.trim() !== tenantId) {
+          if (payload.tenant_id !== tenantId) {
             return {
               status: 'lookup_failed',
               errorCode: 'ledger_lookup_tenant_mismatch',
               statusCode: response.status,
-              message: 'Authoritative ledger lookup returned mismatched tenant_id',
+              message: 'Authoritative ledger lookup returned padded or mismatched tenant_id',
+            };
+          }
+        } else if (Object.prototype.hasOwnProperty.call(payload, 'tenant_id') && payload.tenant_id !== undefined) {
+          if (!isExactNonEmptyUnpaddedId(payload.tenant_id)) {
+            return {
+              status: 'lookup_failed',
+              errorCode: 'ledger_lookup_malformed_response',
+              statusCode: response.status,
+              message: 'Authoritative ledger lookup returned invalid or padded tenant_id',
             };
           }
         }
@@ -2067,7 +2163,7 @@ export class AgentsBudgetLedgerClient {
               message: 'Authoritative ledger pagination reported has_more=true on empty page without next_cursor',
             };
           }
-          return { status: 'not_found' };
+          return matchedEntry ? { status: 'found', entry: matchedEntry } : { status: 'not_found' };
         }
 
         let newlySeen = 0;
@@ -2080,20 +2176,53 @@ export class AgentsBudgetLedgerClient {
               message: 'Authoritative ledger lookup page contains non-object entry',
             };
           }
-          const parsedEntry = parseStrictLedgerEntryReadback(raw);
-          const rawReservationId = typeof raw.reservation_id === 'string' ? raw.reservation_id.trim() : null;
-          const rawTenantInvalid = raw.tenant_id !== undefined && raw.tenant_id !== null
-            && (typeof raw.tenant_id !== 'string' || raw.tenant_id.trim().length === 0);
-          const rawTenantId = typeof raw.tenant_id === 'string' && raw.tenant_id.trim().length > 0
-            ? raw.tenant_id.trim()
-            : null;
-          const tenantMatches = !tenantId || !rawTenantId || rawTenantId === tenantId;
-          if (rawReservationId === cleanId && (rawTenantInvalid || tenantMatches)) {
+          const isCandidateReservationMatch = typeof raw.reservation_id === 'string'
+            && (raw.reservation_id === cleanId || raw.reservation_id.trim() === cleanId);
+          if (isCandidateReservationMatch) {
+            if (raw.reservation_id !== cleanId) {
+              return {
+                status: 'lookup_failed',
+                errorCode: 'ledger_lookup_malformed_response',
+                statusCode: response.status,
+                message: 'Authoritative ledger entry returned padded or mismatched reservation_id',
+              };
+            }
+            if (tenantId !== undefined) {
+              if (
+                !Object.prototype.hasOwnProperty.call(raw, 'tenant_id')
+                || typeof raw.tenant_id !== 'string'
+                || raw.tenant_id.length === 0
+              ) {
+                return {
+                  status: 'lookup_failed',
+                  errorCode: 'ledger_lookup_corrupt_entry',
+                  statusCode: response.status,
+                  message: 'Authoritative ledger entry for reservation missing exact string tenant_id',
+                };
+              }
+              if (raw.tenant_id !== tenantId) {
+                return {
+                  status: 'lookup_failed',
+                  errorCode: 'ledger_lookup_tenant_mismatch',
+                  statusCode: response.status,
+                  message: 'Authoritative ledger entry for reservation returned padded or mismatched tenant_id',
+                };
+              }
+            } else if (Object.prototype.hasOwnProperty.call(raw, 'tenant_id') && raw.tenant_id !== undefined) {
+              if (!isExactNonEmptyUnpaddedId(raw.tenant_id)) {
+                return {
+                  status: 'lookup_failed',
+                  errorCode: 'ledger_lookup_corrupt_entry',
+                  statusCode: response.status,
+                  message: 'Authoritative ledger entry for reservation returned invalid or padded tenant_id',
+                };
+              }
+            }
+            const parsedEntry = parseStrictLedgerEntryReadback(raw);
             if (
-              rawTenantInvalid
-              || !parsedEntry
-              || parsedEntry.reservation_id?.trim() !== cleanId
-              || (tenantId && parsedEntry.tenant_id && parsedEntry.tenant_id.trim() !== tenantId)
+              !parsedEntry
+              || parsedEntry.reservation_id !== cleanId
+              || (tenantId !== undefined && parsedEntry.tenant_id !== tenantId)
             ) {
               return {
                 status: 'lookup_failed',
@@ -2102,17 +2231,27 @@ export class AgentsBudgetLedgerClient {
                 message: 'Authoritative ledger entry for reservation has incomplete or corrupt terminal facts',
               };
             }
-            return { status: 'found', entry: parsedEntry };
+            if (matchedEntry === null) {
+              matchedEntry = parsedEntry;
+            } else if (!ledgerEntriesEquivalent(matchedEntry, parsedEntry)) {
+              return {
+                status: 'lookup_failed',
+                errorCode: 'ledger_lookup_contradictory_entries',
+                statusCode: response.status,
+                message: 'Authoritative ledger lookup returned contradictory entries for the same reservation_id',
+              };
+            }
           }
-          const dedupKey = parsedEntry
-            ? parsedEntry.ledger_entry_id
-            : (() => {
-                try {
-                  return JSON.stringify(raw);
-                } catch {
-                  return '';
-                }
-              })();
+          const dedupKey = (() => {
+            if (typeof raw.ledger_entry_id === 'string' && raw.ledger_entry_id.length > 0) {
+              return `${raw.ledger_entry_id}:${String(raw.reservation_id ?? '')}:${String(raw.tenant_id ?? '')}`;
+            }
+            try {
+              return JSON.stringify(raw);
+            } catch {
+              return '';
+            }
+          })();
           if (dedupKey && !seenEntryKeys.has(dedupKey)) {
             seenEntryKeys.add(dedupKey);
             newlySeen += 1;
@@ -2141,6 +2280,18 @@ export class AgentsBudgetLedgerClient {
           seenCursors.add(rawNextCursor);
           cursor = rawNextCursor;
           continue;
+        }
+
+        if (matchedEntry !== null) {
+          if (payload.has_more === true) {
+            return {
+              status: 'lookup_failed',
+              errorCode: 'ledger_lookup_truncated',
+              statusCode: response.status,
+              message: 'Authoritative ledger pagination reported has_more=true without next_cursor',
+            };
+          }
+          return { status: 'found', entry: matchedEntry };
         }
 
         if (payload.has_more === false) {
