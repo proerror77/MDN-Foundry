@@ -66,6 +66,7 @@ export const configSchema = z.object({
   OAUTH_EXISTING_CLIENT_IDS: z.string().regex(/^[a-zA-Z0-9_-]+(?:,[a-zA-Z0-9_-]+)*$/).optional(),
   EIGOS_MCP_OPERATOR_CATALOG: z.string().regex(/^[a-zA-Z0-9_-]{1,200}:[a-f0-9]{64}$/).optional(),
   EIGOS_MCP_OPERATOR_MACHINERY: z.string().regex(/^[a-zA-Z0-9_-]{1,200}:[a-f0-9]{64}$/).optional(),
+  EIGOS_MCP_DEFAULT_PROFILE: z.enum(['agent-core', 'ingest', 'admin', 'full']).optional(),
   OAUTH_MANAGEMENT_CLIENT_ID: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(),
   OAUTH_MANAGEMENT_CLIENT_SECRET: z.string().min(1).optional(),
   // The tenant's own domain. Under an Auth0 custom domain OAUTH_ISSUER is the custom one, but the Management API stays on this one.

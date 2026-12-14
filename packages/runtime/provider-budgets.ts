@@ -31,7 +31,7 @@ function configuredProviderQuotas(text = foundryEnv('PROVIDER_QUOTAS')): Provide
   return text ? providerQuotasSchema.parse(JSON.parse(text)) : {};
 }
 
-export type ProviderBudgetReason = 'rate' | 'quota' | 'concurrency' | 'circuit_open' | 'half_open_limit';
+export type ProviderBudgetReason = 'rate' | 'quota' | 'concurrency' | 'circuit_open' | 'half_open_limit' | 'budget';
 
 /** A provider call over its owner's budget or resilience gate. A Worker defers the task until `until`; a request answers 429. */
 export class ProviderBudgetExceeded extends Error {
@@ -40,6 +40,7 @@ export class ProviderBudgetExceeded extends Error {
       reason === 'circuit_open' ? `The ${provider} circuit breaker is open until ${until}`
       : reason === 'concurrency' ? `The ${provider} concurrency limit is reached until ${until}`
       : reason === 'half_open_limit' ? `The ${provider} half-open probe limit is reached until ${until}`
+      : reason === 'budget' ? `The ${provider} hard budget limit is exceeded until ${until}`
       : `The ${provider} budget is used up until ${until}`,
     );
   }

@@ -1,10 +1,15 @@
 import { z } from 'zod';
-import { Conflict, NotFound, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, ontologyName, type ObjectRef } from '../ontology/schema.js';
 import { PermissionDenied } from './access.js';
+import { compareUtf8 } from './follow-cursor.js';
 import type { Objects } from './objects.js';
 import { readProcessTransitions } from './process-logs.js';
+
+export const DEFAULT_PROCESS_MAX_FAN_OUT = 100;
+export const MAX_PROCESS_MAX_FAN_OUT = 1000;
+export const maxFanOutSchema = z.number().int().min(1).max(MAX_PROCESS_MAX_FAN_OUT);
 
 export const processRuleSchema = z.strictObject({
   type: z.string().min(1).max(80),
@@ -26,6 +31,7 @@ export const processTriggerSchema = z.strictObject({
   sequence: z.string().regex(/^\d{1,19}$/),
   process: processRuleSchema,
   relatedPath: processRelatedPath.optional(),
+  maxFanOut: maxFanOutSchema.optional(),
 });
 
 export function processTarget(graph: Objects, rule: z.output<typeof processRuleSchema>) {
@@ -62,19 +68,75 @@ export async function matchingTransition(graph: Objects, rule: z.output<typeof p
   return log;
 }
 
-export async function relatedProcessObjects(graph: Objects, source: ObjectRef, path: string[]) {
-  let layer = [source];
-  for (const link of path) {
-    const targets = new Map<string, ObjectRef>();
-    for (const ref of layer) {
-      for (const item of await graph.follow(ref, link, ref.type, 100)) {
-        targets.set(digest(item.ref), item.ref);
-        if (targets.size > 100) throw new Conflict('A process rule can bind at most 100 related objects');
-      }
-    }
-    layer = [...targets.values()];
+export interface RelatedProcessObjectsOptions {
+  maxFanOut?: number;
+}
+
+export interface RelatedProcessObjectsResult {
+  targets: ObjectRef[];
+  truncated: boolean;
+  maxFanOut: number;
+}
+
+/**
+ * Deterministically traverses `path` from `source` using paginated bounded `followPage` reads,
+ * capping fan-out at `maxFanOut` (default 100, safe ceiling 1000) without ever throwing 409 Conflict.
+ */
+export async function relatedProcessObjectsBounded(
+  graph: Objects,
+  source: ObjectRef,
+  path: string[],
+  options: RelatedProcessObjectsOptions = {},
+): Promise<RelatedProcessObjectsResult> {
+  const maxFanOut = options.maxFanOut ?? DEFAULT_PROCESS_MAX_FAN_OUT;
+  if (!Number.isInteger(maxFanOut) || maxFanOut < 1 || maxFanOut > MAX_PROCESS_MAX_FAN_OUT) {
+    throw new InvalidInput(`Process related maxFanOut must be an integer between 1 and ${MAX_PROCESS_MAX_FAN_OUT}`);
   }
-  return layer;
+  let layer: ObjectRef[] = [source];
+  let truncated = false;
+  for (const link of path) {
+    const orderedLayer = [...layer].sort((a, b) => compareUtf8(a.type, b.type) || compareUtf8(a.id, b.id));
+    const targets = new Map<string, ObjectRef>();
+    let hopTruncated = false;
+    for (const ref of orderedLayer) {
+      let cursor: string | undefined;
+      for (;;) {
+        const remaining = maxFanOut - targets.size;
+        const pageLimit = Math.min(200, Math.max(remaining + 1, 1));
+        const page = await graph.followPage(ref, link, ref.type, {
+          limit: pageLimit,
+          cursor,
+          truncate: true,
+        });
+        for (const item of page.items) {
+          const key = digest(item.ref);
+          if (targets.has(key)) continue;
+          if (targets.size >= maxFanOut) {
+            hopTruncated = true;
+            break;
+          }
+          targets.set(key, item.ref);
+        }
+        if (hopTruncated) break;
+        if (!page.cursor) break;
+        cursor = page.cursor;
+      }
+      if (hopTruncated) break;
+    }
+    if (hopTruncated) truncated = true;
+    layer = [...targets.values()];
+    if (!layer.length) break;
+  }
+  return { targets: layer, truncated, maxFanOut };
+}
+
+export async function relatedProcessObjects(
+  graph: Objects,
+  source: ObjectRef,
+  path: string[],
+  options: RelatedProcessObjectsOptions = {},
+): Promise<ObjectRef[]> {
+  return (await relatedProcessObjectsBounded(graph, source, path, options)).targets;
 }
 
 /** Only show schedules whose entire argument is the authorized process object. */

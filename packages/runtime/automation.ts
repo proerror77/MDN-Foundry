@@ -5,7 +5,7 @@ import { withOperationTiming } from '../core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import type { QueryResultRow } from 'pg';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, digest, requireScope, type Principal } from '../core/identity.js';
+import { Conflict, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict, digest, requireScope, type Principal } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { ontologyName, objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
@@ -14,7 +14,18 @@ import { Database, type Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import type { Actions } from './actions.js';
 import { Objects, querySchema } from './objects.js';
-import { matchingTransition, processRelatedPath, relatedProcessObjects, processRuleSchema, processStatusSchema, processTarget, processTriggerSchema, readProcessStatus } from './process-automation.js';
+import {
+  DEFAULT_PROCESS_MAX_FAN_OUT,
+  matchingTransition,
+  maxFanOutSchema,
+  processRelatedPath,
+  relatedProcessObjectsBounded,
+  processRuleSchema,
+  processStatusSchema,
+  processTarget,
+  processTriggerSchema,
+  readProcessStatus,
+} from './process-automation.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
@@ -85,6 +96,7 @@ const relatedEffect = z.strictObject({
   sourceParameter: ontologyName,
   transitionParameter: ontologyName,
   targetParameter: ontologyName,
+  maxFanOut: maxFanOutSchema.optional(),
 });
 const singleAction = z.strictObject({
   action: ontologyName,
@@ -132,6 +144,7 @@ const baseRule = z.strictObject({
   name: z.string().min(1).max(200),
   workflow: z.uuid(),
   enabled: z.boolean().default(false),
+  maxFanOut: maxFanOutSchema.optional(),
 });
 const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: true });
 /** Object-set rules become due this often, field-change rules every five seconds; a scan without a relevant change reads only the commit journal. */
@@ -142,6 +155,7 @@ const onModified = z.strictObject({
   watch: z.array(z.strictObject({
     path: z.array(ontologyName).max(3).default([]),
     properties: z.array(ontologyName).min(1).max(12),
+    maxFanOut: maxFanOutSchema.optional(),
   })).min(1).max(12),
   includeAdded: z.boolean().default(false),
 });
@@ -224,11 +238,34 @@ function validateFieldWatch(graph: Objects, type: string, watches?: FieldWatch) 
   }
 }
 
-async function fieldWatchDigest(graph: Objects, root: ObjectData, watches: FieldWatch) {
+async function fieldWatchDigest(
+  graph: Objects,
+  root: ObjectData,
+  watches: FieldWatch,
+  context?: { ruleId?: string; defaultMaxFanOut?: number },
+) {
   const snapshots = [];
   for (const watch of watches) {
     const entries = [];
-    const targets = watch.path.length ? await relatedProcessObjects(graph, root.ref, watch.path) : [root.ref];
+    let targets: ObjectRef[] = [root.ref];
+    if (watch.path.length) {
+      const effectiveMaxFanOut = watch.maxFanOut ?? context?.defaultMaxFanOut ?? DEFAULT_PROCESS_MAX_FAN_OUT;
+      const related = await relatedProcessObjectsBounded(graph, root.ref, watch.path, { maxFanOut: effectiveMaxFanOut });
+      targets = related.targets;
+      if (related.truncated) {
+        console.warn(JSON.stringify({
+          event: 'automation_related_fanout_truncated',
+          scope: 'field_watch',
+          ...(context?.ruleId ? { ruleId: context.ruleId } : {}),
+          owner: graph.owner,
+          ontology: graph.model.document.id,
+          source: root.ref,
+          path: watch.path,
+          maxFanOut: related.maxFanOut,
+          returned: targets.length,
+        }));
+      }
+    }
     for (const target of targets) {
       const item = watch.path.length ? await graph.read(target) : root;
       const values = [];
@@ -519,7 +556,7 @@ export class Automation {
       if (input.id && !(await this.db.query(
         `SELECT 1 FROM ${this.db.schema}.object_rules WHERE id=$1 AND owner=$2 AND revision=$3 AND ontology=$4 FOR UPDATE`,
         [id, access.principal.owner, input.revision, model.document.id], client)).rowCount)
-        throw new Conflict('Rule changed or is unavailable');
+        throw new OptimisticLockConflict('Rule changed or is unavailable');
       await this.active(model, client);
       const graph = new Objects(this.db, model, access, client);
       try {
@@ -582,7 +619,7 @@ export class Automation {
             ],
             client,
           );
-      if (!result.rowCount) throw new Conflict('Rule changed or is unavailable');
+      if (!result.rowCount) throw new OptimisticLockConflict('Rule changed or is unavailable');
       if (input.id)
         await this.db.query(`DELETE FROM ${this.db.schema}.rule_matches WHERE rule_id=$1`, [id], client);
       if ('effect' in input) await this.db.query(`UPDATE ${this.db.schema}.object_rules SET effect_release=$2,match_release=$2 WHERE id=$1`,
@@ -773,7 +810,7 @@ export class Automation {
           baseline.set(digest(item.ref), {
             ref: item.ref,
             observed: configuration.onModified
-              ? await fieldWatchDigest(live, item, configuration.onModified.watch) : undefined,
+              ? await fieldWatchDigest(live, item, configuration.onModified.watch, { ruleId: input.rule, defaultMaxFanOut: configuration.maxFanOut }) : undefined,
           });
         }
       }
@@ -794,7 +831,7 @@ export class Automation {
             currentKeys.add(key);
             const watched = configuration.onModified;
             if (!baseline.has(key) ? !watched || watched.includeAdded
-              : watched && baseline.get(key)!.observed !== await fieldWatchDigest(graph, item, watched.watch)) {
+              : watched && baseline.get(key)!.observed !== await fieldWatchDigest(graph, item, watched.watch, { ruleId: input.rule, defaultMaxFanOut: configuration.maxFanOut })) {
               entered.push(item.ref);
             }
           }
@@ -1557,7 +1594,7 @@ export class Automation {
               tx,
             );
             if (count!.n > plan.checkMatchLimit) {
-              throw new Conflict('Rule matches more than ' + plan.checkMatchLimit + ' objects');
+              throw new LimitExceededError('Rule matches more than ' + plan.checkMatchLimit + ' objects', { details: { limit: plan.checkMatchLimit } });
             }
           }
 
@@ -1781,7 +1818,7 @@ export class Automation {
         cursor = page.cursor;
         for (const item of page.items) {
           matched.set(digest(item.ref), item);
-          if (matched.size > limit) throw new Conflict('Rule matches more than ' + limit + ' objects');
+          if (matched.size > limit) throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
         }
       } while (cursor);
     }
@@ -1798,7 +1835,7 @@ export class Automation {
     const encodedScopes = encodePrincipalScopes(access.principal);
     for (const [key, item] of matched) {
       const before = prior.get(key);
-      const observed = input.onModified ? await fieldWatchDigest(graph, item, input.onModified.watch) : null;
+      const observed = input.onModified ? await fieldWatchDigest(graph, item, input.onModified.watch, { ruleId, defaultMaxFanOut: input.maxFanOut }) : null;
       const triggered = !before?.matched ? !input.onModified || input.onModified.includeAdded
         : Boolean(input.onModified && before.observed_digest !== observed);
       const generation = Number(before?.generation ?? 0) + (triggered ? 1 : 0);
@@ -1882,7 +1919,7 @@ export class Automation {
         client,
       );
       if (Number(count!.n) + newlyMatchedCount - matchesToUnmatch.length > limit) {
-        throw new Conflict('Rule matches more than ' + limit + ' objects');
+        throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
       }
     }
     return {
@@ -1900,7 +1937,12 @@ export class Automation {
     const type = processLogTarget(graph.model, trigger.process.type)?.objectType;
     if (!type || typeof log.properties.processId !== 'string') return false;
     try {
-      const targets = await relatedProcessObjects(graph, { type, id: log.properties.processId }, trigger.relatedPath);
+      const { targets } = await relatedProcessObjectsBounded(
+        graph,
+        { type, id: log.properties.processId },
+        trigger.relatedPath,
+        { maxFanOut: trigger.maxFanOut },
+      );
       return targets.some(ref => ref.type === object.type && ref.id === object.id);
     } catch (error) {
       if (error instanceof NotFound || error instanceof PermissionDenied) return false;
@@ -1934,14 +1976,31 @@ export class Automation {
         }));
         continue;
       }
+      const effectiveMaxFanOut = related?.maxFanOut ?? input.maxFanOut;
       const trigger: ProcessTrigger = {
         ruleId, revision, sequence: item.sequence, process: input.process,
         ...(related ? { relatedPath: related.path } : {}),
+        ...(related && effectiveMaxFanOut !== undefined ? { maxFanOut: effectiveMaxFanOut } : {}),
       };
       let targets = [source];
       if (related) {
         try {
-          targets = await relatedProcessObjects(graph, source, related.path);
+          const bound = await relatedProcessObjectsBounded(graph, source, related.path, { maxFanOut: effectiveMaxFanOut });
+          targets = bound.targets;
+          if (bound.truncated) {
+            console.warn(JSON.stringify({
+              event: 'automation_related_fanout_truncated',
+              scope: 'process_rule',
+              ruleId,
+              owner,
+              ontology: model.document.id,
+              source,
+              sequence: item.sequence,
+              path: related.path,
+              maxFanOut: bound.maxFanOut,
+              returned: targets.length,
+            }));
+          }
         } catch (error) {
           if (error instanceof NotFound) continue;
           throw error;
@@ -2019,7 +2078,7 @@ export class Automation {
       throw new PermissionDenied('The triggering process transition is unavailable');
     const source = { type: target.objectType, id: log.properties.processId };
     if (trigger.relatedPath) {
-      const targets = await relatedProcessObjects(graph, source, trigger.relatedPath);
+      const { targets } = await relatedProcessObjectsBounded(graph, source, trigger.relatedPath, { maxFanOut: trigger.maxFanOut });
       if (!targets.some(ref => ref.type === object.type && ref.id === object.id))
         throw new ProcessTriggerInactive('Related object no longer matches this process rule');
     } else if (source.type !== object.type || source.id !== object.id) {
@@ -2134,7 +2193,7 @@ export class Automation {
     };
     try {
       if (Number(row.trigger_depth ?? 0) > MAX_TRIGGER_DEPTH) {
-        throw new Conflict(`Workflow recursion limit exceeded (depth ${Number(row.trigger_depth)} > ${MAX_TRIGGER_DEPTH})`);
+        throw new LimitExceededError(`Workflow recursion limit exceeded (depth ${Number(row.trigger_depth)} > ${MAX_TRIGGER_DEPTH})`, { details: { limit: MAX_TRIGGER_DEPTH } });
       }
       const actorOwner = String(row.actor_owner ?? row.owner);
       const model = await this.metadata.get(row.release),
