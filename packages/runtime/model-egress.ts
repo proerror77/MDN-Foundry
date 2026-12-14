@@ -403,7 +403,7 @@ function validateAuthoritativeTerminalFacts(input: {
   inputTokens: number | null | undefined;
   outputTokens: number | null | undefined;
   costMicrousd: number | null | undefined;
-  providerRequestId?: string | null;
+  providerRequestId: string | null | undefined;
   errorCode?: string | null;
   reservedTokens?: number | null;
   reservedCostMicrousd?: number | null;
@@ -418,10 +418,26 @@ function validateAuthoritativeTerminalFacts(input: {
   ) {
     return null;
   }
+  let cleanProviderRequestId: string | null;
+  if (input.providerRequestId === null) {
+    cleanProviderRequestId = null;
+  } else if (typeof input.providerRequestId === 'string') {
+    const trimmed = input.providerRequestId.trim();
+    if (!trimmed || trimmed.length > 256) return null;
+    cleanProviderRequestId = trimmed;
+  } else {
+    return null;
+  }
   if (isExplicitUnbilledOutcome(input.outcome)) {
     if (input.inputTokens !== 0 || input.outputTokens !== 0 || input.costMicrousd !== 0) {
       return null;
     }
+  } else if (
+    (input.outcome === 'failed' || input.outcome === 'canceled')
+    && input.inputTokens + input.outputTokens === 0
+    && input.costMicrousd === 0
+  ) {
+    return null;
   }
   const cleanReservedTokens = typeof input.reservedTokens === 'number' && Number.isSafeInteger(input.reservedTokens) && input.reservedTokens >= 0
     ? input.reservedTokens
@@ -435,7 +451,7 @@ function validateAuthoritativeTerminalFacts(input: {
     inputTokens: input.inputTokens,
     outputTokens: input.outputTokens,
     costMicrousd: input.costMicrousd,
-    providerRequestId: sanitizeNullableId(input.providerRequestId ?? null, 256),
+    providerRequestId: cleanProviderRequestId,
     errorCode: input.outcome === 'succeeded' ? null : sanitizeNullableId(input.errorCode ?? null, 160),
     reservedTokens: cleanReservedTokens,
     reservedCostMicrousd: cleanReservedCost,
@@ -1386,11 +1402,35 @@ export class ModelEgressGateway {
           reconcileSignal,
         );
         const reconciliation = normalizeReconcileResponseStatus(rawReconciliation);
+        if (reconciliation.reservation_id.trim() !== reservation.reservation_id) {
+          throw new ServiceUnavailable('Agents budget reconcile returned mismatched reservation_id', {
+            retryable: false,
+            details: {
+              failClosed: true,
+              reason: 'ledger_malformed_response',
+              reservationId: reservation.reservation_id,
+              returnedReservationId: reconciliation.reservation_id,
+              provider,
+              model,
+              route,
+            },
+          });
+        }
         const ledgerEntryId = reconciliation.ledger_entry_id ?? null;
         const stillPending = reconciliation.status !== 'settled' && reconciliation.status !== 'released';
         const settledBreakdown = stillPending ? null : extractValidatedReconcileSettled(reconciliation);
-        if (!stillPending && !settledBreakdown) {
-          throw new ServiceUnavailable('Agents budget reconcile returned incomplete terminal usage', {
+        if (
+          !stillPending
+          && (
+            !settledBreakdown
+            || (
+              (reconciliation.outcome === 'failed' || reconciliation.outcome === 'canceled')
+              && settledBreakdown.total_tokens === 0
+              && settledBreakdown.actual_cost_microusd === 0
+            )
+          )
+        ) {
+          throw new ServiceUnavailable('Agents budget reconcile returned incomplete or invalid terminal usage', {
             retryable: false,
             details: { failClosed: true, reason: 'ledger_malformed_response', provider, model, route },
           });
@@ -1398,7 +1438,7 @@ export class ModelEgressGateway {
         try {
           await this.upsertOutboxHandle(
             {
-              reservationId: reconciliation.reservation_id,
+              reservationId: reservation.reservation_id,
               idempotencyKey,
               owner: request.owner,
               tenantId,
@@ -1420,7 +1460,7 @@ export class ModelEgressGateway {
           );
         } catch {
           await this.fallbackUpdateOutboxMetadataOnly({
-            reservationId: reconciliation.reservation_id,
+            reservationId: reservation.reservation_id,
             owner: request.owner,
             tenantId,
             status: reconciliation.status,
@@ -1432,7 +1472,7 @@ export class ModelEgressGateway {
           });
         }
         return {
-          reservationId: reconciliation.reservation_id,
+          reservationId: reservation.reservation_id,
           idempotencyKey,
           ledgerEntryId,
           outcome: reconciliation.outcome,
@@ -2638,7 +2678,7 @@ export class ModelEgressGateway {
               inputTokens: authoritativeEntry.settled.input_tokens,
               outputTokens: authoritativeEntry.settled.output_tokens,
               costMicrousd: authoritativeEntry.settled.actual_cost_microusd,
-              providerRequestId: authoritativeEntry.provider_request_id ?? null,
+              providerRequestId: authoritativeEntry.provider_request_id,
               errorCode: authoritativeEntry.error_code ?? null,
               reservedTokens: authoritativeEntry.reserved?.tokens ?? null,
               reservedCostMicrousd: authoritativeEntry.reserved?.cost_microusd ?? null,
@@ -2654,12 +2694,37 @@ export class ModelEgressGateway {
       }
     }
 
+    const requestedReservationId = existing?.reservationId ?? input.reservationId.trim();
     reconciliation = normalizeReconcileResponseStatus(reconciliation);
+    if (reconciliation.reservation_id.trim() !== requestedReservationId) {
+      throw new ServiceUnavailable('Agents budget reconcile returned mismatched reservation_id', {
+        retryable: false,
+        details: {
+          failClosed: true,
+          reason: 'ledger_malformed_response',
+          reservationId: requestedReservationId,
+          returnedReservationId: reconciliation.reservation_id,
+          provider,
+          model,
+          route,
+        },
+      });
+    }
     const ledgerEntryId = reconciliation.ledger_entry_id ?? null;
     const stillPending = reconciliation.status !== 'settled' && reconciliation.status !== 'released';
     const settledBreakdown = stillPending ? null : extractValidatedReconcileSettled(reconciliation);
-    if (!stillPending && !settledBreakdown) {
-      throw new ServiceUnavailable('Agents budget reconcile returned incomplete terminal usage', {
+    if (
+      !stillPending
+      && (
+        !settledBreakdown
+        || (
+          (reconciliation.outcome === 'failed' || reconciliation.outcome === 'canceled')
+          && settledBreakdown.total_tokens === 0
+          && settledBreakdown.actual_cost_microusd === 0
+        )
+      )
+    ) {
+      throw new ServiceUnavailable('Agents budget reconcile returned incomplete or invalid terminal usage', {
         retryable: false,
         details: { failClosed: true, reason: 'ledger_malformed_response', provider, model, route },
       });
@@ -2667,7 +2732,7 @@ export class ModelEgressGateway {
     let authoritativeHandle: ModelEgressReconciliationHandle | null = null;
     if (existing) {
       const writeResult = await this.upsertOutboxHandle({
-        reservationId: reconciliation.reservation_id,
+        reservationId: existing.reservationId,
         idempotencyKey: existing.idempotencyKey,
         owner: existing.owner,
         tenantId: existing.tenantId,
@@ -2775,7 +2840,7 @@ export class ModelEgressGateway {
     }
 
     return {
-      reservationId: reconciliation.reservation_id,
+      reservationId: requestedReservationId,
       idempotencyKey: existing?.idempotencyKey,
       ledgerEntryId,
       outcome: reconciliation.outcome,

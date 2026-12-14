@@ -85,6 +85,8 @@ type MockReconcileMode =
   | { kind: 'drop_conflict_once'; remainingDrops: number }
   | { kind: 'reject_failed_unbilled_missing_proof' }
   | { kind: 'omit_settled_once'; remaining: number }
+  | { kind: 'return_mismatched_reservation_id'; wrongReservationId: string; remaining: number }
+  | { kind: 'return_zero_actual_billable_once'; remaining: number }
   | { kind: 'gate_outcome_unknown'; failedUnbilledStatus?: 'settled' | 'released' }
   | {
       kind: 'delay_outcome_unknown';
@@ -95,7 +97,7 @@ type MockReconcileMode =
     };
 
 type MockReservationGetMode =
-  | { kind: 'enabled'; useNestedActualSettled?: boolean; corruptTerminal?: boolean }
+  | { kind: 'enabled'; useNestedActualSettled?: boolean; corruptTerminal?: boolean; overrideResponse?: Record<string, unknown> }
   | { kind: 'http_error'; status: number }
   | { kind: 'malformed_json' };
 
@@ -111,7 +113,10 @@ type MockLedgerListMode =
       useCursor?: boolean;
       emptyFirstPageNextCursor?: string;
       repeatEmptyCursor?: string;
+      rawEmptyPageNextCursor?: unknown;
       corruptTargetReservationId?: string;
+      omitProviderRequestIdForReservationId?: string;
+      zeroActualBillableForReservationId?: string;
     };
 
 interface RecordedReservation {
@@ -432,6 +437,11 @@ async function startMockAgentsLedger(t: TestContext) {
         return;
       }
       const reservationId = decodeURIComponent(getMatch[1]!);
+      if (reservationGetMode.overrideResponse) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reservationGetMode.overrideResponse));
+        return;
+      }
       const entry = activeReservations.get(reservationId);
       if (!entry) {
         res.writeHead(404, { 'content-type': 'application/json' });
@@ -502,6 +512,11 @@ async function startMockAgentsLedger(t: TestContext) {
       }
       const parsedUrl = new URL(url, 'http://127.0.0.1');
       const incomingCursor = parsedUrl.searchParams.get('cursor');
+      if (Object.prototype.hasOwnProperty.call(ledgerListMode, 'rawEmptyPageNextCursor')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.rawEmptyPageNextCursor }));
+        return;
+      }
       if (ledgerListMode.repeatEmptyCursor) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.repeatEmptyCursor }));
@@ -546,16 +561,21 @@ async function startMockAgentsLedger(t: TestContext) {
               error_code: item.settledErrorCode ?? null,
             });
           } else {
-            allEntries.push({
+            const row: Record<string, unknown> = {
               ledger_entry_id: item.ledgerEntryId,
               reservation_id: item.reservationId,
               tenant_id: TENANT_UUID,
               outcome: item.settledOutcome ?? 'succeeded',
-              settled: item.settledActual ?? { input_tokens: 0, output_tokens: 0, actual_cost_microusd: item.actualSettled },
+              settled: ledgerListMode.zeroActualBillableForReservationId === item.reservationId
+                ? { input_tokens: 0, output_tokens: 0, total_tokens: 0, actual_cost_microusd: 0 }
+                : (item.settledActual ?? { input_tokens: 0, output_tokens: 0, actual_cost_microusd: item.actualSettled }),
               reserved: { tokens: item.reservedTokens, cost_microusd: item.reservedMicrousd },
-              provider_request_id: item.providerRequestId ?? null,
               error_code: item.settledErrorCode ?? null,
-            });
+            };
+            if (ledgerListMode.omitProviderRequestIdForReservationId !== item.reservationId) {
+              row.provider_request_id = item.providerRequestId ?? null;
+            }
+            allEntries.push(row);
           }
         }
       }
@@ -693,6 +713,54 @@ async function startMockAgentsLedger(t: TestContext) {
           status: 'settled',
           outcome: body.outcome,
           replayed: false,
+        }));
+        return;
+      }
+
+      if (reconcileMode.kind === 'return_mismatched_reservation_id' && reconcileMode.remaining > 0) {
+        reconcileMode.remaining -= 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ledger_entry_id: `le_mismatch_${randomUUID().slice(0, 8)}`,
+          reservation_id: reconcileMode.wrongReservationId,
+          status: 'settled',
+          outcome: body.outcome === 'outcome_unknown' ? 'succeeded' : body.outcome,
+          replayed: false,
+          settled: {
+            tokens: 40,
+            input_tokens: 17,
+            output_tokens: 23,
+            total_tokens: 40,
+            cost_microusd: 88,
+            actual_cost_microusd: 88,
+          },
+          released: { tokens: 60, cost_microusd: 224 },
+          reserved_held: 0,
+          actual_settled: 88,
+        }));
+        return;
+      }
+
+      if (reconcileMode.kind === 'return_zero_actual_billable_once' && reconcileMode.remaining > 0) {
+        reconcileMode.remaining -= 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ledger_entry_id: `le_zero_billable_${randomUUID().slice(0, 8)}`,
+          reservation_id: reservationId,
+          status: 'settled',
+          outcome: body.outcome === 'canceled' ? 'canceled' : 'failed',
+          replayed: false,
+          settled: {
+            tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            cost_microusd: 0,
+            actual_cost_microusd: 0,
+          },
+          released: { tokens: entry.reservedTokens, cost_microusd: entry.reservedMicrousd },
+          reserved_held: 0,
+          actual_settled: 0,
         }));
         return;
       }
@@ -7032,5 +7100,436 @@ test('18. Round-9 P1/P2 regressions (compiled dist/engine + PG17): reservation-f
     assert.equal(stuckCursorLookup.status, 'lookup_failed');
     assert.equal(stuckCursorLookup.errorCode, 'ledger_lookup_truncated');
     assert.equal(ledger.ledgerListRequests.length, 2);
+  }
+});
+
+test('19. Round-10 P1/P2 regressions (compiled dist/engine + PG17): omitted provider_request_id fail-closed, contradictory non-terminal snapshot rejection, mismatched reconcile reservation_id isolation, failed/canceled 0/0/0 rejection, and whitespace-only next_cursor lookup_failed', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+
+  const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
+  const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
+
+  const schema = `eigos_f2_r10_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+  await adminDb.initialize();
+  await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
+  const extraDbsR10: Array<{ close: () => Promise<void> }> = [];
+  t.after(async () => {
+    await Promise.all(extraDbsR10.map(db => db.close().catch(() => {})));
+    await adminDb.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await adminDb.close();
+  });
+
+  const ledger = await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 1_000_000 });
+
+  interface OutboxRowR10 {
+    status: string;
+    outcome: string | null;
+    reconcile_pending: boolean;
+    actual_input_tokens: string | number | null;
+    actual_output_tokens: string | number | null;
+    actual_cost_microusd: string | number | null;
+    ledger_entry_id: string | null;
+    provider_request_id: string | null;
+    provider_request_id_bound: boolean;
+    provider_request_id_claim_token: string | null;
+    error_code: string | null;
+  }
+  const inspectPg = async (reservationId: string): Promise<OutboxRowR10 | null> => {
+    const res = await adminDb.query(
+      `SELECT status, outcome, reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
+              ledger_entry_id, provider_request_id, provider_request_id_bound, provider_request_id_claim_token, error_code
+         FROM ${schema}.model_egress_reconciliations
+        WHERE reservation_id = $1`,
+      [reservationId],
+    );
+    return (res.rows[0] as OutboxRowR10 | undefined) ?? null;
+  };
+  const makeFreshGw = () => {
+    const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+    extraDbsR10.push(db);
+    const client = new distModelEgress.AgentsBudgetLedgerClient({
+      baseUrl: ledger.baseUrl,
+      tenantId: TENANT_UUID,
+      reconcileMaxRetries: 0,
+    });
+    return { db, client, gw: new distModelEgress.ModelEgressGateway({ db, ledger: client }) };
+  };
+  const openDispatched = async (key: string) => {
+    const { gw, client } = makeFreshGw();
+    const session = await gw.begin({
+      route: 'compute_registry',
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      provider: 'mock',
+      model: 'llm',
+      idempotencyKey: key,
+      estimate: { input_tokens: 12, max_output_tokens: 88, estimated_cost_microusd: 312 },
+    });
+    await session.markDispatching();
+    await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+    return { resId: ledger.reservations.at(-1)!.reservationId, gw, client };
+  };
+  const actual88 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+
+  // --- 19a. P1-1: Omitted `provider_request_id` property on ledger entry MUST return lookup_failed & preserve X/pending (NEVER coerce to null / bound-absent!) ---
+  {
+    const { resId, client } = await openDispatched('r10-p1-1-omitted-pid');
+    // Commit failed/X (17/23/88) on ledger with dropped response -> PG tentatively binds 'X' with claim_token + pending=true.
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        providerRequestId: 'X',
+        errorCode: 'provider_stream_aborted',
+      }),
+      (err: { code?: string }) => err.code === 'UNAVAILABLE',
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+    const expectedEntryId = ledger.getReservationState(resId)!.ledgerEntryId!;
+    assert.ok(expectedEntryId);
+
+    // Reservation GET returns 404; ledger entry omits the `provider_request_id` property completely!
+    ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
+    ledger.setLedgerListMode({ kind: 'enabled', omitProviderRequestIdForReservationId: resId });
+
+    const directLookup = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(directLookup.status, 'lookup_failed', 'Ledger entry omitting provider_request_id must return lookup_failed');
+    assert.equal(directLookup.errorCode, 'ledger_lookup_corrupt_entry');
+
+    // Conflicting 409 triggers recovery: MUST NOT heal to bound-absent (null); MUST preserve X, claim_token, pending=true!
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'succeeded',
+        actual: { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 89 },
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'CONFLICT' && err.details?.reason === 'reconcile_conflict',
+    );
+
+    const pgPreserved = await inspectPg(resId);
+    assert.equal(pgPreserved?.status, 'dispatched', 'Omitted provider_request_id MUST NOT seal PG');
+    assert.equal(pgPreserved?.reconcile_pending, true);
+    assert.equal(pgPreserved?.provider_request_id, 'X', 'Omitted provider_request_id MUST NOT coerce PG to bound-absent null');
+    assert.equal(pgPreserved?.provider_request_id_bound, true);
+    assert.ok(pgPreserved?.provider_request_id_claim_token);
+
+    // Restore valid ledger/reservation -> valid failed/X replay succeeds and heals PG cleanly!
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    const replayed = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'X',
+      errorCode: 'provider_stream_aborted',
+    });
+    assert.equal(replayed.ledgerStatus, 'settled');
+    assert.equal(replayed.outcome, 'failed');
+    assert.equal(replayed.reconciliation?.replayed, true);
+    assert.equal(replayed.ledgerEntryId, expectedEntryId);
+    const pgFinal = await inspectPg(resId);
+    assert.equal(pgFinal?.status, 'settled');
+    assert.equal(pgFinal?.provider_request_id, 'X');
+    assert.equal(pgFinal?.provider_request_id_bound, true);
+    assert.equal(pgFinal?.provider_request_id_claim_token, null);
+    assert.equal(pgFinal?.reconcile_pending, false);
+  }
+
+  // --- 19b. P1-2: Contradictory non-terminal reservation snapshots (e.g. held_unknown + bound=false + pid=null carrying ledger_entry_id / settled_outcome / settled_at / actual_*) MUST return lookup_failed & NEVER CAS-clear X ---
+  {
+    const { resId, client } = await openDispatched('r10-p1-2-contradictory-snap');
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string }) => err.code === 'UNAVAILABLE',
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    const contradictorySnapshots: Array<{ label: string; payload: Record<string, unknown> }> = [
+      {
+        label: 'held_unknown-with-ledger_entry_id-and-settled_outcome',
+        payload: {
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          status: 'held_unknown',
+          provider_request_id_bound: false,
+          provider_request_id: null,
+          ledger_entry_id: 'le_contradictory_1',
+          settled_outcome: 'failed',
+        },
+      },
+      {
+        label: 'held_unknown-with-settled_at-and-actuals',
+        payload: {
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          status: 'held_unknown',
+          provider_request_id_bound: false,
+          provider_request_id: null,
+          ledger_entry_id: null,
+          settled_outcome: null,
+          settled_at: new Date().toISOString(),
+          actual_input_tokens: 17,
+          actual_output_tokens: 23,
+          actual_cost_microusd: 88,
+        },
+      },
+      {
+        label: 'dispatched-with-settled_outcome',
+        payload: {
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          status: 'dispatched',
+          provider_request_id_bound: false,
+          provider_request_id: null,
+          ledger_entry_id: null,
+          settled_outcome: 'outcome_unknown',
+        },
+      },
+      {
+        label: 'unbound-with-non-null-pid',
+        payload: {
+          reservation_id: resId,
+          tenant_id: TENANT_UUID,
+          status: 'held_unknown',
+          provider_request_id_bound: false,
+          provider_request_id: 'X',
+          ledger_entry_id: null,
+          settled_outcome: null,
+        },
+      },
+    ];
+
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    for (const tc of contradictorySnapshots) {
+      ledger.setReservationGetMode({ kind: 'enabled', overrideResponse: tc.payload });
+      const resLookup = await client.getReservationById(TENANT_UUID, resId);
+      assert.equal(resLookup.status, 'lookup_failed', `${tc.label}: must return lookup_failed`);
+      assert.equal(resLookup.errorCode, 'reservation_lookup_corrupt_record', `${tc.label}: errorCode mismatch`);
+    }
+
+    // Trigger 422 recovery while reservation GET serves contradictory held_unknown false/null + ledger_entry_id/settled_outcome -> MUST NOT CAS-clear X!
+    ledger.setReservationGetMode({ kind: 'enabled', overrideResponse: contradictorySnapshots[0]!.payload });
+    ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed_unbilled',
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string; details?: { ledgerStatus?: number } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.ledgerStatus === 422,
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+
+    const pgAfterContradiction = await inspectPg(resId);
+    assert.equal(pgAfterContradiction?.status, 'dispatched');
+    assert.equal(pgAfterContradiction?.provider_request_id, 'X', 'Contradictory snapshot MUST NOT CAS-clear X');
+    assert.equal(pgAfterContradiction?.provider_request_id_bound, true);
+    assert.ok(pgAfterContradiction?.provider_request_id_claim_token);
+    assert.equal(pgAfterContradiction?.reconcile_pending, true);
+  }
+
+  // --- 19c. P1-3: POST /reservations/{A}/reconcile returning reservation_id=B MUST fail closed leaving BOTH A and B uncorrupted ---
+  {
+    const { resId: resA } = await openDispatched('r10-p1-3-res-a');
+    const { resId: resB } = await openDispatched('r10-p1-3-res-b');
+
+    ledger.setReconcileMode({ kind: 'return_mismatched_reservation_id', wrongReservationId: resB, remaining: 1 });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resA,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'succeeded',
+        actual: actual88,
+        providerRequestId: 'pid-a',
+      }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    // BOTH A and B MUST remain non-terminal / pending / uncorrupted in PG!
+    const pgA = await inspectPg(resA);
+    const pgB = await inspectPg(resB);
+    assert.equal(pgA?.status, 'dispatched', 'Reservation A must not be settled on mismatched receipt');
+    assert.equal(pgA?.reconcile_pending, true);
+    assert.equal(pgA?.outcome, null);
+    assert.equal(pgA?.ledger_entry_id, null);
+    assert.equal(pgB?.status, 'dispatched', 'Reservation B must NEVER be corrupted by A receiving B receipt');
+    assert.equal(pgB?.reconcile_pending, true);
+    assert.equal(pgB?.outcome, null);
+    assert.equal(pgB?.actual_cost_microusd, null);
+    assert.equal(pgB?.ledger_entry_id, null);
+    assert.equal(pgB?.provider_request_id, null);
+    assert.equal(pgB?.provider_request_id_bound, false);
+
+    // Both A and B can subsequently settle cleanly and independently!
+    const settleA = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resA,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual: actual88,
+      providerRequestId: 'pid-a',
+    });
+    const settleB = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resB,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual: { input_tokens: 11, output_tokens: 19, actual_cost_microusd: 65 },
+      providerRequestId: 'pid-b',
+    });
+    assert.equal(settleA.reservationId, resA);
+    assert.equal(settleB.reservationId, resB);
+    assert.equal(settleA.ledgerStatus, 'settled');
+    assert.equal(settleB.ledgerStatus, 'settled');
+    assert.equal(Number((await inspectPg(resA))?.actual_cost_microusd), 88);
+    assert.equal(Number((await inspectPg(resB))?.actual_cost_microusd), 65);
+  }
+
+  // --- 19d. P1-4: `failed` / `canceled` with 0/0/0 actuals MUST fail closed (leaving pending=true) so valid 17/23/88 recovers ---
+  {
+    const { resId, client } = await openDispatched('r10-p1-4-zero-failed');
+
+    // Reconcile response returning `failed` with 0/0/0 -> rejected fail-closed as ledger_malformed_response!
+    ledger.setReconcileMode({ kind: 'return_zero_actual_billable_once', remaining: 1 });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+        providerRequestId: 'fail-p1-4',
+        errorCode: 'provider_stream_aborted',
+      }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.reason === 'ledger_malformed_response',
+    );
+    // Also verify `canceled` with 0/0/0 is rejected identically!
+    ledger.setReconcileMode({ kind: 'return_zero_actual_billable_once', remaining: 1 });
+    await assert.rejects(
+      client.reconcile(
+        resId,
+        { outcome: 'canceled', actual: { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 }, provider_request_id: 'fail-p1-4', error_code: 'caller_canceled' },
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      ),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    const pgAfterZero = await inspectPg(resId);
+    assert.equal(pgAfterZero?.status, 'dispatched', 'failed 0/0/0 MUST NOT seal PG');
+    assert.equal(pgAfterZero?.reconcile_pending, true);
+    assert.equal(pgAfterZero?.outcome, null);
+    assert.equal(pgAfterZero?.actual_input_tokens, null);
+    assert.equal(pgAfterZero?.actual_output_tokens, null);
+    assert.equal(pgAfterZero?.actual_cost_microusd, null);
+    assert.equal(pgAfterZero?.ledger_entry_id, null);
+
+    // Reservation snapshot & ledger readback parsers must ALSO reject `failed`/`canceled` 0/0/0 as lookup_failed!
+    ledger.setReservationGetMode({
+      kind: 'enabled',
+      overrideResponse: {
+        reservation_id: resId,
+        tenant_id: TENANT_UUID,
+        status: 'settled',
+        settled_outcome: 'failed',
+        ledger_entry_id: 'le_zero_snap',
+        provider_request_id: 'fail-p1-4',
+        provider_request_id_bound: true,
+        actual_input_tokens: 0,
+        actual_output_tokens: 0,
+        actual_total_tokens: 0,
+        actual_cost_microusd: 0,
+      },
+    });
+    const zeroSnapLookup = await client.getReservationById(TENANT_UUID, resId);
+    assert.equal(zeroSnapLookup.status, 'lookup_failed');
+    assert.equal(zeroSnapLookup.errorCode, 'reservation_lookup_corrupt_record');
+    ledger.setReservationGetMode({ kind: 'enabled' });
+
+    // Subsequent valid `failed` 17/23/88 recovers cleanly!
+    const recovered = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'fail-p1-4',
+      errorCode: 'provider_stream_aborted',
+    });
+    assert.equal(recovered.ledgerStatus, 'settled');
+    assert.equal(recovered.outcome, 'failed');
+    assert.equal(recovered.reconcilePending, false);
+    assert.deepEqual(recovered.reconciliation?.released, { tokens: 60, cost_microusd: 224 });
+
+    // Also verify ledger readback rejects `failed` 0/0/0 entry as lookup_failed!
+    ledger.setLedgerListMode({ kind: 'enabled', zeroActualBillableForReservationId: resId });
+    const zeroLedgerLookup = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(zeroLedgerLookup.status, 'lookup_failed');
+    assert.equal(zeroLedgerLookup.errorCode, 'ledger_lookup_corrupt_entry');
+    ledger.setLedgerListMode({ kind: 'enabled' });
+
+    const pgRecovered = await inspectPg(resId);
+    assert.equal(pgRecovered?.status, 'settled');
+    assert.equal(pgRecovered?.outcome, 'failed');
+    assert.equal(pgRecovered?.reconcile_pending, false);
+    assert.equal(Number(pgRecovered?.actual_input_tokens), 17);
+    assert.equal(Number(pgRecovered?.actual_output_tokens), 23);
+    assert.equal(Number(pgRecovered?.actual_cost_microusd), 88);
+    assert.equal(pgRecovered?.provider_request_id, 'fail-p1-4');
+  }
+
+  // --- 19e. P2: Non-null whitespace-only / blank `next_cursor` on empty page MUST return lookup_failed (NEVER not_found!) ---
+  {
+    const { client } = makeFreshGw();
+    for (const blankCursor of ['   ', '\t\n', '']) {
+      ledger.setLedgerListMode({ kind: 'enabled', rawEmptyPageNextCursor: blankCursor });
+      const lookup = await client.findLedgerEntryByReservation(
+        `res_blank_cursor_${randomUUID()}`,
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      );
+      assert.equal(lookup.status, 'lookup_failed', `Whitespace/blank next_cursor ${JSON.stringify(blankCursor)} must return lookup_failed, not not_found`);
+      assert.equal(lookup.errorCode, 'ledger_lookup_malformed_response');
+    }
+    ledger.setLedgerListMode({ kind: 'enabled' });
   }
 });
