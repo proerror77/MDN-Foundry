@@ -12,6 +12,7 @@ import { WORKBENCH_MODULES } from '../apps/gateway/ontology-workbench.js';
 import { AIFDE_MODES, computeCanonicalArtifactDigest } from '../apps/gateway/workbench-aifde-proxy.js';
 import { jcsDigest } from '../packages/core/canonical-json.js';
 import { readConfig } from '../packages/core/config.js';
+import { LimitExceededError } from '../packages/core/identity.js';
 import { ontologySchema } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { InMemoryAiFdeApplyOutboxStore } from '../packages/runtime/aifde-apply-outbox.js';
@@ -2974,4 +2975,594 @@ test('12. [P1-2A/2B/2C] FORCE RLS full trial provenance: blocks A1/A2 assertions
   );
   await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receiptSynthetic.receiptId }, 403, 'alice-token');
   await assertCarolBlocked('NULL access_context', wfRecord.id, receiptSynthetic.receiptId, 'synthetic-initial');
+});
+
+test('13. [P1-3A/P1-3B] FORCE RLS trial receipt authorization closes per-row property policy query/where+select bypass (5c), absent-property assertion bypass (5d), read_source matchesSource bypass (5e), and captured-read fail-closed cap', async t => {
+  setPublishedMode(t);
+  const f = await fixture();
+  t.after(f.close);
+
+  const anyRefParam = {
+    type: 'object',
+    properties: { type: { type: 'string' }, id: { type: 'string' } },
+    required: ['type', 'id'],
+    additionalProperties: false,
+  } as const;
+
+  const document = structuredClone(f.model.document);
+  document.version = '4';
+  document.objectTypes = [
+    {
+      apiName: 'TestRecord',
+      displayName: 'TestRecord',
+      description: 'Public/team record for source match & baseline trials',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        name: { description: 'Name', required: true, schema: { type: 'string' } },
+        team: { description: 'Team', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'PropPolicyRecord',
+      displayName: 'PropPolicyRecord',
+      description: 'Record with per-row object_policies.properties.secretNote gated on team=exec',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        team: { description: 'Team policy key', required: true, schema: { type: 'string' } },
+        secretNote: { description: 'Optional secret note protected by per-row property policy', required: false, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+    {
+      apiName: 'CertifiedRecord',
+      displayName: 'CertifiedRecord',
+      description: 'Record backed by RestrictedSource (isolated from TestRecord writes so 5c/5d never trigger read_source)',
+      primaryKey: 'id',
+      titleProperty: 'name',
+      properties: {
+        id: { description: 'ID', required: true, schema: { type: 'string' } },
+        name: { description: 'Name', required: true, schema: { type: 'string' } },
+      },
+      interfaces: {},
+    },
+  ];
+  document.linkTypes = [];
+  document.functionTypes = [
+    {
+      apiName: 'ValidateEdit',
+      description: 'Validates TestRecord edit',
+      parameters: { type: 'object', properties: { object: objectParameter }, required: ['object'], additionalProperties: false },
+      returns: { type: 'boolean' },
+    },
+    {
+      apiName: 'FetchRestrictedSource',
+      description: 'Provider backing RestrictedSource datasource',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      returns: { type: 'array', items: { type: 'object' } },
+      source: 'RestrictedSource',
+    },
+    {
+      apiName: 'QuerySecretNoteOnlyId',
+      description: 'Eval function querying PropPolicyRecord by where.secretNote while selecting only id (or empty select)',
+      parameters: {
+        type: 'object',
+        properties: {
+          object: objectParameter,
+          probeSecret: { type: 'string' },
+          emptySelect: { type: 'boolean' },
+        },
+        required: ['object', 'probeSecret'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+    {
+      apiName: 'CheckRestrictedSourceMatch',
+      description: 'Eval function calling context.objects.matchesSource against RestrictedSource',
+      parameters: {
+        type: 'object',
+        properties: {
+          object: objectParameter,
+          sourceRef: anyRefParam,
+        },
+        required: ['object', 'sourceRef'],
+        additionalProperties: false,
+      },
+      returns: { type: 'object' },
+    },
+  ];
+  document.dataSources = [
+    {
+      apiName: 'RestrictedSource',
+      objectType: 'CertifiedRecord',
+      function: 'FetchRestrictedSource',
+      properties: { id: 'id', name: 'name' },
+    },
+  ];
+  document.actionTypes = [
+    {
+      apiName: 'StageEdit',
+      description: 'Stage edit on TestRecord in Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' } },
+        required: ['object', 'revision'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'TestRecord' },
+      submissionCriteria: [],
+      result: { type: 'TestRecord', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'object' },
+          expectedRevision: { parameter: 'revision' },
+          properties: { name: { literal: 'isolated edit' } },
+        },
+      ],
+    },
+    {
+      apiName: 'MergeEdit',
+      description: 'Merge TestRecord Scenario',
+      parameters: {
+        type: 'object',
+        properties: { object: objectParameter, revision: { type: 'integer' }, scenarioId: { type: 'string' } },
+        required: ['object', 'revision', 'scenarioId'],
+        additionalProperties: false,
+      },
+      objectParameters: { object: 'TestRecord' },
+      submissionCriteria: [],
+      result: { type: 'TestRecord', id: { parameter: 'object', path: ['id'] } },
+      rules: [
+        {
+          op: 'applyScenario',
+          scenario: { parameter: 'scenarioId' },
+          expectedRevision: { parameter: 'revision' },
+          objectTypes: ['TestRecord'],
+          linkTypes: [],
+        },
+      ],
+    },
+  ];
+
+  const capabilities = {
+    ...assembleRuntime(
+      f.db,
+      document.functionTypes,
+      new Map<string, FunctionHandler>([
+        [
+          'ValidateEdit',
+          async (input, context) => {
+            const obj = await context.objects.read(input.object as { type: string; id: string });
+            return obj.properties.name === 'isolated edit';
+          },
+        ],
+        [
+          'FetchRestrictedSource',
+          async () => [],
+        ],
+        [
+          'QuerySecretNoteOnlyId',
+          async (input, context) => {
+            const target = await context.objects.read(input.object as { type: string; id: string });
+            const matched = await context.objects.query({
+              type: 'PropPolicyRecord',
+              where: { secretNote: String(input.probeSecret) },
+              select: input.emptySelect ? [] : ['id'],
+            });
+            return {
+              passed: target.properties.name === 'isolated edit',
+              score: matched.items.length > 0 ? 1.0 : 0.0,
+              matchedIds: matched.items.map(item => item.ref.id),
+            };
+          },
+        ],
+        [
+          'CheckRestrictedSourceMatch',
+          async (input, context) => {
+            const target = await context.objects.read(input.object as { type: string; id: string });
+            const sourceRef = input.sourceRef as { type: string; id: string };
+            const certified = await context.objects.matchesSource(sourceRef, 'RestrictedSource');
+            return {
+              passed: target.properties.name === 'isolated edit' && certified,
+              score: certified ? 1.0 : 0.0,
+              certified,
+            };
+          },
+        ],
+      ]),
+      new Map([
+        [
+          'RestrictedSource',
+          {
+            async assertCurrent() {},
+            async apply() {
+              throw new Error('Unexpected Source projection');
+            },
+          },
+        ],
+      ]),
+    ),
+    projectTaskResult: (result: unknown) => result,
+  };
+
+  const parsedDoc = ontologySchema.safeParse(document);
+  assert.ok(parsedDoc.success, JSON.stringify(parsedDoc.error?.issues));
+  const model = await f.metadata.publish(document, capabilities, f.publisher);
+
+  const orgId = 'acme';
+  const orgOwner = `org:${orgId}`;
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.organizations(id, display_name, status, created_by)
+     VALUES ($1, 'Acme Corp', 'active', 'alice') ON CONFLICT DO NOTHING`,
+    [orgId],
+  );
+  for (const [member, role] of [['alice', 'admin'], ['carol', 'editor']] as const) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.organization_members(organization_id, member_owner, role, added_by)
+       VALUES ($1, $2, $3, 'alice') ON CONFLICT DO NOTHING`,
+      [orgId, member, role],
+    );
+  }
+
+  // Per-row property policy on PropPolicyRecord.secretNote: readable only if team='public' OR member of row.team.
+  // Row-level read policy is intentionally unrestricted so carol CAN read PropPolicyRecord rows & ids!
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy)
+     VALUES ($1, 'PropPolicyRecord', $2::jsonb)`,
+    [
+      document.id,
+      JSON.stringify({
+        properties: {
+          secretNote: {
+            all: [],
+            any: [
+              { op: 'equals', property: 'team', value: 'public' },
+              { op: 'member', property: 'team' },
+            ],
+          },
+        },
+      }),
+    ],
+  );
+
+  // alice: full businessGrants (includes read_source on RestrictedSource) + manage_definition + exec group
+  await setGrants(f.db, 'alice', [
+    ...businessGrants(model),
+    { resource: document.id, permission: 'manage_definition' },
+  ]);
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+     VALUES ('alice', 'group', 'exec')
+     ON CONFLICT DO NOTHING`,
+  );
+
+  // carol: edit_definition + view_objects on TestRecord, PropPolicyRecord & CertifiedRecord + execute_function on all eval/validate functions + actions,
+  // intentionally NO exec group AND NO read_source grant on RestrictedSource!
+  await setGrants(f.db, 'carol', [
+    { resource: document.id, permission: 'edit_definition' },
+    { resource: `${document.id}/object/TestRecord`, permission: 'view_objects' },
+    { resource: `${document.id}/object/PropPolicyRecord`, permission: 'view_objects' },
+    { resource: `${document.id}/object/CertifiedRecord`, permission: 'view_objects' },
+    { resource: `${document.id}/function/ValidateEdit`, permission: 'execute_function' },
+    { resource: `${document.id}/function/QuerySecretNoteOnlyId`, permission: 'execute_function' },
+    { resource: `${document.id}/function/CheckRestrictedSourceMatch`, permission: 'execute_function' },
+    { resource: `${document.id}/action/StageEdit`, permission: 'apply_action' },
+    { resource: `${document.id}/action/MergeEdit`, permission: 'apply_action' },
+  ]);
+
+  await setModelClearance(f.db, {
+    owner: orgOwner,
+    provider: baselineModel.provider,
+    model: baselineModel.name,
+    active: true,
+    clearance: { sensitivity: 'CONFIDENTIAL', compartments: [...ownerClassification.compartments] },
+  });
+
+  const fixtureObj = { ...f, document, model, capabilities, grantClearance: async () => {} };
+  const rlsDb = await createForceRlsDb(t, fixtureObj as unknown as Awaited<ReturnType<typeof setupEvolveInstallation>>);
+  const { driver } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, fixtureObj as unknown as Awaited<ReturnType<typeof setupEvolveInstallation>>, {
+    db: rlsDb,
+    driver,
+    extraTokens: {
+      'alice-token': { owner: 'alice', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'carol-token': { owner: 'carol', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+    },
+  });
+
+  const aliceOrgAccess = (await rlsDb.withOwner('alice', () =>
+    Access.load(rlsDb, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] }, undefined, [document.id]),
+  )).forOrganization(orgId);
+  const seedObjects = new Objects(rlsDb, model, aliceOrgAccess);
+  const launchCode = 'LAUNCH-CODE-999';
+
+  await rlsDb.withOwner('alice', async () => {
+    await seedObjects.create({ type: 'TestRecord', id: 'public-1' }, { id: 'public-1', team: 'public', name: 'public-1' });
+    await seedObjects.create({ type: 'CertifiedRecord', id: 'src-target' }, { id: 'src-target', name: 'certified-baseline' });
+    await seedObjects.create({ type: 'PropPolicyRecord', id: 'p-exec' }, { id: 'p-exec', team: 'exec', secretNote: launchCode });
+    await seedObjects.create({ type: 'PropPolicyRecord', id: 'p-empty' }, { id: 'p-empty', team: 'exec' });
+    await seedObjects.create({ type: 'PropPolicyRecord', id: 'p-public' }, { id: 'p-public', team: 'public', secretNote: 'PUBLIC-NOTE-1' });
+  });
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.source_values(projection, owner, type, id, source, properties, observed_at)
+     VALUES ($1, $2, 'CertifiedRecord', 'src-target', 'RestrictedSource', $3::jsonb, now())`,
+    [model.projection, orgOwner, JSON.stringify({ name: 'certified-baseline' })],
+  );
+
+  const wf = await gw.callService<{ id: string; revision: number }>(
+    'save_workflow',
+    {
+      _organization: orgId,
+      name: 'Round3 Guard WF',
+      steps: [],
+      proposal: {
+        name: 'ProposeEdit',
+        goal: baseGoal,
+        actions: ['StageEdit'],
+        functions: ['ValidateEdit'],
+        mergeAction: 'MergeEdit',
+        mergeObjectParameter: 'object',
+        validation: { function: 'ValidateEdit', objectParameter: 'object' },
+        reviewers: ['independent-reviewer'],
+        llm: baselineLlm,
+      },
+    },
+    200,
+    'alice-token',
+  );
+  await gw.callService('publish_workflow', { _organization: orgId, id: wf.id, revision: 1, targetType: 'TestRecord' }, 200, 'alice-token');
+
+  const assertCarolBlocked = async (
+    label: string,
+    receiptId: string,
+    opts: { forbiddenNeedle?: string; expectedErrorSubstring: string },
+  ) => {
+    const httpGet = await gw.callService<any>(
+      'get_trial_workflow_receipt',
+      { _organization: orgId, receiptId },
+      403,
+      'carol-token',
+    );
+    assert.ok(
+      String(httpGet.error ?? '').includes(opts.expectedErrorSubstring),
+      `${label}: expected 403 error containing "${opts.expectedErrorSubstring}", got: ${JSON.stringify(httpGet)}`,
+    );
+    if (opts.forbiddenNeedle) {
+      assert.equal(JSON.stringify(httpGet).includes(opts.forbiddenNeedle), false, `${label}: HTTP 403 must not leak secret`);
+    }
+
+    const mcpGet = await gw.callMcpTool<any>(
+      'ontology_get_trial_workflow_receipt',
+      { _organization: orgId, receiptId },
+      'carol-token',
+    );
+    assert.equal(mcpGet.isError, true, `${label}: MCP getReceipt must return isError=true`);
+    if (opts.forbiddenNeedle) {
+      assert.equal(JSON.stringify(mcpGet.data).includes(opts.forbiddenNeedle), false, `${label}: MCP error must not leak secret`);
+    }
+
+    const httpList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+      'list_trial_workflow_receipts',
+      { _organization: orgId, workflowId: wf.id },
+      200,
+      'carol-token',
+    );
+    assert.equal(
+      httpList.items.some(item => item.receiptId === receiptId),
+      false,
+      `${label}: HTTP listReceipts must exclude unauthorized receipt ${receiptId}`,
+    );
+
+    const mcpList = await gw.callMcpTool<{ items: Array<{ receiptId: string }> }>(
+      'ontology_list_trial_workflow_receipts',
+      { _organization: orgId, workflowId: wf.id },
+      'carol-token',
+    );
+    assert.equal(mcpList.isError, undefined);
+    assert.equal(
+      mcpList.data.items.some(item => item.receiptId === receiptId),
+      false,
+      `${label}: MCP listReceipts must exclude unauthorized receipt ${receiptId}`,
+    );
+  };
+
+  const assertAliceReadableWithIntactDigests = async (label: string, receipt: any) => {
+    const got = await gw.callService<any>(
+      'get_trial_workflow_receipt',
+      { _organization: orgId, receiptId: receipt.receiptId },
+      200,
+      'alice-token',
+    );
+    assert.deepEqual(got, receipt, `${label}: alice must read exact persisted receipt`);
+    assert.equal(
+      got.receiptDigest,
+      jcsDigest({
+        version: 'mdn-workflow-trial-receipt-v1',
+        receiptId: got.receiptId,
+        ontology: got.ontology,
+        release: got.release,
+        workflowId: got.workflowId,
+        baseRevision: got.baseRevision,
+        inputDigest: got.inputDigest,
+        resultDigest: got.resultDigest,
+      }),
+      `${label}: JCS receiptDigest must remain byte-identical`,
+    );
+  };
+
+  // Exploit 5c: PropPolicyRecord per-row property policy bypass via query({ where: { secretNote: 'LAUNCH-CODE-999' }, select: ['id'] }) AND select: [].
+  const receipt5c = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{
+        name: '5c-query-where-select-id',
+        object: { type: 'TestRecord', id: 'public-1' },
+        evalFunctions: [{ functionName: 'QuerySecretNoteOnlyId', input: { probeSecret: launchCode } }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.deepEqual(receipt5c.results[0].evalFunctions[0].output.matchedIds, ['p-exec']);
+  await assertAliceReadableWithIntactDigests('5c select=[id]', receipt5c);
+  await assertCarolBlocked('5c select=[id]', receipt5c.receiptId, {
+    forbiddenNeedle: 'p-exec',
+    expectedErrorSubstring: 'Property security denied',
+  });
+
+  const receipt5cEmptySelect = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{
+        name: '5c-query-where-select-empty',
+        object: { type: 'TestRecord', id: 'public-1' },
+        evalFunctions: [{ functionName: 'QuerySecretNoteOnlyId', input: { probeSecret: launchCode, emptySelect: true } }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.deepEqual(receipt5cEmptySelect.results[0].evalFunctions[0].output.matchedIds, ['p-exec']);
+  await assertAliceReadableWithIntactDigests('5c select=[]', receipt5cEmptySelect);
+  await assertCarolBlocked('5c select=[]', receipt5cEmptySelect.receiptId, {
+    forbiddenNeedle: 'p-exec',
+    expectedErrorSubstring: 'Property security denied',
+  });
+
+  // Exploit 5d: object_property assertion on absent optional secretNote on PropPolicyRecord/p-empty -> blocked BOTH before AND after secretNote is set!
+  const receipt5d = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{
+        name: '5d-absent-optional-prop-policy',
+        object: { type: 'TestRecord', id: 'public-1' },
+        assertions: [{
+          kind: 'object_property',
+          object: { type: 'PropPolicyRecord', id: 'p-empty' },
+          property: 'secretNote',
+          exists: false,
+        }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.equal(receipt5d.results[0].assertions[0].passed, true);
+  await assertAliceReadableWithIntactDigests('5d before secretNote set', receipt5d);
+  await assertCarolBlocked('5d before secretNote set', receipt5d.receiptId, {
+    expectedErrorSubstring: 'Property security denied',
+  });
+
+  // Now set secretNote on live PropPolicyRecord/p-empty and re-verify BOTH alice (200) and carol (403 & excluded)!
+  await rlsDb.withOwner('alice', async () => {
+    const liveEmpty = await seedObjects.read({ type: 'PropPolicyRecord', id: 'p-empty' });
+    await seedObjects.edit(
+      { type: 'PropPolicyRecord', id: 'p-empty' },
+      liveEmpty.revision,
+      { secretNote: 'LATER-EXEC-SECRET-777' },
+    );
+  });
+  await assertAliceReadableWithIntactDigests('5d after secretNote set', receipt5d);
+  await assertCarolBlocked('5d after secretNote set', receipt5d.receiptId, {
+    forbiddenNeedle: 'LATER-EXEC-SECRET-777',
+    expectedErrorSubstring: 'Property security denied',
+  });
+
+  // Exploit 5e: evalFunction calling context.objects.matchesSource(..., 'RestrictedSource') -> carol lacks read_source -> 403 & excluded; alice -> 200!
+  const receipt5e = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{
+        name: '5e-matches-source-read-source',
+        object: { type: 'TestRecord', id: 'public-1' },
+        evalFunctions: [{
+          functionName: 'CheckRestrictedSourceMatch',
+          input: { sourceRef: { type: 'CertifiedRecord', id: 'src-target' } },
+        }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  assert.equal(receipt5e.results[0].evalFunctions[0].output.certified, true);
+  await assertAliceReadableWithIntactDigests('5e matchesSource', receipt5e);
+  await assertCarolBlocked('5e matchesSource', receipt5e.receiptId, {
+    expectedErrorSubstring: 'read_source',
+  });
+
+  // Non-regression: authorized public PropPolicyRecord/p-public receipt MUST remain readable (200) & listable by BOTH alice and carol!
+  const receiptPublic = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{
+        name: 'public-prop-policy-ok',
+        object: { type: 'TestRecord', id: 'public-1' },
+        assertions: [{
+          kind: 'object_property',
+          object: { type: 'PropPolicyRecord', id: 'p-public' },
+          property: 'secretNote',
+          equals: 'PUBLIC-NOTE-1',
+        }],
+      }],
+    },
+    200,
+    'alice-token',
+  );
+  await assertAliceReadableWithIntactDigests('Public PropPolicyRecord alice', receiptPublic);
+  const carolPublicGet = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receiptPublic.receiptId },
+    200,
+    'carol-token',
+  );
+  assert.deepEqual(carolPublicGet, receiptPublic, 'carol must read authorized public PropPolicyRecord receipt (200)');
+  const carolPublicList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    200,
+    'carol-token',
+  );
+  assert.deepEqual(
+    carolPublicList.items.map(item => item.receiptId),
+    [receiptPublic.receiptId],
+    'carol listReceipts must return ONLY the authorized public receipt (0 leaked 5c/5d/5e receipts)',
+  );
+
+  // P2 fail-closed captured-read cap: >2,000 distinct captured rows MUST throw LimitExceededError (never silently drop reads!).
+  const capAccess = await aliceOrgAccess.fork();
+  capAccess.enableObjectReadCapture();
+  for (let i = 0; i < 2000; i += 1) {
+    const props = { id: `cap-${i}`, team: 'public', name: `row-${i}` };
+    capAccess.readRow(model, 'TestRecord', props);
+    // Repeated cell() calls on the same row object reference reuse the cached entry without duplicating rows.
+    assert.equal(capAccess.cell(model, 'TestRecord', 'id', props), true);
+    assert.equal(capAccess.cell(model, 'TestRecord', 'name', props), true);
+  }
+  assert.equal(capAccess.capturedObjectReadsSnapshot().length, 2000);
+  assert.throws(
+    () => capAccess.readRow(model, 'TestRecord', { id: 'cap-2000', team: 'public', name: 'overflow' }),
+    error => error instanceof LimitExceededError,
+    'Capturing >2,000 distinct rows must fail closed with LimitExceededError',
+  );
 });

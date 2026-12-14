@@ -1186,11 +1186,29 @@ export class Objects {
     const records = result.rows.slice(0, args.limit).map(row => this.row(row));
     await this.linkedSecurityReads(records);
     const fields = args.select ?? Object.keys(this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties).filter(field=>types.some(type=>{const local=this.model.propertyName(type,args.type,field);return local&&!this.model.object(type).properties[local]?.derived;}));
-    const items = records.map(object => { this.access.readRow(this.model,object.ref.type,object.properties); return { ...object, properties: Object.fromEntries(fields.flatMap(field => {
-      const local = this.model.propertyName(object.ref.type, args.type, field);
-      if (local === undefined) return [];
-      return [[field, this.storedViewValue(object, args.type, field, local)]];
-    })) }; });
+    const filteredFields = [
+      ...Object.keys(args.where),
+      ...(args.intervalOverlap ? [args.intervalOverlap.start, args.intervalOverlap.end] : []),
+    ];
+    const items = records.map(object => {
+      this.access.readRow(this.model, object.ref.type, object.properties);
+      for (const field of filteredFields) {
+        const root = field.split('.')[0]!;
+        if (!this.visibleViewField(args.type, root)) continue;
+        const local = this.model.propertyName(object.ref.type, args.type, root);
+        if (local !== undefined) {
+          this.access.cell(this.model, object.ref.type, local, object.properties);
+        }
+      }
+      return {
+        ...object,
+        properties: Object.fromEntries(fields.flatMap(field => {
+          const local = this.model.propertyName(object.ref.type, args.type, field);
+          if (local === undefined) return [];
+          return [[field, this.storedViewValue(object, args.type, field, local)]];
+        })),
+      };
+    });
     const last = records.at(-1)?.ref;
     return { items, cursor: result.rows.length > args.limit && last ? Buffer.from(JSON.stringify({ query: queryDigest, ...last })).toString('base64url') : undefined };
   }

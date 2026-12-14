@@ -2,7 +2,7 @@ import { isScenarioReviewAction } from '../ontology/scenario-definition.js';
 import { accountActionsGroup, accountGroup } from './accounts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
-import { digest, PermissionDenied, type Principal } from '../core/identity.js';
+import { digest, LimitExceededError, PermissionDenied, type Principal } from '../core/identity.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
 import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
@@ -86,6 +86,7 @@ const grantKey = (grant: Grant) => `${grant.permission}:${grant.resource}`;
 const accountActionPermissions = new Set<Permission>(['view_objects', 'apply_action', 'execute_function', 'read_source']);
 
 const MAX_ACCESS_CACHE_ENTRIES = 256;
+const MAX_CAPTURED_OBJECT_READS = 2_000;
 
 interface AccessSnapshot {
   epoch: string;
@@ -156,6 +157,7 @@ export class Access {
   private required = new Map<string, Requirement>();
   private data = new Map<string, Requirement>();
   private capturedObjectReads?: Map<string, CapturedObjectRead>;
+  private capturedReadByRef?: WeakMap<Record<string, unknown>, { ontology: string; type: string; id: string; entry: CapturedObjectRead }>;
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
@@ -356,13 +358,19 @@ export class Access {
   private modelClearance() { return this.egress.getStore()?.clearance ?? this.inheritedClearance; }
   async fork(client?: Sql) {
     const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
-    if (this.capturedObjectReads) child.capturedObjectReads = new Map();
+    if (this.capturedObjectReads) {
+      child.capturedObjectReads = new Map();
+      child.capturedReadByRef = new WeakMap();
+    }
     await child.refresh(client);
     return child;
   }
   /** Enables opt-in capture of all object rows and visible fields read through this Access (and its forks). */
   enableObjectReadCapture(): void {
-    if (!this.capturedObjectReads) this.capturedObjectReads = new Map();
+    if (!this.capturedObjectReads) {
+      this.capturedObjectReads = new Map();
+      this.capturedReadByRef = new WeakMap();
+    }
   }
   /** Returns a snapshot of all object rows and visible fields captured while object read capture is enabled. */
   capturedObjectReadsSnapshot(): CapturedObjectRead[] {
@@ -377,30 +385,43 @@ export class Access {
       ? String(rawId)
       : (typeof rawId === 'string' ? rawId : undefined);
     if (id === undefined) return;
-    const key = `${model.document.id}\0${type}\0${id}\0${digest(properties)}`;
-    let entry = this.capturedObjectReads.get(key);
-    if (!entry) {
-      const clsKey = def.classificationProperty;
-      const dynamic = clsKey && properties[clsKey] !== undefined && properties[clsKey] !== null
-        ? classificationSchema.safeParse(properties[clsKey])
-        : undefined;
-      const rowMarkings = [...new Set(markingsOf(this.policies.get(model.document.id + '/' + type), properties))].sort();
-      const rowCls = combineClassification(
-        model.document.classification,
-        def.classification,
-        dynamic?.success ? dynamic.data : undefined,
-        rowMarkings.length ? marksClassification(rowMarkings) : undefined,
-      );
-      entry = {
-        ontology: model.document.id,
-        type,
-        id,
-        properties: structuredClone(properties),
-        fields: [],
-        classification: rowCls,
-        markings: rowMarkings,
-      };
-      this.capturedObjectReads.set(key, entry);
+    const cached = this.capturedReadByRef?.get(properties);
+    let entry: CapturedObjectRead | undefined;
+    if (cached && cached.ontology === model.document.id && cached.type === type && cached.id === id) {
+      entry = cached.entry;
+    } else {
+      const key = `${model.document.id}\0${type}\0${id}\0${digest(properties)}`;
+      entry = this.capturedObjectReads.get(key);
+      if (!entry) {
+        if (this.capturedObjectReads.size >= MAX_CAPTURED_OBJECT_READS) {
+          throw new LimitExceededError(
+            `Captured object read provenance exceeds limit (${MAX_CAPTURED_OBJECT_READS})`,
+            { details: { limit: MAX_CAPTURED_OBJECT_READS } },
+          );
+        }
+        const clsKey = def.classificationProperty;
+        const dynamic = clsKey && properties[clsKey] !== undefined && properties[clsKey] !== null
+          ? classificationSchema.safeParse(properties[clsKey])
+          : undefined;
+        const rowMarkings = [...new Set(markingsOf(this.policies.get(model.document.id + '/' + type), properties))].sort();
+        const rowCls = combineClassification(
+          model.document.classification,
+          def.classification,
+          dynamic?.success ? dynamic.data : undefined,
+          rowMarkings.length ? marksClassification(rowMarkings) : undefined,
+        );
+        entry = {
+          ontology: model.document.id,
+          type,
+          id,
+          properties: structuredClone(properties),
+          fields: [],
+          classification: rowCls,
+          markings: rowMarkings,
+        };
+        this.capturedObjectReads.set(key, entry);
+      }
+      this.capturedReadByRef?.set(properties, { ontology: model.document.id, type, id, entry });
     }
     if (field && Object.hasOwn(def.properties, field) && !entry.fields.includes(field)) {
       entry.fields.push(field);
@@ -906,6 +927,12 @@ export class Access {
       for (const [key, entry] of other.capturedObjectReads) {
         const existing = this.capturedObjectReads.get(key);
         if (!existing) {
+          if (this.capturedObjectReads.size >= MAX_CAPTURED_OBJECT_READS) {
+            throw new LimitExceededError(
+              `Captured object read provenance exceeds limit (${MAX_CAPTURED_OBJECT_READS})`,
+              { details: { limit: MAX_CAPTURED_OBJECT_READS } },
+            );
+          }
           this.capturedObjectReads.set(key, structuredClone(entry));
         } else {
           for (const field of entry.fields) {

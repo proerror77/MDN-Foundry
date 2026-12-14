@@ -24,7 +24,7 @@ import {
 } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, ontologyName, type LinkData, type ObjectRef } from '../ontology/schema.js';
-import type { Access, CapturedObjectRead, Requirement } from './access.js';
+import { permissionSchema, type Access, type CapturedObjectRead, type Permission, type Requirement } from './access.js';
 import type { Actions } from './actions.js';
 import { runCognitiveStepTrial, type CognitiveTrialToolTraceEntry } from './agent.js';
 import {
@@ -383,6 +383,8 @@ interface WorkflowTrialAccessContext {
   objectTypes: string[];
   linkTypes: string[];
   functionNames: string[];
+  sourceNames: string[];
+  extraGrants: Array<{ ontology: string; permission: Permission; resource: string }>;
   propertyGrants: Array<{ type: string; property: string }>;
   markings: string[];
   classification: Classification;
@@ -395,6 +397,12 @@ const workflowTrialAccessContextSchema = z.object({
   objectTypes: z.array(z.string()).default([]),
   linkTypes: z.array(z.string()).default([]),
   functionNames: z.array(z.string()).default([]),
+  sourceNames: z.array(z.string()).default([]),
+  extraGrants: z.array(z.object({
+    ontology: z.string(),
+    permission: permissionSchema,
+    resource: z.string(),
+  })).default([]),
   propertyGrants: z.array(z.object({ type: z.string(), property: z.string() })).default([]),
   markings: z.array(z.string()).default([]),
   classification: classificationSchema,
@@ -412,6 +420,7 @@ interface CellAccessRecord {
   classification: Classification;
   markings: string[];
   requirements: Requirement[];
+  dataRequirements: Requirement[];
   capturedReads: CapturedObjectRead[];
   liveObjects: Array<{ type: string; id: string }>;
   syntheticObjects: Array<{ type: string; id: string }>;
@@ -1152,16 +1161,20 @@ export class WorkflowTrials {
         const ref = assertion.object ?? targetObject;
         try {
           const obj = await graph.read(ref);
-          const actual = obj.properties[assertion.property];
+          const typeDef = scenarioView.objects.get(ref.type);
+          const propAllowed = !typeDef || !Object.hasOwn(typeDef.properties, assertion.property)
+            ? true
+            : access.cell(scenarioView, ref.type, assertion.property, obj.properties);
+          const actual = propAllowed ? obj.properties[assertion.property] : null;
           let passed = true;
           if (assertion.exists !== undefined) {
-            passed = passed && (Object.hasOwn(obj.properties, assertion.property) && actual !== undefined) === assertion.exists;
+            passed = passed && (propAllowed && Object.hasOwn(obj.properties, assertion.property) && actual !== undefined) === assertion.exists;
           }
           if (assertion.equals !== undefined) {
-            passed = passed && digest(actual) === digest(assertion.equals);
+            passed = passed && propAllowed && digest(actual) === digest(assertion.equals);
           }
           if (assertion.contains !== undefined) {
-            passed = passed && typeof actual === 'string' && actual.includes(assertion.contains);
+            passed = passed && propAllowed && typeof actual === 'string' && actual.includes(assertion.contains);
           }
           results.push({
             kind: assertion.kind,
@@ -1832,6 +1845,7 @@ export class WorkflowTrials {
 
         const capturedReads = branchAccess.capturedObjectReadsSnapshot();
         const cellRequirements = branchAccess.requirements();
+        const cellDataRequirements = branchAccess.dataRequirements();
         const cellLive = new Map<string, { type: string; id: string }>();
         const cellSynthetic = new Map<string, { type: string; id: string }>();
         const classifyRef = (type: string, id: string, forceLive = false) => {
@@ -1872,6 +1886,7 @@ export class WorkflowTrials {
           classification: branchAccess.exportedClassification(),
           markings: branchAccess.readMarkingsSnapshot(),
           requirements: cellRequirements,
+          dataRequirements: cellDataRequirements,
           capturedReads,
           liveObjects: [...cellLive.values()],
           syntheticObjects: [...cellSynthetic.values()],
@@ -2187,11 +2202,16 @@ export class WorkflowTrials {
     const propPrefix = `${ont}/property/`;
     const fnPrefix = `${ont}/function/`;
     const linkPrefix = `${ont}/link/`;
+    const sourcePrefix = `${ont}/source/`;
+    const ifacePrefix = `${ont}/interface/`;
+    const dsPrefix = `${ont}/datasource/`;
     const isLiveStoredType = (type: string) => type !== 'OntologyScenario' && !processLogTarget(model, type);
 
     const objectTypes = new Set<string>(preTrialTypes);
     const linkTypes = new Set<string>();
     const functionNames = new Set<string>();
+    const sourceNames = new Set<string>();
+    const extraGrantMap = new Map<string, { ontology: string; permission: Permission; resource: string }>();
     const propertyGrantMap = new Map<string, { type: string; property: string }>();
     const markings = new Set<string>(access.readMarkingsSnapshot());
     const liveObjectMap = new Map<string, { type: string; id: string }>();
@@ -2257,23 +2277,105 @@ export class WorkflowTrials {
       }
     };
 
-    const consumeRequirement = (req: Requirement, fromPreTrialLive = false) => {
-      if (req.ontology !== ont) return;
-      if (req.permission === 'view_objects' && req.resource.startsWith(objPrefix)) {
-        const typeName = req.resource.slice(objPrefix.length);
-        if (typeName) objectTypes.add(typeName);
-      } else if (req.permission === 'view_property' && req.resource.startsWith(propPrefix)) {
-        const rest = req.resource.slice(propPrefix.length);
-        const slash = rest.indexOf('/');
-        if (slash > 0 && slash < rest.length - 1) {
-          addPropertyGrant(rest.slice(0, slash), rest.slice(slash + 1));
+    const addExtraGrant = (req: Requirement) => {
+      const key = `${req.ontology}\0${req.permission}\0${req.resource}`;
+      extraGrantMap.set(key, {
+        ontology: req.ontology,
+        permission: req.permission,
+        resource: req.resource,
+      });
+    };
+
+    const consumeRequirement = (req: Requirement, fromPreTrialLive = false, isDataRequirement = false) => {
+      if (req.ontology !== ont) {
+        addExtraGrant(req);
+        return;
+      }
+      if (req.permission === 'view_objects') {
+        if (req.resource.startsWith(objPrefix)) {
+          const typeName = req.resource.slice(objPrefix.length);
+          if (typeName) {
+            objectTypes.add(typeName);
+          } else {
+            addExtraGrant(req);
+          }
+        } else {
+          addExtraGrant(req);
         }
-      } else if (req.permission === 'execute_function' && req.resource.startsWith(fnPrefix)) {
-        const fnName = req.resource.slice(fnPrefix.length);
-        if (fnName) functionNames.add(fnName);
-      } else if (req.permission === 'view_definition' && req.resource.startsWith(linkPrefix)) {
-        const linkName = req.resource.slice(linkPrefix.length);
-        if (linkName) linkTypes.add(linkName);
+      } else if (req.permission === 'view_property') {
+        if (req.resource.startsWith(propPrefix)) {
+          const rest = req.resource.slice(propPrefix.length);
+          const slash = rest.indexOf('/');
+          if (slash > 0 && slash < rest.length - 1) {
+            addPropertyGrant(rest.slice(0, slash), rest.slice(slash + 1));
+          } else {
+            addExtraGrant(req);
+          }
+        } else {
+          addExtraGrant(req);
+        }
+      } else if (req.permission === 'execute_function') {
+        if (req.resource.startsWith(fnPrefix)) {
+          const fnName = req.resource.slice(fnPrefix.length);
+          if (fnName) {
+            functionNames.add(fnName);
+          } else {
+            addExtraGrant(req);
+          }
+        } else {
+          addExtraGrant(req);
+        }
+      } else if (req.permission === 'read_source') {
+        if (req.resource.startsWith(sourcePrefix)) {
+          const sourceName = req.resource.slice(sourcePrefix.length);
+          if (sourceName) {
+            sourceNames.add(sourceName);
+          } else {
+            addExtraGrant(req);
+          }
+        } else {
+          addExtraGrant(req);
+        }
+      } else if (req.permission === 'view_definition') {
+        if (req.resource.startsWith(linkPrefix)) {
+          const linkName = req.resource.slice(linkPrefix.length);
+          if (linkName) {
+            linkTypes.add(linkName);
+          } else {
+            addExtraGrant(req);
+          }
+        } else if (req.resource.startsWith(ifacePrefix)) {
+          const ifaceName = req.resource.slice(ifacePrefix.length);
+          if (ifaceName) {
+            classifications.push(model.interfaces.get(ifaceName)?.classification);
+          } else {
+            addExtraGrant(req);
+          }
+        } else if (req.resource.startsWith(dsPrefix)) {
+          const dsName = req.resource.slice(dsPrefix.length);
+          if (dsName) {
+            classifications.push(model.sources.get(dsName)?.classification);
+          } else {
+            addExtraGrant(req);
+          }
+        } else if (req.resource !== ont && !req.resource.startsWith(`${ont}/`)) {
+          addExtraGrant(req);
+        }
+      } else if (req.permission === 'edit_definition') {
+        // getReceipt and listReceipts already require edit_definition on `ont`.
+        if (req.resource !== ont) {
+          addExtraGrant(req);
+        }
+      } else if (req.permission === 'apply_action') {
+        // Scenario-staged action execution records apply_action only in Access.required (data=false).
+        // If apply_action appears in Access.dataRequirements() (e.g. execution trace reads), enforce it fail-closed.
+        if (isDataRequirement) {
+          addExtraGrant(req);
+        }
+      } else {
+        // Fail-closed catch-all for dispatch_source, ingest_source, ingest_listener,
+        // migrate_objects, manage_definition, or any future permission emitted by Access.
+        addExtraGrant(req);
       }
       if (req.row) {
         objectTypes.add(req.row.type);
@@ -2289,7 +2391,8 @@ export class WorkflowTrials {
     // 1. Pre-trial evidence live objects, snapshots, requirements, and captured reads.
     for (const lo of observedLiveObjects.values()) addLiveObject(lo);
     for (const snap of observedSnapshots.values()) addSnapshot(snap, snap.properties, snap.fields);
-    for (const req of access.requirements()) consumeRequirement(req, true);
+    for (const req of access.requirements()) consumeRequirement(req, true, false);
+    for (const req of access.dataRequirements()) consumeRequirement(req, true, true);
     for (const read of access.capturedObjectReadsSnapshot()) {
       if (read.ontology !== ont) continue;
       addLiveObject({ type: read.type, id: read.id });
@@ -2369,7 +2472,8 @@ export class WorkflowTrials {
       if (!rec) continue;
       classifications.push(rec.classification);
       for (const m of rec.markings) markings.add(m);
-      for (const req of rec.requirements) consumeRequirement(req, false);
+      for (const req of rec.requirements) consumeRequirement(req, false, false);
+      for (const req of rec.dataRequirements) consumeRequirement(req, false, true);
       for (const read of rec.capturedReads) {
         if (read.ontology !== ont) continue;
         if (read.classification) classifications.push(read.classification);
@@ -2442,7 +2546,7 @@ export class WorkflowTrials {
       classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
       const def = model.objects.get(snap.type);
       if (def) {
-        const fieldsForCls = snap.fields ?? Object.keys(snap.properties);
+        const fieldsForCls = snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties);
         for (const field of fieldsForCls) {
           classifications.push(def.properties[field]?.classification);
         }
@@ -2457,6 +2561,13 @@ export class WorkflowTrials {
       objectTypes: [...objectTypes].sort(),
       linkTypes: [...linkTypes].sort(),
       functionNames: [...functionNames].sort(),
+      sourceNames: [...sourceNames].sort(),
+      extraGrants: [...extraGrantMap.values()].sort(
+        (a, b) =>
+          a.ontology.localeCompare(b.ontology, 'en')
+          || a.permission.localeCompare(b.permission, 'en')
+          || a.resource.localeCompare(b.resource, 'en'),
+      ),
       propertyGrants: [...propertyGrantMap.values()].sort(
         (a, b) => a.type.localeCompare(b.type, 'en') || a.property.localeCompare(b.property, 'en'),
       ),
@@ -2545,7 +2656,11 @@ export class WorkflowTrials {
       if (!props) return;
       objectTypes.add(refObj.type);
       const effectiveFields = fields !== undefined ? [...new Set(fields)].sort() : undefined;
-      addObjectFields(refObj.type, refObj.id, effectiveFields ?? Object.keys(props));
+      if (effectiveFields && effectiveFields.length > 0) {
+        addObjectFields(refObj.type, refObj.id, effectiveFields);
+      } else if (effectiveFields === undefined) {
+        addObjectFields(refObj.type, refObj.id, Object.keys(props));
+      }
       const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
       const existing = snapshots.get(key);
       if (!existing) {
@@ -2661,6 +2776,16 @@ export class WorkflowTrials {
       classifications.push(fnDef.classification);
     }
 
+    // 3b. [P1-3B] Source read grants (read_source for matchesSource and datasource/component reads).
+    for (const sourceName of ctx.sourceNames) {
+      access.source(model, sourceName);
+    }
+
+    // 3c. Fail-closed catch-all for any additional recorded grants (e.g. dispatch_source or cross-ontology).
+    for (const grant of ctx.extraGrants) {
+      access.require(grant.ontology, grant.permission, grant.resource, true);
+    }
+
     // 4. Property-level view_property grants & static property classifications.
     for (const { type: typeName, property: propName } of propertyGrants.values()) {
       const def = model.objects.get(typeName);
@@ -2679,7 +2804,7 @@ export class WorkflowTrials {
       classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
       const def = model.objects.get(snap.type);
       if (def) {
-        const fieldsForCls = snap.fields ?? Object.keys(snap.properties);
+        const fieldsForCls = snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties);
         for (const field of fieldsForCls) {
           classifications.push(def.properties[field]?.classification);
         }
@@ -2698,12 +2823,19 @@ export class WorkflowTrials {
 
     // 7. Row-level object policies and property security on all embedded snapshots
     //    (snapshotCellAllowed avoids registering fictitious live-row deps for scenario-created synthetic fixtures).
+    //    [P1-3A] Always union propertiesByType into fieldsToCheck and never skip when snap.fields is [].
     for (const snap of snapshots.values()) {
       if (!access.rowAllowed(model, snap.type, snap.properties)) {
         throw new PermissionDenied('Object policy denied access to trial receipt');
       }
       const def = model.objects.get(snap.type)!;
-      const fieldsToCheck = snap.fields ?? Object.keys(snap.properties);
+      const typeCheckedFields = propertiesByType.get(snap.type);
+      const fieldsToCheck = new Set<string>(
+        snap.fields && snap.fields.length > 0 ? snap.fields : Object.keys(snap.properties),
+      );
+      if (typeCheckedFields) {
+        for (const field of typeCheckedFields) fieldsToCheck.add(field);
+      }
       for (const field of fieldsToCheck) {
         if (!Object.hasOwn(def.properties, field)) continue;
         if (!access.snapshotCellAllowed(model, snap.type, field, snap.properties)) {
@@ -2747,11 +2879,12 @@ export class WorkflowTrials {
           access.requireDataClassification(dynamicCls);
         }
         const objFields = propertiesByObject.get(`${typeName}\0${liveRow.id}`);
-        const fieldsToCheck = objFields && objFields.size > 0
-          ? [...objFields]
-          : (typeCheckedFields && typeCheckedFields.size > 0
-            ? [...typeCheckedFields]
-            : Object.keys(liveRow.properties));
+        const fieldsToCheck = new Set<string>(
+          objFields && objFields.size > 0 ? objFields : Object.keys(liveRow.properties),
+        );
+        if (typeCheckedFields) {
+          for (const field of typeCheckedFields) fieldsToCheck.add(field);
+        }
         for (const field of fieldsToCheck) {
           if (!Object.hasOwn(def.properties, field)) continue;
           if (!access.cell(model, typeName, field, liveRow.properties)) {
@@ -2868,7 +3001,6 @@ export class WorkflowTrials {
         const probe = await access.fork();
         try {
           await this.authorizeReceiptRead(probe, model, row.receipt, row.classification, row.access_context);
-          if (!(await probe.canReturn(probe.dataRequirements()))) continue;
         } catch (error) {
           if (error instanceof PermissionDenied) continue;
           throw error;
