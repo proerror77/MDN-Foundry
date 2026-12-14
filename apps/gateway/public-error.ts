@@ -158,6 +158,9 @@ export function publicError(error: unknown): PublicErrorResponse {
   if (error instanceof SyntaxError && 'type' in error && error.type === 'entity.parse.failed') {
     return { status: 400, message: 'Invalid JSON', code: 'INVALID_INPUT', retryable: false };
   }
+  if (error instanceof URIError) {
+    return { status: 400, message: 'Invalid request path encoding', code: 'INVALID_INPUT', retryable: false };
+  }
   if (error instanceof Error && 'type' in error && error.type === 'entity.too.large') {
     return { status: 413, message: 'Request body is too large', code: 'LIMIT_EXCEEDED', retryable: false };
   }

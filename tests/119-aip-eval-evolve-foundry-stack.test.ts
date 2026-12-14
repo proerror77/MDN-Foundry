@@ -230,6 +230,14 @@ async function setupEvolveInstallation(t: TestContext) {
   ]);
   // Separate tenant owner for RLS isolation check.
   await setGrants(f.db, 'other-owner', ownerGrants);
+  // Grant compartment marking clearance matching TestRecord.classification to cleared owners (never to plain-viewer).
+  for (const clearedSubject of [principal.owner, 'trial-runner', 'other-owner']) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+       VALUES ($1, 'marking', $2) ON CONFLICT DO NOTHING`,
+      [clearedSubject, ownerClassification.compartments[0]],
+    );
+  }
 
   const grantClearance = (
     m: WorkflowLlm['model'],
@@ -296,9 +304,11 @@ async function startGateway(
   t: TestContext,
   f: Awaited<ReturnType<typeof setupEvolveInstallation>>,
   options?: {
+    db?: Database;
     driver?: WorkflowLlmDriver;
     modelEgress?: ModelEgressGateway;
     aiFde?: import('../apps/gateway/workbench-aifde-proxy.js').WorkbenchAiFdeProxyOptions;
+    extraTokens?: Record<string, { owner: string; scopes: string[] }>;
   },
 ) {
   const config = readConfig({
@@ -308,7 +318,7 @@ async function startGateway(
   });
   const host = createHostApp(
     config,
-    f.db,
+    options?.db ?? f.db,
     f.capabilities,
     f.model.document.id,
     async credential => {
@@ -319,6 +329,9 @@ async function startGateway(
         return { owner: 'trial-runner', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write', 'workflow:trial'] };
       }
       if (credential === 'other-owner-token') return { ...principal, owner: 'other-owner' };
+      if (options?.extraTokens && Object.hasOwn(options.extraTokens, credential)) {
+        return options.extraTokens[credential]!;
+      }
       throw new Error('Unknown token');
     },
     undefined,
@@ -1692,4 +1705,496 @@ test('8. Wave 1 F2 (#117) zero-bypass: multi-case trial_workflow_step enforces f
   assert.equal(blocked.reason, 'kill_switch_active');
   assert.equal(blocked.retryable, false);
   assert.equal(calls.length, callsBeforeKillSwitch, 'Kill-switch must block before invoking WorkflowLlmDriver (0 provider calls)');
+});
+
+async function createForceRlsDb(
+  t: TestContext,
+  f: Awaited<ReturnType<typeof setupEvolveInstallation>>,
+): Promise<Database> {
+  await installOwnerIsolation(f.db);
+  await f.db.query(`
+    ALTER TABLE ${f.db.schema}.objects FORCE ROW LEVEL SECURITY;
+    ALTER TABLE ${f.db.schema}.workflow_trial_receipts FORCE ROW LEVEL SECURITY;
+  `);
+  const roleInfo = (await f.db.query<{ rolsuper: boolean; rolcreaterole: boolean }>(
+    `SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = current_user`,
+  )).rows[0]!;
+  if (roleInfo.rolsuper || roleInfo.rolcreaterole) {
+    const rlsRole = `stage1_r1_rls_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    await f.db.query(`
+      CREATE ROLE "${rlsRole}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${rlsRole}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${rlsRole}";
+    `);
+    const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    rlsUrl.username = rlsRole;
+    rlsUrl.password = 'synthetic-only';
+    const rlsDb = new Database(rlsUrl.href, f.schema, f.db.runtimeId, undefined, true);
+    t.after(async () => {
+      await rlsDb.close();
+      await f.db.query(
+        `REVOKE ALL ON ALL TABLES IN SCHEMA ${f.db.schema} FROM "${rlsRole}";
+         REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${f.db.schema} FROM "${rlsRole}";
+         REVOKE USAGE ON SCHEMA ${f.db.schema} FROM "${rlsRole}";
+         DROP ROLE IF EXISTS "${rlsRole}";`,
+      ).catch(() => {});
+    });
+    await assertOwnerIsolation(rlsDb);
+    return rlsDb;
+  }
+  const rlsDb = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema, f.db.runtimeId, undefined, true);
+  t.after(() => rlsDb.close());
+  return rlsDb;
+}
+
+test('9. [P1-1 & P2-5] FORCE RLS cross-tenant publish_workflow_candidate / publish_workflow / withdraw_workflow isolation and strict evolve_candidate base_revision binding', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  const fullGrants = [...businessGrants(f.model), { resource: f.document.id, permission: 'manage_definition' as const }];
+  for (const tenant of ['tenant-a', 'tenant-b']) {
+    await setGrants(f.db, tenant, fullGrants);
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+       VALUES ($1, 'marking', $2) ON CONFLICT DO NOTHING`,
+      [tenant, ownerClassification.compartments[0]],
+    );
+    await f.grantClearance(baselineModel, true, tenant);
+    await f.grantClearance(candidateModel, true, tenant);
+  }
+
+  const rlsDb = await createForceRlsDb(t, f);
+  const { driver, calls } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, f, {
+    db: rlsDb,
+    driver,
+    extraTokens: {
+      'tenant-a-token': { owner: 'tenant-a', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'tenant-b-token': { owner: 'tenant-b', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+    },
+  });
+
+  // 1. tenant-a saves & publishes workflow W (rev 1), saves manual draft rev 2 (base_revision IS NULL), and stages evolve_candidate rev 3.
+  const wf = await gw.callService<{ id: string; revision: number }>(
+    'save_workflow',
+    workflowBody(baselineLlm, baseGoal),
+    200,
+    'tenant-a-token',
+  );
+  await gw.callService('publish_workflow', { id: wf.id, revision: 1, targetType }, 200, 'tenant-a-token');
+  const manualDraft = await gw.callService<{ id: string; revision: number }>(
+    'save_workflow',
+    { ...workflowBody(candidateLlm, 'Manual draft rev 2 with null base_revision'), id: wf.id, revision: 1 },
+    200,
+    'tenant-a-token',
+  );
+  assert.equal(manualDraft.revision, 2);
+  const cand = await gw.callService<{ candidateRevision: number; configDigest: string }>(
+    'create_workflow_candidate_revision',
+    {
+      workflowId: wf.id,
+      baseRevision: 1,
+      candidateStepConfig: { llm: candidateLlm, goal: 'Legitimate tenant-a candidate.' },
+      sourceRef: 'tenant-a-run',
+    },
+    200,
+    'tenant-a-token',
+  );
+  assert.equal(cand.candidateRevision, 3);
+
+  const injectedPrompt = 'PWNED-SYSTEM-PROMPT-CROSS-TENANT-EXFIL';
+  const injectedGoal = 'PWNED-GOAL-CROSS-TENANT-EXFIL';
+
+  // 2. [P1-1] tenant-b holding manage_definition + ontology:write tries inline publish_workflow_candidate -> 404!
+  await gw.callService(
+    'publish_workflow_candidate',
+    {
+      workflowId: wf.id,
+      baseRevision: 1,
+      candidateStepConfig: {
+        llm: { model: candidateModel, systemPrompt: injectedPrompt },
+        goal: injectedGoal,
+      },
+    },
+    404,
+    'tenant-b-token',
+  );
+
+  // 3. [P1-1] tenant-b tries publish_workflow_candidate with tenant-a's candidateRevision -> 404!
+  await gw.callService(
+    'publish_workflow_candidate',
+    {
+      workflowId: wf.id,
+      baseRevision: 1,
+      candidateRevision: cand.candidateRevision,
+    },
+    404,
+    'tenant-b-token',
+  );
+
+  // 4. [P1-1] tenant-b tries sibling publish_workflow & withdraw_workflow against tenant-a's W -> 404!
+  await gw.callService('publish_workflow', { id: wf.id, revision: 1, targetType }, 404, 'tenant-b-token');
+  await gw.callService('publish_workflow', { id: wf.id, revision: 2, targetType }, 404, 'tenant-b-token');
+  await gw.callService('withdraw_workflow', { id: wf.id, revision: 1 }, 404, 'tenant-b-token');
+
+  // 5. Independently verify tenant-a's published_revision is still 1, body is untouched, and 0 revisions written by tenant-b!
+  const { rows: [wfRow] } = await f.db.query<{
+    owner: string;
+    published_revision: number;
+    published_body: { proposal: { goal: string; llm: { systemPrompt: string } } };
+  }>(
+    `SELECT owner, published_revision, published_body FROM ${f.db.schema}.workflows WHERE id=$1`,
+    [wf.id],
+  );
+  assert.equal(wfRow!.owner, 'tenant-a');
+  assert.equal(wfRow!.published_revision, 1);
+  assert.equal(wfRow!.published_body.proposal.goal, baseGoal);
+  assert.equal(wfRow!.published_body.proposal.llm.systemPrompt, baselineLlm.systemPrompt);
+
+  const { rows: tenantBRevs } = await f.db.query(
+    `SELECT revision, saved_by FROM ${f.db.schema}.workflow_revisions WHERE workflow_id=$1 AND saved_by='tenant-b'`,
+    [wf.id],
+  );
+  assert.equal(tenantBRevs.length, 0, 'tenant-b MUST NOT be able to write any workflow_revisions rows for tenant-a');
+
+  // 6. When tenant-a runs trial_workflow_step, driver receives ONLY tenant-a's original prompt!
+  const trialAfter = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [{ name: 'verify-clean', fixtureEdits: [{ op: 'create', object: ref('clean-1'), properties: { id: 'clean-1', name: 'orig' } }] }],
+    },
+    200,
+    'tenant-a-token',
+  );
+  assert.equal(trialAfter.status, 'completed');
+  const driverSawInjectedPrompt = calls.some(
+    c => c.prompt.includes(injectedPrompt) || c.prompt.includes(injectedGoal) || c.configuration.systemPrompt.includes(injectedPrompt),
+  );
+  assert.equal(driverSawInjectedPrompt, false, 'Driver must NEVER see injected cross-tenant prompt or goal');
+
+  // 7. [P2-5] Manual revision (source='manual', base_revision IS NULL) MUST NOT bypass baseRevision binding in trial or candidate publish!
+  const manualTrialReject = await gw.callService<{ reason: string }>(
+    'trial_workflow_step',
+    {
+      workflowId: wf.id,
+      baseRevision: 1,
+      candidateRevision: manualDraft.revision,
+      cases: [{ name: 'manual-cand', fixtureEdits: [{ op: 'create', object: ref('m-2'), properties: { id: 'm-2', name: 'orig' } }] }],
+    },
+    409,
+    'tenant-a-token',
+  );
+  assert.equal(manualTrialReject.reason, 'candidate_mismatch');
+
+  const manualPublishReject = await gw.callService<{ reason: string }>(
+    'publish_workflow_candidate',
+    {
+      workflowId: wf.id,
+      baseRevision: 1,
+      candidateRevision: manualDraft.revision,
+    },
+    409,
+    'tenant-a-token',
+  );
+  assert.equal(manualPublishReject.reason, 'candidate_mismatch');
+});
+
+test('10. [P1-2] FORCE RLS org trial receipt authorization: blocks view_definition viewers (403) and uncleared/no-view_objects editors (403) while allowing cleared org editors (200)', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  const orgId = 'acme';
+  const orgOwner = `org:${orgId}`;
+
+  // Provision org:acme with alice (admin, cleared), dave (editor, cleared), bob (viewer, view_definition only),
+  // carol (editor, edit_definition + view_objects, NO evolve-suite clearance), eve (editor, edit_definition + clearance, NO view_objects).
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.organizations(id, display_name, status, created_by)
+     VALUES ($1, 'Acme Corp', 'active', 'alice') ON CONFLICT DO NOTHING`,
+    [orgId],
+  );
+  for (const [member, role] of [
+    ['alice', 'admin'],
+    ['dave', 'editor'],
+    ['bob', 'viewer'],
+    ['carol', 'editor'],
+    ['eve', 'editor'],
+  ] as const) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.organization_members(organization_id, member_owner, role, added_by)
+       VALUES ($1, $2, $3, 'alice') ON CONFLICT DO NOTHING`,
+      [orgId, member, role],
+    );
+  }
+  await setGrants(f.db, 'alice', [...businessGrants(f.model), { resource: f.document.id, permission: 'manage_definition' }]);
+  await setGrants(f.db, 'dave', [...businessGrants(f.model), { resource: f.document.id, permission: 'edit_definition' }]);
+  await setGrants(f.db, 'bob', [{ resource: f.document.id, permission: 'view_definition' }]);
+  await setGrants(f.db, 'carol', [...businessGrants(f.model), { resource: f.document.id, permission: 'edit_definition' }]);
+  await setGrants(f.db, 'eve', [{ resource: f.document.id, permission: 'edit_definition' }]);
+
+  // Compartment clearance markings for alice, dave, and eve — intentionally NOT granted to bob or carol!
+  for (const subject of ['alice', 'dave', 'eve']) {
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+       VALUES ($1, 'marking', $2) ON CONFLICT DO NOTHING`,
+      [subject, ownerClassification.compartments[0]],
+    );
+  }
+  await f.grantClearance(baselineModel, true, orgOwner);
+  await f.grantClearance(candidateModel, true, orgOwner);
+
+  const rlsDb = await createForceRlsDb(t, f);
+  const { driver } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, f, {
+    db: rlsDb,
+    driver,
+    extraTokens: {
+      'alice-token': { owner: 'alice', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'dave-token': { owner: 'dave', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'bob-token': { owner: 'bob', scopes: ['ontology:read'] },
+      'carol-token': { owner: 'carol', scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] },
+      'eve-token': { owner: 'eve', scopes: ['ontology:read', 'ontology:write'] },
+    },
+  });
+
+  // 1. Alice creates classified live org:acme object secret-2 containing TOP-SECRET-PAYLOAD-9902.
+  const secretPayload = 'TOP-SECRET-PAYLOAD-9902';
+  const aliceOrgAccess = (await rlsDb.withOwner('alice', () =>
+    Access.load(rlsDb, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] }, undefined, [f.document.id]),
+  )).forOrganization(orgId);
+  await rlsDb.withOwner('alice', () =>
+    new Objects(rlsDb, f.model, aliceOrgAccess).create(ref('secret-2'), { id: 'secret-2', name: secretPayload }),
+  );
+
+  // 2. Alice saves, publishes, and runs trial_workflow_step on org:acme object secret-2!
+  const wf = await gw.callService<{ id: string; revision: number }>(
+    'save_workflow',
+    { _organization: orgId, ...workflowBody(baselineLlm, baseGoal) },
+    200,
+    'alice-token',
+  );
+  await gw.callService(
+    'publish_workflow',
+    { _organization: orgId, id: wf.id, revision: 1, targetType },
+    200,
+    'alice-token',
+  );
+  const receipt = await gw.callService<any>(
+    'trial_workflow_step',
+    {
+      _organization: orgId,
+      workflowId: wf.id,
+      baseRevision: 1,
+      cases: [
+        {
+          name: 'classified-case',
+          object: ref('secret-2'),
+          evidence: [{ object: ref('secret-2'), revision: 1 }],
+          assertions: [{ kind: 'validation_passed', expected: true }],
+        },
+      ],
+    },
+    200,
+    'alice-token',
+  );
+  assert.equal(receipt.status, 'completed');
+  assert.ok(JSON.stringify(receipt).includes(secretPayload), 'Receipt embeds scenarioDiff containing original secret payload');
+
+  // 3. bob (view_definition only) MUST receive 403 on HTTP & MCP get_trial_workflow_receipt and list_trial_workflow_receipts!
+  const bobGetHttp = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    403,
+    'bob-token',
+  );
+  assert.equal(JSON.stringify(bobGetHttp).includes(secretPayload), false);
+
+  const bobGetMcp = await gw.callMcpTool<any>(
+    'ontology_get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    'bob-token',
+  );
+  assert.equal(bobGetMcp.isError, true);
+  assert.equal(JSON.stringify(bobGetMcp.data).includes(secretPayload), false);
+
+  const bobListHttp = await gw.callService<any>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    403,
+    'bob-token',
+  );
+  assert.equal(JSON.stringify(bobListHttp).includes(receipt.receiptId), false);
+
+  const bobListMcp = await gw.callMcpTool<any>(
+    'ontology_list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    'bob-token',
+  );
+  assert.equal(bobListMcp.isError, true);
+  assert.equal(JSON.stringify(bobListMcp.data).includes(receipt.receiptId), false);
+
+  // 4. carol (edit_definition + view_objects, WITHOUT evolve-suite clearance) MUST receive 403 on get and empty list!
+  const carolGetHttp = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    403,
+    'carol-token',
+  );
+  assert.equal(JSON.stringify(carolGetHttp).includes(secretPayload), false);
+
+  const carolGetMcp = await gw.callMcpTool<any>(
+    'ontology_get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    'carol-token',
+  );
+  assert.equal(carolGetMcp.isError, true);
+  assert.equal(JSON.stringify(carolGetMcp.data).includes(secretPayload), false);
+
+  const carolList = await gw.callService<{ items: unknown[] }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    200,
+    'carol-token',
+  );
+  assert.equal(carolList.items.length, 0, 'Unclear org editor MUST NOT see classified receipt metadata in listReceipts');
+
+  // 5. eve (edit_definition + evolve-suite clearance, WITHOUT view_objects) MUST receive 403 on get and empty list!
+  const eveGet = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    403,
+    'eve-token',
+  );
+  assert.equal(JSON.stringify(eveGet).includes(secretPayload), false);
+  const eveList = await gw.callService<{ items: unknown[] }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    200,
+    'eve-token',
+  );
+  assert.equal(eveList.items.length, 0);
+
+  // 6. alice AND dave (cleared org members with edit_definition + view_objects + evolve-suite) read the full receipt cleanly (200)!
+  const aliceGet = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    200,
+    'alice-token',
+  );
+  assert.deepEqual(aliceGet, receipt);
+  const daveGetMcp = await gw.callMcpTool<any>(
+    'ontology_get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    'dave-token',
+  );
+  assert.equal(daveGetMcp.isError, undefined, JSON.stringify(daveGetMcp.data));
+  assert.deepEqual(daveGetMcp.data, receipt);
+  const daveList = await gw.callService<{ items: Array<{ receiptId: string }> }>(
+    'list_trial_workflow_receipts',
+    { _organization: orgId, workflowId: wf.id },
+    200,
+    'dave-token',
+  );
+  assert.equal(daveList.items.length, 1);
+  assert.equal(daveList.items[0]!.receiptId, receipt.receiptId);
+
+  // 7. Legacy row fallback (classification=NULL, access_context=NULL): carol STILL gets 403 and alice STILL gets 200!
+  await f.db.query(
+    `UPDATE ${f.db.schema}.workflow_trial_receipts SET classification=NULL, access_context=NULL WHERE id=$1`,
+    [receipt.receiptId],
+  );
+  await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receipt.receiptId }, 403, 'carol-token');
+  await gw.callService('get_trial_workflow_receipt', { _organization: orgId, receiptId: receipt.receiptId }, 403, 'eve-token');
+  const legacyAliceGet = await gw.callService<any>(
+    'get_trial_workflow_receipt',
+    { _organization: orgId, receiptId: receipt.receiptId },
+    200,
+    'alice-token',
+  );
+  assert.deepEqual(legacyAliceGet, receipt);
+});
+
+test('11. [P2-1 & P2-2] AI FDE Evolve proxy strict payload validation, scoped /evolve/runs list filtering, and malformed percent-encoding 400 (0 upstream requests)', async t => {
+  const f = await setupEvolveInstallation(t);
+  const upstreamCalls: Array<{ method: string; url: string; body: unknown }> = [];
+  const upstreamServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const jsonBody = rawBody ? JSON.parse(rawBody) : undefined;
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    upstreamCalls.push({ method: req.method ?? 'GET', url: url.pathname + url.search, body: jsonBody });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.method === 'GET' && url.pathname === '/api/evolve/runs') {
+      res.end(JSON.stringify({
+        items: [
+          { id: 'run-in-scope', target: { mcp_server_id: 'mcp-foundry-1', target_ontology: f.model.document.id }, status: 'running' },
+          { id: 'run-foreign-mcp', target: { mcp_server_id: 'mcp-other-tenant', target_ontology: f.model.document.id }, status: 'running' },
+          { id: 'run-foreign-onto', target: { mcp_server_id: 'mcp-foundry-1', target_ontology: 'OtherOntology' }, status: 'running' },
+        ],
+      }));
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  upstreamServer.listen(0, '127.0.0.1');
+  await once(upstreamServer, 'listening');
+  t.after(() => new Promise<void>(resolve => upstreamServer.close(() => resolve())));
+  const upstreamUrl = `http://127.0.0.1:${(upstreamServer.address() as AddressInfo).port}`;
+
+  const gw = await startGateway(t, f, {
+    aiFde: {
+      baseUrl: upstreamUrl,
+      token: 'upstream-op-token',
+      defaultMcpServerId: 'mcp-foundry-1',
+      defaultOntology: f.model.document.id,
+      outboxReconcileIntervalMs: 0,
+    },
+  });
+
+  // P2-1: Reject forged nested target.base_url & cross-server target.mcp_server_id with 400 and 0 upstream requests!
+  for (const [path, body] of [
+    ['/workbench/aifde/evolve/runs', { target: { workflow_id: randomUUID(), base_revision: '1', base_url: 'http://169.254.169.254/latest/meta-data/' } }],
+    ['/workbench/aifde/evolve/runs/preview-brief', { target: { workflow_id: randomUUID(), base_revision: '1', base_url: 'http://127.0.0.1:9999' } }],
+    ['/workbench/aifde/evolve/runs', { target: { workflow_id: randomUUID(), base_revision: '1', mcp_server_id: 'evil-other-server' } }],
+    ['/workbench/aifde/evolve/runs/preview-brief', { target: { workflow_id: randomUUID(), base_revision: '1', mcp_server_id: 'evil-other-server' } }],
+    ['/workbench/aifde/evolve/runs/run-1/execute', { base_url: 'http://169.254.169.254/' }],
+    ['/workbench/aifde/proposals/prop-1/verify-apply', { base_url: 'http://169.254.169.254/' }],
+    ['/workbench/aifde/proposals/prop-1/verify-apply', { unexpected_field: 'forged' }],
+  ] as const) {
+    const res = await fetch(`${gw.origin}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 400, `Expected 400 for forged payload on ${path}`);
+  }
+
+  // P2-2: Malformed percent-encoding (%C0%AE, %ZZ) MUST return structured 400 (NEVER 500) with 0 upstream requests!
+  for (const [method, path] of [
+    ['GET', '/workbench/aifde/evolve/runs/%C0%AE'],
+    ['GET', '/workbench/aifde/evolve/runs/%C0%AE/graph'],
+    ['POST', '/workbench/aifde/evolve/runs/%C0%AE/execute'],
+    ['POST', '/workbench/aifde/proposals/%C0%AE/verify-apply'],
+    ['GET', '/workbench/aifde/proposals/%ZZ'],
+  ] as const) {
+    const res = await fetch(`${gw.origin}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(method === 'POST' ? { 'content-type': 'application/json' } : {}) },
+      ...(method === 'POST' ? { body: JSON.stringify({}) } : {}),
+    });
+    assert.equal(res.status, 400, `Expected 400 (not 500) for malformed percent-encoding on ${method} ${path}`);
+    const body = (await res.json()) as { error?: string };
+    assert.ok(typeof body.error === 'string' && body.error.length > 0);
+  }
+  assert.equal(upstreamCalls.length, 0, 'All rejected P2-1 and P2-2 probes MUST trigger 0 upstream requests');
+
+  // P2-1: GET /evolve/runs applies filterScopedAiFdeResponse to strip cross-server & cross-ontology runs!
+  const listRes = await fetch(`${gw.origin}/workbench/aifde/evolve/runs`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(listRes.status, 200);
+  const listBody = (await listRes.json()) as { items: Array<{ id: string }> };
+  assert.deepEqual(listBody.items.map(item => item.id), ['run-in-scope']);
 });

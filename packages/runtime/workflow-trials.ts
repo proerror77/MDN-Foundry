@@ -15,6 +15,13 @@ import {
   requireScope,
 } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
+import {
+  classificationSchema,
+  combineClassification,
+  internalClassification,
+  marksClassification,
+  type Classification,
+} from '../ontology/classification.js';
 import { objectRefSchema, ontologyName, type LinkData, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Actions } from './actions.js';
@@ -364,6 +371,28 @@ export interface WorkflowTrialReceipt {
   results: TrialCellResult[];
 }
 
+interface WorkflowTrialAccessContext {
+  objectTypes: string[];
+  linkTypes: string[];
+  markings: string[];
+  classification: Classification;
+  liveObjects: Array<{ type: string; id: string }>;
+  objectSnapshots: Array<{ type: string; id: string; properties: Record<string, unknown> }>;
+}
+
+const workflowTrialAccessContextSchema = z.object({
+  objectTypes: z.array(z.string()).default([]),
+  linkTypes: z.array(z.string()).default([]),
+  markings: z.array(z.string()).default([]),
+  classification: classificationSchema.optional(),
+  liveObjects: z.array(z.object({ type: z.string(), id: z.string() })).default([]),
+  objectSnapshots: z.array(z.object({
+    type: z.string(),
+    id: z.string(),
+    properties: z.record(z.string(), z.unknown()),
+  })).default([]),
+});
+
 export async function initializeWorkflowTrials(db: Database, client?: Sql): Promise<void> {
   const s = db.schema;
   const schemaName = s.replace(/^"|"$/g, '').replaceAll('""', '"');
@@ -373,18 +402,34 @@ export async function initializeWorkflowTrials(db: Database, client?: Sql): Prom
     client,
   )).rows[0]?.reg;
   if (exists) {
-    const hasCandidateCol = (await db.query<{ ok: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM information_schema.columns
-          WHERE table_schema=$1 AND table_name='workflow_trial_receipts' AND column_name='candidate_revision'
-       ) AS ok`,
+    const { rows: cols } = await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema=$1 AND table_name='workflow_trial_receipts'
+          AND column_name IN ('candidate_revision', 'classification', 'access_context')`,
       [schemaName],
       client,
-    )).rows[0]?.ok;
-    if (!hasCandidateCol) {
+    );
+    const existing = new Set(cols.map(c => c.column_name));
+    if (!existing.has('candidate_revision')) {
       await db.query(
         `ALTER TABLE ${s}.workflow_trial_receipts
            ADD COLUMN IF NOT EXISTS candidate_revision integer CHECK (candidate_revision IS NULL OR candidate_revision > 0)`,
+        [],
+        client,
+      );
+    }
+    if (!existing.has('classification')) {
+      await db.query(
+        `ALTER TABLE ${s}.workflow_trial_receipts
+           ADD COLUMN IF NOT EXISTS classification jsonb`,
+        [],
+        client,
+      );
+    }
+    if (!existing.has('access_context')) {
+      await db.query(
+        `ALTER TABLE ${s}.workflow_trial_receipts
+           ADD COLUMN IF NOT EXISTS access_context jsonb`,
         [],
         client,
       );
@@ -406,6 +451,8 @@ export async function initializeWorkflowTrials(db: Database, client?: Sql): Prom
        receipt_digest text NOT NULL,
        digest_algorithm text NOT NULL DEFAULT 'mdn-jcs-v1',
        status text NOT NULL CHECK (status IN ('completed', 'partial_blocked', 'blocked', 'failed')),
+       classification jsonb,
+       access_context jsonb,
        receipt jsonb NOT NULL,
        created_at timestamptz NOT NULL DEFAULT now()
      );
@@ -669,7 +716,13 @@ export class WorkflowTrials {
       if (stored.body_digest !== digest(stored.body)) {
         throw new Conflict('Candidate workflow revision does not match immutable history');
       }
-      if (stored.base_revision !== null && stored.base_revision !== baseRevision) {
+      if (stored.source !== 'evolve_candidate' || stored.base_revision === null) {
+        throw new WorkflowCandidateConflict(
+          'candidate_mismatch',
+          `Revision ${stored.revision} is not an evolve_candidate revision bound to a base revision`,
+        );
+      }
+      if (stored.base_revision !== baseRevision) {
         throw new WorkflowCandidateConflict(
           'stale_base',
           `Candidate revision ${stored.revision} targets base revision ${stored.base_revision}, not ${baseRevision}`,
@@ -1191,8 +1244,53 @@ export class WorkflowTrials {
     }
     this.validateCases(access, model, input.cases);
 
+    // Pre-verify object read permissions and classification clearance on all declared trial object types.
+    const preTrialTypes = new Set<string>();
+    if (base.targetType) preTrialTypes.add(base.targetType);
+    for (const caseItem of input.cases) {
+      if (caseItem.object?.type) preTrialTypes.add(caseItem.object.type);
+      if (caseItem.inputs.object && typeof caseItem.inputs.object === 'object' && 'type' in caseItem.inputs.object) {
+        const t = (caseItem.inputs.object as { type?: unknown }).type;
+        if (typeof t === 'string' && t) preTrialTypes.add(t);
+      }
+      for (const ev of caseItem.evidence ?? []) preTrialTypes.add(ev.object.type);
+      for (const fe of caseItem.fixtureEdits) {
+        if (fe.op === 'link' || fe.op === 'unlink') {
+          preTrialTypes.add(fe.link.from.type);
+          preTrialTypes.add(fe.link.to.type);
+        } else {
+          preTrialTypes.add(fe.object.type);
+        }
+      }
+    }
+    const preTrialClassifications: Array<Classification | undefined> = [
+      internalClassification,
+      model.document.classification,
+    ];
+    for (const typeName of preTrialTypes) {
+      if (model.objects.has(typeName)) {
+        access.read(model, typeName);
+        access.readMetadata(model, typeName);
+        preTrialClassifications.push(model.objects.get(typeName)?.classification);
+      }
+    }
+    access.requireDataClassification(combineClassification(...preTrialClassifications));
+
     // Pre-verify declared case evidence objects under caller access + FORCE RLS before launching cells.
     const declaredEvidenceVersions = new Map<string, TrialCaseObjectVersion>();
+    const observedLiveObjects = new Map<string, { type: string; id: string }>();
+    const observedSnapshots = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>();
+    const recordSnapshot = (
+      target: Map<string, { type: string; id: string; properties: Record<string, unknown> }>,
+      refObj: { type: string; id: string },
+      properties: Record<string, unknown> | null | undefined,
+    ) => {
+      if (!properties) return;
+      const key = `${refObj.type}\0${refObj.id}\0${digest(properties)}`;
+      if (!target.has(key)) {
+        target.set(key, { type: refObj.type, id: refObj.id, properties: structuredClone(properties) });
+      }
+    };
     const liveEvidenceGraph = new Objects(this.db, model, access);
     for (const caseItem of input.cases) {
       if (!caseItem.evidence?.length) continue;
@@ -1204,6 +1302,8 @@ export class WorkflowTrials {
           object: readObj.ref,
           revision: readObj.revision,
         });
+        observedLiveObjects.set(`${readObj.ref.type}\0${readObj.ref.id}`, { type: readObj.ref.type, id: readObj.ref.id });
+        recordSnapshot(observedSnapshots, readObj.ref, readObj.properties);
       }
     }
 
@@ -1227,6 +1327,12 @@ export class WorkflowTrials {
     }
 
     const results: TrialCellResult[] = new Array(workItems.length);
+    const cellAccessRecords: Array<{
+      classification: Classification;
+      markings: string[];
+      liveObjects: Array<{ type: string; id: string }>;
+      snapshots: Array<{ type: string; id: string; properties: Record<string, unknown> }>;
+    } | undefined> = new Array(workItems.length);
     const batchAbort = new AbortController();
     let fatalError: unknown = undefined;
     let nextIndex = 0;
@@ -1349,6 +1455,8 @@ export class WorkflowTrials {
       const session = await this.scenarios.openSession(branchAccess, TRIAL_SCENARIO_TTL_SECONDS);
       let trialScenarioId: string | null = null;
       const contextRevisions = new Map<string, { object: ObjectRef; revision: number }>();
+      const cellLiveObjects = new Map<string, { type: string; id: string }>();
+      const cellSnapshots = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>();
 
       try {
         const created = await this.scenarios.create(branchAccess, model, {
@@ -1404,6 +1512,8 @@ export class WorkflowTrials {
         const preStepGraph = new Objects(this.db, preStepView, branchAccess);
         const targetData = await preStepGraph.read(inputObjectCandidate);
         contextRevisions.set(digest(targetData.ref), { object: targetData.ref, revision: targetData.revision });
+        cellLiveObjects.set(`${targetData.ref.type}\0${targetData.ref.id}`, { type: targetData.ref.type, id: targetData.ref.id });
+        recordSnapshot(cellSnapshots, targetData.ref, targetData.properties);
         const preStepDiff = toScenarioDiffSnapshot(await this.scenarios.inspect(branchAccess, model, trialScenarioId));
 
         // Execute the real cognitive step through AgentRuntime (prompt assembly, tools, driver, fail-closed ModelEgress).
@@ -1619,6 +1729,12 @@ export class WorkflowTrials {
           costUsd: 0,
         };
       } finally {
+        cellAccessRecords[item.index] = {
+          classification: branchAccess.exportedClassification(),
+          markings: branchAccess.readMarkingsSnapshot(),
+          liveObjects: [...cellLiveObjects.values()],
+          snapshots: [...cellSnapshots.values()],
+        };
         // Always close & clean up the temporary trial Scenario session; never route to reviewers or merge!
         await this.scenarios.closeSession(branchAccess, session.id).catch(() => {});
       }
@@ -1854,13 +1970,24 @@ export class WorkflowTrials {
       results,
     };
 
+    const accessContext = this.buildReceiptAccessContext(
+      model,
+      access,
+      receipt,
+      preTrialTypes,
+      observedLiveObjects,
+      observedSnapshots,
+      cellAccessRecords,
+    );
+    access.requireDataClassification(accessContext.classification);
+
     await this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);
       await this.db.query(
         `INSERT INTO ${this.db.schema}.workflow_trial_receipts
            (id, owner, actor_owner, ontology, release, workflow_id, base_revision, candidate_revision,
-            input_digest, result_digest, receipt_digest, digest_algorithm, status, receipt, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'mdn-jcs-v1',$12,$13::jsonb,$14::timestamptz)`,
+            input_digest, result_digest, receipt_digest, digest_algorithm, status, classification, access_context, receipt, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'mdn-jcs-v1',$12,$13::jsonb,$14::jsonb,$15::jsonb,$16::timestamptz)`,
         [
           receiptId,
           access.principal.owner,
@@ -1874,6 +2001,8 @@ export class WorkflowTrials {
           resultDigest,
           receiptDigest,
           overallStatus,
+          JSON.stringify(accessContext.classification),
+          JSON.stringify(accessContext),
           JSON.stringify(receipt),
           createdAt,
         ],
@@ -1883,15 +2012,333 @@ export class WorkflowTrials {
     return receipt;
   }
 
+  private extractDynamicClassification(
+    model: PublishedOntology,
+    type: string,
+    properties: Record<string, unknown>,
+  ): Classification | undefined {
+    const def = model.objects.get(type);
+    const key = def?.classificationProperty;
+    if (!key || properties[key] === undefined) return undefined;
+    const parsed = classificationSchema.safeParse(properties[key]);
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  private buildReceiptAccessContext(
+    model: PublishedOntology,
+    access: Access,
+    receipt: WorkflowTrialReceipt,
+    preTrialTypes: ReadonlySet<string>,
+    observedLiveObjects: ReadonlyMap<string, { type: string; id: string }>,
+    observedSnapshots: ReadonlyMap<string, { type: string; id: string; properties: Record<string, unknown> }>,
+    cellAccessRecords: ReadonlyArray<{
+      classification: Classification;
+      markings: string[];
+      liveObjects: Array<{ type: string; id: string }>;
+      snapshots: Array<{ type: string; id: string; properties: Record<string, unknown> }>;
+    } | undefined>,
+  ): WorkflowTrialAccessContext {
+    const objectTypes = new Set<string>(preTrialTypes);
+    const linkTypes = new Set<string>();
+    const markings = new Set<string>(access.readMarkingsSnapshot());
+    const liveObjectMap = new Map<string, { type: string; id: string }>(observedLiveObjects);
+    const snapshotMap = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>(observedSnapshots);
+    const classifications: Array<Classification | undefined> = [
+      internalClassification,
+      model.document.classification,
+      access.exportedClassification(),
+    ];
+
+    const addSnapshot = (refObj: { type: string; id: string }, props: Record<string, unknown> | null | undefined) => {
+      if (!props) return;
+      objectTypes.add(refObj.type);
+      const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
+      if (!snapshotMap.has(key)) {
+        snapshotMap.set(key, { type: refObj.type, id: refObj.id, properties: structuredClone(props) });
+      }
+    };
+
+    if (receipt.targetType) objectTypes.add(receipt.targetType);
+    for (const cov of receipt.caseObjectVersions) {
+      objectTypes.add(cov.object.type);
+      liveObjectMap.set(`${cov.object.type}\0${cov.object.id}`, { type: cov.object.type, id: cov.object.id });
+    }
+    for (const cell of receipt.results) {
+      if (cell.targetObject) {
+        objectTypes.add(cell.targetObject.type);
+        liveObjectMap.set(`${cell.targetObject.type}\0${cell.targetObject.id}`, {
+          type: cell.targetObject.type,
+          id: cell.targetObject.id,
+        });
+      }
+      for (const rev of cell.contextRevisionsRead) {
+        objectTypes.add(rev.object.type);
+        liveObjectMap.set(`${rev.object.type}\0${rev.object.id}`, { type: rev.object.type, id: rev.object.id });
+      }
+      for (const diff of [cell.scenarioDiff, cell.stepDiff]) {
+        if (!diff) continue;
+        for (const obj of diff.objects) {
+          objectTypes.add(obj.ref.type);
+          liveObjectMap.set(`${obj.ref.type}\0${obj.ref.id}`, { type: obj.ref.type, id: obj.ref.id });
+          addSnapshot(obj.ref, obj.before);
+          addSnapshot(obj.ref, obj.after);
+        }
+        for (const lnk of diff.links) {
+          linkTypes.add(lnk.type);
+          objectTypes.add(lnk.from.type);
+          objectTypes.add(lnk.to.type);
+        }
+      }
+    }
+    for (const rec of cellAccessRecords) {
+      if (!rec) continue;
+      classifications.push(rec.classification);
+      for (const m of rec.markings) markings.add(m);
+      for (const lo of rec.liveObjects) {
+        objectTypes.add(lo.type);
+        liveObjectMap.set(`${lo.type}\0${lo.id}`, lo);
+      }
+      for (const snap of rec.snapshots) {
+        addSnapshot(snap, snap.properties);
+      }
+    }
+
+    for (const typeName of objectTypes) {
+      classifications.push(model.objects.get(typeName)?.classification);
+    }
+    for (const linkName of linkTypes) {
+      classifications.push(model.links.get(linkName)?.classification);
+    }
+    for (const snap of snapshotMap.values()) {
+      classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
+      const def = model.objects.get(snap.type);
+      if (def) {
+        for (const field of Object.keys(snap.properties)) {
+          classifications.push(def.properties[field]?.classification);
+        }
+      }
+    }
+    const sortedMarkings = [...markings].sort();
+    if (sortedMarkings.length > 0) {
+      classifications.push(marksClassification(sortedMarkings));
+    }
+
+    return {
+      objectTypes: [...objectTypes].sort(),
+      linkTypes: [...linkTypes].sort(),
+      markings: sortedMarkings,
+      classification: combineClassification(...classifications),
+      liveObjects: [...liveObjectMap.values()].sort(
+        (a, b) => a.type.localeCompare(b.type, 'en') || a.id.localeCompare(b.id, 'en'),
+      ),
+      objectSnapshots: [...snapshotMap.values()],
+    };
+  }
+
+  private async authorizeReceiptRead(
+    access: Access,
+    model: PublishedOntology,
+    receipt: WorkflowTrialReceipt,
+    storedClassification: unknown,
+    storedAccessContext: unknown,
+  ): Promise<void> {
+    const parsedCtx = storedAccessContext != null ? workflowTrialAccessContextSchema.safeParse(storedAccessContext) : undefined;
+    if (storedAccessContext != null && !parsedCtx?.success) {
+      throw new PermissionDenied('Trial receipt access metadata is unreadable');
+    }
+    const ctx = parsedCtx?.success ? parsedCtx.data : undefined;
+
+    const parsedStoredCls = storedClassification != null ? classificationSchema.safeParse(storedClassification) : undefined;
+    if (storedClassification != null && !parsedStoredCls?.success) {
+      throw new PermissionDenied('Trial receipt classification metadata is unreadable');
+    }
+
+    const objectTypes = new Set<string>(ctx?.objectTypes ?? []);
+    const linkTypes = new Set<string>(ctx?.linkTypes ?? []);
+    const markings = new Set<string>(ctx?.markings ?? []);
+    const liveObjects = new Map<string, { type: string; id: string }>();
+    const snapshots = new Map<string, { type: string; id: string; properties: Record<string, unknown> }>();
+    const propertiesByType = new Map<string, Set<string>>();
+
+    const addProps = (type: string, props: Record<string, unknown>) => {
+      let fields = propertiesByType.get(type);
+      if (!fields) {
+        fields = new Set<string>();
+        propertiesByType.set(type, fields);
+      }
+      for (const field of Object.keys(props)) fields.add(field);
+    };
+    const addSnap = (refObj: { type: string; id: string }, props: Record<string, unknown> | null | undefined) => {
+      if (!props) return;
+      objectTypes.add(refObj.type);
+      addProps(refObj.type, props);
+      const key = `${refObj.type}\0${refObj.id}\0${digest(props)}`;
+      if (!snapshots.has(key)) {
+        snapshots.set(key, { type: refObj.type, id: refObj.id, properties: props });
+      }
+    };
+
+    for (const lo of ctx?.liveObjects ?? []) {
+      objectTypes.add(lo.type);
+      liveObjects.set(`${lo.type}\0${lo.id}`, lo);
+    }
+    for (const snap of ctx?.objectSnapshots ?? []) {
+      addSnap(snap, snap.properties);
+    }
+    if (receipt.targetType) objectTypes.add(receipt.targetType);
+    for (const cov of receipt.caseObjectVersions ?? []) {
+      objectTypes.add(cov.object.type);
+      liveObjects.set(`${cov.object.type}\0${cov.object.id}`, { type: cov.object.type, id: cov.object.id });
+    }
+    for (const cell of receipt.results ?? []) {
+      if (cell.targetObject) {
+        objectTypes.add(cell.targetObject.type);
+        liveObjects.set(`${cell.targetObject.type}\0${cell.targetObject.id}`, {
+          type: cell.targetObject.type,
+          id: cell.targetObject.id,
+        });
+      }
+      for (const rev of cell.contextRevisionsRead ?? []) {
+        objectTypes.add(rev.object.type);
+        liveObjects.set(`${rev.object.type}\0${rev.object.id}`, { type: rev.object.type, id: rev.object.id });
+      }
+      for (const diff of [cell.scenarioDiff, cell.stepDiff]) {
+        if (!diff) continue;
+        for (const obj of diff.objects) {
+          objectTypes.add(obj.ref.type);
+          liveObjects.set(`${obj.ref.type}\0${obj.ref.id}`, { type: obj.ref.type, id: obj.ref.id });
+          addSnap(obj.ref, obj.before);
+          addSnap(obj.ref, obj.after);
+        }
+        for (const lnk of diff.links) {
+          linkTypes.add(lnk.type);
+          objectTypes.add(lnk.from.type);
+          objectTypes.add(lnk.to.type);
+        }
+      }
+    }
+
+    const classifications: Array<Classification | undefined> = [
+      internalClassification,
+      model.document.classification,
+      parsedStoredCls?.success ? parsedStoredCls.data : undefined,
+      ctx?.classification,
+    ];
+
+    // 1. Object-type read grants (view_definition + view_objects + sandbox availability).
+    for (const typeName of objectTypes) {
+      if (!model.objects.has(typeName)) {
+        throw new PermissionDenied(`Trial receipt references object type "${typeName}" unavailable in this release`);
+      }
+      access.read(model, typeName);
+      access.readMetadata(model, typeName);
+      classifications.push(model.objects.get(typeName)?.classification);
+    }
+
+    // 2. Link-type definition grants.
+    for (const linkName of linkTypes) {
+      if (!model.links.has(linkName) || !access.canDefine(model, 'link', linkName)) {
+        throw new PermissionDenied(`Trial receipt references unauthorized link type "${linkName}"`);
+      }
+      classifications.push(model.links.get(linkName)?.classification);
+    }
+
+    // 3. Property & dynamic row classifications on all embedded snapshots.
+    for (const snap of snapshots.values()) {
+      classifications.push(this.extractDynamicClassification(model, snap.type, snap.properties));
+      const def = model.objects.get(snap.type);
+      if (def) {
+        for (const field of Object.keys(snap.properties)) {
+          classifications.push(def.properties[field]?.classification);
+        }
+      }
+    }
+    const requiredMarkings = [...markings].sort();
+    if (requiredMarkings.length > 0) {
+      classifications.push(marksClassification(requiredMarkings));
+    }
+
+    // 4. Data classification compartment clearance & exact raw security markings.
+    access.requireDataClassification(combineClassification(...classifications));
+    if (requiredMarkings.length > 0) {
+      await access.restoreReads([], requiredMarkings);
+    }
+
+    // 5. Row-level object policies and property security on all embedded snapshots.
+    for (const snap of snapshots.values()) {
+      if (!access.rowAllowed(model, snap.type, snap.properties)) {
+        throw new PermissionDenied('Object policy denied access to trial receipt');
+      }
+      const def = model.objects.get(snap.type)!;
+      for (const field of Object.keys(snap.properties)) {
+        if (!Object.hasOwn(def.properties, field)) continue;
+        if (!access.cell(model, snap.type, field, snap.properties)) {
+          throw new PermissionDenied('Property security denied access to trial receipt');
+        }
+      }
+    }
+
+    // 6. Live object policy & classification re-verification for any referenced objects present in live storage.
+    const idsByType = new Map<string, string[]>();
+    for (const lo of liveObjects.values()) {
+      let ids = idsByType.get(lo.type);
+      if (!ids) {
+        ids = [];
+        idsByType.set(lo.type, ids);
+      }
+      ids.push(lo.id);
+    }
+    for (const [typeName, ids] of idsByType) {
+      const scopes = access.readScopesForType(model, typeName);
+      if (!scopes.length) {
+        throw new PermissionDenied(`Read scope denied for object type "${typeName}"`);
+      }
+      const { rows: liveRows } = await this.db.query<{ id: string; properties: Record<string, unknown> }>(
+        `SELECT id, properties
+           FROM ${this.db.schema}.objects
+          WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3 AND id=ANY($4::text[])`,
+        [model.projection, [...scopes], typeName, ids],
+      );
+      const def = model.objects.get(typeName)!;
+      const checkedFields = propertiesByType.get(typeName);
+      for (const liveRow of liveRows) {
+        if (!access.rowAllowed(model, typeName, liveRow.properties)) {
+          throw new PermissionDenied('Object policy denied access to trial receipt');
+        }
+        const dynamicCls = this.extractDynamicClassification(model, typeName, liveRow.properties);
+        if (dynamicCls) {
+          access.requireDataClassification(dynamicCls);
+        }
+        const fieldsToCheck = checkedFields && checkedFields.size > 0
+          ? [...checkedFields]
+          : Object.keys(liveRow.properties);
+        for (const field of fieldsToCheck) {
+          if (!Object.hasOwn(def.properties, field)) continue;
+          if (!access.cell(model, typeName, field, liveRow.properties)) {
+            throw new PermissionDenied('Property security denied access to trial receipt');
+          }
+        }
+      }
+    }
+
+    await access.refresh();
+  }
+
   async getReceipt(access: Access, model: PublishedOntology, raw: unknown): Promise<WorkflowTrialReceipt> {
     requireScope(access.principal, 'ontology:read');
-    access.require(model.document.id, 'view_definition', model.document.id);
+    access.require(model.document.id, 'edit_definition', model.document.id);
     access.requireReadScope(access.principal.owner);
     const input = getTrialWorkflowReceiptSchema.parse(raw);
     return this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);
-      const { rows: [row] } = await this.db.query<{ receipt: WorkflowTrialReceipt; receipt_digest: string }>(
-        `SELECT receipt, receipt_digest FROM ${this.db.schema}.workflow_trial_receipts
+      const { rows: [row] } = await this.db.query<{
+        receipt: WorkflowTrialReceipt;
+        receipt_digest: string;
+        classification: unknown;
+        access_context: unknown;
+      }>(
+        `SELECT receipt, receipt_digest, classification, access_context
+           FROM ${this.db.schema}.workflow_trial_receipts
           WHERE id=$1 AND owner=$2 AND ontology=$3`,
         [input.receiptId, access.principal.owner, model.document.id],
       );
@@ -1899,19 +2346,24 @@ export class WorkflowTrials {
       if (row.receipt.receiptDigest !== row.receipt_digest) {
         throw new Conflict('Persisted workflow trial receipt failed digest integrity verification');
       }
+      await this.authorizeReceiptRead(access, model, row.receipt, row.classification, row.access_context);
       return row.receipt;
     });
   }
 
   async listReceipts(access: Access, model: PublishedOntology, raw: unknown) {
     requireScope(access.principal, 'ontology:read');
-    access.require(model.document.id, 'view_definition', model.document.id);
+    access.require(model.document.id, 'edit_definition', model.document.id);
     access.requireReadScope(access.principal.owner);
     const input = listTrialWorkflowReceiptsSchema.parse(raw);
     return this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);
       const params: unknown[] = [access.principal.owner, model.document.id];
-      const clauses = ['owner=$1', 'ontology=$2'];
+      const clauses = [
+        'owner=$1',
+        'ontology=$2',
+        `(classification IS NULL OR ${access.dataClassificationSql(params, 'classification')})`,
+      ];
       if (input.workflowId) {
         params.push(input.workflowId);
         clauses.push(`workflow_id=$${params.length}`);
@@ -1924,7 +2376,8 @@ export class WorkflowTrials {
         params.push(input.candidateRevision);
         clauses.push(`candidate_revision=$${params.length}`);
       }
-      params.push(input.limit);
+      const fetchLimit = Math.min(Math.max(input.limit * 4, input.limit), 200);
+      params.push(fetchLimit);
       const { rows } = await this.db.query<{
         id: string;
         workflow_id: string;
@@ -1935,18 +2388,48 @@ export class WorkflowTrials {
         input_digest: string;
         result_digest: string;
         receipt_digest: string;
+        classification: unknown;
+        access_context: unknown;
         receipt: WorkflowTrialReceipt;
         created_at: Date;
       }>(
-        `SELECT id, workflow_id, base_revision, candidate_revision, release, status, input_digest, result_digest, receipt_digest, receipt, created_at
+        `SELECT id, workflow_id, base_revision, candidate_revision, release, status, input_digest, result_digest, receipt_digest, classification, access_context, receipt, created_at
            FROM ${this.db.schema}.workflow_trial_receipts
           WHERE ${clauses.join(' AND ')}
           ORDER BY created_at DESC
           LIMIT $${params.length}`,
         params,
       );
-      return {
-        items: rows.map(row => ({
+      const items: Array<{
+        receiptId: string;
+        workflowId: string;
+        workflowName: string;
+        baseRevision: number;
+        candidateRevision: number | null;
+        baseConfigDigest: string | null;
+        candidateConfigDigest: string | null;
+        configDigest: string | null;
+        release: string;
+        status: string;
+        digestAlgorithm: string;
+        inputDigest: string;
+        resultDigest: string;
+        receiptDigest: string;
+        blockedCounts: WorkflowTrialReceipt['blockedCounts'];
+        variants: WorkflowTrialReceipt['variants'];
+        createdAt: string;
+      }> = [];
+      for (const row of rows) {
+        if (items.length >= input.limit) break;
+        if (row.receipt.receiptDigest !== row.receipt_digest) continue;
+        const probe = await access.fork();
+        try {
+          await this.authorizeReceiptRead(probe, model, row.receipt, row.classification, row.access_context);
+        } catch (error) {
+          if (error instanceof PermissionDenied) continue;
+          throw error;
+        }
+        items.push({
           receiptId: row.id,
           workflowId: row.workflow_id,
           workflowName: row.receipt.workflowName,
@@ -1964,8 +2447,9 @@ export class WorkflowTrials {
           blockedCounts: row.receipt.blockedCounts,
           variants: row.receipt.variants,
           createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
-        })),
-      };
+        });
+      }
+      return { items };
     });
   }
 }

@@ -690,14 +690,30 @@ function buildSafeUpstreamUrl(
   return target;
 }
 
+function containsForbiddenOverrideKey(value: unknown, depth = 0, budget = { remaining: 1024 }): boolean {
+  if (depth > 12 || budget.remaining <= 0 || value === null || typeof value !== 'object') {
+    return false;
+  }
+  budget.remaining -= 1;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsForbiddenOverrideKey(item, depth + 1, budget)) return true;
+    }
+    return false;
+  }
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_OVERRIDE_KEYS.has(key)) return true;
+    if (containsForbiddenOverrideKey(nested, depth + 1, budget)) return true;
+  }
+  return false;
+}
+
 function hasForbiddenUrlOverride(req: Request): boolean {
   for (const key of Object.keys(req.query ?? {})) {
     if (FORBIDDEN_OVERRIDE_KEYS.has(key)) return true;
   }
-  if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
-    for (const key of Object.keys(req.body as Record<string, unknown>)) {
-      if (FORBIDDEN_OVERRIDE_KEYS.has(key)) return true;
-    }
+  if (containsForbiddenOverrideKey(req.body)) {
+    return true;
   }
   if (
     req.headers['x-aifde-url'] !== undefined ||
@@ -716,6 +732,87 @@ function readSingleHeader(req: Request, name: string): string | undefined {
 }
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
+
+const evolveModelRefSchema = z.strictObject({
+  provider: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(200),
+});
+
+const evolveTargetSchema = z.strictObject({
+  workflow_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 workflow_id。').optional(),
+  base_revision: z.union([
+    z.string().trim().regex(/^[1-9][0-9]{0,9}$/, '无效的 base_revision。'),
+    z.number().int().positive(),
+  ]).optional(),
+  step_id: z.string().trim().min(1).max(128).optional(),
+  mcp_server_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 mcp_server_id。').optional(),
+  target_ontology: z.string().trim().regex(SAFE_ONTOLOGY_NAME_RE, '无效的 target_ontology。').optional(),
+});
+
+const evolveGoalSchema = z.strictObject({
+  kind: z.string().trim().min(1).max(80),
+  text: z.string().max(4000).optional(),
+  target_model: evolveModelRefSchema.optional(),
+});
+
+const evolveValidationSchema = z.strictObject({
+  kind: z.string().trim().min(1).max(80),
+  dataset_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 dataset_id。').optional(),
+  object_set: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 object_set。').optional(),
+  count: z.number().int().min(1).max(100).optional(),
+});
+
+const evolveLimitsSchema = z.strictObject({
+  allowed_models: z.array(evolveModelRefSchema).max(32).optional(),
+  allowed_prompt_fields: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  max_iterations: z.number().int().min(1).max(50).optional(),
+  max_cases: z.number().int().min(1).max(100).optional(),
+  max_spend_usd: z.number().positive().finite().max(1000).optional(),
+});
+
+const evolvePreviewBriefBodySchema = z.strictObject({
+  title: z.string().max(300).optional(),
+  target: evolveTargetSchema.optional(),
+  goal: evolveGoalSchema.optional(),
+  validation: evolveValidationSchema.optional(),
+  limits: evolveLimitsSchema.optional(),
+  brief: z.string().max(16_000).optional(),
+  pack_installation_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 pack_installation_id。').optional(),
+});
+
+const evolveCreateRunBodySchema = evolvePreviewBriefBodySchema.extend({
+  target: evolveTargetSchema,
+  auto_execute: z.boolean().optional(),
+});
+
+const evolveRunExecuteBodySchema = z.strictObject({
+  max_iterations: z.number().int().min(1).max(50).optional(),
+  note: z.string().max(2000).optional(),
+});
+
+const evolveRunCancelBodySchema = z.strictObject({
+  reason: z.string().trim().min(1).max(2000).optional(),
+  note: z.string().max(2000).optional(),
+});
+
+const evolveRunResumeBodySchema = z.strictObject({
+  instructions: z.string().trim().min(1).max(4000).optional(),
+  instruction: z.string().trim().min(1).max(4000).optional(),
+  reason: z.string().max(2000).optional(),
+  note: z.string().max(2000).optional(),
+  rebase_base_revision: z.union([
+    z.string().trim().regex(/^[1-9][0-9]{0,9}$/, '无效的 rebase_base_revision。'),
+    z.number().int().positive(),
+  ]).optional(),
+  auto_execute: z.boolean().optional(),
+});
+
+const verifyApplyBodySchema = z.strictObject({
+  expected_artifact_digest: z.string().regex(/^[a-f0-9]{64}$/i, '无效的 expected_artifact_digest。').optional(),
+  expectedArtifactDigest: z.string().regex(/^[a-f0-9]{64}$/i, '无效的 expectedArtifactDigest。').optional(),
+  note: z.string().max(2000).optional(),
+  reason: z.string().max(2000).optional(),
+});
 
 const aifdeModeSchema = z.enum([
   'ontology_assistant',
@@ -1488,12 +1585,14 @@ export function extractRecordScopeMetadata(record: unknown): {
   if (!isPlainObject(record)) return { mcpServerIds: [] };
   const metadata = isPlainObject(record.metadata) ? record.metadata : undefined;
   const context = isPlainObject(record.context) ? record.context : undefined;
+  const target = isPlainObject(record.target) ? record.target : undefined;
   const artifact = isPlainObject(record.artifact) ? record.artifact : undefined;
   const inputSamples = isPlainObject(record.input_samples) ? record.input_samples : undefined;
   const workbenchCtx = isPlainObject(inputSamples?.workbench_context) ? inputSamples.workbench_context : undefined;
 
   const mcpServerId =
     readOptionalTrimmedString(record, 'mcp_server_id', 'mcpServerId') ??
+    readOptionalTrimmedString(target, 'mcp_server_id', 'mcpServerId') ??
     readOptionalTrimmedString(metadata, 'mcp_server_id', 'mcpServerId') ??
     readOptionalTrimmedString(context, 'mcp_server_id', 'mcpServerId');
 
@@ -1504,6 +1603,7 @@ export function extractRecordScopeMetadata(record: unknown): {
 
   const ontology =
     readOptionalTrimmedString(record, 'target_ontology', 'targetOntology', 'ontology') ??
+    readOptionalTrimmedString(target, 'target_ontology', 'targetOntology', 'ontology') ??
     readOptionalTrimmedString(metadata, 'target_ontology', 'targetOntology', 'ontology') ??
     readOptionalTrimmedString(context, 'target_ontology', 'targetOntology', 'ontology') ??
     readOptionalTrimmedString(artifact, 'target_ontology', 'targetOntology', 'ontology') ??
@@ -1619,12 +1719,19 @@ export function mountWorkbenchAiFdeProxy(
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const rawPathOnly = (req.originalUrl ?? req.url).split('?')[0] ?? '';
-    if (hasPathTraversal(rawPathOnly)) {
-      res.status(400).json({ error: 'Invalid AI FDE request path' });
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(rawPathOnly);
+    } catch {
+      res.status(400).json({ error: 'Invalid percent-encoding in AI FDE request path', code: 'INVALID_INPUT' });
+      return;
+    }
+    if (hasPathTraversal(rawPathOnly) || hasPathTraversal(decodedPath)) {
+      res.status(400).json({ error: 'Invalid AI FDE request path', code: 'INVALID_INPUT' });
       return;
     }
     if (hasForbiddenUrlOverride(req)) {
-      res.status(400).json({ error: 'Arbitrary upstream URL overrides are forbidden' });
+      res.status(400).json({ error: 'Arbitrary upstream URL overrides are forbidden', code: 'INVALID_INPUT' });
       return;
     }
     next();
@@ -3870,9 +3977,9 @@ export function mountWorkbenchAiFdeProxy(
       return;
     }
     const body = req.body === undefined || req.body === '' ? {} : req.body;
-    const parsed = jsonObjectSchema.safeParse(body);
+    const parsed = verifyApplyBodySchema.safeParse(body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'verify-apply 请求体必须是 JSON 对象。' });
+      res.status(400).json({ error: 'verify-apply 请求体参数无效。', code: 'INVALID_INPUT' });
       return;
     }
     await forwardUpstream(req, res, config, {
@@ -4076,22 +4183,40 @@ export function mountWorkbenchAiFdeProxy(
     });
   });
 
+  const bindEvolveTargetScope = (
+    target: z.output<typeof evolveTargetSchema> | undefined,
+    config: ResolvedAiFdeConfig,
+  ): { ok: true; target?: z.output<typeof evolveTargetSchema> } | { ok: false; error: string } => {
+    if (!target) return { ok: true };
+    const next = { ...target };
+    if (config.defaultMcpServerId) {
+      if (next.mcp_server_id && next.mcp_server_id !== config.defaultMcpServerId) {
+        return { ok: false, error: '不允许跨 MCP Server 重定向 target.mcp_server_id。' };
+      }
+      next.mcp_server_id = config.defaultMcpServerId;
+    }
+    if (!next.target_ontology && config.defaultOntology) {
+      next.target_ontology = config.defaultOntology;
+    }
+    return { ok: true, target: next };
+  };
+
   router.post('/evolve/runs/preview-brief', async (req, res) => {
     const config = getConfig();
-    const parsed = jsonObjectSchema.safeParse(req.body ?? {});
+    const parsed = evolvePreviewBriefBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
-      res.status(400).json({ error: '生成 Brief 请求体必须是 JSON 对象。' });
+      res.status(400).json({ error: '生成 Brief 请求体参数无效。', code: 'INVALID_INPUT' });
       return;
     }
-    const payload: Record<string, unknown> = structuredClone(parsed.data);
-    if (isPlainObject(payload.target)) {
-      if (!payload.target.mcp_server_id && config.defaultMcpServerId) {
-        payload.target.mcp_server_id = config.defaultMcpServerId;
-      }
-      if (!payload.target.target_ontology && config.defaultOntology) {
-        payload.target.target_ontology = config.defaultOntology;
-      }
+    const scoped = bindEvolveTargetScope(parsed.data.target, config);
+    if (!scoped.ok) {
+      res.status(400).json({ error: scoped.error, code: 'INVALID_INPUT' });
+      return;
     }
+    const payload: Record<string, unknown> = {
+      ...parsed.data,
+      ...(scoped.target ? { target: scoped.target } : {}),
+    };
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: '/api/evolve/runs/preview-brief',
@@ -4111,6 +4236,9 @@ export function mountWorkbenchAiFdeProxy(
     }
     if (scope.mcpServerId) {
       search.set('mcp_server_id', scope.mcpServerId);
+    }
+    if (scope.ontology) {
+      search.set('target_ontology', scope.ontology);
     }
     if (typeof req.query.workflow_id === 'string' && req.query.workflow_id.trim()) {
       const wfId = assertValidResourceId(req.query.workflow_id.trim());
@@ -4134,25 +4262,30 @@ export function mountWorkbenchAiFdeProxy(
       searchParams: search,
       authHeader: resolveOperatorAuthHeader(req, config),
       actor: principal(req),
+      transformSuccessJson: (data) =>
+        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+          'items',
+          'runs',
+        ]),
     });
   });
 
   router.post('/evolve/runs', async (req, res) => {
     const config = getConfig();
-    const parsed = jsonObjectSchema.safeParse(req.body ?? {});
+    const parsed = evolveCreateRunBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
-      res.status(400).json({ error: '创建 AIP Evolve 运行参数必须是 JSON 对象。' });
+      res.status(400).json({ error: '创建 AIP Evolve 运行参数无效。', code: 'INVALID_INPUT' });
       return;
     }
-    const payload: Record<string, unknown> = structuredClone(parsed.data);
-    if (isPlainObject(payload.target)) {
-      if (!payload.target.mcp_server_id && config.defaultMcpServerId) {
-        payload.target.mcp_server_id = config.defaultMcpServerId;
-      }
-      if (!payload.target.target_ontology && config.defaultOntology) {
-        payload.target.target_ontology = config.defaultOntology;
-      }
+    const scoped = bindEvolveTargetScope(parsed.data.target, config);
+    if (!scoped.ok) {
+      res.status(400).json({ error: scoped.error, code: 'INVALID_INPUT' });
+      return;
     }
+    const payload: Record<string, unknown> = {
+      ...parsed.data,
+      target: scoped.target,
+    };
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: '/api/evolve/runs',
@@ -4205,9 +4338,14 @@ export function mountWorkbenchAiFdeProxy(
       return;
     }
     const body = req.body === undefined || req.body === '' ? {} : req.body;
-    const parsed = jsonObjectSchema.safeParse(body);
+    const actionSchema = action === 'execute'
+      ? evolveRunExecuteBodySchema
+      : action === 'cancel'
+        ? evolveRunCancelBodySchema
+        : evolveRunResumeBodySchema;
+    const parsed = actionSchema.safeParse(body);
     if (!parsed.success) {
-      res.status(400).json({ error: '操作请求体必须是 JSON 对象。' });
+      res.status(400).json({ error: '操作请求体参数无效。', code: 'INVALID_INPUT' });
       return;
     }
     await forwardUpstream(req, res, config, {
@@ -4221,6 +4359,18 @@ export function mountWorkbenchAiFdeProxy(
 
   router.use((_req, res) => {
     res.status(404).json({ error: 'Unknown AI FDE proxy endpoint' });
+  });
+
+  router.use((error: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    if (error instanceof URIError) {
+      res.status(400).json({ error: 'Invalid percent-encoding in AI FDE request path', code: 'INVALID_INPUT' });
+      return;
+    }
+    next(error);
   });
 
   app.use('/workbench/aifde', router);

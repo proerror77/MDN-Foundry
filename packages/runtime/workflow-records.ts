@@ -174,13 +174,13 @@ export async function retainWorkflowHead(db: Database, client: Sql, identity: Wo
   );
 }
 
-export async function lockWorkflowHead(db: Database, client: Sql, key: Omit<WorkflowIdentity, 'owner'>, owner?: string) {
+export async function lockWorkflowHead(db: Database, client: Sql, key: Omit<WorkflowIdentity, 'owner'>, owner: string) {
   const { rows: [row] } = await db.query<WorkflowHead & { published_release: string | null; published_target: string | null }>(
     `SELECT owner, body, revision, published_body, published_revision, published_release, published_target, publication_generation::text
      FROM ${db.schema}.workflows
-     WHERE id=$1 AND ontology=$2 AND body->>'kind' IS NULL ${owner === undefined ? '' : 'AND owner=$3'}
+     WHERE id=$1 AND ontology=$2 AND owner=$3 AND body->>'kind' IS NULL
      FOR UPDATE`,
-    owner === undefined ? [key.id, key.ontology] : [key.id, key.ontology, owner], client,
+    [key.id, key.ontology, owner], client,
   );
   return row;
 }
@@ -263,7 +263,8 @@ export async function saveWorkflowRevision(db: Database, client: Sql, record: Wo
   const nextRevision = Math.max(head.revision, Number(maxRow?.max_revision ?? 0)) + 1;
   const { rows: [snapshot] } = await db.query<WorkflowSnapshot>(
     `UPDATE ${db.schema}.workflows SET name=$2,body=$3,revision=$4
-     WHERE id=$1 RETURNING body,revision`, [record.id, record.name, record.body, nextRevision], client,
+     WHERE id=$1 AND owner=$5 AND ontology=$6 RETURNING body,revision`,
+    [record.id, record.name, record.body, nextRevision, record.owner, record.ontology], client,
   );
   await recordWorkflowRevision(db, client, record, snapshot!, record.savedBy);
   return snapshot!.revision;

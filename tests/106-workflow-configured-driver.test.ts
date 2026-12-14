@@ -532,7 +532,8 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
   await f.grant(baseline.model, true, principal.owner, false);
   assert.match(JSON.stringify(await incapable('save_workflow', body(baseline), 409)), /driver capability/i);
   const low = await call('save_workflow', body(baseline));
-  assert.match(JSON.stringify(await call('publish_workflow', publish(low.id, 1), 409, token + '-manager')), /owner clearance/i);
+  await call('publish_workflow', publish(low.id, 1), 404, token + '-manager');
+  assert.match(JSON.stringify(await call('publish_workflow', publish(low.id, 1), 409)), /owner clearance/i);
   await f.grant(baseline.model);
   const unsupported = { ...baseline, model: { ...destination, name: 'unsupported-model' } };
   await f.grant(unsupported.model);

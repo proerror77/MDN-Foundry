@@ -1039,13 +1039,17 @@ export class Automation {
   async publishWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
     const input = publishWorkflowSchema.parse(raw), ontology = model.document.id;
     access.require(ontology, 'manage_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
     model.object(input.targetType);
     return this.db.transaction(async client => {
       await this.active(model, client);
       const key = { id: input.id, ontology };
-      const draft = await lockWorkflowHead(this.db, client, key);
+      const draft = await lockWorkflowHead(this.db, client, key, access.principal.owner);
       await access.refresh(client);
-      if (!draft || draft.revision !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
+      access.requireWriteScope(access.principal.owner);
+      if (!draft || draft.owner !== access.principal.owner) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(draft.owner);
+      if (draft.revision !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
       const identity = { ...key, owner: draft.owner };
       await retainWorkflowHead(this.db, client, identity, draft);
       const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
@@ -1054,14 +1058,16 @@ export class Automation {
         throw new Conflict('Workflow publication does not match its immutable revision');
       const definition = this.workflowInputSchema.parse(snapshot.body);
       await this.admitWorkflowPublication(access, model, client, draft.owner, input.targetType, definition);
+      await access.refresh(client);
+      access.requireWriteScope(draft.owner);
       const {rows:[publication]} = await this.db.query<{ publication_generation: string }>(
         `UPDATE ${this.db.schema}.workflows w
          SET published_body=r.body,published_revision=r.revision,published_release=$4,published_target=$5
          FROM ${this.db.schema}.workflow_revisions r
-         WHERE w.id=$1 AND w.ontology=$2 AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
+         WHERE w.id=$1 AND w.owner=$6 AND w.ontology=$2 AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
            AND r.revision=$3 AND r.revision=w.revision AND r.body=w.body
          RETURNING w.publication_generation::text`,
-        [input.id,ontology,input.revision,model.release,input.targetType],client);
+        [input.id,ontology,input.revision,model.release,input.targetType,draft.owner],client);
       if (!publication) throw new Conflict('Workflow draft changed or is unavailable');
       await recordWorkflowPublication(this.db, client, identity, {
         kind: 'publish', actor: access.actorOwner, generation: publication.publication_generation,
@@ -1075,19 +1081,23 @@ export class Automation {
   async withdrawWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
     const input=withdrawWorkflowSchema.parse(raw), ontology=model.document.id;
     access.require(ontology, 'manage_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
     return this.db.transaction(async client => {
       await this.active(model,client);
       const key = { id: input.id, ontology };
-      const head = await lockWorkflowHead(this.db, client, key);
+      const head = await lockWorkflowHead(this.db, client, key, access.principal.owner);
       await access.refresh(client);
-      if (!head || head.published_revision !== input.revision)
+      access.requireWriteScope(access.principal.owner);
+      if (!head || head.owner !== access.principal.owner) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(head.owner);
+      if (head.published_revision !== input.revision)
         throw new Conflict('Published workflow changed or is unavailable');
       const identity = { ...key, owner: head.owner };
       await retainWorkflowHead(this.db, client, identity, head);
       const {rows:[withdrawal]}=await this.db.query<{ publication_generation: string }>(`UPDATE ${this.db.schema}.workflows
           SET published_body=NULL,published_revision=NULL,published_release=NULL,published_target=NULL
-          WHERE id=$1 AND ontology=$2 AND published_revision=$3 RETURNING publication_generation::text`,
-        [input.id,ontology,input.revision],client);
+          WHERE id=$1 AND owner=$4 AND ontology=$2 AND published_revision=$3 RETURNING publication_generation::text`,
+        [input.id,ontology,input.revision,head.owner],client);
       if (!withdrawal) throw new Conflict('Published workflow changed or is unavailable');
       await recordWorkflowPublication(this.db, client, identity, {
         kind: 'withdraw', actor: access.actorOwner, generation: withdrawal.publication_generation,
@@ -1216,12 +1226,15 @@ export class Automation {
     const input = publishWorkflowCandidateSchema.parse(raw);
     const ontology = model.document.id;
     access.require(ontology, 'manage_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
     return this.db.transaction(async client => {
       await this.active(model, client);
       const key = { id: input.workflowId, ontology };
-      const head = await lockWorkflowHead(this.db, client, key);
+      const head = await lockWorkflowHead(this.db, client, key, access.principal.owner);
       await access.refresh(client);
-      if (!head) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(access.principal.owner);
+      if (!head || head.owner !== access.principal.owner) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(head.owner);
       if (head.published_revision !== input.baseRevision || !head.published_target) {
         throw new WorkflowCandidateConflict(
           'stale_base',
@@ -1256,7 +1269,13 @@ export class Automation {
         if (stored.body_digest !== digest(stored.body)) {
           throw new Conflict('Candidate workflow revision does not match immutable history');
         }
-        if (stored.base_revision !== null && stored.base_revision !== input.baseRevision) {
+        if (stored.source !== 'evolve_candidate' || stored.base_revision === null) {
+          throw new WorkflowCandidateConflict(
+            'candidate_mismatch',
+            `Revision ${stored.revision} is not an evolve_candidate revision bound to a base revision`,
+          );
+        }
+        if (stored.base_revision !== input.baseRevision) {
           throw new WorkflowCandidateConflict(
             'stale_base',
             `Candidate revision ${stored.revision} targets base revision ${stored.base_revision}, not ${input.baseRevision}`,
@@ -1307,16 +1326,17 @@ export class Automation {
 
       await this.admitWorkflowPublication(access, model, client, head.owner, targetType, candidateDefinition);
       await access.refresh(client);
+      access.requireWriteScope(head.owner);
 
       const { rows: [publication] } = await this.db.query<{ publication_generation: string }>(
         `UPDATE ${this.db.schema}.workflows w
          SET published_body=r.body,published_revision=r.revision,published_release=$4,published_target=$5
          FROM ${this.db.schema}.workflow_revisions r
-         WHERE w.id=$1 AND w.ontology=$2 AND w.published_revision=$6
+         WHERE w.id=$1 AND w.owner=$8 AND w.ontology=$2 AND w.published_revision=$6
            AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
            AND r.revision=$3 AND r.body_digest=$7
          RETURNING w.publication_generation::text`,
-        [input.workflowId, ontology, candidateRevision, model.release, targetType, input.baseRevision, candidateBodyDigest],
+        [input.workflowId, ontology, candidateRevision, model.release, targetType, input.baseRevision, candidateBodyDigest, head.owner],
         client,
       );
       if (!publication) {
