@@ -15,6 +15,7 @@ import {
   SourceReadFailure,
   TimeoutError,
   Unauthorized,
+  WorkflowCandidateConflict,
   normalizeRetryAfterSeconds,
   sanitizeErrorDetails,
   type FoundryErrorCode,
@@ -64,7 +65,7 @@ export function publicError(error: unknown): PublicErrorResponse {
   if (error instanceof NotFound) {
     return { status: 404, message: error.message, ...structuredFields(error) };
   }
-  if (error instanceof SolutionActivationConflict) {
+  if (error instanceof SolutionActivationConflict || error instanceof WorkflowCandidateConflict) {
     return { status: 409, message: error.message, ...structuredFields(error), reason: error.reason };
   }
   if (error instanceof UnresolvedDataHealthDeliveriesError) {
@@ -156,6 +157,9 @@ export function publicError(error: unknown): PublicErrorResponse {
   }
   if (error instanceof SyntaxError && 'type' in error && error.type === 'entity.parse.failed') {
     return { status: 400, message: 'Invalid JSON', code: 'INVALID_INPUT', retryable: false };
+  }
+  if (error instanceof URIError) {
+    return { status: 400, message: 'Invalid request path encoding', code: 'INVALID_INPUT', retryable: false };
   }
   if (error instanceof Error && 'type' in error && error.type === 'entity.too.large') {
     return { status: 413, message: 'Request body is too large', code: 'LIMIT_EXCEEDED', retryable: false };

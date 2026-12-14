@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { jcsDigest } from '../core/canonical-json.js';
 import { foundryEnv } from '../core/env-compat.js';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable, StructuredError, digest } from '../core/identity.js';
 import { OutcomeUnknownError } from '../core/errors.js';
-import { allowsClassification, classificationSchema, internalClassification, type Classification } from '../ontology/classification.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable, StructuredError, digest, requireScope } from '../core/identity.js';
+import { allowsClassification, classificationSchema, combineClassification, internalClassification, type Classification } from '../ontology/classification.js';
+import { ontologyName } from '../ontology/schema.js';
+import type { Access } from './access.js';
 import {
   AiBudgetGate,
   MODEL_EGRESS_ROUTES,
@@ -43,7 +46,9 @@ import {
   type ValidatedSettledBreakdown,
 } from './agents-budget-ledger.js';
 import type { Database, Sql } from './database.js';
+import type { PublishedOntology } from './metadata.js';
 import type { ProviderResilience } from './provider-budgets.js';
+import { configuredDriver, type WorkflowLlmDriver } from './workflow-llm.js';
 
 export {
   AiBudgetGate,
@@ -88,6 +93,17 @@ export const modelClearanceSchema = z.strictObject({
   model: name,
   clearance: classificationSchema,
   active: z.boolean().default(true),
+});
+export const checkModelClearanceSchema = z.strictObject({
+  provider: name,
+  model: name,
+  classification: classificationSchema.optional(),
+  targetType: ontologyName.optional(),
+});
+export const listClearedModelsSchema = z.strictObject({
+  classification: classificationSchema.optional(),
+  targetType: ontologyName.optional(),
+  onlyDriverSupported: z.boolean().default(false),
 });
 export type ModelClearance = z.output<typeof modelClearanceSchema>;
 export const harnessProvider = 'openai-codex';
@@ -209,6 +225,180 @@ async function modelClearanceRow(db: Database, owner: string, provider: string, 
 export async function readModelClearance(db: Database, owner: string, provider: string, model: string, client?: Sql) {
   const row = await modelClearanceRow(db, owner, provider, model, client);
   return row?.active === true ? modelClearanceSchema.parse({ owner, provider, model, ...row }) : undefined;
+}
+
+export async function listOwnerModelClearances(db: Database, owner: string, client: Sql = db.pool): Promise<ModelClearance[]> {
+  const { rows } = await db.query<{ provider: string; model: string; active: boolean; clearance: unknown }>(
+    `SELECT provider, model, active, clearance
+       FROM ${db.schema}.model_clearances
+      WHERE owner=$1 AND active=true
+      ORDER BY provider ASC, model ASC`,
+    [owner],
+    client,
+  );
+  return rows.map(row => modelClearanceSchema.parse({ owner, ...row }));
+}
+
+function requiredClassificationForOntology(
+  model: PublishedOntology,
+  classification?: Classification,
+  targetType?: string,
+): Classification {
+  const base = combineClassification(
+    internalClassification,
+    model.document.classification,
+    targetType ? model.object(targetType).classification : undefined,
+  );
+  return classification ? combineClassification(base, classification) : base;
+}
+
+function driverSupportsModel(driver: WorkflowLlmDriver | undefined, provider: string, modelName: string): boolean {
+  const installed = configuredDriver(driver);
+  if (!installed) return false;
+  return Boolean(installed.supportedModels?.some(item => item.provider === provider && item.name === modelName));
+}
+
+function listedDriverModels(driver: WorkflowLlmDriver | undefined): Array<{ provider: string; model: string }> {
+  const installed = configuredDriver(driver);
+  if (!installed?.supportedModels?.length) return [];
+  const seen = new Set<string>();
+  const out: Array<{ provider: string; model: string }> = [];
+  for (const item of installed.supportedModels) {
+    const key = `${item.provider}\0${item.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ provider: item.provider, model: item.name });
+  }
+  return out.sort((a, b) => a.provider.localeCompare(b.provider, 'en') || a.model.localeCompare(b.model, 'en'));
+}
+
+/**
+ * Read-only, fail-closed model clearance decision for MDN-Agents specialists, judges, and Workbench.
+ * Requires BOTH an active `model_clearances` grant covering the effective classification AND an
+ * installed configured driver declaring support for `(provider, model)`.
+ */
+export async function checkModelClearance(
+  db: Database,
+  access: Access,
+  ontologyModel: PublishedOntology,
+  raw: unknown,
+  driver?: WorkflowLlmDriver,
+) {
+  requireScope(access.principal, 'ontology:read');
+  access.require(ontologyModel.document.id, 'view_definition', ontologyModel.document.id);
+  const input = checkModelClearanceSchema.parse(raw);
+  if (input.targetType) access.readMetadata(ontologyModel, input.targetType);
+  const owner = access.principal.owner;
+  const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
+  const activeGrants = await listOwnerModelClearances(db, owner);
+  const matchingGrant = activeGrants.find(item => item.provider === input.provider && item.model === input.model);
+  const cleared = Boolean(matchingGrant && allowsClassification(matchingGrant.clearance, requiredClassification));
+  const installed = configuredDriver(driver);
+  const driverSupported = driverSupportsModel(driver, input.provider, input.model);
+  const allowed = cleared && driverSupported;
+  const reason: 'model_clearance_denied' | 'driver_unavailable' | 'model_unsupported' | null = allowed
+    ? null
+    : !cleared
+      ? 'model_clearance_denied'
+      : !installed
+        ? 'driver_unavailable'
+        : 'model_unsupported';
+
+  const clearedModels = activeGrants
+    .filter(item => allowsClassification(item.clearance, requiredClassification))
+    .map(item => {
+      const supported = driverSupportsModel(driver, item.provider, item.model);
+      return {
+        provider: item.provider,
+        model: item.model,
+        clearance: item.clearance,
+        driverSupported: supported,
+        allowed: supported,
+      };
+    });
+  const allowedModels = clearedModels
+    .filter(item => item.allowed)
+    .map(item => ({ provider: item.provider, model: item.model }));
+
+  const policyDigest = jcsDigest({
+    owner,
+    ontology: ontologyModel.document.id,
+    release: ontologyModel.release,
+    provider: input.provider,
+    model: input.model,
+    requiredClassification,
+    cleared,
+    driverSupported,
+    allowed,
+    reason,
+  });
+
+  return {
+    owner,
+    ontology: ontologyModel.document.id,
+    release: ontologyModel.release,
+    provider: input.provider,
+    model: input.model,
+    requiredClassification,
+    cleared,
+    driverSupported,
+    allowed,
+    reason,
+    policyDigest,
+    clearedModels,
+    allowedModels,
+  };
+}
+
+/**
+ * Read-only listing of active owner model clearances and their intersection with the installed driver.
+ */
+export async function listClearedModels(
+  db: Database,
+  access: Access,
+  ontologyModel: PublishedOntology,
+  raw: unknown,
+  driver?: WorkflowLlmDriver,
+) {
+  requireScope(access.principal, 'ontology:read');
+  access.require(ontologyModel.document.id, 'view_definition', ontologyModel.document.id);
+  const input = listClearedModelsSchema.parse(raw);
+  if (input.targetType) access.readMetadata(ontologyModel, input.targetType);
+  const owner = access.principal.owner;
+  const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
+  const activeGrants = await listOwnerModelClearances(db, owner);
+  const driverModels = listedDriverModels(driver);
+  const driverConfigured = Boolean(configuredDriver(driver));
+  const clearedModels = activeGrants
+    .map(item => {
+      const coversRequiredClassification = allowsClassification(item.clearance, requiredClassification);
+      const driverSupported = driverSupportsModel(driver, item.provider, item.model);
+      const allowed = coversRequiredClassification && driverSupported;
+      return {
+        provider: item.provider,
+        model: item.model,
+        clearance: item.clearance,
+        active: true as const,
+        coversRequiredClassification,
+        driverSupported,
+        allowed,
+      };
+    })
+    .filter(item => !input.onlyDriverSupported || item.driverSupported);
+  const allowedModels = clearedModels
+    .filter(item => item.allowed)
+    .map(item => ({ provider: item.provider, model: item.model }));
+
+  return {
+    owner,
+    ontology: ontologyModel.document.id,
+    release: ontologyModel.release,
+    requiredClassification,
+    driverConfigured,
+    driverModels,
+    clearedModels,
+    allowedModels,
+  };
 }
 
 export interface ModelUsageReport {

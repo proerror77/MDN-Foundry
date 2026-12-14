@@ -140,6 +140,16 @@ export class SolutionActivationConflict extends Conflict {
   }
 }
 
+export class WorkflowCandidateConflict extends Conflict {
+  constructor(
+    readonly reason: 'stale_base' | 'candidate_mismatch' | 'structural_change_forbidden',
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
 /** Non-retryable cardinality, budget, or complete-read limit exceeded conflict (HTTP 409). */
 export class LimitExceededError extends Conflict {
   constructor(message: string, options?: Omit<StructuredErrorOptions, 'code' | 'retryable'> & { code?: 'LIMIT_EXCEEDED'; retryable?: false }) {

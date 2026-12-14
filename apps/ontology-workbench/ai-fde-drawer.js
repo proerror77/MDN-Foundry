@@ -83,6 +83,16 @@ export const DEFAULT_AIFDE_MODES = [
     readOnly: true,
     placeholder: '询问本体结构、业务含义，或要求生成只读 Ontology SQL 查询…',
   },
+  {
+    id: 'evolve',
+    label: 'AIP 演进',
+    enLabel: 'AIP Evolve',
+    scopePill: '隔离试验 · 候选版本',
+    description: '协调多专家 AI FDE 团队在隔离 Scenario 中对已发布工作流认知步骤执行基线与候选对比试验，生成带证据的四眼提案并受控发布',
+    isolation: 'trial_scenario_only',
+    readOnly: false,
+    placeholder: '输入演进目标、模型迁移限制或补充指令（仅在隔离试验 Scenario 中验证，绝不直写生产版本）…',
+  },
 ];
 
 export const TERMINAL_TURN_STATUSES = new Set([
@@ -130,6 +140,9 @@ export function resolveDefaultModeForPage(page) {
   if (p === 'sqlStudio') {
     return 'exploration';
   }
+  if (p === 'aipEvolve') {
+    return 'evolve';
+  }
   return 'ontology_assistant';
 }
 
@@ -160,6 +173,7 @@ const PAGE_LABELS = {
   rules: '规则与监测',
   processes: '流程运行',
   governanceBundles: '变更与门禁',
+  aipEvolve: 'AIP Evolve',
   organizations: '组织与协作',
 };
 
@@ -184,6 +198,7 @@ const ARTIFACT_KIND_META = {
   ontology_branch: { label: '本体分支', tone: 'warning', targetOp: 'merge_branch', applyable: true },
   wasm_function: { label: '函数代码', tone: 'info', targetOp: 'register_function_component', applyable: true },
   workshop_view: { label: 'Workshop 视图', tone: 'info', targetOp: 'save_workshop_view', applyable: true },
+  workflow_revision: { label: '工作流候选版本', tone: 'info', targetOp: 'publish_workflow_candidate', applyable: true },
   read_only_analysis: { label: '只读分析', tone: 'neutral', targetOp: null, applyable: false },
 };
 

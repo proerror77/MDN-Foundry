@@ -18,6 +18,7 @@ export {
   StructuredError,
   TimeoutError,
   Unauthorized,
+  WorkflowCandidateConflict,
   normalizeRetryAfterSeconds,
   sanitizeErrorDetails,
   type FoundryErrorCode,

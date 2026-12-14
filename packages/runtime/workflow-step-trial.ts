@@ -44,6 +44,7 @@ import { Objects } from './objects.js';
 import { ProviderBudgetExceeded } from './provider-budgets.js';
 import { Scenarios } from './scenarios.js';
 import {
+  toModelUsageReport,
   workflowLlmSchema,
   type WorkflowLlm,
   type WorkflowLlmDriver,
@@ -434,7 +435,8 @@ export class WorkflowStepTrials {
         if (configured) {
           try {
             const report = await configured.driver.runConfigured(prompt, tools, signal, configured.configuration, authorizeSend);
-            if (report && typeof report === 'object') driverUsage = report;
+            const normalized = toModelUsageReport(report);
+            if (normalized) driverUsage = normalized;
           } catch (error) {
             if (
               error instanceof ProviderBudgetExceeded
@@ -454,7 +456,8 @@ export class WorkflowStepTrials {
           return;
         }
         const report = await this.driver!.run(prompt, tools, signal);
-        if (report && typeof report === 'object') driverUsage = report;
+        const normalized = toModelUsageReport(report);
+        if (normalized) driverUsage = normalized;
       });
 
       await Promise.race([

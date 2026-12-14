@@ -15,20 +15,25 @@ import {
   entityHistorySchema,
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
-import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema } from './automation.js';
-import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema } from './workflow-history.js';
+import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
+import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema, inspectWorkflowRevisionsSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
 import {
   WorkflowStepTrials,
   getWorkflowStepTrialReceiptSchema,
-  trialWorkflowStepSchema,
+  trialWorkflowStepSchema as singleWorkflowStepTrialSchema,
 } from './workflow-step-trial.js';
 import {
   MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE,
+  checkModelClearance,
+  checkModelClearanceSchema,
   configuredModelEgress,
+  listClearedModels,
+  listClearedModelsSchema,
   modelEgressRouteSchema,
   type ModelEgressGateway,
 } from './model-egress.js';
+import { WorkflowTrials, trialWorkflowStepSchema, getTrialWorkflowReceiptSchema, listTrialWorkflowReceiptsSchema } from './workflow-trials.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
@@ -531,6 +536,7 @@ export function ontologyServices(
     return model;
   };
   const evaluations = new ScenarioEvaluations(db, actions, functions);
+  const workflowHistory = new WorkflowHistory(db, metadata, ontologyId);
   const applications = new Applications(db),
     automation = new Automation(db, metadata, actions, serviceOptions?.workflowLlmDriver),
     machinery = new MachineryReviews(db, metadata, evaluations),
@@ -576,6 +582,14 @@ export function ontologyServices(
     modelEgress: activeModelEgress,
     sandbox: db.sandboxEnabled,
   });
+  const workflowTrials = new WorkflowTrials(
+    db,
+    metadata,
+    actions,
+    functions,
+    serviceOptions?.workflowLlmDriver,
+    activeModelEgress,
+  );
   const resourceCatalog = new ResourceCatalog(db);
   const requireSnapshots = () => {
     if (!inputSnapshots) {
@@ -609,7 +623,7 @@ export function ontologyServices(
     schema: S,
     write: boolean,
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
-    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[] },
+    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[]; mcpSchema?: z.ZodObject },
   ) => {
     const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
@@ -686,7 +700,7 @@ export function ontologyServices(
     };
     services.set(name, {
       schema,
-      mcpInputSchema: extendMcpServiceSchema(schema),
+      mcpInputSchema: extendMcpServiceSchema(options?.mcpSchema ?? schema),
       description,
       write,
       ...(options?.httpOnly && { httpOnly: true }),
@@ -738,25 +752,50 @@ export function ontologyServices(
   register('withdraw_workflow','Withdraw an exact published Workflow revision.',
     withdrawWorkflowSchema,true,async(a,input)=>automation.withdrawWorkflow(a,await active(),input));
   if (automation.workflowHistoryEnabled) {
-    const history = new WorkflowHistory(db, metadata, ontologyId);
     const httpOnly = { httpOnly: true } as const;
     register('list_workflow_revisions', 'List recorded revision metadata and the current draft and publication pointers.',
-      workflowHistoryPageSchema, false, (a, input) => history.listRevisions(a, input), httpOnly);
+      workflowHistoryPageSchema, false, (a, input) => workflowHistory.listRevisions(a, input), httpOnly);
     register('get_workflow_revision', 'Read an exact recorded Workflow snapshot.',
-      workflowRevisionSchema, false, (a, input) => history.getRevision(a, input), httpOnly);
+      workflowRevisionSchema, false, (a, input) => workflowHistory.getRevision(a, input), httpOnly);
     register('diff_workflow_revisions', 'Compare two recorded Workflow snapshots within bounded limits.',
-      workflowRevisionDiffSchema, false, (a, input) => history.diffRevisions(a, input), httpOnly);
+      workflowRevisionDiffSchema, false, (a, input) => workflowHistory.diffRevisions(a, input), httpOnly);
     register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
-      workflowHistoryPageSchema, false, (a, input) => history.listPublications(a, input), httpOnly);
+      workflowHistoryPageSchema, false, (a, input) => workflowHistory.listPublications(a, input), httpOnly);
   }
+  register('inspect_workflow_revisions',
+    'Read recorded Workflow revision metadata, optional immutable snapshot, and bounded diff under definition-editing permissions.',
+    inspectWorkflowRevisionsSchema, false, (a, input) => workflowHistory.inspectRevisions(a, input));
+  register('create_workflow_candidate_revision',
+    'Create an immutable evolve_candidate Workflow revision against a published baseRevision without overwriting the human draft.',
+    createWorkflowCandidateSchema, true, async (a, input) => automation.createWorkflowCandidateRevision(a, await active(), input));
+  register('publish_workflow_candidate',
+    'Publish an exact Workflow evolve_candidate revision under manage_definition without overwriting the human draft (fails closed on stale_base).',
+    publishWorkflowCandidateSchema, true, async (a, input) => automation.publishWorkflowCandidate(a, await active(), input), { httpOnly: true });
+  register('check_model_clearance',
+    'Read-only, fail-closed model egress clearance check verifying both active owner model_clearances grant and installed driver capability.',
+    checkModelClearanceSchema, false, async (a, input) => checkModelClearance(db, a, await active(), input, serviceOptions?.workflowLlmDriver));
+  register('list_cleared_models',
+    'List active model_clearances grants for the caller and their intersection with models supported by the installed Workflow driver.',
+    listClearedModelsSchema, false, async (a, input) => listClearedModels(db, a, await active(), input, serviceOptions?.workflowLlmDriver));
   register(
     'trial_workflow_step',
-    'Execute an isolated Evolve trial of a Workflow cognitive step in a temporary Scenario through fail-closed ModelEgress and persist an immutable trial receipt.',
-    trialWorkflowStepSchema,
+    'Run a production-faithful cognitive workflow step trial across baseline and candidate variants in isolated temporary trial Scenarios with custom Ontology Edits evaluation functions and durable JCS receipt.',
+    z.union([trialWorkflowStepSchema, singleWorkflowStepTrialSchema]),
     true,
-    async (a, input) => workflowStepTrials.trialStep(a, await active(), input),
-    { httpOnly: true },
+    async (a, input) => {
+      if ('cases' in input) {
+        return workflowTrials.trialWorkflowStep(a, await active(), input);
+      }
+      return workflowStepTrials.trialStep(a, await active(), input);
+    },
+    { mcpSchema: trialWorkflowStepSchema },
   );
+  register('get_trial_workflow_receipt',
+    'Retrieve a persisted release-bound Workflow trial receipt by receiptId.',
+    getTrialWorkflowReceiptSchema, false, async (a, input) => workflowTrials.getReceipt(a, await active(), input));
+  register('list_trial_workflow_receipts',
+    'List persisted Workflow trial receipts in the active scope.',
+    listTrialWorkflowReceiptsSchema, false, async (a, input) => workflowTrials.listReceipts(a, await active(), input));
   register(
     'get_workflow_step_trial_receipt',
     'Read back a persisted immutable Evolve workflow-step trial receipt (including ledgerEntryId and budgetReservationId).',

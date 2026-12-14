@@ -341,7 +341,7 @@ export class Objects {
     return this.effectiveReadScopes.filter(scope => allowed.has(scope));
   }
   private kernelContextAllowed(): boolean {
-    return !this.scopeRestriction && this.db.readsAsOwner(this.access.actorOwner);
+    return !this.scopeRestriction && !this.access.capturingObjectReads && this.db.readsAsOwner(this.access.actorOwner);
   }
   /** Object-scoped commits lock each object before reading (shared) or writing it or its relationships (exclusive). */
   protected lockObjects(refs: readonly ObjectRef[], mode: 'shared' | 'exclusive', scopeOwner = this.owner) {
@@ -709,7 +709,12 @@ export class Objects {
    * from one read. Undefined when the target type needs the per-source path: it has derived properties, row
    * policies of its own kind, or the relationship is too large to hold at once.
    */
-  async linkedTargets(sources: readonly ObjectRef[], link: string, as?: string): Promise<Map<string, ObjectData[]> | undefined> {
+  async linkedTargets(
+    sources: readonly ObjectRef[],
+    link: string,
+    as?: string,
+    linkedFields: readonly string[] = [],
+  ): Promise<Map<string, ObjectData[]> | undefined> {
     const sourceType = sources[0]?.type;
     if (!sourceType || sources.some(source => source.type !== sourceType) || processLogTarget(this.model, sourceType)) return undefined;
     const nav = this.model.navigation(sourceType, link, as), target = nav.target;
@@ -742,6 +747,8 @@ export class Objects {
     const targetScopesParam = bind(targetScopes);
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [target, sourceType]);
     const policy = this.access.rowSql(this.model, target, values, 'o.properties');
+    if (this.access.capturingObjectReads && linkedFields.length) this.observeQueryFields(target, [target], linkedFields);
+    this.recordSetQueryFields(target, [target], linkedFields);
     const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C")
         l.${from}_id AS source_id,o.type,o.id,o.revision,o.properties
       FROM ${tables.links} l JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.type=l.${to}_type AND o.id=l.${to}_id
@@ -754,10 +761,28 @@ export class Objects {
     const fields = Object.keys(this.model.object(target).properties);
     for (const { source, object } of records) {
       this.access.readRow(this.model, object.ref.type, object.properties);
+      if (this.access.capturingObjectReads && linkedFields.length) this.checkQueryCells(object, target, linkedFields);
       targets.get(key(source))?.push({ ...object, properties: Object.fromEntries(fields.map(field => [field,
         this.storedViewValue(object, target, field, field)])) });
     }
     return targets;
+  }
+  /** Records property-level cell rules, set-query provenance, and per-row cell checks for linked derived expressions when provenance capture is active. */
+  observeLinkedProperty(target: string, field: string, objects: readonly ObjectData[]): void {
+    if (!this.access.capturingObjectReads) return;
+    if (!this.model.objects.has(target) || !this.access.canRead(this.model, target)) return;
+    const root = field.split('.')[0]!;
+    if (!Object.hasOwn(this.model.object(target).properties, root)) return;
+    this.observeQueryFields(target, [target], [root]);
+    this.recordSetQueryFields(target, [target], [root]);
+    const pk = this.model.object(target).primaryKey;
+    for (const object of objects) {
+      if (object.ref.type !== target) continue;
+      const cellProps = object.properties[pk] === null || object.properties[pk] === undefined
+        ? { ...object.properties, [pk]: object.ref.id }
+        : object.properties;
+      this.access.cell(this.model, target, root, cellProps);
+    }
   }
   async propertyVisible(ref:ObjectRef,field:string):Promise<boolean> {
     const object=await this.stored(ref);
@@ -779,15 +804,21 @@ export class Objects {
     }
     if (this.client === this.db.pool && [...byType.keys()].some(type => Object.values(this.model.object(type).properties).some(property => property.derived))) {
       const access = await this.access.fork();
-      const result = await this.db.transaction(async client => {
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-        const child = new Objects(this.db, this.model, access, client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.readBatch(refs);
-      });
-      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);
-      return result;
+      let adopted = false;
+      try {
+        const result = await this.db.transaction(async client => {
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+          const child = new Objects(this.db, this.model, access, client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.readBatch(refs);
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     const visible: ObjectData[] = [];
     for (const [type, ids] of byType) {
@@ -829,21 +860,38 @@ export class Objects {
   private async readObject(input: ObjectRef): Promise<ObjectData> {
     if(this.client===this.db.pool&&Object.values(this.model.object(input.type).properties).some(property=>property.derived)) {
       const access=await this.access.fork();
-      const result=await this.db.transaction(async client=>{
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
-        const child = new Objects(this.db,this.model,access,client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.read(input);
-      });
-      if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);return result;
+      let adopted = false;
+      try {
+        const result=await this.db.transaction(async client=>{
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
+          const child = new Objects(this.db,this.model,access,client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.read(input);
+        });
+        if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     return new DerivedProperties(this).enrich(await this.readStored(input));
   }
   async query(input: Query): Promise<{ items: ObjectData[]; cursor?: string }> {
     this.requireExclusive('set query');
     const args = querySchema.parse(input);
-    if (args.asOf) return queryObjectsAsOf(this, args, args.asOf);
+    if (args.asOf) {
+      const result = await queryObjectsAsOf(this, args, args.asOf);
+      const viewLabel = this.model.interfaces.get(args.type)?.classification;
+      if (this.access.canSeeModelData(viewLabel)) {
+        const fields = queryFields(args);
+        const types = this.model.concreteTypes(args.type).filter(type => this.access.canRead(this.model, type));
+        this.observeQueryFields(args.type, types, fields);
+        this.recordSetQueryFields(args.type, types, fields);
+      }
+      return result;
+    }
     return observeDecisionRead(this, { kind: 'query', input: args }, () => this.queryPage(args), observedPage);
   }
   /**
@@ -898,11 +946,17 @@ export class Objects {
    */
   private async kernelQuery(kernel: KernelClient, args: z.output<typeof querySchema>, offset: number) {
     const fork = await this.access.fork();
-    const result = await queryWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { query: args, offset });
-    if (!result) return undefined;
-    if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Query permissions changed');
-    this.access.adoptReads(fork);
-    return result;
+    let adopted = false;
+    try {
+      const result = await queryWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { query: args, offset });
+      if (!result) return undefined;
+      if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Query permissions changed');
+      this.access.adoptReads(fork);
+      adopted = true;
+      return result;
+    } finally {
+      if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(fork);
+    }
   }
   private shadowQuery(kernels: KernelUse, args: z.output<typeof querySchema>) {
     const offset = args.cursor ? referenceOffset(args.cursor) : 0;
@@ -954,14 +1008,21 @@ export class Objects {
     if(!args.filter&&!args.orderBy&&!derived&&!fields.some(field=>field.includes('.')))return this.queryStored(args, among);
     if(this.client===this.db.pool) {
       const access=await this.access.fork();
-      const result=await this.db.transaction(async client=>{
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
-        const child = new Objects(this.db,this.model,access,client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.queryObjects(args,complete,among);
-      });
-      if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Query permissions changed');
-      this.access.adoptReads(access);return result;
+      let adopted = false;
+      try {
+        const result=await this.db.transaction(async client=>{
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
+          const child = new Objects(this.db,this.model,access,client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.queryObjects(args,complete,among);
+        });
+        if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Query permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     const evaluator = new DerivedProperties(this);
     const definitions = this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties;
@@ -983,7 +1044,11 @@ export class Objects {
       const candidates: ObjectData[] = [], all: ObjectData[] = [];
       let cursor: string | undefined;
       do {
-        const page = await this.queryStored({ type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor }, among);
+        const page = await this.queryStoredWithFields(
+          { type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor },
+          among,
+          fields,
+        );
         for (const item of page.items) {
           candidates.push(args.type === item.ref.type ? item : await this.readStored(item.ref));
           if (candidates.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 complete candidate objects', { details: { limit: 10000 } });
@@ -1022,6 +1087,41 @@ export class Objects {
     if (!this.access.canSeeModelData(label)) return false;
     this.access.observeClassification(label);
     return true;
+  }
+  private observeQueryFields(view: string, types: readonly string[], fields: readonly string[]) {
+    const roots = [...new Set(fields.map(field => field.split('.')[0]!))];
+    for (const root of roots) {
+      if (!this.visibleViewField(view, root)) continue;
+      for (const type of types) {
+        const local = this.model.propertyName(type, view, root);
+        if (local !== undefined) {
+          this.access.cellRule(this.model, type, local);
+        }
+      }
+    }
+  }
+  private recordSetQueryFields(view: string, types: readonly string[], fields: readonly string[]) {
+    if (!this.access.capturingObjectReads) return;
+    const roots = [...new Set(fields.map(field => field.split('.')[0]!))];
+    for (const type of types) {
+      const locals: string[] = [];
+      for (const root of roots) {
+        if (!this.visibleViewField(view, root)) continue;
+        const local = this.model.propertyName(type, view, root);
+        if (local !== undefined) locals.push(local);
+      }
+      this.access.recordSetQuery(this.model, type, locals);
+    }
+  }
+  private checkQueryCells(record: ObjectData, view: string, fields: readonly string[]) {
+    const roots = [...new Set(fields.map(field => field.split('.')[0]!))];
+    for (const root of roots) {
+      if (!this.visibleViewField(view, root)) continue;
+      const local = this.model.propertyName(record.ref.type, view, root);
+      if (local !== undefined) {
+        this.access.cell(this.model, record.ref.type, local, record.properties);
+      }
+    }
   }
   private mayUseStoredFields(view: string, types: string[], fields: string[]) {
     return types.every(type => type !== scenarioMetadataType && !processLogTarget(this.model, type)
@@ -1139,16 +1239,18 @@ export class Objects {
       && args.orderBy.every(item => supportsStoredOrder(this.model.propertyPath(args.type, item.property)));
   }
 
-  /** PostgreSQL checks each stored ORDER BY cell before it reads any rows, including for an empty result. */
+  /** Query execution checks each referenced ORDER BY cell before it reads any rows, including for an empty result. */
   recordsStoredOrderFields(args: z.output<typeof querySchema>) {
-    const types = this.model.concreteTypes(args.type);
-    return this.supportsScalarFilter(args, types) && this.supportsScalarOrder(args, types);
+    return Boolean(args.orderBy?.length);
   }
   private async scalarCandidates(args: z.output<typeof querySchema>, among?: readonly string[]) {
     const types = this.model.concreteTypes(args.type);
     if (!this.supportsScalarFilter(args, types)) return undefined;
     const selection = await this.storedSelection(args, false, among);
     if (!selection) return { objects: [], ordered: true };
+    const fields = queryFields(args);
+    this.observeQueryFields(args.type, selection.types, fields);
+    this.recordSetQueryFields(args.type, selection.types, fields);
     const { values, bind, clauses, property, tables } = selection;
     if (args.filter) clauses.push(storedPredicate(args.filter, property, bind));
     const ordered = this.supportsScalarOrder(args, types);
@@ -1160,10 +1262,20 @@ export class Objects {
     if (result.rows.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 matching objects', { details: { limit: 10000 } });
     const records = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(records);
-    return { objects: records.map(record => this.visible(record)), ordered };
+    return {
+      objects: records.map(record => {
+        const visible = this.visible(record);
+        this.checkQueryCells(record, args.type, fields);
+        return visible;
+      }),
+      ordered,
+    };
   }
   /** `among` restricts the query to those object ids of its type. */
   async queryStored(input: Query, among?: readonly string[]):Promise<{items:ObjectData[];cursor?:string}> {
+    return this.queryStoredWithFields(input, among, []);
+  }
+  private async queryStoredWithFields(input: Query, among?: readonly string[], extraFields: readonly string[] = []):Promise<{items:ObjectData[];cursor?:string}> {
     if (input.type === scenarioMetadataType || input.type === scenarioInterfaceName && this.model.interfaces.has(scenarioInterfaceName)) {
       this.requireExclusive('set query');
       if (input.intervalOverlap) throw new Conflict('Time windows require stored date-time properties');
@@ -1174,6 +1286,9 @@ export class Objects {
     if (!args.from) this.requireExclusive('set query');
     const selection = await this.storedSelection(args, false, among);
     if (!selection) return { items: [], cursor: undefined };
+    const referencedFields = [...new Set([...queryFields(args), ...extraFields])];
+    this.observeQueryFields(args.type, selection.types, referencedFields);
+    this.recordSetQueryFields(args.type, selection.types, referencedFields);
     if (args.from) await this.lockRelationshipTargets(args.from.object, args.from.link, args.from.as);
     const { values, bind, clauses, tables, types } = selection;
     const queryDigest = digest({ ...args, cursor: undefined, owner: this.owner, scopes: this.effectiveReadScopes, release: this.model.release, scenario: this.model.scenario ?? null });
@@ -1186,11 +1301,18 @@ export class Objects {
     const records = result.rows.slice(0, args.limit).map(row => this.row(row));
     await this.linkedSecurityReads(records);
     const fields = args.select ?? Object.keys(this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties).filter(field=>types.some(type=>{const local=this.model.propertyName(type,args.type,field);return local&&!this.model.object(type).properties[local]?.derived;}));
-    const items = records.map(object => { this.access.readRow(this.model,object.ref.type,object.properties); return { ...object, properties: Object.fromEntries(fields.flatMap(field => {
-      const local = this.model.propertyName(object.ref.type, args.type, field);
-      if (local === undefined) return [];
-      return [[field, this.storedViewValue(object, args.type, field, local)]];
-    })) }; });
+    const items = records.map(object => {
+      this.access.readRow(this.model, object.ref.type, object.properties);
+      this.checkQueryCells(object, args.type, referencedFields);
+      return {
+        ...object,
+        properties: Object.fromEntries(fields.flatMap(field => {
+          const local = this.model.propertyName(object.ref.type, args.type, field);
+          if (local === undefined) return [];
+          return [[field, this.storedViewValue(object, args.type, field, local)]];
+        })),
+      };
+    });
     const last = records.at(-1)?.ref;
     return { items, cursor: result.rows.length > args.limit && last ? Buffer.from(JSON.stringify({ query: queryDigest, ...last })).toString('base64url') : undefined };
   }
@@ -1219,6 +1341,8 @@ export class Objects {
     for (const field of fields) this.model.propertyPath(start, field);
     const selection = await this.storedSelection(args, hops.length > 0);
     if (!selection) return undefined;
+    this.observeQueryFields(start, selection.types, fields);
+    this.recordSetQueryFields(start, selection.types, fields);
     const { values, bind, clauses, tables } = selection;
     if (this.access.canSeeModelData(this.model.document.classification)) {
       this.access.observeClassification(this.model.document.classification);
@@ -1237,6 +1361,7 @@ export class Objects {
         if (as) this.access.definition(this.model, 'interface', as, true);
         this.access.definition(this.model, 'link', nav.link, true);
         this.access.read(this.model, nav.target);
+        this.recordSetQueryFields(nav.target, [nav.target], []);
         const hopScopes = this.scopesForType(nav.target);
         if (!hopScopes.length) return undefined;
         const hopScopesParam = bind(hopScopes);
@@ -1273,6 +1398,8 @@ export class Objects {
   }
   async readStoredSet(input: Query, path: readonly { link: string; as?: string }[], limit: number) {
     this.requireExclusive('set query');
+    const args = querySchema.parse(input);
+    const fields = queryFields(args);
     const selection = await this.storedSetSelection(input, path);
     if (!selection || Object.values(this.model.object(selection.type).properties).some(property => property.derived)) return undefined;
     const { prefix, relation, filter, values, bind } = selection;
@@ -1280,7 +1407,12 @@ export class Objects {
       ${filter} LIMIT ${bind(limit + 1)}`, values, path.length > 0);
     if (result.rows.length > limit) throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit } });
     this.recordSetRead();
-    return result.rows.map(row => this.visible(this.row(row)));
+    return result.rows.map(row => {
+      const record = this.row(row);
+      const visible = this.visible(record);
+      if (!path.length) this.checkQueryCells(record, args.type, fields);
+      return visible;
+    });
   }
   /** Keep eligible set membership and reduction inside PostgreSQL. */
   async aggregateStored(input: Query, view: string | undefined, groupBy: string[], metrics: Record<string, Metric>, groupLimit: number,
@@ -1296,6 +1428,8 @@ export class Objects {
     if (!this.mayUseStoredFields(outputView, [type], groupFields)) return undefined;
     for (const field of groupFields) this.model.propertyPath(outputView, field);
     if (metricEntries.some(([, metric]) => metric.op !== 'count' && !isNumeric(this.model.propertyPath(outputView, metric.property)))) return undefined;
+    this.observeQueryFields(outputView, [type], groupFields);
+    this.recordSetQueryFields(outputView, [type], groupFields);
     const groups = groupBy.map((field, index) => `NULLIF(${property(field, outputView)},'null'::jsonb) AS g${index}`);
     const aggregates = metricEntries.map(([, metric], index) => {
       const field = metric.property ? `NULLIF(${property(metric.property, outputView)},'null'::jsonb)` : '*';
@@ -1348,6 +1482,7 @@ export class Objects {
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
     const sourcePolicy = this.access.rowSql(this.model, sourceType, values, 's.properties');
     const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    this.recordSetQueryFields(nav.target, [nav.target], []);
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C") o.type,o.id,o.revision,o.properties
       FROM ${tables.links} l
       JOIN ${tables.objects} s ON s.projection=l.projection AND s.owner=COALESCE(l.${from}_scope, l.owner) AND s.owner=ANY($8::text[]) AND (s.type,s.id)=(l.${from}_type,l.${from}_id)
@@ -1459,11 +1594,17 @@ export class Objects {
   /** The targets from the kernel, read with a fork of the access as `kernelQuery` reads a page. */
   private async kernelFollow(kernel: KernelClient, ref: ObjectRef, link: string, view: string, maximum: number) {
     const fork = await this.access.fork();
-    const targets = await followWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { ref, link, view, maximum });
-    if (!targets) return undefined;
-    if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Derived result permissions changed');
-    this.access.adoptReads(fork);
-    return targets;
+    let adopted = false;
+    try {
+      const targets = await followWithKernel(kernel, this.model, fork, new Objects(this.db, this.model, fork), { ref, link, view, maximum });
+      if (!targets) return undefined;
+      if (!await fork.canReturn(fork.dataRequirements())) throw new Conflict('Derived result permissions changed');
+      this.access.adoptReads(fork);
+      adopted = true;
+      return targets;
+    } finally {
+      if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(fork);
+    }
   }
   /** A mandatory relationship guard needs to distinguish a complete empty result from filtered targets. */
   async readCompleteRelationship(ref: ObjectRef, link: string): Promise<{ items: ObjectData[]; complete: boolean }> {
@@ -1496,14 +1637,21 @@ export class Objects {
     const nav = this.model.navigation(ref.type, link, view);
     if(this.client===this.db.pool&&[ref.type,nav.target].some(type=>Object.values(this.model.object(type).properties).some(property=>property.derived))) {
       const access=await this.access.fork();
-      const result=await this.db.transaction(async client=>{
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
-        const child = new Objects(this.db,this.model,access,client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.follow(ref,link,view,maximum);
-      });
-      if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);return result;
+      let adopted = false;
+      try {
+        const result=await this.db.transaction(async client=>{
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
+          const child = new Objects(this.db,this.model,access,client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.follow(ref,link,view,maximum);
+        });
+        if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     this.lastReadOwner = undefined;
     await this.read(ref); this.access.read(this.model, nav.target); this.access.rowRule(this.model, nav.target); this.access.definition(this.model, 'link', nav.link);
@@ -1541,6 +1689,7 @@ export class Objects {
     const sourceOwner = await this.sourceOwnerFor(ref);
     const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes, ...(sourceOwner ? [sourceOwner] : [])];
     const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
+    this.recordSetQueryFields(nav.target, [nav.target], []);
     const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
     const limit = values.push(maximum + 1);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
@@ -1570,15 +1719,21 @@ export class Objects {
       )
     ) {
       const access = await this.access.fork();
-      const result = await this.db.transaction(async client => {
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-        const child = new Objects(this.db, this.model, access, client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.followPageObjects(ref, link, view, controls);
-      });
-      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);
-      return result;
+      let adopted = false;
+      try {
+        const result = await this.db.transaction(async client => {
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+          const child = new Objects(this.db, this.model, access, client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.followPageObjects(ref, link, view, controls);
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
 
     this.lastReadOwner = undefined;
@@ -1633,6 +1788,8 @@ export class Objects {
 
     // Check whether all requested orderBy keys can be pushed into PostgreSQL keyset pagination.
     const orderProps = orderKeys.filter(k => k.kind !== 'ref_id').map(k => k.property);
+    this.observeQueryFields(nav.target, [nav.target], orderProps);
+    this.recordSetQueryFields(nav.target, [nav.target], orderProps);
     const canSqlOrder = orderKeys.every(k => !k.derived)
       && (orderProps.length === 0 || this.mayUseStoredFields(nav.target, [nav.target], orderProps));
 
@@ -1766,7 +1923,11 @@ export class Objects {
     const pageRows = resultRows.slice(0, controls.limit);
     const rawRecords = pageRows.map(row => this.row(row));
     await this.linkedSecurityReads(rawRecords);
-    const visibleTargets = rawRecords.map(record => this.visible(record));
+    const visibleTargets = rawRecords.map(record => {
+      const visible = this.visible(record);
+      this.checkQueryCells(record, nav.target, orderProps);
+      return visible;
+    });
     let items = visibleTargets;
     const hasDerived = Object.values(this.model.object(nav.target).properties).some(property => property.derived);
     if (hasDerived && visibleTargets.length) {
@@ -1942,8 +2103,13 @@ export class Objects {
     }
     const rawRecords = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(rawRecords);
+    const orderProps = orderKeys.filter(k => k.kind !== 'ref_id').map(k => k.property);
     const evaluator = new DerivedProperties(this);
-    const visibleTargets = rawRecords.map(record => this.visible(record));
+    const visibleTargets = rawRecords.map(record => {
+      const visible = this.visible(record);
+      this.checkQueryCells(record, nav.target, orderProps);
+      return visible;
+    });
     await evaluator.prefetch(visibleTargets);
     const enriched = await Promise.all(visibleTargets.map(object => evaluator.enrich(object)));
     enriched.sort((left, right) => compareFollowObjects(left, right, orderKeys));
@@ -2034,20 +2200,27 @@ export class Objects {
       && Object.values(this.model.object(sourceType).properties).some(property => property.derived);
     if (this.client === this.db.pool && (targetHasDerived || (!options.sourcesVerified && sourceHasDerived))) {
       const access = await this.access.fork();
-      const result = await this.db.transaction(async client => {
-        await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
-        const child = new Objects(this.db, this.model, access, client);
-        if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-        return child.followBatch(sources, link, sourceType, effectiveView, options);
-      });
-      if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
-      this.access.adoptReads(access);
-      return result;
+      let adopted = false;
+      try {
+        const result = await this.db.transaction(async client => {
+          await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+          const child = new Objects(this.db, this.model, access, client);
+          if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+          return child.followBatch(sources, link, sourceType, effectiveView, options);
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+        this.access.adoptReads(access);
+        adopted = true;
+        return result;
+      } finally {
+        if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
+      }
     }
     this.access.read(this.model, sourceType);
     if (sourceType !== scenarioMetadataType) this.access.rowRule(this.model, sourceType);
     this.access.read(this.model, nav.target);
     this.access.definition(this.model, 'link', nav.link);
+    if (nav.target !== scenarioMetadataType) this.recordSetQueryFields(nav.target, [nav.target], []);
     const label = this.model.links.get(nav.link)?.classification;
     if (!this.access.canSeeModelData(label)) return { bySource, targetOwners, truncated: false };
     this.access.observeClassification(label);

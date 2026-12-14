@@ -31,6 +31,7 @@ import { initializeComputeRegistry } from './compute-registry.js';
 import { initializeSolutionPackages } from './solution-packages.js';
 import { initializeComponentPackages } from './component-packages.js';
 import { initializeAiFdeApplyOutbox } from './aifde-apply-outbox.js';
+import { initializeWorkflowTrials } from './workflow-trials.js';
 import { initializeSchemaMigrations } from './online-migration.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeTimeSeries } from './time-series-sync.js';
@@ -1156,6 +1157,7 @@ export class Database {
       `CREATE INDEX IF NOT EXISTS ${index.name} ON ${s}.${index.table} ${index.definition}`).join(';'));
     await initializeComponentPackages(this);
     await initializeAiFdeApplyOutbox(this);
+    await initializeWorkflowTrials(this);
     await initializeSchemaMigrations(this);
     await initializeInboundListeners(this);
     await initializeTimeSeries(this);

@@ -1,0 +1,1658 @@
+import { canonicalizeArtifactJson, computeArtifactDigestHex } from './ai-fde-drawer.js';
+
+export const EVOLVE_GOAL_KINDS = [
+  {
+    id: 'migrate_model',
+    label: '模型迁移',
+    enLabel: 'Migrate Model',
+    objective: 'target_model_keep_quality',
+    description: '将认知步骤迁移到目标已核准模型，同时保持校验与评估质量不低于基线。',
+  },
+  {
+    id: 'reduce_cost',
+    label: '降低成本',
+    enLabel: 'Reduce Cost',
+    objective: 'minimize_cost',
+    description: '在满足质量与安全约束的前提下，优先降低单次调用成本与 Token 消耗。',
+  },
+  {
+    id: 'reduce_latency',
+    label: '降低延迟',
+    enLabel: 'Reduce Latency',
+    objective: 'minimize_latency',
+    description: '在满足校验通过率的前提下，缩短端到端认知步骤执行延迟。',
+  },
+  {
+    id: 'improve_eval_score',
+    label: '提升评估分',
+    enLabel: 'Improve Eval Score',
+    objective: 'maximize_quality',
+    description: '重点优化提示词与模型选择，提高校验通过率与自定义 Ontology Edits 评估得分。',
+  },
+  {
+    id: 'custom',
+    label: '自定义目标',
+    enLabel: 'Custom Goal',
+    objective: 'balanced',
+    description: '在质量、成本与延迟之间综合权衡，并遵循自定义的演进指令。',
+  },
+];
+
+export const EVOLVE_SPECIALIST_ROLES = [
+  { id: 'orchestrator', label: '编排器', enLabel: 'Orchestrator', isRoot: true },
+  { id: 'analysis', label: '分析专家', enLabel: 'Analysis', isRoot: false },
+  { id: 'test_creation', label: '用例构建专家', enLabel: 'Test Creation', isRoot: false },
+  { id: 'model_swapping', label: '模型切换专家', enLabel: 'Model Swapping', isRoot: false },
+  { id: 'prompt_engineering', label: '提示词工程专家', enLabel: 'Prompt Engineering', isRoot: false },
+  { id: 'evaluation', label: '评估专家', enLabel: 'Evaluation', isRoot: false },
+  { id: 'proposal_writing', label: '提案撰写专家', enLabel: 'Proposal Writing', isRoot: false },
+];
+
+export const EVOLVE_RUN_STATUS_META = {
+  created: { label: '已创建', enLabel: 'Created', tone: 'neutral' },
+  running: { label: '运行中', enLabel: 'Running', tone: 'info' },
+  proposal_ready: { label: '提案就绪', enLabel: 'Proposal Ready', tone: 'warning' },
+  completed_no_improvement: { label: '无更优候选', enLabel: 'No Improvement', tone: 'neutral' },
+  budget_exhausted: { label: '预算已用尽', enLabel: 'Budget Exhausted', tone: 'warning' },
+  stale_base: { label: '基线已过期', enLabel: 'Stale Base', tone: 'danger' },
+  applied: { label: '已发布生效', enLabel: 'Applied', tone: 'success' },
+  failed: { label: '运行失败', enLabel: 'Failed', tone: 'danger' },
+  cancelled: { label: '已取消', enLabel: 'Cancelled', tone: 'neutral' },
+};
+
+const GOAL_BY_ID = new Map(EVOLVE_GOAL_KINDS.map((g) => [g.id, g]));
+
+export function formatEvolveStatus(status) {
+  const key = String(status ?? '').trim().toLowerCase();
+  return EVOLVE_RUN_STATUS_META[key] ?? { label: key || '未知', enLabel: key || 'Unknown', tone: 'neutral' };
+}
+
+export function formatDeltaMetric(baseline, candidate, options = {}) {
+  const { unit = '', lowerIsBetter = false, precision = 1 } = options;
+  if (typeof baseline !== 'number' || !Number.isFinite(baseline) || typeof candidate !== 'number' || !Number.isFinite(candidate)) {
+    return { text: '—', tone: 'neutral', pct: null };
+  }
+  const diff = candidate - baseline;
+  const pct = baseline !== 0 ? (diff / Math.abs(baseline)) * 100 : null;
+  const sign = diff > 0 ? '+' : '';
+  const pctStr = pct !== null && Number.isFinite(pct) ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : '';
+  const text = `${sign}${diff.toFixed(precision)}${unit}${pctStr}`;
+  if (Math.abs(diff) < 1e-9) return { text: '0', tone: 'neutral', pct: 0 };
+  const improved = lowerIsBetter ? diff < 0 : diff > 0;
+  return { text, tone: improved ? 'success' : 'danger', pct };
+}
+
+export function computeLineDiff(beforeText, afterText) {
+  const left = String(beforeText ?? '').split('\n');
+  const right = String(afterText ?? '').split('\n');
+  const rows = [];
+  let i = 0;
+  let j = 0;
+  while (i < left.length || j < right.length) {
+    if (i < left.length && j < right.length && left[i] === right[j]) {
+      rows.push({ kind: 'context', text: left[i] });
+      i += 1;
+      j += 1;
+    } else if (j < right.length && (i >= left.length || left[i] !== right[j])) {
+      // Look ahead one line to minimize noise.
+      if (i < left.length && j + 1 < right.length && left[i] === right[j + 1]) {
+        rows.push({ kind: 'added', text: right[j] });
+        j += 1;
+      } else if (j < right.length && i + 1 < left.length && left[i + 1] === right[j]) {
+        rows.push({ kind: 'removed', text: left[i] });
+        i += 1;
+      } else {
+        if (i < left.length) {
+          rows.push({ kind: 'removed', text: left[i] });
+          i += 1;
+        }
+        if (j < right.length) {
+          rows.push({ kind: 'added', text: right[j] });
+          j += 1;
+        }
+      }
+    } else if (i < left.length) {
+      rows.push({ kind: 'removed', text: left[i] });
+      i += 1;
+    }
+  }
+  return rows;
+}
+
+export function computeEvolveBriefPreview(draft) {
+  const goalMeta = GOAL_BY_ID.get(draft.goalKind) ?? EVOLVE_GOAL_KINDS[0];
+  const wfLabel = draft.workflowName || draft.workflowId || '目标工作流';
+  const baseRev = draft.baseRevision != null ? `rev ${draft.baseRevision}` : 'published revision';
+  const valDesc =
+    draft.validationKind === 'suite'
+      ? `Evaluation dataset (${draft.datasetId || 'selected dataset'})`
+      : `${draft.representativeCount || 10} representative fixture cases${draft.objectSetId ? ` from set ${draft.objectSetId}` : ''}`;
+  const modelList =
+    Array.isArray(draft.allowedModels) && draft.allowedModels.length > 0
+      ? draft.allowedModels.map((m) => `${m.provider}/${m.model ?? m.name}`).join(', ')
+      : '(no cleared driver-supported models selected)';
+  const promptFields =
+    Array.isArray(draft.allowedPromptFields) && draft.allowedPromptFields.length > 0
+      ? draft.allowedPromptFields.join(', ')
+      : 'systemPrompt, goal';
+  return [
+    `Evolve Foundry workflow "${wfLabel}" (${baseRev}) with goal: ${goalMeta.enLabel} (${goalMeta.objective}).`,
+    draft.goalText ? `Instructions: ${draft.goalText}` : null,
+    draft.goalKind === 'migrate_model' && draft.targetModel
+      ? `Target model: ${draft.targetModel.provider}/${draft.targetModel.name}.`
+      : null,
+    `Validation strategy: ${valDesc}. Always compare side by side against baseline (${baseRev}) via ontology_trial_workflow_step in isolated trial Scenarios.`,
+    `Allowed cleared models: ${modelList}.`,
+    `Editable prompt fields: ${promptFields}. Keep all actions, functions, validation, reviewers, and mergeAction structurally immutable.`,
+    `Limits: max ${draft.maxIterations || 5} iterations, max ${draft.maxCases || 10} cases, max spend $${Number(draft.maxSpendUsd || 5).toFixed(2)}.`,
+    `End with a four-eyes workflow_revision proposal carrying baseline vs candidate evidence, confidence assessment, and limitations.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export const EVOLVE_ALLOWED_PROMPT_FIELDS = Object.freeze(['systemPrompt', 'goal']);
+
+export function buildEvolveRunPayload(draft, defaults = {}) {
+  const allowedModels = (Array.isArray(draft.allowedModels) ? draft.allowedModels : []).map((m) => ({
+    provider: m.provider,
+    name: m.name ?? m.model,
+  }));
+  const filteredPromptFields = (Array.isArray(draft.allowedPromptFields) ? draft.allowedPromptFields : []).filter((f) =>
+    EVOLVE_ALLOWED_PROMPT_FIELDS.includes(f),
+  );
+  const goal = {
+    kind: draft.goalKind || 'improve_eval_score',
+    text: String(draft.goalText || '').trim() || (GOAL_BY_ID.get(draft.goalKind)?.description ?? ''),
+    ...(draft.goalKind === 'migrate_model' && draft.targetModel
+      ? { target_model: { provider: draft.targetModel.provider, name: draft.targetModel.name ?? draft.targetModel.model } }
+      : {}),
+  };
+  const validation =
+    draft.validationKind === 'suite'
+      ? { kind: 'suite', dataset_id: draft.datasetId }
+      : {
+          kind: 'representative_cases',
+          ...(draft.objectSetId ? { object_set: draft.objectSetId } : {}),
+          count: Math.max(1, Math.min(50, Number(draft.representativeCount) || 10)),
+        };
+  return {
+    title: String(draft.title || '').trim() || `${draft.workflowName || 'Workflow'} · ${GOAL_BY_ID.get(draft.goalKind)?.label ?? '演进'}`,
+    target: {
+      ...(defaults.mcpServerId ? { mcp_server_id: defaults.mcpServerId } : {}),
+      workflow_id: draft.workflowId,
+      base_revision: String(draft.baseRevision),
+      ...(draft.stepId ? { step_id: draft.stepId } : {}),
+      ...(draft.ontology || defaults.ontology ? { target_ontology: draft.ontology || defaults.ontology } : {}),
+    },
+    goal,
+    validation,
+    limits: {
+      allowed_models: allowedModels,
+      allowed_prompt_fields:
+        filteredPromptFields.length > 0 ? filteredPromptFields : [...EVOLVE_ALLOWED_PROMPT_FIELDS],
+      max_iterations: Math.max(1, Math.min(20, Number(draft.maxIterations) || 5)),
+      max_cases: Math.max(1, Math.min(50, Number(draft.maxCases) || 10)),
+      max_spend_usd: Math.max(0.1, Math.min(100, Number(draft.maxSpendUsd) || 5)),
+    },
+    brief: String(draft.brief || '').trim() || computeEvolveBriefPreview(draft),
+  };
+}
+
+/**
+ * Strict UI role gating for AIP Evolve proposals (server-side still enforces fail-closed):
+ * - Approve / Reject: ONLY for an independent Approver distinct from requester (`created_by`).
+ * - Apply (publish): ONLY after `approved` AND caller holds `manage_definition` (`canPublishWorkflows`).
+ * - Resume: available for non-applied / non-cancelled proposals or stale_base runs.
+ */
+export function computeProposalPermissions({
+  proposal,
+  run,
+  currentOwner,
+  membership,
+  reviewerTokenProvided = false,
+  reviewerTokenConfigured = false,
+}) {
+  const status = String(proposal?.status ?? '').trim().toLowerCase();
+  const createdBy = String(proposal?.created_by ?? proposal?.createdBy ?? proposal?.creator_id ?? '').trim();
+  const viewer = String(currentOwner ?? '').trim();
+  const serverCanApprove = proposal?.viewer_can_approve ?? proposal?.viewerCanApprove;
+  const isSelf = Boolean(createdBy && viewer && createdBy.toLowerCase() === viewer.toLowerCase());
+  const hasDistinctReviewerCredential = Boolean(reviewerTokenProvided || reviewerTokenConfigured);
+  const canActAsIndependentReviewer =
+    hasDistinctReviewerCredential ||
+    serverCanApprove === true ||
+    (serverCanApprove !== false && !isSelf);
+
+  const pendingReview = status === 'awaiting_human_approval' || status === 'requires_action' || status === 'draft';
+  const canApprove = Boolean(proposal && pendingReview && canActAsIndependentReviewer);
+  const canReject = Boolean(proposal && pendingReview && canActAsIndependentReviewer);
+  const canPublish = Boolean(membership?.canPublishWorkflows === true);
+  const canApply = Boolean(proposal && status === 'approved' && canPublish);
+  const runStatus = String(run?.status ?? '').trim().toLowerCase();
+  const canResume = Boolean(
+    run &&
+      runStatus !== 'applied' &&
+      runStatus !== 'cancelled' &&
+      status !== 'applied',
+  );
+
+  let approveDisabledReason = null;
+  if (!proposal) approveDisabledReason = '尚未生成提案';
+  else if (!pendingReview) approveDisabledReason = `当前提案状态为 ${status}`;
+  else if (!hasDistinctReviewerCredential && isSelf) {
+    approveDisabledReason = '四眼原则：发起人不可自行批准，请切换独立审阅人身份或提供审阅人令牌';
+  } else if (!hasDistinctReviewerCredential && serverCanApprove === false) {
+    approveDisabledReason = proposal?.viewer_approval_block_reason ?? '当前身份无审阅批准权限，请提供独立审阅人令牌';
+  }
+
+  let applyDisabledReason = null;
+  if (!proposal) applyDisabledReason = '尚未生成提案';
+  else if (status !== 'approved') applyDisabledReason = '必须先由独立审阅人批准（Approved）后才能发布';
+  else if (!canPublish) applyDisabledReason = '需要 manage_definition 与 ontology:write 权限才能发布工作流候选版本';
+
+  return {
+    canApprove,
+    canReject,
+    canApply,
+    canResume,
+    isSelf,
+    approveDisabledReason,
+    applyDisabledReason,
+  };
+}
+
+function normalizeArrayResponse(data, keys = ['items', 'runs', 'datasets', 'packs']) {
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === 'object') {
+    for (const k of keys) {
+      if (Array.isArray(data[k])) return data[k];
+    }
+  }
+  return [];
+}
+
+function extractModelLabel(llmOrModel) {
+  if (!llmOrModel || typeof llmOrModel !== 'object') return '默认模型（未配置）';
+  const m = llmOrModel.model && typeof llmOrModel.model === 'object' ? llmOrModel.model : llmOrModel;
+  if (m.provider && (m.name || m.model)) return `${m.provider}/${m.name ?? m.model}`;
+  return '默认模型';
+}
+
+function statusPill(element, text, tone = 'neutral') {
+  return element('span', { class: `evolve-pill evolve-pill-${tone}` }, text);
+}
+
+export async function renderAipEvolvePage(container, ctx) {
+  const { element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state } = ctx;
+
+  const ui = {
+    view: 'list', // 'list' | 'new' | 'review' | 'run' | 'proposal'
+    loading: false,
+    aifdeStatus: null,
+    evolvePackInstalled: null,
+    workflows: [],
+    clearedModels: null,
+    evalDatasets: [],
+    objectSets: [],
+    runs: [],
+    activeRunId: null,
+    activeRunDetail: null,
+    activeGraph: null,
+    activeReceipt: null,
+    activeBaseSnapshot: null,
+    activeCandidateSnapshot: null,
+    reviewerToken: '',
+    reviewComment: '',
+    resumeInstructions: '',
+    resumeRebaseRevision: '',
+    lastApplyOutcome: null,
+    draft: {
+      workflowId: '',
+      workflowName: '',
+      baseRevision: null,
+      stepId: '',
+      targetType: '',
+      ontology: state.ontology || '',
+      title: '',
+      goalKind: 'improve_eval_score',
+      goalText: '',
+      targetModel: null,
+      validationKind: 'representative_cases',
+      datasetId: '',
+      objectSetId: '',
+      representativeCount: 10,
+      allowedModels: [],
+      allowedPromptFields: ['systemPrompt', 'goal'],
+      maxIterations: 5,
+      maxCases: 10,
+      maxSpendUsd: 5,
+      brief: '',
+    },
+  };
+
+  const aifdeFetch = async (path, options = {}) => {
+    const { method = 'GET', body, headers = {} } = options;
+    const response = await fetch('/workbench/aifde' + path, {
+      method,
+      headers: {
+        ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...headers,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text };
+    }
+    if (!response.ok) {
+      const err = new Error(data?.error || `请求失败（HTTP ${response.status}）`);
+      err.status = response.status;
+      err.code = data?.code;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  };
+
+  const safeService = async (op, input = {}, fallback = null) => {
+    try {
+      return await service(op, input);
+    } catch {
+      return fallback;
+    }
+  };
+
+  const loadBootstrapData = async () => {
+    const [statusRes, wfRes, clearedRes, setsRes] = await Promise.all([
+      aifdeFetch('/status').catch(() => ({ configured: false, healthy: false, mode: 'local_foundry_only' })),
+      safeService('workflows', {}, { items: [] }),
+      safeService('list_cleared_models', {}, { clearedModels: [], allowedModels: [], driverModels: [] }),
+      safeService('list_sets', {}, { items: [] }),
+    ]);
+    ui.aifdeStatus = statusRes;
+    ui.workflows = Array.isArray(wfRes?.items) ? wfRes.items : [];
+    ui.clearedModels = clearedRes;
+    ui.objectSets = Array.isArray(setsRes?.items) ? setsRes.items : [];
+
+    if (statusRes?.configured && statusRes?.healthy) {
+      const [runsRes, dsRes, packsRes] = await Promise.all([
+        aifdeFetch('/evolve/runs').catch(() => []),
+        aifdeFetch('/eval/datasets').catch(() => []),
+        aifdeFetch('/packs').catch(() => null),
+      ]);
+      ui.runs = normalizeArrayResponse(runsRes, ['items', 'runs']);
+      ui.evalDatasets = normalizeArrayResponse(dsRes, ['items', 'datasets']);
+      if (packsRes !== null) {
+        const packs = normalizeArrayResponse(packsRes, ['items', 'installations', 'packs']);
+        ui.evolvePackInstalled = packs.some((p) => {
+          const status = String(p?.status ?? '').trim().toLowerCase();
+          if (status === 'archived') return false;
+          const id = String(p?.pack_id ?? p?.id ?? p?.name ?? '').toLowerCase();
+          return id === 'aip-evolve' || id.includes('aip-evolve');
+        });
+      }
+    } else {
+      ui.runs = [];
+      ui.evalDatasets = [];
+    }
+
+    // Seed default allowedModels from Foundry cleared & driver-supported intersection.
+    if (ui.draft.allowedModels.length === 0 && Array.isArray(ui.clearedModels?.allowedModels)) {
+      ui.draft.allowedModels = ui.clearedModels.allowedModels.map((m) => ({ provider: m.provider, name: m.model }));
+    }
+    if (!ui.draft.workflowId) {
+      const eligible = ui.workflows.find((w) => w?.proposal && w?.publication?.revision);
+      if (eligible) selectDraftWorkflow(eligible);
+    }
+  };
+
+  const selectDraftWorkflow = (wf) => {
+    if (!wf) return;
+    ui.draft.workflowId = wf.id;
+    ui.draft.workflowName = wf.name || wf.id;
+    ui.draft.baseRevision = wf.publication?.revision ?? wf.revision ?? null;
+    ui.draft.stepId = wf.proposal?.name ?? '';
+    ui.draft.targetType = wf.publication?.targetType ?? '';
+    ui.draft.ontology = state.ontology || '';
+  };
+
+  const loadRunContext = async (runId, targetView = 'run') => {
+    ui.activeRunId = runId;
+    ui.lastApplyOutcome = null;
+    ui.activeReceipt = null;
+    ui.activeBaseSnapshot = null;
+    ui.activeCandidateSnapshot = null;
+    const [detail, graph] = await Promise.all([
+      aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}`),
+      aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/graph`).catch(() => null),
+    ]);
+    ui.activeRunDetail = detail;
+    ui.activeGraph = graph;
+
+    // Load full proposal if backend returned fde_proposal_id without inlining the proposal body.
+    const runObj = detail?.run ?? (detail?.id ? detail : null);
+    let proposal = detail?.proposal ?? null;
+    const linkedProposalId =
+      proposal?.id ??
+      runObj?.fde_proposal_id ??
+      runObj?.proposal_id ??
+      graph?.proposal_id ??
+      graph?.fde_proposal_id ??
+      null;
+    if (!proposal && linkedProposalId) {
+      proposal = await aifdeFetch(`/proposals/${encodeURIComponent(linkedProposalId)}`).catch(() => null);
+      if (proposal && ui.activeRunDetail && typeof ui.activeRunDetail === 'object') {
+        ui.activeRunDetail = { ...ui.activeRunDetail, proposal };
+      }
+    }
+
+    // Load full trial receipt directly from Foundry using viewer's own Foundry credentials (Section 7.7).
+    const receiptId =
+      proposal?.verification_receipt?.trial_receipt_id ??
+      proposal?.verification_receipt?.receiptId ??
+      proposal?.evolve_result?.trial_receipt_id ??
+      proposal?.evolve_result?.receiptId ??
+      detail?.artifacts?.find?.((a) => a?.receipt_id || a?.receiptId)?.receipt_id ??
+      detail?.artifacts?.find?.((a) => a?.receipt_id || a?.receiptId)?.receiptId ??
+      null;
+    if (receiptId && /^[0-9a-f-]{36}$/i.test(String(receiptId))) {
+      ui.activeReceipt = await safeService('get_trial_workflow_receipt', { receiptId: String(receiptId) }, null);
+    }
+
+    const wfId = proposal?.artifact?.workflowId ?? proposal?.artifact?.workflow_id ?? runObj?.target?.workflow_id;
+    const baseRevRaw = proposal?.artifact?.baseRevision ?? proposal?.artifact?.base_revision ?? runObj?.target?.base_revision;
+    const candRevRaw = proposal?.artifact?.candidateRevision ?? proposal?.artifact?.candidate_revision;
+    if (wfId && baseRevRaw) {
+      const baseNum = Number(baseRevRaw);
+      if (Number.isInteger(baseNum) && baseNum > 0) {
+        const revInfo = await safeService('inspect_workflow_revisions', { workflowId: wfId, revision: baseNum }, null);
+        ui.activeBaseSnapshot = revInfo?.snapshot ?? null;
+      }
+    }
+    if (wfId && candRevRaw) {
+      const candNum = Number(candRevRaw);
+      if (Number.isInteger(candNum) && candNum > 0) {
+        const candInfo = await safeService('inspect_workflow_revisions', { workflowId: wfId, revision: candNum }, null);
+        ui.activeCandidateSnapshot = candInfo?.snapshot ?? null;
+      }
+    }
+
+    ui.view = targetView;
+    render();
+  };
+
+  const renderConnectionBanner = () => {
+    const status = ui.aifdeStatus;
+    if (!status?.configured) {
+      return element(
+        'div',
+        { class: 'evolve-banner evolve-banner-warning', role: 'status' },
+        element('strong', {}, 'AI FDE 桥接未配置'),
+        element(
+          'span',
+          {},
+          '：当前工作台运行在本地只读模式（请配置 FOUNDRY_AIFDE_URL 与 MDN-Agents 服务以启动多专家 AIP Evolve 运行）。你仍可查看已核准模型与工作流修订版本。',
+        ),
+      );
+    }
+    if (!status?.healthy) {
+      return element(
+        'div',
+        { class: 'evolve-banner evolve-banner-danger', role: 'alert' },
+        element('strong', {}, 'MDN-Agents 服务不可达'),
+        element('span', {}, '：请检查 AI FDE 上游服务健康状态后重试。'),
+      );
+    }
+    const allowedCount = ui.clearedModels?.allowedModels?.length ?? 0;
+    const packLabel =
+      ui.evolvePackInstalled === false
+        ? 'aip-evolve 技能包未安装到当前本体（仍可浏览已有记录）'
+        : ui.evolvePackInstalled === true
+          ? 'aip-evolve 技能包已安装'
+          : 'MDN-Agents 治理桥接已就绪';
+    return element(
+      'div',
+      { class: 'evolve-banner evolve-banner-info', role: 'status' },
+      statusPill(element, packLabel, ui.evolvePackInstalled === false ? 'warning' : 'success'),
+      element('span', { class: 'subtle' }, `已核准且驱动支持的模型：${allowedCount} 个 · 本体：${state.ontology || '—'}`),
+    );
+  };
+
+  const renderRunsListView = () => {
+    const canLaunch = Boolean(ui.aifdeStatus?.configured && ui.aifdeStatus?.healthy);
+    const header = heading(
+      'AIP Evolve',
+      '协调多专家 AI FDE 团队在隔离 Scenario 中真实试验并演进已发布工作流的模型与提示词（New → Review → Evolve → Approve → Apply）。',
+      button('刷新', async () => {
+        await loadBootstrapData();
+        render();
+      }),
+      button(
+        '+ 新建演进',
+        () => {
+          ui.view = 'new';
+          render();
+        },
+        'primary',
+      ),
+    );
+
+    const rows = ui.runs.map((run) => {
+      const st = formatEvolveStatus(run.status);
+      const goalMeta = GOAL_BY_ID.get(run.goal?.kind);
+      const wfName =
+        ui.workflows.find((w) => w.id === run.target?.workflow_id)?.name ??
+        run.target?.workflow_id ??
+        '—';
+      const iterStr = `it ${run.current_iteration ?? 0}/${run.limits?.max_iterations ?? run.max_iterations ?? '?'}`;
+      const resultLabel =
+        run.summary_delta ??
+        (run.status === 'proposal_ready' ? '待审阅提案' : run.status === 'applied' ? '已发布' : iterStr);
+      const actions = element(
+        'div',
+        { class: 'evolve-row-actions' },
+        button('运行图谱', () => loadRunContext(run.id, 'run')),
+        run.fde_proposal_id || run.proposal_id || run.status === 'proposal_ready' || run.status === 'applied' || run.status === 'stale_base'
+          ? button('查看提案', () => loadRunContext(run.id, 'proposal'), 'primary')
+          : null,
+      );
+      return [
+        element('strong', {}, run.title || run.id),
+        `${wfName} (r${run.target?.base_revision ?? '?'})`,
+        goalMeta ? `${goalMeta.label} (${goalMeta.enLabel})` : (run.goal?.kind || '—'),
+        statusPill(element, st.label, st.tone),
+        resultLabel,
+        actions,
+      ];
+    });
+
+    const clearedSummary = surface(
+      element('h3', {}, '当前已核准且驱动支持的模型（Model Egress 交集）'),
+      (ui.clearedModels?.allowedModels ?? []).length > 0
+        ? element(
+            'div',
+            { class: 'evolve-chip-row' },
+            ui.clearedModels.allowedModels.map((m) =>
+              statusPill(element, `${m.provider}/${m.model}`, 'success'),
+            ),
+          )
+        : empty('当前账户没有同时通过 model_clearances 核准且受已安装驱动支持的模型。'),
+    );
+
+    const listBody =
+      rows.length > 0
+        ? surface(table(['演进运行', '目标工作流', '目标', '状态', '进度 / 结果', '操作'], rows))
+        : surface(
+            empty(
+              canLaunch
+                ? '暂无 AIP Evolve 运行记录。点击右上角「+ 新建演进」选择已发布认知工作流启动演进。'
+                : '暂无 AIP Evolve 运行记录。配置并连接 MDN-Agents AI FDE 后即可启动演进。',
+            ),
+          );
+
+    return element('div', { class: 'evolve-page', 'data-testid': 'aip-evolve-list' }, header, renderConnectionBanner(), listBody, clearedSummary);
+  };
+
+  const renderNewStepView = () => {
+    const cognitiveWorkflows = ui.workflows.filter((w) => Boolean(w?.proposal));
+    const selectedWf = cognitiveWorkflows.find((w) => w.id === ui.draft.workflowId) ?? cognitiveWorkflows[0] ?? null;
+    if (selectedWf && ui.draft.workflowId !== selectedWf.id) {
+      selectDraftWorkflow(selectedWf);
+    }
+
+    const wfSelect = select(
+      cognitiveWorkflows.map((w) => [
+        w.id,
+        `${w.name} · ${w.publication?.revision ? `已发布 rev ${w.publication.revision}` : `未发布（草稿 rev ${w.revision}）`}`,
+      ]),
+      ui.draft.workflowId,
+      (val) => {
+        const match = cognitiveWorkflows.find((w) => w.id === val);
+        selectDraftWorkflow(match);
+        render();
+      },
+    );
+
+    const titleInput = element('input', {
+      value: ui.draft.title,
+      placeholder: '例如：Outreach 成本优化 / Flash 模型迁移验证',
+      oninput: (ev) => {
+        ui.draft.title = ev.target.value;
+      },
+    });
+
+    const goalRadios = element(
+      'div',
+      { class: 'evolve-goal-grid', role: 'radiogroup', 'aria-label': '演进目标' },
+      EVOLVE_GOAL_KINDS.map((g) => {
+        const checked = ui.draft.goalKind === g.id;
+        return element(
+          'label',
+          { class: `evolve-goal-card ${checked ? 'selected' : ''}` },
+          element('input', {
+            type: 'radio',
+            name: 'evolve-goal',
+            value: g.id,
+            checked,
+            onchange: () => {
+              ui.draft.goalKind = g.id;
+              render();
+            },
+          }),
+          element('div', {}, element('strong', {}, `${g.label} · ${g.enLabel}`), element('small', {}, g.description)),
+        );
+      }),
+    );
+
+    const allowedModels = ui.clearedModels?.allowedModels ?? [];
+    const targetModelSection =
+      ui.draft.goalKind === 'migrate_model'
+        ? field(
+            '目标模型（仅限已核准且驱动支持模型）',
+            allowedModels.length > 0
+              ? select(
+                  [['', '— 请选择目标模型 —'], ...allowedModels.map((m) => [`${m.provider}::${m.model}`, `${m.provider}/${m.model}`])],
+                  ui.draft.targetModel ? `${ui.draft.targetModel.provider}::${ui.draft.targetModel.name}` : '',
+                  (val) => {
+                    if (!val) {
+                      ui.draft.targetModel = null;
+                    } else {
+                      const [provider, name] = val.split('::');
+                      ui.draft.targetModel = { provider, name };
+                    }
+                  },
+                )
+              : empty('当前无可用目标模型'),
+          )
+        : null;
+
+    const goalTextArea = element('textarea', {
+      rows: 3,
+      placeholder: '补充具体演进诉求或业务约束（可选；自定义目标必填）',
+      oninput: (ev) => {
+        ui.draft.goalText = ev.target.value;
+      },
+    });
+    goalTextArea.value = ui.draft.goalText;
+
+    const currentConfigNote = selectedWf
+      ? element(
+          'div',
+          { class: 'evolve-meta-grid' },
+          element('span', {}, `认知步骤：${selectedWf.proposal?.name || '—'}`),
+          element('span', {}, `当前模型：${extractModelLabel(selectedWf.proposal?.llm)}`),
+          element('span', {}, `已发布基线：${selectedWf.publication?.revision ? `rev ${selectedWf.publication.revision}` : '尚未发布（请先发布工作流）'}`),
+          element('span', {}, `目标对象类型：${selectedWf.publication?.targetType || '—'}`),
+        )
+      : empty('当前本体没有包含认知提议步骤（proposal）的工作流。');
+
+    const header = heading(
+      'AIP Evolve · 步骤 1 / 2：选择目标与演进方向',
+      '选择要演进的已发布认知工作流及优化目标（New → Review → Evolve）。',
+      button('← 返回列表', () => {
+        ui.view = 'list';
+        render();
+      }),
+    );
+
+    const nextBtn = button(
+      '下一步：审阅限制与 Brief →',
+      async () => {
+        if (!selectedWf) throw new Error('请先选择目标工作流');
+        if (!selectedWf.publication?.revision) {
+          throw new Error('目标工作流尚未发布，请先在工作流管理中发布一个基线版本后再执行 Evolve');
+        }
+        if (ui.draft.goalKind === 'custom' && !String(ui.draft.goalText).trim()) {
+          throw new Error('自定义目标请填写具体说明');
+        }
+        ui.draft.brief = computeEvolveBriefPreview(ui.draft);
+        // Best-effort fetch generated brief from MDN-Agents preview-brief endpoint.
+        if (ui.aifdeStatus?.configured && ui.aifdeStatus?.healthy) {
+          try {
+            const payload = buildEvolveRunPayload(ui.draft, ui.aifdeStatus?.defaults ?? {});
+            const preview = await aifdeFetch('/evolve/runs/preview-brief', { method: 'POST', body: payload });
+            if (typeof preview?.brief === 'string' && preview.brief.trim()) {
+              ui.draft.brief = preview.brief;
+            }
+          } catch {
+            // Keep locally generated brief preview if upstream preview-brief is unavailable.
+          }
+        }
+        ui.view = 'review';
+        render();
+      },
+      'primary',
+    );
+
+    return element(
+      'div',
+      { class: 'evolve-page', 'data-testid': 'aip-evolve-new' },
+      header,
+      renderConnectionBanner(),
+      surface(
+        field('运行名称（可选）', titleInput),
+        field('目标工作流', cognitiveWorkflows.length > 0 ? wfSelect : empty('暂无可演进的认知工作流')),
+        currentConfigNote,
+        field('演进目标（Goal）', goalRadios),
+        targetModelSection,
+        field('目标说明与业务约束', goalTextArea),
+        element('div', { class: 'evolve-form-footer' }, nextBtn),
+      ),
+    );
+  };
+
+  const renderReviewStepView = () => {
+    const header = heading(
+      'AIP Evolve · 步骤 2 / 2：审阅验证策略、安全边界与 Brief',
+      '确认评估策略、允许的已核准模型、可编辑提示词字段与预算上限，并可按需编辑编排器 Brief。',
+      button('← 上一步', () => {
+        ui.view = 'new';
+        render();
+      }),
+    );
+
+    // Validation strategy selector
+    const valKindSelect = select(
+      [
+        ['representative_cases', '代表性测试用例（与基线并排对比）'],
+        ['suite', '已保存的评估数据集（Eval Suite）'],
+      ],
+      ui.draft.validationKind,
+      (val) => {
+        ui.draft.validationKind = val;
+        ui.draft.brief = computeEvolveBriefPreview(ui.draft);
+        render();
+      },
+    );
+
+    const valDetailControls =
+      ui.draft.validationKind === 'suite'
+        ? field(
+            '选择评估数据集',
+            ui.evalDatasets.length > 0
+              ? select(
+                  [['', '— 请选择数据集 —'], ...ui.evalDatasets.map((d) => [d.id, `${d.name || d.id}`])],
+                  ui.draft.datasetId,
+                  (val) => {
+                    ui.draft.datasetId = val;
+                    ui.draft.brief = computeEvolveBriefPreview(ui.draft);
+                  },
+                )
+              : empty('当前无可用评估数据集，可切换为「代表性测试用例」由 Test Creation 专家自动构建。'),
+          )
+        : element(
+            'div',
+            { class: 'evolve-grid-2' },
+            field(
+              '对象集合来源（可选）',
+              select(
+                [['', '自动从近期运行轨迹与对象抽样'], ...ui.objectSets.map((s) => [s.id, s.name || s.id])],
+                ui.draft.objectSetId,
+                (val) => {
+                  ui.draft.objectSetId = val;
+                },
+              ),
+            ),
+            field(
+              '代表性用例数（默认 10）',
+              element('input', {
+                type: 'number',
+                min: 1,
+                max: 50,
+                value: String(ui.draft.representativeCount),
+                oninput: (ev) => {
+                  ui.draft.representativeCount = Math.max(1, Math.min(50, Number(ev.target.value) || 10));
+                },
+              }),
+            ),
+          );
+
+    // Allowed cleared models checkboxes
+    const allCleared = ui.clearedModels?.clearedModels ?? [];
+    const modelCheckboxes =
+      allCleared.length > 0
+        ? element(
+            'div',
+            { class: 'evolve-checkbox-list' },
+            allCleared.map((item) => {
+              const checked = ui.draft.allowedModels.some((m) => m.provider === item.provider && m.name === item.model);
+              const disabled = !item.allowed;
+              return element(
+                'label',
+                { class: `evolve-check-item ${disabled ? 'disabled' : ''}` },
+                element('input', {
+                  type: 'checkbox',
+                  checked: checked && !disabled,
+                  disabled,
+                  onchange: (ev) => {
+                    if (ev.target.checked) {
+                      if (!ui.draft.allowedModels.some((m) => m.provider === item.provider && m.name === item.model)) {
+                        ui.draft.allowedModels.push({ provider: item.provider, name: item.model });
+                      }
+                    } else {
+                      ui.draft.allowedModels = ui.draft.allowedModels.filter(
+                        (m) => !(m.provider === item.provider && m.name === item.model),
+                      );
+                    }
+                  },
+                }),
+                element('span', {}, `${item.provider}/${item.model}`),
+                disabled
+                  ? statusPill(
+                      element,
+                      !item.coversRequiredClassification ? '密级不足' : '驱动不支持',
+                      'danger',
+                    )
+                  : statusPill(element, '已核准', 'success'),
+              );
+            }),
+          )
+        : empty('未查询到已核准模型，请先为当前账户配置 model_clearances。');
+
+    // Allowed prompt fields checkboxes (strictly aligned with EVOLVE_FLEET_ALLOWED_PROMPT_FIELDS)
+    const promptFieldChoices = [
+      ['systemPrompt', 'System Prompt（系统提示词）'],
+      ['goal', 'Goal（步骤任务提示词）'],
+    ];
+    const promptCheckboxes = element(
+      'div',
+      { class: 'evolve-checkbox-list' },
+      promptFieldChoices.map(([key, label]) =>
+        element(
+          'label',
+          { class: 'evolve-check-item' },
+          element('input', {
+            type: 'checkbox',
+            checked: ui.draft.allowedPromptFields.includes(key),
+            onchange: (ev) => {
+              if (ev.target.checked) {
+                if (!ui.draft.allowedPromptFields.includes(key)) ui.draft.allowedPromptFields.push(key);
+              } else {
+                ui.draft.allowedPromptFields = ui.draft.allowedPromptFields.filter((f) => f !== key);
+              }
+            },
+          }),
+          element('span', {}, label),
+        ),
+      ),
+    );
+
+    const limitsGrid = element(
+      'div',
+      { class: 'evolve-grid-3' },
+      field(
+        '最大迭代轮次',
+        element('input', {
+          type: 'number',
+          min: 1,
+          max: 20,
+          value: String(ui.draft.maxIterations),
+          oninput: (ev) => {
+            ui.draft.maxIterations = Math.max(1, Math.min(20, Number(ev.target.value) || 5));
+          },
+        }),
+      ),
+      field(
+        '最大用例数',
+        element('input', {
+          type: 'number',
+          min: 1,
+          max: 50,
+          value: String(ui.draft.maxCases),
+          oninput: (ev) => {
+            ui.draft.maxCases = Math.max(1, Math.min(50, Number(ev.target.value) || 10));
+          },
+        }),
+      ),
+      field(
+        '最大预算（USD）',
+        element('input', {
+          type: 'number',
+          min: 0.1,
+          max: 100,
+          step: '0.5',
+          value: String(ui.draft.maxSpendUsd),
+          oninput: (ev) => {
+            ui.draft.maxSpendUsd = Math.max(0.1, Math.min(100, Number(ev.target.value) || 5));
+          },
+        }),
+      ),
+    );
+
+    const briefArea = element('textarea', {
+      rows: 7,
+      class: 'evolve-brief-textarea',
+      oninput: (ev) => {
+        ui.draft.brief = ev.target.value;
+      },
+    });
+    briefArea.value = ui.draft.brief || computeEvolveBriefPreview(ui.draft);
+
+    const launchBtn = button(
+      '启动 Evolve（打开多专家运行图谱）',
+      async () => {
+        if (!ui.aifdeStatus?.configured || !ui.aifdeStatus?.healthy) {
+          throw new Error('MDN-Agents AI FDE 服务未连接，无法启动 Evolve 运行');
+        }
+        if (ui.draft.allowedModels.length === 0) {
+          throw new Error('请至少选择一个已核准且受驱动支持的模型');
+        }
+        if (ui.draft.validationKind === 'suite' && !ui.draft.datasetId) {
+          throw new Error('请选择一个评估数据集，或切换为代表性测试用例');
+        }
+        const payload = buildEvolveRunPayload(ui.draft, ui.aifdeStatus?.defaults ?? {});
+        const created = await aifdeFetch('/evolve/runs', { method: 'POST', body: payload });
+        const runId = created?.id ?? created?.run?.id;
+        if (!runId) throw new Error('创建 AIP Evolve 运行未返回 run id');
+        // Kick off orchestrator execution.
+        await aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/execute`, { method: 'POST', body: {} }).catch(() => {});
+        await loadBootstrapData();
+        await loadRunContext(runId, 'run');
+        notice('已启动 AIP Evolve 多专家编排运行');
+      },
+      'primary',
+    );
+
+    return element(
+      'div',
+      { class: 'evolve-page', 'data-testid': 'aip-evolve-review' },
+      header,
+      renderConnectionBanner(),
+      surface(
+        element('h3', {}, `目标：${ui.draft.workflowName}（基线 rev ${ui.draft.baseRevision}）`),
+        field('验证策略', valKindSelect),
+        valDetailControls,
+        field('允许使用的已核准模型', modelCheckboxes),
+        field('允许修改的提示词字段', promptCheckboxes),
+        limitsGrid,
+        field('编排器 Brief（可自由编辑）', briefArea, '启动后编排器将按此 Brief 协调 6 位专家 Agent，所有试验在隔离 Scenario 执行。'),
+        element(
+          'div',
+          { class: 'evolve-form-footer' },
+          button('重新生成默认 Brief', () => {
+            ui.draft.brief = computeEvolveBriefPreview(ui.draft);
+            render();
+          }),
+          launchBtn,
+        ),
+      ),
+    );
+  };
+
+  const renderRunGraphView = () => {
+    const detail = ui.activeRunDetail;
+    const run = detail?.run ?? (detail?.id ? detail : {});
+    const graph = ui.activeGraph ?? {};
+    const status = formatEvolveStatus(run.status ?? graph.status);
+    const nodesRaw = Array.isArray(graph.nodes) ? graph.nodes : Array.isArray(detail?.nodes) ? detail.nodes : [];
+    const insights = Array.isArray(graph.insights) ? graph.insights : Array.isArray(detail?.insights) ? detail.insights : [];
+    const artifacts = Array.isArray(graph.artifacts) ? graph.artifacts : Array.isArray(detail?.artifacts) ? detail.artifacts : [];
+    const hasProposal = Boolean(
+      detail?.proposal || run.fde_proposal_id || run.proposal_id || graph.proposal_id || graph.fde_proposal_id,
+    );
+
+    const header = heading(
+      run.title || `AIP Evolve 运行 ${String(ui.activeRunId ?? '').slice(0, 8)}`,
+      `工作流 ${run.target?.workflow_id || '—'} · 基线 rev ${run.target?.base_revision ?? '?'} · 目标 ${run.goal?.kind || '—'}`,
+      button('← 运行列表', () => {
+        ui.view = 'list';
+        render();
+      }),
+      button('刷新进度', () => loadRunContext(ui.activeRunId, 'run')),
+      run.status === 'created' || run.status === 'running'
+        ? button('执行下一轮迭代', async () => {
+            await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/execute`, { method: 'POST', body: {} });
+            await loadRunContext(ui.activeRunId, 'run');
+            notice('已完成本轮迭代执行');
+          })
+        : null,
+      hasProposal
+        ? button('查看演进提案与证据 →', () => loadRunContext(ui.activeRunId, 'proposal'), 'primary')
+        : null,
+      run.status === 'running' || run.status === 'created'
+        ? button('取消运行', async () => {
+            await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/cancel`, {
+              method: 'POST',
+              body: { reason: 'operator_cancelled_from_workbench' },
+            });
+            await loadRunContext(ui.activeRunId, 'run');
+            notice('已取消演进运行');
+          })
+        : null,
+    );
+
+    const progressStrip = surface(
+      element(
+        'div',
+        { class: 'evolve-kpi-strip' },
+        element('div', { class: 'evolve-kpi' }, element('span', { class: 'subtle' }, '状态'), statusPill(element, status.label, status.tone)),
+        element(
+          'div',
+          { class: 'evolve-kpi' },
+          element('span', { class: 'subtle' }, '迭代进度'),
+          element('strong', {}, `${graph.current_iteration ?? run.current_iteration ?? 0} / ${graph.max_iterations ?? run.limits?.max_iterations ?? 5}`),
+        ),
+        element(
+          'div',
+          { class: 'evolve-kpi' },
+          element('span', { class: 'subtle' }, '累计花费'),
+          element('strong', {}, `$${Number(graph.total_spend_usd ?? run.total_spend_usd ?? 0).toFixed(4)} / $${Number(graph.max_spend_usd ?? run.limits?.max_spend_usd ?? 5).toFixed(2)}`),
+        ),
+        element(
+          'div',
+          { class: 'evolve-kpi' },
+          element('span', { class: 'subtle' }, '洞察 / 产物'),
+          element('strong', {}, `${insights.length} 洞察 · ${artifacts.length} 产物`),
+        ),
+      ),
+    );
+
+    // Agent Graph: Orchestrator -> 6 Specialists
+    const nodeByRole = new Map(nodesRaw.map((n) => [String(n.role ?? n.specialist_role ?? n.kind ?? '').toLowerCase(), n]));
+    const nodeById = new Map(nodesRaw.filter((n) => n?.id).map((n) => [String(n.id), n]));
+    const resolveLinkedNodeRole = (item, fallback) => {
+      if (item?.specialist_role) return String(item.specialist_role);
+      if (item?.role) return String(item.role);
+      const linked = item?.node_id ? nodeById.get(String(item.node_id)) : null;
+      if (linked) return String(linked.role ?? linked.specialist_role ?? linked.kind ?? fallback);
+      return fallback;
+    };
+    const rootRole = EVOLVE_SPECIALIST_ROLES[0];
+    const rootNode = nodeByRole.get(rootRole.id) ?? {};
+    const specialistRoles = EVOLVE_SPECIALIST_ROLES.slice(1);
+
+    const renderNodeCard = (roleDef, nodeData) => {
+      const nStatus = formatEvolveStatus(nodeData?.status || 'created');
+      const threadRef =
+        nodeData?.session_thread_id ||
+        nodeData?.specialist_session_id ||
+        nodeData?.thread_id ||
+        nodeData?.child_session_id ||
+        null;
+      return element(
+        'div',
+        { class: `evolve-agent-node ${roleDef.isRoot ? 'evolve-agent-root' : ''}`, 'data-role': roleDef.id },
+        element(
+          'div',
+          { class: 'evolve-agent-node-head' },
+          element('strong', {}, `${roleDef.label} (${roleDef.enLabel})`),
+          statusPill(element, nodeData?.status ? nStatus.label : '待调度', nodeData?.status ? nStatus.tone : 'neutral'),
+        ),
+        element('p', { class: 'subtle' }, nodeData?.goal || nodeData?.summary || '等待编排器分派任务'),
+        threadRef
+          ? element('small', { class: 'mono' }, `thread: ${String(threadRef).slice(0, 12)}`)
+          : null,
+      );
+    };
+
+    const agentGraphSection = surface(
+      element('h3', {}, 'Agent Graph（编排器 → 6 位专家 Agent）'),
+      element(
+        'div',
+        { class: 'evolve-agent-graph', 'data-testid': 'evolve-agent-graph' },
+        renderNodeCard(rootRole, rootNode),
+        element(
+          'div',
+          { class: 'evolve-specialists-grid' },
+          specialistRoles.map((role) => renderNodeCard(role, nodeByRole.get(role.id) ?? {})),
+        ),
+      ),
+    );
+
+    // Goals, Insights & Artifacts panels
+    const insightsPanel = surface(
+      element('h3', {}, `洞察（Insights · ${insights.length}）`),
+      insights.length > 0
+        ? element(
+            'ul',
+            { class: 'evolve-item-list' },
+            insights.map((ins) => {
+              const roleBadge = resolveLinkedNodeRole(ins, ins.category || 'analysis');
+              return element(
+                'li',
+                {},
+                statusPill(element, roleBadge, 'info'),
+                ins.category && ins.category !== roleBadge ? statusPill(element, ins.category, 'neutral') : null,
+                element('strong', {}, ins.title || ins.category || '洞察'),
+                element('span', {}, `：${ins.summary || ins.content || ins.detail || ''}`),
+              );
+            }),
+          )
+        : empty('尚无专家分析洞察。'),
+    );
+
+    const artifactsPanel = surface(
+      element('h3', {}, `产物与试验凭证（Artifacts · ${artifacts.length}）`),
+      artifacts.length > 0
+        ? element(
+            'ul',
+            { class: 'evolve-item-list' },
+            artifacts.map((art) => {
+              const roleBadge = resolveLinkedNodeRole(art, '');
+              return element(
+                'li',
+                {},
+                statusPill(element, art.artifact_kind || art.kind || 'artifact', 'neutral'),
+                roleBadge ? statusPill(element, roleBadge, 'info') : null,
+                element('strong', {}, art.title || art.name || art.id || '产物'),
+                art.digest ? element('code', { class: 'mono' }, ` ${String(art.digest).slice(0, 14)}…`) : null,
+              );
+            }),
+          )
+        : empty('尚无已记录产物。'),
+    );
+
+    return element(
+      'div',
+      { class: 'evolve-page', 'data-testid': 'aip-evolve-run' },
+      header,
+      progressStrip,
+      agentGraphSection,
+      element('div', { class: 'evolve-grid-2' }, insightsPanel, artifactsPanel),
+    );
+  };
+
+  const renderProposalView = () => {
+    const detail = ui.activeRunDetail;
+    const run = detail?.run ?? (detail?.id ? detail : {});
+    const proposal = detail?.proposal ?? null;
+    const artifact = proposal?.artifact ?? {};
+    const evolveResult = proposal?.evolve_result ?? {};
+    const receipt = ui.activeReceipt;
+    const perms = computeProposalPermissions({
+      proposal,
+      run,
+      currentOwner: state.identity?.owner,
+      membership: state.membership,
+      reviewerTokenProvided: Boolean(ui.reviewerToken.trim()),
+      reviewerTokenConfigured: Boolean(ui.aifdeStatus?.reviewerTokenConfigured),
+    });
+
+    const baseProposal = ui.activeBaseSnapshot?.body?.proposal ?? {};
+    const candStepCfg = artifact.candidateStepConfig ?? artifact.candidate_step_config ?? {};
+    const candProposal = ui.activeCandidateSnapshot?.body?.proposal ?? {
+      ...baseProposal,
+      ...(candStepCfg.goal !== undefined ? { goal: candStepCfg.goal } : {}),
+      llm: { ...(baseProposal.llm ?? {}), ...(candStepCfg.llm ?? {}) },
+    };
+
+    const header = heading(
+      `演进提案 · ${proposal?.title || run.title || 'Proposal'}`,
+      `提案 ID：${proposal?.id || '—'} · 基线 rev ${artifact.baseRevision ?? artifact.base_revision ?? run.target?.base_revision ?? '?'} → 候选 ${artifact.candidateRevision ?? artifact.candidate_revision ?? '待生成'}`,
+      button('← 返回图谱', () => {
+        ui.view = 'run';
+        render();
+      }),
+      artifact.workflowId || artifact.workflow_id
+        ? button('查看候选版本详情', async () => {
+            const wfId = artifact.workflowId ?? artifact.workflow_id;
+            const baseRev = Number(artifact.baseRevision ?? artifact.base_revision);
+            const candRev = Number(artifact.candidateRevision ?? artifact.candidate_revision);
+            const reqInput = {
+              workflowId: wfId,
+              ...(Number.isInteger(candRev) && candRev > 0
+                ? { revision: candRev, ...(Number.isInteger(baseRev) && baseRev > 0 ? { fromRevision: baseRev, toRevision: candRev } : {}) }
+                : Number.isInteger(baseRev) && baseRev > 0
+                  ? { revision: baseRev }
+                  : {}),
+            };
+            const revData = await safeService('inspect_workflow_revisions', reqInput, { error: '无法读取修订版本' });
+            modal(
+              '候选版本与修订差异',
+              element('pre', { class: 'evolve-code-block' }, JSON.stringify(revData, null, 2)),
+            );
+          })
+        : null,
+    );
+
+    if (!proposal) {
+      return element(
+        'div',
+        { class: 'evolve-page', 'data-testid': 'aip-evolve-proposal' },
+        header,
+        surface(empty('本次演进运行尚未生成 workflow_revision 提案。')),
+      );
+    }
+
+    // 1. Model & Prompt Diff vs baseRevision
+    const baseModelStr = extractModelLabel(baseProposal.llm);
+    const candModelStr = extractModelLabel(candProposal.llm);
+    const promptDiffRows = computeLineDiff(baseProposal.llm?.systemPrompt ?? '', candProposal.llm?.systemPrompt ?? '');
+    const goalDiffRows = computeLineDiff(baseProposal.goal ?? '', candProposal.goal ?? '');
+
+    const renderDiffLines = (diffRows) =>
+      element(
+        'div',
+        { class: 'evolve-diff-box' },
+        diffRows.length > 0
+          ? diffRows.map((row) =>
+              element(
+                'div',
+                { class: `evolve-diff-line evolve-diff-${row.kind}` },
+                `${row.kind === 'added' ? '+ ' : row.kind === 'removed' ? '- ' : '  '}${row.text}`,
+              ),
+            )
+          : element('div', { class: 'subtle' }, '无文本差异'),
+      );
+
+    const diffSection = surface(
+      element('h3', {}, `变更内容（对比基线 rev ${artifact.baseRevision ?? artifact.base_revision ?? '?'}）`),
+      element(
+        'div',
+        { class: 'evolve-model-diff' },
+        element('span', { class: 'subtle' }, '模型变更：'),
+        statusPill(element, baseModelStr, 'neutral'),
+        element('span', {}, ' → '),
+        statusPill(element, candModelStr, baseModelStr === candModelStr ? 'neutral' : 'info'),
+      ),
+      element('h4', {}, 'System Prompt 差异'),
+      renderDiffLines(promptDiffRows),
+      element('h4', {}, 'Goal 提示词差异'),
+      renderDiffLines(goalDiffRows),
+    );
+
+    // 2. Baseline vs Candidate Metrics Table
+    const receiptBaseline = receipt?.variants?.find?.((v) => v.isBaseline) ?? evolveResult?.baseline ?? null;
+    const receiptCandidate = receipt?.variants?.find?.((v) => !v.isBaseline) ?? evolveResult?.candidate ?? null;
+    const passDelta = formatDeltaMetric(
+      receiptBaseline ? Number(receiptBaseline.validationPassRate ?? receiptBaseline.pass_rate ?? 0) * 100 : null,
+      receiptCandidate ? Number(receiptCandidate.validationPassRate ?? receiptCandidate.pass_rate ?? 0) * 100 : null,
+      { unit: '%', lowerIsBetter: false, precision: 1 },
+    );
+    const evalDelta = formatDeltaMetric(
+      receiptBaseline?.meanEvalScore ?? receiptBaseline?.quality_median ?? null,
+      receiptCandidate?.meanEvalScore ?? receiptCandidate?.quality_median ?? null,
+      { unit: '', lowerIsBetter: false, precision: 3 },
+    );
+    const latencyDelta = formatDeltaMetric(
+      receiptBaseline?.medianLatencyMs ?? receiptBaseline?.latency_median_ms ?? null,
+      receiptCandidate?.medianLatencyMs ?? receiptCandidate?.latency_median_ms ?? null,
+      { unit: 'ms', lowerIsBetter: true, precision: 0 },
+    );
+    const costDelta = formatDeltaMetric(
+      receiptBaseline?.medianCostUsd ?? receiptBaseline?.cost_median_usd ?? null,
+      receiptCandidate?.medianCostUsd ?? receiptCandidate?.cost_median_usd ?? null,
+      { unit: ' USD', lowerIsBetter: true, precision: 4 },
+    );
+
+    const metricsTable = surface(
+      element('h3', {}, '基线 vs 候选指标证据表（Production-Faithful Trial）'),
+      table(
+        ['指标', '基线（Baseline）', '候选（Candidate）', '变化（Delta）'],
+        [
+          [
+            '校验通过率',
+            receiptBaseline ? `${(Number(receiptBaseline.validationPassRate ?? receiptBaseline.pass_rate ?? 0) * 100).toFixed(1)}%` : '—',
+            receiptCandidate ? `${(Number(receiptCandidate.validationPassRate ?? receiptCandidate.pass_rate ?? 0) * 100).toFixed(1)}%` : '—',
+            statusPill(element, passDelta.text, passDelta.tone),
+          ],
+          [
+            'Ontology Edits 评估均分',
+            receiptBaseline?.meanEvalScore != null ? String(receiptBaseline.meanEvalScore) : (receiptBaseline?.quality_median ?? '—'),
+            receiptCandidate?.meanEvalScore != null ? String(receiptCandidate.meanEvalScore) : (receiptCandidate?.quality_median ?? '—'),
+            statusPill(element, evalDelta.text, evalDelta.tone),
+          ],
+          [
+            '中位延迟（ms）',
+            receiptBaseline?.medianLatencyMs != null ? `${receiptBaseline.medianLatencyMs} ms` : (receiptBaseline?.latency_median_ms ?? '—'),
+            receiptCandidate?.medianLatencyMs != null ? `${receiptCandidate.medianLatencyMs} ms` : (receiptCandidate?.latency_median_ms ?? '—'),
+            statusPill(element, latencyDelta.text, latencyDelta.tone),
+          ],
+          [
+            '中位成本（USD）',
+            receiptBaseline?.medianCostUsd != null ? `$${receiptBaseline.medianCostUsd}` : (receiptBaseline?.cost_median_usd ?? '—'),
+            receiptCandidate?.medianCostUsd != null ? `$${receiptCandidate.medianCostUsd}` : (receiptCandidate?.cost_median_usd ?? '—'),
+            statusPill(element, costDelta.text, costDelta.tone),
+          ],
+          [
+            'Egress / 预算拦截用例数',
+            String(receiptBaseline?.blockedCases ?? 0),
+            String(receiptCandidate?.blockedCases ?? 0),
+            statusPill(
+              element,
+              `${receipt?.blockedCounts?.total ?? evolveResult?.blocked_cases ?? 0} 拦截`,
+              (receipt?.blockedCounts?.total ?? evolveResult?.blocked_cases ?? 0) > 0 ? 'warning' : 'success',
+            ),
+          ],
+        ],
+      ),
+    );
+
+    // 3. Per-Case Side-by-Side Outputs & Scenario Diff
+    const casesMap = new Map();
+    const receiptResults = Array.isArray(receipt?.results)
+      ? receipt.results
+      : Array.isArray(evolveResult?.cases)
+        ? evolveResult.cases
+        : [];
+    for (const cell of receiptResults) {
+      const key = cell.caseName || cell.case_name || 'case';
+      if (!casesMap.has(key)) casesMap.set(key, { baseline: null, candidate: null });
+      const pair = casesMap.get(key);
+      if (cell.isBaseline || cell.variantName === 'baseline') pair.baseline = cell;
+      else pair.candidate = cell;
+    }
+
+    const formatCaseOutput = (value) => {
+      if (value === undefined || value === null) return null;
+      if (typeof value === 'string') return value;
+      try {
+        return JSON.stringify(value, null, 2);
+      } catch {
+        return String(value);
+      }
+    };
+
+    const renderCaseCell = (label, cell) => {
+      if (!cell) return element('div', { class: 'evolve-case-col' }, element('strong', {}, label), element('p', { class: 'subtle' }, '无记录'));
+      const valPassed = Boolean(cell.validation?.passed ?? cell.validation_passed);
+      const diffSummary = cell.stepDiff?.summary ?? cell.scenarioDiff?.summary ?? null;
+      const finalOutputText = formatCaseOutput(cell.finalOutput ?? cell.final_output);
+      return element(
+        'div',
+        { class: 'evolve-case-col' },
+        element(
+          'div',
+          { class: 'evolve-case-col-head' },
+          element('strong', {}, label),
+          cell.status === 'blocked'
+            ? statusPill(element, `已拦截：${cell.blockedReason || 'blocked'}`, 'danger')
+            : statusPill(element, valPassed ? '校验通过' : '校验未通过', valPassed ? 'success' : 'danger'),
+        ),
+        element(
+          'div',
+          { class: 'subtle' },
+          `延迟 ${cell.latencyMs ?? cell.latency_ms ?? '—'}ms · 成本 $${cell.costUsd ?? cell.cost_usd ?? 0} · 工具调用 ${(cell.toolTrace ?? []).length} 次`,
+        ),
+        finalOutputText !== null
+          ? element(
+              'div',
+              { class: 'evolve-case-output-wrap' },
+              element('div', { class: 'subtle' }, '最终输出（Final Output）'),
+              element('pre', { class: 'mono evolve-case-output' }, finalOutputText),
+            )
+          : null,
+        diffSummary
+          ? element(
+              'div',
+              { class: 'mono evolve-diff-summary' },
+              `Scenario Diff: +${diffSummary.objectsCreated} ~${diffSummary.objectsEdited} -${diffSummary.objectsDeleted} objects, +${diffSummary.linksAdded} -${diffSummary.linksRemoved} links`,
+            )
+          : null,
+        Array.isArray(cell.evalFunctions) && cell.evalFunctions.length > 0
+          ? element(
+              'div',
+              { class: 'evolve-chip-row' },
+              cell.evalFunctions.map((ef) =>
+                statusPill(
+                  element,
+                  `${ef.functionName}: ${ef.score ?? ef.output}`,
+                  ef.passed === true ? 'success' : ef.passed === false ? 'danger' : 'neutral',
+                ),
+              ),
+            )
+          : null,
+        cell.error ? element('p', { class: 'evolve-error-text' }, cell.error) : null,
+      );
+    };
+
+    const perCaseSection = surface(
+      element('h3', {}, `逐用例并排对比与 Scenario Diff（${casesMap.size} 用例）`),
+      casesMap.size > 0
+        ? element(
+            'div',
+            { class: 'evolve-case-list' },
+            [...casesMap.entries()].map(([caseName, pair]) =>
+              element(
+                'div',
+                { class: 'evolve-case-card' },
+                element('div', { class: 'evolve-case-title' }, caseName),
+                element('div', { class: 'evolve-grid-2' }, renderCaseCell('Baseline', pair.baseline), renderCaseCell('Candidate', pair.candidate)),
+              ),
+            ),
+          )
+        : empty('尚无逐用例试验输出记录。'),
+    );
+
+    // 4. Confidence & Limitations
+    const confidence = evolveResult?.confidence ?? {};
+    const limitations = Array.isArray(evolveResult?.limitations)
+      ? evolveResult.limitations
+      : typeof evolveResult?.limitations === 'string'
+        ? [evolveResult.limitations]
+        : [];
+    const assessmentSection = surface(
+      element('h3', {}, '置信度评估与局限性（Confidence & Limitations）'),
+      element(
+        'div',
+        { class: 'evolve-grid-2' },
+        element(
+          'div',
+          {},
+          element('h4', {}, '置信度评估'),
+          element(
+            'p',
+            {},
+            confidence.assessment ||
+              `样本量：${confidence.sample_size ?? casesMap.size} · 状态：${confidence.level ?? 'pending'}`,
+          ),
+        ),
+        element(
+          'div',
+          {},
+          element('h4', {}, '局限性（Limitations）'),
+          limitations.length > 0
+            ? element('ul', {}, limitations.map((item) => element('li', {}, String(item))))
+            : element('p', { class: 'subtle' }, '暂无额外局限性提示（所有 Egress 与预算拦截已在上方显式计数）。'),
+        ),
+      ),
+    );
+
+    // 5. Role-gated Governance Actions (Approve / Reject / Resume / Apply: publish)
+    const reviewerTokenInput = element('input', {
+      type: 'password',
+      value: ui.reviewerToken,
+      placeholder: '独立审阅人令牌（仅需以不同审阅人身份批准时填写）',
+    });
+    const commentInput = element('input', {
+      value: ui.reviewComment,
+      placeholder: '审阅意见 / 驳回原因（驳回时必填）',
+      oninput: (ev) => {
+        ui.reviewComment = ev.target.value;
+      },
+    });
+
+    const approveBtn = button(
+      'Approve（四眼批准）',
+      async () => {
+        const comment = ui.reviewComment.trim();
+        await aifdeFetch(`/proposals/${encodeURIComponent(proposal.id)}/approve`, {
+          method: 'POST',
+          body: comment ? { comment } : {},
+          headers: ui.reviewerToken.trim() ? { 'X-Reviewer-Authorization': ui.reviewerToken.trim() } : {},
+        });
+        notice('提案已通过独立审阅人批准');
+        await loadRunContext(ui.activeRunId, 'proposal');
+      },
+      'primary',
+    );
+
+    const rejectBtn = button('Reject（驳回）', async () => {
+      const reason = ui.reviewComment.trim();
+      if (!reason) {
+        notice('驳回提案时请填写驳回原因。', true);
+        return;
+      }
+      await aifdeFetch(`/proposals/${encodeURIComponent(proposal.id)}/reject`, {
+        method: 'POST',
+        body: { reason },
+        headers: ui.reviewerToken.trim() ? { 'X-Reviewer-Authorization': ui.reviewerToken.trim() } : {},
+      });
+      notice('提案已驳回');
+      await loadRunContext(ui.activeRunId, 'proposal');
+    });
+
+    const syncReviewButtons = () => {
+      const nextPerms = computeProposalPermissions({
+        proposal,
+        run,
+        currentOwner: state.identity?.owner ?? state.membership?.owner ?? '',
+        membership: state.membership,
+        reviewerTokenProvided: Boolean(ui.reviewerToken.trim()),
+        reviewerTokenConfigured: Boolean(ui.aifdeStatus?.reviewerTokenConfigured),
+      });
+      approveBtn.disabled = !nextPerms.canApprove;
+      rejectBtn.disabled = !nextPerms.canReject;
+      approveBtn.title = nextPerms.approveDisabledReason ?? '';
+      rejectBtn.title = nextPerms.approveDisabledReason ?? '';
+    };
+    reviewerTokenInput.addEventListener('input', (ev) => {
+      ui.reviewerToken = ev.target.value;
+      syncReviewButtons();
+    });
+    syncReviewButtons();
+
+    const applyBtn = button(
+      'Apply: publish（发布候选版本）',
+      async () => {
+        const expectedArtifactDigest =
+          (typeof proposal.artifact_digest === 'string' && proposal.artifact_digest.trim()) ||
+          (await computeArtifactDigestHex(artifact));
+        try {
+          const result = await aifdeFetch(`/proposals/${encodeURIComponent(proposal.id)}/apply`, {
+            method: 'POST',
+            body: {
+              expectedArtifactDigest,
+              ...(ui.reviewComment ? { note: ui.reviewComment } : {}),
+            },
+          });
+          ui.lastApplyOutcome = { ok: true, result };
+          notice(`候选工作流版本已发布（rev ${result?.result?.publishedRevision ?? result?.result?.candidateRevision ?? ''}）`);
+          await loadBootstrapData();
+          await loadRunContext(ui.activeRunId, 'proposal');
+        } catch (err) {
+          ui.lastApplyOutcome = { ok: false, code: err.code || err.data?.code, error: err.message };
+          render();
+          throw err;
+        }
+      },
+      'primary',
+    );
+    applyBtn.disabled = !perms.canApply;
+    if (perms.applyDisabledReason) applyBtn.title = perms.applyDisabledReason;
+
+    const resumeBtn = button('Resume with instructions…（补充指令继续）', () => {
+      const instrInput = element('textarea', {
+        rows: 4,
+        placeholder: '输入补充指导意见（例如：降低 systemPrompt 长度、修复边界 case 或基于新已发布版本重做评估）',
+      });
+      instrInput.value = ui.resumeInstructions;
+      const rebaseInput = element('input', {
+        type: 'number',
+        min: 1,
+        placeholder: '若发生 stale_base，可指定新的已发布基线版本号（可选）',
+        value: ui.resumeRebaseRevision,
+      });
+      modal(
+        '继续演进运行（Resume）',
+        element(
+          'div',
+          {},
+          field('补充指令', instrInput),
+          field('重新基于已发布版本（Rebase Revision，可选）', rebaseInput),
+          button(
+            '提交并继续演进',
+            async () => {
+              const instructions = instrInput.value.trim();
+              if (!instructions) throw new Error('请填写补充演进指令');
+              const rebaseNum = Number(rebaseInput.value);
+              await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/resume`, {
+                method: 'POST',
+                body: {
+                  instructions,
+                  ...(Number.isInteger(rebaseNum) && rebaseNum > 0 ? { rebase_base_revision: String(rebaseNum) } : {}),
+                  auto_execute: true,
+                },
+              });
+              ui.resumeInstructions = '';
+              ui.resumeRebaseRevision = '';
+              document.querySelector('#editor')?.close?.();
+              notice('已提交补充指令并恢复演进');
+              await loadRunContext(ui.activeRunId, 'run');
+            },
+            'primary',
+          ),
+        ),
+      );
+    });
+    resumeBtn.disabled = !perms.canResume;
+
+    const staleBaseAlert =
+      ui.lastApplyOutcome?.code === 'stale_base' || run.status === 'stale_base'
+        ? element(
+            'div',
+            { class: 'evolve-banner evolve-banner-danger', role: 'alert' },
+            element('strong', {}, '基线版本已过期（stale_base）'),
+            element('span', {}, '：工作流已发布的基线版本已发生变化，发布已安全中止。请点击「Resume with instructions…」重新基于最新已发布版本验证。'),
+          )
+        : null;
+
+    const governanceBar = surface(
+      element('h3', {}, '四眼审批与受控发布（Approve → Apply: publish）'),
+      element(
+        'div',
+        { class: 'evolve-meta-grid' },
+        element('span', {}, `提案状态：${proposal.status || '—'}`),
+        element('span', {}, `发起人：${proposal.created_by || '—'}`),
+        element('span', {}, `批准人：${proposal.approved_by || '尚未批准'}`),
+        element('span', {}, `产物摘要 (mdn-jcs-v1)：${String(proposal.artifact_digest || canonicalizeArtifactJson(artifact)).slice(0, 16)}…`),
+      ),
+      staleBaseAlert,
+      element('div', { class: 'evolve-grid-2' }, field('独立审阅人令牌（可选）', reviewerTokenInput), field('审阅 / 发布备注', commentInput)),
+      element(
+        'div',
+        { class: 'evolve-action-bar', 'data-testid': 'evolve-proposal-actions' },
+        approveBtn,
+        rejectBtn,
+        resumeBtn,
+        applyBtn,
+      ),
+      perms.approveDisabledReason
+        ? element('small', { class: 'subtle' }, `审批门禁提示：${perms.approveDisabledReason}`)
+        : null,
+      perms.applyDisabledReason
+        ? element('small', { class: 'subtle' }, `发布门禁提示：${perms.applyDisabledReason}`)
+        : null,
+    );
+
+    return element(
+      'div',
+      { class: 'evolve-page', 'data-testid': 'aip-evolve-proposal' },
+      header,
+      governanceBar,
+      diffSection,
+      metricsTable,
+      perCaseSection,
+      assessmentSection,
+    );
+  };
+
+  const render = () => {
+    let viewNode;
+    if (ui.view === 'new') viewNode = renderNewStepView();
+    else if (ui.view === 'review') viewNode = renderReviewStepView();
+    else if (ui.view === 'run') viewNode = renderRunGraphView();
+    else if (ui.view === 'proposal') viewNode = renderProposalView();
+    else viewNode = renderRunsListView();
+    container.replaceChildren(viewNode);
+  };
+
+  await loadBootstrapData();
+  render();
+}

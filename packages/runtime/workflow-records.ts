@@ -36,8 +36,15 @@ export async function initializeWorkflowRevisions(db: Database) {
     workflow_id uuid NOT NULL REFERENCES ${db.schema}.workflows(id),
     owner text NOT NULL, ontology text NOT NULL, revision integer NOT NULL CHECK (revision > 0),
     body jsonb NOT NULL, body_digest text NOT NULL, saved_by text,
+    source text NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'provisioning', 'evolve_candidate')),
+    source_ref text,
+    base_revision integer,
     PRIMARY KEY (workflow_id, revision)
   );
+  ALTER TABLE ${db.schema}.workflow_revisions
+    ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'provisioning', 'evolve_candidate')),
+    ADD COLUMN IF NOT EXISTS source_ref text,
+    ADD COLUMN IF NOT EXISTS base_revision integer;
   CREATE OR REPLACE FUNCTION ${db.schema}.reject_workflow_revision_mutation()
     RETURNS trigger LANGUAGE plpgsql AS $$
   BEGIN
@@ -70,6 +77,8 @@ export async function initializeWorkflowRevisions(db: Database) {
     FOR EACH STATEMENT EXECUTE FUNCTION ${db.schema}.reject_workflow_revision_mutation();`);
 }
 
+export type WorkflowRevisionSource = 'manual' | 'provisioning' | 'evolve_candidate';
+
 export async function readWorkflowRevision(db: Database, identity: WorkflowIdentity, revision: number, client?: Sql) {
   const { rows: [row] } = await db.query<WorkflowSnapshot & { body_digest: string; saved_by: string | null }>(
     `SELECT revision, body, body_digest, saved_by FROM ${db.schema}.workflow_revisions
@@ -77,6 +86,65 @@ export async function readWorkflowRevision(db: Database, identity: WorkflowIdent
     [identity.id, identity.owner, identity.ontology, revision], client,
   );
   return row;
+}
+
+export async function readWorkflowRevisionWithMeta(db: Database, identity: WorkflowIdentity, revision: number, client?: Sql) {
+  const { rows: [row] } = await db.query<WorkflowSnapshot & {
+    body_digest: string;
+    saved_by: string | null;
+    source: WorkflowRevisionSource;
+    source_ref: string | null;
+    base_revision: number | null;
+  }>(
+    `SELECT revision, body, body_digest, saved_by, source, source_ref, base_revision
+       FROM ${db.schema}.workflow_revisions
+      WHERE workflow_id=$1 AND owner=$2 AND ontology=$3 AND revision=$4`,
+    [identity.id, identity.owner, identity.ontology, revision], client,
+  );
+  return row;
+}
+
+/**
+ * Create an immutable `evolve_candidate` revision in `workflow_revisions` without modifying the human
+ * draft (`workflows.body` / `workflows.revision`). Must be called while holding `lockWorkflowHead`.
+ */
+export async function createWorkflowCandidateRevisionRecord(
+  db: Database,
+  client: Sql,
+  identity: WorkflowIdentity,
+  candidate: {
+    headRevision: number;
+    body: unknown;
+    savedBy: string;
+    baseRevision: number;
+    sourceRef?: string | null;
+  },
+) {
+  const { rows: [maxRow] } = await db.query<{ max_revision: number | null }>(
+    `SELECT max(revision)::int AS max_revision FROM ${db.schema}.workflow_revisions WHERE workflow_id=$1`,
+    [identity.id],
+    client,
+  );
+  const nextRevision = Math.max(candidate.headRevision, Number(maxRow?.max_revision ?? 0)) + 1;
+  const bodyDigest = digest(candidate.body);
+  await db.query(
+    `INSERT INTO ${db.schema}.workflow_revisions
+       (workflow_id, owner, ontology, revision, body, body_digest, saved_by, source, source_ref, base_revision)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,'evolve_candidate',$8,$9)`,
+    [
+      identity.id,
+      identity.owner,
+      identity.ontology,
+      nextRevision,
+      candidate.body,
+      bodyDigest,
+      candidate.savedBy,
+      candidate.sourceRef ?? null,
+      candidate.baseRevision,
+    ],
+    client,
+  );
+  return { revision: nextRevision, bodyDigest };
 }
 
 async function recordWorkflowRevision(db: Database, client: Sql, identity: WorkflowIdentity,
@@ -106,13 +174,13 @@ export async function retainWorkflowHead(db: Database, client: Sql, identity: Wo
   );
 }
 
-export async function lockWorkflowHead(db: Database, client: Sql, key: Omit<WorkflowIdentity, 'owner'>, owner?: string) {
-  const { rows: [row] } = await db.query<WorkflowHead>(
-    `SELECT owner, body, revision, published_body, published_revision, publication_generation::text
+export async function lockWorkflowHead(db: Database, client: Sql, key: Omit<WorkflowIdentity, 'owner'>, owner: string) {
+  const { rows: [row] } = await db.query<WorkflowHead & { published_release: string | null; published_target: string | null }>(
+    `SELECT owner, body, revision, published_body, published_revision, published_release, published_target, publication_generation::text
      FROM ${db.schema}.workflows
-     WHERE id=$1 AND ontology=$2 AND body->>'kind' IS NULL ${owner === undefined ? '' : 'AND owner=$3'}
+     WHERE id=$1 AND ontology=$2 AND owner=$3 AND body->>'kind' IS NULL
      FOR UPDATE`,
-    owner === undefined ? [key.id, key.ontology] : [key.id, key.ontology, owner], client,
+    [key.id, key.ontology, owner], client,
   );
   return row;
 }
@@ -187,9 +255,16 @@ export async function saveWorkflowRevision(db: Database, client: Sql, record: Wo
   const head = await lockWorkflowHead(db, client, record, record.owner);
   if (!head || head.revision !== record.revision) throw new Conflict('Workflow changed or is unavailable');
   await retainWorkflowHead(db, client, record, head);
+  const { rows: [maxRow] } = await db.query<{ max_revision: number | null }>(
+    `SELECT max(revision)::int AS max_revision FROM ${db.schema}.workflow_revisions WHERE workflow_id=$1`,
+    [record.id],
+    client,
+  );
+  const nextRevision = Math.max(head.revision, Number(maxRow?.max_revision ?? 0)) + 1;
   const { rows: [snapshot] } = await db.query<WorkflowSnapshot>(
-    `UPDATE ${db.schema}.workflows SET name=$2,body=$3,revision=revision+1
-     WHERE id=$1 RETURNING body,revision`, [record.id, record.name, record.body], client,
+    `UPDATE ${db.schema}.workflows SET name=$2,body=$3,revision=$4
+     WHERE id=$1 AND owner=$5 AND ontology=$6 RETURNING body,revision`,
+    [record.id, record.name, record.body, nextRevision, record.owner, record.ontology], client,
   );
   await recordWorkflowRevision(db, client, record, snapshot!, record.savedBy);
   return snapshot!.revision;

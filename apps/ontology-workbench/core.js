@@ -4868,6 +4868,12 @@ async function renderGovernanceBundlesPage() {
     openInstallation: id => { state.solutionInstallation = id; navigate('solutionViews'); },
   });
 }
+async function renderAipEvolvePageView() {
+  const { renderAipEvolvePage } = await loadModule(() => import('./aip-evolve.js'));
+  await renderAipEvolvePage($('#main'), {
+    element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state,
+  });
+}
 async function renderSqlStudioPage() {
   const { renderSqlStudio } = await loadModule(() => import('./sql-studio.js'));
   const pendingSql = state.pendingSqlDraft;
@@ -4913,6 +4919,7 @@ const pages = {
   organizations: renderOrganizationsPage,
   pipelines: renderPipelinesPage,
   governanceBundles: renderGovernanceBundlesPage,
+  aipEvolve: renderAipEvolvePageView,
 };
 const prefetchedPages = new Map();
 function prefetchServiceSilent(name, input = {}) {
@@ -4963,6 +4970,10 @@ function prefetchPage(page) {
     void loadModule(() => import('./governance-bundles.js')).catch(() => {});
     void prefetchServiceSilent('list_candidate_bundles');
     void prefetchServiceSilent('list_solution_installations');
+  } else if (page === 'aipEvolve') {
+    void loadModule(() => import('./aip-evolve.js')).catch(() => {});
+    void prefetchServiceSilent('workflows');
+    void prefetchServiceSilent('list_cleared_models');
   } else if (page === 'objects' && state.model?.objectTypes?.length) {
     const t = state.type || state.model.objectTypes[0]?.apiName;
     if (t) {
