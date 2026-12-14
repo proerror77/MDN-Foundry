@@ -926,13 +926,16 @@ export class Objects {
     } while (cursor);
     return items;
   }
-  async queryAll(input: Query): Promise<ObjectData[]> {
+  async queryAll(input: Query, maximum?: number): Promise<ObjectData[]> {
     this.requireExclusive('set query');
     const args = querySchema.parse({ ...input, limit: 100, cursor: undefined });
     const items: ObjectData[] = [];
     let cursor: string | undefined;
     do {
       const page = await this.queryObjects({ ...args, cursor }, true);
+      if (maximum !== undefined && items.length + page.items.length > maximum) {
+        throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit: maximum } });
+      }
       items.push(...page.items);
       cursor = page.cursor;
     } while (cursor);
@@ -1560,27 +1563,6 @@ export class Objects {
   ): Promise<FollowLinksPage> {
     if (view !== ref.type) this.access.definition(this.model, 'interface', view);
     const nav = this.model.navigation(ref.type, link, view);
-    const orderKeys = resolveFollowOrderKeys(this.model, nav.target, controls.orderBy);
-    const normalizedOrderBy = orderKeys.map(k => ({ property: k.property, direction: k.direction }));
-    const binding = digest({
-      v: 1,
-      kind: 'follow_links',
-      actorOwner: this.access.actorOwner,
-      owner: this.owner,
-      scopes: this.effectiveReadScopes,
-      visibilityDigest: this.access.visibilityDigest,
-      release: this.model.release,
-      scenarioId: this.model.scenario ?? null,
-      object: { type: ref.type, id: ref.id },
-      link: nav.link,
-      navName: link,
-      view,
-      orderBy: normalizedOrderBy,
-    });
-    const decodedCursor = controls.cursor !== undefined
-      ? decodeFollowCursor(controls.cursor, binding, orderKeys)
-      : undefined;
-
     if (
       this.client === this.db.pool
       && [ref.type, nav.target].some(
@@ -1602,14 +1584,35 @@ export class Objects {
     this.lastReadOwner = undefined;
     await this.read(ref);
     this.access.read(this.model, nav.target);
-    this.access.rowRule(this.model, nav.target);
+    const targetRowRule = this.access.rowRule(this.model, nav.target);
     this.access.definition(this.model, 'link', nav.link);
     await this.lockRelationshipTargets(ref, link, view);
     const label = this.model.links.get(nav.link)?.classification;
-    if (!this.access.canSeeModelData(label)) {
+    if (!this.access.canSeeModelData(label) || targetRowRule.kind === 'deny') {
       return { items: [], truncated: false, limit: controls.limit, ...(!controls.cursor ? { totalHint: 0 } : {}) };
     }
     this.access.observeClassification(label);
+
+    const orderKeys = resolveFollowOrderKeys(this.model, nav.target, controls.orderBy);
+    const normalizedOrderBy = orderKeys.map(k => ({ property: k.property, direction: k.direction }));
+    const binding = digest({
+      v: 1,
+      kind: 'follow_links',
+      actorOwner: this.access.actorOwner,
+      owner: this.owner,
+      scopes: this.effectiveReadScopes,
+      visibilityDigest: this.access.visibilityDigest,
+      release: this.model.release,
+      scenarioId: this.model.scenario ?? null,
+      object: { type: ref.type, id: ref.id },
+      link: nav.link,
+      navName: link,
+      view,
+      orderBy: normalizedOrderBy,
+    });
+    const decodedCursor = controls.cursor !== undefined
+      ? decodeFollowCursor(controls.cursor, binding, orderKeys)
+      : undefined;
     const from = nav.forward ? 'from' : 'to', to = nav.forward ? 'to' : 'from';
     await checkScopedScenario(this.db, this.model, this.access, this.client);
     const linkScopes = this.effectiveReadScopes;

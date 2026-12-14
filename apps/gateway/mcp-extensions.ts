@@ -21,8 +21,10 @@ import {
   NotFound,
   PermissionDenied,
   requireScope,
+  type McpProfileName,
   type Principal,
 } from '../../packages/core/identity.js';
+import { isToolAllowedInProfile } from './mcp-profiles.js';
 import { isSandboxResource } from '../../packages/ontology/sandbox.js';
 import type { OntologyDocument } from '../../packages/ontology/schema.js';
 import { Access } from '../../packages/runtime/access.js';
@@ -39,9 +41,11 @@ export interface McpExtensionsContext {
   ontologyId: string;
   principal: Principal;
   member: boolean;
+  activeProfile: McpProfileName;
   readScope: boolean;
   operatorCatalogAllowed: (ontology?: string) => boolean;
   authorizeMember?: (client: Sql) => Promise<void>;
+  readTask: (id: string) => Promise<Task>;
   publicTask: (task: Task) => unknown;
 }
 
@@ -555,8 +559,18 @@ async function buildGovernedSkillsCatalog(
  * while keeping existing `submit_task` and `get_task` tools unchanged.
  */
 export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
-  const { server, db, tasks, ontologyId, principal, member, authorizeMember, publicTask } = ctx;
+  const { server, db, tasks, ontologyId, principal, member, activeProfile, authorizeMember, publicTask } = ctx;
   const underlying = server.server;
+  const allowTaskRead = isToolAllowedInProfile(activeProfile, 'get_task');
+  const allowTaskManage = activeProfile === 'admin';
+  const denyTaskMethod = (method: string): never => {
+    rethrowAsMcpError(
+      new PermissionDenied(
+        `MCP method '${method}' is not allowed under profile '${activeProfile}'`,
+        { code: 'FORBIDDEN', retryable: false, details: { method, profile: activeProfile } },
+      ),
+    );
+  };
 
   let cachedDefaultCatalog: Promise<GovernedSkillCatalogSnapshot> | undefined;
   const getCatalog = (requestedOntology?: string): Promise<GovernedSkillCatalogSnapshot> => {
@@ -622,17 +636,18 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
 
   new SkillsExtension({ source: skillSource, strict: true }).attach(server);
 
-  underlying.registerCapabilities({
-    tasks: {
-      list: {},
-      cancel: {},
-      requests: {
-        tools: {
-          call: {},
+  if (allowTaskRead) {
+    underlying.registerCapabilities({
+      tasks: {
+        ...(allowTaskManage ? { list: {}, cancel: {} } : {}),
+        requests: {
+          tools: {
+            call: {},
+          },
         },
       },
-    },
-  });
+    });
+  }
 
   let canAttachPrompts = true;
   try {
@@ -645,93 +660,101 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
     underlying.registerCapabilities({ prompts: {} });
   }
 
-  underlying.setRequestHandler('tasks/get', { params: taskIdParamsSchema }, async params => {
-    try {
-      if (member && authorizeMember) await db.transaction(authorizeMember);
-      const task = await tasks.get(principal, params.taskId);
-      const projected = publicTask(task);
-      return toMcpTask(task, projected);
-    } catch (error) {
-      rethrowAsMcpError(error);
-    }
-  });
-
-  underlying.setRequestHandler('tasks/result', { params: taskIdParamsSchema }, async params => {
-    try {
-      if (member && authorizeMember) await db.transaction(authorizeMember);
-      const task = await tasks.get(principal, params.taskId);
-      const projected = publicTask(task);
-      const text = JSON.stringify(projected);
-      const structuredContent = JSON.parse(text) as Record<string, unknown>;
-      const projectedError = (projected as { error?: unknown } | null)?.error;
-      const isError = task.state === 'failed' || (typeof projectedError === 'string' && projectedError.length > 0);
-      return {
-        content: [{ type: 'text' as const, text }],
-        structuredContent,
-        ...(isError ? { isError: true } : {}),
-        _meta: {
-          [RELATED_TASK_META_KEY]: { taskId: task.id },
-        },
-      };
-    } catch (error) {
-      rethrowAsMcpError(error);
-    }
-  });
-
-  underlying.setRequestHandler('tasks/list', { params: listTasksParamsSchema }, async (params = {}) => {
-    try {
-      requireScope(principal, 'tasks:read');
-      if (member && authorizeMember) await db.transaction(authorizeMember);
-      const pageSize = params.limit ?? 50;
-      const cursor = params.cursor ? decodeTaskCursor(params.cursor) : undefined;
-      const table = `${db.schema}.tasks`;
-      type CursorTaskRow = Task & { cursor_created_at: string };
-      const queryResult = cursor
-        ? await db.query<CursorTaskRow>(
-            `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
-               FROM ${table}
-              WHERE owner = $1 AND ontology = $2
-                AND (created_at, id) < ($3::timestamptz, $4::uuid)
-              ORDER BY created_at DESC, id DESC
-              LIMIT $5`,
-            [principal.owner, ontologyId, cursor.createdAt, cursor.id, pageSize + 1],
-          )
-        : await db.query<CursorTaskRow>(
-            `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
-               FROM ${table}
-              WHERE owner = $1 AND ontology = $2
-              ORDER BY created_at DESC, id DESC
-              LIMIT $3`,
-            [principal.owner, ontologyId, pageSize + 1],
-          );
-
-      const hasMore = queryResult.rows.length > pageSize;
-      const pageRows = hasMore ? queryResult.rows.slice(0, pageSize) : queryResult.rows;
-      const mapped: McpTask[] = [];
-      for (const rawRow of pageRows) {
-        const visible = await tasks.visible(principal, rawRow);
-        mapped.push(toMcpTask(visible, publicTask(visible)));
+  if (allowTaskRead) {
+    underlying.setRequestHandler('tasks/get', { params: taskIdParamsSchema }, async params => {
+      try {
+        const task = await ctx.readTask(params.taskId);
+        const projected = publicTask(task);
+        return toMcpTask(task, projected);
+      } catch (error) {
+        rethrowAsMcpError(error);
       }
-      const lastRow = pageRows[pageRows.length - 1];
-      return {
-        tasks: mapped,
-        ...(hasMore && lastRow ? { nextCursor: encodeTaskCursor(lastRow.cursor_created_at, lastRow.id) } : {}),
-      };
-    } catch (error) {
-      rethrowAsMcpError(error);
-    }
-  });
+    });
 
-  underlying.setRequestHandler('tasks/cancel', { params: taskIdParamsSchema }, async params => {
-    try {
-      if (member && authorizeMember) await db.transaction(authorizeMember);
-      const canceled = await tasks.cancel(principal, params.taskId);
-      const projected = publicTask(canceled);
-      return toMcpTask(canceled, projected);
-    } catch (error) {
-      rethrowAsMcpError(error);
-    }
-  });
+    underlying.setRequestHandler('tasks/result', { params: taskIdParamsSchema }, async params => {
+      try {
+        const task = await ctx.readTask(params.taskId);
+        const projected = publicTask(task);
+        const text = JSON.stringify(projected);
+        const structuredContent = JSON.parse(text) as Record<string, unknown>;
+        const projectedError = (projected as { error?: unknown } | null)?.error;
+        const isError = task.state === 'failed' || (typeof projectedError === 'string' && projectedError.length > 0);
+        return {
+          content: [{ type: 'text' as const, text }],
+          structuredContent,
+          ...(isError ? { isError: true } : {}),
+          _meta: {
+            [RELATED_TASK_META_KEY]: { taskId: task.id },
+          },
+        };
+      } catch (error) {
+        rethrowAsMcpError(error);
+      }
+    });
+  } else {
+    underlying.setRequestHandler('tasks/get', { params: z.unknown() }, async () => denyTaskMethod('tasks/get'));
+    underlying.setRequestHandler('tasks/result', { params: z.unknown() }, async () => denyTaskMethod('tasks/result'));
+  }
+
+  if (allowTaskManage) {
+    underlying.setRequestHandler('tasks/list', { params: listTasksParamsSchema }, async (params = {}) => {
+      try {
+        requireScope(principal, 'tasks:read');
+        if (member && authorizeMember) await db.transaction(authorizeMember);
+        const pageSize = params.limit ?? 50;
+        const cursor = params.cursor ? decodeTaskCursor(params.cursor) : undefined;
+        const table = `${db.schema}.tasks`;
+        type CursorTaskRow = Task & { cursor_created_at: string };
+        const queryResult = cursor
+          ? await db.query<CursorTaskRow>(
+              `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+                 FROM ${table}
+                WHERE owner = $1 AND ontology = $2
+                  AND (created_at, id) < ($3::timestamptz, $4::uuid)
+                ORDER BY created_at DESC, id DESC
+                LIMIT $5`,
+              [principal.owner, ontologyId, cursor.createdAt, cursor.id, pageSize + 1],
+            )
+          : await db.query<CursorTaskRow>(
+              `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+                 FROM ${table}
+                WHERE owner = $1 AND ontology = $2
+                ORDER BY created_at DESC, id DESC
+                LIMIT $3`,
+              [principal.owner, ontologyId, pageSize + 1],
+            );
+
+        const hasMore = queryResult.rows.length > pageSize;
+        const pageRows = hasMore ? queryResult.rows.slice(0, pageSize) : queryResult.rows;
+        const mapped: McpTask[] = [];
+        for (const rawRow of pageRows) {
+          const visible = await tasks.visible(principal, rawRow);
+          mapped.push(toMcpTask(visible, publicTask(visible)));
+        }
+        const lastRow = pageRows[pageRows.length - 1];
+        return {
+          tasks: mapped,
+          ...(hasMore && lastRow ? { nextCursor: encodeTaskCursor(lastRow.cursor_created_at, lastRow.id) } : {}),
+        };
+      } catch (error) {
+        rethrowAsMcpError(error);
+      }
+    });
+
+    underlying.setRequestHandler('tasks/cancel', { params: taskIdParamsSchema }, async params => {
+      try {
+        if (member && authorizeMember) await db.transaction(authorizeMember);
+        const canceled = await tasks.cancel(principal, params.taskId);
+        const projected = publicTask(canceled);
+        return toMcpTask(canceled, projected);
+      } catch (error) {
+        rethrowAsMcpError(error);
+      }
+    });
+  } else {
+    underlying.setRequestHandler('tasks/list', { params: z.unknown() }, async () => denyTaskMethod('tasks/list'));
+    underlying.setRequestHandler('tasks/cancel', { params: z.unknown() }, async () => denyTaskMethod('tasks/cancel'));
+  }
 
   underlying.setRequestHandler('skills/read', { params: skillsReadParamsSchema }, async params => {
     try {

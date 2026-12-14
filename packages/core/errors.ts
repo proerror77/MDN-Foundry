@@ -65,13 +65,16 @@ export function sanitizeErrorDetails(details?: Record<string, unknown>): Record<
 export function normalizeRetryAfterSeconds(value?: number | string): number | undefined {
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0) return undefined;
-    return Math.ceil(value);
+    return Math.ceil(value) || 0;
   }
   if (typeof value === 'string' && value.trim()) {
     const trimmed = value.trim();
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    // Date.parse also accepts some negative decimals as calendar dates.
+    if (trimmed.startsWith('-')) return undefined;
+    if (/^\+?\d+(?:\.\d+)?$/.test(trimmed)) {
       const parsedNum = Number(trimmed);
-      if (Number.isFinite(parsedNum) && parsedNum >= 0) return Math.ceil(parsedNum);
+      if (Number.isFinite(parsedNum) && parsedNum >= 0) return Math.ceil(parsedNum) || 0;
+      return undefined;
     }
     const parsedMs = Date.parse(trimmed);
     if (Number.isFinite(parsedMs)) {

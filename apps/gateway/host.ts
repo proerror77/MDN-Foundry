@@ -878,6 +878,11 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       member,
       defaultProfile: options?.mcpDefaultProfile ?? config.EIGOS_MCP_DEFAULT_PROFILE,
     });
+    const authorizeMember = member && members ? authorizeMemberSubmission(req) : undefined;
+    const readTask = async (id: string) => {
+      if (authorizeMember) await db.transaction(authorizeMember);
+      return tasks.get(p, id, activeProfile === 'admin' ? 'owner' : 'client');
+    };
     const matchesOperator = (binding?: string) => !!business && !member && !p.memberAudience && p.clientId &&
       p.scopes.includes('tasks:read') && binding === `${p.clientId}:${p.owner}`;
     const readScope = p.scopes.includes('ontology:read');
@@ -979,10 +984,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         ontologyId: member ? 'Eigos' : ontologyId,
         principal: p,
         member,
+        activeProfile,
         readScope,
         operatorCatalogAllowed: requestedOntology =>
           Boolean((requestedOntology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),
-        authorizeMember: member && members ? authorizeMemberSubmission(req) : undefined,
+        authorizeMember,
+        readTask,
         publicTask,
       });
       const streams = req.body?.method === 'tools/call'
@@ -1071,7 +1078,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       server.registerTool('submit_task', memberSubmitTaskToolConfig, input => response(async () => publicTask(await tasks.submit(p, input, {
         authorize: authorizeMemberSubmission(req),
       }))));
-      server.registerTool('get_task', memberGetTaskToolConfig, input => response(async () => publicTask(await tasks.get(p, input.taskId))));
+      server.registerTool('get_task', memberGetTaskToolConfig, input => response(async () => publicTask(await readTask(input.taskId))));
       await serve(); return;
     }
     for (const { name, toolName, toolConfig } of mcpServiceTools) {
@@ -1087,7 +1094,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       }));
     }
     server.registerTool('submit_task', submitTaskToolConfig, input => response(async () => publicTask(await tasks.submit(p, input))));
-    server.registerTool('get_task', getTaskToolConfig, input => response(async () => publicTask(await tasks.get(p, input.taskId))));
+    server.registerTool('get_task', getTaskToolConfig, input => response(async () => publicTask(await readTask(input.taskId))));
     server.registerTool('respond_to_task', respondToTaskToolConfig, input=>response(async()=>publicTask(await pa.respond(p,input.taskId,{requestId:input.requestId,response:input.response,dispatchToken:input.dispatchToken}))));
     server.registerTool('list_pa_requests', listPaRequestsToolConfig, input=>response(()=>pa.pending(p,input)));
     server.registerTool('create_scenario', createScenarioToolConfig, input=>response(()=>scenarioCreate(p,input)));

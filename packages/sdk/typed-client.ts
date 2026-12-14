@@ -32,6 +32,24 @@ type BatchAction<Actions> = {
 type Query = Parameters<OntologyClient['query']>[0];
 type QueryOptions = Parameters<OntologyClient['query']>[1];
 
+export type TypedObjectSetAllOptions = NonNullable<QueryOptions> & {
+  /** Maximum total objects. Defaults to 1,000. */
+  maxObjects?: number;
+  /** Maximum UTF-8 bytes of the serialized result array. Defaults to 4 MiB. */
+  maxBytes?: number;
+};
+
+export class TypedObjectSetBudgetError extends Error {
+  constructor(
+    readonly budget: 'maxObjects' | 'maxBytes',
+    readonly limit: number,
+    readonly attempted: number,
+  ) {
+    super(`Object Set all() exceeded ${budget} (${attempted} > ${limit}). Use pages() or iterate() for incremental reads.`);
+    this.name = 'TypedObjectSetBudgetError';
+  }
+}
+
 export type TypedObject<Props extends Record<string, unknown>> = {
   ref: ObjectRef;
   revision: number;
@@ -115,18 +133,64 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
     return this.client.query<TypedObject<T['objects'][K]>>(this.spec, options);
   }
 
-  async all(options?: QueryOptions): Promise<TypedObject<T['objects'][K]>[]> {
-    const items: TypedObject<T['objects'][K]>[] = [];
+  /** Yield each page on demand, including empty pages with a continuation cursor. */
+  async *pages(options?: QueryOptions): AsyncGenerator<QueryResult<TypedObject<T['objects'][K]>>, void> {
     let cursor = this.spec.cursor;
+    let checkpoint = cursor;
+    let checkpointInterval = 1;
+    let steps = 0;
     for (;;) {
+      options?.signal?.throwIfAborted();
       const page = await this.client.query<TypedObject<T['objects'][K]>>(
         cursor === undefined ? this.spec : { ...this.spec, cursor },
         options,
       );
-      items.push(...page.items);
-      if (!page.cursor) return items;
-      cursor = page.cursor;
+      options?.signal?.throwIfAborted();
+      const next = page.cursor;
+      if (next) {
+        // Brent's cycle detection retains one checkpoint as the cursor chain grows.
+        if (next === cursor || next === checkpoint) throw new Error('Object Set pagination cursor did not advance');
+        if (++steps === checkpointInterval) {
+          checkpoint = next;
+          checkpointInterval *= 2;
+          steps = 0;
+        }
+      }
+      yield page;
+      if (!next) return;
+      cursor = next;
     }
+  }
+
+  /** Yield individual objects in page order, fetching a new page only when needed. */
+  async *iterate(options?: QueryOptions): AsyncGenerator<TypedObject<T['objects'][K]>, void> {
+    for await (const page of this.pages(options)) {
+      for (const item of page.items) {
+        options?.signal?.throwIfAborted();
+        yield item;
+      }
+    }
+  }
+
+  /** Collect a complete result within both budgets or reject with TypedObjectSetBudgetError. */
+  async all({
+    maxObjects = 1000,
+    maxBytes = 4 * 1024 * 1024,
+    ...options
+  }: TypedObjectSetAllOptions = {}): Promise<TypedObject<T['objects'][K]>[]> {
+    if (!Number.isSafeInteger(maxObjects) || maxObjects < 0) throw new RangeError('maxObjects must be a non-negative safe integer');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 2) throw new RangeError('maxBytes must be a safe integer of at least 2');
+    const items: TypedObject<T['objects'][K]>[] = [];
+    const encoder = new TextEncoder();
+    let bytes = 2; // The JSON array brackets.
+    for await (const item of this.iterate(options)) {
+      const count = items.length + 1;
+      if (count > maxObjects) throw new TypedObjectSetBudgetError('maxObjects', maxObjects, count);
+      bytes += encoder.encode(JSON.stringify(item)).byteLength + (items.length ? 1 : 0);
+      if (bytes > maxBytes) throw new TypedObjectSetBudgetError('maxBytes', maxBytes, bytes);
+      items.push(item);
+    }
+    return items;
   }
 }
 

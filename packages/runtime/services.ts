@@ -167,6 +167,21 @@ import {
 } from './component-packages.js';
 import { listAppliedSchemaMigrations } from './online-migration.js';
 import {
+  DATA_HEALTH_DELIVERY_WRITE_SCOPE,
+  DataHealthEngine,
+  deleteDataHealthCheckSchema,
+  evaluateDataHealthCheckSchema,
+  evaluateDataHealthChecksSchema,
+  getDataHealthCheckSchema,
+  listDataHealthAlertsSchema,
+  listDataHealthChecksSchema,
+  listDataHealthEvaluationsSchema,
+  readDataHealthMetricsSchema,
+  recordAlertDeliveryServiceSchema,
+  registerDataHealthCheckServiceSchema,
+  sweepPendingDataHealthAlertsSchema,
+} from './data-health.js';
+import {
   ResourceCatalog,
   listResourcesSchema,
   resourceLineageSchema,
@@ -594,10 +609,15 @@ export function ontologyServices(
     schema: S,
     write: boolean,
     run: (access: Access, input: z.output<S>) => Promise<unknown>,
-    options?: { mcpOperatorRead?: true; httpOnly?: true },
+    options?: { mcpOperatorRead?: true; httpOnly?: true; requiredScopes?: readonly string[] },
   ) => {
     const invoke = async (principal: Principal, raw: unknown, mcpOperatorRead: boolean, organizationId?: string) => {
       if (!mcpOperatorRead) requireScope(principal, write ? 'ontology:write' : 'ontology:read');
+      if (options?.requiredScopes) {
+        for (const scope of options.requiredScopes) {
+          requireScope(principal, scope);
+        }
+      }
       let access = await Access.load(db, principal);
       if (organizationId !== undefined) {
         access = access.forOrganization(organizationId);
@@ -2199,6 +2219,86 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return { items: await listAppliedSchemaMigrations(db) };
     },
+  );
+  // Wave 2 F5: Native Data Health (Freshness/Stall, Quarantine Spike, Consumer Lag, TimeSeries & Zero-LLM Alerting)
+  const dataHealth = new DataHealthEngine(db);
+  register(
+    'register_data_health_check',
+    'Register or update a declarative Palantir-native Data Health check (freshness/stall, quarantine spike, or consumer lag) with cooldown-deduplicated zero-LLM alerting.',
+    registerDataHealthCheckServiceSchema,
+    true,
+    async (a, input) => dataHealth.registerCheck(a, await active(), input),
+  );
+  register(
+    'get_data_health_check',
+    'Read a registered Data Health check by checkId or name, including current status, cooldown state, and native TimeSeries refs.',
+    getDataHealthCheckSchema,
+    false,
+    async (a, input) => dataHealth.getCheck(a, await active(), input),
+  );
+  register(
+    'list_data_health_checks',
+    'List registered Data Health checks in the active owner or Organization and Ontology scope.',
+    listDataHealthChecksSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.listChecks(a, await active(), input) }),
+  );
+  register(
+    'delete_data_health_check',
+    'Delete a registered Data Health check by checkId in the active scope.',
+    deleteDataHealthCheckSchema,
+    true,
+    async (a, input) => dataHealth.deleteCheck(a, await active(), input),
+  );
+  register(
+    'evaluate_data_health_check',
+    'Deterministically evaluate a Data Health check with zero LLM calls, write numeric metrics to native TimeSeries, and emit or suppress cooldown-deduplicated alerts.',
+    evaluateDataHealthCheckSchema,
+    true,
+    async (a, input) => dataHealth.evaluateCheck(a, await active(), input),
+  );
+  register(
+    'evaluate_data_health_checks',
+    'Deterministically evaluate all enabled (or selected) Data Health checks in the active scope with zero LLM calls and return an aggregate health summary.',
+    evaluateDataHealthChecksSchema,
+    true,
+    async (a, input) => dataHealth.evaluateAll(a, await active(), input),
+  );
+  register(
+    'list_data_health_evaluations',
+    'List historical Data Health evaluation records in the active scope, newest first.',
+    listDataHealthEvaluationsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.listEvaluations(a, await active(), input) }),
+  );
+  register(
+    'read_data_health_metrics',
+    'Read historical Data Health metrics (status_code, staleness_seconds, quarantined_rows, consumer_lag_commits, consumer_lag_age_seconds) from Foundry native TimeSeries.',
+    readDataHealthMetricsSchema,
+    false,
+    async (a, input) => dataHealth.readMetrics(a, await active(), input),
+  );
+  register(
+    'list_data_health_alerts',
+    'List deterministic Data Health alert records with dedupKey, deliveryId, deliveryState, notificationId, suppressedCount, cooldownUntil, and recovery status.',
+    listDataHealthAlertsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.listAlerts(a, await active(), input) }),
+  );
+  register(
+    'sweep_data_health_alert_backlog',
+    'RLS-scoped FIFO startup/periodic sweep for persisted undelivered external Data Health alerts (pending / delivery_unknown / rejected), excluding closed deleted-check alerts before LIMIT without requiring a NOTIFY broadcast.',
+    sweepPendingDataHealthAlertsSchema,
+    false,
+    async (a, input) => ({ items: await dataHealth.sweepPendingAlerts(a, await active(), input) }),
+  );
+  register(
+    'record_data_health_alert_delivery',
+    'Trusted delivery-adapter endpoint (requires data_health:delivery:write scope) to record external egress delivery attempt outcomes with bound deliveryId, attemptId, HTTP 2xx status, provider receipt, and structured businessCode verification.',
+    recordAlertDeliveryServiceSchema,
+    true,
+    async (a, input) => dataHealth.recordAlertDeliveryOutcome(a, await active(), input),
+    { httpOnly: true, requiredScopes: [DATA_HEALTH_DELIVERY_WRITE_SCOPE] },
   );
   return services;
 }

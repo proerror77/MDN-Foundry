@@ -24,6 +24,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { hostname as osHostname, networkInterfaces } from 'node:os';
 import type express from 'express';
 import { foundryEnv } from '../../packages/core/env-compat.js';
+import { jcsCanonicalJson } from '../../packages/core/canonical-json.js';
 
 export const LICENSE_FORMAT = 'mdn-license-v1' as const;
 export const HOST_FINGERPRINT_FORMAT = 'mdn-host-fingerprint-v1' as const;
@@ -233,15 +234,10 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /**
- * Deterministic canonical JSON serialization (sorted object keys, undefined omitted).
- * Matches MDN Apollo's `canonicalJson` bit-for-bit.
+ * `mdn-jcs-v1` (RFC 8785) canonical JSON of license payloads; MDN Apollo signs the same bytes.
  */
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
-  return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalJson(obj[k])).join(',') + '}';
+  return jcsCanonicalJson(value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

@@ -20,6 +20,7 @@ import {
   type FoundryErrorCode,
 } from '../../packages/core/errors.js';
 import { Clarification } from '../../packages/runtime/clarification.js';
+import { DataHealthDeliveryConflictError, DataHealthDeliveryProofError, UnresolvedDataHealthDeliveriesError } from '../../packages/runtime/data-health.js';
 import { ProviderBudgetExceeded } from '../../packages/runtime/provider-budgets.js';
 
 export interface PublicErrorResponse {
@@ -66,11 +67,20 @@ export function publicError(error: unknown): PublicErrorResponse {
   if (error instanceof SolutionActivationConflict) {
     return { status: 409, message: error.message, ...structuredFields(error), reason: error.reason };
   }
+  if (error instanceof UnresolvedDataHealthDeliveriesError) {
+    return { status: 409, message: error.message, ...structuredFields(error), reason: error.reason };
+  }
+  if (error instanceof DataHealthDeliveryConflictError) {
+    return { status: 409, message: error.message, ...structuredFields(error), reason: error.reason };
+  }
   if (error instanceof Conflict) {
     return { status: 409, message: error.message, ...structuredFields(error) };
   }
   if (error instanceof Clarification) {
     return { status: 409, message: error.message, code: 'CONFLICT', retryable: false };
+  }
+  if (error instanceof DataHealthDeliveryProofError) {
+    return { status: 422, message: error.message, ...structuredFields(error), reason: error.reason };
   }
   if (error instanceof InvalidInput) {
     return { status: 400, message: error.message, ...structuredFields(error) };
