@@ -83,6 +83,9 @@ type MockReconcileMode =
   | { kind: 'hang'; delayMs: number }
   | { kind: 'drop_after_commit' }
   | { kind: 'drop_conflict_once'; remainingDrops: number }
+  | { kind: 'reject_failed_unbilled_missing_proof' }
+  | { kind: 'omit_settled_once'; remaining: number }
+  | { kind: 'gate_outcome_unknown'; failedUnbilledStatus?: 'settled' | 'released' }
   | {
       kind: 'delay_outcome_unknown';
       delayMs: number;
@@ -90,6 +93,11 @@ type MockReconcileMode =
       settleDelayMs?: number;
       failedUnbilledStatus?: 'settled' | 'released';
     };
+
+type MockReservationGetMode =
+  | { kind: 'enabled'; useNestedActualSettled?: boolean; corruptTerminal?: boolean }
+  | { kind: 'http_error'; status: number }
+  | { kind: 'malformed_json' };
 
 type MockLedgerListMode =
   | { kind: 'disabled' }
@@ -99,7 +107,11 @@ type MockLedgerListMode =
       ignoreReservationIdFilter?: boolean;
       ignoreOffset?: boolean;
       prependDummyEntries?: number;
+      maxPageSize?: number;
       useCursor?: boolean;
+      emptyFirstPageNextCursor?: string;
+      repeatEmptyCursor?: string;
+      corruptTargetReservationId?: string;
     };
 
 interface RecordedReservation {
@@ -135,19 +147,25 @@ interface MockReservationEntry {
   settledActual?: BudgetReconcileRequest['actual'];
   settledErrorCode?: string | null;
   providerRequestId?: string | null;
+  providerRequestIdBound: boolean;
 }
 
 async function startMockAgentsLedger(t: TestContext) {
   let mode: MockLedgerMode = { kind: 'allow' };
   let dispatchMode: MockDispatchMode = { kind: 'ok' };
   let reconcileMode: MockReconcileMode = { kind: 'ok' };
+  let reservationGetMode: MockReservationGetMode = { kind: 'enabled' };
   let ledgerListMode: MockLedgerListMode = { kind: 'disabled' };
   let clockOffsetMs = 0;
   let remainingBudgetMicrousd = Number.POSITIVE_INFINITY;
   let reservationAttempts = 0;
   let reconcileAttempts = 0;
+  const reservationGetRequests: string[] = [];
   const ledgerListRequests: string[] = [];
   const attemptWaiters: Array<{ target: number; resolve: () => void }> = [];
+  const outcomeUnknownGateWaiters: Array<() => void> = [];
+  const outcomeUnknownArrivalWaiters: Array<() => void> = [];
+  let outcomeUnknownGateCount = 0;
   const reservations: RecordedReservation[] = [];
   const dispatches: RecordedDispatch[] = [];
   const reconciles: RecordedReconcile[] = [];
@@ -330,6 +348,8 @@ async function startMockAgentsLedger(t: TestContext) {
         reservedHeld: estimatedCost,
         actualSettled: 0,
         ledgerEntryId: null,
+        providerRequestId: null,
+        providerRequestIdBound: false,
       });
       reservations.push({ headers: req.headers, body, reservationId });
 
@@ -400,6 +420,17 @@ async function startMockAgentsLedger(t: TestContext) {
 
     const getMatch = /^\/v1\/budgets\/reservations\/([^/]+)$/.exec(url);
     if (req.method === 'GET' && getMatch) {
+      reservationGetRequests.push(url);
+      if (reservationGetMode.kind === 'http_error') {
+        res.writeHead(reservationGetMode.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'RESERVATION_GET_ERROR', message: `Injected HTTP ${reservationGetMode.status}` } }));
+        return;
+      }
+      if (reservationGetMode.kind === 'malformed_json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{corrupt-reservation');
+        return;
+      }
       const reservationId = decodeURIComponent(getMatch[1]!);
       const entry = activeReservations.get(reservationId);
       if (!entry) {
@@ -407,16 +438,52 @@ async function startMockAgentsLedger(t: TestContext) {
         res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Reservation not found' } }));
         return;
       }
+      const isTerminal = entry.status === 'settled' || entry.status === 'released';
+      const settledInput = entry.settledActual?.input_tokens ?? 0;
+      const settledOutput = entry.settledActual?.output_tokens ?? 0;
+      const settledCost = entry.actualSettled;
+      const terminalFields = !isTerminal
+        ? {}
+        : (reservationGetMode.corruptTerminal
+          ? { settled_outcome: entry.settledOutcome ?? 'failed', ledger_entry_id: entry.ledgerEntryId }
+          : (reservationGetMode.useNestedActualSettled
+            ? {
+                settled_outcome: entry.settledOutcome ?? 'succeeded',
+                ledger_entry_id: entry.ledgerEntryId,
+                actual_settled: {
+                  input_tokens: settledInput,
+                  output_tokens: settledOutput,
+                  total_tokens: settledInput + settledOutput,
+                  actual_cost_microusd: settledCost,
+                },
+                reserved_original: {
+                  tokens: entry.reservedTokens,
+                  cost_microusd: entry.reservedMicrousd,
+                },
+              }
+            : {
+                settled_outcome: entry.settledOutcome ?? 'succeeded',
+                ledger_entry_id: entry.ledgerEntryId,
+                actual_input_tokens: settledInput,
+                actual_output_tokens: settledOutput,
+                actual_cost_microusd: settledCost,
+                actual_settled: settledCost,
+              }));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         reservation_id: entry.reservationId,
         idempotency_key: entry.idempotencyKey,
+        tenant_id: TENANT_UUID,
         status: entry.status,
         expires_at: new Date(entry.expiresAtMs).toISOString(),
         reserved_held: entry.reservedHeld,
-        actual_settled: entry.actualSettled,
-        ledger_entry_id: entry.ledgerEntryId,
-        ...(entry.providerRequestId !== undefined ? { provider_request_id: entry.providerRequestId } : {}),
+        reserved_tokens: entry.reservedTokens,
+        reserved_cost_microusd: entry.reservedMicrousd,
+        ...(!isTerminal ? { actual_settled: entry.actualSettled, ledger_entry_id: entry.ledgerEntryId } : {}),
+        provider_request_id: entry.providerRequestId ?? null,
+        provider_request_id_bound: entry.providerRequestIdBound,
+        error_code: entry.settledErrorCode ?? null,
+        ...terminalFields,
       }));
       return;
     }
@@ -434,10 +501,22 @@ async function startMockAgentsLedger(t: TestContext) {
         return;
       }
       const parsedUrl = new URL(url, 'http://127.0.0.1');
+      const incomingCursor = parsedUrl.searchParams.get('cursor');
+      if (ledgerListMode.repeatEmptyCursor) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.repeatEmptyCursor }));
+        return;
+      }
+      if (ledgerListMode.emptyFirstPageNextCursor && !incomingCursor && !parsedUrl.searchParams.get('offset')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ entries: [], next_cursor: ledgerListMode.emptyFirstPageNextCursor }));
+        return;
+      }
       const filterReservationId = parsedUrl.searchParams.get('reservation_id');
-      const limit = Math.max(1, Math.min(200, Number(parsedUrl.searchParams.get('limit') ?? '200') || 200));
-      const rawOffset = parsedUrl.searchParams.get('cursor')
-        ? Number(parsedUrl.searchParams.get('cursor')!.replace(/^offset:/, '')) || 0
+      const requestedLimit = Math.max(1, Math.min(200, Number(parsedUrl.searchParams.get('limit') ?? '200') || 200));
+      const limit = ledgerListMode.maxPageSize ? Math.min(requestedLimit, ledgerListMode.maxPageSize) : requestedLimit;
+      const rawOffset = incomingCursor
+        ? Number(incomingCursor.replace(/^offset:/, '')) || 0
         : (Number(parsedUrl.searchParams.get('offset') ?? '0') || 0);
       const effectiveOffset = ledgerListMode.ignoreOffset ? 0 : Math.max(0, rawOffset);
 
@@ -456,16 +535,44 @@ async function startMockAgentsLedger(t: TestContext) {
       }
       for (const item of activeReservations.values()) {
         if ((item.status === 'settled' || item.status === 'released') && item.ledgerEntryId) {
-          allEntries.push({
-            ledger_entry_id: item.ledgerEntryId,
-            reservation_id: item.reservationId,
-            tenant_id: TENANT_UUID,
-            outcome: item.settledOutcome ?? 'succeeded',
-            settled: item.settledActual ?? { input_tokens: 0, output_tokens: 0, actual_cost_microusd: item.actualSettled },
-            provider_request_id: item.providerRequestId ?? null,
-            error_code: item.settledErrorCode ?? null,
-          });
+          if (ledgerListMode.corruptTargetReservationId && item.reservationId === ledgerListMode.corruptTargetReservationId) {
+            allEntries.push({
+              ledger_entry_id: item.ledgerEntryId,
+              reservation_id: item.reservationId,
+              tenant_id: TENANT_UUID,
+              outcome: item.settledOutcome ?? 'failed',
+              // Deliberately omit `settled` to verify fail-closed corrupt-row detection!
+              provider_request_id: item.providerRequestId ?? null,
+              error_code: item.settledErrorCode ?? null,
+            });
+          } else {
+            allEntries.push({
+              ledger_entry_id: item.ledgerEntryId,
+              reservation_id: item.reservationId,
+              tenant_id: TENANT_UUID,
+              outcome: item.settledOutcome ?? 'succeeded',
+              settled: item.settledActual ?? { input_tokens: 0, output_tokens: 0, actual_cost_microusd: item.actualSettled },
+              reserved: { tokens: item.reservedTokens, cost_microusd: item.reservedMicrousd },
+              provider_request_id: item.providerRequestId ?? null,
+              error_code: item.settledErrorCode ?? null,
+            });
+          }
         }
+      }
+      const corruptTargetId = ledgerListMode.corruptTargetReservationId;
+      if (
+        corruptTargetId
+        && !allEntries.some(e => e.reservation_id === corruptTargetId)
+      ) {
+        allEntries.push({
+          ledger_entry_id: `le_corrupt_${randomUUID().slice(0, 8)}`,
+          reservation_id: corruptTargetId,
+          tenant_id: TENANT_UUID,
+          outcome: 'failed',
+          // Deliberately omit `settled` to verify fail-closed corrupt-row detection!
+          provider_request_id: 'X',
+          error_code: 'corrupt_row',
+        });
       }
       const filtered = (!ledgerListMode.ignoreReservationIdFilter && filterReservationId)
         ? allEntries.filter(e => e.reservation_id === filterReservationId)
@@ -537,6 +644,9 @@ async function startMockAgentsLedger(t: TestContext) {
           }));
           return;
         }
+        const settledInput = entry.settledActual?.input_tokens ?? 0;
+        const settledOutput = entry.settledActual?.output_tokens ?? 0;
+        const settledTotal = settledInput + settledOutput;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({
           ledger_entry_id: entry.ledgerEntryId,
@@ -545,15 +655,44 @@ async function startMockAgentsLedger(t: TestContext) {
           outcome: entry.settledOutcome,
           replayed: true,
           settled: {
-            tokens: (entry.settledActual?.input_tokens ?? 0) + (entry.settledActual?.output_tokens ?? 0),
+            tokens: settledTotal,
+            input_tokens: settledInput,
+            output_tokens: settledOutput,
+            total_tokens: settledTotal,
             cost_microusd: entry.actualSettled,
+            actual_cost_microusd: entry.actualSettled,
           },
           released: {
-            tokens: entry.status === 'released' ? entry.reservedTokens : 0,
+            tokens: Math.max(0, entry.reservedTokens - settledTotal),
             cost_microusd: Math.max(0, entry.reservedMicrousd - entry.actualSettled),
           },
           reserved_held: 0,
           actual_settled: entry.actualSettled,
+        }));
+        return;
+      }
+
+      if (reconcileMode.kind === 'reject_failed_unbilled_missing_proof' && body.outcome === 'failed_unbilled') {
+        res.writeHead(422, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          error: {
+            code: 'UNBILLED_PROOF_REQUIRED',
+            retryable: false,
+            message: 'failed_unbilled settlement requires verifiable zero-usage proof',
+          },
+        }));
+        return;
+      }
+
+      if (reconcileMode.kind === 'omit_settled_once' && reconcileMode.remaining > 0 && body.outcome !== 'outcome_unknown') {
+        reconcileMode.remaining -= 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ledger_entry_id: `le_incomplete_${randomUUID().slice(0, 8)}`,
+          reservation_id: reservationId,
+          status: 'settled',
+          outcome: body.outcome,
+          replayed: false,
         }));
         return;
       }
@@ -595,10 +734,15 @@ async function startMockAgentsLedger(t: TestContext) {
         }
         if (body.provider_request_id !== undefined && body.provider_request_id !== null) {
           entry.providerRequestId = body.provider_request_id;
+          entry.providerRequestIdBound = true;
         }
         // Conservative hold: 100% of reserved estimate remains held (`reservedHeld` unchanged, `remainingBudget` unchanged).
         const record: RecordedReconcile = { reservationId, body, ledgerEntryId: null, status: entry.status };
         reconciles.push(record);
+        if (reconcileMode.kind === 'drop_after_commit') {
+          res.socket?.destroy();
+          return;
+        }
         const payload = JSON.stringify({
           ledger_entry_id: null,
           reservation_id: reservationId,
@@ -614,7 +758,15 @@ async function startMockAgentsLedger(t: TestContext) {
           reserved_held: entry.reservedHeld,
           actual_settled: 0,
         });
-        if (
+        if (reconcileMode.kind === 'gate_outcome_unknown') {
+          outcomeUnknownGateCount += 1;
+          while (outcomeUnknownArrivalWaiters.length > 0) {
+            outcomeUnknownArrivalWaiters.shift()!();
+          }
+          await new Promise<void>(resolveGate => {
+            outcomeUnknownGateWaiters.push(resolveGate);
+          });
+        } else if (
           reconcileMode.kind === 'delay_outcome_unknown'
           && (!reconcileMode.matchErrorCode || body.error_code === reconcileMode.matchErrorCode)
         ) {
@@ -626,28 +778,39 @@ async function startMockAgentsLedger(t: TestContext) {
       }
 
       const isBillable = body.outcome === 'succeeded' || body.outcome === 'failed' || body.outcome === 'canceled';
+      const settledInput = isBillable ? body.actual.input_tokens : 0;
+      const settledOutput = isBillable ? body.actual.output_tokens : 0;
+      const settledTotal = settledInput + settledOutput;
       const settledCost = isBillable ? body.actual.actual_cost_microusd : 0;
+      const releasedTokens = Math.max(0, entry.reservedTokens - settledTotal);
       const releasedCost = Math.max(0, entry.reservedHeld - settledCost);
       const extraCharge = Math.max(0, settledCost - entry.reservedHeld);
       remainingBudgetMicrousd = remainingBudgetMicrousd + releasedCost - extraCharge;
       const terminalStatus: 'settled' | 'released' =
         body.outcome === 'failed_unbilled'
-        && reconcileMode.kind === 'delay_outcome_unknown'
-        && reconcileMode.failedUnbilledStatus === 'released'
+        && (
+          (reconcileMode.kind === 'delay_outcome_unknown' && reconcileMode.failedUnbilledStatus === 'released')
+          || (reconcileMode.kind === 'gate_outcome_unknown' && reconcileMode.failedUnbilledStatus === 'released')
+        )
           ? 'released'
           : 'settled';
-      const ledgerEntryId = terminalStatus === 'settled' ? `le_${randomUUID()}` : null;
+      const ledgerEntryId = `le_${randomUUID()}`;
       entry.status = terminalStatus;
       entry.reservedHeld = 0;
       entry.actualSettled = settledCost;
       entry.ledgerEntryId = ledgerEntryId;
       entry.settledPayloadDigest = settlementSig;
       entry.settledOutcome = body.outcome;
-      entry.settledActual = body.actual;
+      entry.settledActual = {
+        input_tokens: settledInput,
+        output_tokens: settledOutput,
+        actual_cost_microusd: settledCost,
+      };
       entry.settledErrorCode = body.error_code ?? null;
       if (body.provider_request_id !== undefined && body.provider_request_id !== null) {
         entry.providerRequestId = body.provider_request_id;
       }
+      entry.providerRequestIdBound = true;
 
       const record: RecordedReconcile = { reservationId, body, ledgerEntryId, status: terminalStatus };
       reconciles.push(record);
@@ -662,15 +825,15 @@ async function startMockAgentsLedger(t: TestContext) {
         outcome: body.outcome,
         replayed: false,
         settled: {
-          tokens: isBillable ? body.actual.input_tokens + body.actual.output_tokens : 0,
-          input_tokens: isBillable ? body.actual.input_tokens : 0,
-          output_tokens: isBillable ? body.actual.output_tokens : 0,
-          total_tokens: isBillable ? body.actual.input_tokens + body.actual.output_tokens : 0,
+          tokens: settledTotal,
+          input_tokens: settledInput,
+          output_tokens: settledOutput,
+          total_tokens: settledTotal,
           cost_microusd: settledCost,
           actual_cost_microusd: settledCost,
         },
         released: {
-          tokens: isBillable ? 0 : entry.reservedTokens,
+          tokens: releasedTokens,
           cost_microusd: releasedCost,
         },
         reserved_held: 0,
@@ -691,7 +854,13 @@ async function startMockAgentsLedger(t: TestContext) {
 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    while (outcomeUnknownGateWaiters.length > 0) {
+      outcomeUnknownGateWaiters.shift()!();
+    }
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
@@ -700,6 +869,7 @@ async function startMockAgentsLedger(t: TestContext) {
     dispatches,
     reconciles,
     reconcileWireLog,
+    reservationGetRequests,
     ledgerListRequests,
     setMode(next: MockLedgerMode) {
       mode = next;
@@ -712,6 +882,37 @@ async function startMockAgentsLedger(t: TestContext) {
     },
     setReconcileMode(next: MockReconcileMode) {
       reconcileMode = next;
+      if (next.kind !== 'gate_outcome_unknown') {
+        while (outcomeUnknownGateWaiters.length > 0) {
+          outcomeUnknownGateWaiters.shift()!();
+        }
+      }
+    },
+    waitForGatedOutcomeUnknown(expectedCount = outcomeUnknownGateCount + 1, timeoutMs = 5000): Promise<void> {
+      if (outcomeUnknownGateCount >= expectedCount) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for gated outcome_unknown #${expectedCount} (saw ${outcomeUnknownGateCount})`));
+        }, timeoutMs);
+        const check = () => {
+          if (outcomeUnknownGateCount >= expectedCount) {
+            clearTimeout(timer);
+            resolve();
+          } else {
+            outcomeUnknownArrivalWaiters.push(check);
+          }
+        };
+        outcomeUnknownArrivalWaiters.push(check);
+      });
+    },
+    releaseGatedOutcomeUnknown() {
+      while (outcomeUnknownGateWaiters.length > 0) {
+        outcomeUnknownGateWaiters.shift()!();
+      }
+    },
+    gatedOutcomeUnknownCount: () => outcomeUnknownGateCount,
+    setReservationGetMode(next: MockReservationGetMode) {
+      reservationGetMode = next;
     },
     setLedgerListMode(next: MockLedgerListMode) {
       ledgerListMode = next;
@@ -732,6 +933,7 @@ async function startMockAgentsLedger(t: TestContext) {
       dispatches.length = 0;
       reconciles.length = 0;
       reconcileWireLog.length = 0;
+      reservationGetRequests.length = 0;
       ledgerListRequests.length = 0;
       activeReservations.clear();
       byIdempotencyKey.clear();
@@ -739,6 +941,7 @@ async function startMockAgentsLedger(t: TestContext) {
       mode = { kind: 'allow' };
       dispatchMode = { kind: 'ok' };
       reconcileMode = { kind: 'ok' };
+      reservationGetMode = { kind: 'enabled' };
       ledgerListMode = { kind: 'disabled' };
     },
     reservationAttemptCount: () => reservationAttempts,
@@ -888,7 +1091,10 @@ async function startMockModelProvider(t: TestContext) {
 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
@@ -1432,7 +1638,10 @@ test('3. Zero-bypass ModelEgress across ALL 5 paths (ComputeRegistry, ComponentM
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const gwBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const callService = async (operation: string, body: unknown, expectedStatus = 200) => {
@@ -1956,6 +2165,15 @@ test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, p
   // 5e. Concurrent contention: 6 simultaneous ModelEgress / ComputeRegistry calls racing against a tight budget for ONLY 2 reservations!
   ledger.resetCounts();
   provider.reset();
+  const raceEp = await compute.register(f.access, f.model, {
+    name: 'race-llm',
+    version: '1.0.0',
+    kind: 'llm_model',
+    endpointUrl: `${provider.baseUrl}/compute/infer`,
+    timeoutMs: 5_000,
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+  });
   // Each compute call estimates input_tokens (~10) + max_output_tokens (1024) => estimated_cost_microusd = ~3082.
   // Give budget for exactly 2 concurrent reservations (7000 microusd < 3 * 3082) and hold the 2 admitted provider
   // responses behind a deterministic barrier until all 6 racing calls have reached POST /v1/budgets/reservations!
@@ -1966,7 +2184,7 @@ test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, p
 
   const resultsPromise = Promise.allSettled(
     Array.from({ length: 6 }, (_, i) =>
-      compute.invoke(f.access, f.model, { endpointId: ep.id, input: { prompt: `race-${i}` } }),
+      compute.invoke(f.access, f.model, { endpointId: raceEp.id, input: { prompt: `race-${i}` } }),
     ),
   );
   await ledger.waitForReservationAttempts(6, 5_000);
@@ -2558,7 +2776,10 @@ test('8. Reconcile timeout (BUDGET_RECONCILE_PENDING), past-expiry conservative 
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const gwBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const postGw = async (operation: string, body: unknown) => {
@@ -3267,7 +3488,10 @@ test('10. Fix Round 1 audit regressions over compiled dist/engine + PG17: Worker
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const gwBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const postGw = async (operation: string, body: unknown, auth = true) => {
@@ -3450,7 +3674,10 @@ test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: truste
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const gwBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const postGw = async (operation: string, body: unknown, token: string = DEV_TOKEN) => {
@@ -3524,7 +3751,7 @@ test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: truste
     OPERATOR_TOKEN,
   );
   assert.equal(opSettled.status, 200, JSON.stringify(opSettled));
-  assert.equal(opSettled.json.status, 'settled');
+  assert.equal(opSettled.json.status, 'released');
   assert.equal(opSettled.json.outcome, 'failed_unbilled');
   assert.equal(opSettled.json.reservedHeld, 0);
   assert.equal(opSettled.json.actualSettled, 0);
@@ -3632,7 +3859,7 @@ test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: truste
     { modelEgress: gateway, allowLocalHttp: true },
   );
   const sharedTaskId = randomUUID();
-  const baseCtx = { principal, objects, taskId: sharedTaskId, signal: AbortSignal.timeout(5000) };
+  const baseCtx = { principal, objects, taskId: sharedTaskId, signal: AbortSignal.timeout(30_000) };
   const runModelCall = async (msg: string, ctx: Record<string, unknown>, metrics?: unknown) => {
     for await (const _chunk of distCm.generate('W', [{ role: 'user', content: msg }], ctx, ctx.signal, metrics)) {
       // consume stream
@@ -4052,6 +4279,7 @@ test('12. Fix Round 3 audit regressions over compiled dist/engine + PG17: immuta
       ordReplay,
     }));
     server.close();
+    server.closeAllConnections?.();
     await db.close();
   `;
 
@@ -4171,8 +4399,8 @@ test('12. Fix Round 3 audit regressions over compiled dist/engine + PG17: immuta
     assert.equal(p1.code, 37, p1.stderr);
     assert.equal(provider.count(), 1);
 
-    // Delay ONLY `outcome_unknown` with `error_code === 'delay-hold'` by 450ms while settlement runs at 100ms!
-    ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 450, matchErrorCode: 'delay-hold' });
+    // Delay ONLY `outcome_unknown` with `error_code === 'delay-hold'` by 1200ms while settlement runs at 100ms!
+    ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 1200, matchErrorCode: 'delay-hold' });
 
     const p2 = await runNodeChild(childDriverScript, [schema, ledger.baseUrl, provider.baseUrl, 'recover', 'race']);
     assert.equal(p2.code, 0, p2.stderr);
@@ -4524,14 +4752,15 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
     }
     const resId = (pendingErr as { reservationId: string }).reservationId;
 
-    env.ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 450, matchErrorCode: 'delay-hold' });
+    const gateTarget2a = env.ledger.gatedOutcomeUnknownCount() + 1;
+    env.ledger.setReconcileMode({ kind: 'gate_outcome_unknown' });
     const delayedDirectP = env.gateway.reconcileReservation({
       reservationId: resId,
       owner: principal.owner,
       outcome: 'outcome_unknown',
       errorCode: 'delay-hold',
     });
-    await delay(100);
+    await env.ledger.waitForGatedOutcomeUnknown(gateTarget2a);
     const settledRes = await env.postReconcile(
       { reservationId: resId, outcome: 'succeeded', actual, providerRequestId: 'record-88' },
       env.OP_TOK,
@@ -4539,7 +4768,9 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
     assert.equal(settledRes.status, 200);
     const entryId = settledRes.json.ledgerEntryId as string;
 
+    env.ledger.releaseGatedOutcomeUnknown();
     const delayedDirect = await delayedDirectP;
+    env.ledger.setReconcileMode({ kind: 'ok' });
     assert.equal(delayedDirect.ledgerStatus, 'settled');
     assert.equal(delayedDirect.outcome, 'succeeded');
     assert.equal(delayedDirect.reconcilePending, false);
@@ -4556,7 +4787,7 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
     assert.equal(delayedDirect.reconciliation?.settled?.output_tokens, 23);
     assert.equal(delayedDirect.reconciliation?.settled?.total_tokens, 40);
     assert.equal(delayedDirect.reconciliation?.settled?.tokens, 40);
-    assert.deepEqual(delayedDirect.reconciliation?.released, { tokens: 0, cost_microusd: 224 });
+    assert.deepEqual(delayedDirect.reconciliation?.released, { tokens: 72, cost_microusd: 224 });
   }
 
   // 2b: `released` terminal row (`failed_unbilled`, prior hold `112/312`)
@@ -4590,10 +4821,9 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
     }
     const resId = (pendingErr as { reservationId: string }).reservationId;
 
+    const gateTarget2b = env.ledger.gatedOutcomeUnknownCount() + 1;
     env.ledger.setReconcileMode({
-      kind: 'delay_outcome_unknown',
-      delayMs: 450,
-      matchErrorCode: 'delay-hold',
+      kind: 'gate_outcome_unknown',
       failedUnbilledStatus: 'released',
     });
     const delayedDirectP = env.gateway.reconcileReservation({
@@ -4602,23 +4832,27 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
       outcome: 'outcome_unknown',
       errorCode: 'delay-hold',
     });
-    await delay(100);
+    await env.ledger.waitForGatedOutcomeUnknown(gateTarget2b);
     const releasedRes = await env.postReconcile(
       { reservationId: resId, outcome: 'failed_unbilled', providerRequestId: 'record-88' },
       env.OP_TOK,
     );
     assert.equal(releasedRes.status, 200);
     assert.equal(releasedRes.json.status, 'released');
+    const releasedEntryId = releasedRes.json.ledgerEntryId as string;
+    assert.ok(releasedEntryId, 'Released failed_unbilled settlement must carry valid ledger_entry_id');
 
+    env.ledger.releaseGatedOutcomeUnknown();
     const delayedDirect = await delayedDirectP;
+    env.ledger.setReconcileMode({ kind: 'ok' });
     assert.equal(delayedDirect.ledgerStatus, 'released');
     assert.equal(delayedDirect.outcome, 'failed_unbilled');
     assert.equal(delayedDirect.reconcilePending, false);
-    assert.equal(delayedDirect.ledgerEntryId, null);
+    assert.equal(delayedDirect.ledgerEntryId, releasedEntryId);
     assert.equal(delayedDirect.reconciliation?.status, 'released');
     assert.equal(delayedDirect.reconciliation?.outcome, 'failed_unbilled');
     assert.equal(delayedDirect.reconciliation?.replayed, true);
-    assert.equal(delayedDirect.reconciliation?.ledger_entry_id, null);
+    assert.equal(delayedDirect.reconciliation?.ledger_entry_id, releasedEntryId);
     assert.equal(delayedDirect.reconciliation?.reserved_held, 0);
     assert.equal(delayedDirect.reconciliation?.actual_settled, 0);
     assert.deepEqual(delayedDirect.reconciliation?.held, { tokens: 0, cost_microusd: 0 });
@@ -4723,7 +4957,10 @@ test('14. Round-5 Audit Regressions (compiled dist/engine + PG17): atomic 3-stat
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  t.after(() => new Promise<void>(resolveClose => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const postReconcile = async (body: Record<string, unknown>) => {
@@ -4972,11 +5209,17 @@ test('15. Round-6 Audit Regressions (compiled dist/engine + PG17): independent o
   const initialUpgrade = await distUpgrade.upgradePublicationStorage(db, { mode: 'online' });
   assert.ok(initialUpgrade.applied.includes('0.20.2-model-egress-reconciliations-outbox'));
   assert.ok(initialUpgrade.applied.includes('0.20.2-model-egress-reconciliations-request-id-bound'));
+  assert.ok(initialUpgrade.applied.includes('0.20.2-model-egress-reconciliations-reserved-amounts'));
 
   await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations DROP COLUMN IF EXISTS provider_request_id_bound`);
   await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations DROP COLUMN IF EXISTS provider_request_id_claim_token`);
+  await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations DROP COLUMN IF EXISTS reserved_tokens`);
+  await db.query(`ALTER TABLE ${db.schema}.model_egress_reconciliations DROP COLUMN IF EXISTS reserved_cost_microusd`);
   await db.query(
-    `DELETE FROM ${db.schema}.schema_migrations WHERE id = '0.20.2-model-egress-reconciliations-request-id-bound'`,
+    `DELETE FROM ${db.schema}.schema_migrations WHERE id IN (
+       '0.20.2-model-egress-reconciliations-request-id-bound',
+       '0.20.2-model-egress-reconciliations-reserved-amounts'
+     )`,
   );
 
   // Seed all 6 representative legacy rows (reserved, unknown, known, success, pending, lost)
@@ -5009,17 +5252,21 @@ test('15. Round-6 Audit Regressions (compiled dist/engine + PG17): independent o
   assert.equal(await hasCol('provider_request_id_bound'), false);
   assert.equal(await hasCol('provider_request_id_claim_token'), false);
 
-  // Run online upgrade from d8b48a1f -> new independent step MUST apply and backfill immediately!
+  // Run online upgrade from d8b48a1f -> new independent steps MUST apply and backfill immediately!
   const upgraded = await distUpgrade.upgradePublicationStorage(db, { mode: 'online' });
   assert.ok(upgraded.skipped.includes('0.20.2-model-egress-reconciliations-outbox'));
   assert.ok(upgraded.applied.includes('0.20.2-model-egress-reconciliations-request-id-bound'));
+  assert.ok(upgraded.applied.includes('0.20.2-model-egress-reconciliations-reserved-amounts'));
   assert.equal(await hasCol('provider_request_id_bound'), true, 'provider_request_id_bound must exist immediately after online upgrade');
   assert.equal(await hasCol('provider_request_id_claim_token'), true, 'provider_request_id_claim_token must exist immediately after online upgrade');
+  assert.equal(await hasCol('reserved_tokens'), true, 'reserved_tokens must exist immediately after online upgrade');
+  assert.equal(await hasCol('reserved_cost_microusd'), true, 'reserved_cost_microusd must exist immediately after online upgrade');
 
   // Repeat online upgrade -> 100% idempotent!
   const upgradedAgain = await distUpgrade.upgradePublicationStorage(db, { mode: 'online' });
   assert.ok(upgradedAgain.skipped.includes('0.20.2-model-egress-reconciliations-outbox'));
   assert.ok(upgradedAgain.skipped.includes('0.20.2-model-egress-reconciliations-request-id-bound'));
+  assert.ok(upgradedAgain.skipped.includes('0.20.2-model-egress-reconciliations-reserved-amounts'));
   assert.equal(upgradedAgain.applied.length, 0);
 
   // Verify exact backfill state on all 6 legacy rows
@@ -5133,11 +5380,14 @@ test('15. Round-6 Audit Regressions (compiled dist/engine + PG17): independent o
       err.code === 'CONFLICT' && err.details?.reason === 'reconcile_conflict',
   );
 
-  // PG must NOT be permanently poisoned with `wrong-X`!
+  // PG must NOT be permanently poisoned with `wrong-X` — authoritative GET /v1/budgets/reservations/{id}
+  // immediately heals PG to the settled `null` record!
   const pgAfterWrongX = await restrictedGw.getReconciliationHandle(lostId, { owner: principal.owner, tenantId: TENANT_UUID });
   assert.equal(pgAfterWrongX?.providerRequestId, null, 'Rejected wrong-X must NOT remain persisted in PG');
-  assert.equal(pgAfterWrongX?.providerRequestIdBound, false, 'Tentative bound flag must revert to false after deterministic 409');
-  assert.equal(pgAfterWrongX?.reconcilePending, true);
+  assert.equal(pgAfterWrongX?.providerRequestIdBound, true, 'Authoritative terminal heal binds null provider_request_id');
+  assert.equal(pgAfterWrongX?.status, 'settled');
+  assert.equal(pgAfterWrongX?.reconcilePending, false);
+  assert.equal(pgAfterWrongX?.ledgerEntryId, origLedgerEntryId);
 
   // Exact omitted-ID replay MUST now forward ['succeeded', null], get 200 replayed=true + origLedgerEntryId, and seal PG!
   const recovered = await restrictedGw.reconcileReservation({
@@ -5235,7 +5485,15 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   const schema = `eigos_f2_r7_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
   await adminDb.initialize();
+  const extraDbsR7: Array<{ close: () => Promise<void> }> = [];
+  let restrictedRoleToDrop: string | null = null;
   t.after(async () => {
+    await Promise.all(extraDbsR7.map(db => db.close().catch(() => {})));
+    if (restrictedRoleToDrop) {
+      await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${schema} FROM ${restrictedRoleToDrop}`).catch(() => {});
+      await adminDb.query(`REVOKE USAGE ON SCHEMA ${schema} FROM ${restrictedRoleToDrop}`).catch(() => {});
+      await adminDb.query(`DROP ROLE IF EXISTS ${restrictedRoleToDrop}`).catch(() => {});
+    }
     await adminDb.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
     await adminDb.close();
   });
@@ -5245,40 +5503,44 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   const initialUpgrade = await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
   assert.ok(initialUpgrade.applied.includes('0.20.2-model-egress-reconciliations-outbox'));
   await adminDb.query(
-    `DELETE FROM ${schema}.schema_migrations WHERE id = $1`,
-    ['0.20.2-model-egress-reconciliations-request-id-bound'],
+    `DELETE FROM ${schema}.schema_migrations WHERE id IN ($1, $2)`,
+    [
+      '0.20.2-model-egress-reconciliations-request-id-bound',
+      '0.20.2-model-egress-reconciliations-reserved-amounts',
+    ],
   );
   await adminDb.query(
     `ALTER TABLE ${schema}.model_egress_reconciliations
        DROP COLUMN IF EXISTS provider_request_id_bound,
-       DROP COLUMN IF EXISTS provider_request_id_claim_token`,
+       DROP COLUMN IF EXISTS provider_request_id_claim_token,
+       DROP COLUMN IF EXISTS reserved_tokens,
+       DROP COLUMN IF EXISTS reserved_cost_microusd`,
   );
 
-  // Run online migration twice: pass 1 applies only `request-id-bound`, pass 2 is idempotent.
+  // Run online migration twice: pass 1 applies only the two new steps, pass 2 is idempotent.
   const up1 = await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
-  assert.deepEqual(up1.applied, ['0.20.2-model-egress-reconciliations-request-id-bound']);
+  assert.deepEqual(up1.applied, [
+    '0.20.2-model-egress-reconciliations-request-id-bound',
+    '0.20.2-model-egress-reconciliations-reserved-amounts',
+  ]);
   assert.ok(up1.skipped.includes('0.20.2-model-egress-reconciliations-outbox'));
   const up2 = await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
   assert.equal(up2.applied.length, 0);
 
   // Create strictly non-DDL PG runtime role (no ALTER/CREATE privileges).
   const restrictedRole = `noddl_r7_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  restrictedRoleToDrop = restrictedRole;
   const restrictedPw = randomUUID();
   await adminDb.query(`CREATE ROLE ${restrictedRole} LOGIN PASSWORD '${restrictedPw}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`);
   await adminDb.query(`GRANT USAGE ON SCHEMA ${schema} TO ${restrictedRole}`);
   await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema}.model_egress_reconciliations TO ${restrictedRole}`);
-  t.after(async () => {
-    await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${schema} FROM ${restrictedRole}`).catch(() => {});
-    await adminDb.query(`REVOKE USAGE ON SCHEMA ${schema} FROM ${restrictedRole}`).catch(() => {});
-    await adminDb.query(`DROP ROLE IF EXISTS ${restrictedRole}`).catch(() => {});
-  });
 
   const restrictedUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
   restrictedUrl.username = restrictedRole;
   restrictedUrl.password = restrictedPw;
   const openRestrictedDb = () => {
     const db = new distDatabase.Database(restrictedUrl.toString(), schema);
-    t.after(async () => { await db.close(); });
+    extraDbsR7.push(db);
     return db;
   };
   interface InspectOutboxRow {
@@ -5346,10 +5608,12 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
     return { resId, entryId };
   };
 
-  // --- 16a. Exact double-fault (`double.js`) + >200-entry pagination under non-DDL PG role ---
+  // --- 16a. Exact double-fault (`double.js`) + >200-entry pagination fallback under non-DDL PG role ---
   const { resId: lostId, entryId: lostEntryId } = await seedLegacyLostRow('r7-double-fault-250');
   const providerCountAfterSeed = provider.count();
-  // Bury target entry behind 250 newer dummy entries AND simulate an older server ignoring `reservation_id` filter!
+  // Simulate older Agents without GET /v1/budgets/reservations/{id} (404) AND bury target entry
+  // behind 250 newer dummy entries while ignoring `reservation_id` filter on GET /v1/budgets/ledger!
+  ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
   ledger.setLedgerListMode({
     kind: 'enabled',
     ignoreReservationIdFilter: true,
@@ -5446,9 +5710,60 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   assert.deepEqual(c3c4Wires, [['succeeded', null], ['succeeded', null]], 'Zero wrong-X forwards on Call 3/4');
   assert.equal(provider.count(), providerCountAfterSeed, 'Zero extra provider HTTP calls during recovery');
 
-  // --- 16b. Double-fault with readback unsupported (404): both retry-wrong-X and direct omitted-ID recover via CAS ---
+  // --- 16b. Proven-unbound CAS-revert vs 404 fail-closed retention ---
+  // Subcase 16b-i: Proven-unbound server reservation (GET /v1/budgets/reservations/{id} returns
+  // `status='dispatched', provider_request_id=null, provider_request_id_bound=false`):
+  // deterministic 422 on failed_unbilled without proof safely CAS-reverts tentative `wrong-X` back to unbound!
+  ledger.setReservationGetMode({ kind: 'enabled' });
+  ledger.setLedgerListMode({ kind: 'enabled' });
+  const unboundSeed = makeFreshGw();
+  const sUnbound = await unboundSeed.gw.begin({
+    route: 'compute_registry',
+    owner: principal.owner,
+    tenantId: TENANT_UUID,
+    provider: 'mock',
+    model: 'llm',
+    idempotencyKey: 'r7-proven-unbound-cas',
+    estimate: { input_tokens: 12, max_output_tokens: 100 },
+  });
+  await sUnbound.markDispatching();
+  await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+  const unboundId = ledger.reservations.at(-1)!.reservationId;
+
+  ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+  await assert.rejects(
+    makeFreshGw().gw.reconcileReservation({
+      reservationId: unboundId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed_unbilled',
+      providerRequestId: 'wrong-X',
+    }),
+    (err: { code?: string; details?: { ledgerStatus?: number } }) =>
+      err.code === 'UNAVAILABLE' && err.details?.ledgerStatus === 422,
+  );
+  ledger.setReconcileMode({ kind: 'ok' });
+
+  const afterProvenUnboundCas = await inspectPgRow(unboundSeed.db, unboundId);
+  assert.equal(afterProvenUnboundCas?.provider_request_id, null);
+  assert.equal(afterProvenUnboundCas?.provider_request_id_bound, false);
+  assert.equal(afterProvenUnboundCas?.provider_request_id_claim_token, null);
+
+  const unboundSettled = await makeFreshGw().gw.reconcileReservation({
+    reservationId: unboundId,
+    owner: principal.owner,
+    authorizedOverride: true,
+    outcome: 'succeeded',
+    actual,
+  });
+  assert.equal(unboundSettled.ledgerStatus, 'settled');
+  assert.equal((await inspectPgRow(unboundSeed.db, unboundId))?.provider_request_id, null);
+
+  // Subcase 16b-ii: When BOTH GET /v1/budgets/reservations/{id} AND GET /v1/budgets/ledger return 404,
+  // Foundry MUST FAIL CLOSED and NEVER clear tentative `wrong-X`; once readback is restored it heals cleanly!
+  ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
   ledger.setLedgerListMode({ kind: 'disabled' });
-  const { resId: noRbId1, entryId: noRbEntry1 } = await seedLegacyLostRow('r7-double-404-retry-wrong');
+  const { resId: noRbId1, entryId: noRbEntry1 } = await seedLegacyLostRow('r7-double-404-fail-closed');
   ledger.setReconcileMode({ kind: 'drop_conflict_once', remainingDrops: 1 });
   await assert.rejects(
     makeFreshGw().gw.reconcileReservation({
@@ -5463,7 +5778,6 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   );
   ledger.setReconcileMode({ kind: 'ok' });
 
-  // Call 2 retries wrong-X -> explicit 409 -> readback 404 -> CAS reverts existing claim token!
   const noRb2 = makeFreshGw();
   await assert.rejects(
     noRb2.gw.reconcileReservation({
@@ -5477,12 +5791,14 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
     (err: { code?: string; details?: { reason?: string } }) =>
       err.code === 'CONFLICT' && err.details?.reason === 'reconcile_conflict',
   );
-  const noRbRowAfterCas = await inspectPgRow(noRb2.db, noRbId1);
-  assert.equal(noRbRowAfterCas?.provider_request_id, null);
-  assert.equal(noRbRowAfterCas?.provider_request_id_bound, false);
-  assert.equal(noRbRowAfterCas?.provider_request_id_claim_token, null);
+  // 404 readback MUST preserve wrong-X + bound=true + claim_token (NEVER clear on 404!)
+  const noRbRowAfter404 = await inspectPgRow(noRb2.db, noRbId1);
+  assert.equal(noRbRowAfter404?.provider_request_id, 'wrong-X');
+  assert.equal(noRbRowAfter404?.provider_request_id_bound, true);
+  assert.ok(noRbRowAfter404?.provider_request_id_claim_token);
 
-  // Call 3 omitted-ID forwards ['succeeded', null] and seals cleanly!
+  // Once authoritative GET /v1/budgets/reservations/{id} is restored, direct omitted-ID heals and recovers in one call!
+  ledger.setReservationGetMode({ kind: 'enabled' });
   const noRb3 = makeFreshGw();
   const noRbRes3 = await noRb3.gw.reconcileReservation({
     reservationId: noRbId1,
@@ -5494,44 +5810,16 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   assert.equal(noRbRes3.ledgerStatus, 'settled');
   assert.equal(noRbRes3.reconciliation?.replayed, true);
   assert.equal(noRbRes3.ledgerEntryId, noRbEntry1);
-
-  // Subcase 16b-ii: Call 1 wrong-X drops 409, Call 2 directly omits providerRequestId (404 readback) ->
-  // CAS reverts stale claim and retries once with null -> recovers in one call!
-  const { resId: noRbId2, entryId: noRbEntry2 } = await seedLegacyLostRow('r7-double-404-direct-omit');
-  ledger.setReconcileMode({ kind: 'drop_conflict_once', remainingDrops: 1 });
-  await assert.rejects(
-    makeFreshGw().gw.reconcileReservation({
-      reservationId: noRbId2,
-      owner: principal.owner,
-      authorizedOverride: true,
-      outcome: 'succeeded',
-      actual,
-      providerRequestId: 'wrong-X',
-    }),
-    (err: { code?: string }) => err.code === 'UNAVAILABLE',
-  );
-  ledger.setReconcileMode({ kind: 'ok' });
-
-  const noRbDirectOmit = makeFreshGw();
-  const directOmitRes = await noRbDirectOmit.gw.reconcileReservation({
-    reservationId: noRbId2,
-    owner: principal.owner,
-    authorizedOverride: true,
-    outcome: 'succeeded',
-    actual,
-  });
-  assert.equal(directOmitRes.ledgerStatus, 'settled');
-  assert.equal(directOmitRes.reconciliation?.replayed, true);
-  assert.equal(directOmitRes.ledgerEntryId, noRbEntry2);
-  const directOmitPg = await inspectPgRow(noRbDirectOmit.db, noRbId2);
-  assert.equal(directOmitPg?.status, 'settled');
-  assert.equal(directOmitPg?.provider_request_id, null);
-  assert.equal(directOmitPg?.provider_request_id_bound, true);
-  assert.equal(directOmitPg?.provider_request_id_claim_token, null);
+  const healedDirectPg = await inspectPgRow(noRb3.db, noRbId1);
+  assert.equal(healedDirectPg?.status, 'settled');
+  assert.equal(healedDirectPg?.provider_request_id, null);
+  assert.equal(healedDirectPg?.provider_request_id_bound, true);
+  assert.equal(healedDirectPg?.provider_request_id_claim_token, null);
 
   // --- 16c. Positive no-drop control (`positive.js`) + repeated-page infinite-loop guard ---
   const { resId: posId, entryId: posEntryId } = await seedLegacyLostRow('r7-positive-nodrop');
   ledger.ledgerListRequests.length = 0;
+  ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
   ledger.setLedgerListMode({
     kind: 'enabled',
     ignoreReservationIdFilter: false,
@@ -5601,7 +5889,8 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
   const activeResId = ledger.reservations.at(-1)!.reservationId;
 
-  ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 350 });
+  const gateTarget16d = ledger.gatedOutcomeUnknownCount() + 1;
+  ledger.setReconcileMode({ kind: 'gate_outcome_unknown' });
   const activeWireBefore = ledger.reconcileWireLog.filter(w => w.reservationId === activeResId).length;
   const holdPromise = makeFreshGw().gw.reconcileReservation({
     reservationId: activeResId,
@@ -5610,11 +5899,7 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
     outcome: 'outcome_unknown',
     providerRequestId: 'hold-X',
   });
-  const waitStart = Date.now();
-  while (ledger.reconcileWireLog.filter(w => w.reservationId === activeResId).length === activeWireBefore) {
-    if (Date.now() - waitStart > 2_000) break;
-    await delay(10);
-  }
+  await ledger.waitForGatedOutcomeUnknown(gateTarget16d);
 
   // While hold-X is actively in flight (claim_token set), conflicting record-88 and explicit null
   // MUST fail locally with 409 reconcile_facts_immutable, 0 wire forwards, and leave hold-X intact!
@@ -5653,6 +5938,7 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
     'Conflicting concurrent callers must emit 0 wire forwards and never clear active hold-X claim',
   );
 
+  ledger.releaseGatedOutcomeUnknown();
   const holdDone = await holdPromise;
   assert.equal(holdDone.ledgerStatus, 'held_unknown');
   ledger.setReconcileMode({ kind: 'ok' });
@@ -5691,7 +5977,9 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
   const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
   await adminDb.initialize();
   await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
+  const extraDbsR8: Array<{ close: () => Promise<void> }> = [];
   t.after(async () => {
+    await Promise.all(extraDbsR8.map(db => db.close().catch(() => {})));
     await adminDb.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
     await adminDb.close();
   });
@@ -5725,7 +6013,7 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
   };
   const makeFreshGw = () => {
     const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
-    t.after(async () => { await db.close(); });
+    extraDbsR8.push(db);
     const client = new distModelEgress.AgentsBudgetLedgerClient({
       baseUrl: ledger.baseUrl,
       tenantId: TENANT_UUID,
@@ -5751,43 +6039,68 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
   const actual88 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
 
   // --- 17a. P1-1: Delayed ordinary omitted-ID refresh MUST NEVER clobber newer authorized trusted-X claim/settlement ---
-  for (const [label, refreshDelayMs, settleDelayMs] of [
-    ['refresh-finishes-while-settle-inflight', 220, 420],
-    ['refresh-finishes-after-settle-committed', 420, 120],
-  ] as const) {
+  for (const label of ['refresh-finishes-while-settle-inflight', 'refresh-finishes-after-settle-committed'] as const) {
     const { resId } = await openDispatched(`r8-p1-1-${label}`);
-    ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: refreshDelayMs, settleDelayMs });
-    const wireBefore = ledger.reconcileWireLog.filter(w => w.reservationId === resId).length;
+    // Pre-warm both fresh gateways before starting the race so cold PG connections never skew ordering.
+    const refreshEnv = makeFreshGw();
+    const settleEnv = makeFreshGw();
+    await refreshEnv.gw.getReconciliationHandle(resId, { owner: principal.owner, tenantId: TENANT_UUID });
+    await settleEnv.gw.getReconciliationHandle(resId, { owner: principal.owner, tenantId: TENANT_UUID });
 
-    // 1. Start ordinary omitted-ID refresh (reads unbound/null/null) and wait until it is in flight on wire.
-    const ordinaryRefreshP = makeFreshGw().gw.reconcileReservation({
-      reservationId: resId,
-      owner: principal.owner,
-      authorizedOverride: false,
-      outcome: 'outcome_unknown',
-    });
-    const waitStart = Date.now();
-    while (ledger.reconcileWireLog.filter(w => w.reservationId === resId).length === wireBefore) {
-      if (Date.now() - waitStart > 2_000) break;
-      await delay(10);
+    let refreshRes: Awaited<ReturnType<typeof refreshEnv.gw.reconcileReservation>>;
+    let settleRes: Awaited<ReturnType<typeof settleEnv.gw.reconcileReservation>>;
+
+    if (label === 'refresh-finishes-while-settle-inflight') {
+      ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 220, settleDelayMs: 650 });
+      const wireBefore = ledger.reconcileWireLog.filter(w => w.reservationId === resId).length;
+      const ordinaryRefreshP = refreshEnv.gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: false,
+        outcome: 'outcome_unknown',
+      });
+      const waitStart = Date.now();
+      while (ledger.reconcileWireLog.filter(w => w.reservationId === resId).length === wireBefore) {
+        if (Date.now() - waitStart > 2_000) break;
+        await delay(10);
+      }
+      const authorizedSettleP = settleEnv.gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'succeeded',
+        actual: actual88,
+        providerRequestId: 'trusted-X',
+      });
+      [refreshRes, settleRes] = await Promise.all([ordinaryRefreshP, authorizedSettleP]);
+      ledger.setReconcileMode({ kind: 'ok' });
+    } else {
+      // Deterministic barrier: hold ordinary refresh on wire until authorized trusted-X settle commits to PG!
+      const targetGate = ledger.gatedOutcomeUnknownCount() + 1;
+      ledger.setReconcileMode({ kind: 'gate_outcome_unknown' });
+      const ordinaryRefreshP = refreshEnv.gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: false,
+        outcome: 'outcome_unknown',
+      });
+      await ledger.waitForGatedOutcomeUnknown(targetGate);
+      settleRes = await settleEnv.gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'succeeded',
+        actual: actual88,
+        providerRequestId: 'trusted-X',
+      });
+      ledger.releaseGatedOutcomeUnknown();
+      refreshRes = await ordinaryRefreshP;
+      ledger.setReconcileMode({ kind: 'ok' });
     }
-
-    // 2. While ordinary refresh is hanging, authorized trusted-X claims PG and settles.
-    const authorizedSettleP = makeFreshGw().gw.reconcileReservation({
-      reservationId: resId,
-      owner: principal.owner,
-      authorizedOverride: true,
-      outcome: 'succeeded',
-      actual: actual88,
-      providerRequestId: 'trusted-X',
-    });
-
-    const [refreshRes, settleRes] = await Promise.all([ordinaryRefreshP, authorizedSettleP]);
-    ledger.setReconcileMode({ kind: 'ok' });
 
     assert.equal(settleRes.ledgerStatus, 'settled', `${label}: authorized trusted-X settle must succeed`);
     assert.ok(settleRes.ledgerEntryId);
-    if (refreshDelayMs > settleDelayMs) {
+    if (label === 'refresh-finishes-after-settle-committed') {
       assert.equal(refreshRes.ledgerStatus, 'settled', `${label}: delayed refresh after terminal must return rebuilt settled`);
       assert.equal(refreshRes.reconcilePending, false);
     }
@@ -5831,7 +6144,8 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
     const origEntryId = ledger.getReservationState(resId)!.ledgerEntryId!;
     assert.ok(origEntryId);
 
-    // Inject HTTP 503 on GET /v1/budgets/ledger; submit X / 89 -> explicit 409 from ledger + 503 on lookup!
+    // Inject HTTP 503 on BOTH reservation and ledger readback; submit X / 89 -> explicit 409 + 503 lookup_failed!
+    ledger.setReservationGetMode({ kind: 'http_error', status: 503 });
     ledger.setLedgerListMode({ kind: 'http_error', status: 503 });
     const actual89 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 89 };
     await assert.rejects(
@@ -5887,7 +6201,8 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
     assert.equal(pgStillPreserved?.provider_request_id, 'X');
     assert.ok(pgStillPreserved?.provider_request_id_claim_token);
 
-    // Restore GET /v1/budgets/ledger -> retry X/89 locates { status: 'found', entry } and heals PG to X/88/settled!
+    // Restore GET /v1/budgets/ledger (while reservation GET returns 404) -> retry X/89 locates { status: 'found', entry } and heals PG to X/88/settled!
+    ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
     ledger.setLedgerListMode({ kind: 'enabled' });
     await assert.rejects(
       makeFreshGw().gw.reconcileReservation({
@@ -6023,12 +6338,14 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
     assert.equal(healedPg?.ledger_entry_id, entryId);
     assert.equal(healedPg?.error_code, tc.errorCode);
 
-    // Replay on healed handle preserves exact outcome & actuals!
+    // Replay on healed handle preserves exact outcome, aligned status, & actuals!
     const replay = await makeFreshGw().gw.reconcileReservation({
       reservationId: resId,
       owner: principal.owner,
       authorizedOverride: false,
     });
+    assert.equal(replay.ledgerStatus, tc.expectedStatus);
+    assert.equal(replay.reconciliation?.status, tc.expectedStatus);
     assert.equal(replay.outcome, tc.outcome);
     assert.equal(replay.reconciliation?.replayed, true);
     assert.equal(replay.ledgerEntryId, entryId);
@@ -6038,14 +6355,15 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
   // Also prove delayed held_unknown hitting an already-settled billable `failed` (17/23/88) row rebuilds exact 17/23/88!
   {
     const { resId } = await openDispatched('r8-p1-3-failed-fallback');
-    ledger.setReconcileMode({ kind: 'delay_outcome_unknown', delayMs: 320 });
+    const gateTarget = ledger.gatedOutcomeUnknownCount() + 1;
+    ledger.setReconcileMode({ kind: 'gate_outcome_unknown' });
     const delayedHoldP = makeFreshGw().gw.reconcileReservation({
       reservationId: resId,
       owner: principal.owner,
       authorizedOverride: false,
       outcome: 'outcome_unknown',
     });
-    await delay(80);
+    await ledger.waitForGatedOutcomeUnknown(gateTarget);
     const failedSettled = await makeFreshGw().gw.reconcileReservation({
       reservationId: resId,
       owner: principal.owner,
@@ -6058,6 +6376,7 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
     assert.equal(failedSettled.ledgerStatus, 'settled');
     assert.equal(failedSettled.outcome, 'failed');
 
+    ledger.releaseGatedOutcomeUnknown();
     const delayedRes = await delayedHoldP;
     ledger.setReconcileMode({ kind: 'ok' });
     assert.equal(delayedRes.ledgerStatus, 'settled');
@@ -6115,6 +6434,7 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
     ledger.setReconcileMode({ kind: 'ok' });
 
     ledger.ledgerListRequests.length = 0;
+    ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
     ledger.setLedgerListMode({
       kind: 'enabled',
       ignoreReservationIdFilter: true,
@@ -6144,5 +6464,573 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
     const pgTrunc = await inspectPg(truncId);
     assert.equal(pgTrunc?.provider_request_id, 'trunc-X', 'Truncated lookup_failed MUST NOT clear tentative claim');
     assert.ok(pgTrunc?.provider_request_id_claim_token);
+  }
+});
+
+test('18. Round-9 P1/P2 regressions (compiled dist/engine + PG17): reservation-first recovery (no clear on empty ledger/404/405/501/corrupt), fail-closed incomplete terminal facts, exact released.tokens (60/224), aligned released status, and 100-page + empty-cursor pagination', async t => {
+  const distRoot = resolve('dist/engine');
+  if (!existsSync(resolve(distRoot, 'packages/runtime/model-egress.js'))) {
+    t.skip('dist/engine not built');
+    return;
+  }
+
+  const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
+  const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
+
+  const schema = `eigos_f2_r9_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+  await adminDb.initialize();
+  await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
+  const extraDbsR9: Array<{ close: () => Promise<void> }> = [];
+  t.after(async () => {
+    await Promise.all(extraDbsR9.map(db => db.close().catch(() => {})));
+    await adminDb.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await adminDb.close();
+  });
+
+  const ledger = await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+  ledger.setMode({ kind: 'allow', budgetMicrousd: 1_000_000 });
+
+  interface OutboxRowR9 {
+    status: string;
+    outcome: string | null;
+    reconcile_pending: boolean;
+    actual_input_tokens: string | number | null;
+    actual_output_tokens: string | number | null;
+    actual_cost_microusd: string | number | null;
+    reserved_tokens: string | number | null;
+    reserved_cost_microusd: string | number | null;
+    ledger_entry_id: string | null;
+    provider_request_id: string | null;
+    provider_request_id_bound: boolean;
+    provider_request_id_claim_token: string | null;
+    error_code: string | null;
+  }
+  const inspectPg = async (reservationId: string): Promise<OutboxRowR9 | null> => {
+    const res = await adminDb.query(
+      `SELECT status, outcome, reconcile_pending, actual_input_tokens, actual_output_tokens, actual_cost_microusd,
+              reserved_tokens, reserved_cost_microusd, ledger_entry_id, provider_request_id,
+              provider_request_id_bound, provider_request_id_claim_token, error_code
+         FROM ${schema}.model_egress_reconciliations
+        WHERE reservation_id = $1`,
+      [reservationId],
+    );
+    return (res.rows[0] as OutboxRowR9 | undefined) ?? null;
+  };
+  const makeFreshGw = () => {
+    const db = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
+    extraDbsR9.push(db);
+    const client = new distModelEgress.AgentsBudgetLedgerClient({
+      baseUrl: ledger.baseUrl,
+      tenantId: TENANT_UUID,
+      reconcileMaxRetries: 0,
+    });
+    return { db, client, gw: new distModelEgress.ModelEgressGateway({ db, ledger: client }) };
+  };
+  const openDispatched = async (
+    key: string,
+    estimate = { input_tokens: 12, max_output_tokens: 88, estimated_cost_microusd: 312 },
+  ) => {
+    const { gw, client } = makeFreshGw();
+    const session = await gw.begin({
+      route: 'compute_registry',
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      provider: 'mock',
+      model: 'llm',
+      idempotencyKey: key,
+      estimate,
+    });
+    await session.markDispatching();
+    await fetch(`${provider.baseUrl}/compute/infer`, { method: 'POST', body: '{}' });
+    return { resId: ledger.reservations.at(-1)!.reservationId, session, gw, client };
+  };
+  const actual88 = { input_tokens: 17, output_tokens: 23, actual_cost_microusd: 88 };
+
+  // --- 18a. P1-1: unknown/X dropped -> 422 missing proof -> empty /ledger + held_unknown/X reservation ---
+  {
+    const { resId } = await openDispatched('r9-p1-1-held-unknown-x');
+
+    // Step 1: outcome_unknown with 'X' commits on ledger (held_unknown, pid='X', bound=true) but response drops!
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string }) => err.code === 'UNAVAILABLE',
+    );
+    const pgAfterDrop = await inspectPg(resId);
+    assert.equal(pgAfterDrop?.provider_request_id, 'X');
+    assert.equal(pgAfterDrop?.provider_request_id_bound, true);
+    assert.ok(pgAfterDrop?.provider_request_id_claim_token);
+
+    // Step 2: failed_unbilled with 'X' & missing proof -> 422; /ledger is empty (200 {entries:[]})
+    // while GET /v1/budgets/reservations/{id} returns held_unknown / pid='X' / bound=true!
+    ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+    ledger.setReservationGetMode({ kind: 'enabled' });
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed_unbilled',
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string; details?: { ledgerStatus?: number } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.ledgerStatus === 422,
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    // PG MUST KEEP 'X' (synced to server's confirmed held_unknown/X/bound=true, claim_token=null)!
+    const pgAfter422 = await inspectPg(resId);
+    assert.equal(pgAfter422?.status, 'held_unknown');
+    assert.equal(pgAfter422?.provider_request_id, 'X', 'Empty /ledger + held_unknown/X MUST NOT clear X');
+    assert.equal(pgAfter422?.provider_request_id_bound, true);
+    assert.equal(pgAfter422?.provider_request_id_claim_token, null);
+    assert.equal(pgAfter422?.reconcile_pending, true);
+
+    // Explicit null MUST be rejected locally (0 wire calls) and cannot seal null!
+    const wireBeforeNull = ledger.reconcileWireLog.filter(w => w.reservationId === resId).length;
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'succeeded',
+        actual: actual88,
+        providerRequestId: null,
+      }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'CONFLICT' && err.details?.reason === 'reconcile_facts_immutable',
+    );
+    assert.equal(ledger.reconcileWireLog.filter(w => w.reservationId === resId).length, wireBeforeNull);
+
+    // Omitted-ID settlement inherits 'X' (NEVER seals null!) and succeeds with 200; exact 'X' replay also 200!
+    const settledViaOmit = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual: actual88,
+    });
+    assert.equal(settledViaOmit.ledgerStatus, 'settled');
+    assert.equal(ledger.reconcileWireLog.filter(w => w.reservationId === resId).at(-1)?.provider_request_id, 'X');
+
+    const exactReplay = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'succeeded',
+      actual: actual88,
+      providerRequestId: 'X',
+    });
+    assert.equal(exactReplay.ledgerStatus, 'settled');
+    assert.equal(exactReplay.reconciliation?.replayed, true);
+    assert.equal(exactReplay.ledgerEntryId, settledViaOmit.ledgerEntryId);
+    assert.equal((await inspectPg(resId))?.provider_request_id, 'X');
+  }
+
+  // 18a-ii: 404, 405, 501 on reservation & ledger readback, corrupt ledger target row, and corrupt terminal reservation
+  // ALL MUST return lookup_failed and NEVER clear tentative 'X'!
+  for (const status of [404, 405, 501] as const) {
+    const { resId, client } = await openDispatched(`r9-p1-1-http-${status}`);
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string }) => err.code === 'UNAVAILABLE',
+    );
+    ledger.setReservationGetMode({ kind: 'http_error', status });
+    ledger.setLedgerListMode({ kind: 'http_error', status });
+
+    const directResLookup = await client.getReservationById(TENANT_UUID, resId);
+    assert.equal(directResLookup.status, 'lookup_failed', `getReservationById HTTP ${status} must return lookup_failed`);
+    assert.equal(directResLookup.statusCode, status);
+    const directLedgerLookup = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(directLedgerLookup.status, 'lookup_failed', `findLedgerEntryByReservation HTTP ${status} must return lookup_failed`);
+    assert.equal(directLedgerLookup.statusCode, status);
+
+    // Even if /ledger returns empty 200 while reservation GET returns 404/405/501, 422 MUST NOT clear 'X'!
+    ledger.setLedgerListMode({ kind: 'enabled' });
+    ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed_unbilled',
+        providerRequestId: 'X',
+      }),
+      (err: { code?: string; details?: { ledgerStatus?: number } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.ledgerStatus === 422,
+    );
+    const pgStillHeld = await inspectPg(resId);
+    assert.equal(pgStillHeld?.provider_request_id, 'X', `HTTP ${status} reservation lookup + empty /ledger MUST retain X`);
+    assert.equal(pgStillHeld?.provider_request_id_bound, true);
+    assert.ok(pgStillHeld?.provider_request_id_claim_token);
+    assert.equal(pgStillHeld?.reconcile_pending, true);
+    ledger.setReconcileMode({ kind: 'ok' });
+  }
+
+  // Corrupt target row in GET /v1/budgets/ledger AND corrupt terminal reservation in GET /v1/budgets/reservations/{id}
+  {
+    const { resId, client } = await openDispatched('r9-p1-1-corrupt-row');
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'outcome_unknown',
+        providerRequestId: 'X',
+      }),
+    );
+
+    // Corrupt target row in /ledger (missing `settled`) + 404 reservation GET -> lookup_failed, keeps X!
+    ledger.setReservationGetMode({ kind: 'http_error', status: 404 });
+    ledger.setLedgerListMode({ kind: 'enabled', corruptTargetReservationId: resId });
+    const corruptLedgerLookup = await client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(corruptLedgerLookup.status, 'lookup_failed');
+    assert.equal(corruptLedgerLookup.errorCode, 'ledger_lookup_corrupt_entry');
+
+    ledger.setReconcileMode({ kind: 'reject_failed_unbilled_missing_proof' });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed_unbilled',
+        providerRequestId: 'X',
+      }),
+    );
+    const pgAfterCorruptLedger = await inspectPg(resId);
+    assert.equal(pgAfterCorruptLedger?.provider_request_id, 'X');
+    assert.equal(pgAfterCorruptLedger?.reconcile_pending, true);
+    assert.equal(pgAfterCorruptLedger?.status, 'dispatched');
+
+    // Also test corrupt terminal reservation readback (nested actual_settled & flat actual_* both omitted) -> lookup_failed!
+    const { resId: corruptTermId, client: ctClient } = await openDispatched('r9-p1-1-corrupt-terminal-res');
+    ledger.setReconcileMode({ kind: 'drop_after_commit' });
+    await assert.rejects(
+      ctClient.reconcile(
+        corruptTermId,
+        { outcome: 'failed', actual: actual88, provider_request_id: 'X', error_code: 'err' },
+        { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+      ),
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+    ledger.setReservationGetMode({ kind: 'enabled', corruptTerminal: true });
+    ledger.setLedgerListMode({ kind: 'disabled' });
+    const corruptResLookup = await ctClient.getReservationById(TENANT_UUID, corruptTermId);
+    assert.equal(corruptResLookup.status, 'lookup_failed');
+    assert.equal(corruptResLookup.errorCode, 'reservation_lookup_incomplete_terminal_facts');
+
+    // Nested live MDN-Agents `actual_settled` shape (`BudgetReservationView`) heals cleanly!
+    ledger.setReservationGetMode({ kind: 'enabled', useNestedActualSettled: true });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: corruptTermId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'succeeded',
+        actual: actual88,
+        providerRequestId: 'wrong-nested',
+      }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'CONFLICT' && err.details?.reason === 'reconcile_conflict',
+    );
+    const healedNested = await inspectPg(corruptTermId);
+    assert.equal(healedNested?.status, 'settled');
+    assert.equal(healedNested?.outcome, 'failed');
+    assert.equal(healedNested?.reconcile_pending, false);
+    assert.equal(Number(healedNested?.actual_input_tokens), 17);
+    assert.equal(Number(healedNested?.actual_output_tokens), 23);
+    assert.equal(Number(healedNested?.actual_cost_microusd), 88);
+    assert.equal(healedNested?.provider_request_id, 'X');
+    ledger.setReservationGetMode({ kind: 'enabled' });
+  }
+
+  // --- 18b. P1-2: Incomplete `failed` response missing `settled` fails closed (pending=true), then valid 17/23/88 recovers ---
+  {
+    const { resId } = await openDispatched('r9-p1-2-incomplete-failed');
+    ledger.setReconcileMode({ kind: 'omit_settled_once', remaining: 1 });
+    await assert.rejects(
+      makeFreshGw().gw.reconcileReservation({
+        reservationId: resId,
+        owner: principal.owner,
+        authorizedOverride: true,
+        outcome: 'failed',
+        actual: actual88,
+        providerRequestId: 'fail-p1-2',
+        errorCode: 'provider_stream_aborted',
+      }),
+      (err: { code?: string; details?: { reason?: string } }) =>
+        err.code === 'UNAVAILABLE' && err.details?.reason === 'ledger_malformed_response',
+    );
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    const pgAfterIncomplete = await inspectPg(resId);
+    assert.equal(pgAfterIncomplete?.status, 'dispatched', 'Incomplete terminal facts MUST NOT seal PG');
+    assert.equal(pgAfterIncomplete?.reconcile_pending, true, 'Incomplete terminal facts MUST keep reconcile_pending=true');
+    assert.equal(pgAfterIncomplete?.outcome, null);
+    assert.equal(pgAfterIncomplete?.actual_input_tokens, null);
+    assert.equal(pgAfterIncomplete?.actual_output_tokens, null);
+    assert.equal(pgAfterIncomplete?.actual_cost_microusd, null);
+    assert.equal(pgAfterIncomplete?.ledger_entry_id, null);
+
+    // Subsequent valid `failed` 17/23/88 succeeds cleanly and seals authoritative facts!
+    const recovered = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'fail-p1-2',
+      errorCode: 'provider_stream_aborted',
+    });
+    assert.equal(recovered.ledgerStatus, 'settled');
+    assert.equal(recovered.reconciliation?.status, 'settled');
+    assert.equal(recovered.outcome, 'failed');
+    assert.equal(recovered.reconcilePending, false);
+    assert.deepEqual(recovered.reconciliation?.released, { tokens: 60, cost_microusd: 224 });
+
+    const pgRecovered = await inspectPg(resId);
+    assert.equal(pgRecovered?.status, 'settled');
+    assert.equal(pgRecovered?.outcome, 'failed');
+    assert.equal(pgRecovered?.reconcile_pending, false);
+    assert.equal(Number(pgRecovered?.actual_input_tokens), 17);
+    assert.equal(Number(pgRecovered?.actual_output_tokens), 23);
+    assert.equal(Number(pgRecovered?.actual_cost_microusd), 88);
+    assert.equal(pgRecovered?.provider_request_id, 'fail-p1-2');
+    assert.equal(pgRecovered?.ledger_entry_id, recovered.ledgerEntryId);
+  }
+
+  // --- 18c. P2: Exact released.tokens (60/224 on 100/312 vs 40/88) AND aligned `status='released'` for failed_unbilled & unsent ---
+  {
+    // 18c-i: Delayed `held 100/312` vs `failed 40/88` -> exact `released = { tokens: 60, cost_microusd: 224 }`!
+    const { resId } = await openDispatched('r9-p2-released-60-224', {
+      input_tokens: 12,
+      max_output_tokens: 88,
+      estimated_cost_microusd: 312,
+    });
+    const seededPg = await inspectPg(resId);
+    assert.equal(Number(seededPg?.reserved_tokens), 100);
+    assert.equal(Number(seededPg?.reserved_cost_microusd), 312);
+
+    const gateTarget1 = ledger.gatedOutcomeUnknownCount() + 1;
+    ledger.setReconcileMode({ kind: 'gate_outcome_unknown' });
+    const delayedHoldP = makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: false,
+      outcome: 'outcome_unknown',
+    });
+    await ledger.waitForGatedOutcomeUnknown(gateTarget1);
+
+    const failedSettled = await makeFreshGw().gw.reconcileReservation({
+      reservationId: resId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed',
+      actual: actual88,
+      providerRequestId: 'fail-60-224',
+      errorCode: 'provider_abort',
+    });
+    ledger.releaseGatedOutcomeUnknown();
+    const delayedRes = await delayedHoldP;
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    assert.equal(failedSettled.ledgerStatus, 'settled');
+    assert.equal(failedSettled.reconciliation?.status, 'settled');
+    assert.deepEqual(failedSettled.reconciliation?.released, { tokens: 60, cost_microusd: 224 });
+
+    assert.equal(delayedRes.ledgerStatus, 'settled');
+    assert.equal(delayedRes.reconciliation?.status, 'settled');
+    assert.equal(delayedRes.outcome, 'failed');
+    assert.equal(delayedRes.reconcilePending, false);
+    assert.deepEqual(delayedRes.reconciliation?.held, { tokens: 0, cost_microusd: 0 });
+    assert.equal(delayedRes.reconciliation?.settled?.input_tokens, 17);
+    assert.equal(delayedRes.reconciliation?.settled?.output_tokens, 23);
+    assert.equal(delayedRes.reconciliation?.settled?.total_tokens, 40);
+    assert.equal(delayedRes.reconciliation?.settled?.actual_cost_microusd, 88);
+    assert.deepEqual(delayedRes.reconciliation?.released, { tokens: 60, cost_microusd: 224 });
+
+    // 18c-ii: `failed_unbilled` aligns to `status = 'released'` across first call, delayed reconstruction, replay, and PG readback
+    // even when downstream Agents ledger returns raw `status: 'settled'`!
+    const { resId: unbilledId } = await openDispatched('r9-p2-failed-unbilled-aligned');
+    const gateTarget2 = ledger.gatedOutcomeUnknownCount() + 1;
+    ledger.setReconcileMode({ kind: 'gate_outcome_unknown', failedUnbilledStatus: 'settled' });
+    const unbilledDelayedP = makeFreshGw().gw.reconcileReservation({
+      reservationId: unbilledId,
+      owner: principal.owner,
+      authorizedOverride: false,
+      outcome: 'outcome_unknown',
+    });
+    await ledger.waitForGatedOutcomeUnknown(gateTarget2);
+
+    const unbilledFirst = await makeFreshGw().gw.reconcileReservation({
+      reservationId: unbilledId,
+      owner: principal.owner,
+      authorizedOverride: true,
+      outcome: 'failed_unbilled',
+      providerRequestId: 'unbilled-aligned-1',
+      errorCode: 'http_400',
+    });
+    ledger.releaseGatedOutcomeUnknown();
+    const unbilledDelayed = await unbilledDelayedP;
+    ledger.setReconcileMode({ kind: 'ok' });
+
+    const unbilledPg = await inspectPg(unbilledId);
+    const unbilledReplay = await makeFreshGw().gw.reconcileReservation({
+      reservationId: unbilledId,
+      owner: principal.owner,
+      authorizedOverride: false,
+    });
+
+    assert.equal(unbilledFirst.ledgerStatus, 'released');
+    assert.equal(unbilledFirst.reconciliation?.status, 'released');
+    assert.equal(unbilledFirst.outcome, 'failed_unbilled');
+    assert.deepEqual(unbilledFirst.reconciliation?.released, { tokens: 100, cost_microusd: 312 });
+    assert.equal(unbilledDelayed.ledgerStatus, 'released');
+    assert.equal(unbilledDelayed.reconciliation?.status, 'released');
+    assert.equal(unbilledDelayed.outcome, 'failed_unbilled');
+    assert.deepEqual(unbilledDelayed.reconciliation?.released, { tokens: 100, cost_microusd: 312 });
+    assert.equal(unbilledDelayed.ledgerEntryId, unbilledFirst.ledgerEntryId);
+    assert.equal(unbilledPg?.status, 'released');
+    assert.equal(unbilledPg?.outcome, 'failed_unbilled');
+    assert.equal(unbilledPg?.reconcile_pending, false);
+    assert.equal(unbilledReplay.ledgerStatus, 'released');
+    assert.equal(unbilledReplay.reconciliation?.status, 'released');
+    assert.equal(unbilledReplay.reconciliation?.replayed, true);
+    assert.equal(unbilledReplay.ledgerEntryId, unbilledFirst.ledgerEntryId);
+
+    // 18c-iii: `unsent` aligns to `status = 'released'` across initial settleLedger, PG readback, and replay!
+    const { gw: unsentGw } = makeFreshGw();
+    const unsentSession = await unsentGw.begin({
+      route: 'compute_registry',
+      owner: principal.owner,
+      tenantId: TENANT_UUID,
+      provider: 'mock',
+      model: 'llm',
+      idempotencyKey: 'r9-p2-unsent-aligned',
+      estimate: { input_tokens: 12, max_output_tokens: 88, estimated_cost_microusd: 312 },
+    });
+    const unsentResId = unsentSession.reservation!.reservation_id;
+    const unsentInitial = await unsentSession.fail(new Error('preflight'), { requestSent: false, errorCode: 'preflight_fail' });
+    await unsentSession.release();
+    const unsentPg = await inspectPg(unsentResId);
+    const unsentReplay = await makeFreshGw().gw.reconcileReservation({
+      reservationId: unsentResId,
+      owner: principal.owner,
+      authorizedOverride: false,
+    });
+
+    assert.equal(unsentInitial.outcome, 'unsent');
+    assert.equal(unsentInitial.ledgerStatus, 'released');
+    assert.equal(unsentInitial.reconciliation?.status, 'released');
+    assert.equal(unsentPg?.status, 'released');
+    assert.equal(unsentPg?.outcome, 'unsent');
+    assert.equal(unsentPg?.reconcile_pending, false);
+    assert.equal(unsentReplay.outcome, 'unsent');
+    assert.equal(unsentReplay.ledgerStatus, 'released');
+    assert.equal(unsentReplay.reconciliation?.status, 'released');
+    assert.equal(unsentReplay.reconciliation?.replayed, true);
+    assert.equal(unsentReplay.ledgerEntryId, unsentInitial.ledgerEntryId);
+  }
+
+  // --- 18d. Dynamic 5-page offset pagination (0 -> 100 -> 200 -> 300 -> 400 across 450 entries) + empty-page-with-next_cursor ---
+  {
+    const { resId, client } = await openDispatched('r9-p1-pagination-450');
+    const settled = await client.reconcile(
+      resId,
+      { outcome: 'succeeded', actual: actual88, provider_request_id: 'pid-450', error_code: null },
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.ok(settled.ledger_entry_id);
+
+    // Server caps page size to 100 and ignores reservation_id filter -> 449 dummies + target at index >= 449!
+    ledger.ledgerListRequests.length = 0;
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      ignoreReservationIdFilter: true,
+      prependDummyEntries: 449,
+      maxPageSize: 100,
+    });
+    const fivePageLookup = await makeFreshGw().client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(fivePageLookup.status, 'found');
+    assert.equal(fivePageLookup.entry.reservation_id, resId);
+    assert.equal(fivePageLookup.entry.ledger_entry_id, settled.ledger_entry_id);
+    assert.equal(fivePageLookup.entry.provider_request_id, 'pid-450');
+    assert.ok(ledger.ledgerListRequests.length >= 5, `Expected >=5 pages across 450+ entries at 100/page, got ${ledger.ledgerListRequests.length}`);
+    assert.ok(!ledger.ledgerListRequests[0]!.includes('offset='));
+    assert.ok(ledger.ledgerListRequests[1]!.includes('offset=100'));
+    assert.ok(ledger.ledgerListRequests[2]!.includes('offset=200'));
+    assert.ok(ledger.ledgerListRequests[3]!.includes('offset=300'));
+    assert.ok(ledger.ledgerListRequests[4]!.includes('offset=400'));
+
+    // Empty page 0 (`entries: [], next_cursor: 'offset:0'`) MUST continue to page 1 -> page 2 and find the entry!
+    ledger.ledgerListRequests.length = 0;
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      ignoreReservationIdFilter: true,
+      prependDummyEntries: 150,
+      maxPageSize: 100,
+      useCursor: true,
+      emptyFirstPageNextCursor: 'offset:0',
+    });
+    const emptyCursorLookup = await makeFreshGw().client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(emptyCursorLookup.status, 'found', 'Empty page with non-null next_cursor MUST NOT terminate early as not_found');
+    assert.equal(emptyCursorLookup.entry.reservation_id, resId);
+    assert.equal(emptyCursorLookup.entry.ledger_entry_id, settled.ledger_entry_id);
+    assert.ok(ledger.ledgerListRequests.length >= 3, `Expected empty page + 2 cursor pages, got ${ledger.ledgerListRequests.length}`);
+    assert.ok(ledger.ledgerListRequests[1]!.includes('cursor=offset%3A0'));
+    assert.ok(ledger.ledgerListRequests[2]!.includes('cursor=offset%3A100'));
+
+    // Exhausted cursor pagination (empty page 0 -> cursor pages -> end of stream) for an absent ID MUST return not_found cleanly!
+    ledger.ledgerListRequests.length = 0;
+    const absentCursorLookup = await makeFreshGw().client.findLedgerEntryByReservation(
+      `res_absent_cursor_${randomUUID()}`,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(absentCursorLookup.status, 'not_found', 'Exhausted cursor stream with no match must return not_found');
+    assert.ok(ledger.ledgerListRequests.length >= 3, `Expected empty page + exhausted cursor pages, got ${ledger.ledgerListRequests.length}`);
+
+    // Repeated cursor on empty pages MUST return lookup_failed (never infinite loop or not_found)!
+    ledger.ledgerListRequests.length = 0;
+    ledger.setLedgerListMode({
+      kind: 'enabled',
+      repeatEmptyCursor: 'stuck-empty-cursor',
+    });
+    const stuckCursorLookup = await makeFreshGw().client.findLedgerEntryByReservation(
+      resId,
+      { provider: 'mock', model: 'llm', route: 'compute_registry', tenantId: TENANT_UUID },
+    );
+    assert.equal(stuckCursorLookup.status, 'lookup_failed');
+    assert.equal(stuckCursorLookup.errorCode, 'ledger_lookup_truncated');
+    assert.equal(ledger.ledgerListRequests.length, 2);
   }
 });

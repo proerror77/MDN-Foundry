@@ -117,6 +117,15 @@ export const budgetReconcileOutcomeSchema = z.enum([
 ]);
 export type BudgetReconcileOutcome = z.output<typeof budgetReconcileOutcomeSchema>;
 
+export const terminalBudgetReconcileOutcomeSchema = z.enum([
+  'succeeded',
+  'unsent',
+  'failed_unbilled',
+  'failed',
+  'canceled',
+]);
+export type TerminalBudgetReconcileOutcome = z.output<typeof terminalBudgetReconcileOutcomeSchema>;
+
 export const budgetReconcileActualSchema = z.strictObject({
   input_tokens: z.number().int().nonnegative(),
   output_tokens: z.number().int().nonnegative(),
@@ -132,6 +141,70 @@ export const budgetReconcileRequestSchema = z.strictObject({
 });
 export type BudgetReconcileRequest = z.output<typeof budgetReconcileRequestSchema>;
 
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export interface ValidatedSettledBreakdown {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  actual_cost_microusd: number;
+}
+
+function extractStrictSettledBreakdown(raw: unknown): ValidatedSettledBreakdown | null {
+  if (!isPlainRecord(raw)) return null;
+  if (
+    !isNonNegSafeInt(raw.input_tokens)
+    || !isNonNegSafeInt(raw.output_tokens)
+    || !isNonNegSafeInt(raw.actual_cost_microusd)
+  ) {
+    return null;
+  }
+  const total = raw.input_tokens + raw.output_tokens;
+  if (raw.total_tokens !== undefined && (!isNonNegSafeInt(raw.total_tokens) || raw.total_tokens !== total)) {
+    return null;
+  }
+  if (raw.tokens !== undefined && (!isNonNegSafeInt(raw.tokens) || raw.tokens !== total)) {
+    return null;
+  }
+  if (raw.cost_microusd !== undefined && (!isNonNegSafeInt(raw.cost_microusd) || raw.cost_microusd !== raw.actual_cost_microusd)) {
+    return null;
+  }
+  return {
+    input_tokens: raw.input_tokens,
+    output_tokens: raw.output_tokens,
+    total_tokens: total,
+    actual_cost_microusd: raw.actual_cost_microusd,
+  };
+}
+
+function extractStrictFlatSettledBreakdown(raw: Record<string, unknown>): ValidatedSettledBreakdown | null {
+  if (
+    !isNonNegSafeInt(raw.actual_input_tokens)
+    || !isNonNegSafeInt(raw.actual_output_tokens)
+    || !isNonNegSafeInt(raw.actual_cost_microusd)
+  ) {
+    return null;
+  }
+  const total = raw.actual_input_tokens + raw.actual_output_tokens;
+  if (raw.actual_total_tokens !== undefined && raw.actual_total_tokens !== null) {
+    if (!isNonNegSafeInt(raw.actual_total_tokens) || raw.actual_total_tokens !== total) {
+      return null;
+    }
+  }
+  return {
+    input_tokens: raw.actual_input_tokens,
+    output_tokens: raw.actual_output_tokens,
+    total_tokens: total,
+    actual_cost_microusd: raw.actual_cost_microusd,
+  };
+}
+
 export const budgetReconcileResponseSchema = z.object({
   ledger_entry_id: z.string().min(1).max(200).nullable().optional(),
   reservation_id: z.string().min(1).max(200),
@@ -144,11 +217,72 @@ export const budgetReconcileResponseSchema = z.object({
   reserved_held: z.number().nonnegative().optional(),
   actual_settled: z.number().nonnegative().optional(),
 }).passthrough().superRefine((val, ctx) => {
-  if (val.status === 'settled' && !val.ledger_entry_id) {
+  if (val.outcome === 'outcome_unknown') {
+    if (val.status !== 'held_unknown' && val.status !== 'expired_held_unknown') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['status'],
+        message: `Non-terminal outcome_unknown reconciliation must return held_unknown or expired_held_unknown, got '${val.status}'`,
+      });
+    }
+    return;
+  }
+
+  const isUnbilled = val.outcome === 'unsent' || val.outcome === 'failed_unbilled';
+  if (isUnbilled) {
+    if (val.status !== 'settled' && val.status !== 'released') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['status'],
+        message: `Terminal unbilled reconciliation (${val.outcome}) must return settled or released, got '${val.status}'`,
+      });
+    }
+  } else if (val.status !== 'settled') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['status'],
+      message: `Terminal billable reconciliation (${val.outcome}) must return status 'settled', got '${val.status}'`,
+    });
+  }
+
+  if (typeof val.ledger_entry_id !== 'string' || val.ledger_entry_id.trim().length === 0) {
     ctx.addIssue({
       code: 'custom',
       path: ['ledger_entry_id'],
-      message: 'Settled budget reconciliation must return a non-empty ledger_entry_id',
+      message: `Terminal budget reconciliation (${val.outcome}) must return a non-empty ledger_entry_id`,
+    });
+  }
+
+  const settled = extractStrictSettledBreakdown(val.settled);
+  if (!settled) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['settled'],
+      message: `Terminal budget reconciliation (${val.outcome}) must include complete non-negative integer settled usage (input_tokens, output_tokens, actual_cost_microusd)`,
+    });
+    return;
+  }
+
+  if (isUnbilled) {
+    if (settled.input_tokens !== 0 || settled.output_tokens !== 0 || settled.actual_cost_microusd !== 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['settled'],
+        message: `Unbilled terminal budget reconciliation (${val.outcome}) must report explicit zero settled usage`,
+      });
+    }
+    if (val.actual_settled !== undefined && val.actual_settled !== 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['actual_settled'],
+        message: `Unbilled terminal budget reconciliation (${val.outcome}) must report actual_settled=0`,
+      });
+    }
+  } else if (val.actual_settled !== undefined && val.actual_settled !== settled.actual_cost_microusd) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['actual_settled'],
+      message: 'Terminal budget reconciliation actual_settled does not match settled.actual_cost_microusd',
     });
   }
 });
@@ -158,19 +292,65 @@ export const budgetLedgerEntryReadbackSchema = z.object({
   ledger_entry_id: z.string().min(1).max(200),
   reservation_id: z.string().min(1).max(200).nullable().optional(),
   tenant_id: z.string().min(1).max(200).optional(),
-  outcome: budgetReconcileOutcomeSchema,
+  outcome: terminalBudgetReconcileOutcomeSchema,
   settled: z.object({
     input_tokens: z.number().int().nonnegative(),
     output_tokens: z.number().int().nonnegative(),
+    total_tokens: z.number().int().nonnegative().optional(),
     actual_cost_microusd: z.number().int().nonnegative(),
+  }).passthrough(),
+  reserved: z.object({
+    tokens: z.number().int().nonnegative(),
+    cost_microusd: z.number().int().nonnegative(),
   }).passthrough().optional(),
   provider_request_id: z.string().min(1).max(256).nullable().optional(),
   error_code: z.string().min(1).max(160).nullable().optional(),
-}).passthrough();
+}).passthrough().superRefine((val, ctx) => {
+  const settled = extractStrictSettledBreakdown(val.settled);
+  if (!settled) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['settled'],
+      message: 'Ledger entry must contain valid non-negative integer settled usage',
+    });
+    return;
+  }
+  if (val.outcome === 'unsent' || val.outcome === 'failed_unbilled') {
+    if (settled.input_tokens !== 0 || settled.output_tokens !== 0 || settled.actual_cost_microusd !== 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['settled'],
+        message: `Unbilled ledger entry (${val.outcome}) must have explicit zero settled usage`,
+      });
+    }
+  }
+});
 export type BudgetLedgerEntryReadback = z.output<typeof budgetLedgerEntryReadbackSchema>;
 
 export type BudgetLedgerEntryLookupResult =
   | { status: 'found'; entry: BudgetLedgerEntryReadback }
+  | { status: 'not_found' }
+  | { status: 'lookup_failed'; errorCode: string; statusCode?: number; message: string };
+
+export interface BudgetReservationAuthoritativeReadback {
+  reservation_id: string;
+  idempotency_key?: string;
+  tenant_id?: string;
+  status: BudgetReservationStatus;
+  provider_request_id: string | null;
+  provider_request_id_bound: boolean;
+  settled_outcome: TerminalBudgetReconcileOutcome | null;
+  ledger_entry_id: string | null;
+  actual_input_tokens: number | null;
+  actual_output_tokens: number | null;
+  actual_cost_microusd: number | null;
+  error_code: string | null;
+  reserved_tokens: number | null;
+  reserved_cost_microusd: number | null;
+}
+
+export type BudgetReservationLookupResult =
+  | { status: 'found'; reservation: BudgetReservationAuthoritativeReadback }
   | { status: 'not_found' }
   | { status: 'lookup_failed'; errorCode: string; statusCode?: number; message: string };
 
@@ -184,6 +364,292 @@ export const budgetReservationReadbackSchema = z.object({
   ledger_entry_id: z.string().min(1).max(200).nullable().optional(),
 }).passthrough();
 export type BudgetReservationReadback = z.output<typeof budgetReservationReadbackSchema>;
+
+function parseStrictLedgerEntryReadback(raw: unknown): BudgetLedgerEntryReadback | null {
+  if (!isPlainRecord(raw)) return null;
+  let candidate: Record<string, unknown> = raw;
+  if (raw.settled === undefined) {
+    const flat = extractStrictFlatSettledBreakdown(raw);
+    if (!flat) return null;
+    candidate = { ...raw, settled: flat };
+  } else {
+    const nested = extractStrictSettledBreakdown(raw.settled);
+    if (!nested) return null;
+    if (
+      raw.actual_input_tokens !== undefined
+      || raw.actual_output_tokens !== undefined
+      || raw.actual_cost_microusd !== undefined
+    ) {
+      const flat = extractStrictFlatSettledBreakdown(raw);
+      if (
+        !flat
+        || flat.input_tokens !== nested.input_tokens
+        || flat.output_tokens !== nested.output_tokens
+        || flat.actual_cost_microusd !== nested.actual_cost_microusd
+      ) {
+        return null;
+      }
+    }
+  }
+  const checked = budgetLedgerEntryReadbackSchema.safeParse(candidate);
+  return checked.success ? checked.data : null;
+}
+
+function parseAuthoritativeReservationReadback(
+  raw: unknown,
+  expectedReservationId: string,
+  expectedTenantId?: string,
+): { ok: true; reservation: BudgetReservationAuthoritativeReadback } | { ok: false; errorCode: string; message: string } {
+  if (!isPlainRecord(raw)) {
+    return {
+      ok: false,
+      errorCode: 'reservation_lookup_malformed_response',
+      message: 'Authoritative reservation lookup returned non-object payload',
+    };
+  }
+  const reservationId = typeof raw.reservation_id === 'string' ? raw.reservation_id.trim() : '';
+  if (!reservationId || reservationId !== expectedReservationId) {
+    return {
+      ok: false,
+      errorCode: 'reservation_lookup_malformed_response',
+      message: 'Authoritative reservation lookup reservation_id missing or mismatched',
+    };
+  }
+  let tenantId: string | undefined;
+  if (raw.tenant_id !== undefined && raw.tenant_id !== null) {
+    if (typeof raw.tenant_id !== 'string' || !raw.tenant_id.trim()) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_malformed_response',
+        message: 'Authoritative reservation lookup returned invalid tenant_id',
+      };
+    }
+    tenantId = raw.tenant_id.trim();
+    if (expectedTenantId && tenantId !== expectedTenantId) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_tenant_mismatch',
+        message: 'Authoritative reservation lookup returned mismatched tenant_id',
+      };
+    }
+  }
+
+  const statusParsed = budgetReservationStatusSchema.safeParse(raw.status);
+  if (!statusParsed.success) {
+    return {
+      ok: false,
+      errorCode: 'reservation_lookup_malformed_response',
+      message: 'Authoritative reservation lookup returned invalid reservation status',
+    };
+  }
+  const status = statusParsed.data;
+
+  if (typeof raw.provider_request_id_bound !== 'boolean') {
+    return {
+      ok: false,
+      errorCode: 'reservation_lookup_malformed_response',
+      message: 'Authoritative reservation lookup missing explicit boolean provider_request_id_bound',
+    };
+  }
+  const providerRequestIdBound = raw.provider_request_id_bound;
+
+  let providerRequestId: string | null;
+  if (raw.provider_request_id === null) {
+    providerRequestId = null;
+  } else if (typeof raw.provider_request_id === 'string') {
+    const trimmed = raw.provider_request_id.trim();
+    if (!trimmed || trimmed.length > 256) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_malformed_response',
+        message: 'Authoritative reservation lookup returned empty or oversized provider_request_id',
+      };
+    }
+    providerRequestId = trimmed;
+  } else {
+    return {
+      ok: false,
+      errorCode: 'reservation_lookup_malformed_response',
+      message: 'Authoritative reservation lookup missing explicit provider_request_id (string | null)',
+    };
+  }
+
+  if (providerRequestId !== null && !providerRequestIdBound) {
+    return {
+      ok: false,
+      errorCode: 'reservation_lookup_corrupt_record',
+      message: 'Authoritative reservation lookup returned non-null provider_request_id with provider_request_id_bound=false',
+    };
+  }
+
+  let errorCode: string | null = null;
+  if (raw.error_code !== undefined && raw.error_code !== null) {
+    if (typeof raw.error_code !== 'string') {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_malformed_response',
+        message: 'Authoritative reservation lookup returned non-string error_code',
+      };
+    }
+    const trimmed = raw.error_code.trim();
+    errorCode = trimmed ? trimmed.slice(0, 160) : null;
+  }
+
+  let reservedTokens: number | null = null;
+  let reservedCostMicrousd: number | null = null;
+  if (isPlainRecord(raw.reserved_original)) {
+    if (isNonNegSafeInt(raw.reserved_original.tokens)) reservedTokens = raw.reserved_original.tokens;
+    if (isNonNegSafeInt(raw.reserved_original.cost_microusd)) reservedCostMicrousd = raw.reserved_original.cost_microusd;
+  } else if (isPlainRecord(raw.reserved)) {
+    if (isNonNegSafeInt(raw.reserved.tokens)) reservedTokens = raw.reserved.tokens;
+    if (isNonNegSafeInt(raw.reserved.cost_microusd)) reservedCostMicrousd = raw.reserved.cost_microusd;
+  }
+  if (reservedTokens === null && isNonNegSafeInt(raw.reserved_tokens)) {
+    reservedTokens = raw.reserved_tokens;
+  }
+  if (reservedCostMicrousd === null && isNonNegSafeInt(raw.reserved_cost_microusd)) {
+    reservedCostMicrousd = raw.reserved_cost_microusd;
+  }
+
+  const idempotencyKey = typeof raw.idempotency_key === 'string' && raw.idempotency_key.trim().length > 0
+    ? raw.idempotency_key.trim()
+    : undefined;
+
+  if (status === 'settled' || status === 'released') {
+    if (!providerRequestIdBound) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_corrupt_record',
+        message: 'Terminal reservation readback must have provider_request_id_bound=true',
+      };
+    }
+    const rawOutcome = raw.settled_outcome !== undefined ? raw.settled_outcome : raw.outcome;
+    const outcomeParsed = terminalBudgetReconcileOutcomeSchema.safeParse(rawOutcome);
+    if (!outcomeParsed.success) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_incomplete_terminal_facts',
+        message: 'Terminal reservation readback missing valid settled_outcome',
+      };
+    }
+    const settledOutcome = outcomeParsed.data;
+    const ledgerEntryId = typeof raw.ledger_entry_id === 'string' && raw.ledger_entry_id.trim().length > 0
+      ? raw.ledger_entry_id.trim()
+      : null;
+    if (!ledgerEntryId) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_incomplete_terminal_facts',
+        message: 'Terminal reservation readback missing non-empty ledger_entry_id',
+      };
+    }
+
+    const hasFlat =
+      raw.actual_input_tokens !== undefined
+      || raw.actual_output_tokens !== undefined
+      || raw.actual_cost_microusd !== undefined;
+    const flatBreakdown = hasFlat ? extractStrictFlatSettledBreakdown(raw) : null;
+    if (hasFlat && !flatBreakdown) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_incomplete_terminal_facts',
+        message: 'Terminal reservation readback has incomplete or invalid flat actual_* usage fields',
+      };
+    }
+
+    const nestedCandidate = isPlainRecord(raw.actual_settled)
+      ? raw.actual_settled
+      : (isPlainRecord(raw.settled) ? raw.settled : null);
+    const nestedBreakdown = nestedCandidate ? extractStrictSettledBreakdown(nestedCandidate) : null;
+    if (nestedCandidate && !nestedBreakdown) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_incomplete_terminal_facts',
+        message: 'Terminal reservation readback has incomplete or invalid nested actual_settled/settled usage fields',
+      };
+    }
+
+    const breakdown = flatBreakdown ?? nestedBreakdown;
+    if (!breakdown) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_incomplete_terminal_facts',
+        message: 'Terminal reservation readback missing complete actual usage (actual_input_tokens, actual_output_tokens, actual_cost_microusd)',
+      };
+    }
+    if (
+      flatBreakdown
+      && nestedBreakdown
+      && (
+        flatBreakdown.input_tokens !== nestedBreakdown.input_tokens
+        || flatBreakdown.output_tokens !== nestedBreakdown.output_tokens
+        || flatBreakdown.actual_cost_microusd !== nestedBreakdown.actual_cost_microusd
+      )
+    ) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_corrupt_record',
+        message: 'Terminal reservation readback flat actual_* fields disagree with nested actual_settled',
+      };
+    }
+    if (typeof raw.actual_settled === 'number' && (!isNonNegSafeInt(raw.actual_settled) || raw.actual_settled !== breakdown.actual_cost_microusd)) {
+      return {
+        ok: false,
+        errorCode: 'reservation_lookup_corrupt_record',
+        message: 'Terminal reservation readback numeric actual_settled disagrees with actual_cost_microusd',
+      };
+    }
+    if (settledOutcome === 'unsent' || settledOutcome === 'failed_unbilled') {
+      if (breakdown.input_tokens !== 0 || breakdown.output_tokens !== 0 || breakdown.actual_cost_microusd !== 0) {
+        return {
+          ok: false,
+          errorCode: 'reservation_lookup_corrupt_record',
+          message: `Unbilled terminal reservation (${settledOutcome}) must have explicit zero actual usage`,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      reservation: {
+        reservation_id: reservationId,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+        ...(tenantId ? { tenant_id: tenantId } : {}),
+        status,
+        provider_request_id: providerRequestId,
+        provider_request_id_bound: providerRequestIdBound,
+        settled_outcome: settledOutcome,
+        ledger_entry_id: ledgerEntryId,
+        actual_input_tokens: breakdown.input_tokens,
+        actual_output_tokens: breakdown.output_tokens,
+        actual_cost_microusd: breakdown.actual_cost_microusd,
+        error_code: errorCode,
+        reserved_tokens: reservedTokens,
+        reserved_cost_microusd: reservedCostMicrousd,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    reservation: {
+      reservation_id: reservationId,
+      ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      ...(tenantId ? { tenant_id: tenantId } : {}),
+      status,
+      provider_request_id: providerRequestId,
+      provider_request_id_bound: providerRequestIdBound,
+      settled_outcome: null,
+      ledger_entry_id: null,
+      actual_input_tokens: null,
+      actual_output_tokens: null,
+      actual_cost_microusd: null,
+      error_code: errorCode,
+      reserved_tokens: reservedTokens,
+      reserved_cost_microusd: reservedCostMicrousd,
+    },
+  };
+}
 
 export interface AgentsBudgetLedgerClientOptions {
   baseUrl: string;
@@ -1180,16 +1646,103 @@ export class AgentsBudgetLedgerClient {
   }
 
   /**
+   * Authoritative reservation readback (`GET /v1/budgets/reservations/{reservation_id}`), returning
+   * a strict 3-state discriminated result:
+   *   - `{ status: 'found', reservation }` (strictly validated `status`, boolean `provider_request_id_bound`,
+   *     explicit `provider_request_id`, and complete terminal facts when `settled`/`released`)
+   *   - `{ status: 'not_found' }`
+   *   - `{ status: 'lookup_failed', errorCode, statusCode?, message }`
+   *
+   * Fail-closed rule: HTTP `404`/`405`/`501`/`401`/`403`/`429`/`5xx`, timeouts, network errors,
+   * and incomplete/malformed payloads ALL return `lookup_failed` (NEVER treated as proven unbound!).
+   */
+  async getReservationById(
+    tenantId: string | undefined,
+    reservationId: string,
+    meta: { provider?: string; model?: string; route?: ModelEgressRoute } = {},
+    signal?: AbortSignal,
+  ): Promise<BudgetReservationLookupResult> {
+    const cleanId = reservationId.trim();
+    if (!cleanId || cleanId.includes('/') || cleanId.includes('..') || /[\u0000-\u001f\u007f]/u.test(cleanId)) {
+      return {
+        status: 'lookup_failed',
+        errorCode: 'reservation_lookup_invalid_id',
+        message: 'Invalid reservation ID for authoritative reservation lookup',
+      };
+    }
+    const effectiveTenantId = normalizeOptionalUuid(tenantId) ?? this.defaultTenantId;
+    const reqMeta = {
+      provider: meta.provider ?? 'unknown',
+      model: meta.model ?? 'unknown',
+      route: meta.route ?? ('compute_registry' as ModelEgressRoute),
+      ...(effectiveTenantId ? { tenantId: effectiveTenantId } : {}),
+    };
+    const headers: Record<string, string> = {};
+    if (effectiveTenantId) headers['x-mdn-agents-tenant-id'] = effectiveTenantId;
+
+    try {
+      if (signal?.aborted) {
+        return {
+          status: 'lookup_failed',
+          errorCode: 'reservation_lookup_aborted',
+          message: 'Authoritative reservation lookup aborted or timed out',
+        };
+      }
+      const url = this.resolveTargetUrl(`/v1/budgets/reservations/${encodeURIComponent(cleanId)}`, reqMeta);
+      const response = await this.sendHttpJson('GET', url, undefined, headers, reqMeta, signal);
+      if (response.status !== 200) {
+        return {
+          status: 'lookup_failed',
+          errorCode: `reservation_lookup_http_${response.status}`,
+          statusCode: response.status,
+          message: `Authoritative reservation lookup returned HTTP ${response.status}`,
+        };
+      }
+      let parsedJson: unknown;
+      try {
+        parsedJson = response.body.trim().length > 0 ? JSON.parse(response.body) : null;
+      } catch {
+        return {
+          status: 'lookup_failed',
+          errorCode: 'reservation_lookup_malformed_response',
+          statusCode: response.status,
+          message: 'Authoritative reservation lookup returned malformed JSON',
+        };
+      }
+      const parsed = parseAuthoritativeReservationReadback(parsedJson, cleanId, effectiveTenantId);
+      if (!parsed.ok) {
+        return {
+          status: 'lookup_failed',
+          errorCode: parsed.errorCode,
+          statusCode: response.status,
+          message: parsed.message,
+        };
+      }
+      return { status: 'found', reservation: parsed.reservation };
+    } catch (error) {
+      const errorCode = error instanceof LedgerHttpTimeoutError
+        ? 'reservation_lookup_timeout'
+        : (error instanceof LedgerHttpRedirectError ? 'reservation_lookup_redirect_blocked' : 'reservation_lookup_transport_error');
+      return {
+        status: 'lookup_failed',
+        errorCode,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /**
    * Authoritative readback of a settled entry from `GET /v1/budgets/ledger` (supported by live
    * MDN-Agents). Queries `?reservation_id=...&limit=200` first, and if talking to an older
-   * server/mock that ignores `reservation_id` and returns a full page, paginates cleanly via
-   * `next_cursor`/`cursor` or `offset` (capped at 25 pages = 5,000 entries).
+   * server/mock that ignores `reservation_id` or clamps page sizes (e.g., 100/page), paginates
+   * dynamically via `next_cursor`/`cursor` (including following `next_cursor` across empty pages)
+   * or `offset += entries.length` (capped at 25 pages).
    *
-   * Returns a strict 3-state discriminated result so callers NEVER mistake transient lookup errors
-   * (`503`, `429`, timeouts, transport/parse errors, `401`/`403`, or truncated pagination) for a
-   * confirmed `not_found`:
+   * Returns a strict 3-state discriminated result so callers NEVER mistake HTTP `404`/`405`/`501`,
+   * transient lookup errors (`503`, `429`, timeouts, transport/parse errors, `401`/`403`),
+   * truncated pagination, or corrupt/incomplete target rows for a confirmed `not_found`:
    *   - `{ status: 'found', entry }`
-   *   - `{ status: 'not_found' }` (explicit `200` exhausted with 0 matches, or explicit `404`/`405`/`501` unsupported)
+   *   - `{ status: 'not_found' }` (explicit `200` exhausted with 0 matches and no `next_cursor`)
    *   - `{ status: 'lookup_failed', errorCode, statusCode?, message }`
    */
   async findLedgerEntryByReservation(
@@ -1215,6 +1768,7 @@ export class AgentsBudgetLedgerClient {
     const seenCursors = new Set<string>();
     let offset = 0;
     let cursor: string | null = null;
+    let usedCursorPagination = false;
 
     try {
       for (let page = 0; page < maxPages; page += 1) {
@@ -1236,9 +1790,6 @@ export class AgentsBudgetLedgerClient {
         }
         const url = this.resolveTargetUrl(`/v1/budgets/ledger?${query.toString()}`, meta);
         const response = await this.sendHttpJson('GET', url, undefined, headers, meta, signal);
-        if (response.status === 404 || response.status === 405 || response.status === 501) {
-          return { status: 'not_found' };
-        }
         if (response.status !== 200) {
           return {
             status: 'lookup_failed',
@@ -1258,7 +1809,7 @@ export class AgentsBudgetLedgerClient {
             message: 'Authoritative ledger lookup returned malformed JSON',
           };
         }
-        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+        if (!isPlainRecord(parsedJson)) {
           return {
             status: 'lookup_failed',
             errorCode: 'ledger_lookup_malformed_response',
@@ -1270,6 +1821,7 @@ export class AgentsBudgetLedgerClient {
           entries?: unknown;
           next_cursor?: unknown;
           cursor?: unknown;
+          has_more?: unknown;
         };
         if (!Array.isArray(payload.entries)) {
           return {
@@ -1279,16 +1831,77 @@ export class AgentsBudgetLedgerClient {
             message: 'Authoritative ledger lookup response missing entries array',
           };
         }
+        if (
+          (payload.next_cursor !== undefined && payload.next_cursor !== null && typeof payload.next_cursor !== 'string')
+          || (payload.cursor !== undefined && payload.cursor !== null && typeof payload.cursor !== 'string')
+        ) {
+          return {
+            status: 'lookup_failed',
+            errorCode: 'ledger_lookup_malformed_response',
+            statusCode: response.status,
+            message: 'Authoritative ledger lookup response contains non-string pagination cursor',
+          };
+        }
+        const rawNextCursor = typeof payload.next_cursor === 'string' && payload.next_cursor.trim().length > 0
+          ? payload.next_cursor.trim()
+          : (typeof payload.cursor === 'string' && payload.cursor.trim().length > 0 ? payload.cursor.trim() : null);
+        if (rawNextCursor !== null || payload.next_cursor === null || payload.cursor === null) {
+          usedCursorPagination = true;
+        }
+
         const entries = payload.entries;
         if (entries.length === 0) {
+          if (rawNextCursor) {
+            if (seenCursors.has(rawNextCursor)) {
+              return {
+                status: 'lookup_failed',
+                errorCode: 'ledger_lookup_truncated',
+                statusCode: response.status,
+                message: 'Authoritative ledger pagination repeated cursor on empty page without exhausting results',
+              };
+            }
+            seenCursors.add(rawNextCursor);
+            cursor = rawNextCursor;
+            continue;
+          }
+          if (payload.has_more === true) {
+            return {
+              status: 'lookup_failed',
+              errorCode: 'ledger_lookup_truncated',
+              statusCode: response.status,
+              message: 'Authoritative ledger pagination reported has_more=true on empty page without next_cursor',
+            };
+          }
           return { status: 'not_found' };
         }
 
         let newlySeen = 0;
         for (const raw of entries) {
-          const checked = budgetLedgerEntryReadbackSchema.safeParse(raw);
-          const dedupKey = checked.success
-            ? checked.data.ledger_entry_id
+          if (!isPlainRecord(raw)) {
+            return {
+              status: 'lookup_failed',
+              errorCode: 'ledger_lookup_malformed_response',
+              statusCode: response.status,
+              message: 'Authoritative ledger lookup page contains non-object entry',
+            };
+          }
+          const parsedEntry = parseStrictLedgerEntryReadback(raw);
+          const rawReservationId = typeof raw.reservation_id === 'string' ? raw.reservation_id.trim() : null;
+          const rawTenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id.trim() : null;
+          const tenantMatches = !tenantId || !rawTenantId || rawTenantId === tenantId;
+          if (rawReservationId === cleanId && tenantMatches) {
+            if (!parsedEntry) {
+              return {
+                status: 'lookup_failed',
+                errorCode: 'ledger_lookup_corrupt_entry',
+                statusCode: response.status,
+                message: 'Authoritative ledger entry for reservation has incomplete or corrupt terminal facts',
+              };
+            }
+            return { status: 'found', entry: parsedEntry };
+          }
+          const dedupKey = parsedEntry
+            ? parsedEntry.ledger_entry_id
             : (() => {
                 try {
                   return JSON.stringify(raw);
@@ -1300,10 +1913,6 @@ export class AgentsBudgetLedgerClient {
             seenEntryKeys.add(dedupKey);
             newlySeen += 1;
           }
-          if (!checked.success) continue;
-          if (checked.data.reservation_id !== cleanId) continue;
-          if (tenantId && checked.data.tenant_id && checked.data.tenant_id !== tenantId) continue;
-          return { status: 'found', entry: checked.data };
         }
 
         // Server ignored offset/cursor and repeated already-seen entries without exhausting pages.
@@ -1315,10 +1924,6 @@ export class AgentsBudgetLedgerClient {
             message: 'Authoritative ledger pagination repeated seen entries without exhausting results',
           };
         }
-
-        const rawNextCursor = typeof payload.next_cursor === 'string' && payload.next_cursor.trim().length > 0
-          ? payload.next_cursor.trim()
-          : (typeof payload.cursor === 'string' && payload.cursor.trim().length > 0 ? payload.cursor.trim() : null);
 
         if (rawNextCursor) {
           if (seenCursors.has(rawNextCursor)) {
@@ -1334,8 +1939,18 @@ export class AgentsBudgetLedgerClient {
           continue;
         }
 
-        // No cursor and short page => confirmed full exhaustion with 0 matches.
-        if (entries.length < pageSize) {
+        if (payload.has_more === false) {
+          return { status: 'not_found' };
+        }
+        if (usedCursorPagination) {
+          if (payload.has_more === true) {
+            return {
+              status: 'lookup_failed',
+              errorCode: 'ledger_lookup_truncated',
+              statusCode: response.status,
+              message: 'Authoritative ledger pagination reported has_more=true without next_cursor',
+            };
+          }
           return { status: 'not_found' };
         }
         offset += entries.length;

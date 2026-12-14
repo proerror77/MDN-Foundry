@@ -1194,6 +1194,8 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
           actual_input_tokens bigint,
           actual_output_tokens bigint,
           actual_cost_microusd bigint,
+          reserved_tokens bigint,
+          reserved_cost_microusd bigint,
           ledger_entry_id text,
           provider_request_id text,
           provider_request_id_bound boolean NOT NULL DEFAULT false,
@@ -1250,6 +1252,19 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
               OR outcome IN ('succeeded', 'failed', 'canceled', 'failed_unbilled', 'unsent')
             )`,
       );
+    },
+  },
+  {
+    id: '0.20.2-model-egress-reconciliations-reserved-amounts',
+    phase: 'expand',
+    description: 'Add reserved_tokens and reserved_cost_microusd columns to model_egress_reconciliations for exact released breakdown reconstruction',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.model_egress_reconciliations`])).rows[0]?.reg;
+      if (!reg) return;
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'reserved_tokens', definition: 'bigint' }, opts);
+      await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'reserved_cost_microusd', definition: 'bigint' }, opts);
     },
   },
 ];
