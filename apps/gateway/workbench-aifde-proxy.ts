@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
+import { jcsCanonicalJson } from '../../packages/core/canonical-json.js';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 import type { Principal } from '../../packages/core/identity.js';
 import {
@@ -9,6 +11,8 @@ import {
   InMemoryAiFdeApplyOutboxStore,
   PgAiFdeApplyOutboxStore,
   SqliteAiFdeApplyOutboxStore,
+  SUPPORTED_AIFDE_APPLY_ARTIFACT_KINDS,
+  type AiFdeApplyArtifactKind,
   type AiFdeApplyOutboxStore,
   type AiFdeApplyReceiptStatus,
 } from '../../packages/runtime/aifde-apply-outbox.js';
@@ -42,7 +46,9 @@ export type GovernedOntologyServiceOperation =
   | 'register_function_component'
   | 'save_workshop_view'
   | 'object_view'
-  | 'save_object_view';
+  | 'save_object_view'
+  | 'publish_workflow_candidate'
+  | 'inspect_workflow_revisions';
 
 export interface OntologyServiceInvocationResult {
   status: number;
@@ -119,7 +125,8 @@ export type AiFdeModeId =
   | 'functions_editing'
   | 'workshop_builder'
   | 'governance_triage'
-  | 'exploration';
+  | 'exploration'
+  | 'evolve';
 
 export interface AiFdeModeDefinition {
   id: AiFdeModeId;
@@ -133,6 +140,7 @@ export interface AiFdeModeDefinition {
     | 'isolated_branch_only'
     | 'sandbox_only'
     | 'preview_only'
+    | 'trial_scenario_only'
     | 'read_only';
   readOnly: boolean;
   allowedTools: readonly string[];
@@ -249,6 +257,36 @@ export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
     allowedTools: ['analyze_change_impact', 'raw_definition', 'list_pipelines'],
     blockedTools: ['merge_branch', 'register_pipeline', 'run_pipeline'],
   },
+  {
+    id: 'evolve',
+    label: 'AIP 演进',
+    enLabel: 'AIP Evolve',
+    scopePill: '隔离试验 · 候选版本',
+    description: '协调多专家 AI FDE 团队在隔离 Scenario 中对已发布工作流认知步骤执行真实基线与候选对比试验，生成带完整证据的四眼提案并受控发布候选版本。',
+    isolation: 'trial_scenario_only',
+    readOnly: false,
+    allowedTools: [
+      'ontology_workflows',
+      'ontology_published_workflows',
+      'ontology_workflow_runs',
+      'ontology_inspect_workflow_revisions',
+      'ontology_execution_trace',
+      'ontology_evaluation_cases_from_set',
+      'ontology_check_model_clearance',
+      'ontology_list_cleared_models',
+      'ontology_trial_workflow_step',
+      'ontology_get_trial_workflow_receipt',
+      'ontology_create_workflow_candidate_revision',
+    ],
+    blockedTools: [
+      'ontology_publish_workflow',
+      'ontology_rollback_workflow',
+      'ontology_withdraw_workflow',
+      'merge_branch',
+      'register_pipeline',
+      'run_pipeline',
+    ],
+  },
 ] as const;
 
 export const AIFDE_MODE_ALLOWLIST = new Set<string>(AIFDE_MODES.map((m) => m.id));
@@ -294,6 +332,8 @@ const GOVERNED_CAPABILITIES = [
   'governed_sessions',
   'structured_diff_review',
   'governed_apply',
+  'aip_evolve',
+  'workflow_revision_apply',
 ] as const;
 
 const FORBIDDEN_OVERRIDE_KEYS = new Set([
@@ -436,26 +476,11 @@ function constantTimeEqualStrings(a: string | undefined, b: string | undefined):
 }
 
 /**
- * Deterministic canonical JSON serialization with lexicographically sorted object keys
- * (matching MDN-Agents canonical artifact digest serialization).
+ * `mdn-jcs-v1` (RFC 8785) canonical JSON of a proposal artifact. MDN-Agents computes the upstream
+ * `artifact_digest` with the same contract, so the anti-TOCTOU check compares like with like.
  */
 export function canonicalizeArtifactJson(value: unknown): string {
-  const normalize = (item: unknown): unknown => {
-    if (Array.isArray(item)) return item.map(normalize);
-    if (item && typeof item === 'object') {
-      const record = item as Record<string, unknown>;
-      const sorted: Record<string, unknown> = {};
-      for (const key of Object.keys(record).sort()) {
-        const val = record[key];
-        if (val !== undefined) {
-          sorted[key] = normalize(val);
-        }
-      }
-      return sorted;
-    }
-    return item;
-  };
-  return JSON.stringify(normalize(value));
+  return jcsCanonicalJson(value);
 }
 
 /**
@@ -463,6 +488,45 @@ export function canonicalizeArtifactJson(value: unknown): string {
  */
 export function computeCanonicalArtifactDigest(artifact: unknown): string {
   return createHash('sha256').update(canonicalizeArtifactJson(artifact), 'utf8').digest('hex');
+}
+
+class LegacyArtifactNumber {
+  constructor(readonly value: number, readonly source: string) {}
+}
+
+function serializeLegacyArtifact(value: unknown): string {
+  if (value instanceof LegacyArtifactNumber) {
+    // Agents serializes floats as round-trippable doubles. An integer outside JS's
+    // safe range may instead be an exact i64/u64 that Foundry cannot apply faithfully.
+    if (!Number.isFinite(value.value) || (!/[.eE]/.test(value.source) && !Number.isSafeInteger(value.value))) {
+      throw new Error('Legacy artifact number cannot be applied losslessly');
+    }
+    return value.source;
+  }
+  if (Array.isArray(value)) return `[${value.map(serializeLegacyArtifact).join(',')}]`;
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${serializeLegacyArtifact(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function matchesLegacyArtifactDigest(rawProposal: string, expectedDigest: string): boolean {
+  try {
+    // Use number tokens from the authenticated Agents proposal detail response.
+    // JSON.parse followed by JSON.stringify cannot recover serde_json's 1.0 or 1e+20.
+    const proposal = JSON.parse(rawProposal, (_key, value: unknown, context?: { source: string }) => {
+      if (typeof value !== 'number') return value;
+      if (!context) throw new Error('Legacy artifact lost its numeric source');
+      return new LegacyArtifactNumber(value, context.source);
+    });
+    if (!isPlainObject(proposal) || !isPlainObject(proposal.artifact)) return false;
+    const serialized = serializeLegacyArtifact(proposal.artifact);
+    const digest = createHash('sha256').update(serialized, 'utf8').digest('hex');
+    return constantTimeEqualStrings(digest, expectedDigest);
+  } catch {
+    return false;
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -626,14 +690,33 @@ function buildSafeUpstreamUrl(
   return target;
 }
 
+function containsForbiddenOverrideKey(value: unknown, depth = 0, budget = { remaining: 1024 }): boolean {
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  if (depth > 12 || budget.remaining <= 0) {
+    return true;
+  }
+  budget.remaining -= 1;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsForbiddenOverrideKey(item, depth + 1, budget)) return true;
+    }
+    return false;
+  }
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_OVERRIDE_KEYS.has(key)) return true;
+    if (containsForbiddenOverrideKey(nested, depth + 1, budget)) return true;
+  }
+  return false;
+}
+
 function hasForbiddenUrlOverride(req: Request): boolean {
   for (const key of Object.keys(req.query ?? {})) {
     if (FORBIDDEN_OVERRIDE_KEYS.has(key)) return true;
   }
-  if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
-    for (const key of Object.keys(req.body as Record<string, unknown>)) {
-      if (FORBIDDEN_OVERRIDE_KEYS.has(key)) return true;
-    }
+  if (containsForbiddenOverrideKey(req.body)) {
+    return true;
   }
   if (
     req.headers['x-aifde-url'] !== undefined ||
@@ -653,6 +736,87 @@ function readSingleHeader(req: Request, name: string): string | undefined {
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 
+const evolveModelRefSchema = z.strictObject({
+  provider: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(200),
+});
+
+const evolveTargetSchema = z.strictObject({
+  workflow_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 workflow_id。').optional(),
+  base_revision: z.union([
+    z.string().trim().regex(/^[1-9][0-9]{0,9}$/, '无效的 base_revision。'),
+    z.number().int().positive(),
+  ]).optional(),
+  step_id: z.string().trim().min(1).max(128).optional(),
+  mcp_server_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 mcp_server_id。').optional(),
+  target_ontology: z.string().trim().regex(SAFE_ONTOLOGY_NAME_RE, '无效的 target_ontology。').optional(),
+});
+
+const evolveGoalSchema = z.strictObject({
+  kind: z.string().trim().min(1).max(80),
+  text: z.string().max(4000).optional(),
+  target_model: evolveModelRefSchema.optional(),
+});
+
+const evolveValidationSchema = z.strictObject({
+  kind: z.string().trim().min(1).max(80),
+  dataset_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 dataset_id。').optional(),
+  object_set: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 object_set。').optional(),
+  count: z.number().int().min(1).max(100).optional(),
+});
+
+const evolveLimitsSchema = z.strictObject({
+  allowed_models: z.array(evolveModelRefSchema).max(32).optional(),
+  allowed_prompt_fields: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  max_iterations: z.number().int().min(1).max(50).optional(),
+  max_cases: z.number().int().min(1).max(100).optional(),
+  max_spend_usd: z.number().positive().finite().max(1000).optional(),
+});
+
+const evolvePreviewBriefBodySchema = z.strictObject({
+  title: z.string().max(300).optional(),
+  target: evolveTargetSchema.optional(),
+  goal: evolveGoalSchema.optional(),
+  validation: evolveValidationSchema.optional(),
+  limits: evolveLimitsSchema.optional(),
+  brief: z.string().max(16_000).optional(),
+  pack_installation_id: z.string().trim().min(1).max(128).refine((v) => assertValidResourceId(v) !== null, '无效的 pack_installation_id。').optional(),
+});
+
+const evolveCreateRunBodySchema = evolvePreviewBriefBodySchema.extend({
+  target: evolveTargetSchema,
+  auto_execute: z.boolean().optional(),
+});
+
+const evolveRunExecuteBodySchema = z.strictObject({
+  max_iterations: z.number().int().min(1).max(50).optional(),
+  note: z.string().max(2000).optional(),
+});
+
+const evolveRunCancelBodySchema = z.strictObject({
+  reason: z.string().trim().min(1).max(2000).optional(),
+  note: z.string().max(2000).optional(),
+});
+
+const evolveRunResumeBodySchema = z.strictObject({
+  instructions: z.string().trim().min(1).max(4000).optional(),
+  instruction: z.string().trim().min(1).max(4000).optional(),
+  reason: z.string().max(2000).optional(),
+  note: z.string().max(2000).optional(),
+  rebase_base_revision: z.union([
+    z.string().trim().regex(/^[1-9][0-9]{0,9}$/, '无效的 rebase_base_revision。'),
+    z.number().int().positive(),
+  ]).optional(),
+  auto_execute: z.boolean().optional(),
+});
+
+const verifyApplyBodySchema = z.strictObject({
+  expected_artifact_digest: z.string().regex(/^[a-f0-9]{64}$/i, '无效的 expected_artifact_digest。').optional(),
+  expectedArtifactDigest: z.string().regex(/^[a-f0-9]{64}$/i, '无效的 expectedArtifactDigest。').optional(),
+  note: z.string().max(2000).optional(),
+  reason: z.string().max(2000).optional(),
+});
+
 const aifdeModeSchema = z.enum([
   'ontology_assistant',
   'data_integration',
@@ -661,6 +825,7 @@ const aifdeModeSchema = z.enum([
   'workshop_builder',
   'governance_triage',
   'exploration',
+  'evolve',
 ]);
 
 const createSessionBodySchema = z
@@ -1423,12 +1588,14 @@ export function extractRecordScopeMetadata(record: unknown): {
   if (!isPlainObject(record)) return { mcpServerIds: [] };
   const metadata = isPlainObject(record.metadata) ? record.metadata : undefined;
   const context = isPlainObject(record.context) ? record.context : undefined;
+  const target = isPlainObject(record.target) ? record.target : undefined;
   const artifact = isPlainObject(record.artifact) ? record.artifact : undefined;
   const inputSamples = isPlainObject(record.input_samples) ? record.input_samples : undefined;
   const workbenchCtx = isPlainObject(inputSamples?.workbench_context) ? inputSamples.workbench_context : undefined;
 
   const mcpServerId =
     readOptionalTrimmedString(record, 'mcp_server_id', 'mcpServerId') ??
+    readOptionalTrimmedString(target, 'mcp_server_id', 'mcpServerId') ??
     readOptionalTrimmedString(metadata, 'mcp_server_id', 'mcpServerId') ??
     readOptionalTrimmedString(context, 'mcp_server_id', 'mcpServerId');
 
@@ -1439,6 +1606,7 @@ export function extractRecordScopeMetadata(record: unknown): {
 
   const ontology =
     readOptionalTrimmedString(record, 'target_ontology', 'targetOntology', 'ontology') ??
+    readOptionalTrimmedString(target, 'target_ontology', 'targetOntology', 'ontology') ??
     readOptionalTrimmedString(metadata, 'target_ontology', 'targetOntology', 'ontology') ??
     readOptionalTrimmedString(context, 'target_ontology', 'targetOntology', 'ontology') ??
     readOptionalTrimmedString(artifact, 'target_ontology', 'targetOntology', 'ontology') ??
@@ -1554,12 +1722,19 @@ export function mountWorkbenchAiFdeProxy(
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const rawPathOnly = (req.originalUrl ?? req.url).split('?')[0] ?? '';
-    if (hasPathTraversal(rawPathOnly)) {
-      res.status(400).json({ error: 'Invalid AI FDE request path' });
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(rawPathOnly);
+    } catch {
+      res.status(400).json({ error: 'Invalid percent-encoding in AI FDE request path', code: 'INVALID_INPUT' });
+      return;
+    }
+    if (hasPathTraversal(rawPathOnly) || hasPathTraversal(decodedPath)) {
+      res.status(400).json({ error: 'Invalid AI FDE request path', code: 'INVALID_INPUT' });
       return;
     }
     if (hasForbiddenUrlOverride(req)) {
-      res.status(400).json({ error: 'Arbitrary upstream URL overrides are forbidden' });
+      res.status(400).json({ error: 'Arbitrary upstream URL overrides are forbidden', code: 'INVALID_INPUT' });
       return;
     }
     next();
@@ -2170,7 +2345,7 @@ export function mountWorkbenchAiFdeProxy(
       extraHeaders?: Record<string, string>;
     },
   ): Promise<
-    | { ok: true; status: number; data: unknown }
+    | { ok: true; status: number; data: unknown; rawText: string }
     | { ok: false; status: number; error: string; code: string; data?: unknown }
   > => {
     if (!config.configured || !config.baseUrl) {
@@ -2238,7 +2413,7 @@ export function mountWorkbenchAiFdeProxy(
           data: parsed,
         };
       }
-      return { ok: true, status: upstream.status, data: parsed };
+      return { ok: true, status: upstream.status, data: parsed, rawText };
     } catch (error) {
       const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
       return {
@@ -2253,61 +2428,75 @@ export function mountWorkbenchAiFdeProxy(
   const recordApplyReceiptUpstream = async (
     config: ResolvedAiFdeConfig,
     proposalId: string,
+    artifactDigest: string,
     receiptPayload: Record<string, unknown>,
     authHeader: string | undefined,
     actor: Principal,
     idempotencyKey?: string,
-  ): Promise<{ recorded: boolean; endpoint: 'apply-receipt' | 'continue' | null; status?: number; error?: string }> => {
+  ): Promise<{ recorded: boolean; endpoint: 'apply-receipt' | null; status?: number; error?: string }> => {
     const extraHeaders = idempotencyKey
       ? { 'Idempotency-Key': idempotencyKey, 'X-Idempotency-Key': idempotencyKey }
       : undefined;
+    // Keep the stored payload and its identity stable, including rows written by
+    // older gateways. Translate the digest field on every delivery attempt.
+    const { artifact_digest: storedDigest, ...receipt } = receiptPayload;
+    if (storedDigest !== artifactDigest || (receipt.outcome !== 'applied' && receipt.outcome !== 'execution_failed')) {
+      return { recorded: false, endpoint: null, error: 'Invalid Foundry apply receipt' };
+    }
+    const result = JSON.parse(JSON.stringify(receipt.result ?? null));
+    const confirmsReceipt = (data: unknown): boolean => {
+      if (!isPlainObject(data) || data.id !== proposalId) return false;
+      const executionReceipt = data.execution_receipt;
+      if (!isPlainObject(executionReceipt)) return false;
+      const statusAccepted =
+        data.status === receipt.outcome ||
+        (receipt.outcome === 'applied' &&
+          data.status === 'awaiting_verification' &&
+          (executionReceipt.verification_status === 'awaiting_verification' ||
+            executionReceipt.verification_status === 'verification_mismatch'));
+      if (!statusAccepted) return false;
+      return executionReceipt.outcome === receipt.outcome
+        && executionReceipt.digest_verified === true
+        && executionReceipt.artifact_digest === artifactDigest
+        && executionReceipt.expected_artifact_digest === artifactDigest
+        && isDeepStrictEqual(executionReceipt.result, result);
+    };
+    const proposalPath = `/api/fde/proposals/${proposalId}`;
     const primary = await fetchUpstreamJson(config, {
       method: 'POST',
-      apiPath: `/api/fde/proposals/${proposalId}/apply-receipt`,
-      body: receiptPayload,
+      apiPath: `${proposalPath}/apply-receipt`,
+      body: { ...receipt, expected_artifact_digest: artifactDigest },
       authHeader,
       actor,
       extraHeaders,
     });
-    if (primary.ok) {
+    if (primary.ok && confirmsReceipt(primary.data)) {
       return { recorded: true, endpoint: 'apply-receipt', status: primary.status };
     }
-    if (primary.status === 404 || primary.status === 405 || primary.status === 501) {
-      const fallback = await fetchUpstreamJson(config, {
-        method: 'POST',
-        apiPath: `/api/fde/proposals/${proposalId}/continue`,
-        body: {
-          note:
-            typeof receiptPayload.note === 'string' && receiptPayload.note.trim()
-              ? receiptPayload.note.trim()
-              : `Governed apply ${String(receiptPayload.outcome ?? 'applied')} (digest ${String(receiptPayload.artifact_digest ?? '').slice(0, 12)})`,
-          apply_receipt: receiptPayload,
-        },
+    if (primary.ok || primary.status === 409) {
+      // The write may have committed before the response was lost. Agents rejects
+      // a repeated POST, so reconcile by reading the same immutable receipt.
+      const readback = await fetchUpstreamJson(config, {
+        method: 'GET',
+        apiPath: proposalPath,
         authHeader,
         actor,
-        extraHeaders,
       });
-      if (fallback.ok) {
-        return { recorded: true, endpoint: 'continue', status: fallback.status };
+      if (readback.ok && confirmsReceipt(readback.data)) {
+        return { recorded: true, endpoint: 'apply-receipt', status: readback.status };
       }
-      return {
-        recorded: false,
-        endpoint: null,
-        status: fallback.status,
-        error: `HTTP ${fallback.status}: ${fallback.error}`,
-      };
     }
     return {
       recorded: false,
       endpoint: null,
       status: primary.status,
-      error: `HTTP ${primary.status}: ${primary.error}`,
+      error: primary.ok ? 'Agents did not confirm the matching apply receipt' : `HTTP ${primary.status}: ${primary.error}`,
     };
   };
 
   const finalizeAppliedProposal = async (params: {
     proposalId: string;
-    artifactKind: 'wasm_function' | 'workshop_view' | 'pipeline_draft' | 'ontology_branch';
+    artifactKind: AiFdeApplyArtifactKind;
     artifactDigest: string;
     baseReleaseDigest: string;
     appliedBy: string;
@@ -2337,6 +2526,7 @@ export function mountWorkbenchAiFdeProxy(
     const rec = await recordApplyReceiptUpstream(
       params.config,
       params.proposalId,
+      params.artifactDigest,
       params.receiptPayload,
       params.operatorAuth,
       params.actor,
@@ -2435,6 +2625,7 @@ export function mountWorkbenchAiFdeProxy(
         const rec = await recordApplyReceiptUpstream(
           params.config,
           row.proposalId,
+          row.artifactDigest,
           row.receiptPayload,
           params.authHeader,
           params.actor,
@@ -2699,11 +2890,11 @@ export function mountWorkbenchAiFdeProxy(
 
       // Pre-Flight 2: Verify proposal.status === 'approved' and reject replay of already-applied proposals.
       const proposalStatus = typeof proposal.status === 'string' ? proposal.status.trim() : '';
-      const existingReceipt = isPlainObject(proposal.apply_receipt) ? proposal.apply_receipt : undefined;
+      const existingReceipt = proposal.execution_receipt ?? proposal.apply_receipt;
       if (
         proposalStatus === 'applied' ||
         proposalStatus === 'completed' ||
-        existingReceipt?.outcome === 'applied'
+        (isPlainObject(existingReceipt) && existingReceipt.outcome === 'applied')
       ) {
         res.status(409).json({
           error: '该提案已完成受控落地，禁止重复执行（防重放保护）。',
@@ -2747,8 +2938,9 @@ export function mountWorkbenchAiFdeProxy(
       }
       const trackedCreator = proposalCreators.get(id);
       if (
-        (createdBy && constantTimeEqualStrings(createdBy, approvedBy)) ||
-        (trackedCreator && constantTimeEqualStrings(trackedCreator, approvedBy))
+        !createdBy ||
+        createdBy.toLowerCase() === approvedBy.toLowerCase() ||
+        trackedCreator?.toLowerCase() === approvedBy.toLowerCase()
       ) {
         res.status(403).json({
           error: '四眼原则冲突：批准人（approved_by）与发起人（created_by）相同，拒绝执行受控落地。',
@@ -2771,7 +2963,8 @@ export function mountWorkbenchAiFdeProxy(
       if (
         !upstreamArtifactDigest ||
         !constantTimeEqualStrings(expectedArtifactDigest, upstreamArtifactDigest) ||
-        !constantTimeEqualStrings(recomputedDigest, expectedArtifactDigest)
+        (!constantTimeEqualStrings(recomputedDigest, expectedArtifactDigest) &&
+          (proposal.id !== id || !matchesLegacyArtifactDigest(upstreamFetch.rawText, expectedArtifactDigest)))
       ) {
         res.status(409).json({
           error: '防篡改摘要校验失败（Anti-TOCTOU）：提案产物摘要与预期摘要或本地重算摘要不匹配，已中止落地。',
@@ -2785,13 +2978,20 @@ export function mountWorkbenchAiFdeProxy(
 
       // Pre-Flight 5: Anti-TOCTOU Base Release Drift Check against live Foundry ontology release.
       let targetOntology: string | undefined;
-      if (typeof artifact.ontology === 'string' && artifact.ontology.trim()) {
-        const ont = artifact.ontology.trim();
-        if (!SAFE_ONTOLOGY_NAME_RE.test(ont)) {
+      const rawArtifactOntology =
+        typeof artifact.ontology === 'string' && artifact.ontology.trim()
+          ? artifact.ontology.trim()
+          : typeof artifact.target_ontology === 'string' && artifact.target_ontology.trim()
+            ? artifact.target_ontology.trim()
+            : typeof artifact.targetOntology === 'string' && artifact.targetOntology.trim()
+              ? artifact.targetOntology.trim()
+              : undefined;
+      if (rawArtifactOntology) {
+        if (!SAFE_ONTOLOGY_NAME_RE.test(rawArtifactOntology)) {
           res.status(400).json({ error: '产物中的目标本体名称格式无效。', code: 'invalid_ontology_name' });
           return;
         }
-        targetOntology = ont;
+        targetOntology = rawArtifactOntology;
       }
       let targetOrganization: string | undefined;
       if (typeof artifact.organization === 'string' && artifact.organization.trim()) {
@@ -2872,14 +3072,9 @@ export function mountWorkbenchAiFdeProxy(
 
       // Pre-Flight 6: Strict Artifact Kind Allowlist & Deterministic Governed Foundry Execution.
       const artifactKind = typeof artifact.kind === 'string' ? artifact.kind.trim() : '';
-      if (
-        artifactKind !== 'pipeline_draft' &&
-        artifactKind !== 'ontology_branch' &&
-        artifactKind !== 'wasm_function' &&
-        artifactKind !== 'workshop_view'
-      ) {
+      if (!(SUPPORTED_AIFDE_APPLY_ARTIFACT_KINDS as readonly string[]).includes(artifactKind)) {
         res.status(400).json({
-          error: `不支持的受控落地产物类型「${artifactKind || '未指定'}」，仅允许 pipeline_draft、ontology_branch、wasm_function 或 workshop_view。`,
+          error: `不支持的受控落地产物类型「${artifactKind || '未指定'}」，仅允许 pipeline_draft、ontology_branch、wasm_function、workshop_view 或 workflow_revision。`,
           code: 'unsupported_apply_artifact_kind',
           artifactKind: artifactKind || null,
         });
@@ -2887,6 +3082,204 @@ export function mountWorkbenchAiFdeProxy(
       }
 
       const appliedAt = new Date().toISOString();
+
+      if (artifactKind === 'workflow_revision') {
+        const workflowIdRaw = artifact.workflowId ?? artifact.workflow_id;
+        const workflowId = typeof workflowIdRaw === 'string' ? workflowIdRaw.trim().toLowerCase() : '';
+        if (!UUID_RE.test(workflowId)) {
+          res.status(400).json({
+            error: '工作流版本产物缺少合法的 UUID 格式 workflowId。',
+            code: 'invalid_workflow_revision_artifact',
+          });
+          return;
+        }
+        const parsePositiveInt = (raw: unknown): number | undefined => {
+          if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0 && raw <= 2_147_483_647) return raw;
+          if (typeof raw === 'string' && /^[1-9][0-9]{0,9}$/.test(raw.trim())) {
+            const n = Number(raw.trim());
+            if (Number.isInteger(n) && n > 0 && n <= 2_147_483_647) return n;
+          }
+          return undefined;
+        };
+        const baseRevision = parsePositiveInt(artifact.baseRevision ?? artifact.base_revision);
+        if (baseRevision === undefined) {
+          res.status(400).json({
+            error: '工作流版本产物缺少合法的正整数 baseRevision。',
+            code: 'invalid_workflow_revision_artifact',
+          });
+          return;
+        }
+        const rawCandidateRev = artifact.candidateRevision ?? artifact.candidate_revision;
+        const candidateRevision = parsePositiveInt(rawCandidateRev);
+        if (
+          rawCandidateRev !== undefined &&
+          rawCandidateRev !== null &&
+          typeof rawCandidateRev === 'number' &&
+          candidateRevision === undefined
+        ) {
+          res.status(400).json({
+            error: '工作流版本产物中的 candidateRevision 不是有效的正整数。',
+            code: 'invalid_workflow_revision_artifact',
+          });
+          return;
+        }
+        const rawStepConfig = artifact.candidateStepConfig ?? artifact.candidate_step_config;
+        const candidateStepConfig = isPlainObject(rawStepConfig) ? rawStepConfig : undefined;
+        if (candidateRevision === undefined && !candidateStepConfig) {
+          res.status(400).json({
+            error: '工作流版本产物必须提供 candidateRevision 或 candidateStepConfig。',
+            code: 'invalid_workflow_revision_artifact',
+          });
+          return;
+        }
+        const targetTypeRaw = artifact.targetType ?? artifact.target_type;
+        const targetType =
+          typeof targetTypeRaw === 'string' && SAFE_ONTOLOGY_NAME_RE.test(targetTypeRaw.trim())
+            ? targetTypeRaw.trim()
+            : undefined;
+        const expectedBodyDigest = extractOptionalSha256(
+          artifact.candidateBodyDigest ?? artifact.candidate_body_digest ?? artifact.bodyDigest ?? artifact.body_digest,
+        );
+        const expectedConfigDigest = extractOptionalSha256(
+          artifact.expectedConfigDigest ?? artifact.expected_config_digest ?? artifact.configDigest ?? artifact.config_digest,
+        );
+
+        // Fail-closed actor role check: publishing a workflow candidate requires manage_definition.
+        if (accessRes.data.canPublishWorkflows !== true) {
+          res.status(403).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'blocked',
+            code: 'insufficient_workflow_publish_permission',
+            error: '当前账户缺少发布工作流版本所需的 manage_definition / ontology:write 权限。',
+          });
+          return;
+        }
+
+        const publishPayload: Record<string, unknown> = {
+          ...(targetOntology ? { _ontology: targetOntology } : {}),
+          ...(targetOrganization ? { _organization: targetOrganization } : {}),
+          workflowId,
+          baseRevision,
+          ...(candidateRevision !== undefined ? { candidateRevision } : {}),
+          ...(candidateStepConfig ? { candidateStepConfig } : {}),
+          ...(targetType ? { targetType } : {}),
+          ...(expectedBodyDigest ? { expectedBodyDigest } : {}),
+          ...(expectedConfigDigest ? { expectedConfigDigest } : {}),
+          sourceRef: id,
+        };
+        const pubRes = await callFoundryService(req, 'publish_workflow_candidate', publishPayload, config.timeoutMs);
+        if (pubRes.status < 200 || pubRes.status >= 300 || !isPlainObject(pubRes.data)) {
+          const reason = isPlainObject(pubRes.data) && typeof pubRes.data.reason === 'string' ? pubRes.data.reason : '';
+          const errMsg =
+            isPlainObject(pubRes.data) && typeof pubRes.data.error === 'string'
+              ? pubRes.data.error
+              : `Foundry publish_workflow_candidate 执行失败（HTTP ${pubRes.status}）。`;
+          const isStaleBase = reason === 'stale_base' || /stale/i.test(errMsg);
+          const failureReason = isStaleBase ? 'stale_base' : (reason || 'publish_failed');
+          const failedReceipt = {
+            outcome: 'execution_failed' as const,
+            failure_reason: failureReason,
+            artifact_digest: expectedArtifactDigest,
+            base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
+            applied_by: actor.owner,
+            approved_by: approvedBy,
+            applied_at: appliedAt,
+            workflow_id: workflowId,
+            base_revision: baseRevision,
+            ...(candidateRevision !== undefined ? { candidate_revision: candidateRevision } : {}),
+            ...(parsed.data.note ? { note: parsed.data.note } : {}),
+            result: {
+              workflow_id: workflowId,
+              workflowId,
+              base_revision: baseRevision,
+              baseRevision,
+              ...(candidateRevision !== undefined
+                ? { candidate_revision: candidateRevision, candidateRevision }
+                : {}),
+              reason: failureReason,
+            },
+            error: errMsg,
+          };
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
+          res.status(pubRes.status >= 400 && pubRes.status < 600 ? pubRes.status : 502).json({
+            ok: false,
+            proposalId: id,
+            outcome: 'execution_failed',
+            code: isStaleBase ? 'stale_base' : 'foundry_publish_workflow_candidate_failed',
+            reason: failureReason,
+            error: errMsg,
+            workflowId,
+            baseRevision,
+            ...(candidateRevision !== undefined ? { candidateRevision } : {}),
+            artifactDigest: expectedArtifactDigest,
+            receiptRecorded: rec.recorded,
+          });
+          return;
+        }
+
+        const publishedRev =
+          parsePositiveInt(pubRes.data.publishedRevision ?? pubRes.data.candidateRevision) ?? candidateRevision ?? baseRevision;
+        const resolvedCandidateRev = parsePositiveInt(pubRes.data.candidateRevision) ?? publishedRev;
+        const bodyDigest = typeof pubRes.data.bodyDigest === 'string' ? pubRes.data.bodyDigest : undefined;
+        const configDigest = typeof pubRes.data.configDigest === 'string' ? pubRes.data.configDigest : undefined;
+        const configurationDigest =
+          typeof pubRes.data.configurationDigest === 'string' ? pubRes.data.configurationDigest : undefined;
+        const publishedTarget = typeof pubRes.data.targetType === 'string' ? pubRes.data.targetType : targetType;
+        const publicationGeneration =
+          typeof pubRes.data.publicationGeneration === 'string' ? pubRes.data.publicationGeneration : undefined;
+        const publishedRelease = typeof pubRes.data.release === 'string' ? pubRes.data.release : liveReleaseDigest;
+
+        const resultObj: Record<string, unknown> = {
+          workflow_id: workflowId,
+          workflowId,
+          base_revision: baseRevision,
+          baseRevision,
+          candidate_revision: resolvedCandidateRev,
+          candidateRevision: resolvedCandidateRev,
+          published_revision: publishedRev,
+          publishedRevision: publishedRev,
+          ...(bodyDigest ? { body_digest: bodyDigest, bodyDigest } : {}),
+          ...(configDigest ? { config_digest: configDigest, configDigest } : {}),
+          ...(configurationDigest ? { configuration_digest: configurationDigest, configurationDigest } : {}),
+          ...(publishedTarget ? { target_type: publishedTarget, targetType: publishedTarget } : {}),
+          ...(publicationGeneration
+            ? { publication_generation: publicationGeneration, publicationGeneration }
+            : {}),
+          release_digest: publishedRelease,
+          releaseDigest: publishedRelease,
+        };
+        const successReceipt = {
+          outcome: 'applied' as const,
+          artifact_digest: expectedArtifactDigest,
+          base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
+          applied_by: actor.owner,
+          approved_by: approvedBy,
+          applied_at: appliedAt,
+          workflow_id: workflowId,
+          base_revision: baseRevision,
+          candidate_revision: resolvedCandidateRev,
+          published_revision: publishedRev,
+          ...(parsed.data.note ? { note: parsed.data.note } : {}),
+          result: resultObj,
+        };
+        const responseBody = await finalizeAppliedProposal({
+          proposalId: id,
+          artifactKind: 'workflow_revision',
+          artifactDigest: expectedArtifactDigest,
+          baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
+          appliedBy: actor.owner,
+          approvedBy,
+          appliedAt,
+          resultObj,
+          receiptPayload: successReceipt,
+          config,
+          operatorAuth,
+          actor,
+        });
+        res.status(200).json(responseBody);
+        return;
+      }
 
       if (artifactKind === 'wasm_function') {
         const specObj = isPlainObject(artifact.spec) ? artifact.spec : artifact;
@@ -3047,7 +3440,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry register_function_component 执行失败（HTTP ${regFnRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3056,14 +3449,14 @@ export function mountWorkbenchAiFdeProxy(
             result: { name: fnName },
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(regFnRes.status >= 400 && regFnRes.status < 600 ? regFnRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_register_function_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3090,7 +3483,7 @@ export function mountWorkbenchAiFdeProxy(
         };
         const successReceipt = {
           outcome: 'applied' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3101,7 +3494,7 @@ export function mountWorkbenchAiFdeProxy(
         const responseBody = await finalizeAppliedProposal({
           proposalId: id,
           artifactKind: 'wasm_function',
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
@@ -3172,7 +3565,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry save_workshop_view 执行失败（HTTP ${saveRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3181,14 +3574,14 @@ export function mountWorkbenchAiFdeProxy(
             result: { solution_id: norm.id },
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(saveRes.status >= 400 && saveRes.status < 600 ? saveRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_save_workshop_view_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3249,7 +3642,7 @@ export function mountWorkbenchAiFdeProxy(
         };
         const successReceipt = {
           outcome: 'applied' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3260,7 +3653,7 @@ export function mountWorkbenchAiFdeProxy(
         const responseBody = await finalizeAppliedProposal({
           proposalId: id,
           artifactKind: 'workshop_view',
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
@@ -3306,7 +3699,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry register_pipeline 执行失败（HTTP ${regRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3315,14 +3708,14 @@ export function mountWorkbenchAiFdeProxy(
             result: {},
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(regRes.status >= 400 && regRes.status < 600 ? regRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_register_pipeline_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3344,7 +3737,7 @@ export function mountWorkbenchAiFdeProxy(
         };
         const successReceipt = {
           outcome: 'applied' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3355,7 +3748,7 @@ export function mountWorkbenchAiFdeProxy(
         const responseBody = await finalizeAppliedProposal({
           proposalId: id,
           artifactKind: 'pipeline_draft',
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
           appliedBy: actor.owner,
           approvedBy,
@@ -3472,7 +3865,7 @@ export function mountWorkbenchAiFdeProxy(
               : `Foundry review_branch 校验失败（HTTP ${reviewRes.status}）。`;
           const failedReceipt = {
             outcome: 'execution_failed' as const,
-            artifact_digest: recomputedDigest,
+            artifact_digest: expectedArtifactDigest,
             base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
             applied_by: actor.owner,
             approved_by: approvedBy,
@@ -3481,14 +3874,14 @@ export function mountWorkbenchAiFdeProxy(
             result: { branch_id: branchId },
             error: errMsg,
           };
-          const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+          const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
           res.status(reviewRes.status >= 400 && reviewRes.status < 600 ? reviewRes.status : 502).json({
             ok: false,
             proposalId: id,
             outcome: 'execution_failed',
             code: 'foundry_review_branch_failed',
             error: errMsg,
-            artifactDigest: recomputedDigest,
+            artifactDigest: expectedArtifactDigest,
             receiptRecorded: rec.recorded,
           });
           return;
@@ -3517,7 +3910,7 @@ export function mountWorkbenchAiFdeProxy(
             : `Foundry merge_branch 执行失败（HTTP ${mergeRes.status}）。`;
         const failedReceipt = {
           outcome: 'execution_failed' as const,
-          artifact_digest: recomputedDigest,
+          artifact_digest: expectedArtifactDigest,
           base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
           applied_by: actor.owner,
           approved_by: approvedBy,
@@ -3526,14 +3919,14 @@ export function mountWorkbenchAiFdeProxy(
           result: { branch_id: branchId },
           error: errMsg,
         };
-        const rec = await recordApplyReceiptUpstream(config, id, failedReceipt, operatorAuth, actor);
+        const rec = await recordApplyReceiptUpstream(config, id, expectedArtifactDigest, failedReceipt, operatorAuth, actor);
         res.status(mergeRes.status >= 400 && mergeRes.status < 600 ? mergeRes.status : 502).json({
           ok: false,
           proposalId: id,
           outcome: 'execution_failed',
           code: 'foundry_merge_branch_failed',
           error: errMsg,
-          artifactDigest: recomputedDigest,
+          artifactDigest: expectedArtifactDigest,
           receiptRecorded: rec.recorded,
         });
         return;
@@ -3551,7 +3944,7 @@ export function mountWorkbenchAiFdeProxy(
       };
       const successReceipt = {
         outcome: 'applied' as const,
-        artifact_digest: recomputedDigest,
+        artifact_digest: expectedArtifactDigest,
         base_release_digest: requiredBaseRelease ?? liveReleaseDigest,
         applied_by: actor.owner,
         approved_by: approvedBy,
@@ -3562,7 +3955,7 @@ export function mountWorkbenchAiFdeProxy(
       const responseBody = await finalizeAppliedProposal({
         proposalId: id,
         artifactKind: 'ontology_branch',
-        artifactDigest: recomputedDigest,
+        artifactDigest: expectedArtifactDigest,
         baseReleaseDigest: requiredBaseRelease ?? liveReleaseDigest,
         appliedBy: actor.owner,
         approvedBy,
@@ -3577,6 +3970,28 @@ export function mountWorkbenchAiFdeProxy(
     } finally {
       inFlightApplies.delete(id);
     }
+  });
+
+  router.post('/proposals/:id/verify-apply', async (req, res) => {
+    const config = getConfig();
+    const id = assertValidResourceId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的提案 ID。' });
+      return;
+    }
+    const body = req.body === undefined || req.body === '' ? {} : req.body;
+    const parsed = verifyApplyBodySchema.safeParse(body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'verify-apply 请求体参数无效。', code: 'INVALID_INPUT' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'POST',
+      apiPath: `/api/fde/proposals/${id}/verify-apply`,
+      body: parsed.data,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
   });
 
   router.post('/proposals/:id/:action', async (req, res) => {
@@ -3750,8 +4165,215 @@ export function mountWorkbenchAiFdeProxy(
     });
   });
 
+  // AIP Evolve Fleet & Eval Dataset governed proxy routes (Phase 3 Workbench -> MDN-Agents).
+  router.get('/eval/datasets', async (req, res) => {
+    const config = getConfig();
+    await forwardUpstream(req, res, config, {
+      method: 'GET',
+      apiPath: '/api/eval/datasets',
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
+  router.get('/packs', async (req, res) => {
+    const config = getConfig();
+    await forwardUpstream(req, res, config, {
+      method: 'GET',
+      apiPath: '/api/workflow-packs/installations',
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
+  const bindEvolveTargetScope = (
+    target: z.output<typeof evolveTargetSchema> | undefined,
+    config: ResolvedAiFdeConfig,
+  ): { ok: true; target?: z.output<typeof evolveTargetSchema> } | { ok: false; error: string } => {
+    if (!target) return { ok: true };
+    const next = { ...target };
+    if (config.defaultMcpServerId) {
+      if (next.mcp_server_id && next.mcp_server_id !== config.defaultMcpServerId) {
+        return { ok: false, error: '不允许跨 MCP Server 重定向 target.mcp_server_id。' };
+      }
+      next.mcp_server_id = config.defaultMcpServerId;
+    }
+    if (!next.target_ontology && config.defaultOntology) {
+      next.target_ontology = config.defaultOntology;
+    }
+    return { ok: true, target: next };
+  };
+
+  router.post('/evolve/runs/preview-brief', async (req, res) => {
+    const config = getConfig();
+    const parsed = evolvePreviewBriefBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: '生成 Brief 请求体参数无效。', code: 'INVALID_INPUT' });
+      return;
+    }
+    const scoped = bindEvolveTargetScope(parsed.data.target, config);
+    if (!scoped.ok) {
+      res.status(400).json({ error: scoped.error, code: 'INVALID_INPUT' });
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      ...parsed.data,
+      ...(scoped.target ? { target: scoped.target } : {}),
+    };
+    await forwardUpstream(req, res, config, {
+      method: 'POST',
+      apiPath: '/api/evolve/runs/preview-brief',
+      body: payload,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
+  router.get('/evolve/runs', async (req, res) => {
+    const config = getConfig();
+    const search = new URLSearchParams();
+    const scope = resolveListScope(req, config);
+    if (!scope.ok) {
+      res.status(400).json({ error: scope.error });
+      return;
+    }
+    if (scope.mcpServerId) {
+      search.set('mcp_server_id', scope.mcpServerId);
+    }
+    if (scope.ontology) {
+      search.set('target_ontology', scope.ontology);
+    }
+    if (typeof req.query.workflow_id === 'string' && req.query.workflow_id.trim()) {
+      const wfId = assertValidResourceId(req.query.workflow_id.trim());
+      if (!wfId) {
+        res.status(400).json({ error: '无效的 workflow_id 参数。' });
+        return;
+      }
+      search.set('workflow_id', wfId);
+    }
+    if (typeof req.query.status === 'string' && req.query.status.trim()) {
+      const st = req.query.status.trim();
+      if (!/^[a-z0-9_-]{1,40}$/i.test(st)) {
+        res.status(400).json({ error: '无效的演进运行状态过滤参数。' });
+        return;
+      }
+      search.set('status', st);
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'GET',
+      apiPath: '/api/evolve/runs',
+      searchParams: search,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+      transformSuccessJson: (data) =>
+        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+          'items',
+          'runs',
+        ]),
+    });
+  });
+
+  router.post('/evolve/runs', async (req, res) => {
+    const config = getConfig();
+    const parsed = evolveCreateRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: '创建 AIP Evolve 运行参数无效。', code: 'INVALID_INPUT' });
+      return;
+    }
+    const scoped = bindEvolveTargetScope(parsed.data.target, config);
+    if (!scoped.ok) {
+      res.status(400).json({ error: scoped.error, code: 'INVALID_INPUT' });
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      ...parsed.data,
+      target: scoped.target,
+    };
+    await forwardUpstream(req, res, config, {
+      method: 'POST',
+      apiPath: '/api/evolve/runs',
+      body: payload,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
+  router.get('/evolve/runs/:id', async (req, res) => {
+    const config = getConfig();
+    const id = assertValidResourceId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'GET',
+      apiPath: `/api/evolve/runs/${id}`,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
+  router.get('/evolve/runs/:id/graph', async (req, res) => {
+    const config = getConfig();
+    const id = assertValidResourceId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'GET',
+      apiPath: `/api/evolve/runs/${id}/graph`,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
+  router.post('/evolve/runs/:id/:action', async (req, res) => {
+    const config = getConfig();
+    const id = assertValidResourceId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
+      return;
+    }
+    const action = String(req.params.action ?? '');
+    if (action !== 'execute' && action !== 'resume' && action !== 'cancel') {
+      res.status(400).json({ error: `不支持的 AIP Evolve 运行操作：${action}` });
+      return;
+    }
+    const body = req.body === undefined || req.body === '' ? {} : req.body;
+    const actionSchema = action === 'execute'
+      ? evolveRunExecuteBodySchema
+      : action === 'cancel'
+        ? evolveRunCancelBodySchema
+        : evolveRunResumeBodySchema;
+    const parsed = actionSchema.safeParse(body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '操作请求体参数无效。', code: 'INVALID_INPUT' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'POST',
+      apiPath: `/api/evolve/runs/${id}/${action}`,
+      body: parsed.data,
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+  });
+
   router.use((_req, res) => {
     res.status(404).json({ error: 'Unknown AI FDE proxy endpoint' });
+  });
+
+  router.use((error: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    if (error instanceof URIError) {
+      res.status(400).json({ error: 'Invalid percent-encoding in AI FDE request path', code: 'INVALID_INPUT' });
+      return;
+    }
+    next(error);
   });
 
   app.use('/workbench/aifde', router);

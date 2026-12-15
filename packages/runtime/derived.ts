@@ -29,19 +29,28 @@ export class DerivedProperties {
     for (const object of pending) this.objects.set(digest(object.ref), object);
     for (const [key, allowed] of await this.graph.propertyVisibility(pending.map(object =>
       ({ ref: object.ref, names: derivedOf(object.ref.type).map(([name]) => name) })))) this.visibility.set(key, allowed);
-    const paths = new Map<string, { type: string; path: { link: string; as?: string }[] }>();
+    const paths = new Map<string, { type: string; path: { link: string; as?: string }[]; fields: Set<string> }>();
     const collect = (type: string, expression: DerivedExpression) => {
-      if (expression.op === 'linked') paths.set(digest([type, expression.path]), { type, path: expression.path });
-      else if ('left' in expression) { collect(type, expression.left); collect(type, expression.right); }
+      if (expression.op === 'linked') {
+        const key = digest([type, expression.path]);
+        let entry = paths.get(key);
+        if (!entry) {
+          entry = { type, path: expression.path, fields: new Set() };
+          paths.set(key, entry);
+        }
+        if (expression.property) entry.fields.add(expression.property);
+      } else if ('left' in expression) { collect(type, expression.left); collect(type, expression.right); }
     };
     for (const type of new Set(pending.map(object => object.ref.type)))
       for (const [, property] of derivedOf(type)) collect(type, property.derived!);
-    for (const { type, path } of paths.values()) {
+    for (const { type, path, fields } of paths.values()) {
       let frontier = pending.filter(object => object.ref.type === type).map(object => object.ref);
-      for (const step of path) {
+      for (let stepIndex = 0; stepIndex < path.length; stepIndex++) {
+        const step = path[stepIndex]!;
+        const stepFields = stepIndex === path.length - 1 ? [...fields] : [];
         const unseen = frontier.filter(ref => !this.linked.has(this.linkKey(ref, step)));
         if (unseen.length) {
-          const targets = await this.graph.linkedTargets(unseen, step.link, step.as);
+          const targets = await this.graph.linkedTargets(unseen, step.link, step.as, stepFields);
           if (!targets) break;
           for (const ref of unseen) {
             const items = targets.get(digest({ type: ref.type, id: ref.id })) ?? [];
@@ -113,7 +122,12 @@ export class DerivedProperties {
     }
     if (expression.op === 'linked') {
       let current = new Map([[digest(ref), await this.base(ref)]]);
-      for (const step of expression.path) {
+      let targetType = ref.type;
+      let queriedLastStep = false;
+      for (let i = 0; i < expression.path.length; i++) {
+        const step = expression.path[i]!;
+        targetType = this.graph.model.navigation(targetType, step.link, step.as).target;
+        if (i === expression.path.length - 1 && current.size > 0) queriedLastStep = true;
         const next = new Map<string, ObjectData>();
         for (const source of current.values()) {
           const prefetched = this.linked.get(this.linkKey(source.ref, step));
@@ -145,6 +159,9 @@ export class DerivedProperties {
           } while (cursor);
         }
         current = next;
+      }
+      if (expression.property && queriedLastStep) {
+        this.graph.observeLinkedProperty(targetType, expression.property, [...current.values()]);
       }
       if (expression.aggregate === 'count') return current.size;
       if (!expression.property) throw new Conflict('Linked value aggregation requires a property');

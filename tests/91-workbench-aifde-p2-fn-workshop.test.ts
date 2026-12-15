@@ -403,12 +403,16 @@ async function startP2MockMdnAgents(
       }
       const body = (await readJson(req)) ?? {};
       receiptCalls.push({ proposalId: id, endpoint: 'apply-receipt', body, authorization: auth });
-      prop.apply_receipt = body;
-      if (body.outcome === 'applied') prop.status = 'applied';
+      if (body.expected_artifact_digest !== prop.artifact_digest) {
+        sendJson(res, 409, { error: 'artifact_digest_mismatch' });
+        return;
+      }
+      prop.execution_receipt = { ...body, artifact_digest: prop.artifact_digest, digest_verified: true };
+      prop.status = body.outcome;
       const history = Array.isArray(prop.audit_history) ? prop.audit_history : [];
       history.push({ id: `aud-apply-${Date.now()}`, action: 'fde.proposal_applied', actor_type: 'operator' });
       prop.audit_history = history;
-      sendJson(res, 200, { ok: true, proposal: prop });
+      sendJson(res, 200, prop);
       return;
     }
 
@@ -566,6 +570,7 @@ test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/d
       'workshop_builder',
       'governance_triage',
       'exploration',
+      'evolve',
     ],
   );
 
@@ -848,7 +853,7 @@ test('HTTP Fail-Closed Anti-TOCTOU Governed Apply for wasm_function and workshop
   assert.equal(mock.receiptCalls.filter((c) => c.endpoint === 'apply-receipt').length, 2);
 });
 
-test('Playwright Chrome E2E (1440x900): 6-mode bar, Functions Editing 2-iter self-repair + apply, Workshop Builder 2-iter self-repair + instant read-only live preview + apply & 2 screenshots', async (t) => {
+test('Playwright Chrome E2E (1440x900): 8-mode bar, Functions Editing 2-iter self-repair + apply, Workshop Builder 2-iter self-repair + instant read-only live preview + apply & 2 screenshots', async (t) => {
   const mock = await startP2MockMdnAgents(t);
   const host = await setupP2LabHost(t, {
     baseUrl: mock.baseUrl,
@@ -886,9 +891,10 @@ test('Playwright Chrome E2E (1440x900): 6-mode bar, Functions Editing 2-iter sel
   await page.locator('#ai-fde-toggle').click();
   await page.locator('#ai-fde-drawer').waitFor({ state: 'visible' });
 
-  // Verify all 7 mode tabs render with zero overflow/clipping at 1440x900
+  // Verify all 8 mode tabs (including evolve / AIP 演进) render with zero overflow/clipping at 1440x900
   const modeTabs = page.locator('[data-aifde-mode]');
-  assert.equal(await modeTabs.count(), 7);
+  assert.equal(await modeTabs.count(), 8);
+  assert.equal(await page.locator('[data-aifde-mode="evolve"]').count(), 1);
   const overflowCheck = await page.evaluate(() => {
     const container = document.querySelector('.aifde-mode-tabs');
     if (!container) return { ok: false, reason: 'missing .aifde-mode-tabs' };

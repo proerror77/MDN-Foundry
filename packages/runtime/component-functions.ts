@@ -125,8 +125,12 @@ export class ComponentFunctions {
       throw new ServiceUnavailable('Component HTTP Sources require a configured protocol 3 function host');
     const streams = implementation.stream || implementation.models;
     if (streams && !await host.supports(4)) throw new ServiceUnavailable('Component needs a protocol 4 function host');
-    const modelSession = context && streams ? new ComponentModelSession(implementation, context, this.models, signal, options.metrics) : undefined;
-    const session = context && await host.supports(2) ? await functionCallbacks.open(this.db, context, options.writer, {
+    const invocationKey = context?.invocationKey
+      ?? options.metrics?.invocationKey
+      ?? (options.metrics?.functionName ? `fn:${options.metrics.functionName}` : `fn:${name}`);
+    const scopedContext = context ? { ...context, invocationKey } : undefined;
+    const modelSession = scopedContext && streams ? new ComponentModelSession(implementation, scopedContext, this.models, signal, options.metrics) : undefined;
+    const session = scopedContext && await host.supports(2) ? await functionCallbacks.open(this.db, scopedContext, options.writer, {
       outgoing, models: modelSession, timings: options.metrics?.callbacks, dependencies: options.dependencies,
     }) : undefined;
     let outcome: FunctionOutcome;
@@ -228,11 +232,15 @@ export class ComponentFunctions {
       signal.throwIfAborted();
       const chunkInputs = validInputs.slice(offset, offset + chunkSize);
       const chunkIndices = validIndices.slice(offset, offset + chunkSize);
-      const modelSession = context && streams
-        ? new ComponentModelSession(implementation, context, this.models, signal, options.metrics)
+      const baseInvocationKey = context?.invocationKey
+        ?? options.metrics?.invocationKey
+        ?? (options.metrics?.functionName ? `fn:${options.metrics.functionName}` : `fn:${name}`);
+      const scopedBatchContext = context ? { ...context, invocationKey: `${baseInvocationKey}:batch:${offset}` } : undefined;
+      const modelSession = scopedBatchContext && streams
+        ? new ComponentModelSession(implementation, scopedBatchContext, this.models, signal, options.metrics)
         : undefined;
-      const session = context && supportsCallbacks
-        ? await functionCallbacks.open(this.db, context, options.writer, {
+      const session = scopedBatchContext && supportsCallbacks
+        ? await functionCallbacks.open(this.db, scopedBatchContext, options.writer, {
             limits: {
               ...defaultOntologyLimits,
               calls: defaultOntologyLimits.calls * chunkInputs.length,

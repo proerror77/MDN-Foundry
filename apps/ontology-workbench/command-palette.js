@@ -124,6 +124,16 @@ export const WORKBENCH_VIEW_ITEMS = [
     memberAllowed: false,
   },
   {
+    id: 'view:aipEvolve',
+    page: 'aipEvolve',
+    category: 'view',
+    categoryLabel: '工作区视图',
+    title: 'AIP Evolve',
+    subtitle: 'AIP Evolve · 多专家工作流模型与提示词受控演进、对比试验与发布',
+    keywords: 'aip evolve workflow trial model prompt 演进 试验 优化',
+    memberAllowed: false,
+  },
+  {
     id: 'view:organizations',
     page: 'organizations',
     category: 'view',
@@ -184,6 +194,13 @@ export const COMMAND_AIFDE_MODES = [
     enLabel: 'Exploration',
     subtitle: 'AI FDE · 只读问答 · 本体关系解释与 Ontology SQL',
     keywords: 'ai fde exploration sql qa 只读探索 问答',
+  },
+  {
+    id: 'evolve',
+    label: 'AIP 演进',
+    enLabel: 'AIP Evolve',
+    subtitle: 'AI FDE · 隔离试验 · 多专家工作流模型与提示词演进',
+    keywords: 'ai fde aip evolve workflow model prompt 演进 试验 优化',
   },
 ];
 

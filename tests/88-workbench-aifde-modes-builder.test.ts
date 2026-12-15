@@ -543,6 +543,7 @@ test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/d
       'workshop_builder',
       'governance_triage',
       'exploration',
+      'evolve',
     ],
   );
 
@@ -619,7 +620,7 @@ test('Gateway /workbench/aifde/modes fallback, mode allowlist validation, and st
   assert.equal(fbModesRes.status, 200);
   const fbModes = (await fbModesRes.json()) as { modes: Array<{ id: string }>; source: string };
   assert.equal(fbModes.source, 'foundry_fallback');
-  assert.equal(fbModes.modes.length, 7);
+  assert.equal(fbModes.modes.length, 8);
 
   // Invalid mode rejected 400 on /sessions, /messages, and /proposals
   const badSess = await fetch(`${fallbackHost.origin}/workbench/aifde/sessions`, {

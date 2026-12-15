@@ -1,11 +1,12 @@
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { randomUUID } from 'node:crypto';
+import { jcsDigest } from '../core/canonical-json.js';
 import { foundryEnv } from '../core/env-compat.js';
 import { withOperationTiming } from '../core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import type { QueryResultRow } from 'pg';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, digest, requireScope, type Principal } from '../core/identity.js';
+import { Conflict, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict, WorkflowCandidateConflict, digest, requireScope, type Principal } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { ontologyName, objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
@@ -14,7 +15,18 @@ import { Database, type Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import type { Actions } from './actions.js';
 import { Objects, querySchema } from './objects.js';
-import { matchingTransition, processRelatedPath, relatedProcessObjects, processRuleSchema, processStatusSchema, processTarget, processTriggerSchema, readProcessStatus } from './process-automation.js';
+import {
+  DEFAULT_PROCESS_MAX_FAN_OUT,
+  matchingTransition,
+  maxFanOutSchema,
+  processRelatedPath,
+  relatedProcessObjectsBounded,
+  processRuleSchema,
+  processStatusSchema,
+  processTarget,
+  processTriggerSchema,
+  readProcessStatus,
+} from './process-automation.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
@@ -23,12 +35,12 @@ import { notifySchema, queueNotifications, type QueuedNotification } from './pro
 import { changedObjects, footprintChanged, latestCommit, queryFootprint } from './change-feed.js';
 import { authorizeCognitive, cognitiveContextSchema, cognitiveManifest, cognitiveResultSchema, cognitiveStepSchema, workflowMerge, type CognitiveStep } from './cognitive-workflow.js';
 import { admitWorkflowLlm, ConfiguredWorkflowRejected, pinWorkflowLlm, resolveQueuedWorkflowLlm } from './configured-workflow.js';
-import type { WorkflowLlmDriver } from './workflow-llm.js';
+import { workflowLlmOverrideSchema, workflowLlmSchema, type WorkflowLlm, type WorkflowLlmDriver } from './workflow-llm.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
 import { appendTrace } from './execution-trace.js';
-import { initializeWorkflowRevisions, lockWorkflowHead, readRuleWorkflowPublication, readWorkflowPublicationSource,
-  readWorkflowRecord, readWorkflowRevision, readWorkflowRollback, recordWorkflowPublication, retainWorkflowHead,
+import { createWorkflowCandidateRevisionRecord, initializeWorkflowRevisions, lockWorkflowHead, readRuleWorkflowPublication, readWorkflowPublicationSource,
+  readWorkflowRecord, readWorkflowRevision, readWorkflowRevisionWithMeta, readWorkflowRollback, recordWorkflowPublication, retainWorkflowHead,
   rollbackReceipt, saveWorkflowRevision } from './workflow-records.js';
 import { errorDiagnostic, isTransientError, retryBackoffSeconds } from './effects.js';
 
@@ -85,6 +97,7 @@ const relatedEffect = z.strictObject({
   sourceParameter: ontologyName,
   transitionParameter: ontologyName,
   targetParameter: ontologyName,
+  maxFanOut: maxFanOutSchema.optional(),
 });
 const singleAction = z.strictObject({
   action: ontologyName,
@@ -132,6 +145,7 @@ const baseRule = z.strictObject({
   name: z.string().min(1).max(200),
   workflow: z.uuid(),
   enabled: z.boolean().default(false),
+  maxFanOut: maxFanOutSchema.optional(),
 });
 const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: true });
 /** Object-set rules become due this often, field-change rules every five seconds; a scan without a relevant change reads only the commit journal. */
@@ -142,6 +156,7 @@ const onModified = z.strictObject({
   watch: z.array(z.strictObject({
     path: z.array(ontologyName).max(3).default([]),
     properties: z.array(ontologyName).min(1).max(12),
+    maxFanOut: maxFanOutSchema.optional(),
   })).min(1).max(12),
   includeAdded: z.boolean().default(false),
 });
@@ -173,6 +188,150 @@ export const runWorkflowSchema = z.strictObject({
   object: objectRefSchema,
   requestId: z.string().min(1).max(128),
 });
+
+export const positiveRevisionInputSchema = z.union([
+  z.number().int().positive().max(2_147_483_647),
+  z.string().regex(/^[1-9][0-9]{0,9}$/).transform(value => Number(value)).refine(value => value <= 2_147_483_647, 'Revision exceeds maximum'),
+]);
+
+export const candidateStepConfigSchema = z.strictObject({
+  stepId: z.string().min(1).max(80).optional(),
+  llm: workflowLlmOverrideSchema.optional(),
+  goal: z.string().trim().min(1).max(2000).optional(),
+}).refine(
+  config => config.llm !== undefined || config.goal !== undefined,
+  'Candidate step configuration must modify llm or goal',
+);
+
+export const createWorkflowCandidateSchema = z.strictObject({
+  workflowId: z.uuid().transform(id => id.toLowerCase()),
+  baseRevision: positiveRevisionInputSchema,
+  candidateStepConfig: candidateStepConfigSchema,
+  sourceRef: z.string().min(1).max(200).optional(),
+});
+
+export const publishWorkflowCandidateSchema = z.strictObject({
+  workflowId: z.uuid().transform(id => id.toLowerCase()),
+  baseRevision: positiveRevisionInputSchema,
+  candidateRevision: positiveRevisionInputSchema.optional(),
+  candidateStepConfig: candidateStepConfigSchema.optional(),
+  targetType: ontologyName.optional(),
+  expectedBodyDigest: z.string().regex(/^[a-f0-9]{64}$/i).transform(v => v.toLowerCase()).optional(),
+  expectedConfigDigest: z.string().regex(/^[a-f0-9]{64}$/i).transform(v => v.toLowerCase()).optional(),
+  sourceRef: z.string().min(1).max(200).optional(),
+}).refine(
+  input => input.candidateRevision !== undefined || input.candidateStepConfig !== undefined,
+  'Publishing a workflow candidate requires candidateRevision or candidateStepConfig',
+);
+
+/**
+ * Deterministic RFC 8785 JCS (`mdn-jcs-v1`) digest of a workflow cognitive step configuration.
+ * Identical across candidate staging, offline trial receipts, candidate publishing, and revision readback.
+ */
+export function computeWorkflowConfigDigest(
+  proposal: Pick<CognitiveStep, 'name' | 'goal' | 'llm'>,
+): string {
+  return jcsDigest({
+    stepName: proposal.name,
+    goal: proposal.goal,
+    llm: proposal.llm
+      ? {
+          model: { provider: proposal.llm.model.provider, name: proposal.llm.model.name },
+          systemPrompt: proposal.llm.systemPrompt,
+          ...(proposal.llm.noToolReminder !== undefined ? { noToolReminder: proposal.llm.noToolReminder } : {}),
+        }
+      : null,
+  });
+}
+
+/** Safely extracts the canonical JCS `configDigest` from a persisted workflow body if it has a cognitive proposal. */
+export function tryComputeWorkflowConfigDigest(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const rawProposal = (body as { proposal?: unknown }).proposal;
+  if (!rawProposal) return null;
+  const parsed = cognitiveStepSchema.safeParse(rawProposal);
+  return parsed.success ? computeWorkflowConfigDigest(parsed.data) : null;
+}
+
+export function mergeWorkflowLlmOverride(
+  baseLlm: WorkflowLlm | undefined,
+  override: z.output<typeof workflowLlmOverrideSchema> | undefined,
+): WorkflowLlm | undefined {
+  if (!override) return baseLlm;
+  const model = override.model ?? baseLlm?.model;
+  const systemPrompt = override.systemPrompt ?? baseLlm?.systemPrompt;
+  const noToolReminder = override.noToolReminder === null
+    ? undefined
+    : (override.noToolReminder !== undefined ? override.noToolReminder : baseLlm?.noToolReminder);
+  if (!model || systemPrompt === undefined) {
+    throw new InvalidInput('Candidate llm configuration requires both model and systemPrompt');
+  }
+  return workflowLlmSchema.parse({
+    model,
+    systemPrompt,
+    ...(noToolReminder !== undefined ? { noToolReminder } : {}),
+  });
+}
+
+export function assertOnlyCognitiveConfigChanged(
+  baseDefinition: z.output<typeof configuredWorkflowSchema>,
+  candidateDefinition: z.output<typeof configuredWorkflowSchema>,
+) {
+  if (!baseDefinition.proposal || !candidateDefinition.proposal) {
+    throw new WorkflowCandidateConflict('structural_change_forbidden', 'Workflow candidate requires a cognitive proposal step');
+  }
+  const stripEditable = (def: z.output<typeof configuredWorkflowSchema>) => {
+    const { proposal, revision: _rev, ...rest } = def;
+    const { llm: _llm, goal: _goal, ...proposalStructure } = proposal!;
+    return { ...rest, proposalStructure };
+  };
+  if (digest(stripEditable(baseDefinition)) !== digest(stripEditable(candidateDefinition))) {
+    throw new WorkflowCandidateConflict(
+      'structural_change_forbidden',
+      'Workflow candidate may only change cognitive step llm or goal configuration',
+    );
+  }
+}
+
+export function buildCandidateWorkflowBody(
+  rawBaseBody: unknown,
+  candidateStepConfig: z.output<typeof candidateStepConfigSchema>,
+): {
+  baseDefinition: z.output<typeof configuredWorkflowSchema>;
+  candidateBody: Record<string, unknown>;
+  candidateDefinition: z.output<typeof configuredWorkflowSchema>;
+} {
+  const baseDefinition = configuredWorkflowSchema.parse(rawBaseBody);
+  if (!baseDefinition.proposal) {
+    throw new WorkflowCandidateConflict(
+      'structural_change_forbidden',
+      'Workflow has no cognitive proposal step to evolve',
+    );
+  }
+  if (candidateStepConfig.stepId && candidateStepConfig.stepId !== baseDefinition.proposal.name) {
+    throw new WorkflowCandidateConflict(
+      'candidate_mismatch',
+      `Candidate stepId "${candidateStepConfig.stepId}" does not match workflow proposal step "${baseDefinition.proposal.name}"`,
+    );
+  }
+  const mergedLlm = mergeWorkflowLlmOverride(baseDefinition.proposal.llm, candidateStepConfig.llm);
+  const nextProposal: CognitiveStep = {
+    ...baseDefinition.proposal,
+    ...(candidateStepConfig.goal !== undefined ? { goal: candidateStepConfig.goal } : {}),
+    ...(mergedLlm !== undefined ? { llm: mergedLlm } : {}),
+  };
+  if (mergedLlm === undefined) {
+    delete nextProposal.llm;
+  }
+  const clonedBase = structuredClone(rawBaseBody) as Record<string, unknown>;
+  const candidateBody: Record<string, unknown> = {
+    ...clonedBase,
+    proposal: nextProposal,
+  };
+  const candidateDefinition = configuredWorkflowSchema.parse(candidateBody);
+  assertOnlyCognitiveConfigChanged(baseDefinition, candidateDefinition);
+  return { baseDefinition, candidateBody, candidateDefinition };
+}
 
 export const publishWorkflowSchema = z.strictObject({
   id:z.uuid(), revision:z.number().int().positive(), targetType:ontologyName,
@@ -224,11 +383,34 @@ function validateFieldWatch(graph: Objects, type: string, watches?: FieldWatch) 
   }
 }
 
-async function fieldWatchDigest(graph: Objects, root: ObjectData, watches: FieldWatch) {
+async function fieldWatchDigest(
+  graph: Objects,
+  root: ObjectData,
+  watches: FieldWatch,
+  context?: { ruleId?: string; defaultMaxFanOut?: number },
+) {
   const snapshots = [];
   for (const watch of watches) {
     const entries = [];
-    const targets = watch.path.length ? await relatedProcessObjects(graph, root.ref, watch.path) : [root.ref];
+    let targets: ObjectRef[] = [root.ref];
+    if (watch.path.length) {
+      const effectiveMaxFanOut = watch.maxFanOut ?? context?.defaultMaxFanOut ?? DEFAULT_PROCESS_MAX_FAN_OUT;
+      const related = await relatedProcessObjectsBounded(graph, root.ref, watch.path, { maxFanOut: effectiveMaxFanOut });
+      targets = related.targets;
+      if (related.truncated) {
+        console.warn(JSON.stringify({
+          event: 'automation_related_fanout_truncated',
+          scope: 'field_watch',
+          ...(context?.ruleId ? { ruleId: context.ruleId } : {}),
+          owner: graph.owner,
+          ontology: graph.model.document.id,
+          source: root.ref,
+          path: watch.path,
+          maxFanOut: related.maxFanOut,
+          returned: targets.length,
+        }));
+      }
+    }
     for (const target of targets) {
       const item = watch.path.length ? await graph.read(target) : root;
       const values = [];
@@ -519,7 +701,7 @@ export class Automation {
       if (input.id && !(await this.db.query(
         `SELECT 1 FROM ${this.db.schema}.object_rules WHERE id=$1 AND owner=$2 AND revision=$3 AND ontology=$4 FOR UPDATE`,
         [id, access.principal.owner, input.revision, model.document.id], client)).rowCount)
-        throw new Conflict('Rule changed or is unavailable');
+        throw new OptimisticLockConflict('Rule changed or is unavailable');
       await this.active(model, client);
       const graph = new Objects(this.db, model, access, client);
       try {
@@ -582,7 +764,7 @@ export class Automation {
             ],
             client,
           );
-      if (!result.rowCount) throw new Conflict('Rule changed or is unavailable');
+      if (!result.rowCount) throw new OptimisticLockConflict('Rule changed or is unavailable');
       if (input.id)
         await this.db.query(`DELETE FROM ${this.db.schema}.rule_matches WHERE rule_id=$1`, [id], client);
       if ('effect' in input) await this.db.query(`UPDATE ${this.db.schema}.object_rules SET effect_release=$2,match_release=$2 WHERE id=$1`,
@@ -773,7 +955,7 @@ export class Automation {
           baseline.set(digest(item.ref), {
             ref: item.ref,
             observed: configuration.onModified
-              ? await fieldWatchDigest(live, item, configuration.onModified.watch) : undefined,
+              ? await fieldWatchDigest(live, item, configuration.onModified.watch, { ruleId: input.rule, defaultMaxFanOut: configuration.maxFanOut }) : undefined,
           });
         }
       }
@@ -794,7 +976,7 @@ export class Automation {
             currentKeys.add(key);
             const watched = configuration.onModified;
             if (!baseline.has(key) ? !watched || watched.includeAdded
-              : watched && baseline.get(key)!.observed !== await fieldWatchDigest(graph, item, watched.watch)) {
+              : watched && baseline.get(key)!.observed !== await fieldWatchDigest(graph, item, watched.watch, { ruleId: input.rule, defaultMaxFanOut: configuration.maxFanOut })) {
               entered.push(item.ref);
             }
           }
@@ -857,13 +1039,17 @@ export class Automation {
   async publishWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
     const input = publishWorkflowSchema.parse(raw), ontology = model.document.id;
     access.require(ontology, 'manage_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
     model.object(input.targetType);
     return this.db.transaction(async client => {
       await this.active(model, client);
       const key = { id: input.id, ontology };
-      const draft = await lockWorkflowHead(this.db, client, key);
+      const draft = await lockWorkflowHead(this.db, client, key, access.principal.owner);
       await access.refresh(client);
-      if (!draft || draft.revision !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
+      access.requireWriteScope(access.principal.owner);
+      if (!draft || draft.owner !== access.principal.owner) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(draft.owner);
+      if (draft.revision !== input.revision) throw new Conflict('Workflow draft changed or is unavailable');
       const identity = { ...key, owner: draft.owner };
       await retainWorkflowHead(this.db, client, identity, draft);
       const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
@@ -872,14 +1058,16 @@ export class Automation {
         throw new Conflict('Workflow publication does not match its immutable revision');
       const definition = this.workflowInputSchema.parse(snapshot.body);
       await this.admitWorkflowPublication(access, model, client, draft.owner, input.targetType, definition);
+      await access.refresh(client);
+      access.requireWriteScope(draft.owner);
       const {rows:[publication]} = await this.db.query<{ publication_generation: string }>(
         `UPDATE ${this.db.schema}.workflows w
          SET published_body=r.body,published_revision=r.revision,published_release=$4,published_target=$5
          FROM ${this.db.schema}.workflow_revisions r
-         WHERE w.id=$1 AND w.ontology=$2 AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
+         WHERE w.id=$1 AND w.owner=$6 AND w.ontology=$2 AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
            AND r.revision=$3 AND r.revision=w.revision AND r.body=w.body
          RETURNING w.publication_generation::text`,
-        [input.id,ontology,input.revision,model.release,input.targetType],client);
+        [input.id,ontology,input.revision,model.release,input.targetType,draft.owner],client);
       if (!publication) throw new Conflict('Workflow draft changed or is unavailable');
       await recordWorkflowPublication(this.db, client, identity, {
         kind: 'publish', actor: access.actorOwner, generation: publication.publication_generation,
@@ -893,19 +1081,23 @@ export class Automation {
   async withdrawWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
     const input=withdrawWorkflowSchema.parse(raw), ontology=model.document.id;
     access.require(ontology, 'manage_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
     return this.db.transaction(async client => {
       await this.active(model,client);
       const key = { id: input.id, ontology };
-      const head = await lockWorkflowHead(this.db, client, key);
+      const head = await lockWorkflowHead(this.db, client, key, access.principal.owner);
       await access.refresh(client);
-      if (!head || head.published_revision !== input.revision)
+      access.requireWriteScope(access.principal.owner);
+      if (!head || head.owner !== access.principal.owner) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(head.owner);
+      if (head.published_revision !== input.revision)
         throw new Conflict('Published workflow changed or is unavailable');
       const identity = { ...key, owner: head.owner };
       await retainWorkflowHead(this.db, client, identity, head);
       const {rows:[withdrawal]}=await this.db.query<{ publication_generation: string }>(`UPDATE ${this.db.schema}.workflows
           SET published_body=NULL,published_revision=NULL,published_release=NULL,published_target=NULL
-          WHERE id=$1 AND ontology=$2 AND published_revision=$3 RETURNING publication_generation::text`,
-        [input.id,ontology,input.revision],client);
+          WHERE id=$1 AND owner=$4 AND ontology=$2 AND published_revision=$3 RETURNING publication_generation::text`,
+        [input.id,ontology,input.revision,head.owner],client);
       if (!withdrawal) throw new Conflict('Published workflow changed or is unavailable');
       await recordWorkflowPublication(this.db, client, identity, {
         kind: 'withdraw', actor: access.actorOwner, generation: withdrawal.publication_generation,
@@ -964,8 +1156,223 @@ export class Automation {
     });
   }
 
+  /**
+   * Create an immutable `evolve_candidate` revision against a currently published base revision
+   * without overwriting the human draft. Fails closed with `stale_base` if the base revision is
+   * no longer published, or if model clearance / driver admission fails.
+   */
+  async createWorkflowCandidateRevision(access: Access, model: PublishedOntology, raw: unknown) {
+    requireScope(access.principal, 'ontology:write');
+    const input = createWorkflowCandidateSchema.parse(raw);
+    const ontology = model.document.id;
+    access.require(ontology, 'edit_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
+    return this.db.transaction(async client => {
+      await this.active(model, client);
+      const key = { id: input.workflowId, ontology };
+      const head = await lockWorkflowHead(this.db, client, key, access.principal.owner);
+      await access.refresh(client);
+      access.requireWriteScope(access.principal.owner);
+      if (!head) throw new NotFound('Workflow is unavailable');
+      if (head.published_revision !== input.baseRevision || !head.published_target) {
+        throw new WorkflowCandidateConflict(
+          'stale_base',
+          `Workflow base revision ${input.baseRevision} is stale (currently published: ${head.published_revision ?? 'none'})`,
+        );
+      }
+      const identity = { ...key, owner: head.owner };
+      await retainWorkflowHead(this.db, client, identity, head);
+      const baseSnapshot = await readWorkflowRevision(this.db, identity, input.baseRevision, client);
+      if (!baseSnapshot || baseSnapshot.body_digest !== digest(baseSnapshot.body)) {
+        throw new Conflict('Workflow base revision is unavailable or does not match immutable history');
+      }
+      const { candidateBody, candidateDefinition } = buildCandidateWorkflowBody(
+        baseSnapshot.body,
+        input.candidateStepConfig,
+      );
+      await this.admitWorkflowPublication(access, model, client, head.owner, head.published_target, candidateDefinition);
+      const created = await createWorkflowCandidateRevisionRecord(this.db, client, identity, {
+        headRevision: head.revision,
+        body: candidateBody,
+        savedBy: access.actorOwner,
+        baseRevision: input.baseRevision,
+        sourceRef: input.sourceRef ?? null,
+      });
+      await access.refresh(client);
+      const configDigest = candidateDefinition.proposal
+        ? computeWorkflowConfigDigest(candidateDefinition.proposal)
+        : null;
+      return {
+        workflowId: input.workflowId,
+        baseRevision: input.baseRevision,
+        candidateRevision: created.revision,
+        bodyDigest: created.bodyDigest,
+        configDigest,
+        configurationDigest: candidateDefinition.proposal?.llm ? digest(candidateDefinition.proposal.llm) : null,
+        targetType: head.published_target,
+        release: model.release,
+        source: 'evolve_candidate' as const,
+      };
+    });
+  }
+
+  /**
+   * Atomically publish an exact Evolve candidate revision under `manage_definition` without
+   * modifying the human draft. Fails closed with `stale_base` if `baseRevision` is no longer the
+   * published revision, or with `candidate_mismatch` if candidate config/digest does not match.
+   */
+  async publishWorkflowCandidate(access: Access, model: PublishedOntology, raw: unknown) {
+    requireScope(access.principal, 'ontology:write');
+    const input = publishWorkflowCandidateSchema.parse(raw);
+    const ontology = model.document.id;
+    access.require(ontology, 'manage_definition', ontology);
+    access.requireWriteScope(access.principal.owner);
+    return this.db.transaction(async client => {
+      await this.active(model, client);
+      const key = { id: input.workflowId, ontology };
+      const head = await lockWorkflowHead(this.db, client, key, access.principal.owner);
+      await access.refresh(client);
+      access.requireWriteScope(access.principal.owner);
+      if (!head || head.owner !== access.principal.owner) throw new NotFound('Workflow is unavailable');
+      access.requireWriteScope(head.owner);
+      if (head.published_revision !== input.baseRevision || !head.published_target) {
+        throw new WorkflowCandidateConflict(
+          'stale_base',
+          `Workflow base revision ${input.baseRevision} is stale (currently published: ${head.published_revision ?? 'none'})`,
+        );
+      }
+      const targetType = input.targetType ?? head.published_target;
+      if (input.targetType && input.targetType !== head.published_target) {
+        throw new WorkflowCandidateConflict(
+          'candidate_mismatch',
+          `Candidate targetType "${input.targetType}" does not match published target "${head.published_target}"`,
+        );
+      }
+      model.object(targetType);
+      const identity = { ...key, owner: head.owner };
+      await retainWorkflowHead(this.db, client, identity, head);
+      const baseSnapshot = await readWorkflowRevision(this.db, identity, input.baseRevision, client);
+      if (!baseSnapshot || baseSnapshot.body_digest !== digest(baseSnapshot.body)) {
+        throw new Conflict('Workflow base revision is unavailable or does not match immutable history');
+      }
+      const baseDefinition = configuredWorkflowSchema.parse(baseSnapshot.body);
+
+      let candidateRevision: number;
+      let candidateBodyDigest: string;
+      let candidateDefinition: z.output<typeof configuredWorkflowSchema>;
+
+      if (input.candidateRevision !== undefined) {
+        const stored = await readWorkflowRevisionWithMeta(this.db, identity, input.candidateRevision, client);
+        if (!stored) {
+          throw new NotFound('Candidate workflow revision is absent from recorded history');
+        }
+        if (stored.body_digest !== digest(stored.body)) {
+          throw new Conflict('Candidate workflow revision does not match immutable history');
+        }
+        if (stored.source !== 'evolve_candidate' || stored.base_revision === null) {
+          throw new WorkflowCandidateConflict(
+            'candidate_mismatch',
+            `Revision ${stored.revision} is not an evolve_candidate revision bound to a base revision`,
+          );
+        }
+        if (stored.base_revision !== input.baseRevision) {
+          throw new WorkflowCandidateConflict(
+            'stale_base',
+            `Candidate revision ${stored.revision} targets base revision ${stored.base_revision}, not ${input.baseRevision}`,
+          );
+        }
+        candidateDefinition = configuredWorkflowSchema.parse(stored.body);
+        assertOnlyCognitiveConfigChanged(baseDefinition, candidateDefinition);
+        if (input.candidateStepConfig) {
+          const expected = buildCandidateWorkflowBody(baseSnapshot.body, input.candidateStepConfig);
+          if (digest(expected.candidateBody) !== stored.body_digest) {
+            throw new WorkflowCandidateConflict(
+              'candidate_mismatch',
+              'Candidate workflow revision body does not match candidateStepConfig',
+            );
+          }
+        }
+        candidateRevision = stored.revision;
+        candidateBodyDigest = stored.body_digest;
+      } else {
+        const built = buildCandidateWorkflowBody(baseSnapshot.body, input.candidateStepConfig!);
+        const created = await createWorkflowCandidateRevisionRecord(this.db, client, identity, {
+          headRevision: head.revision,
+          body: built.candidateBody,
+          savedBy: access.actorOwner,
+          baseRevision: input.baseRevision,
+          sourceRef: input.sourceRef ?? null,
+        });
+        candidateRevision = created.revision;
+        candidateBodyDigest = created.bodyDigest;
+        candidateDefinition = built.candidateDefinition;
+      }
+
+      if (input.expectedBodyDigest && candidateBodyDigest !== input.expectedBodyDigest) {
+        throw new WorkflowCandidateConflict(
+          'candidate_mismatch',
+          'Candidate workflow body digest does not match expectedBodyDigest',
+        );
+      }
+      const candidateConfigDigest = candidateDefinition.proposal
+        ? computeWorkflowConfigDigest(candidateDefinition.proposal)
+        : null;
+      if (input.expectedConfigDigest && candidateConfigDigest !== input.expectedConfigDigest) {
+        throw new WorkflowCandidateConflict(
+          'candidate_mismatch',
+          'Candidate workflow configDigest does not match expectedConfigDigest',
+        );
+      }
+
+      await this.admitWorkflowPublication(access, model, client, head.owner, targetType, candidateDefinition);
+      await access.refresh(client);
+      access.requireWriteScope(head.owner);
+
+      const { rows: [publication] } = await this.db.query<{ publication_generation: string }>(
+        `UPDATE ${this.db.schema}.workflows w
+         SET published_body=r.body,published_revision=r.revision,published_release=$4,published_target=$5
+         FROM ${this.db.schema}.workflow_revisions r
+         WHERE w.id=$1 AND w.owner=$8 AND w.ontology=$2 AND w.published_revision=$6
+           AND r.workflow_id=w.id AND r.owner=w.owner AND r.ontology=w.ontology
+           AND r.revision=$3 AND r.body_digest=$7
+         RETURNING w.publication_generation::text`,
+        [input.workflowId, ontology, candidateRevision, model.release, targetType, input.baseRevision, candidateBodyDigest, head.owner],
+        client,
+      );
+      if (!publication) {
+        throw new WorkflowCandidateConflict(
+          'stale_base',
+          'Workflow publication changed concurrently while publishing candidate revision',
+        );
+      }
+      await recordWorkflowPublication(this.db, client, identity, {
+        kind: 'publish',
+        actor: access.actorOwner,
+        generation: publication.publication_generation,
+        previousRevision: head.published_revision,
+        revision: candidateRevision,
+        release: model.release,
+        targetType,
+        bodyDigest: candidateBodyDigest,
+      });
+      return {
+        id: input.workflowId,
+        workflowId: input.workflowId,
+        baseRevision: input.baseRevision,
+        candidateRevision,
+        publishedRevision: candidateRevision,
+        bodyDigest: candidateBodyDigest,
+        configDigest: candidateConfigDigest,
+        configurationDigest: candidateDefinition.proposal?.llm ? digest(candidateDefinition.proposal.llm) : null,
+        release: model.release,
+        targetType,
+        publicationGeneration: publication.publication_generation,
+      };
+    });
+  }
+
   private async admitWorkflowPublication(access: Access, model: PublishedOntology, client: Sql, owner: string,
-    targetType: string, definition: z.output<typeof workflowSchema>) {
+    targetType: string, definition: z.output<typeof configuredWorkflowSchema>) {
     if (definition.proposal?.llm)
       await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, targetType);
     this.authorize(access, model, definition.steps);
@@ -1557,7 +1964,7 @@ export class Automation {
               tx,
             );
             if (count!.n > plan.checkMatchLimit) {
-              throw new Conflict('Rule matches more than ' + plan.checkMatchLimit + ' objects');
+              throw new LimitExceededError('Rule matches more than ' + plan.checkMatchLimit + ' objects', { details: { limit: plan.checkMatchLimit } });
             }
           }
 
@@ -1781,7 +2188,7 @@ export class Automation {
         cursor = page.cursor;
         for (const item of page.items) {
           matched.set(digest(item.ref), item);
-          if (matched.size > limit) throw new Conflict('Rule matches more than ' + limit + ' objects');
+          if (matched.size > limit) throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
         }
       } while (cursor);
     }
@@ -1798,7 +2205,7 @@ export class Automation {
     const encodedScopes = encodePrincipalScopes(access.principal);
     for (const [key, item] of matched) {
       const before = prior.get(key);
-      const observed = input.onModified ? await fieldWatchDigest(graph, item, input.onModified.watch) : null;
+      const observed = input.onModified ? await fieldWatchDigest(graph, item, input.onModified.watch, { ruleId, defaultMaxFanOut: input.maxFanOut }) : null;
       const triggered = !before?.matched ? !input.onModified || input.onModified.includeAdded
         : Boolean(input.onModified && before.observed_digest !== observed);
       const generation = Number(before?.generation ?? 0) + (triggered ? 1 : 0);
@@ -1882,7 +2289,7 @@ export class Automation {
         client,
       );
       if (Number(count!.n) + newlyMatchedCount - matchesToUnmatch.length > limit) {
-        throw new Conflict('Rule matches more than ' + limit + ' objects');
+        throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
       }
     }
     return {
@@ -1900,7 +2307,12 @@ export class Automation {
     const type = processLogTarget(graph.model, trigger.process.type)?.objectType;
     if (!type || typeof log.properties.processId !== 'string') return false;
     try {
-      const targets = await relatedProcessObjects(graph, { type, id: log.properties.processId }, trigger.relatedPath);
+      const { targets } = await relatedProcessObjectsBounded(
+        graph,
+        { type, id: log.properties.processId },
+        trigger.relatedPath,
+        { maxFanOut: trigger.maxFanOut },
+      );
       return targets.some(ref => ref.type === object.type && ref.id === object.id);
     } catch (error) {
       if (error instanceof NotFound || error instanceof PermissionDenied) return false;
@@ -1934,14 +2346,31 @@ export class Automation {
         }));
         continue;
       }
+      const effectiveMaxFanOut = related?.maxFanOut ?? input.maxFanOut;
       const trigger: ProcessTrigger = {
         ruleId, revision, sequence: item.sequence, process: input.process,
         ...(related ? { relatedPath: related.path } : {}),
+        ...(related && effectiveMaxFanOut !== undefined ? { maxFanOut: effectiveMaxFanOut } : {}),
       };
       let targets = [source];
       if (related) {
         try {
-          targets = await relatedProcessObjects(graph, source, related.path);
+          const bound = await relatedProcessObjectsBounded(graph, source, related.path, { maxFanOut: effectiveMaxFanOut });
+          targets = bound.targets;
+          if (bound.truncated) {
+            console.warn(JSON.stringify({
+              event: 'automation_related_fanout_truncated',
+              scope: 'process_rule',
+              ruleId,
+              owner,
+              ontology: model.document.id,
+              source,
+              sequence: item.sequence,
+              path: related.path,
+              maxFanOut: bound.maxFanOut,
+              returned: targets.length,
+            }));
+          }
         } catch (error) {
           if (error instanceof NotFound) continue;
           throw error;
@@ -2019,7 +2448,7 @@ export class Automation {
       throw new PermissionDenied('The triggering process transition is unavailable');
     const source = { type: target.objectType, id: log.properties.processId };
     if (trigger.relatedPath) {
-      const targets = await relatedProcessObjects(graph, source, trigger.relatedPath);
+      const { targets } = await relatedProcessObjectsBounded(graph, source, trigger.relatedPath, { maxFanOut: trigger.maxFanOut });
       if (!targets.some(ref => ref.type === object.type && ref.id === object.id))
         throw new ProcessTriggerInactive('Related object no longer matches this process rule');
     } else if (source.type !== object.type || source.id !== object.id) {
@@ -2134,7 +2563,7 @@ export class Automation {
     };
     try {
       if (Number(row.trigger_depth ?? 0) > MAX_TRIGGER_DEPTH) {
-        throw new Conflict(`Workflow recursion limit exceeded (depth ${Number(row.trigger_depth)} > ${MAX_TRIGGER_DEPTH})`);
+        throw new LimitExceededError(`Workflow recursion limit exceeded (depth ${Number(row.trigger_depth)} > ${MAX_TRIGGER_DEPTH})`, { details: { limit: MAX_TRIGGER_DEPTH } });
       }
       const actorOwner = String(row.actor_owner ?? row.owner);
       const model = await this.metadata.get(row.release),

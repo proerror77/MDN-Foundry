@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest, requireScope } from '../core/identity.js';
 import type { Access } from './access.js';
+import { tryComputeWorkflowConfigDigest } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
-import { readWorkflowRevision } from './workflow-records.js';
+import { readWorkflowRevision, readWorkflowRevisionWithMeta, type WorkflowRevisionSource } from './workflow-records.js';
 
 const releaseSchema = z.string().regex(/^[0-9a-f]{64}$/);
 const revisionSchema = z.number().int().min(1).max(2_147_483_647);
@@ -14,6 +15,17 @@ export const workflowHistoryPageSchema = selection.extend({
 });
 export const workflowRevisionSchema = selection.extend({ revision: revisionSchema });
 export const workflowRevisionDiffSchema = selection.extend({ fromRevision: revisionSchema, toRevision: revisionSchema });
+export const inspectWorkflowRevisionsSchema = z.strictObject({
+  workflowId: z.uuid().transform(id => id.toLowerCase()),
+  release: releaseSchema.optional(),
+  revision: revisionSchema.optional(),
+  fromRevision: revisionSchema.optional(),
+  toRevision: revisionSchema.optional(),
+  limit: z.number().int().min(1).max(100).default(25),
+}).refine(
+  input => (input.fromRevision === undefined) === (input.toRevision === undefined),
+  'Supply both fromRevision and toRevision to diff revisions',
+);
 type Selection = z.output<typeof selection>;
 type PageInput = z.output<typeof workflowHistoryPageSchema>;
 type HistoryKind = 'revision' | 'publication';
@@ -161,7 +173,14 @@ export class WorkflowHistory {
     return this.read(access, input, 'revision', async (client, owner) => {
       const row = await readWorkflowRevision(this.db, { id: input.id, owner, ontology: this.ontology }, input.revision, client);
       if (!row) throw new NotFound('Workflow revision is absent from recorded history');
-      return { revision: row.revision, body: row.body, bodyDigest: row.body_digest, savedBy: row.saved_by };
+      const configDigest = tryComputeWorkflowConfigDigest(row.body);
+      return {
+        revision: row.revision,
+        body: row.body,
+        bodyDigest: row.body_digest,
+        ...(configDigest ? { configDigest } : {}),
+        savedBy: row.saved_by,
+      };
     });
   }
 
@@ -200,6 +219,147 @@ export class WorkflowHistory {
         WHERE workflow_id=$1 AND owner=$2 AND ontology=$3 AND ($4::bigint IS NULL OR p.generation < $4)
         ORDER BY p.generation DESC LIMIT $5`, [input.id, owner, this.ontology, before, input.limit + 1], client);
       return { ...head, ...historyPage(rows, input.limit, scope, item => item.generation) };
+    });
+  }
+
+  /**
+   * Governed MCP & Workbench readback of workflow revision metadata, optional exact snapshot, and
+   * optional bounded diff. Requires `ontology:read` + `edit_definition` on the Ontology.
+   */
+  inspectRevisions(access: Access, raw: unknown) {
+    const input = inspectWorkflowRevisionsSchema.parse(raw);
+    requireScope(access.principal, 'ontology:read');
+    const { owner } = access.principal;
+    const ontology = this.ontology;
+    access.require(ontology, 'edit_definition', ontology, true);
+    access.requireWriteScope(owner);
+    return this.db.transaction(async client => {
+      await this.db.setOwner(client, owner);
+      const current = await this.metadata.active(ontology, client, true);
+      if (input.release && current.release !== input.release) {
+        throw new Conflict('Workflow history requires the current Ontology release');
+      }
+      const { rows: [head] } = await this.db.query<Head & { name: string; publishedTarget: string | null }>(`
+        SELECT name, revision AS "draftRevision", published_revision AS "publishedRevision",
+               published_release AS "publishedRelease", published_target AS "publishedTarget",
+               publication_generation::text AS "publicationGeneration"
+        FROM ${this.db.schema}.workflows
+        WHERE id=$1 AND owner=$2 AND ontology=$3 AND body->>'kind' IS NULL
+        FOR SHARE`, [input.workflowId, owner, ontology], client);
+      await access.refresh(client);
+      access.requireWriteScope(owner);
+      if (!head) throw new NotFound('Workflow is unavailable');
+
+      const { rows: rawRevisionRows } = await this.db.query<{
+        revision: number;
+        body: unknown;
+        bodyDigest: string;
+        savedBy: string | null;
+        source: WorkflowRevisionSource;
+        sourceRef: string | null;
+        baseRevision: number | null;
+      }>(`
+        SELECT revision, body, body_digest AS "bodyDigest", saved_by AS "savedBy",
+               source, source_ref AS "sourceRef", base_revision AS "baseRevision"
+        FROM ${this.db.schema}.workflow_revisions
+        WHERE workflow_id=$1 AND owner=$2 AND ontology=$3
+        ORDER BY revision DESC LIMIT $4`, [input.workflowId, owner, ontology, input.limit], client);
+
+      const revisionRows = rawRevisionRows.map(({ body, ...meta }) => ({
+        ...meta,
+        configDigest: tryComputeWorkflowConfigDigest(body),
+      }));
+
+      let publishedConfigDigest: string | null = null;
+      if (head.publishedRevision !== null) {
+        const listedPublished = revisionRows.find(row => row.revision === head.publishedRevision);
+        if (listedPublished) {
+          publishedConfigDigest = listedPublished.configDigest;
+        } else {
+          const pubRow = await readWorkflowRevision(
+            this.db,
+            { id: input.workflowId, owner, ontology },
+            head.publishedRevision,
+            client,
+          );
+          publishedConfigDigest = pubRow ? tryComputeWorkflowConfigDigest(pubRow.body) : null;
+        }
+      }
+
+      let snapshot: {
+        revision: number;
+        body: unknown;
+        bodyDigest: string;
+        configDigest: string | null;
+        savedBy: string | null;
+        source: WorkflowRevisionSource;
+        sourceRef: string | null;
+        baseRevision: number | null;
+      } | undefined;
+      if (input.revision !== undefined) {
+        const row = await readWorkflowRevisionWithMeta(
+          this.db,
+          { id: input.workflowId, owner, ontology },
+          input.revision,
+          client,
+        );
+        if (!row) throw new NotFound('Workflow revision is absent from recorded history');
+        snapshot = {
+          revision: row.revision,
+          body: row.body,
+          bodyDigest: row.body_digest,
+          configDigest: tryComputeWorkflowConfigDigest(row.body),
+          savedBy: row.saved_by,
+          source: row.source,
+          sourceRef: row.source_ref,
+          baseRevision: row.base_revision,
+        };
+      }
+
+      let diff: {
+        fromRevision: number;
+        fromDigest: string;
+        toRevision: number;
+        toDigest: string;
+        changes: Change[];
+      } | undefined;
+      if (input.fromRevision !== undefined && input.toRevision !== undefined) {
+        const { rows: diffRows } = await this.db.query<{ revision: number; bodyDigest: string; body: unknown }>(`
+          SELECT revision, body_digest AS "bodyDigest",
+                 CASE WHEN octet_length(body::text) <= $5 THEN body END AS body
+          FROM ${this.db.schema}.workflow_revisions
+          WHERE workflow_id=$1 AND owner=$2 AND ontology=$3 AND revision=ANY($4::int[])`,
+        [input.workflowId, owner, ontology, [input.fromRevision, input.toRevision], maxDiffSnapshotBytes], client);
+        const from = diffRows.find(row => row.revision === input.fromRevision);
+        const to = diffRows.find(row => row.revision === input.toRevision);
+        if (!from || !to) throw new NotFound('Workflow revision is absent from recorded history');
+        if (from.body === null || to.body === null) throw diffLimit();
+        diff = {
+          fromRevision: from.revision,
+          fromDigest: from.bodyDigest,
+          toRevision: to.revision,
+          toDigest: to.bodyDigest,
+          changes: from.revision === to.revision ? [] : compareSnapshots(from.body, to.body),
+        };
+      }
+
+      await access.refresh(client);
+      access.requireWriteScope(owner);
+      return {
+        workflowId: input.workflowId,
+        ontology,
+        release: current.release,
+        name: head.name,
+        draftRevision: head.draftRevision,
+        publishedRevision: head.publishedRevision,
+        publishedConfigDigest,
+        publishedRelease: head.publishedRelease,
+        publishedTarget: head.publishedTarget,
+        publicationGeneration: head.publicationGeneration,
+        revisions: revisionRows,
+        ...(snapshot ? { snapshot } : {}),
+        ...(diff ? { diff } : {}),
+      };
     });
   }
 }

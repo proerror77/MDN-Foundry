@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { jcsDigest } from '../core/canonical-json.js';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
@@ -410,12 +411,29 @@ export class ScenarioEvaluations {
       refs.sort((a,b)=>a.type.localeCompare(b.type)||a.id.localeCompare(b.id));
       const graph=new Objects(this.db,model,access,client);
       const cases=[];
+      const caseObjectVersions: Array<{ caseName: string; object: ObjectRef; revision: number }> = [];
       for(const [index,ref] of refs.slice(0,input.limit).entries()){
         const object=await graph.read(ref);
-        cases.push({name:'Case'+(index+1),inputs:{[input.parameter]:ref},evidence:[{object:ref,revision:object.revision}]});
+        const caseName='Case'+(index+1);
+        cases.push({name:caseName,inputs:{[input.parameter]:ref},evidence:[{object:ref,revision:object.revision}]});
+        caseObjectVersions.push({caseName,object:ref,revision:object.revision});
       }
       if(!await access.canReturn(access.dataRequirements(),client))throw new Conflict('Trial evidence permissions changed');
-      return {cases,total:refs.length};
+      const snapshotDigest=jcsDigest({
+        objectSetId:input.set,
+        ontology:model.document.id,
+        release:model.release,
+        caseObjectVersions,
+      });
+      return {
+        cases,
+        total:refs.length,
+        objectSetId:input.set,
+        ontology:model.document.id,
+        release:model.release,
+        caseObjectVersions,
+        snapshotDigest,
+      };
     });
   }
 

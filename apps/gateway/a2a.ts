@@ -91,7 +91,7 @@ function a2aStatusError(
   code: number,
   status: number,
   message: string,
-  extra?: Record<string, string>,
+  extra?: Record<string, unknown>,
 ) {
   return new JsonRpcTransportError({
     jsonrpc: '2.0',
@@ -129,18 +129,28 @@ export class A2A implements A2ARequestHandler {
       return taskView(await operation(), this.projectResult);
     } catch (error) {
       if (error instanceof A2AError) throw error;
-      const { status, message, requestId, retryAfter } = publicError(error);
+      const { status, message, code, retryable, requestId, retryAfter, retryAfterAt, details } = publicError(error);
+      const extra: Record<string, unknown> = {
+        code,
+        retryable,
+        ...(details ? { details } : {}),
+      };
       if (status === 404) throw new TaskNotFoundError(message);
       if (status === 409 && cancel) throw new TaskNotCancelableError(message);
-      if (status === 401) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.UNAUTHENTICATED, status, message);
-      if (status === 403) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.PERMISSION_DENIED, status, message);
-      if (status === 409) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.CONFLICT, status, message);
-      if (status === 422) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.UNPROCESSABLE_ENTITY, status, message);
+      if (status === 401) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.UNAUTHENTICATED, status, message, extra);
+      if (status === 403) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.PERMISSION_DENIED, status, message, extra);
+      if (status === 409) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.CONFLICT, status, message, extra);
+      if (status === 422) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.UNPROCESSABLE_ENTITY, status, message, extra);
       if (status === 429) {
-        const detail = retryAfter ? `${message} (retry after ${retryAfter})` : message;
-        throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.RATE_LIMITED, status, detail, retryAfter ? { retryAfter } : undefined);
+        const a2aRetryAfter = retryAfterAt ?? retryAfter;
+        const detail = a2aRetryAfter !== undefined ? `${message} (retry after ${a2aRetryAfter})` : message;
+        throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.RATE_LIMITED, status, detail, {
+          ...extra,
+          ...(a2aRetryAfter !== undefined ? { retryAfter: a2aRetryAfter } : {}),
+          ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
+        });
       }
-      if (status === 503) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.SERVICE_UNAVAILABLE, status, message);
+      if (status === 503 || status === 504) throw a2aStatusError(A2A_GATEWAY_ERROR_CODE.SERVICE_UNAVAILABLE, status, message, extra);
       if (status < 500) throw new RequestMalformedError(message);
       throw new Error(requestId ? `${message} (request ID: ${requestId})` : message);
     }

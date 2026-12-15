@@ -22,6 +22,7 @@ export const WORKBENCH_MODULES = [
   'pipelines.js',
   'pipeline-builder.js',
   'ai-fde-drawer.js',
+  'aip-evolve.js',
 ] as const;
 
 type LoginRateLimit = { max: number; windowMs: number };

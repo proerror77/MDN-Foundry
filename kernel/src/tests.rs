@@ -26,7 +26,7 @@ use crate::store::{
 };
 use crate::types::{
   edge_schema, object_schema, scenario_link_schema, strings_schema, ColumnDef, Kind, LoadRequest, MemberSpec, Metric,
-  OrderKey, Output, Part, PartField, Predicate, QueryRequest, ScenarioRequest, SetNode, TypeDef,
+  Move, OrderKey, Output, Part, PartField, Predicate, QueryRequest, ScenarioRequest, SetBounds, SetNode, TypeDef,
 };
 
 fn sample_def() -> TypeDef {
@@ -255,6 +255,7 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     scopes: vec![],
     type_scopes: HashMap::new(),
     set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+    set_bounds: None,
     output: Output::Page { offset: 0, limit: 10 },
     members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: Some("tags".into()), classified_fields: vec![] }],
     rows: HashMap::new(),
@@ -282,6 +283,7 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     scopes: vec![],
     type_scopes: HashMap::new(),
     set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+    set_bounds: None,
     output: Output::Page { offset: 0, limit: 10 },
     members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
     rows: HashMap::new(),
@@ -436,6 +438,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       scopes: vec![],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Query {
         offset: 0,
         limit: 10,
@@ -473,6 +476,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       scopes: vec![],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Query {
         offset: 0,
         limit: 10,
@@ -506,6 +510,7 @@ async fn query_ordering_utf16_nulls_last_json_tiebreak_and_aggregate_empty() {
       scopes: vec![],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Aggregate {
         parts: vec![Part {
           r#type: "Item".into(),
@@ -601,6 +606,7 @@ async fn scenario_overlay_and_budget_guard() {
           candidates: false,
         }]],
       },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 10 },
       members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -645,6 +651,7 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       scopes: vec![],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 2 },
       members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -673,6 +680,7 @@ async fn read_stats_over_limit_and_aggregate_overflow_fallback() {
       scopes: vec![],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Aggregate {
         parts: vec![Part {
           r#type: "Item".into(),
@@ -829,6 +837,7 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
         filter: Some(Predicate::Eq { column: "score".into(), value: json!(999) }),
         candidates: false,
       },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 10 },
       members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -861,6 +870,7 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
           vec![crate::types::Move { source: "Item".into(), link: "Rel".into(), forward: true, target: "Item".into(), filter: None, candidates: false }],
         ],
       },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 10 },
       members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -897,6 +907,7 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
           candidates: false,
         }]],
       },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 10 },
       members: vec![MemberSpec { r#type: "Item".into(), track: true, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -1017,6 +1028,7 @@ async fn hydrated_query_returns_full_properties_derived_and_falls_back_on_legacy
         }),
         candidates: false,
       },
+      set_bounds: None,
       output: Output::Query {
         offset: 0,
         limit: 10,
@@ -1086,6 +1098,7 @@ async fn hydrated_query_returns_full_properties_derived_and_falls_back_on_legacy
         filter: Some(Predicate::Eq { column: "score".into(), value: json!(250) }),
         candidates: false,
       },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 10 },
       members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -1136,6 +1149,7 @@ async fn hydrated_query_returns_full_properties_derived_and_falls_back_on_legacy
       scopes: vec!["alice".into()],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Page { offset: 0, limit: 10 },
       members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
       rows: HashMap::new(),
@@ -1269,6 +1283,7 @@ async fn spatial_rtree_direct_take_parity_across_base_delta_overlay_and_crs_edge
           scopes: vec![who],
           type_scopes: HashMap::new(),
           set: SetNode::Scan { r#type: "Asset".into(), filter: Some(pred), candidates: false },
+          set_bounds: None,
           output: Output::Page { offset: 0, limit: 100 },
           members: vec![MemberSpec { r#type: "Asset".into(), track: true, markings: None, classified_fields: vec![] }],
           rows: HashMap::new(),
@@ -1461,6 +1476,7 @@ async fn single_pass_query_tie_break_prefix_ids_and_nulls_last_desc() {
       scopes: vec!["alice".into()],
       type_scopes: HashMap::new(),
       set: SetNode::Scan { r#type: "Item".into(), filter: None, candidates: false },
+      set_bounds: None,
       output: Output::Query {
         offset: 0,
         limit: 10,
@@ -1494,4 +1510,138 @@ async fn single_pass_query_tie_break_prefix_ids_and_nulls_last_desc() {
   assert_eq!(got, expected_ties);
   assert_eq!(res["hydrated"].as_array().unwrap().len(), 6);
   assert_eq!(res["reads"][0]["count"], json!(6));
+}
+
+#[tokio::test]
+async fn stored_bounds_enforce_complete_limits_when_hop_scope_is_empty() {
+  let item_ids: Vec<String> = (1..=10_001).map(|i| format!("item-{i:05}")).collect();
+  let mut rows: Vec<(&str, Value)> = Vec::with_capacity(item_ids.len() + 1);
+  rows.push(("root", json!({"name": "root", "score": 0})));
+  for (idx, id) in item_ids.iter().enumerate() {
+    rows.push((id.as_str(), json!({"name": "visible", "score": (idx + 1) as i64})));
+  }
+  let edges: Vec<(&str, &str)> = item_ids.iter().map(|id| ("root", id.as_str())).collect();
+  let snap = build_snapshot(HashMap::from([("alice", rows)]), HashMap::from([("alice", edges)]));
+
+  let make_req = |set: SetNode, set_bounds: SetBounds, output: Output| QueryRequest {
+    owner: "alice".into(),
+    scopes: vec!["alice".into()],
+    type_scopes: HashMap::from([("EmptyType".into(), Vec::new())]),
+    set,
+    set_bounds: Some(set_bounds),
+    output,
+    members: vec![
+      MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] },
+      MemberSpec { r#type: "EmptyType".into(), track: false, markings: None, classified_fields: vec![] },
+    ],
+    rows: HashMap::new(),
+    parent_filters: HashMap::new(),
+    derived: HashMap::new(),
+    projection: None,
+    min_commit: None,
+    min_commits: HashMap::new(),
+    wait_ms: None,
+    scenario: None,
+    hydrate: false,
+  };
+  let agg_output = || Output::Aggregate {
+    parts: vec![Part { r#type: "EmptyType".into(), fields: vec![] }],
+    kinds: HashMap::new(),
+    group_by: vec![],
+    metrics: vec![Metric { name: "members".into(), op: "count".into(), column: None }],
+  };
+  let empty_hop = || Move {
+    source: "Item".into(),
+    link: "Rel".into(),
+    forward: true,
+    target: "EmptyType".into(),
+    filter: None,
+    candidates: false,
+  };
+
+  // 10,001 visible seed rows traversing to an empty-scope hop must fail closed with 422 fallback.
+  for (bounds, output) in [
+    (SetBounds::StoredPage, Output::Page { offset: 0, limit: 2 }),
+    (SetBounds::StoredAggregate, agg_output()),
+  ] {
+    let err = query(
+      &snap,
+      make_req(
+        SetNode::Traverse {
+          set: Box::new(SetNode::Scan {
+            r#type: "Item".into(),
+            filter: Some(Predicate::Eq { column: "name".into(), value: json!("visible") }),
+            candidates: false,
+          }),
+          steps: vec![vec![empty_hop()]],
+        },
+        bounds,
+        output,
+      ),
+      None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+  }
+
+  // Multi-hop: 1 seed -> 10,001 intermediate hop -> empty-scope target must also fail closed.
+  for (bounds, output) in [
+    (SetBounds::StoredPage, Output::Page { offset: 0, limit: 2 }),
+    (SetBounds::StoredAggregate, agg_output()),
+  ] {
+    let err = query(
+      &snap,
+      make_req(
+        SetNode::Traverse {
+          set: Box::new(SetNode::Scan {
+            r#type: "Item".into(),
+            filter: Some(Predicate::Eq { column: "name".into(), value: json!("root") }),
+            candidates: false,
+          }),
+          steps: vec![
+            vec![Move {
+              source: "Item".into(),
+              link: "Rel".into(),
+              forward: true,
+              target: "Item".into(),
+              filter: None,
+              candidates: false,
+            }],
+            vec![empty_hop()],
+          ],
+        },
+        bounds,
+        output,
+      ),
+      None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+  }
+
+  // Under-limit control (10,000 visible seed rows) succeeds with empty results for both page & aggregate.
+  let under_limit = || SetNode::Traverse {
+    set: Box::new(SetNode::Scan {
+      r#type: "Item".into(),
+      filter: Some(Predicate::All {
+        predicates: vec![
+          Predicate::Eq { column: "name".into(), value: json!("visible") },
+          Predicate::Lte { column: "score".into(), value: json!(10_000) },
+        ],
+      }),
+      candidates: false,
+    }),
+    steps: vec![vec![empty_hop()]],
+  };
+  let page_res = query(&snap, make_req(under_limit(), SetBounds::StoredPage, Output::Page { offset: 0, limit: 2 }), None)
+    .await
+    .unwrap();
+  assert_eq!(page_res["total"], json!(0));
+  assert_eq!(page_res["refs"], json!([]));
+
+  let agg_res = query(&snap, make_req(under_limit(), SetBounds::StoredAggregate, agg_output()), None).await.unwrap();
+  assert_eq!(agg_res["count"], json!(0));
+  assert_eq!(agg_res["items"], json!([{ "group": {}, "metrics": { "members": 0 } }]));
 }

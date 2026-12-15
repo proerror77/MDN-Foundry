@@ -2,6 +2,15 @@ import type { Database, Sql } from './database.js';
 
 export type AiFdeApplyReceiptStatus = 'pending' | 'recorded' | 'failed_retryable';
 
+export const SUPPORTED_AIFDE_APPLY_ARTIFACT_KINDS = [
+  'pipeline_draft',
+  'ontology_branch',
+  'wasm_function',
+  'workshop_view',
+  'workflow_revision',
+] as const;
+export type AiFdeApplyArtifactKind = (typeof SUPPORTED_AIFDE_APPLY_ARTIFACT_KINDS)[number];
+
 export interface AiFdeApplyOutboxRecord {
   proposalId: string;
   artifactDigest: string;
