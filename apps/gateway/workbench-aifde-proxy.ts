@@ -282,6 +282,9 @@ export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
     ],
     blockedTools: [
       'ontology_stage_workflow_structure_draft',
+      'ontology_prepare_evolve_ontology_branch',
+      'ontology_configure_workflow_monitor',
+      'ontology_adjudicate_workflow_outcome',
       'ontology_publish_workflow',
       'ontology_rollback_workflow',
       'ontology_withdraw_workflow',
@@ -4342,7 +4345,7 @@ export function mountWorkbenchAiFdeProxy(
   router.post('/evolve/runs/:id/recommendations/:action', async (req, res) => {
     const config = getConfig();
     const { id, action } = req.params;
-    const schema = action === 'handoff-ontology'
+    const schema = action === 'handoff-ontology' || action === 'prepare-ontology'
       ? z.strictObject({ session_id: z.uuid() })
       : action === 'preview-structure' || action === 'inspect-adoption'
         ? z.strictObject({})

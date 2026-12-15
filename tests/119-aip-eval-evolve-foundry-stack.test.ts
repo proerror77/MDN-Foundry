@@ -5142,7 +5142,7 @@ test('15. [P1-5A/P1-5B/P1-5C] FORCE RLS trial receipt authorization closes fork-
 // Opt-in sibling checkout. The normal Foundry test suite has no dependency on an Agents binary.
 // With MDN_AGENTS_DIR, MDN_AGENTS_API_BIN and the isolated test database set, run
 // node --import tsx --test --test-name-pattern='two-repo Evolve' tests/119-*.test.ts
-if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, MCP preview and a single governed Ontology handoff', async t => {
+if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, MCP preview and an independently reviewable Ontology branch', async t => {
   const { withSyntheticWorkbench } = await import(pathToFileURL(
     join(process.env.MDN_AGENTS_DIR!, 'scripts/verify-evolve-fleet-live.mjs'),
   ).href);
@@ -5157,7 +5157,7 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
   const saved = await gateway.callService('save_workflow', workflowBody());
   await gateway.callService('publish_workflow', { id: saved.id, revision: saved.revision, targetType });
 
-  const change = { kind: 'property', name: 'intentScore', object_type: targetType, rationale: 'Record measured intent for triage.' };
+  const change = { kind: 'property', name: 'intentScore', object_type: targetType, value_type: 'number', rationale: 'Record measured intent for triage.' };
   const answers = new Map<string, unknown>([
     ['analysis', { analysis: 'reduce tokens', criterion: 'retain validation' }],
     ['test_creation', { rubric: 'check final name', failure_condition: 'wrong value' }],
@@ -5241,6 +5241,8 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
     });
     const session = await direct('sessions', { agent_id: agent.id, title: 'Branch only', mcp_server_id: mcpId,
       target_ontology: f.model.document.id, mode: 'ontology_editing' });
+    const prepare = () => evolve(path + '/recommendations/prepare-ontology', { session_id: session.id });
+    await assert.rejects(prepare(), /HTTP 409/);
     const { result: submitted } = await handoff(session.id);
     assert.equal(submitted.session_id, session.id);
     assert.equal(submitted.status, 'submitted');
@@ -5249,7 +5251,34 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
     assert.equal(submitted.impact.ontologyRelease, f.model.release);
     assert.ok(submitted.impact.affectedRidCount > 0);
     assert.equal((await handoff(session.id)).result.event_id, submitted.event_id);
+    const { result: prepared } = await prepare();
+    assert.equal(prepared.runId, runId);
+    assert.equal(prepared.workflowId, saved.id);
+    assert.equal(prepared.baseRevision, saved.revision);
+    assert.equal(prepared.status, 'submitted');
+    assert.equal(prepared.requiresIndependentApproval, true);
+    assert.equal(prepared.trialReceiptId, run.foundry_receipt_id);
+    assert.equal(prepared.trialReceiptDigest, run.foundry_receipt_digest);
+    assert.equal(prepared.impactDigest, submitted.impact.impactDigest);
+    assert.deepEqual(prepared.change, change);
+    assert.deepEqual((await prepare()).result, prepared);
+    const branch = await gateway.callService('get_branch', { id: prepared.branchId });
+    assert.equal(branch.id, prepared.branchId);
+    assert.equal(branch.state, 'submitted');
+    assert.equal(branch.revision, prepared.branchRevision);
+    assert.equal(branch.base_release, f.model.release);
+    assert.match(branch.candidate, /^[a-f0-9]{64}$/);
+    assert.equal(branch.candidate, prepared.candidateDigest);
+    assert.notEqual(branch.candidate, branch.base_release);
+    const object = branch.body.objectTypes.find((item: { apiName: string }) => item.apiName === targetType);
+    assert.deepEqual(object.properties.intentScore, {
+      description: change.rationale, required: false, schema: { type: 'number' },
+    });
     const events = await direct('sessions/' + session.id + '/events');
+    const receipts = events.filter((e: any) => e.event_type === 'evolve_fleet.ontology_branch_prepared');
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].payload.handoff_event_id, submitted.event_id);
+    assert.deepEqual(receipts[0].payload.result, prepared);
     const messages = events.filter((e: any) => e.event_type === 'user.message');
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, submitted.event_id);
