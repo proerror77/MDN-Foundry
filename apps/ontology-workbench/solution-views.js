@@ -1,3 +1,4 @@
+import { mountWorkshopWidget } from './widget-host.js';
 import { syncStateLabel, syncTime } from './sync-status.js';
 import { createVirtualTable } from './perf-cache.js';
 import {
@@ -550,6 +551,10 @@ export async function renderSolutionViews(container, ctx) {
       let currentItems = [];
       let rowElements = new Map();
       let activeVirtualTable = null;
+      const widget = view.kind === 'widget' && !readOnlyPreview && view.widget
+        ? mountWorkshopWidget(results, ctx.widgets, view, ref => inspect(ref).catch(error => notice(error.message, true)))
+        : null;
+
 
       const installViews = Array.isArray(installation.views) ? installation.views : [];
       const relatedActionsCount = installViews.filter(
@@ -593,6 +598,7 @@ export async function renderSolutionViews(container, ctx) {
 
       async function inspect(ref) {
         const generation = ++selection;
+        widget?.select(ref);
         selectedRefKey = `${ref.type}:${ref.id}`;
         highlightSelectedRow();
         const object = await service('read_object', { object: ref });
@@ -604,7 +610,7 @@ export async function renderSolutionViews(container, ctx) {
         }
         onSelectObject?.(object);
         const related = installViews.find((other) => other?.kind === 'detail' && matches(object, other));
-        const display = view.kind === 'list' || view.kind === 'approval_queue' ? (related ?? view) : view;
+        const display = ['widget', 'list', 'approval_queue'].includes(view.kind) ? (related ?? view) : view;
         const propColumns =
           Array.isArray(display.columns) && display.columns.length > 0
             ? display.columns
@@ -740,6 +746,7 @@ export async function renderSolutionViews(container, ctx) {
           });
         });
 
+        widget?.update(visibleItems);
         rowElements = new Map();
         activeVirtualTable = null;
 
@@ -885,6 +892,7 @@ export async function renderSolutionViews(container, ctx) {
 
         currentCursor = cursor;
         pageToken = page.cursor;
+        const previousItems = currentItems;
         currentItems = page.items ?? [];
 
         countBadge.hidden = false;
@@ -893,6 +901,17 @@ export async function renderSolutionViews(container, ctx) {
         renderPreviewFilterChips();
         renderFilteredTable(cursor, pageToken);
 
+        if (widget && keepForm && selectedRefKey) {
+          const current = currentItems.find(item => item.ref.type + ':' + item.ref.id === selectedRefKey);
+          const prior = previousItems.find(item => item.ref.type + ':' + item.ref.id === selectedRefKey);
+          if (!current || current.revision !== prior?.revision) {
+            selection++;
+            selectedRefKey = null;
+            actions.replaceChildren();
+            renderInspectorPrompt();
+            if (current) await inspect(current.ref);
+          }
+        }
         if (!keepForm) {
           actions.replaceChildren();
           if (autoSelectAllowed && currentItems.length > 0 && isSplitView) {
@@ -909,7 +928,7 @@ export async function renderSolutionViews(container, ctx) {
 
       let previousStatus;
       let lastDataRead = 0;
-      const refreshInterval = 30000;
+      const refreshInterval = widget ? (view.widget.refreshSeconds ?? 30) * 1000 : 30000;
       let pending = false;
       let queuedForce = false;
       let timer;
@@ -961,7 +980,7 @@ export async function renderSolutionViews(container, ctx) {
                 autoSelectAllowed = false;
               }
               try {
-                await refresh(cursor, !runForce && previousStatus !== undefined, Boolean(runForce || fingerprint !== previousStatus));
+                await refresh(cursor, !runForce && previousStatus !== undefined, Boolean(widget || runForce || fingerprint !== previousStatus));
               } catch (error) {
                 if (!cursor || ![400, 409].includes(error.status)) throw error;
                 await refresh(undefined, true, true);
@@ -981,6 +1000,14 @@ export async function renderSolutionViews(container, ctx) {
             runForce = true;
           }
         } catch (error) {
+          if (widget) {
+            selection++;
+            currentItems = [];
+            widget.update([]);
+            results.replaceChildren();
+            detail.replaceChildren();
+            actions.replaceChildren();
+          }
           freshness.textContent = '数据刷新失败，请重试。';
           previousStatus = undefined;
           if (force) throw error;

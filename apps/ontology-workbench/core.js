@@ -4897,6 +4897,7 @@ const pages = {
       element, field, button, heading, surface, table, empty, notice, service, request, jsonSchemaForm, stringify,
       ontology: state.ontology, organization: state.organization, installationId: state.solutionInstallation,
       previewSpec: state.pendingWorkshopPreview,
+      widgets: solution.widgets,
       onSelectObject: (object) => {
         state.selected = object ?? null;
         if (object?.ref?.type) state.activeType = object.ref.type;

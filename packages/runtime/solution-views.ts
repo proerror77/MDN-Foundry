@@ -37,11 +37,13 @@ async function readInstalledViews(db: Database, access: Access, model: Published
         access.cellVisibility(model, type.apiName, column).visible;
       if (!Object.keys(view.where ?? {}).every(visible)) return [];
       const columns = (view.columns ?? Object.keys(type.properties)).filter(visible);
+      if (view.widget && !Object.values(view.widget.bindings).every(visible)) return [];
       const action = view.action && access.principal.scopes.includes('ontology:write') &&
         access.canWriteScope(owner) ? actions.get(view.action) : undefined;
       if (view.kind === 'action_form' && !action) return [];
       return [{
         id: view.id, title: view.title, kind: view.kind, objectType: type.apiName, columns,
+        ...(view.widget ? { widget: view.widget } : {}),
         where: view.where, action: action && {
           name: action.apiName, parameters: action.parameters,
           objectInputs: Object.keys(action.objectParameters).filter(name =>

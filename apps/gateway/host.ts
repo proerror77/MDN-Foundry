@@ -196,6 +196,8 @@ const describeOntologyToolConfig = {
 };
 
 export interface HostAppOptions {
+  /** Trusted host extension only. Solution bundles cannot supply code or asset locations. */
+  workbench?: Parameters<typeof mountOntologyWorkbench>[4];
   /** Staged configured Workflow admission requires the installed driver. */
   workflowLlmDriver?: import('../../packages/runtime/workflow-llm.js').WorkflowLlmDriver;
   /** Optional observability metrics handler (e.g. Prometheus text exposition). Unmounted when omitted. */
@@ -367,7 +369,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     app.get('/', (_req, res) => res.redirect(302, '/account'));
   }
   if (business) business.mountWorkbench(app);
-  else mountOntologyWorkbench(app, config, verify, ontologyId);
+  else mountOntologyWorkbench(app, config, verify, ontologyId, options?.workbench);
   app.use('/.well-known', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });

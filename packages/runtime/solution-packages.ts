@@ -78,12 +78,22 @@ export const solutionPipelineTemplateSchema = z.strictObject({
 export const solutionViewSpecSchema = z.strictObject({
   id: slugSchema,
   title: z.string().min(1).max(120),
-  kind: z.enum(['list', 'detail', 'action_form', 'approval_queue', 'metric']),
+  kind: z.enum(['list', 'detail', 'action_form', 'approval_queue', 'metric', 'widget']),
+  widget: z.strictObject({
+    name: slugSchema,
+    bindings: z.record(ontologyName, ontologyName),
+    refreshSeconds: z.number().int().min(5).max(300).optional(),
+  }).optional(),
   objectType: ontologyName,
   action: ontologyName.optional(),
   columns: z.array(ontologyName).max(32).optional(),
   where: z.record(ontologyName, z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
-});
+}).refine(view => {
+  if (view.kind !== 'widget') return !view.widget;
+  if (!view.widget || view.action || !view.columns?.length) return false;
+  const fields = Object.values(view.widget.bindings);
+  return fields.length > 0 && fields.length <= 32 && fields.every(field => view.columns!.includes(field));
+}, 'A widget needs a trusted name and bindings to declared columns, without an inline Action');
 
 export const solutionPackageInputSchema = z.strictObject({
   solutionId: slugSchema,
