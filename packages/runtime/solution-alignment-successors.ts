@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { Conflict, digest } from '../core/identity.js';
 import type { Database, Sql } from './database.js';
+import type { SolutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import type { AlignmentMigration, SolutionInstallationRecord } from './solution-packages.js';
 
 const actor = z.string().trim().min(1).max(200);
@@ -8,6 +9,23 @@ const approvalSchema = z.object({
   changeRequestId: z.uuid(), planDigest: z.string().regex(/^[0-9a-f]{64}$/),
   requestedBy: actor, approvedBy: actor, expiresAt: z.iso.datetime({ offset: true }),
 });
+
+// A refresh may advance existing trial evidence. It cannot substitute a policy, suite or object set.
+export function migrationGuard(original: SolutionEvaluationGuard, refresh?: SolutionEvaluationGuard) {
+  if (!refresh) return original;
+  if (refresh.evaluationPolicyDigest !== original.evaluationPolicyDigest
+    || refresh.evaluationPlanDigest === original.evaluationPlanDigest
+    || refresh.evaluationSuites.length !== original.evaluationSuites.length
+    || !refresh.evaluationSuites.some((suite, i) => suite.trialDigest !== original.evaluationSuites[i]!.trialDigest)
+    || refresh.evaluationSuites.some((suite, i) => {
+      const prior = original.evaluationSuites[i]!;
+      return suite.id !== prior.id || digest(suite.set ?? null) !== digest(prior.set ?? null)
+        || suite.revision !== prior.revision + (suite.trialDigest === prior.trialDigest ? 0 : 1);
+    })) {
+    throw new Conflict('Only a pinned evidence refresh of the original evaluation suites is allowed');
+  }
+  return refresh;
+}
 
 // The verifier is supplied by the trusted maintenance host, never by an API caller.
 // It must authenticate the decision and match the full scoped plan before returning.
@@ -17,7 +35,8 @@ export async function verifiedApproval(db: Database, tx: Sql, input: AlignmentMi
   const proof = approvalSchema.parse(checked);
   const { package: _pkg, overlay: _overlay, ...scope } = input;
   const approved = checked as Record<string, unknown>;
-  if (Object.entries(scope).some(([key, value]) => !Object.hasOwn(approved, key) || digest(approved[key]) !== digest(value))) {
+  if (Object.hasOwn(approved, 'newEvaluationGuard') !== Object.hasOwn(scope, 'newEvaluationGuard')
+    || Object.entries(scope).some(([key, value]) => !Object.hasOwn(approved, key) || digest(approved[key]) !== digest(value))) {
     throw new Conflict('Alignment migration requires independent approval of the exact scope');
   }
   const { rows: [clock] } = await db.query('SELECT clock_timestamp() AS now', [], tx);

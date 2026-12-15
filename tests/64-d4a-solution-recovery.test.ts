@@ -20,6 +20,8 @@ import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { SolutionInstaller, packageSolution, type SolutionInstallationRecord } from '../packages/runtime/solution-packages.js';
 import { OntologyClient, OntologyHttpError } from '../packages/sdk/client.js';
+import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { fixture } from './platform-fixture.js';
 
 const id = 'RecoveryFixture';
@@ -378,7 +380,8 @@ test('guarded Solution evidence fences live writes, policy and Object Set drift 
   assert.equal((await sdk.getSolutionInstallation<SolutionInstallationRecord>(pendingUnsafe.installation.id)).state, 'upgrade_prepared');
 });
 
-test('maintenance migration preserves alignment, retires only the pinned preparation and requires fresh evidence', async t => {
+for (const refresh of [false, true]) test(
+  `maintenance migration preserves alignment and requires exact ${refresh ? 'refreshed' : 'original'} evaluation pins`, async t => {
   const f = await fixture();
   t.after(f.close);
   const { db, schema: s, capabilities } = f;
@@ -402,9 +405,13 @@ test('maintenance migration preserves alignment, retires only the pinned prepara
   const aligned = await installer.alignInstallation(access, meta, capabilities, access, original);
   const guard = {
     evaluationPlanDigest: digest('pinned plan'), evaluationPolicyDigest: digest({ ontology: id, requiredPolicies: [] }),
-    evaluationSuites: [{ id: randomUUID(), revision: 1, trialDigest: digest('trial') }],
+    evaluationSuites: ['trial', 'second'].map(name => ({ id: randomUUID(), revision: 1, trialDigest: digest(name),
+      set: { id: randomUUID(), revision: 3, digest: digest(name + '-set') } })),
   };
-  const prepare = () => installer.prepareUpgrade(access, meta, capabilities, access, target, overlay, guard);
+  const updated = { ...guard, evaluationPlanDigest: digest('new plan'),
+    evaluationSuites: guard.evaluationSuites.map(suite => ({ ...suite, revision: 2, trialDigest: digest(suite.trialDigest) })) };
+  const approved = refresh ? updated : guard;
+  const prepare = (pins = guard) => installer.prepareUpgrade(access, meta, capabilities, access, target, overlay, pins);
   const { installation: pending } = await prepare();
   db.setOntologyRuntimeId(id, digest('runtime two'));
   const via = await meta.publish(resident, capabilities, access);
@@ -420,6 +427,7 @@ test('maintenance migration preserves alignment, retires only the pinned prepara
       expectedEvaluationPlanDigest: guard.evaluationPlanDigest },
     archiveDigest: digest('signed archive'), changeRequestId: randomUUID(), planDigest: digest('approved migration'),
     reason: 'preserve anchor and re-evaluate',
+    ...(refresh ? { newEvaluationGuard: updated } : {}),
   };
   const approval = { changeRequestId: input.changeRequestId, planDigest: input.planDigest, requestedBy: 'operator',
     approvedBy: 'reviewer', expiresAt: new Date(Date.now() + 60_000).toISOString() };
@@ -435,6 +443,16 @@ test('maintenance migration preserves alignment, retires only the pinned prepara
   await assert.rejects(migrate(input, { ...approval, approvedBy: 'Operator' }), /independent approval/);
   await assert.rejects(migrate(input, { ...approval, planDigest: digest('wrong') }), /independent approval/);
   await assert.rejects(migrate(input, { ...approval, expiresAt: new Date(0).toISOString() }), /independent approval/);
+  const { newEvaluationGuard: _refresh, ...originalInput } = input;
+  await assert.rejects(migrate(refresh ? originalInput : { ...input, newEvaluationGuard: updated }, approval), /exact scope/);
+  for (const invalid of [
+    { ...updated, evaluationPolicyDigest: digest('different') },
+    { ...updated, evaluationPlanDigest: guard.evaluationPlanDigest },
+    { ...updated, evaluationSuites: updated.evaluationSuites.slice(1) },
+    { ...updated, evaluationSuites: updated.evaluationSuites.map(suite => ({ ...suite, id: randomUUID() })) },
+    { ...updated, evaluationSuites: updated.evaluationSuites.map(suite => ({ ...suite, revision: 3 })) },
+    { ...updated, evaluationSuites: updated.evaluationSuites.map(suite => ({ ...suite, set: { ...suite.set, revision: 4 } })) },
+  ]) await assert.rejects(migrate({ ...input, newEvaluationGuard: invalid }, approval), /pinned evidence refresh/);
   await db.query(`UPDATE ${s}.releases SET bindings='{}' WHERE digest=$1`, [via.release]);
   await assert.rejects(migrate(), /runtime-only/);
   await db.query(`UPDATE ${s}.releases SET bindings=(SELECT bindings FROM ${s}.releases WHERE digest=$1) WHERE digest=$2`,
@@ -462,11 +480,56 @@ test('maintenance migration preserves alignment, retires only the pinned prepara
   await assert.rejects(db.query(`DELETE FROM ${s}.solution_alignment_successors`), /append-only/);
   await assert.rejects(migrate({ ...input, archiveDigest: digest('other archive') }), /already consumed/);
   await assert.rejects(installer.prepareUpgrade(access, meta, capabilities, access, target, overlay), /fresh guarded/);
-  const fresh = await prepare();
+  assert.deepEqual(audit.rows[0]!.evidence.evaluationGuard, approved);
+  await assert.rejects(prepare({ ...approved, evaluationPlanDigest: digest('replacement') }), /exact approved plan/);
+  await assert.rejects(prepare({ ...approved, evaluationSuites: approved.evaluationSuites.slice(0, 1) }), /exact approved plan/);
+  await assert.rejects(prepare(refresh ? guard : updated), /exact approved plan/);
+  assert.equal((await db.query(`SELECT 1 FROM ${s}.solution_installations WHERE state='upgrade_prepared'`)).rowCount, 0);
+  const fresh = await prepare(approved);
+  assert.deepEqual(fresh.installation.details.evaluationGuard, approved);
   assert.notEqual(fresh.installation.id, pending.id);
   assert.notEqual(fresh.installation.ontologyRelease, pending.ontologyRelease);
   assert.equal(fresh.installation.details.alignmentBundleDigest, result.alignment.bundleDigest);
   await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, fresh.installation.id), /evaluation/i);
   await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, pending.id), /evaluation/i);
   assert.equal((await meta.active()).release, next.release);
+});
+
+test('online successor storage gives the separate catalog append rights and refuses tenant inserts even with blanket grants', async t => {
+  const { db, schema: s, close } = await fixture();
+  const suffix = randomUUID().replaceAll('-', '');
+  const catalog = 'cat_' + suffix;
+  const tenant = 'app_' + suffix;
+  const table = s + '.solution_alignment_successors';
+  t.after(async () => {
+    try {
+      await db.query(`DROP SCHEMA IF EXISTS ${s} CASCADE; DROP ROLE IF EXISTS ${catalog}, ${tenant}`);
+    } finally { await close(); }
+  });
+  await installOwnerIsolation(db);
+  await db.query(`
+    DROP TABLE ${table};
+    DROP FUNCTION ${s}.guard_alignment_successor();
+    DELETE FROM ${s}.schema_migrations WHERE id='solution-alignment-runtime-successors';
+    CREATE ROLE ${catalog} NOLOGIN BYPASSRLS;
+    CREATE ROLE ${tenant} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${s} TO ${catalog}, ${tenant};
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${s} TO ${catalog}, ${tenant};
+  `);
+  const migration = await upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(migration.applied.includes('solution-alignment-runtime-successors'));
+  const grants = await db.query(`SELECT has_table_privilege($1,$3,'INSERT') AS append,
+    has_table_privilege($1,$3,'UPDATE,DELETE,TRUNCATE') AS mutate, has_table_privilege($2,$3,'SELECT') AS read,
+    has_table_privilege($2,$3,'INSERT') AS tenant_append`, [catalog, tenant, table]);
+  assert.deepEqual(grants.rows, [{ append: true, mutate: false, read: true, tenant_append: false }]);
+  const append = (role: string) => db.transaction(async tx => {
+    await db.query(`SET LOCAL ROLE ${role}`, [], tx);
+    // Exercise the statement trigger without manufacturing a false receipt.
+    await db.query(`INSERT INTO ${table} SELECT * FROM ${table} WHERE false`, [], tx);
+  });
+  await append(catalog);
+  await db.query(`GRANT INSERT ON ALL TABLES IN SCHEMA ${s} TO ${tenant}`);
+  await assert.rejects(append(tenant), /Only the trusted catalog/);
+  const again = await upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(again.skipped.includes('solution-alignment-runtime-successors'));
 });

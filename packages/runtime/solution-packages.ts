@@ -6,7 +6,7 @@ import { Conflict, InvalidInput, NotFound, digest, requireScope } from '../core/
 import { Ontology } from '../ontology/model.js';
 import { ontologyName, type OntologyDocument } from '../ontology/schema.js';
 import { evaluationActor, readSolutionEvaluationGuard, requireSolutionEvidence, solutionEvaluationGuard, staleEvidence, type SolutionEvaluationGuard } from './solution-evaluation-evidence.js';
-import { lockRuntimeSuccessors, retirePrepared, verifiedApproval } from './solution-alignment-successors.js';
+import { lockRuntimeSuccessors, migrationGuard, retirePrepared, verifiedApproval } from './solution-alignment-successors.js';
 import { Access } from './access.js';
 import {
   CandidateBundles,
@@ -183,6 +183,7 @@ const alignmentMigration = alignSolutionInstallationSchema.extend({
   expectedAlignmentRelease: digestHexSchema,
   expectedAlignmentBundleDigest: digestHexSchema,
   expectedReleaseChain: z.array(digestHexSchema).min(2).max(128),
+  newEvaluationGuard: solutionEvaluationGuard.optional(),
   prepared: z.strictObject({
     installationId: z.uuid(), release: digestHexSchema, bundleDigest: digestHexSchema, expectedEvaluationPlanDigest: digestHexSchema,
   }),
@@ -720,11 +721,25 @@ export const solutionAlignmentSuccessorDdl = (s: string) => solutionReceiptTable
   evidence jsonb NOT NULL,
   CHECK (ontology_release <> previous_release)
 `, "ARRAY['SELECT']", `
-    CREATE FUNCTION ${s}.deny_alignment_successor_mutation() RETURNS trigger LANGUAGE plpgsql AS $immutable$
-      BEGIN RAISE EXCEPTION 'Solution alignment successors are append-only'; END;
+    -- Only propagate write access to an existing catalog writer, never to a tenant or PUBLIC.
+    FOR permission IN
+      SELECT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid=a.grantee
+      WHERE c.oid='${s}.solution_installations'::regclass AND a.privilege_type='INSERT' AND r.rolbypassrls
+    LOOP
+      EXECUTE format('GRANT INSERT ON TABLE ${s}.solution_alignment_successors TO %I', permission.rolname);
+    END LOOP;
+    CREATE FUNCTION ${s}.guard_alignment_successor() RETURNS trigger LANGUAGE plpgsql AS $immutable$
+      BEGIN
+        IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'Solution alignment successors are append-only'; END IF;
+        IF row_security_active(TG_RELID) OR NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_class c ON c.oid=TG_RELID
+          WHERE r.rolname=current_user AND (r.rolsuper OR r.rolbypassrls OR r.oid=c.relowner)
+        ) THEN RAISE EXCEPTION 'Only the trusted catalog may append an alignment successor'; END IF;
+        RETURN NULL;
+      END;
     $immutable$;
-    CREATE TRIGGER immutable_alignment_successor BEFORE UPDATE OR DELETE OR TRUNCATE ON ${s}.solution_alignment_successors
-      FOR EACH STATEMENT EXECUTE FUNCTION ${s}.deny_alignment_successor_mutation();
+    CREATE TRIGGER immutable_alignment_successor BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON ${s}.solution_alignment_successors
+      FOR EACH STATEMENT EXECUTE FUNCTION ${s}.guard_alignment_successor();
 `);
 
 export async function initializeSolutionPackages(db: Database): Promise<void> {
@@ -1169,11 +1184,13 @@ export class SolutionInstaller {
         || solutionEvaluationGuard.parse(pending.details.evaluationGuard).evaluationPlanDigest !== p.expectedEvaluationPlanDigest) {
         throw new Conflict('Expected the exact preactivation evaluation guard and alignment');
       }
+      const evaluationGuard = migrationGuard(pending.details.evaluationGuard, input.newEvaluationGuard);
+      if (digest(await this.bundles.getFullPolicy(access, live, tx)) !== evaluationGuard.evaluationPolicyDigest) throw staleEvidence();
       const approval = await verifiedApproval(this.db, tx, input, verifyApproval);
       const alignment = await this.makeAlignment(access, anchor, resolved, live, tx);
       await retirePrepared(this.db, tx, input, anchor.owner, access.actorOwner, approval.approvedBy, asCatalog);
       const evidence = { approval, archiveDigest: input.archiveDigest, releaseChain: input.expectedReleaseChain,
-        previousBundleDigest: old.bundleDigest, reason: input.reason, prepared: p };
+        previousBundleDigest: old.bundleDigest, reason: input.reason, prepared: p, evaluationGuard };
       const appended = await asCatalog(() => this.db.query(
         `INSERT INTO ${s}.solution_alignment_successors
          (installation_id,owner,previous_release,ontology_release,prepared_id,request_id,input_digest,receipt,evidence)
@@ -1199,14 +1216,16 @@ export class SolutionInstaller {
       if (guard && digest(await this.bundles.getFullPolicy(access, active, tx)) !== guard.evaluationPolicyDigest) throw staleEvidence();
       const alignment = await this.alignment(previous, tx);
       if (active.release !== (alignment?.ontologyRelease ?? previous.ontologyRelease)) throw new Conflict('Live Ontology no longer matches the installed Solution release');
-      if (alignment && !guard) {
-        const migrated = await this.db.query(
-          `SELECT 1 FROM ${this.db.schema}.solution_alignment_successors a
+      if (alignment) {
+        const { rows: [migrated] } = await this.db.query(
+          `SELECT a.evidence->'evaluationGuard' AS guard FROM ${this.db.schema}.solution_alignment_successors a
            JOIN ${this.db.schema}.solution_installations p ON p.id=a.prepared_id AND p.owner=a.owner
            WHERE a.installation_id=$1 AND a.ontology_release=$2 AND p.solution_config_digest=$3`,
           [previous.id, active.release, resolved.solutionConfigDigest], tx,
         );
-        if (migrated.rowCount) throw new Conflict('Migrated upgrade requires a fresh guarded evaluation');
+        if (migrated && (!guard || digest(migrated.guard) !== digest(guard))) {
+          throw new Conflict('Migrated upgrade requires a fresh guarded evaluation under the exact approved plan and suites');
+        }
       }
       const { rows } = await this.db.query(
         `SELECT * FROM ${this.db.schema}.solution_installations
