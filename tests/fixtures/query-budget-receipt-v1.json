@@ -1,0 +1,26 @@
+{
+  "budget_ref": {
+    "version": 1,
+    "tenant_id": "00000000-0000-4000-8000-000000000001",
+    "actor_id": "oidc|example-operator",
+    "installation_id": "foundry-fixture",
+    "ontology_id": "FixtureOntology",
+    "original_run_id": "00000000-0000-4000-8000-000000000002",
+    "root_grant_id": "00000000-0000-4000-8000-000000000003",
+    "child_grant_id": "00000000-0000-4000-8000-000000000004",
+    "operation_id": "00000000-0000-4000-8000-000000000005",
+    "attempt_id": "00000000-0000-4000-8000-000000000006",
+    "reservation_generation": 1,
+    "lease_id": "00000000-0000-4000-8000-000000000007",
+    "lease_expires_at_unix_ms": 1800000002000,
+    "deadline_unix_ms": 1800000003000,
+    "intent_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "receipt_id": "00000000-0000-4000-8000-000000000008",
+  "outcome": "failed",
+  "usage": {
+    "cpu_ms": 0,
+    "scanned_bytes": 4096,
+    "spill_bytes": 5
+  }
+}
