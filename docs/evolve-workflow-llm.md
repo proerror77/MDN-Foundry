@@ -29,3 +29,9 @@ Keep the request ID and original input until the receipt arrives. Retrying with 
 ## Rollout gates
 
 The local fixture proves admission, revision pinning, driver handoff, clearance enforcement and Scenario readback with a synthetic model. Production admission requires Forge driver integration, the deployed inventory and Section 9 parity and recovery evidence, and separately authorized rollout. Real provider sends also depend on Wave 1 item 132 / PR-W1-2 reservation and delivery gates and the Item 137 budget authority decision.
+
+## Structural changes and runtime evidence
+
+Keep structural edits separate from the cognitive candidate path. A structural preview pins the workflow and its published revision and validates the complete ordered Action list, including bindings to earlier steps. The proposal retains its merge, reviewer and validation controls. An isolated draft is a separate review target. Never publish a structural draft on the strength of a prompt trial.
+
+Publication history establishes which revision was active. Its adoption requires execution evidence from that publication, excluding drafts, queued work from an earlier generation and other owners. Check both the baseline and the candidate before interpreting a difference. A rollback recommendation must carry the current publication generation and still requires an explicit authorized operator decision. Missing historical evidence cannot support an automatic decision.
