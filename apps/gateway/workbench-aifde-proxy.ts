@@ -1841,6 +1841,11 @@ export function mountWorkbenchAiFdeProxy(
     return { ok: true, authHeader: operatorAuth, reviewerMode: 'caller_bearer' };
   };
 
+  // Agents authenticates the ingress peer and resolves membership from this subject.
+  // Never pass browser-supplied identity or roles through the shared operator bridge.
+  const evolveSubject = (path: string, actor: Principal): Record<string, string> =>
+    path.startsWith('/api/evolve/') ? { 'X-Mdn-Agents-Subject': actor.owner } : {};
+
   const forwardUpstream = async (
     req: Request,
     res: Response,
@@ -1874,6 +1879,7 @@ export function mountWorkbenchAiFdeProxy(
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
+      ...evolveSubject(opts.apiPath, opts.actor),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;
@@ -2370,6 +2376,7 @@ export function mountWorkbenchAiFdeProxy(
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
       ...(opts.extraHeaders ?? {}),
+      ...evolveSubject(opts.apiPath, opts.actor),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;

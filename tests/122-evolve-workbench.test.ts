@@ -35,8 +35,10 @@ test('Evolve gateway binds recommendation operations to requester, installation 
   const id = randomUUID();
   const session_id = randomUUID();
   const run = { id, created_by: 'operator', target: { ...target } };
+  const identities: {subject?: string | string[]; roles?: string | string[]}[] = [];
   const calls: { path: string; body: unknown; actor: unknown; auth: unknown }[] = [];
   const baseUrl = await listen(t, createServer(async (req, res) => {
+    identities.push({subject: req.headers['x-mdn-agents-subject'], roles: req.headers['x-mdn-agents-roles']});
     const body = [];
     for await (const chunk of req) body.push(chunk);
     calls.push({ path: req.url!, body: body.length ? JSON.parse(Buffer.concat(body).toString('utf8')) : undefined,
@@ -53,7 +55,8 @@ test('Evolve gateway binds recommendation operations to requester, installation 
   const origin = await listen(t, createServer(app));
   const post = async (path: string, body: unknown, status: number) => {
     const response = await fetch(origin + '/workbench/aifde/evolve/runs' + path, {
-      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer local' },
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer local',
+        'x-mdn-agents-subject': 'browser-override', 'x-mdn-agents-roles': 'untrusted', 'x-foundry-actor': 'browser-actor' },
       body: JSON.stringify(body),
     });
     assert.equal(response.status, status, await response.text());
@@ -75,6 +78,7 @@ test('Evolve gateway binds recommendation operations to requester, installation 
     assert.equal(calls.at(-2)?.path, '/api/evolve/runs/' + id);
     assert.deepEqual(calls.at(-1), { path: '/api/evolve/runs' + prefix + action, body, actor: 'operator', auth: 'Bearer fixture-upstream' });
   }
+  await post('/' + id + '/execute', {}, 200);
   run.created_by = 'another-human';
   await post(prefix + 'handoff-ontology', { session_id }, 403);
   run.created_by = 'operator';
@@ -84,4 +88,38 @@ test('Evolve gateway binds recommendation operations to requester, installation 
   run.target.mcp_server_id = 'other-server';
   await post(prefix + 'inspect-adoption', {}, 403);
   assert.ok(calls.slice(-3).every(call => call.body === undefined));
+  assert.ok(identities.every(h => h.subject === 'operator' && h.roles === undefined));
+  const response = await fetch(origin + '/workbench/aifde/eval/datasets');
+  assert.equal(response.status, 200);
+  assert.equal(calls.at(-1)?.path, '/api/eval/datasets');
+  assert.deepEqual(identities.at(-1), {subject: undefined, roles: undefined});
+});
+
+test('Lost synchronous execute responses only trigger bounded readback of the original run', async () => {
+  const { executeEvolveOnce } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
+  const id = randomUUID();
+  const path = '/evolve/runs/' + id;
+  const calls: string[] = [];
+  const timeout = Object.assign(new Error('timeout'), { status: 504 });
+  const observed = await executeEvolveOnce(async (url: string, options: RequestInit) => {
+    calls.push(url);
+    if (options.method === 'POST') throw timeout;
+    assert.ok(options.signal);
+    return { run: { id, status: 'running' } };
+  }, id);
+  assert.deepEqual(calls, [path + '/execute', path]);
+  assert.equal(observed.detail.run.status, 'running');
+  calls.length = 0;
+  const unknown = await executeEvolveOnce(async (url: string, options: RequestInit) => {
+    calls.push(url);
+    if (options.method === 'POST') throw timeout;
+    if (calls.length === 2) return { run: { id: randomUUID(), status: 'applied' } };
+    if (calls.length === 3) return { run: { id, status: 'created' } };
+    throw new Error('read unavailable');
+  }, id);
+  assert.equal(unknown.detail.run.status, 'unconfirmed');
+  assert.deepEqual(calls, [path + '/execute', path, path, path]);
+  await assert.rejects(executeEvolveOnce(async () => {
+    throw Object.assign(new Error('denied'), { status: 403 });
+  }, id), /denied/);
 });

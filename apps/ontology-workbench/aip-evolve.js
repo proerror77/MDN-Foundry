@@ -49,6 +49,7 @@ export const EVOLVE_SPECIALIST_ROLES = [
 ];
 
 export const EVOLVE_RUN_STATUS_META = {
+  unconfirmed: { label: '执行状态待确认', enLabel: 'Unconfirmed', tone: 'warning' },
   created: { label: '已创建', enLabel: 'Created', tone: 'neutral' },
   running: { label: '运行中', enLabel: 'Running', tone: 'info' },
   proposal_ready: { label: '提案就绪', enLabel: 'Proposal Ready', tone: 'warning' },
@@ -288,6 +289,26 @@ function statusPill(element, text, tone = 'neutral') {
   return element('span', { class: `evolve-pill evolve-pill-${tone}` }, text);
 }
 
+// A lost execute response may conceal an accepted run. Only read back the same ID.
+export async function executeEvolveOnce(request, runId) {
+  const path = '/evolve/runs/' + encodeURIComponent(runId);
+  try {
+    await request(path + '/execute', { method: 'POST', body: {} });
+    return { confirmed: true };
+  } catch (error) {
+    if (error.status && error.status < 500 && error.status !== 408) throw error;
+  }
+  for (const delay of [0, 500, 1500]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const detail = await request(path, { signal: AbortSignal.timeout(4000) }).catch(() => null);
+    const run = detail?.run ?? detail;
+    if (run?.id === runId && run.status && run.status !== 'created') {
+      return { confirmed: false, detail };
+    }
+  }
+  return { confirmed: false, detail: { run: { id: runId, status: 'unconfirmed' } } };
+}
+
 export async function renderAipEvolvePage(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state } = ctx;
 
@@ -341,6 +362,7 @@ export async function renderAipEvolvePage(container, ctx) {
     const { method = 'GET', body, headers = {} } = options;
     const response = await fetch('/workbench/aifde' + path, {
       method,
+      signal: options.signal,
       headers: {
         ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
         Accept: 'application/json',
@@ -491,6 +513,23 @@ export async function renderAipEvolvePage(container, ctx) {
 
     ui.view = targetView;
     render();
+  };
+
+  const executeAndRefresh = async (runId) => {
+    const outcome = await executeEvolveOnce(aifdeFetch, runId);
+    if (outcome.confirmed) {
+      await loadBootstrapData();
+      await loadRunContext(runId, 'run');
+      return;
+    }
+    ui.activeRunId = runId;
+    ui.activeRunDetail = outcome.detail;
+    ui.activeGraph = ui.activeReceipt = ui.activeBaseSnapshot = ui.activeCandidateSnapshot = null;
+    ui.lastApplyOutcome = null;
+    ui.view = 'run';
+    render();
+    const run = outcome.detail.run ?? outcome.detail;
+    notice('执行响应中断。原运行 ' + runId + ' 当前状态为' + formatEvolveStatus(run.status).label + '，请刷新进度。');
   };
 
   const renderConnectionBanner = () => {
@@ -973,16 +1012,7 @@ export async function renderAipEvolvePage(container, ctx) {
         const runId = created?.id ?? created?.run?.id;
         if (!runId) throw new Error('创建 AIP Evolve 运行未返回 run id');
         ui.draft.specialistModel = null;
-        // A rejected model invocation must not be presented as a successful launch.
-        try {
-          await aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/execute`, { method: 'POST', body: {} });
-        } catch (error) {
-          await loadRunContext(runId, 'run');
-          throw error;
-        }
-        await loadBootstrapData();
-        await loadRunContext(runId, 'run');
-        notice('已启动 AIP Evolve 多专家编排运行');
+        await executeAndRefresh(runId);
       },
       'primary',
     );
@@ -1100,12 +1130,8 @@ export async function renderAipEvolvePage(container, ctx) {
         render();
       }),
       button('刷新进度', () => loadRunContext(ui.activeRunId, 'run')),
-      run.status === 'created' || run.status === 'running'
-        ? button('执行下一轮迭代', async () => {
-            await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/execute`, { method: 'POST', body: {} });
-            await loadRunContext(ui.activeRunId, 'run');
-            notice('已完成本轮迭代执行');
-          })
+      run.status === 'created'
+        ? button('执行下一轮迭代', () => executeAndRefresh(ui.activeRunId))
         : null,
       hasProposal
         ? button('查看演进提案与证据 →', () => loadRunContext(ui.activeRunId, 'proposal'), 'primary')
