@@ -31,6 +31,18 @@ import type { Database, Sql } from './database.js';
 import { appendTrace } from './execution-trace.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
 import type { PublishedOntology } from './metadata.js';
+import {
+  ModelEgressGateway,
+  OutcomeUnknownError,
+  configuredModelEgress,
+  estimateCostMicrousd,
+  estimateTokensFromUnknown,
+  isProvablyPreConnectError,
+  type BudgetReconcileActual,
+  type BudgetReconcileOutcome,
+  type BudgetReservationStatus,
+} from './model-egress.js';
+import type { ProviderResilience } from './provider-budgets.js';
 
 /**
  * Governed External Compute & Model Endpoint Registry.
@@ -730,6 +742,8 @@ export interface ComputeInvocationRecord {
   modelBindingId: string | null;
   servedModelArtifactDigest?: string | null;
   servedDigestMismatch?: boolean;
+  budgetReservationId?: string | null;
+  ledgerEntryId?: string | null;
   durationMs: number;
   result: unknown;
   error: string | null;
@@ -747,6 +761,8 @@ export interface ComputeRegistryOptions {
   dnsLookup?: DataConnectionDnsLookup;
   outcomeSqlitePath?: string;
   outcomeStore?: SqliteMlOutcomeStore;
+  modelEgress?: ModelEgressGateway;
+  resilience?: ProviderResilience;
 }
 
 const VALID_JSON_SCHEMA_TYPES = new Set([
@@ -1239,6 +1255,8 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       model_name text,
       model_version text,
       model_binding_id uuid,
+      budget_reservation_id text,
+      ledger_entry_id text,
       request_payload jsonb,
       duration_ms integer NOT NULL DEFAULT 0,
       result jsonb,
@@ -1264,6 +1282,10 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       ADD COLUMN IF NOT EXISTS model_version text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS model_binding_id uuid;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS budget_reservation_id text;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS ledger_entry_id text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS request_payload jsonb;
     ALTER TABLE ${s}.compute_invocations
@@ -1398,6 +1420,8 @@ function mapInvocationRow(
     modelName: row.model_name ? String(row.model_name) : null,
     modelVersion: row.model_version ? String(row.model_version) : null,
     modelBindingId: row.model_binding_id ? String(row.model_binding_id) : null,
+    ...(row.budget_reservation_id ? { budgetReservationId: String(row.budget_reservation_id) } : {}),
+    ...(row.ledger_entry_id ? { ledgerEntryId: String(row.ledger_entry_id) } : {}),
     durationMs: Number(row.duration_ms),
     result: row.result ?? null,
     error: row.error ? String(row.error) : null,
@@ -1955,22 +1979,19 @@ async function pinnedHttpRequestJson(
     req.on('socket', socket => {
       if (url.protocol === 'https:') {
         const tlsSocket = socket as TLSSocket;
-        if (tlsSocket.authorized || (!tlsSocket.connecting && tlsSocket.encrypted)) {
+        if (tlsSocket.authorized && tlsSocket.readyState === 'open') {
           requestSent = true;
         } else {
           socket.once('secureConnect', () => {
             requestSent = true;
           });
         }
-      } else if (!socket.connecting) {
+      } else if (socket.readyState === 'open') {
         requestSent = true;
       } else {
         socket.once('connect', () => {
           requestSent = true;
         });
-      }
-      if ((socket.bytesWritten ?? 0) > 0) {
-        requestSent = true;
       }
     });
 
@@ -1987,7 +2008,7 @@ async function pinnedHttpRequestJson(
         finish(err);
         return;
       }
-      const sent = requestSent || ((req.socket?.bytesWritten ?? 0) > 0);
+      const sent = isProvablyPreConnectError(err) ? false : requestSent;
       finish(new ComputeTransportError(err.message, sent, !sent, { cause: err }));
     });
     if (method === 'POST' && bodyBytes !== undefined) {
@@ -2144,6 +2165,7 @@ export class ComputeRegistry {
   private readonly dnsLookup: DataConnectionDnsLookup;
   private readonly sqliteOutcomeStore?: SqliteMlOutcomeStore;
   private readonly ownsSqliteOutcomeStore: boolean;
+  private readonly modelEgress: ModelEgressGateway;
 
   constructor(private readonly db: Database, options: ComputeRegistryOptions = {}) {
     this.secrets = options.secrets;
@@ -2152,6 +2174,7 @@ export class ComputeRegistry {
     this.sqliteOutcomeStore = options.outcomeStore
       ?? (options.outcomeSqlitePath ? new SqliteMlOutcomeStore(options.outcomeSqlitePath) : undefined);
     this.ownsSqliteOutcomeStore = !options.outcomeStore && Boolean(options.outcomeSqlitePath);
+    this.modelEgress = options.modelEgress ?? configuredModelEgress(db, { resilience: options.resilience });
   }
 
   async close(): Promise<void> {
@@ -3810,67 +3833,167 @@ export class ComputeRegistry {
 
     const inputDigest = digest(input.input);
 
-    // 1. Persist intent atomically with any active immutable EndpointModelBinding BEFORE any outbound HTTP call!
-    const persistIntent = async (tx: Sql): Promise<{
-      replay?: ComputeInvocationRecord;
-      requestPayload?: Record<string, unknown>;
-      boundModel?: { bindingId: string; artifactDigest: string; modelName: string; modelVersion: string } | null;
-    }> => {
-      const activeBindingRow = (await this.db.query<Record<string, unknown>>(
-        `SELECT b.id, b.artifact_digest, b.model_name, b.model_version, a.classification AS artifact_classification
-         FROM ${this.db.schema}.ml_endpoint_model_bindings b
-         JOIN ${this.db.schema}.ml_model_artifacts a
-           ON a.id = b.model_artifact_id
-          AND a.owner = b.owner
-          AND a.ontology = b.ontology
-         WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
-         LIMIT 1`,
-        [scopeOwner, model.document.id, ep.id],
-        tx,
-      )).rows[0];
-      let effectiveInvocationClassification = ep.classification;
-      if (activeBindingRow) {
-        const artifactClassification = (activeBindingRow.artifact_classification as Classification) ?? internalClassification;
-        access.requireDataClassification(artifactClassification);
-        effectiveInvocationClassification = combineClassification(ep.classification, artifactClassification);
-        access.requireDataClassification(effectiveInvocationClassification);
+    // 0. Check idempotent replay before reserving budget or mutating DB state.
+    if (input.idempotencyKey) {
+      const existingRow = await this.db.withOwner(access.actorOwner, async () =>
+        (await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.compute_invocations
+           WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND idempotency_key=$4`,
+          [scopeOwner, model.document.id, ep.id, input.idempotencyKey],
+          client,
+        )).rows[0],
+      );
+      if (existingRow) {
+        const existing = mapInvocationRow(existingRow);
+        access.requireDataClassification(existing.classification);
+        if (existing.inputDigest !== inputDigest || existing.functionName !== (input.functionName ?? null)) {
+          throw new Conflict('Idempotency key already used with different input');
+        }
+        return existing;
       }
-      const boundModel = activeBindingRow
-        ? {
-            bindingId: String(activeBindingRow.id),
-            artifactDigest: String(activeBindingRow.artifact_digest).toLowerCase(),
-            modelName: String(activeBindingRow.model_name),
-            modelVersion: String(activeBindingRow.model_version),
-          }
-        : null;
-      const requestPayload: Record<string, unknown> = {
-        invocationId,
-        ontology: model.document.id,
-        ontologyRelease: model.release,
-        endpointRid: ep.rid,
-        functionName: input.functionName ?? null,
-        executionMode: ep.executionMode,
-        ...(boundModel
-          ? {
-              modelArtifactDigest: boundModel.artifactDigest,
-              modelName: boundModel.modelName,
-              modelVersion: boundModel.modelVersion,
-            }
-          : {}),
-        input: input.input,
-      };
+    }
 
-      if (input.idempotencyKey) {
-        const inserted = await this.db.query<Record<string, unknown>>(
+    const previewModel = ep.activeModelBinding
+      ? `${ep.activeModelBinding.modelName}@${ep.activeModelBinding.modelVersion}`
+      : `${ep.name}@${ep.version}`;
+    const estimatedInputTokens = estimateTokensFromUnknown(input.input);
+    const budgetIdempotencyKey = input.idempotencyKey
+      ? `foundry:compute_registry:${scopeOwner}:${model.document.id}:${ep.id}:${input.idempotencyKey}`
+      : `foundry:compute_registry:${invocationId}`;
+
+    // 0b. Enforce unified fail-closed ModelEgress boundary (AiBudgetGate -> Agents Ledger reserve) BEFORE intent/HTTP egress!
+    const egressSession = await this.modelEgress.begin({
+      route: 'compute_registry',
+      provider: ep.name,
+      model: previewModel,
+      owner: scopeOwner,
+      ontologyId: model.document.id,
+      stepId: input.functionName ?? ep.name,
+      actorId: access.actorOwner,
+      agentId: `compute:${ep.name}`,
+      runId: audit?.taskId ?? audit?.requestId ?? invocationId,
+      idempotencyKey: budgetIdempotencyKey,
+      estimate: {
+        input_tokens: estimatedInputTokens,
+        max_output_tokens: 1024,
+        estimated_cost_microusd: estimateCostMicrousd(estimatedInputTokens, 1024),
+      },
+      operation: input.functionName ?? ep.name,
+    });
+
+    try {
+      // 1. Persist intent atomically with any active immutable EndpointModelBinding BEFORE any outbound HTTP call!
+      const persistIntent = async (tx: Sql): Promise<{
+        replay?: ComputeInvocationRecord;
+        requestPayload?: Record<string, unknown>;
+        boundModel?: { bindingId: string; artifactDigest: string; modelName: string; modelVersion: string } | null;
+      }> => {
+        const activeBindingRow = (await this.db.query<Record<string, unknown>>(
+          `SELECT b.id, b.artifact_digest, b.model_name, b.model_version, a.classification AS artifact_classification
+           FROM ${this.db.schema}.ml_endpoint_model_bindings b
+           JOIN ${this.db.schema}.ml_model_artifacts a
+             ON a.id = b.model_artifact_id
+            AND a.owner = b.owner
+            AND a.ontology = b.ontology
+           WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
+           LIMIT 1`,
+          [scopeOwner, model.document.id, ep.id],
+          tx,
+        )).rows[0];
+        let effectiveInvocationClassification = ep.classification;
+        if (activeBindingRow) {
+          const artifactClassification = (activeBindingRow.artifact_classification as Classification) ?? internalClassification;
+          access.requireDataClassification(artifactClassification);
+          effectiveInvocationClassification = combineClassification(ep.classification, artifactClassification);
+          access.requireDataClassification(effectiveInvocationClassification);
+        }
+        const boundModel = activeBindingRow
+          ? {
+              bindingId: String(activeBindingRow.id),
+              artifactDigest: String(activeBindingRow.artifact_digest).toLowerCase(),
+              modelName: String(activeBindingRow.model_name),
+              modelVersion: String(activeBindingRow.model_version),
+            }
+          : null;
+        const requestPayload: Record<string, unknown> = {
+          invocationId,
+          ontology: model.document.id,
+          ontologyRelease: model.release,
+          endpointRid: ep.rid,
+          functionName: input.functionName ?? null,
+          executionMode: ep.executionMode,
+          ...(boundModel
+            ? {
+                modelArtifactDigest: boundModel.artifactDigest,
+                modelName: boundModel.modelName,
+                modelVersion: boundModel.modelVersion,
+              }
+            : {}),
+          input: input.input,
+        };
+
+        if (input.idempotencyKey) {
+          const inserted = await this.db.query<Record<string, unknown>>(
+            `INSERT INTO ${this.db.schema}.compute_invocations
+              (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
+               classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
+               model_artifact_digest, model_name, model_version, model_binding_id,
+               budget_reservation_id, request_payload, duration_ms, actor)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0,$18)
+             ON CONFLICT (owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+             DO NOTHING
+             RETURNING *`,
+            [
+              invocationId,
+              scopeOwner,
+              model.document.id,
+              ep.id,
+              ep.rid,
+              input.functionName ?? null,
+              JSON.stringify(effectiveInvocationClassification),
+              inputDigest,
+              JSON.stringify(ep.outputSchema),
+              ep.configDigest,
+              input.idempotencyKey,
+              boundModel?.artifactDigest ?? null,
+              boundModel?.modelName ?? null,
+              boundModel?.modelVersion ?? null,
+              boundModel?.bindingId ?? null,
+              egressSession.reservation?.reservation_id ?? null,
+              JSON.stringify(requestPayload),
+              access.actorOwner,
+            ],
+            tx,
+          );
+          if (!inserted.rows[0]) {
+            const existingRow = (
+              await this.db.query<Record<string, unknown>>(
+                `SELECT * FROM ${this.db.schema}.compute_invocations
+                 WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND idempotency_key=$4`,
+                [scopeOwner, model.document.id, ep.id, input.idempotencyKey],
+                tx,
+              )
+            ).rows[0];
+            if (!existingRow) {
+              throw new Conflict('Concurrent idempotency claim could not be resolved');
+            }
+            const existing = mapInvocationRow(existingRow);
+            access.requireDataClassification(existing.classification);
+            if (existing.inputDigest !== inputDigest || existing.functionName !== (input.functionName ?? null)) {
+              throw new Conflict('Idempotency key already used with different input');
+            }
+            return { replay: existing };
+          }
+          return { requestPayload, boundModel };
+        }
+
+        await this.db.query(
           `INSERT INTO ${this.db.schema}.compute_invocations
             (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
              classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
              model_artifact_digest, model_name, model_version, model_binding_id,
-             request_payload, duration_ms, actor)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,0,$17)
-           ON CONFLICT (owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
-           DO NOTHING
-           RETURNING *`,
+             budget_reservation_id, request_payload, duration_ms, actor)
+           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,0,$17)`,
           [
             invocationId,
             scopeOwner,
@@ -3882,159 +4005,171 @@ export class ComputeRegistry {
             inputDigest,
             JSON.stringify(ep.outputSchema),
             ep.configDigest,
-            input.idempotencyKey,
             boundModel?.artifactDigest ?? null,
             boundModel?.modelName ?? null,
             boundModel?.modelVersion ?? null,
             boundModel?.bindingId ?? null,
+            egressSession.reservation?.reservation_id ?? null,
             JSON.stringify(requestPayload),
             access.actorOwner,
           ],
           tx,
         );
-        if (!inserted.rows[0]) {
-          const existingRow = (
-            await this.db.query<Record<string, unknown>>(
-              `SELECT * FROM ${this.db.schema}.compute_invocations
-               WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND idempotency_key=$4`,
-              [scopeOwner, model.document.id, ep.id, input.idempotencyKey],
-              tx,
-            )
-          ).rows[0];
-          if (!existingRow) {
-            throw new Conflict('Concurrent idempotency claim could not be resolved');
-          }
-          const existing = mapInvocationRow(existingRow);
-          access.requireDataClassification(existing.classification);
-          if (existing.inputDigest !== inputDigest || existing.functionName !== (input.functionName ?? null)) {
-            throw new Conflict('Idempotency key already used with different input');
-          }
-          return { replay: existing };
-        }
         return { requestPayload, boundModel };
+      };
+
+      const intentOutcome = await this.db.withOwner(access.actorOwner, () =>
+        client ? persistIntent(client) : this.db.transaction(persistIntent),
+      );
+      if (intentOutcome.replay) {
+        await egressSession.cancel('idempotent_replay');
+        return intentOutcome.replay;
+      }
+      if (intentOutcome.boundModel) {
+        headers['x-mdn-model-artifact-digest'] = intentOutcome.boundModel.artifactDigest;
+        headers['x-mdn-model-name'] = intentOutcome.boundModel.modelName;
+        headers['x-mdn-model-version'] = intentOutcome.boundModel.modelVersion;
+      }
+      const requestBody = Buffer.from(JSON.stringify(intentOutcome.requestPayload!), 'utf8');
+
+      // 1b. Pre-send dispatch fence (fail-closed BEFORE outbound provider HTTP call -> releases as unsent on error).
+      try {
+        await egressSession.markDispatching();
+      } catch (dispatchErr) {
+        const dispatchMsg = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
+        const nextStatus = dispatchErr instanceof OutcomeUnknownError ? 'unknown' : 'failed';
+        await this.db.withOwner(access.actorOwner, () =>
+          this.db.query(
+            `UPDATE ${this.db.schema}.compute_invocations
+             SET status=$5, error=$4, completed_at=CASE WHEN $5='failed' THEN clock_timestamp() ELSE NULL END
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND status='pending'`,
+            [invocationId, scopeOwner, model.document.id, dispatchMsg, nextStatus],
+            client,
+          ),
+        ).catch(() => {});
+        throw dispatchErr;
       }
 
-      await this.db.query(
-        `INSERT INTO ${this.db.schema}.compute_invocations
-          (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
-           classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
-           model_artifact_digest, model_name, model_version, model_binding_id,
-           request_payload, duration_ms, actor)
-         VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,0,$16)`,
-        [
-          invocationId,
-          scopeOwner,
-          model.document.id,
-          ep.id,
-          ep.rid,
-          input.functionName ?? null,
-          JSON.stringify(effectiveInvocationClassification),
-          inputDigest,
-          JSON.stringify(ep.outputSchema),
-          ep.configDigest,
-          boundModel?.artifactDigest ?? null,
-          boundModel?.modelName ?? null,
-          boundModel?.modelVersion ?? null,
-          boundModel?.bindingId ?? null,
-          JSON.stringify(requestPayload),
-          access.actorOwner,
-        ],
-        tx,
-      );
-      return { requestPayload, boundModel };
-    };
+      // 2. Dispatch HTTP call and track whether bytes reached the socket (zero auto-retry post-send).
+      const startedAt = Date.now();
+      let status: ComputeInvocationStatus = 'failed';
+      let externalJobId: string | null = null;
+      let parsedResult: unknown = null;
+      let outputDigest: string | null = null;
+      let errorMessage: string | null = null;
+      let outputSchemaError: InvalidInput | undefined;
+      let servedModelArtifactDigest: string | null = null;
+      let servedDigestMismatch = false;
+      let servedDigestMismatchError: Conflict | undefined;
+      let providerStatusCode: number | undefined;
+      let providerRetryAfter: string | undefined;
+      let providerRequestId: string | null = null;
+      let providerError: unknown;
+      let reconcileErrorCode: string | null = null;
+      let transportRequestSent: boolean | undefined;
 
-    const intentOutcome = await this.db.withOwner(access.actorOwner, () =>
-      client ? persistIntent(client) : this.db.transaction(persistIntent),
-    );
-    if (intentOutcome.replay) {
-      return intentOutcome.replay;
-    }
-    if (intentOutcome.boundModel) {
-      headers['x-mdn-model-artifact-digest'] = intentOutcome.boundModel.artifactDigest;
-      headers['x-mdn-model-name'] = intentOutcome.boundModel.modelName;
-      headers['x-mdn-model-version'] = intentOutcome.boundModel.modelVersion;
-    }
-    const requestBody = Buffer.from(JSON.stringify(intentOutcome.requestPayload!), 'utf8');
-
-    // 2. Dispatch HTTP call and track whether bytes reached the socket.
-    const startedAt = Date.now();
-    let status: ComputeInvocationStatus = 'failed';
-    let externalJobId: string | null = null;
-    let parsedResult: unknown = null;
-    let outputDigest: string | null = null;
-    let errorMessage: string | null = null;
-    let outputSchemaError: InvalidInput | undefined;
-    let servedModelArtifactDigest: string | null = null;
-    let servedDigestMismatch = false;
-    let servedDigestMismatchError: Conflict | undefined;
-
-    try {
-      const resp = await pinnedHttpPostJson(parsedUrl, headers, requestBody, {
-        timeoutMs: ep.timeoutMs,
-        maxBytes: ep.maxResponseBytes,
-        allowLocalHttp: this.allowLocalHttp,
-        dnsLookup: this.dnsLookup,
-      });
-      const rawServedHeader = resp.headers['x-mdn-served-model-digest'];
-      servedModelArtifactDigest = typeof rawServedHeader === 'string' && rawServedHeader.trim().length > 0
-        ? rawServedHeader.trim().toLowerCase()
-        : null;
-      if (servedModelArtifactDigest && intentOutcome.boundModel) {
-        servedDigestMismatch = servedModelArtifactDigest !== intentOutcome.boundModel.artifactDigest;
-      }
-      const missingRequiredServedDigest = Boolean(
-        ep.requireVerifiedReload && intentOutcome.boundModel && !servedModelArtifactDigest,
-      );
-
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        status = 'failed';
-        errorMessage = `Compute endpoint responded with HTTP ${resp.statusCode}`;
-      } else if (servedDigestMismatch && ep.requireVerifiedReload) {
-        status = 'failed';
-        servedDigestMismatchError = new Conflict(
-          `Compute endpoint "${ep.name}@${ep.version}" served model artifact digest mismatch: expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)}, server reported ${servedModelArtifactDigest!.slice(0, 12)}`,
-        );
-        errorMessage = servedDigestMismatchError.message;
-      } else if (missingRequiredServedDigest && ep.executionMode !== 'async_callback') {
-        servedDigestMismatch = true;
-        status = 'failed';
-        servedDigestMismatchError = new Conflict(
-          `Compute endpoint "${ep.name}@${ep.version}" requires verified reload but response omitted x-mdn-served-model-digest header (expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)})`,
-        );
-        errorMessage = servedDigestMismatchError.message;
-      } else {
-        const text = resp.body.toString('utf8');
-        let jsonValue: unknown;
-        try {
-          jsonValue = text.length > 0 ? JSON.parse(text) : {};
-        } catch (parseErr) {
-          if (ep.executionMode === 'async_callback') {
-            status = 'unknown';
-            errorMessage = `Compute endpoint returned invalid JSON on 2xx response: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
-          } else {
-            status = 'failed';
-            errorMessage = `Compute endpoint returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
-          }
-          jsonValue = undefined;
+      try {
+        const resp = await pinnedHttpPostJson(parsedUrl, headers, requestBody, {
+          timeoutMs: ep.timeoutMs,
+          maxBytes: ep.maxResponseBytes,
+          allowLocalHttp: this.allowLocalHttp,
+          dnsLookup: this.dnsLookup,
+        });
+        transportRequestSent = resp.requestSent;
+        providerStatusCode = resp.statusCode;
+        providerRetryAfter = resp.headers['retry-after'];
+        providerRequestId = resp.headers['x-request-id'] ?? resp.headers['request-id'] ?? null;
+        const rawServedHeader = resp.headers['x-mdn-served-model-digest'];
+        servedModelArtifactDigest = typeof rawServedHeader === 'string' && rawServedHeader.trim().length > 0
+          ? rawServedHeader.trim().toLowerCase()
+          : null;
+        if (servedModelArtifactDigest && intentOutcome.boundModel) {
+          servedDigestMismatch = servedModelArtifactDigest !== intentOutcome.boundModel.artifactDigest;
         }
-        if (jsonValue !== undefined) {
-          if (ep.executionMode === 'async_callback') {
-            const obj = jsonValue && typeof jsonValue === 'object' ? (jsonValue as Record<string, unknown>) : {};
-            externalJobId = typeof obj.jobId === 'string'
-              ? obj.jobId
-              : (typeof obj.externalJobId === 'string' ? obj.externalJobId : null);
-            status = obj.status === 'succeeded' ? 'succeeded' : (obj.status === 'running' ? 'running' : 'queued');
-            if (status === 'succeeded' && missingRequiredServedDigest) {
-              servedDigestMismatch = true;
+        const missingRequiredServedDigest = Boolean(
+          ep.requireVerifiedReload && intentOutcome.boundModel && !servedModelArtifactDigest,
+        );
+
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+          status = 'failed';
+          errorMessage = `Compute endpoint responded with HTTP ${resp.statusCode}`;
+          reconcileErrorCode = `http_${resp.statusCode}`;
+          providerError = Object.assign(new Error(errorMessage), {
+            status: resp.statusCode,
+            ...(providerRetryAfter ? { retryAfter: providerRetryAfter } : {}),
+          });
+        } else if (servedDigestMismatch && ep.requireVerifiedReload) {
+          status = 'failed';
+          servedDigestMismatchError = new Conflict(
+            `Compute endpoint "${ep.name}@${ep.version}" served model artifact digest mismatch: expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)}, server reported ${servedModelArtifactDigest!.slice(0, 12)}`,
+          );
+          errorMessage = servedDigestMismatchError.message;
+          reconcileErrorCode = 'served_digest_mismatch';
+          providerError = servedDigestMismatchError;
+        } else if (missingRequiredServedDigest && ep.executionMode !== 'async_callback') {
+          servedDigestMismatch = true;
+          status = 'failed';
+          servedDigestMismatchError = new Conflict(
+            `Compute endpoint "${ep.name}@${ep.version}" requires verified reload but response omitted x-mdn-served-model-digest header (expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)})`,
+          );
+          errorMessage = servedDigestMismatchError.message;
+          reconcileErrorCode = 'served_digest_missing';
+          providerError = servedDigestMismatchError;
+        } else {
+          const text = resp.body.toString('utf8');
+          let jsonValue: unknown;
+          try {
+            jsonValue = text.length > 0 ? JSON.parse(text) : {};
+          } catch (parseErr) {
+            if (ep.executionMode === 'async_callback') {
+              status = 'unknown';
+              errorMessage = `Compute endpoint returned invalid JSON on 2xx response: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
+            } else {
               status = 'failed';
-              servedDigestMismatchError = new Conflict(
-                `Compute endpoint "${ep.name}@${ep.version}" requires verified reload but immediate succeeded response omitted x-mdn-served-model-digest header (expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)})`,
-              );
-              errorMessage = servedDigestMismatchError.message;
-            } else if (status === 'succeeded') {
+              errorMessage = `Compute endpoint returned invalid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
+            }
+            reconcileErrorCode = 'invalid_json';
+            providerError = parseErr;
+            jsonValue = undefined;
+          }
+          if (jsonValue !== undefined) {
+            if (ep.executionMode === 'async_callback') {
+              const obj = jsonValue && typeof jsonValue === 'object' ? (jsonValue as Record<string, unknown>) : {};
+              externalJobId = typeof obj.jobId === 'string'
+                ? obj.jobId
+                : (typeof obj.externalJobId === 'string' ? obj.externalJobId : null);
+              status = obj.status === 'succeeded' ? 'succeeded' : (obj.status === 'running' ? 'running' : 'queued');
+              if (status === 'succeeded' && missingRequiredServedDigest) {
+                servedDigestMismatch = true;
+                status = 'failed';
+                servedDigestMismatchError = new Conflict(
+                  `Compute endpoint "${ep.name}@${ep.version}" requires verified reload but immediate succeeded response omitted x-mdn-served-model-digest header (expected ${intentOutcome.boundModel!.artifactDigest.slice(0, 12)})`,
+                );
+                errorMessage = servedDigestMismatchError.message;
+                reconcileErrorCode = 'served_digest_missing';
+                providerError = servedDigestMismatchError;
+              } else if (status === 'succeeded') {
+                try {
+                  validateComputeJsonSchema(ep.outputSchema, jsonValue, 'output');
+                  parsedResult = jsonValue;
+                  outputDigest = digest(parsedResult);
+                } catch (schemaErr) {
+                  status = 'failed';
+                  outputSchemaError = schemaErr instanceof InvalidInput
+                    ? schemaErr
+                    : new InvalidInput(schemaErr instanceof Error ? schemaErr.message : String(schemaErr));
+                  errorMessage = outputSchemaError.message;
+                  reconcileErrorCode = 'output_schema_invalid';
+                  providerError = outputSchemaError;
+                }
+              } else {
+                parsedResult = jsonValue;
+                outputDigest = digest(parsedResult);
+              }
+            } else {
               try {
                 validateComputeJsonSchema(ep.outputSchema, jsonValue, 'output');
+                status = 'succeeded';
                 parsedResult = jsonValue;
                 outputDigest = digest(parsedResult);
               } catch (schemaErr) {
@@ -4043,155 +4178,293 @@ export class ComputeRegistry {
                   ? schemaErr
                   : new InvalidInput(schemaErr instanceof Error ? schemaErr.message : String(schemaErr));
                 errorMessage = outputSchemaError.message;
+                reconcileErrorCode = 'output_schema_invalid';
+                providerError = outputSchemaError;
               }
-            } else {
-              parsedResult = jsonValue;
-              outputDigest = digest(parsedResult);
-            }
-          } else {
-            try {
-              validateComputeJsonSchema(ep.outputSchema, jsonValue, 'output');
-              status = 'succeeded';
-              parsedResult = jsonValue;
-              outputDigest = digest(parsedResult);
-            } catch (schemaErr) {
-              status = 'failed';
-              outputSchemaError = schemaErr instanceof InvalidInput
-                ? schemaErr
-                : new InvalidInput(schemaErr instanceof Error ? schemaErr.message : String(schemaErr));
-              errorMessage = outputSchemaError.message;
             }
           }
         }
+      } catch (err) {
+        providerError = err;
+        errorMessage = err instanceof Error ? err.message : String(err);
+        if (err instanceof ComputeTransportError) {
+          transportRequestSent = err.requestSent;
+        }
+        if (err instanceof ComputeTransportError && err.requestSent && !err.definitiveFailure) {
+          // Post-send timeout or socket drop: remote job may be running; require explicit reconciliation!
+          status = 'unknown';
+          reconcileErrorCode = 'compute_transport_unknown';
+        } else {
+          status = 'failed';
+          reconcileErrorCode = transportRequestSent === false ? 'compute_transport_unsent' : 'compute_transport_failed';
+        }
       }
-    } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
-      if (err instanceof ComputeTransportError && err.requestSent && !err.definitiveFailure) {
-        // Post-send timeout or socket drop: remote job may be running; require explicit reconciliation!
-        status = 'unknown';
+
+      // 2b. Reconcile reservation with MDN-Agents unified budget ledger (conservative hold on post-send ambiguity!).
+      let budgetReservationId: string | null = egressSession.reservation?.reservation_id ?? null;
+      let ledgerEntryId: string | null = null;
+      let egressOutcome: BudgetReconcileOutcome | undefined;
+      let egressLedgerStatus: BudgetReservationStatus | undefined;
+      let egressReconcilePending: boolean | undefined;
+      let outcomeUnknownError: OutcomeUnknownError | undefined;
+      let actualInputForTrace: number | undefined;
+      let actualOutputForTrace: number | undefined;
+      let actualCostForTrace: number | undefined;
+      if (status === 'succeeded' || status === 'queued' || status === 'running') {
+        const usageRec = parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult)
+          ? (parsedResult as Record<string, unknown>).usage
+          : undefined;
+        const usageObj = usageRec && typeof usageRec === 'object' && !Array.isArray(usageRec)
+          ? (usageRec as Record<string, unknown>)
+          : undefined;
+        const reportedIn = typeof usageObj?.input_tokens === 'number'
+          ? usageObj.input_tokens
+          : (typeof usageObj?.prompt_tokens === 'number' ? usageObj.prompt_tokens : undefined);
+        const reportedOut = typeof usageObj?.output_tokens === 'number'
+          ? usageObj.output_tokens
+          : (typeof usageObj?.completion_tokens === 'number' ? usageObj.completion_tokens : undefined);
+        const reportedCost = typeof usageObj?.actual_cost_microusd === 'number'
+          ? usageObj.actual_cost_microusd
+          : (typeof usageObj?.cost_microusd === 'number' ? usageObj.cost_microusd : undefined);
+        const actualInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : estimatedInputTokens;
+        const actualOutputTokens = reportedOut !== undefined
+          ? Math.max(0, Math.trunc(reportedOut))
+          : estimateTokensFromUnknown(parsedResult);
+        const actualCostMicrousd = reportedCost !== undefined
+          ? Math.max(0, Math.trunc(reportedCost))
+          : estimateCostMicrousd(actualInputTokens, actualOutputTokens);
+        actualInputForTrace = actualInputTokens;
+        actualOutputForTrace = actualOutputTokens;
+        actualCostForTrace = actualCostMicrousd;
+        const actualUsage: Partial<BudgetReconcileActual> & { providerRequestId?: string | null } = {
+          input_tokens: actualInputTokens,
+          output_tokens: actualOutputTokens,
+          actual_cost_microusd: actualCostMicrousd,
+          providerRequestId: providerRequestId
+            ?? (parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult) && typeof (parsedResult as Record<string, unknown>).id === 'string'
+              ? String((parsedResult as Record<string, unknown>).id)
+              : null),
+        };
+        try {
+          const settlement = await egressSession.succeed(actualUsage);
+          budgetReservationId = settlement.reservationId ?? budgetReservationId;
+          ledgerEntryId = settlement.ledgerEntryId;
+          egressOutcome = settlement.outcome;
+          egressLedgerStatus = settlement.ledgerStatus;
+          egressReconcilePending = settlement.reconcilePending;
+        } catch (reconcileErr) {
+          if (reconcileErr instanceof OutcomeUnknownError) {
+            outcomeUnknownError = new OutcomeUnknownError(reconcileErr.message, {
+              code: reconcileErr.code === 'BUDGET_RECONCILE_PENDING' ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN',
+              reservationId: reconcileErr.reservationId,
+              idempotencyKey: reconcileErr.idempotencyKey,
+              reason: reconcileErr.reason,
+              ledgerStatus: reconcileErr.ledgerStatus,
+              cause: reconcileErr,
+              details: { ...(reconcileErr.details ?? {}), invocationId },
+            });
+            status = 'unknown';
+            errorMessage = outcomeUnknownError.message;
+            egressOutcome = 'outcome_unknown';
+            egressLedgerStatus = (reconcileErr.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched';
+            egressReconcilePending = true;
+          } else {
+            throw reconcileErr;
+          }
+        }
       } else {
-        status = 'failed';
+        if (providerStatusCode !== undefined) {
+          egressSession.permit.recordHttpStatus(providerStatusCode, providerRetryAfter);
+        }
+        const settlement = await egressSession.fail(providerError ?? new Error(errorMessage ?? 'compute_failed'), {
+          errorCode: reconcileErrorCode ?? 'compute_failed',
+          recordProviderError: providerStatusCode === undefined,
+          requestSent: transportRequestSent,
+          httpStatus: providerStatusCode,
+          providerRequestId,
+        });
+        budgetReservationId = settlement.reservationId ?? budgetReservationId;
+        ledgerEntryId = settlement.ledgerEntryId;
+        egressOutcome = settlement.outcome;
+        egressLedgerStatus = settlement.ledgerStatus;
+        egressReconcilePending = settlement.reconcilePending;
+        if (settlement.unknownError) {
+          outcomeUnknownError = new OutcomeUnknownError(settlement.unknownError.message, {
+            code: settlement.unknownError.code === 'BUDGET_RECONCILE_PENDING' ? 'BUDGET_RECONCILE_PENDING' : 'OUTCOME_UNKNOWN',
+            reservationId: settlement.unknownError.reservationId,
+            idempotencyKey: settlement.unknownError.idempotencyKey,
+            reason: settlement.unknownError.reason,
+            ledgerStatus: settlement.unknownError.ledgerStatus,
+            cause: settlement.unknownError,
+            details: { ...(settlement.unknownError.details ?? {}), invocationId },
+          });
+          status = 'unknown';
+          errorMessage = outcomeUnknownError.message;
+        }
       }
-    }
 
-    const durationMs = Math.max(0, Date.now() - startedAt);
-    const completedAt = status === 'succeeded' || status === 'failed' ? new Date().toISOString() : null;
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const completedAt = status === 'succeeded' || status === 'failed' ? new Date().toISOString() : null;
 
-    // 3. Settle invocation row (preserving any early async_callback terminal completion!).
-    const settleInvocation = async (tx: Sql): Promise<ComputeInvocationRecord> => {
-      const locked = (
-        await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.compute_invocations
-           WHERE id=$1 AND owner=$2 AND ontology=$3
-           FOR UPDATE`,
-          [invocationId, scopeOwner, model.document.id],
-          tx,
-        )
-      ).rows[0];
-      if (!locked) {
-        throw new NotFound('Compute invocation record disappeared before settlement');
-      }
-      const currentStatus = String(locked.status) as ComputeInvocationStatus;
-      if (currentStatus !== 'pending' || (locked.reconciled_at !== null && locked.reconciled_at !== undefined)) {
-        outputSchemaError = undefined;
-        servedDigestMismatchError = undefined;
-        const { rows: [backfilled] } = await this.db.query<Record<string, unknown>>(
+      // 3. Settle invocation row (preserving any early async_callback terminal completion!).
+      const settleInvocation = async (tx: Sql): Promise<ComputeInvocationRecord> => {
+        const locked = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.db.schema}.compute_invocations
+             WHERE id=$1 AND owner=$2 AND ontology=$3
+             FOR UPDATE`,
+            [invocationId, scopeOwner, model.document.id],
+            tx,
+          )
+        ).rows[0];
+        if (!locked) {
+          throw new NotFound('Compute invocation record disappeared before settlement');
+        }
+        const currentStatus = String(locked.status) as ComputeInvocationStatus;
+        if (currentStatus !== 'pending' || (locked.reconciled_at !== null && locked.reconciled_at !== undefined)) {
+          outputSchemaError = undefined;
+          servedDigestMismatchError = undefined;
+          const { rows: [backfilled] } = await this.db.query<Record<string, unknown>>(
+            `UPDATE ${this.db.schema}.compute_invocations
+             SET external_job_id = COALESCE(external_job_id, $4),
+                 duration_ms = GREATEST(duration_ms, $5),
+                 budget_reservation_id = COALESCE(budget_reservation_id, $6),
+                 ledger_entry_id = COALESCE(ledger_entry_id, $7)
+             WHERE id=$1 AND owner=$2 AND ontology=$3
+             RETURNING *`,
+            [invocationId, scopeOwner, model.document.id, externalJobId, durationMs, budgetReservationId, ledgerEntryId],
+            tx,
+          );
+          return mapInvocationRow(backfilled!);
+        }
+
+        const { rows: [updated] } = await this.db.query<Record<string, unknown>>(
           `UPDATE ${this.db.schema}.compute_invocations
-           SET external_job_id = COALESCE(external_job_id, $4),
-               duration_ms = GREATEST(duration_ms, $5)
+           SET external_job_id=$4,
+               status=$5,
+               output_digest=$6,
+               duration_ms=$7,
+               result=$8,
+               error=$9,
+               completed_at=$10,
+               budget_reservation_id=COALESCE($11, budget_reservation_id),
+               ledger_entry_id=COALESCE($12, ledger_entry_id)
            WHERE id=$1 AND owner=$2 AND ontology=$3
            RETURNING *`,
-          [invocationId, scopeOwner, model.document.id, externalJobId, durationMs],
+          [
+            invocationId,
+            scopeOwner,
+            model.document.id,
+            externalJobId,
+            status,
+            outputDigest,
+            durationMs,
+            parsedResult !== null ? JSON.stringify(parsedResult) : null,
+            errorMessage,
+            completedAt,
+            budgetReservationId,
+            ledgerEntryId,
+          ],
           tx,
         );
-        return mapInvocationRow(backfilled!);
-      }
-
-      const { rows: [updated] } = await this.db.query<Record<string, unknown>>(
-        `UPDATE ${this.db.schema}.compute_invocations
-         SET external_job_id=$4,
-             status=$5,
-             output_digest=$6,
-             duration_ms=$7,
-             result=$8,
-             error=$9,
-             completed_at=$10
-         WHERE id=$1 AND owner=$2 AND ontology=$3
-         RETURNING *`,
-        [
-          invocationId,
-          scopeOwner,
-          model.document.id,
-          externalJobId,
-          status,
-          outputDigest,
-          durationMs,
-          parsedResult !== null ? JSON.stringify(parsedResult) : null,
-          errorMessage,
-          completedAt,
-        ],
-        tx,
-      );
-      return mapInvocationRow(updated!);
-    };
-
-    const settledRecord = await this.db.withOwner(access.actorOwner, () =>
-      client ? settleInvocation(client) : this.db.transaction(settleInvocation),
-    );
-    const enrichedRecord: ComputeInvocationRecord = servedModelArtifactDigest !== null || servedDigestMismatch
-      ? { ...settledRecord, servedModelArtifactDigest, servedDigestMismatch }
-      : settledRecord;
-
-    if (audit?.metrics) {
-      const cbKey = `compute:${ep.name}`;
-      const prev = audit.metrics.callbacks[cbKey] ?? { count: 0, durationMs: 0 };
-      audit.metrics.callbacks[cbKey] = {
-        count: prev.count + 1,
-        durationMs: prev.durationMs + settledRecord.durationMs,
+        return mapInvocationRow(updated!);
       };
-    }
-    if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId || servedDigestMismatch) {
-      const scenarioId = audit?.scenarioId ?? model.scenario;
-      const taskId = audit?.taskId;
-      const requestId = !taskId && !scenarioId ? (audit?.requestId ?? `compute:${settledRecord.id}`) : undefined;
-      await appendTrace(
-        this.db,
-        {
+
+      const settledRecord = await this.db.withOwner(access.actorOwner, () =>
+        client ? settleInvocation(client) : this.db.transaction(settleInvocation),
+      );
+      const enrichedRecord: ComputeInvocationRecord = servedModelArtifactDigest !== null || servedDigestMismatch
+        ? { ...settledRecord, servedModelArtifactDigest, servedDigestMismatch }
+        : settledRecord;
+
+      if (audit?.metrics) {
+        const cbKey = `compute:${ep.name}`;
+        const prev = audit.metrics.callbacks[cbKey] ?? { count: 0, durationMs: 0 };
+        audit.metrics.callbacks[cbKey] = {
+          count: prev.count + 1,
+          durationMs: prev.durationMs + settledRecord.durationMs,
+        };
+      }
+      if (audit?.recordTrace || audit?.taskId || audit?.scenarioId || audit?.requestId || servedDigestMismatch || ledgerEntryId || outcomeUnknownError || (egressSession.ledgerActive && budgetReservationId)) {
+        const scenarioId = audit?.scenarioId ?? model.scenario;
+        const taskId = audit?.taskId;
+        const requestId = !taskId && !scenarioId ? (audit?.requestId ?? `compute:${settledRecord.id}`) : undefined;
+        const traceAnchor = {
           owner: scopeOwner,
           release: model.release,
           projection: model.projection,
           ...(taskId ? { taskId } : {}),
           ...(scenarioId ? { scenarioId } : {}),
           ...(requestId ? { requestId } : {}),
-        },
-        {
-          kind: 'compute',
-          invocationId: settledRecord.id,
-          endpointRid: ep.rid,
-          endpointName: ep.name,
-          endpointKind: ep.kind,
-          ...(input.functionName ? { functionName: input.functionName } : {}),
-          ...(settledRecord.modelArtifactDigest ? { modelArtifactDigest: settledRecord.modelArtifactDigest } : {}),
-          ...(settledRecord.modelName ? { modelName: settledRecord.modelName } : {}),
-          ...(settledRecord.modelVersion ? { modelVersion: settledRecord.modelVersion } : {}),
-          ...(servedModelArtifactDigest ? { servedModelArtifactDigest: servedModelArtifactDigest.slice(0, 128) } : {}),
-          ...(servedModelArtifactDigest !== null || servedDigestMismatch ? { servedDigestMismatch } : {}),
-          status: settledRecord.status,
-          inputDigest: settledRecord.inputDigest,
-          ...(settledRecord.outputDigest ? { outputDigest: settledRecord.outputDigest } : {}),
-          durationMs: settledRecord.durationMs,
-        },
-        client,
-        access.dataRequirements(),
-      );
+          ...((ledgerEntryId || outcomeUnknownError || budgetReservationId) && !taskId ? { externalRunId: settledRecord.id } : {}),
+        };
+        await appendTrace(
+          this.db,
+          traceAnchor,
+          {
+            kind: 'compute',
+            invocationId: settledRecord.id,
+            endpointRid: ep.rid,
+            endpointName: ep.name,
+            endpointKind: ep.kind,
+            ...(input.functionName ? { functionName: input.functionName } : {}),
+            ...(settledRecord.modelArtifactDigest ? { modelArtifactDigest: settledRecord.modelArtifactDigest } : {}),
+            ...(settledRecord.modelName ? { modelName: settledRecord.modelName } : {}),
+            ...(settledRecord.modelVersion ? { modelVersion: settledRecord.modelVersion } : {}),
+            ...(servedModelArtifactDigest ? { servedModelArtifactDigest: servedModelArtifactDigest.slice(0, 128) } : {}),
+            ...(servedModelArtifactDigest !== null || servedDigestMismatch ? { servedDigestMismatch } : {}),
+            status: settledRecord.status,
+            inputDigest: settledRecord.inputDigest,
+            ...(settledRecord.outputDigest ? { outputDigest: settledRecord.outputDigest } : {}),
+            durationMs: settledRecord.durationMs,
+            ...(ledgerEntryId ? { ledgerEntryId } : {}),
+            ...(budgetReservationId ? { budgetReservationId } : {}),
+          },
+          client,
+          access.dataRequirements(),
+        );
+        if (egressSession.ledgerActive && egressOutcome) {
+          await appendTrace(
+            this.db,
+            traceAnchor,
+            {
+              kind: 'model-egress',
+              route: 'compute_registry',
+              provider: ep.name,
+              model: `${ep.name}@${ep.version}`,
+              outcome: egressOutcome,
+              ...(budgetReservationId ? { budgetReservationId } : {}),
+              idempotencyKey: egressSession.idempotencyKey,
+              ...(egressLedgerStatus ? { ledgerStatus: egressLedgerStatus } : {}),
+              ...(egressReconcilePending ? { reconcilePending: true } : {}),
+              ...(ledgerEntryId ? { ledgerEntryId } : {}),
+              ...(actualInputForTrace !== undefined ? { inputTokens: actualInputForTrace } : {}),
+              ...(actualOutputForTrace !== undefined ? { outputTokens: actualOutputForTrace } : {}),
+              ...(actualCostForTrace !== undefined ? { actualCostMicrousd: actualCostForTrace } : {}),
+            },
+            client,
+            access.dataRequirements(),
+          );
+        }
+      }
+      if (outcomeUnknownError) {
+        throw outcomeUnknownError;
+      }
+      if (servedDigestMismatchError) {
+        throw servedDigestMismatchError;
+      }
+      if (outputSchemaError) {
+        throw outputSchemaError;
+      }
+      return enrichedRecord;
+    } catch (err) {
+      if (!(err instanceof OutcomeUnknownError)) {
+        await egressSession.fail(err, { recordProviderError: false });
+      }
+      throw err;
+    } finally {
+      await egressSession.release();
     }
-    if (servedDigestMismatchError) {
-      throw servedDigestMismatchError;
-    }
-    if (outputSchemaError) {
-      throw outputSchemaError;
-    }
-    return enrichedRecord;
   }
 
   async getInvocation(

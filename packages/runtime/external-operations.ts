@@ -43,13 +43,14 @@ export class ExternalOperations {
   private readonly writeBudgets: ActionWriteBudgets;
   private readonly defaultProvider?: string;
   private readonly resilience?: ProviderResilience;
-  private readonly defaultResilience = new ProviderResilience();
+  private readonly defaultResilience: ProviderResilience;
   private readonly budgets?: ProviderBudgets;
 
   constructor(private readonly db: Database, options?: ExternalOperationsOptions) {
     this.writeBudgets = new ActionWriteBudgets(db);
     this.defaultProvider = options?.provider;
     this.resilience = options?.resilience;
+    this.defaultResilience = new ProviderResilience(undefined, { db });
     this.budgets = options?.budgets;
   }
 

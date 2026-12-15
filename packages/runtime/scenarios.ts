@@ -2,7 +2,7 @@ import { ResourceReservations } from './resource-reservations.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, NotFound, digest, type Principal } from '../core/identity.js';
+import { Conflict, LimitExceededError, NotFound, OptimisticLockConflict, digest, type Principal } from '../core/identity.js';
 import { objectRefSchema, type LinkData, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, type Requirement } from './access.js';
 import { Database, type Sql } from './database.js';
@@ -529,7 +529,7 @@ export class Scenarios<Memory = unknown> {
           check(ref.type, properties, fields);
           return Object.fromEntries(fields.filter(field => Object.hasOwn(properties, field)).map(field => [field, properties[field]]));
         };
-        if ((item.live_links?.length ?? 0) > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+        if ((item.live_links?.length ?? 0) > 10000) throw new LimitExceededError('Object relationships exceed the complete snapshot limit', { details: { limit: 10000 } });
         const conflict = objectConflict(item, live, row.journal_steps > 0)
           || item.properties === null && digest(item.live_links) !== digest(item.base_links);
         objects.push({ ref, before: visible(item.base_properties), after: visible(item.properties), editedFields: fields, conflict });
@@ -1078,6 +1078,7 @@ export class Scenarios<Memory = unknown> {
             case 'stored': return graph.readStored(read.ref);
             case 'query': return graph.query(querySchema.parse(read.input));
             case 'follow': return graph.follow(read.ref, read.link, read.as, read.maximum);
+            case 'follow_page': return graph.followPage(read.ref, read.link, read.as, read.options as Parameters<Objects['followPage']>[3]);
             case 'source': return graph.matchesSource(read.ref, read.source);
             case 'set': return new ObjectSets(this.db, read.maximum).evaluate(graph.access, graph.model, read.input, graph.client);
             case 'aggregate': return new ObjectSets(this.db, read.maximum).aggregate(graph.access, graph.model, read.input, graph.client);
@@ -1263,7 +1264,7 @@ export class Scenarios<Memory = unknown> {
         const current = item.live_revision && item.live_properties
           ? { revision: item.live_revision, properties: item.live_properties } : undefined;
         if (current) access.readRow(model, item.type, current.properties);
-        if ((item.live_links?.length ?? 0) > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+        if ((item.live_links?.length ?? 0) > 10000) throw new LimitExceededError('Object relationships exceed the complete snapshot limit', { details: { limit: 10000 } });
         if (item.properties === null && digest(item.live_links) !== digest(item.base_links)) {
           throw new Conflict('Scenario deletion conflicts with current relationships');
         }
@@ -1425,7 +1426,7 @@ export class Scenarios<Memory = unknown> {
       await lockEdits(this.db, model, owner, client);
       await this.resolveAccessibleScenario(access, model, id, client, true);
       const result = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='discarded',revision=revision+1 WHERE id=$1 AND owner=$2 AND revision=$3 RETURNING id,state,revision`, [id, owner, z.number().int().positive().parse(revision)], client);
-      if (!result.rowCount) throw new Conflict('Scenario revision changed');
+      if (!result.rowCount) throw new OptimisticLockConflict('Scenario revision changed');
       this.db.recordTouchedScope(client, owner);
       await syncScenarioMetadata(this.db,model,id,client);
       await access.refresh(client); await beforeCommit?.(client);
@@ -1460,7 +1461,7 @@ export class Scenarios<Memory = unknown> {
       OR EXISTS(SELECT 1 FROM ${this.db.schema}.scenario_links WHERE owner=$1 AND scenario_id=$2
         AND ((NOT removed) IS DISTINCT FROM base_present
           OR (NOT removed AND base_present AND properties IS DISTINCT FROM base_properties)) OFFSET 10000 LIMIT 1) AS exceeded`,[owner,id],client);
-    if (size!.exceeded) throw new Conflict('Scenario merge exceeds 10000 object or link changes');
+    if (size!.exceeded) throw new LimitExceededError('Scenario merge exceeds 10000 object or link changes', { details: { limit: 10000 } });
     let proposalTask: string | undefined;
     let validateWorkflow: ((candidate: Objects) => Promise<void>) | undefined;
     let evidenceCheck: ReturnType<Scenarios['decisionCheckpoint']> | undefined;
@@ -1544,7 +1545,7 @@ export class Scenarios<Memory = unknown> {
         currentRevisions.set(item, Number(live.revision));
         if (digest(live.properties) !== digest(item.base_properties)) changedLive.add(digest({type:item.type,id:item.id}));
       }
-      if ((item.live_links?.length ?? 0) > 10000) throw new Conflict('Object relationships exceed the complete snapshot limit');
+      if ((item.live_links?.length ?? 0) > 10000) throw new LimitExceededError('Object relationships exceed the complete snapshot limit', { details: { limit: 10000 } });
       if (item.properties === null && digest(item.live_links) !== digest(item.base_links))
         throw new Conflict('Scenario deletion conflicts with current relationships');
     }

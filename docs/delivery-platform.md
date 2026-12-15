@@ -40,7 +40,7 @@ HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数�
 
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
 - `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态（对 `intervalSeconds > 3600` 的长周期排程同样应用正确指数退避）。
-- 通过现有 SDK 的 `service('delete_pipeline_sync_schedule', { pipelineId })` 删除当前作用域的排程。调用者需要 `ontology:write`、作用域写权限和目标数据源的 `ingest_source`。删除成功返回 `{ id, deleted: true }`，同一事务写入 `pipeline_sync_schedule_deletions`，保留管道定义与已有构建。有效租约期间返回 409，租约过期后允许删除。外部读取不持有排程锁。快照和构建各自在写入时锁定原排程并复核令牌与数据库时钟。构建、索引提交和水位在同一事务内完成，租约失效则回滚。删除不会撤销此前已提交的快照或构建。并发删除只有一次成功，重复删除返回 404。重新配置会创建新排程并重置水位。
+- 通过现有 SDK 的 `service('delete_pipeline_sync_schedule', { pipelineId })` 删除当前作用域的排程。调用者需要 `ontology:write`、作用域写权限和目标数据源的 `ingest_source`。删除成功返回 `{ id, deleted: true }`，同一事务写入 `pipeline_sync_schedule_deletions`，保留管道定义与已有构建。有效租约期间返回 409，租约过期后允许删除。外部读取不持有排程锁。快照在写入时锁定原排程。构建持久化期间允许独立续租，在提交水位前锁定原排程。两者均在获得锁后复核令牌与数据库时钟。构建、索引提交和水位在同一事务内完成，租约失效则回滚。删除不会撤销此前已提交的快照或构建。并发删除只有一次成功，重复删除返回 404。重新配置会创建新排程并重置水位。
 - `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，支持 `SHARED_PUBLIC_SCOPE`（经 `baseAccess.forSharedCatalog()`），实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(claimed.createdBy, ...)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。在 `apps/worker/worker.ts` 中运行于独立调度通道，避免慢速同步阻塞 `scheduled_actions`。
 
 ### 2.4 FDE 自助数据导入向导与安全上传暂存（`0.17.1`）
@@ -104,6 +104,22 @@ node node_modules/@mdn-foundry/engine/apps/engine.js reconcile-solution-install 
 | 外部计算与模型 | `register_compute_endpoint`, `list_compute_endpoints`, `set_compute_endpoint_status`, `invoke_compute_endpoint`, `get_compute_invocation` | `registerComputeEndpoint`, `listComputeEndpoints`, `setComputeEndpointStatus`, `invokeComputeEndpoint`, `getComputeInvocation` |
 | D4a Solution | `resolve_solution_for_customer`, `install_solution_package`, `list_solution_install_jobs`, `prepare_solution_upgrade`, `activate_solution_upgrade`, `get_solution_installation`, `list_solution_installations`, `align_solution_installation`, `get_solution_installation_alignment`, `prepare_solution_rollback` | `resolveSolutionForCustomer`, `installSolutionPackage`, `listSolutionInstallJobs`, `prepareSolutionUpgrade`, `activateSolutionUpgrade`, `getSolutionInstallation`, `listSolutionInstallations`, `alignSolutionInstallation`, `getSolutionInstallationAlignment`, `prepareSolutionRollback` |
 | 跨系统追踪 | `record_trace_correlation`, `execution_trace`（支持 `externalRunId` / `pipelineBuildId`） | `recordTraceCorrelation`, `executionTrace` |
+
+### Typed SDK 对象分页
+
+`TypedOntologyClient.objectSet(type)` 提供以下读取方法。查询条件、排序、投影、起始游标和请求选项会用于分页；`.limit(n)` 设置每页大小。
+
+- `fetch(options?)` 只请求一页，返回 `{ items, cursor? }`。
+- `pages(options?)` 按需逐页返回相同结构。短页或空页仍可带有后续游标。SDK 在游标结束时停止，检测到游标停滞或循环时抛出错误。
+- `iterate(options?)` 按页顺序逐个返回对象。对任一异步迭代使用 `break`，SDK 就不会请求下一页。可通过 `options.signal` 取消。
+- `all(options?)` 返回完整数组，默认最多 **1,000 个对象**和 **4 MiB**。调用方可通过 `maxObjects`（非负安全整数）和 `maxBytes`（至少为 2 的安全整数）覆盖相应默认值。任一预算超出时抛出 `TypedObjectSetBudgetError`，包含 `budget`、`limit` 和 `attempted`，且不会返回部分数组。字节预算估算结果数组序列化为 JSON 后的 UTF-8 大小，含括号和逗号。实际堆占用和单页 HTTP 响应大小各自独立。较大的读取可使用 `pages()` 或 `iterate()` 逐步处理。
+
+```ts
+const items = typed.objectSet('Item').select(['name']).limit(50);
+for await (const item of items.iterate({ signal })) {
+  await processItem(item);
+}
+```
 
 ---
 

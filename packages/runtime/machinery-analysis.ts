@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Conflict, PermissionDenied, digest } from '../core/identity.js';
+import { Conflict, LimitExceededError, PermissionDenied, digest } from '../core/identity.js';
 import { processLogTarget, validateMachineryModel, type MachineryModel, type ProcessLogTarget } from '../ontology/process-definition.js';
 import { machineryEdgeSchema, machineryModelSchema, objectRefSchema, ontologyName, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
@@ -140,7 +140,7 @@ async function readEvents(db: Database, client: Sql, access: Access, model: Publ
     FROM checked o JOIN complete USING (process_id)
     ORDER BY o.process_id,o.sequence LIMIT ${input.eventLimit + 1}`, values, client);
   if (result.rows.length > input.eventLimit)
-    throw new Conflict('Process analysis exceeds the event limit. Narrow the date range or focus on a process object.');
+    throw new LimitExceededError('Process analysis exceeds the event limit. Narrow the date range or focus on a process object.', { details: { limit: input.eventLimit } });
   return result.rows;
 }
 
@@ -175,7 +175,7 @@ async function readExternalEvents(db:Database,client:Sql,access:Access,model:Pub
    SELECT h.object_id AS "caseId",h.id,h.previous_state AS "from",h.next_state AS "to",
      h.observed_at::text AS "recordedAt",h.observed_at::text AS timestamp,NULL AS action,h.source,NULL AS "taskId",NULL AS "requestId",h.prior
    FROM history h JOIN complete USING(object_id) ORDER BY h.object_id,h.observed_at LIMIT ${input.eventLimit+1}`,values,client);
-  if(checked.rows.length>input.eventLimit)throw new Conflict('Narrow the external history window before analyzing');
+  if(checked.rows.length>input.eventLimit)throw new LimitExceededError('Narrow the external history window before analyzing', { details: { limit: input.eventLimit } });
   return checked.rows;
 }
 

@@ -1,4 +1,4 @@
-import { Conflict, NotFound, type ExecutionActor } from '../core/identity.js';
+import { Conflict, NotFound, OptimisticLockConflict, type ExecutionActor } from '../core/identity.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
@@ -51,7 +51,7 @@ export class HotEditBuffer {
   snapshot() { return this.current; }
   links(load:()=>Promise<unknown[]>) { return this.related ??= load(); }
   edit(revision:number, properties:Properties, fields:Properties) {
-    if (this.current.revision!==revision) throw new Conflict('Object revision changed');
+    if (this.current.revision!==revision) throw new OptimisticLockConflict('Object revision changed');
     this.snapshotBytes += Buffer.byteLength(JSON.stringify(properties));
     if (this.snapshotBytes>2*1024*1024) throw new Conflict('Use individual transactions for large object snapshots');
     this.edits.push({before:this.current.properties,after:properties,fields});
@@ -72,7 +72,7 @@ export class HotEditBuffer {
     const s=this.db.schema, base=[this.model.projection,this.owner,this.ref.type,this.ref.id];
     const result=await this.db.query(`UPDATE ${s}.objects SET properties=$5,revision=$6
       WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND revision=$7`,[...base,this.current.properties,this.current.revision,this.original.revision],this.client);
-    if (result.rowCount!==1) throw new Conflict('Object revision changed');
+    if (result.rowCount!==1) throw new OptimisticLockConflict('Object revision changed');
     const fields=Object.assign({},...this.steps.map(step=>step.fields));
     const overrides=Object.fromEntries(Object.entries(fields).map(([name,value])=>[name,{value}]));
     await this.db.query(`WITH legacy AS (

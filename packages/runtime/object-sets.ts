@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonical, Conflict, digest, InvalidInput, NotFound } from '../core/identity.js';
+import { canonical, Conflict, digest, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict } from '../core/identity.js';
 import { propertyPathSchema } from '../ontology/property-path.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { capturingDecisionReads, observeDecisionRead, observeReadInput, observedPage } from './decision-evidence.js';
@@ -104,7 +104,7 @@ export class ObjectSets {
    * the actor owner's context when owner isolation is on.
    */
   private kernelAllowed(access: Access, _model: PublishedOntology, existing?: Sql) {
-    return this.kernels.mode !== 'off' && !existing && !capturingDecisionReads() && this.maximumObjects === 10000
+    return this.kernels.mode !== 'off' && !existing && !capturingDecisionReads() && !access.capturingObjectReads && this.maximumObjects === 10000
       && this.db.readsAsOwner(access.actorOwner);
   }
   private kernelAnswer<T>(model: PublishedOntology, answer: () => Promise<T | undefined>) {
@@ -194,13 +194,14 @@ export class ObjectSets {
     rootId?: string,
     initialScopes?: readonly string[],
     strictSnapshot = false,
+    savedCache?: Map<string, SetExpression>,
   ) {
     const baseObjects = new Objects(this.db, model, access, client);
     const loaded = new Map<string, ObjectData>();
     let operations = 0;
-    const count = () => { if (++operations > 25000) throw new Conflict('Object set evaluation exceeds the operation limit'); };
+    const count = () => { if (++operations > 25000) throw new LimitExceededError('Object set evaluation exceeds the operation limit', { details: { limit: 25000 } }); };
     const bounded = (items: Map<string, ObjectData>) => {
-      if (items.size > this.maximumObjects) throw new Conflict('Object set exceeds the complete evaluation limit');
+      if (items.size > this.maximumObjects) throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit: this.maximumObjects } });
       return items;
     };
     const cacheKey = (scopes: readonly string[] | undefined, ref: ObjectRef) =>
@@ -220,14 +221,16 @@ export class ObjectSets {
       currentScopes?: readonly string[],
     ): Promise<Map<string, ObjectData>> => {
       count();
-      if (depth > 16) throw new Conflict('Object set composition exceeds the depth limit');
+      if (depth > 16) throw new LimitExceededError('Object set composition exceeds the depth limit', { details: { limit: 16 } });
       const objects = currentScopes !== undefined ? baseObjects.withAllowedScopes(currentScopes) : baseObjects;
       const result = new Map<string, ObjectData>();
       const add = (object: ObjectData) => { result.set(refKey(object.ref), object); bounded(result); };
       switch (node.op) {
         case 'query': {
           if (!capturingDecisionReads()) {
-            const matches = await objects.queryAll(node.query);
+            // Interface queries still read each match through its concrete type before counting it.
+            const maximum = model.objects.has(node.query.type) ? this.maximumObjects : undefined;
+            const matches = await objects.queryAll(node.query, maximum);
             for (let index = 0; index <= matches.length; index += 100) count();
             for (const object of matches) {
               if (node.query.type === object.ref.type) loaded.set(cacheKey(currentScopes, object.ref), object);
@@ -271,7 +274,9 @@ export class ObjectSets {
           if (savedIds.has(node.id)) throw new Conflict('Object set references form a cycle');
           const saved = await this.saved(access, model, node.id, client);
           const nextScopes = this.savedSubtreeScopes(access, saved.owner, saved.mode, currentScopes);
-          return visit(setExpressionSchema.parse(saved.expression), new Set([...savedIds, node.id]), depth + 1, nextScopes);
+          const parsed = setExpressionSchema.parse(saved.expression);
+          savedCache?.set(saved.id, parsed);
+          return visit(parsed, new Set([...savedIds, node.id]), depth + 1, nextScopes);
         }
         case 'traverse': {
           let current = await visit(node.set, savedIds, depth + 1, currentScopes);
@@ -288,7 +293,7 @@ export class ObjectSets {
               next.set(key, target);
               loaded.set(cacheKey(currentScopes, target.ref), target);
               if (node.frontierLimit !== undefined && next.size > node.frontierLimit)
-                throw new Conflict('Traversal exceeds the selected frontier limit');
+                throw new LimitExceededError('Traversal exceeds the selected frontier limit', { details: { limit: node.frontierLimit } });
               bounded(next);
             };
             for (const [type, ids] of byType) {
@@ -461,6 +466,64 @@ export class ObjectSets {
     });
     return result;
   }
+  private collectSetTargetTypes(
+    model: PublishedOntology,
+    node: SetExpression,
+    savedCache: ReadonlyMap<string, SetExpression>,
+    seenSaved = new Set<string>(),
+    depth = 0,
+  ): Set<string> {
+    const result = new Set<string>();
+    if (depth > 16) return result;
+    switch (node.op) {
+      case 'query':
+        if (model.objects.has(node.query.type) || model.interfaces.has(node.query.type)) {
+          for (const type of model.concreteTypes(node.query.type)) result.add(type);
+        }
+        return result;
+      case 'refs':
+        for (const ref of node.objects) {
+          if (model.objects.has(ref.type)) result.add(ref.type);
+        }
+        return result;
+      case 'union':
+      case 'intersection':
+        for (const child of node.sets) {
+          for (const type of this.collectSetTargetTypes(model, child, savedCache, seenSaved, depth + 1)) result.add(type);
+        }
+        return result;
+      case 'difference':
+        for (const type of this.collectSetTargetTypes(model, node.left, savedCache, seenSaved, depth + 1)) result.add(type);
+        return result;
+      case 'traverse': {
+        let current = this.collectSetTargetTypes(model, node.set, savedCache, seenSaved, depth + 1);
+        for (const step of node.path) {
+          const next = new Set<string>();
+          for (const sourceType of current) {
+            if (!model.objects.has(sourceType)) continue;
+            try {
+              const nav = model.navigation(sourceType, step.link, step.as);
+              if (model.objects.has(nav.target)) next.add(nav.target);
+            } catch {
+              // Ignore branch types that do not support this navigation step.
+            }
+          }
+          current = next;
+        }
+        return current;
+      }
+      case 'saved': {
+        if (seenSaved.has(node.id)) return result;
+        const expr = savedCache.get(node.id);
+        if (!expr) return result;
+        const nextSeen = new Set(seenSaved);
+        nextSeen.add(node.id);
+        return this.collectSetTargetTypes(model, expr, savedCache, nextSeen, depth + 1);
+      }
+      case 'machinery':
+        return result;
+    }
+  }
   private async referenceAggregate(access: Access, model: PublishedOntology, input: z.output<typeof aggregateSetSchema>, existing?: Sql) {
     const aggregate = async (client: Sql) => {
       if (input.view) access.definition(model, model.interfaces.has(input.view) ? 'interface' : 'object', input.view);
@@ -475,11 +538,75 @@ export class ObjectSets {
           if (pushed) return pushed;
         }
       }
-      const all = allowedView ? (await this.resolve(access, model, input.set, client)).map(object => this.project(access, model, object, input.view)) : [];
+      const savedCache = new Map<string, SetExpression>();
+      const resolved = allowedView ? await this.resolve(access, model, input.set, client, undefined, undefined, false, savedCache) : [];
+      const all = resolved.map(object => this.project(access, model, object, input.view));
       const fields = new Set([...input.groupBy, ...Object.values(input.metrics).flatMap(metric => metric.property ? [metric.property] : [])]);
       const types = new Set(input.view ? [input.view] : all.map(object => object.ref.type));
       if (!types.size && input.set.op === 'query') types.add(input.set.query.type);
       for (const type of types) for (const field of fields) model.propertyPath(type, field);
+      if (allowedView && access.capturingObjectReads) {
+        const rootFields = [...new Set([...fields].map(name => name.split('.')[0]!))];
+        const setTargetTypes = this.collectSetTargetTypes(model, input.set, savedCache);
+        const concreteTypes = new Set<string>();
+        for (const object of resolved) concreteTypes.add(object.ref.type);
+        if (input.view) {
+          if (model.objects.has(input.view)) {
+            concreteTypes.add(input.view);
+          } else if (model.interfaces.has(input.view)) {
+            const matchingSetTypes = [...setTargetTypes].filter(type => model.objects.has(type) && model.implements(type, input.view!));
+            const interfaceTargets = matchingSetTypes.length ? matchingSetTypes : model.concreteTypes(input.view);
+            for (const type of interfaceTargets) concreteTypes.add(type);
+          }
+        } else {
+          for (const type of setTargetTypes) concreteTypes.add(type);
+        }
+        const resolveLocalProperty = (concreteType: string, root: string): string | undefined => {
+          if (input.view) {
+            if (!model.implements(concreteType, input.view)) return undefined;
+            if (concreteType === input.view) {
+              return Object.hasOwn(model.object(concreteType).properties, root) ? root : undefined;
+            }
+            const iface = model.interfaces.get(input.view);
+            if (!iface || !Object.hasOwn(iface.properties, root)) return undefined;
+            return model.propertyName(concreteType, input.view, root);
+          }
+          return Object.hasOwn(model.object(concreteType).properties, root) ? root : undefined;
+        };
+        const visibleAggregateRoot = (root: string): boolean => {
+          if (!input.view || !model.interfaces.has(input.view)) return true;
+          const label = model.interfaces.get(input.view)?.properties[root]?.classification;
+          if (!access.canSeeModelData(label)) return false;
+          access.observeClassification(label);
+          return true;
+        };
+        for (const concreteType of concreteTypes) {
+          if (!model.objects.has(concreteType) || !access.canRead(model, concreteType)) continue;
+          const localFields: string[] = [];
+          for (const root of rootFields) {
+            if (!visibleAggregateRoot(root)) continue;
+            const local = resolveLocalProperty(concreteType, root);
+            if (local !== undefined) {
+              access.cellRule(model, concreteType, local);
+              localFields.push(local);
+            }
+          }
+          access.recordSetQuery(model, concreteType, localFields);
+        }
+        for (const object of resolved) {
+          const pk = model.object(object.ref.type).primaryKey;
+          const cellProps = object.properties[pk] === null || object.properties[pk] === undefined
+            ? { ...object.properties, [pk]: object.ref.id }
+            : object.properties;
+          for (const root of rootFields) {
+            if (!visibleAggregateRoot(root)) continue;
+            const local = resolveLocalProperty(object.ref.type, root);
+            if (local !== undefined) {
+              access.cell(model, object.ref.type, local, cellProps);
+            }
+          }
+        }
+      }
       const groups = new Map<string, { keys: Record<string, unknown>; objects: ObjectData[] }>();
       if (!input.groupBy.length) groups.set('all', { keys: {}, objects: [] });
       const field = (object: ObjectData, name: string) => nestedValue(object.properties, name);
@@ -530,7 +657,7 @@ export class ObjectSets {
           throw new PermissionDenied('Only an authorized owner or organization editor can edit this object set');
         }
         if (existing.input_digest === fingerprint) return this.metadata(existing, access);
-        if (Number(existing.revision) !== input.revision) throw new Conflict('Object set revision changed');
+        if (Number(existing.revision) !== input.revision) throw new OptimisticLockConflict('Object set revision changed');
       } else {
         const prior = await this.db.query(`SELECT * FROM ${this.db.schema}.object_sets WHERE ontology=$1 AND owner=$2 AND request_id=$3`, [model.document.id, targetOwner, input.requestId], client);
         if (prior.rows[0]) {
@@ -552,7 +679,7 @@ export class ObjectSets {
       const result = input.id
         ? await this.db.query(`UPDATE ${this.db.schema}.object_sets SET name=$3,mode=$4,expression=$5,readers=$6,revision=revision+1,input_digest=$7,updated_at=now() WHERE id=$1 AND owner=$2 AND revision=$8 RETURNING *`, [input.id, targetOwner, input.name, input.mode, JSON.stringify(stored), JSON.stringify([...new Set(input.readers)]), fingerprint, input.revision], client)
         : await this.db.query(`INSERT INTO ${this.db.schema}.object_sets(id,ontology,owner,request_id,name,mode,expression,readers,input_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`, [randomUUID(), model.document.id, targetOwner, input.requestId, input.name, input.mode, JSON.stringify(stored), JSON.stringify([...new Set(input.readers)]), fingerprint], client);
-      if (!result.rows[0]) throw new Conflict('Object set revision changed');
+      if (!result.rows[0]) throw new OptimisticLockConflict('Object set revision changed');
       this.db.recordTouchedScope(client, targetOwner);
       return this.metadata(result.rows[0] as SavedRow, access);
     }, model);
@@ -583,7 +710,7 @@ export class ObjectSets {
       const row = await this.saved(access, model, id, client);
       if (!access.canWriteScope(row.owner)) throw new PermissionDenied('Only an authorized owner or organization editor can delete this object set');
       const result = await this.db.query(`DELETE FROM ${this.db.schema}.object_sets WHERE id=$1 AND owner=$2 AND revision=$3`, [row.id, row.owner, revision], client);
-      if (!result.rowCount) throw new Conflict('Object set revision changed');
+      if (!result.rowCount) throw new OptimisticLockConflict('Object set revision changed');
       this.db.recordTouchedScope(client, row.owner);
       return { id: row.id, deleted: true };
     });

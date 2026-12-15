@@ -31,11 +31,13 @@ import { initializeComputeRegistry } from './compute-registry.js';
 import { initializeSolutionPackages } from './solution-packages.js';
 import { initializeComponentPackages } from './component-packages.js';
 import { initializeAiFdeApplyOutbox } from './aifde-apply-outbox.js';
+import { initializeWorkflowTrials } from './workflow-trials.js';
 import { initializeSchemaMigrations } from './online-migration.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
 import { initializeTimeSeries } from './time-series-sync.js';
 import { initializeEditHistory } from './edit-history.js';
 import { initializeMaterializations } from './materializations.js';
+import { initializeDataHealth } from './data-health.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { activeProfiles, chargeProfiles, profileDatabase, type DatabaseProfile } from '../core/database-profile.js';
@@ -1155,9 +1157,11 @@ export class Database {
       `CREATE INDEX IF NOT EXISTS ${index.name} ON ${s}.${index.table} ${index.definition}`).join(';'));
     await initializeComponentPackages(this);
     await initializeAiFdeApplyOutbox(this);
+    await initializeWorkflowTrials(this);
     await initializeSchemaMigrations(this);
     await initializeInboundListeners(this);
     await initializeTimeSeries(this);
     await initializeMaterializations(this);
+    await initializeDataHealth(this);
   }
 }

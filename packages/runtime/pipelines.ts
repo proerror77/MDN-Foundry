@@ -2055,7 +2055,6 @@ export class Pipelines {
 
     return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
-        await params.schedule?.lock(client);
         // Lock source quarantined rows first so concurrent replays cannot double-emit the same row
         const replayIds = effectiveOutcomes
           .map(o => o.sourceQuarantinedRowId)
@@ -2223,7 +2222,10 @@ export class Pipelines {
 
         // All original index transactions are still pending inside the enqueue transaction.
         const build = mapBuildRow({ ...buildRow, known: indexTxIds.length, applied: 0, canceled: 0 });
-        // Commit the checkpoint and the build together. An expired lease rolls both back.
+        // Let the heartbeat renew independently during potentially long persistence.
+        // Fence under the schedule lock just before finishing. Losing the claim rolls
+        // back the pending build, outcomes and index submissions together.
+        await params.schedule?.lock(client);
         await params.schedule?.finish(client, build);
         return build;
       }),

@@ -16,24 +16,38 @@ export interface OntologyHttpErrorOptions {
   headers?: Headers;
 }
 
+const MAX_DATE_MS = 8.64e15;
+
+function retryAfterSecondsToIso(seconds: number): string | undefined {
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  const targetMs = Date.now() + Math.ceil(seconds * 1000);
+  if (!Number.isFinite(targetMs) || Math.abs(targetMs) > MAX_DATE_MS) return undefined;
+  const date = new Date(targetMs);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
 function normalizeRetryAfterHeader(header: string | null): string | undefined {
   if (!header) return undefined;
   const trimmed = header.trim();
   if (!trimmed) return undefined;
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
     const seconds = Number(trimmed);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return new Date(Date.now() + Math.ceil(seconds * 1000)).toISOString();
-    }
+    const iso = retryAfterSecondsToIso(seconds);
+    if (iso !== undefined) return iso;
+    return undefined;
   }
   const parsed = Date.parse(trimmed);
-  if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS) return new Date(parsed).toISOString();
   return trimmed;
 }
 
 export class OntologyHttpError extends Error {
   readonly requestId?: string;
   readonly retryAfter?: string;
+  readonly retryAfterSeconds?: number;
+  readonly code?: string;
+  readonly retryable?: boolean;
+  readonly details?: Record<string, unknown>;
 
   constructor(
     readonly status: number,
@@ -45,7 +59,11 @@ export class OntologyHttpError extends Error {
       ?? options?.requestId
       ?? options?.headers?.get('x-request-id')
       ?? undefined;
+    const numericRetryAfter = typeof record?.retryAfter === 'number' && Number.isFinite(record.retryAfter) && record.retryAfter >= 0
+      ? Math.ceil(record.retryAfter) || 0
+      : undefined;
     const retryAfter = (typeof record?.retryAfter === 'string' && record.retryAfter ? record.retryAfter : undefined)
+      ?? (numericRetryAfter !== undefined ? retryAfterSecondsToIso(numericRetryAfter) : undefined)
       ?? options?.retryAfter
       ?? normalizeRetryAfterHeader(options?.headers?.get('retry-after') ?? null);
     super(
@@ -56,6 +74,12 @@ export class OntologyHttpError extends Error {
     this.name = 'OntologyHttpError';
     if (requestId !== undefined) this.requestId = requestId;
     if (retryAfter !== undefined) this.retryAfter = retryAfter;
+    if (numericRetryAfter !== undefined) this.retryAfterSeconds = numericRetryAfter;
+    if (typeof record?.code === 'string' && record.code) this.code = record.code;
+    if (typeof record?.retryable === 'boolean') this.retryable = record.retryable;
+    if (record?.details && typeof record.details === 'object' && !Array.isArray(record.details)) {
+      this.details = record.details as Record<string, unknown>;
+    }
   }
 }
 export interface ClientOptions {

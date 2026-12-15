@@ -644,8 +644,21 @@ test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NO
 
       // Tick #2: upstream fixes row -> schedule retries from empty checkpoint (NOT skipped by manual snapshot or aborted build!)
       batchMode = 'good';
-      const tick2 = await rlsSched.tickOne(rlsMeta, new Date(baseNow + 5 * 60_000));
+      // Keep persistence open longer than a full lease. A healthy worker must be able
+      // to renew from another connection while the build and index writes are pending.
+      await f.db.query(`CREATE FUNCTION ${f.schema}.slow_build() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_sleep(2.5);
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER slow_build AFTER INSERT ON ${f.schema}.pipeline_builds
+        FOR EACH ROW EXECUTE FUNCTION ${f.schema}.slow_build()`);
+      const tick2 = await rlsSched.tickOne(rlsMeta, new Date(baseNow + 5 * 60_000), {
+        leaseDurationMs: 2_000, renewIntervalMs: 250,
+      });
+      await f.db.query(`DROP TRIGGER slow_build ON ${f.schema}.pipeline_builds`);
       assert.ok(tick2);
+      assert.notEqual(tick2.fenced, true, 'slow persistence must not block renewal');
       assert.equal(tick2.ok, true);
       assert.equal(tick2.build?.emittedRows, 1);
       const afterSuccess = (await rlsSched.list(rlsAccess, model))[0]!;

@@ -102,7 +102,8 @@ export type KernelPlan = {
   /** Per-type scope overrides when an ObjectType declares `scope` (`'owner'`, `'organization'`, or `'shared'`). */
   typeScopes?: Record<string, string[]>;
 };
-export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean; baseScopes?: readonly string[] };
+export type PlanOptions = { protocol?: number; hydrateClassified?: boolean | Set<string>; skipEnrich?: boolean;
+  boundCandidates?: boolean; baseScopes?: readonly string[] };
 /** The planning state of each plan, which an aggregation over the plan extends. */
 const scopes = new WeakMap<KernelPlan, Scope>();
 
@@ -152,6 +153,15 @@ export const showsType = (model: Ontology, view: string, type: string) => type =
 /** Errors the reference reports itself; the planner then leaves the set to it. */
 const referenceError = (error: unknown) => error instanceof PermissionDenied || error instanceof NotFound || error instanceof InvalidInput || error instanceof Conflict;
 
+/** Effective readable scopes for one concrete ObjectType; mirrors `Objects.scopesForType`. */
+function scopesForType(model: Ontology, baseScopes: readonly string[], type: string): string[] {
+  const objectScope = model.objects.get(type)?.scope;
+  if (objectScope === 'owner') return baseScopes.filter(scope => !isSharedScopeOwner(scope));
+  if (objectScope === 'organization') return baseScopes.filter(scope => scope.startsWith(ORG_SCOPE_PREFIX));
+  if (objectScope === 'shared') return baseScopes.filter(scope => scope === SHARED_PUBLIC_SCOPE);
+  return [...baseScopes];
+}
+
 /** The compiled access of each type the plan reads, made once per type in the planner's order of reads. */
 class Scope {
   readonly rows: Record<string, KernelPredicate> = {};
@@ -164,26 +174,21 @@ class Scope {
   readonly enriched = new Map<string, string[]>();
   private readonly rules = new Map<string, RowRule>();
   readonly protocol: number;
+  readonly boundCandidates: boolean;
   private readonly hydrateClassified: boolean | Set<string>;
   private readonly skipEnrich: boolean;
   private readonly baseScopes: readonly string[];
   constructor(readonly model: Ontology, readonly access: Access, private readonly completePageType?: string, options?: PlanOptions) {
     this.protocol = options?.protocol ?? 2;
+    this.boundCandidates = options?.boundCandidates ?? false;
     this.hydrateClassified = options?.hydrateClassified ?? true;
     this.skipEnrich = options?.skipEnrich ?? false;
     this.baseScopes = options?.baseScopes ?? access.readableScopes;
   }
   registerTypeScopes(type: string) {
     if (this.typeScopes[type] !== undefined) return;
-    const objectScope = this.model.objects.get(type)?.scope;
-    if (!objectScope) return;
-    if (objectScope === 'owner') {
-      this.typeScopes[type] = this.baseScopes.filter(scope => !isSharedScopeOwner(scope));
-    } else if (objectScope === 'organization') {
-      this.typeScopes[type] = this.baseScopes.filter(scope => scope.startsWith(ORG_SCOPE_PREFIX));
-    } else if (objectScope === 'shared') {
-      this.typeScopes[type] = this.baseScopes.filter(scope => scope === SHARED_PUBLIC_SCOPE);
-    }
+    if (!this.model.objects.get(type)?.scope) return;
+    this.typeScopes[type] = scopesForType(this.model, this.baseScopes, type);
   }
   /** When an endpoint type can reside in multiple organization scopes, let PostgreSQL enforce stored link `from_scope`/`to_scope`. */
   hasAmbiguousLinkEndpoint(type: string): boolean {
@@ -662,7 +667,8 @@ function compileFilter(scope: Scope, q: Query, view: string, type: string, recor
  * which do not mask intermediate or unreferenced properties. Mirrors `ObjectSets.storedPlan` and `Objects.storedSetSelection`.
  */
 export function storedPushdown(model: Ontology, access: Access, set: SetExpression,
-  agg?: Pick<AggregateInput, 'view' | 'groupBy' | 'metrics'>): { targetType: string; readStored: boolean; aggregateStored: boolean } | undefined {
+  agg?: Pick<AggregateInput, 'view' | 'groupBy' | 'metrics'>,
+  baseScopes: readonly string[] = access.readableScopes): { targetType: string; readStored: boolean; aggregateStored: boolean } | undefined {
   let node = set;
   let path: Extract<SetExpression, { op: 'traverse' }>['path'] = [];
   for (let depth = 0; depth <= 16; depth++) {
@@ -679,7 +685,8 @@ export function storedPushdown(model: Ontology, access: Access, set: SetExpressi
     const start = args.type;
     const eligible = (type: string) => model.objects.has(type) && access.canRead(model, type)
       && type !== scenarioMetadataType && !processLogTarget(model, type) && !access.hasObjectPolicy(model, type);
-    if (args.orderBy || !eligible(start) || !supportsStoredPredicate(args.filter)) return undefined;
+    if (args.orderBy || !eligible(start) || !scopesForType(model, baseScopes, start).length
+      || !supportsStoredPredicate(args.filter)) return undefined;
     if (args.from) {
       const nav = model.navigation(args.from.object.type, args.from.link, args.from.as);
       if (!access.canSeeModelData(model.links.get(nav.link)?.classification) || nav.target !== start) return undefined;
@@ -687,7 +694,8 @@ export function storedPushdown(model: Ontology, access: Access, set: SetExpressi
     let targetType = start;
     for (const step of path) {
       const nav = model.navigation(targetType, step.link, step.as);
-      if (!eligible(nav.target) || !access.canDefine(model, 'link', nav.link)
+      if (!eligible(nav.target) || !scopesForType(model, baseScopes, nav.target).length
+        || !access.canDefine(model, 'link', nav.link)
         || !access.canSeeModelData(model.links.get(nav.link)?.classification)
         || step.as && !access.canDefine(model, 'interface', step.as)) return undefined;
       targetType = nav.target;
@@ -788,6 +796,8 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
       const prepared = prepareQuery(scope, node.query);
       if (!prepared) return undefined;
       const { q, view, types, candidates } = prepared;
+      // The kernel checks candidate scans per concrete type. The reference uses a single candidate limit across an Interface.
+      if (scope.boundCandidates && candidates && !q.from && types.filter(type => access.canRead(model, type)).length > 1) return undefined;
       const flag = candidates ? { candidates: true as const } : {};
       if (!q.from) {
         // One scan per implementing type the principal may read, each with the view's fields read through its own.
