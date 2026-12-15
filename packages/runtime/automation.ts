@@ -1,3 +1,4 @@
+import { describeStructure, structuralDraft } from './workflow-structure.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { randomUUID } from 'node:crypto';
 import { jcsDigest } from '../core/canonical-json.js';
@@ -108,7 +109,51 @@ const step = z.strictObject({
   name: z.string().min(1).max(80),
   action: z.string().min(1).max(80),
   input: z.record(z.string(), binding),
+  when: z.strictObject({
+    property: ontologyName,
+    equals: z.union([z.string().max(2000), z.number(), z.boolean(), z.null()]),
+  }).optional(),
+  repeat: z.number().int().min(1).max(5).optional(),
 });
+type WorkflowStep = z.output<typeof step>;
+
+// Keep the reviewed body intact. Expanded positions are stable Action request IDs, including after retries.
+function executionSteps(steps: WorkflowStep[]): WorkflowStep[] {
+  return steps.flatMap(item => Array<WorkflowStep>(item.repeat ?? 1).fill(item));
+}
+
+function authorizeCondition(access: Access, model: PublishedOntology, target: string, item: WorkflowStep) {
+  if (!item.when) return;
+  const field = item.when.property;
+  const properties = model.object(target).properties;
+  if (!Object.hasOwn(properties, field) || properties[field]?.derived)
+    throw new Conflict('Workflow conditions require a stored target property');
+  if (!access.property(model, target, field))
+    throw new PermissionDenied('Workflow condition property is unavailable');
+}
+
+// Objects.read applies row and property policies. A masked or absent field must never behave like null.
+async function matchesCondition(graph: Objects, item: WorkflowStep, object: ObjectData): Promise<boolean> {
+  if (!item.when) return true;
+  const { property, equals } = item.when;
+  if (!Object.hasOwn(object.properties, property) || !await graph.propertyVisible(object.ref, property))
+    throw new PermissionDenied('Workflow condition property is unavailable');
+  return object.properties[property] === equals;
+}
+const toolList = z.array(ontologyName).max(20).refine(list => new Set(list).size === list.length, 'Duplicate tool');
+export const previewWorkflowStructureSchema = z.strictObject({
+  workflowId: z.uuid().transform(id => id.toLowerCase()),
+  baseRevision: z.number().int().positive().max(2_147_483_647),
+  steps: z.array(step).max(20).optional(),
+  actions: toolList.optional(),
+  functions: toolList.optional(),
+  scenario: z.strictObject({ id: z.uuid(), revision: z.number().int().positive(), object: objectRefSchema }).optional(),
+}).refine(edit => edit.steps !== undefined || edit.actions !== undefined || edit.functions !== undefined,
+  'Provide an ordered list of steps or proposal tools');
+export const stageWorkflowStructureSchema = previewWorkflowStructureSchema.safeExtend({
+  expectedStructureDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+
 export const configuredWorkflowSchema = z.strictObject({
   id: z.uuid().optional(),
   revision: z.number().int().min(0).default(0),
@@ -119,20 +164,23 @@ export const configuredWorkflowSchema = z.strictObject({
 }).superRefine((workflow, context) => {
   if (!workflow.steps.length && !workflow.proposal)
     context.addIssue({ code: 'custom', message: 'Workflow requires at least one step', path: ['steps'] });
-  const previous = new Set<string>();
+  if (workflow.steps.reduce((count, item) => count + (item.repeat ?? 1), 0) > 20)
+    context.addIssue({ code: 'custom', message: 'Workflow exceeds 20 expanded steps', path: ['steps'] });
+  const previous = new Set<string>(), conditional = new Set<string>();
   workflow.steps.forEach((item, index) => {
     if (previous.has(item.name)) {
       context.addIssue({ code: 'custom', message: 'Workflow step names must be unique', path: ['steps', index, 'name'] });
     }
     for (const [parameter, binding] of Object.entries(item.input)) {
-      if ('step' in binding && !previous.has(binding.step)) {
+      if ('step' in binding && (!previous.has(binding.step) || conditional.has(binding.step))) {
         context.addIssue({
-          code: 'custom', message: 'Step bindings must reference a prior named step',
+          code: 'custom', message: 'Step bindings must reference a prior named step that cannot be skipped',
           path: ['steps', index, 'input', parameter],
         });
       }
     }
     previous.add(item.name);
+    if (item.when) conditional.add(item.name);
   });
 });
 export const workflowSchema = configuredWorkflowSchema.superRefine((workflow, context) => {
@@ -462,6 +510,9 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS actor_owner text;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS workflow_revision integer;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS workflow_llm_digest text;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS publication_generation bigint;
+    CREATE INDEX IF NOT EXISTS workflow_runs_publication ON ${db.schema}.workflow_runs
+      (owner, ontology, workflow_id, publication_generation) WHERE publication_generation IS NOT NULL;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_context jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_evidence jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_tool_calls integer NOT NULL DEFAULT 0;
@@ -851,10 +902,19 @@ export class Automation {
     ).rows;
     const graph = new Objects(this.db, model, access),
       items = [];
-    const visible = async (raw: unknown) => {
+    const visible = async (raw: unknown, guards?: Set<string>) => {
       try {
         const ref = objectRefSchema.parse(raw);
-        await graph.read(ref);
+        if (guards?.size && !model.objects.has(ref.type)) return null;
+        const target = await graph.read(ref);
+        // Masked cells can be present as null. Even the number of receipts reveals a guard's result.
+        if (guards?.size) {
+          const definitions = model.object(ref.type).properties;
+          for (const field of guards) {
+            if (!Object.hasOwn(definitions, field) || definitions[field]?.derived ||
+                !Object.hasOwn(target.properties, field) || !await graph.propertyVisible(ref, field)) return null;
+          }
+        }
         return ref;
       } catch (error) {
         if (error instanceof PermissionDenied || error instanceof NotFound) return null;
@@ -863,11 +923,14 @@ export class Automation {
     };
     for (const row of rows) {
       if (kind === 'workflow_runs') {
+        const steps = executionSteps(row.body.steps);
         const trigger = row.process_trigger && processTriggerSchema.parse(row.process_trigger);
         if (trigger && (!model.objects.has(trigger.process.type) ||
             !await this.visibleProcessRun(graph, objectRefSchema.parse(row.object_ref), trigger))) continue;
-        const object = await visible(row.object_ref),
-          results = [];
+        const guards = new Set(steps.flatMap(item => item.when ? [item.when.property] : []));
+        const object = await visible(row.object_ref, guards);
+        if (guards.size && !object) continue;
+        const results = [];
         const receipts = (
           await this.db.query(
             `SELECT position,requirements,result FROM ${this.db.schema}.workflow_steps WHERE run_id=$1 AND result IS NOT NULL ORDER BY position`,
@@ -879,7 +942,7 @@ export class Automation {
             await Access.load(this.db, access.principal)
           ).canReturn(receipt.requirements as Requirement[]);
           results.push({
-            step: row.body.steps[receipt.position]?.name,
+            step: steps[receipt.position]?.name,
             object: allowed ? await visible(receipt.result) : null,
           });
         }
@@ -890,7 +953,7 @@ export class Automation {
           state: row.state,
           ...(row.workflow_revision != null ? { workflowRevision: row.workflow_revision } : {}),
           step: row.step,
-          stepCount: row.body.steps.length + Number(Boolean(row.body.proposal)),
+          stepCount: steps.length + Number(Boolean(row.body.proposal)),
           ...(object && row.proposal_task && access.principal.scopes.includes('tasks:read') ? {
             proposal: {
               taskId: row.proposal_task, scenarioId: row.proposal_scenario, deadline: row.proposal_deadline,
@@ -996,18 +1059,24 @@ export class Automation {
           }).map(item=>item.ref);
           if((configuration.process.dwellSeconds??0)>input.elapsedSeconds)waiting.push(...entered.splice(0));
         }
-        if(entered.length>20||entered.length*Math.max(1,definition.steps.length)>60)
+        const plannedSteps=executionSteps(definition.steps);
+        if(entered.length>20||entered.length*Math.max(1,plannedSteps.length)>60)
           throw new Conflict('Automation preview exceeds its execution budget; narrow the condition');
         const results=[];
         for(const ref of entered){
-          const steps:{name:string;action:string;status:'completed'|'rejected'}[]=[];
+          const steps:{name:string;action:string;status:'completed'|'rejected'|'skipped'}[]=[];
           let status:'completed'|'rejected'|'proposal_required'='completed', reason:string|undefined;
           await this.db.query('SAVEPOINT automation_preview',[],client);
           try{
             const bindings=new Map<string,ObjectRef>();
-            for(const item of definition.steps){
+            for(const item of plannedSteps){
               try{
+                authorizeCondition(branch,view,ref.type,item);
                 const object=await graph.read(ref);
+                if (!await matchesCondition(graph, item, object)) {
+                  steps.push({name:item.name,action:item.action,status:'skipped'});
+                  continue;
+                }
                 const result=await this.actions.apply(branch,view,item.action,bindWorkflowInput(item,object,bindings),
                   randomUUID(),undefined,undefined,signal,undefined,{client,evaluatedAt});
                 bindings.set(item.name,result);
@@ -1154,6 +1223,92 @@ export class Automation {
       });
       return rollbackReceipt(input.id, (await readWorkflowRollback(this.db, client, identity, input.requestId))!);
     });
+  }
+
+  // Structural changes follow a separate path. A fork never enters the cognitive trial or publish-candidate lane.
+  async workflowStructure(access: Access, model: PublishedOntology, raw: unknown, stage = false) {
+    const edit = stage ? stageWorkflowStructureSchema.parse(raw) : previewWorkflowStructureSchema.parse(raw);
+    const ontology = model.document.id, owner = access.principal.owner;
+    requireScope(access.principal, 'ontology:read');
+    if (stage || edit.scenario) requireScope(access.principal, 'ontology:write');
+    access.require(ontology, stage ? 'manage_definition' : 'edit_definition', ontology);
+    access.requireReadScope(owner);
+    if (stage || edit.scenario) access.requireWriteScope(owner);
+    return this.db.withOwner(owner, () => this.db.transaction(async client => {
+      await this.active(model, client);
+      const identity = { id: edit.workflowId, ontology, owner };
+      const head = await lockWorkflowHead(this.db, client, identity, owner);
+      await access.refresh(client);
+      if (!head) throw new NotFound('Workflow is unavailable');
+      if (head.published_revision !== edit.baseRevision || !head.published_target || head.published_release !== model.release)
+        throw new WorkflowCandidateConflict('stale_base', 'Workflow publication or active ontology changed');
+      const snapshot = await readWorkflowRevision(this.db, identity, edit.baseRevision, client);
+      if (!snapshot || snapshot.body_digest !== digest(snapshot.body) || snapshot.body_digest !== digest(head.published_body))
+        throw new Conflict('Workflow publication does not match immutable history');
+      const base = this.workflowInputSchema.parse(snapshot.body);
+      access.readMetadata(model, head.published_target);
+      this.authorize(access, model, base.steps);
+      if (base.proposal) authorizeCognitive(access, model, base.proposal);
+      const candidateBody = this.workflowInputSchema.parse(structuralDraft(base, edit));
+      await this.admitWorkflowPublication(access, model, client, owner, head.published_target, candidateBody);
+      const details = describeStructure(model, head.published_target, base, candidateBody);
+      const origin = {
+        workflowId: edit.workflowId, baseRevision: edit.baseRevision, ontology, release: model.release,
+        publicationGeneration: head.publication_generation, targetType: head.published_target,
+        baseBodyDigest: snapshot.body_digest, candidateBodyDigest: digest(candidateBody),
+      };
+      const structureDigest = digest({ ...origin, owner, scenario: edit.scenario ?? null });
+      if (stage) {
+        if (!('expectedStructureDigest' in edit) || edit.expectedStructureDigest !== structureDigest)
+          throw new WorkflowCandidateConflict('candidate_mismatch', 'Review the current structure preview before staging');
+        if (!edit.scenario && digest(base.steps) !== digest(candidateBody.steps))
+          throw new Conflict('Changed Action steps require a Scenario preview');
+      }
+      const checkedSteps: string[] = [], skippedSteps: string[] = [];
+      if (edit.scenario) {
+        const selected = edit.scenario;
+        if (selected.object.type !== head.published_target) throw new Conflict('Scenario target type differs from publication');
+        await lockEdits(this.db, model, owner, client);
+        const scenarios = new Scenarios(this.db);
+        const view = await scenarios.view(access, model, selected.id, client);
+        const state = await scenarios.inspect(access, model, selected.id, client);
+        if (state.revision !== selected.revision || state.conflicts)
+          throw new Conflict('Scenario changed or has unresolved conflicts');
+        const graph = new Objects(this.db, view, access, client);
+        const results = new Map<string, ObjectRef>(), signal = AbortSignal.timeout(15_000);
+        await this.db.query('SAVEPOINT workflow_structure', [], client);
+        try {
+          await graph.read(selected.object);
+          for (const item of executionSteps(candidateBody.steps)) {
+            signal.throwIfAborted();
+            const object = await graph.read(selected.object);
+            if (!await matchesCondition(graph, item, object)) {
+              skippedSteps.push(item.name);
+              continue;
+            }
+            const result = await withoutExternalDispatch(() => this.actions.apply(access, view,
+              item.action, bindWorkflowInput(item, object, results), randomUUID(),
+              undefined, undefined, signal, undefined, { client, evaluatedAt: Date.now() }));
+            results.set(item.name, result);
+            checkedSteps.push(item.name);
+          }
+        } finally {
+          await this.db.query('ROLLBACK TO SAVEPOINT workflow_structure', [], client);
+          await this.db.query('RELEASE SAVEPOINT workflow_structure', [], client);
+        }
+      }
+      const validation = { mode: edit.scenario ? 'scenario' : 'static', checkedSteps, ...(skippedSteps.length ? { skippedSteps } : {}), cognitiveExecuted: false };
+      if (stage) {
+        await access.refresh(client);
+        access.require(ontology, 'manage_definition', ontology);
+        access.requireWriteScope(owner);
+      }
+      const draft = stage ? await this.workflow(access, model, candidateBody, client) : undefined;
+      await access.refresh(client);
+      if (stage || edit.scenario) access.requireWriteScope(owner);
+      return { ...origin, ...details, candidateBody, structureDigest, validation,
+        ...(draft ? { draft: { id: draft.id, revision: draft.revision, published: false } } : {}) };
+    }));
   }
 
   /**
@@ -1377,6 +1532,7 @@ export class Automation {
       await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, targetType);
     this.authorize(access, model, definition.steps);
     for (const step of definition.steps) {
+      authorizeCondition(access, model, targetType, step);
       const parameters = model.action(step.action).objectParameters;
       for (const [key, binding] of Object.entries(step.input)) {
         const required = parameters[key];
@@ -1393,6 +1549,7 @@ export class Automation {
     access.require(ontology,'view_definition',ontology);
     access.readMetadata(model,row.published_target);
     this.authorize(access,model,definition.steps);
+    for (const item of definition.steps) authorizeCondition(access, model, row.published_target, item);
     if (definition.proposal) authorizeCognitive(access,model,definition.proposal);
     await this.checkWorkflowRelease(model, row.published_release, row.published_target, definition, client);
     return definition;
@@ -1444,15 +1601,17 @@ export class Automation {
     return this.db.transaction(async (client) => {
       await this.active(model, client);
       let workflow;
+      let publicationGeneration: string | null = null;
       if (publishedRevision !== undefined) {
-        const { rows:[published] }=await this.db.query<PublishedWorkflowRow>(
-          `SELECT id,published_body,published_revision,published_release,published_target FROM ${this.db.schema}.workflows
+        const { rows:[published] }=await this.db.query<RuleWorkflowPublication>(
+          `SELECT id,published_body,published_revision,published_release,published_target,publication_generation::text FROM ${this.db.schema}.workflows
             WHERE id=$1 AND ontology=$2 AND published_revision=$3 AND published_body IS NOT NULL FOR SHARE`,
           [input.workflow,model.document.id,publishedRevision],client);
         if (!published) throw new NotFound('Published workflow revision is unavailable');
         if (published.published_target !== input.object.type) throw new Conflict('Select an object of the published workflow target type');
         const definition = await this.checkPublishedWorkflow(access,model,published,client);
         if (definition.proposal?.llm) throw new Conflict('Configured Workflows require a published Rule trigger');
+        publicationGeneration = published.publication_generation;
         workflow={body:published.published_body,revision:published.published_revision};
       } else {
         workflow=await readWorkflowRecord(this.db,{
@@ -1461,6 +1620,7 @@ export class Automation {
         if (!workflow) throw new NotFound('Workflow is unavailable');
         const definition=workflowSchema.parse(workflow.body);
         this.authorize(access,model,definition.steps);
+        for (const item of definition.steps) authorizeCondition(access, model, input.object.type, item);
         if (definition.proposal) authorizeCognitive(access,model,definition.proposal);
       }
       await new Objects(this.db, model, access, client).read(input.object);
@@ -1472,7 +1632,7 @@ export class Automation {
         release: model.release,
       });
       const inserted = await this.db.query(
-        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,workflow_revision,publication_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
         [
           randomUUID(),
           access.principal.owner,
@@ -1485,6 +1645,8 @@ export class Automation {
           workflow.body,
           input.object,
           encodePrincipalScopes(access.principal),
+          publishedRevision ?? null,
+          publicationGeneration,
         ],
         client,
       );
@@ -1978,10 +2140,10 @@ export class Automation {
             const pin = configured ? pinWorkflowLlm(publication.id, publication.published_revision, plan.release, publication.published_body) : null;
             const inserted = await this.db.query(
               `INSERT INTO ${this.db.schema}.workflow_runs(
-                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest
+                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest,publication_generation
                )
                SELECT u.id,u.owner,u.actor_owner,u.ontology,u.release,u.request_id,u.digest,u.workflow_id,
-                      u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth,$15,$16
+                      u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth,$15,$16,$17
                FROM unnest(
                  $1::uuid[],$2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::uuid[],
                  $9::jsonb[],$10::jsonb[],$11::jsonb[],$12::timestamptz[],$13::jsonb[],$14::integer[]
@@ -2005,6 +2167,7 @@ export class Automation {
                 plan.runsToInsert.map(r => r.triggerDepth),
                 publication?.published_revision ?? null,
                 pin,
+                publication?.publication_generation ?? null,
               ],
               tx,
             );
@@ -2569,7 +2732,8 @@ export class Automation {
       const model = await this.metadata.get(row.release),
         access = await Access.load(this.db, decodePrincipal(String(row.owner), row.scopes, actorOwner));
       requireScope(access.principal, 'ontology:write');
-      const { steps, proposal } = this.workflowInputSchema.parse(row.body);
+      const { steps: sourceSteps, proposal } = this.workflowInputSchema.parse(row.body);
+      const steps = executionSteps(sourceSteps);
       const configured = await resolveQueuedWorkflowLlm(this.db, row as Parameters<typeof resolveQueuedWorkflowLlm>[1]);
       const trigger = row.process_trigger ? processTriggerSchema.parse(row.process_trigger) : undefined;
       const triggeringObject = objectRefSchema.parse(row.object_ref);
@@ -2579,6 +2743,8 @@ export class Automation {
         await admitWorkflowLlm(this.db, model, access.principal.owner, configured.configuration,
           this.workflowLlmDriver, client, triggeringObject.type);
       });
+      // A skipped position never starts the process. Dwell checks still apply to the first actual Action.
+      let firstAction = row.results.length === 0;
       for (let position = Number(row.step); position < steps.length; position++) {
         const item = steps[position]!,
           requestId = 'workflow:' + row.id + ':' + position;
@@ -2594,14 +2760,16 @@ export class Automation {
             )
           ).rows[0];
           if (prior) return prior;
+          authorizeCondition(access, model, triggeringObject.type, item);
           const graph = new Objects(this.db, model, access, client);
+          if (trigger && item.when) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
           let object: ObjectData;
           try {
             object = await graph.read(triggeringObject);
           } catch (error) {
             if (
               !(error instanceof NotFound) ||
-              trigger ||
+              item.when || trigger ||
               triggeringObject.type === documentChunkType ||
               processLogTarget(model, triggeringObject.type)
             ) {
@@ -2643,10 +2811,19 @@ export class Automation {
             object = { ref: triggeringObject, revision: 0, properties };
           }
           this.authorize(access, model, [item]);
+          if (!await matchesCondition(graph, item, object)) {
+            // Commit the skip and cursor atomically. There is no Action and no synthetic Action receipt.
+            await access.refresh(client);
+            await this.db.query(
+              `UPDATE ${this.db.schema}.workflow_runs SET step=$3,updated_at=now() WHERE id=$1 AND token=$2 AND state='working'`,
+              [row.id, token, position + 1], client,
+            );
+            return null;
+          }
           const previousResults = new Map<string, ObjectRef>();
           for (const binding of Object.values(item.input)) {
             if (!('step' in binding) || previousResults.has(binding.step)) continue;
-            const previousPosition = steps.findIndex(candidate => candidate.name === binding.step);
+            const previousPosition = steps.findLastIndex(candidate => candidate.name === binding.step);
             if (previousPosition < 0 || previousPosition >= position) {
               throw new Conflict('Step binding must reference a prior step');
             }
@@ -2690,6 +2867,7 @@ export class Automation {
             )
           ).rows[0]!;
         });
+        if (frozen === null) continue;
         const committed = (
           await this.db.query(
             `SELECT digest,result FROM ${this.db.schema}.actions WHERE owner=$1 AND request_id=$2`,
@@ -2712,7 +2890,7 @@ export class Automation {
           await access.restoreReads(frozen.requirements as Requirement[], markings);
           if (trigger) await this.db.transaction(async client => {
             await guard(client);
-            await this.verifyProcessTrigger(new Objects(this.db, model, access, client), triggeringObject, trigger, position === 0);
+            await this.verifyProcessTrigger(new Objects(this.db, model, access, client), triggeringObject, trigger, firstAction);
           });
           const boundResults = Object.entries(item.input)
             .filter(([, binding]) => 'step' in binding)
@@ -2727,9 +2905,11 @@ export class Automation {
             // Authorize before edits under the write lock; a valid Action may subsequently delete its input.
             if (!checkedInputs || checkedTransaction !== transaction) {
               const graph = new Objects(this.db, model, access, client);
-              if (trigger) await this.verifyProcessTrigger(graph, triggeringObject, trigger, position === 0);
+              if (trigger) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
               else await graph.lockWrites();
               await access.restoreReads(frozen.requirements as Requirement[], markings, client);
+              if (item.when && !await matchesCondition(graph, item, await graph.read(triggeringObject)))
+                throw new Conflict('Workflow condition changed after freezing Action input');
               for (const reference of boundResults) await graph.read(reference);
               checkedInputs = true;
               checkedTransaction = transaction;
@@ -2774,9 +2954,10 @@ export class Automation {
             client,
           );
         });
+        firstAction = false;
       }
       if (proposal) {
-        await this.runProposal(row, token, model, access, configured?.step ?? proposal, triggeringObject, trigger, guard);
+        await this.runProposal(row, token, model, access, configured?.step ?? proposal, triggeringObject, trigger, firstAction, guard);
         return;
       }
       await this.db.transaction(async (client) => {
@@ -2827,7 +3008,7 @@ export class Automation {
     }
   }
   private async runProposal(row: QueryResultRow, token: string, model: PublishedOntology, access: Access,
-    proposal: CognitiveStep, object: ObjectRef, trigger: ProcessTrigger | undefined, guard: (client: Sql) => Promise<void>) {
+    proposal: CognitiveStep, object: ObjectRef, trigger: ProcessTrigger | undefined, firstAction: boolean, guard: (client: Sql) => Promise<void>) {
     await this.db.transaction(async client => {
       await guard(client);
       const status = row.proposal_task ? (await this.db.query(
@@ -2849,7 +3030,7 @@ export class Automation {
       const owner = access.principal.owner;
       const graph = new Objects(this.db, model, access, client);
       if (!status) {
-        if (trigger) await this.verifyProcessTrigger(graph, object, trigger, row.body.steps.length === 0);
+        if (trigger) await this.verifyProcessTrigger(graph, object, trigger, firstAction);
         const taskId = randomUUID(), requestId = 'workflow-proposal:' + row.id;
         const { reviewers, timeoutSeconds } = proposal;
         if (proposal.llm)
@@ -2924,7 +3105,7 @@ export class Automation {
       if (!row) throw new NotFound('Failed workflow is unavailable');
       if (row.release !== model.release)
         throw new Conflict('Workflow retry requires its original active publication');
-      this.authorize(access, model, this.workflowInputSchema.parse(row.body).steps.slice(Number(row.step)));
+      this.authorize(access, model, executionSteps(this.workflowInputSchema.parse(row.body).steps).slice(Number(row.step)));
       await access.refresh(client);
       await this.db.query(
         `UPDATE ${this.db.schema}.workflow_runs SET state='pending',attempts=0,available_at=now(),error=NULL,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
@@ -2973,7 +3154,7 @@ export class Automation {
           [id, completed, result],
           client,
         );
-        results.push({ step: row.body.steps[completed].name, object: result });
+        results.push({ step: executionSteps(row.body.steps)[completed]!.name, object: result });
         completed++;
       }
       await this.db.query(

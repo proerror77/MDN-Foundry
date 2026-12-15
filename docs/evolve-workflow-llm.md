@@ -29,3 +29,46 @@ Keep the request ID and original input until the receipt arrives. Retrying with 
 ## Rollout gates
 
 The local fixture proves admission, revision pinning, driver handoff, clearance enforcement and Scenario readback with a synthetic model. Production admission requires Forge driver integration, the deployed inventory and Section 9 parity and recovery evidence, and separately authorized rollout. Real provider sends also depend on Wave 1 item 132 / PR-W1-2 reservation and delivery gates and the Item 137 budget authority decision.
+
+## Structural changes and runtime evidence
+
+Keep structural edits separate from the cognitive candidate path. A structural preview pins the workflow and its published revision and validates the complete ordered Action list, including bindings to earlier steps. The proposal retains its merge, reviewer and validation controls. An isolated draft is a separate review target. Never publish a structural draft on the strength of a prompt trial.
+
+Publication history establishes which revision was active. Its adoption requires execution evidence from that publication, excluding drafts, queued work from an earlier generation and other owners. Check both the baseline and the candidate before interpreting a difference. A rollback recommendation must carry the current publication generation and still requires an explicit authorized operator decision. Missing historical evidence cannot support an automatic decision.
+
+### Conditional Action execution
+
+An ordered Action can have a `when` condition on a stored target property and a bounded `repeat` count. For example, this plan requests an account check only for qualified leads. The Action and property names illustrate a possible installation.
+
+```json
+{
+  "steps": [
+    {
+      "name": "inspectLead",
+      "action": "CheckExistingAccount",
+      "input": { "lead": { "object": true } },
+      "when": { "property": "qualified", "equals": true },
+      "repeat": 1
+    }
+  ]
+}
+```
+
+The condition is an equality check on the current target before each attempt. A prior Action can change that target. Conditions on different steps are independent, so use a stable discriminator for mutually exclusive routes. A masked or missing value cannot be treated as an explicit null. A later binding cannot depend on a conditional step which may have been skipped. A binding to a repeated unconditional step uses its last result. Repetition is limited to five executions per step and twenty expanded steps in total. It is separate from retrying the same execution after an interruption.
+
+### Definition changes
+
+Use a typed property suggestion to prepare a branch containing an optional string, number or boolean property. Require the original workflow base, active Ontology release, trial receipt and impact report to agree with the request. Read back the prepared candidate and review the diff. Branch submission does not approve, merge, or activate a definition. Changes to existing properties, links, actions and code still require the usual editing and review process. If a workflow depends on the new property, first finish the independent branch review and refresh the workflow base before testing the dependent steps.
+
+### Operational and business monitoring
+
+Monitoring is opt-in per publication. Keep a stable workflow ID for comparisons. A new independent fork has no comparable history until it has successive publications. New runs must have an admission-time publication pin. Do not infer a generation from timestamps or a matching revision number alone.
+
+1. Read the exact workflow, baseline and candidate revisions and publication generation. Enable the monitor with `configure_workflow_monitor` using these four fields and `enabled: true`.
+2. Record the outcome of a completed business case through `adjudicate_workflow_outcome`. For lead triage the human judgment is whether the recommendation matched the adjudicated outcome. Do not translate technical success into a human label.
+3. Read `inspect_workflow_monitor` for the last worker observation and internal alerts. Missing business or settlement data remains unknown. Each alert is evidence for review. The worker never sends external messages or invokes rollback.
+4. Disable the monitor explicitly or review a new publication separately. Before any manual rollback, confirm the publication generation is still current.
+
+The default sampling interval is 60 seconds per due monitor, subject to worker backlog. Regressions in the human acceptance rate require at least three adjudications in each cohort and a decline of at least ten percentage points. Counts are per publication, so the same alert reason is recorded once per generation. The monitor compares aggregate cohorts, which can differ in case mix. Review the samples before attributing a change to the new workflow. The worker retries transient failures and suppresses an obsolete recommendation during the outage. A revoked grant or a stale publication stops observation.
+
+The Workbench reads and records outcomes with the signed-in Foundry principal. That principal must already have access to the same workflow owner and publication as the Evolve MCP connection. A shared MCP connection does not delegate its permissions to the operator. Adjudication requires the displayed generation and both revisions. Refresh the comparison after a new publication. For branch review, both the original requester and the Foundry actor that prepared the branch are excluded, even if they have definition management rights.

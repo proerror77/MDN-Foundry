@@ -270,6 +270,8 @@ export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
       'ontology_published_workflows',
       'ontology_workflow_runs',
       'ontology_inspect_workflow_revisions',
+      'ontology_preview_workflow_structure',
+      'ontology_inspect_workflow_adoption',
       'ontology_execution_trace',
       'ontology_evaluation_cases_from_set',
       'ontology_check_model_clearance',
@@ -279,6 +281,10 @@ export const AIFDE_MODES: readonly AiFdeModeDefinition[] = [
       'ontology_create_workflow_candidate_revision',
     ],
     blockedTools: [
+      'ontology_stage_workflow_structure_draft',
+      'ontology_prepare_evolve_ontology_branch',
+      'ontology_configure_workflow_monitor',
+      'ontology_adjudicate_workflow_outcome',
       'ontology_publish_workflow',
       'ontology_rollback_workflow',
       'ontology_withdraw_workflow',
@@ -766,6 +772,7 @@ const evolveValidationSchema = z.strictObject({
 });
 
 const evolveLimitsSchema = z.strictObject({
+  specialist_model: evolveModelRefSchema.optional(),
   allowed_models: z.array(evolveModelRefSchema).max(32).optional(),
   allowed_prompt_fields: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
   max_iterations: z.number().int().min(1).max(50).optional(),
@@ -1837,6 +1844,11 @@ export function mountWorkbenchAiFdeProxy(
     return { ok: true, authHeader: operatorAuth, reviewerMode: 'caller_bearer' };
   };
 
+  // Agents authenticates the ingress peer and resolves membership from this subject.
+  // Never pass browser-supplied identity or roles through the shared operator bridge.
+  const evolveSubject = (path: string, actor: Principal): Record<string, string> =>
+    path.startsWith('/api/evolve/') ? { 'X-Mdn-Agents-Subject': actor.owner } : {};
+
   const forwardUpstream = async (
     req: Request,
     res: Response,
@@ -1870,6 +1882,7 @@ export function mountWorkbenchAiFdeProxy(
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
+      ...evolveSubject(opts.apiPath, opts.actor),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;
@@ -2366,6 +2379,7 @@ export function mountWorkbenchAiFdeProxy(
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
       ...(opts.extraHeaders ?? {}),
+      ...evolveSubject(opts.apiPath, opts.actor),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;
@@ -4325,6 +4339,46 @@ export function mountWorkbenchAiFdeProxy(
       apiPath: `/api/evolve/runs/${id}/graph`,
       authHeader: resolveOperatorAuthHeader(req, config),
       actor: principal(req),
+    });
+  });
+
+  router.post('/evolve/runs/:id/recommendations/:action', async (req, res) => {
+    const config = getConfig();
+    const { id, action } = req.params;
+    const schema = action === 'handoff-ontology' || action === 'prepare-ontology'
+      ? z.strictObject({ session_id: z.uuid() })
+      : action === 'preview-structure' || action === 'inspect-adoption'
+        ? z.strictObject({})
+        : null;
+    const parsed = schema?.safeParse(req.body);
+    if (!UUID_RE.test(id) || !parsed?.success) {
+      res.status(400).json({ error: '无效的运行 ID、建议操作或参数。', code: 'INVALID_INPUT' });
+      return;
+    }
+    // The proxy may hold a shared operator token. Bind the human and installation
+    // to the stored run before requesting a preview, handoff or adoption report.
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const apiPath = `/api/evolve/runs/${id}`;
+    const read = await fetchUpstreamJson(config, { method: 'GET', apiPath, authHeader, actor });
+    if (!read.ok) {
+      res.status(read.status).json({ error: read.error, code: read.code });
+      return;
+    }
+    const run = isPlainObject(read.data) ? read.data.run : undefined;
+    const target = isPlainObject(run) && isPlainObject(run.target) ? run.target : undefined;
+    if (!isPlainObject(run) || run.id !== id || run.created_by !== actor.owner || !target
+        || (config.defaultMcpServerId && target.mcp_server_id !== config.defaultMcpServerId)
+        || (config.defaultOntology && target.target_ontology !== config.defaultOntology)) {
+      res.status(403).json({ error: '仅原发起人可操作当前 MCP 服务和本体范围内的建议。' });
+      return;
+    }
+    await forwardUpstream(req, res, config, {
+      method: 'POST',
+      apiPath: `${apiPath}/recommendations/${action}`,
+      body: parsed.data,
+      authHeader,
+      actor,
     });
   });
 

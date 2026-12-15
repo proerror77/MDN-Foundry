@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import express from 'express';
+import { AIFDE_MODES, mountWorkbenchAiFdeProxy } from '../apps/gateway/workbench-aifde-proxy.js';
+
+async function listen(t: TestContext, server: Server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  return 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+}
+
+const model = { provider: 'local', name: 'fixture' };
+const target = { workflow_id: randomUUID(), base_revision: '1', mcp_server_id: 'local-server', target_ontology: 'TestOrg' };
+
+test('Workbench defaults to no specialist, scopes explicit selection and keeps staging outside the Fleet', async () => {
+  const ui = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
+  const draft = { workflowId: target.workflow_id, allowedModels: [model], baseRevision: 1 };
+  assert.equal('specialist_model' in ui.buildEvolveRunPayload(draft).limits, false);
+  assert.deepEqual(ui.buildEvolveRunPayload({ ...draft, specialistModel: model }).limits.specialist_model, model);
+  assert.throws(() => ui.buildEvolveRunPayload({ ...draft, specialistModel: { ...model, name: 'other' } }));
+  const mode = AIFDE_MODES.find(item => item.id === 'evolve')!;
+  assert.ok(mode.allowedTools.includes('ontology_preview_workflow_structure'));
+  assert.ok(mode.allowedTools.includes('ontology_inspect_workflow_adoption'));
+  assert.ok(mode.blockedTools.includes('ontology_stage_workflow_structure_draft'));
+  assert.ok(mode.blockedTools.includes('ontology_prepare_evolve_ontology_branch'));
+  assert.ok(mode.blockedTools.includes('ontology_configure_workflow_monitor'));
+  assert.ok(mode.blockedTools.includes('ontology_adjudicate_workflow_outcome'));
+});
+
+test('Evolve gateway binds recommendation operations to requester, installation and stored run', async t => {
+  const id = randomUUID();
+  const session_id = randomUUID();
+  const run = { id, created_by: 'operator', target: { ...target } };
+  const identities: {subject?: string | string[]; roles?: string | string[]}[] = [];
+  const calls: { path: string; body: unknown; actor: unknown; auth: unknown }[] = [];
+  const baseUrl = await listen(t, createServer(async (req, res) => {
+    identities.push({subject: req.headers['x-mdn-agents-subject'], roles: req.headers['x-mdn-agents-roles']});
+    const body = [];
+    for await (const chunk of req) body.push(chunk);
+    calls.push({ path: req.url!, body: body.length ? JSON.parse(Buffer.concat(body).toString('utf8')) : undefined,
+      actor: req.headers['x-foundry-actor'], auth: req.headers.authorization });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(req.method === 'GET' ? { run } : { ok: true }));
+  }));
+  const app = express();
+  app.use(express.json());
+  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'operator', scopes: ['ontology:read'] }), {
+    baseUrl, token: 'fixture-upstream', defaultMcpServerId: target.mcp_server_id,
+    defaultOntology: target.target_ontology, outboxReconcileIntervalMs: 0,
+  });
+  const origin = await listen(t, createServer(app));
+  const post = async (path: string, body: unknown, status: number) => {
+    const response = await fetch(origin + '/workbench/aifde/evolve/runs' + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer local',
+        'x-mdn-agents-subject': 'browser-override', 'x-mdn-agents-roles': 'untrusted', 'x-foundry-actor': 'browser-actor' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(response.status, status, await response.text());
+  };
+  const prefix = '/' + id + '/recommendations/';
+  await post(prefix + 'publish', {}, 400);
+  await post(prefix + 'handoff-ontology', {}, 400);
+  await post(prefix + 'handoff-ontology', { session_id: 'unknown' }, 400);
+  await post(prefix + 'handoff-ontology', { session_id, approve: true }, 400);
+  await post(prefix + 'prepare-ontology', { session_id: 'unknown' }, 400);
+  await post(prefix + 'prepare-ontology', { session_id, change: {} }, 400);
+  await post(prefix + 'prepare-ontology', { session_id, merge: true }, 400);
+  await post(prefix + 'preview-structure', { steps: [] }, 400);
+  await post(prefix + 'inspect-adoption', { session_id }, 400);
+  await post('', { target, limits: { specialist_model: { ...model, override: true } } }, 400);
+  assert.equal(calls.length, 0);
+  await post('', { target, limits: { specialist_model: model, allowed_models: [model] } }, 200);
+  assert.deepEqual(calls[0]!.body, { target, limits: { specialist_model: model, allowed_models: [model] } });
+  for (const action of ['handoff-ontology', 'prepare-ontology', 'preview-structure', 'inspect-adoption']) {
+    const body = action.endsWith('-ontology') ? { session_id } : {};
+    await post(prefix + action, body, 200);
+    assert.equal(calls.at(-2)?.path, '/api/evolve/runs/' + id);
+    assert.deepEqual(calls.at(-1), { path: '/api/evolve/runs' + prefix + action, body, actor: 'operator', auth: 'Bearer fixture-upstream' });
+  }
+  await post('/' + id + '/execute', {}, 200);
+  run.created_by = 'another-human';
+  await post(prefix + 'handoff-ontology', { session_id }, 403);
+  await post(prefix + 'prepare-ontology', { session_id }, 403);
+  run.created_by = 'operator';
+  run.target.target_ontology = 'Other';
+  await post(prefix + 'preview-structure', {}, 403);
+  run.target.target_ontology = target.target_ontology;
+  run.target.mcp_server_id = 'other-server';
+  await post(prefix + 'inspect-adoption', {}, 403);
+  assert.ok(calls.slice(-4).every(call => call.body === undefined));
+  assert.ok(identities.every(h => h.subject === 'operator' && h.roles === undefined));
+  const response = await fetch(origin + '/workbench/aifde/eval/datasets');
+  assert.equal(response.status, 200);
+  assert.equal(calls.at(-1)?.path, '/api/eval/datasets');
+  assert.deepEqual(identities.at(-1), {subject: undefined, roles: undefined});
+});
+
+test('Lost synchronous execute responses only trigger bounded readback of the original run', async () => {
+  const { executeEvolveOnce } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
+  const id = randomUUID();
+  const path = '/evolve/runs/' + id;
+  const calls: string[] = [];
+  const timeout = Object.assign(new Error('timeout'), { status: 504 });
+  const observed = await executeEvolveOnce(async (url: string, options: RequestInit) => {
+    calls.push(url);
+    if (options.method === 'POST') throw timeout;
+    assert.ok(options.signal);
+    return { run: { id, status: 'running' } };
+  }, id);
+  assert.deepEqual(calls, [path + '/execute', path]);
+  assert.equal(observed.detail.run.status, 'running');
+  calls.length = 0;
+  const unknown = await executeEvolveOnce(async (url: string, options: RequestInit) => {
+    calls.push(url);
+    if (options.method === 'POST') throw timeout;
+    if (calls.length === 2) return { run: { id: randomUUID(), status: 'applied' } };
+    if (calls.length === 3) return { run: { id, status: 'created' } };
+    throw new Error('read unavailable');
+  }, id);
+  assert.equal(unknown.detail.run.status, 'unconfirmed');
+  assert.deepEqual(calls, [path + '/execute', path, path, path]);
+  await assert.rejects(executeEvolveOnce(async () => {
+    throw Object.assign(new Error('denied'), { status: 403 });
+  }, id), /denied/);
+});
+
+// Render the real recommendation controls with Workbench's injected UI primitives.
+async function recommendations(status: string, change: Record<string, unknown> = {}) {
+  const { renderEvolveRecommendations } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
+  const run = { id: randomUUID(), created_by: 'operator', status, target, foundry_receipt_id: randomUUID(),
+    foundry_receipt_digest: 'a'.repeat(64), evidence_summary: { specialist_recommendation: { ontology_change: change } } };
+  const ui = { activeRunId: run.id };
+  const state = { identity: { owner: 'operator' }, ontology: target.target_ontology };
+  const calls: Array<[string, unknown]> = [];
+  const replies = new Map<string, unknown>();
+  const element = (tag: string, attrs: unknown, ...children: any[]) => ({
+    tag, attrs, children, value: '', isConnected: true,
+    append(item: unknown) { this.children.push(item); },
+    replaceChildren(...items: unknown[]) { this.children = items; },
+  });
+  const dialog = element('dialog', {});
+  const ctx = {
+    state, element, field: (label: string, input: unknown) => element('label', {}, label, input),
+    surface: (...items: unknown[]) => element('section', {}, ...items),
+    button: (label: string, action: unknown) => element('button', { action }, label),
+    modal: (title: string, content: unknown) => dialog.replaceChildren(title, content),
+    service: async (name: string, input: object) => {
+      calls.push([name, input]);
+      return replies.get(name) ?? { enabled: true, reviewer: 'operator', ...input };
+    },
+  };
+  const root = renderEvolveRecommendations(run, ctx, ui, async (path: string, { body }: { body: unknown }) => {
+    const action = path.split('/').at(-1)!;
+    calls.push([action, body]);
+    return { run_id: run.id, action, result: replies.get(action) };
+  });
+  function find(label: string, node: any = element('page', {}, root, dialog)): any {
+    if (node?.tag === label || (node?.tag === 'button' && node.children[0] === label)) return node;
+    for (const item of node?.children ?? []) {
+      const match = find(label, item);
+      if (match) return match;
+    }
+  }
+  const click = async (label: string) => {
+    const button = find(label);
+    assert.ok(button, label);
+    await button.attrs.action({ currentTarget: { closest: () => ({ close: () => dialog.replaceChildren() }) } });
+  };
+  return { run, ui, state, calls, replies, find, click };
+}
+
+test('A separate, confirmed branch submission reuses the exact handoff and rejects unrelated receipts', async () => {
+  const change = { kind: 'property', object_type: 'Lead', name: 'score', value_type: 'number', rationale: 'Triage' };
+  const { run, calls, replies, find, click } = await recommendations('proposal_ready', change);
+  const session_id = randomUUID();
+  const impact = { status: 'analyzed', impactDigest: 'b'.repeat(64), ontologyRelease: 'c'.repeat(64) };
+  replies.set('handoff-ontology', { status: 'submitted', session_id, event_id: randomUUID(), impact });
+  assert.equal(find('准备本体分支'), undefined);
+  await click('转交本体建议');
+  find('input').value = session_id;
+  await click('确认转交');
+  await click('准备本体分支');
+  assert.deepEqual(calls, [['handoff-ontology', { session_id }]]);
+  const prepared = {
+    requestedBy: run.created_by,
+    workflowId: target.workflow_id, baseRevision: 1, runId: run.id, ontology: target.target_ontology,
+    branchId: randomUUID(), branchRevision: 2, status: 'submitted', requiresIndependentApproval: true,
+    candidateDigest: 'd'.repeat(64), trialReceiptId: run.foundry_receipt_id, trialReceiptDigest: run.foundry_receipt_digest,
+    ontologyRelease: impact.ontologyRelease, impactDigest: impact.impactDigest, change,
+  };
+  replies.set('prepare-ontology', { ...prepared, runId: randomUUID() });
+  await assert.rejects(click('确认提交分支'), /回执/);
+  replies.set('prepare-ontology', { ...prepared, requestedBy: 'another-user' });
+  await assert.rejects(click('确认提交分支'), /回执/);
+  replies.set('prepare-ontology', prepared);
+  await click('确认提交分支');
+  assert.deepEqual(calls.slice(1), Array(3).fill(['prepare-ontology', { session_id }]));
+  assert.match(find('strong').children[0], /等待独立审批/);
+  assert.equal(find('准备本体分支'), undefined);
+  const untyped = await recommendations('proposal_ready', { kind: 'property' });
+  untyped.replies.set('handoff-ontology', replies.get('handoff-ontology'));
+  await untyped.click('转交本体建议');
+  untyped.find('input').value = session_id;
+  await untyped.click('确认转交');
+  assert.equal(untyped.find('准备本体分支'), undefined);
+});
+
+test('A verified publication enables explicit monitoring and immutable human judgments only', async () => {
+  const { calls, replies, find, click, state } = await recommendations('applied');
+  const monitor = { workflowId: target.workflow_id, baseRevision: 1, candidateRevision: 3, expectedGeneration: '9007199254740993' };
+  const report = { workflowId: target.workflow_id, baseRevision: 1, candidateRevision: 3, publishedRevision: 3,
+    status: 'consumed', publicationGeneration: monitor.expectedGeneration, baseline: { revision: 1, generation: '9007199254740992' },
+    candidate: { revision: 3, generation: monitor.expectedGeneration } };
+  assert.equal(find('启用监控'), undefined);
+  replies.set('inspect-adoption', { ...report, workflowId: randomUUID() });
+  await assert.rejects(click('查询发布效果'), /回执/);
+  for (const invalid of [{ status: 'stale_publication' }, { publishedRevision: 4 }, { publicationGeneration: '4' }, { baseline: null }]) {
+    replies.set('inspect-adoption', { ...report, ...invalid });
+    await click('查询发布效果');
+    assert.equal(find('启用监控'), undefined);
+    assert.equal(find('验收通过'), undefined);
+  }
+  replies.set('inspect-adoption', report);
+  await click('查询发布效果');
+  await click('启用监控');
+  assert.ok(calls.every(([action]) => action === 'inspect-adoption'));
+  calls.length = 0;
+  await click('确认启用监控');
+  await click('查看监控与告警');
+  await click('停用监控');
+  await click('确认停用监控');
+  assert.deepEqual(calls, [
+    ['configure_workflow_monitor', { ...monitor, enabled: true }],
+    ['inspect_workflow_monitor', monitor],
+    ['configure_workflow_monitor', { ...monitor, enabled: false }],
+  ]);
+  const runId = randomUUID();
+  find('input').value = runId;
+  await click('验收未通过');
+  assert.equal(calls.length, 3);
+  await click('确认验收未通过');
+  assert.deepEqual(calls.at(-1), ['adjudicate_workflow_outcome', { ...monitor, runId, accepted: false }]);
+  await click('验收通过');
+  state.ontology = 'OtherOrg';
+  await assert.rejects(click('确认验收通过'), /范围/);
+  assert.equal(calls.length, 4);
+});

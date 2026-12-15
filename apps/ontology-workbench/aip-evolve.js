@@ -49,13 +49,14 @@ export const EVOLVE_SPECIALIST_ROLES = [
 ];
 
 export const EVOLVE_RUN_STATUS_META = {
+  unconfirmed: { label: '执行状态待确认', enLabel: 'Unconfirmed', tone: 'warning' },
   created: { label: '已创建', enLabel: 'Created', tone: 'neutral' },
   running: { label: '运行中', enLabel: 'Running', tone: 'info' },
   proposal_ready: { label: '提案就绪', enLabel: 'Proposal Ready', tone: 'warning' },
   completed_no_improvement: { label: '无更优候选', enLabel: 'No Improvement', tone: 'neutral' },
   budget_exhausted: { label: '预算已用尽', enLabel: 'Budget Exhausted', tone: 'warning' },
   stale_base: { label: '基线已过期', enLabel: 'Stale Base', tone: 'danger' },
-  applied: { label: '已发布生效', enLabel: 'Applied', tone: 'success' },
+  applied: { label: '已发布', enLabel: 'Applied', tone: 'success' },
   failed: { label: '运行失败', enLabel: 'Failed', tone: 'danger' },
   cancelled: { label: '已取消', enLabel: 'Cancelled', tone: 'neutral' },
 };
@@ -158,6 +159,10 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
     provider: m.provider,
     name: m.name ?? m.model,
   }));
+  const specialist = draft.specialistModel;
+  const selected = specialist && allowedModels.find((m) =>
+    m.provider === specialist.provider && m.name === specialist.name);
+  if (specialist && !selected) throw new Error('六专家模型必须在本次允许使用的模型中。');
   const filteredPromptFields = (Array.isArray(draft.allowedPromptFields) ? draft.allowedPromptFields : []).filter((f) =>
     EVOLVE_ALLOWED_PROMPT_FIELDS.includes(f),
   );
@@ -189,6 +194,7 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
     validation,
     limits: {
       allowed_models: allowedModels,
+      ...(selected ? { specialist_model: selected } : {}),
       allowed_prompt_fields:
         filteredPromptFields.length > 0 ? filteredPromptFields : [...EVOLVE_ALLOWED_PROMPT_FIELDS],
       max_iterations: Math.max(1, Math.min(20, Number(draft.maxIterations) || 5)),
@@ -283,6 +289,199 @@ function statusPill(element, text, tone = 'neutral') {
   return element('span', { class: `evolve-pill evolve-pill-${tone}` }, text);
 }
 
+// A lost execute response may conceal an accepted run. Only read back the same ID.
+export async function executeEvolveOnce(request, runId) {
+  const path = '/evolve/runs/' + encodeURIComponent(runId);
+  try {
+    await request(path + '/execute', { method: 'POST', body: {} });
+    return { confirmed: true };
+  } catch (error) {
+    if (error.status && error.status < 500 && error.status !== 408) throw error;
+  }
+  for (const delay of [0, 500, 1500]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const detail = await request(path, { signal: AbortSignal.timeout(4000) }).catch(() => null);
+    const run = detail?.run ?? detail;
+    if (run?.id === runId && run.status && run.status !== 'created') {
+      return { confirmed: false, detail };
+    }
+  }
+  return { confirmed: false, detail: { run: { id: runId, status: 'unconfirmed' } } };
+}
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const digestPattern = /^[0-9a-f]{64}$/;
+
+// Agents verifies the publication against the applied proposal. Only a readback of
+// both adjacent publications can identify the exact comparison to monitor.
+function monitorTarget(report) {
+  const { workflowId, baseRevision, candidateRevision, publicationGeneration, baseline, candidate } = report;
+  if (!['published', 'consumed', 'regression', 'insufficient_evidence'].includes(report.status)
+      || !Number.isSafeInteger(candidateRevision) || candidateRevision <= 0 || candidateRevision === baseRevision
+      || candidateRevision !== report.publishedRevision || candidate?.revision !== candidateRevision
+      || baseline?.revision !== baseRevision || typeof publicationGeneration !== 'string'
+      || !/^[1-9][0-9]{0,18}$/.test(publicationGeneration) || BigInt(publicationGeneration) > 9223372036854775807n
+      || candidate.generation !== publicationGeneration || baseline.generation !== String(BigInt(publicationGeneration) - 1n)) {
+    return null;
+  }
+  return { workflowId, baseRevision, candidateRevision, expectedGeneration: publicationGeneration };
+}
+
+function renderMonitor(ctx, target, assertCurrent) {
+  const { element, field, button, modal, service } = ctx;
+  const { workflowId, baseRevision, candidateRevision, expectedGeneration } = target;
+  const scope = `工作流 ${workflowId} · rev ${baseRevision} → ${candidateRevision} · 发布代次 ${expectedGeneration}`;
+  const receipt = element('div', { 'aria-live': 'polite' });
+  const send = async (operation, input, label) => {
+    assertCurrent();
+    if (!receipt.isConnected) throw new Error('当前发布记录已变更，请重新核对。');
+    receipt.replaceChildren();
+    const result = await service(operation, input, { bypassCache: true });
+    if (!result || Object.entries(input).some(([key, value]) => result[key] !== value)
+        || (operation === 'adjudicate_workflow_outcome' ? !result.reviewer : typeof result.enabled !== 'boolean')) {
+      throw new Error('操作回执不一致，请核对工作流、发布代次或执行记录。');
+    }
+    receipt.replaceChildren(element('strong', {}, label), element('pre', {}, JSON.stringify(result, null, 2)));
+  };
+  const confirm = (title, message, submit) => modal(title, element('div', {},
+    element('p', {}, scope), element('p', {}, message),
+    button('确认' + title, async event => {
+      const dialog = event.currentTarget.closest('dialog');
+      await submit();
+      dialog?.close();
+    }, 'primary'),
+  ));
+  const configure = enabled => confirm(enabled ? '启用监控' : '停用监控',
+    enabled ? '后台将定期检查此代次的指标，记录内部告警，不会自动回滚。' : '停止此代次的后台检查，保留历史告警。',
+    () => send('configure_workflow_monitor', { ...target, enabled }, enabled ? '监控已启用' : '监控已停用'));
+  const input = element('input', { placeholder: '已完成的工作流执行 UUID' });
+  const judge = accepted => {
+    const runId = input.value.trim().toLowerCase();
+    if (!uuidPattern.test(runId)) throw new Error('请输入工作流执行 UUID。');
+    const label = accepted ? '验收通过' : '验收未通过';
+    confirm(label, `将为该工作流的执行 ${runId} 永久记录“${label}”。请核对执行结果，登记后不可修改。`,
+      () => send('adjudicate_workflow_outcome', { ...target, runId, accepted }, '已登记业务判断 · ' + label));
+  };
+  return element('div', {},
+    element('p', {}, scope),
+    element('div', { class: 'evolve-row-actions' },
+      button('查看监控与告警', () => send('inspect_workflow_monitor', target, '监控状态与历史告警')),
+      button('启用监控', () => configure(true)), button('停用监控', () => configure(false))),
+    field('人工业务验收', input, '仅限当前对比的两次发布中已完成的工作流执行 ID，不能使用 Evolve 试验 ID。每次执行只能登记一次。'),
+    element('div', { class: 'evolve-row-actions' },
+      button('验收通过', () => judge(true)), button('验收未通过', () => judge(false))),
+    receipt,
+  );
+}
+
+export function renderEvolveRecommendations(run, ctx, ui, aifdeFetch) {
+  const { element, field, button, surface, state, modal } = ctx;
+  const advice = run.evidence_summary?.specialist_recommendation;
+  const change = advice?.ontology_change;
+  const applied = run.status === 'applied';
+  if (!advice && !applied) return null;
+  const owner = () => state.identity?.owner ?? state.membership?.owner;
+  const organization = state.organization;
+  const canAct = Boolean(owner() && owner() === run.created_by);
+  const canReview = canAct && ['proposal_ready', 'completed_no_improvement'].includes(run.status);
+  const readback = element('div', { 'aria-live': 'polite' });
+  const assertCurrent = () => {
+    if (!run.id || run.id !== ui.activeRunId || !readback.isConnected || owner() !== run.created_by
+        || state.organization !== organization || state.ontology !== run.target?.target_ontology) {
+      throw new Error('运行或本体范围已变更，请刷新。');
+    }
+  };
+  const matchesTarget = result => result.workflowId === run.target.workflow_id
+    && result.baseRevision === Number(run.target.base_revision);
+  const invoke = async (action, body = {}, impact) => {
+    assertCurrent();
+    if (action === 'inspect-adoption') readback.replaceChildren();
+    const reply = await aifdeFetch(`/evolve/runs/${encodeURIComponent(run.id)}/recommendations/${action}`, {
+      method: 'POST', body,
+    });
+    assertCurrent();
+    const result = reply?.result;
+    if (reply?.run_id !== run.id || reply?.action !== action || !result ||
+        (action === 'handoff-ontology' && (result.status !== 'submitted' || result.session_id !== body.session_id || !result.event_id)) ||
+        (action === 'prepare-ontology' && (!matchesTarget(result) || result.runId !== run.id || result.requestedBy !== run.created_by
+          || result.ontology !== state.ontology
+          || result.status !== 'submitted' || result.requiresIndependentApproval !== true || !uuidPattern.test(result.branchId)
+          || result.branchRevision !== 2 || !digestPattern.test(result.candidateDigest) || result.candidateDigest === result.ontologyRelease
+          || result.ontologyRelease !== impact.ontologyRelease || result.impactDigest !== impact.impactDigest
+          || result.trialReceiptId !== run.foundry_receipt_id || result.trialReceiptDigest !== run.foundry_receipt_digest
+          || Object.keys(change).some(key => result.change?.[key] !== change[key]))) ||
+        (action === 'inspect-adoption' && !matchesTarget(result)) ||
+        (action === 'preview-structure' && (result.validation?.mode !== 'static' || !result.structureDigest))) {
+      throw new Error('建议回执与当前请求不一致，请重新核对。');
+    }
+    let label;
+    let controls;
+    if (action === 'handoff-ontology') {
+      label = '建议已转交，仍需分支验证和独立审批。';
+      if (change.kind === 'property' && ['number', 'string', 'boolean'].includes(change.value_type)
+          && result.impact?.status === 'analyzed' && digestPattern.test(result.impact.impactDigest)) {
+        controls = button('准备本体分支', () => modal('提交本体分支供独立审批', element('div', {},
+          element('p', {}, '将在原会话 ' + body.session_id + ' 下提交一个新增可选属性的隔离分支。不会自动审批、合并或发布。'),
+          element('pre', {}, JSON.stringify(change, null, 2)),
+          button('确认提交分支', async event => {
+            const dialog = event.currentTarget.closest('dialog');
+            await invoke('prepare-ontology', body, result.impact);
+            dialog?.close();
+          }, 'primary'),
+        )));
+      }
+    } else if (action === 'prepare-ontology') {
+      label = `分支 ${result.branchId} 已提交，等待独立审批。当前本体未切换。`;
+    } else if (action === 'preview-structure') {
+      label = '静态预览完成。修改 Action 步骤后仍需在 Scenario 验证。';
+    } else {
+      label = '发布效果 · ' + (new Map([
+        ['published', '已发布，尚未观察到执行'],
+        ['consumed', '已观察到执行，未触发运行指标告警'],
+        ['regression', '指标退化，请人工复核回滚建议'],
+        ['stale_publication', '发布版本已变化，请重新核对'],
+        ['insufficient_evidence', '运行证据不足'],
+      ]).get(result.status) ?? '状态待核实');
+      const target = monitorTarget(result);
+      if (target) controls = renderMonitor(ctx, target, assertCurrent);
+    }
+    readback.replaceChildren(element('strong', {}, label), element('pre', {}, JSON.stringify(result, null, 2)));
+    if (controls) readback.append(controls);
+  };
+  const handoff = () => {
+    const session = element('input', { placeholder: '输入已有会话的 UUID' });
+    modal('转交本体变更建议', element('div', {},
+      field('同一团队、MCP 服务和本体下的 ontology_editing 会话', session),
+      element('p', {}, '确认后会向该会话发送建议及评测证据，可能产生模型费用。不会自动合并分支。'),
+      element('pre', {}, JSON.stringify(advice.ontology_change, null, 2)),
+      button('确认转交', async event => {
+        const dialog = event.currentTarget.closest('dialog');
+        const id = session.value.trim().toLowerCase();
+        if (!uuidPattern.test(id)) throw new Error('请指定接收建议的会话 UUID。');
+        await invoke('handoff-ontology', { session_id: id });
+        dialog?.close();
+      }, 'primary'),
+    ));
+  };
+  return surface(
+    element('h3', {}, '专家建议与发布验证'),
+    advice?.summary ? element('p', {}, advice.summary) : null,
+    advice?.workflow_structure ? element('details', {}, element('summary', {}, '流程结构建议'),
+      element('pre', {}, JSON.stringify(advice.workflow_structure, null, 2))) : null,
+    advice?.ontology_change ? element('details', {}, element('summary', {}, '本体变更建议'),
+      element('pre', {}, JSON.stringify(advice.ontology_change, null, 2))) : null,
+    element('p', { class: 'subtle' }, canAct
+      ? '这些操作不会发布工作流或执行回滚。运行指标不能证明业务判断正确。'
+      : '仅运行发起人可以处理建议。'),
+    element('div', { class: 'evolve-row-actions' },
+      canReview && advice?.workflow_structure ? button('预览流程结构', () => invoke('preview-structure')) : null,
+      canReview && advice?.ontology_change ? button('转交本体建议', handoff) : null,
+      canAct && applied ? button('查询发布效果', () => invoke('inspect-adoption')) : null,
+    ),
+    readback,
+  );
+}
+
 export async function renderAipEvolvePage(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state } = ctx;
 
@@ -318,6 +517,7 @@ export async function renderAipEvolvePage(container, ctx) {
       goalKind: 'improve_eval_score',
       goalText: '',
       targetModel: null,
+      specialistModel: null,
       validationKind: 'representative_cases',
       datasetId: '',
       objectSetId: '',
@@ -335,6 +535,7 @@ export async function renderAipEvolvePage(container, ctx) {
     const { method = 'GET', body, headers = {} } = options;
     const response = await fetch('/workbench/aifde' + path, {
       method,
+      signal: options.signal,
       headers: {
         ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
         Accept: 'application/json',
@@ -487,6 +688,23 @@ export async function renderAipEvolvePage(container, ctx) {
     render();
   };
 
+  const executeAndRefresh = async (runId) => {
+    const outcome = await executeEvolveOnce(aifdeFetch, runId);
+    if (outcome.confirmed) {
+      await loadBootstrapData();
+      await loadRunContext(runId, 'run');
+      return;
+    }
+    ui.activeRunId = runId;
+    ui.activeRunDetail = outcome.detail;
+    ui.activeGraph = ui.activeReceipt = ui.activeBaseSnapshot = ui.activeCandidateSnapshot = null;
+    ui.lastApplyOutcome = null;
+    ui.view = 'run';
+    render();
+    const run = outcome.detail.run ?? outcome.detail;
+    notice('执行响应中断。原运行 ' + runId + ' 当前状态为' + formatEvolveStatus(run.status).label + '，请刷新进度。');
+  };
+
   const renderConnectionBanner = () => {
     const status = ui.aifdeStatus;
     if (!status?.configured) {
@@ -536,6 +754,7 @@ export async function renderAipEvolvePage(container, ctx) {
       button(
         '+ 新建演进',
         () => {
+          ui.draft.specialistModel = null;
           ui.view = 'new';
           render();
         },
@@ -839,7 +1058,10 @@ export async function renderAipEvolvePage(container, ctx) {
                       ui.draft.allowedModels = ui.draft.allowedModels.filter(
                         (m) => !(m.provider === item.provider && m.name === item.model),
                       );
+                      if (ui.draft.specialistModel?.provider === item.provider && ui.draft.specialistModel.name === item.model)
+                        ui.draft.specialistModel = null;
                     }
+                    render();
                   },
                 }),
                 element('span', {}, `${item.provider}/${item.model}`),
@@ -854,6 +1076,15 @@ export async function renderAipEvolvePage(container, ctx) {
             }),
           )
         : empty('未查询到已核准模型，请先为当前账户配置 model_clearances。');
+
+    const modelKey = (m) => JSON.stringify([m.provider, m.name]);
+    const specialistChoices = ui.draft.allowedModels.filter((m) =>
+      ui.clearedModels?.allowedModels?.some((it) => it.provider === m.provider && it.model === m.name));
+    const specialistSelect = select(
+      [['', '关闭额外模型调用'], ...specialistChoices.map((m) => [modelKey(m), m.provider + '/' + m.name])],
+      ui.draft.specialistModel ? modelKey(ui.draft.specialistModel) : '',
+      (key) => { ui.draft.specialistModel = specialistChoices.find((m) => modelKey(m) === key) ?? null; },
+    );
 
     // Allowed prompt fields checkboxes (strictly aligned with EVOLVE_FLEET_ALLOWED_PROMPT_FIELDS)
     const promptFieldChoices = [
@@ -946,15 +1177,15 @@ export async function renderAipEvolvePage(container, ctx) {
         if (ui.draft.validationKind === 'suite' && !ui.draft.datasetId) {
           throw new Error('请选择一个评估数据集，或切换为代表性测试用例');
         }
+        if (ui.draft.specialistModel && !specialistChoices.some((m) => modelKey(m) === modelKey(ui.draft.specialistModel))) {
+          throw new Error('请选择当前已核准的六专家模型或关闭额外调用。');
+        }
         const payload = buildEvolveRunPayload(ui.draft, ui.aifdeStatus?.defaults ?? {});
         const created = await aifdeFetch('/evolve/runs', { method: 'POST', body: payload });
         const runId = created?.id ?? created?.run?.id;
         if (!runId) throw new Error('创建 AIP Evolve 运行未返回 run id');
-        // Kick off orchestrator execution.
-        await aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/execute`, { method: 'POST', body: {} }).catch(() => {});
-        await loadBootstrapData();
-        await loadRunContext(runId, 'run');
-        notice('已启动 AIP Evolve 多专家编排运行');
+        ui.draft.specialistModel = null;
+        await executeAndRefresh(runId);
       },
       'primary',
     );
@@ -969,6 +1200,7 @@ export async function renderAipEvolvePage(container, ctx) {
         field('验证策略', valKindSelect),
         valDetailControls,
         field('允许使用的已核准模型', modelCheckboxes),
+        field('六专家协作模型（可选）', specialistSelect, '开启后六个专家将调用所选模型，费用计入本次预算。'),
         field('允许修改的提示词字段', promptCheckboxes),
         limitsGrid,
         field('编排器 Brief（可自由编辑）', briefArea, '启动后编排器将按此 Brief 协调 6 位专家 Agent，所有试验在隔离 Scenario 执行。'),
@@ -1005,12 +1237,8 @@ export async function renderAipEvolvePage(container, ctx) {
         render();
       }),
       button('刷新进度', () => loadRunContext(ui.activeRunId, 'run')),
-      run.status === 'created' || run.status === 'running'
-        ? button('执行下一轮迭代', async () => {
-            await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/execute`, { method: 'POST', body: {} });
-            await loadRunContext(ui.activeRunId, 'run');
-            notice('已完成本轮迭代执行');
-          })
+      run.status === 'created'
+        ? button('执行下一轮迭代', () => executeAndRefresh(ui.activeRunId))
         : null,
       hasProposal
         ? button('查看演进提案与证据 →', () => loadRunContext(ui.activeRunId, 'proposal'), 'primary')
@@ -1153,6 +1381,7 @@ export async function renderAipEvolvePage(container, ctx) {
       { class: 'evolve-page', 'data-testid': 'aip-evolve-run' },
       header,
       progressStrip,
+      renderEvolveRecommendations(run, ctx, ui, aifdeFetch),
       agentGraphSection,
       element('div', { class: 'evolve-grid-2' }, insightsPanel, artifactsPanel),
     );

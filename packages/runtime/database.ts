@@ -8,6 +8,7 @@ import {initializeOntologyDataMigrations} from './ontology-migrations.js';
 import {initializeEntityResolution} from './entity-resolution.js';
 import {initializeSemantic} from './semantic.js';
 import {initializeApplications} from './applications.js';
+import {initializeWorkflowMonitors} from './workflow-monitors.js';
 import {initializeAutomation} from './automation.js';
 import {initializeScenarioLifecycle} from './scenarios.js';
 import { initializeMachineryStates } from './machinery-state.js';
@@ -1120,6 +1121,7 @@ export class Database {
     await initializeSemantic(this);
     await initializeApplications(this);
     await initializeAutomation(this);
+    await initializeWorkflowMonitors(this);
     await initializeObservationInterests(this);
     await initializeMachineryHistory(this);
     await initializeScenarioEvaluations(this);

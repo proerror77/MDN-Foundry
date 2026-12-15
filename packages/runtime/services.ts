@@ -1,3 +1,4 @@
+import { evolveBranchSchema, prepareEvolveBranch } from './evolve-ontology-branch.js';
 import { installedSolutionViews, objectSyncStatus, saveWorkshopView, saveWorkshopViewSchema } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
@@ -15,7 +16,9 @@ import {
   entityHistorySchema,
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
-import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
+import { Automation, previewWorkflowStructureSchema, stageWorkflowStructureSchema, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
+import { inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
+import { WorkflowMonitors, workflowMonitorSchema, configureMonitorSchema, adjudicateOutcomeSchema } from './workflow-monitors.js';
 import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema, inspectWorkflowRevisionsSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
 import {
@@ -769,9 +772,26 @@ export function ontologyServices(
     register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
       workflowHistoryPageSchema, false, (a, input) => workflowHistory.listPublications(a, input), httpOnly);
   }
+  const workflowMonitors = new WorkflowMonitors(db, metadata, ontologyId);
+  register('configure_workflow_monitor', 'Enable or disable internal observation of an exact Workflow publication.',
+    configureMonitorSchema, true, (a, input) => workflowMonitors.configure(a, input), { httpOnly: true });
+  register('inspect_workflow_monitor', 'Read the last worker observation and deduplicated alert history. Never rolls back.',
+    workflowMonitorSchema, false, (a, input) => workflowMonitors.inspect(a, input));
+  register('adjudicate_workflow_outcome', 'Record one immutable business acceptance judgment on a completed published run.',
+    adjudicateOutcomeSchema, true, (a, input) => workflowMonitors.adjudicate(a, input), { httpOnly: true });
+  register('inspect_workflow_adoption',
+    'Compare scoped runs pinned to a Workflow publication and its previous generation. Returns advice only.',
+    inspectWorkflowAdoptionSchema, false, (a, input) => inspectWorkflowAdoption(db, metadata, ontologyId, a, input));
   register('inspect_workflow_revisions',
     'Read recorded Workflow revision metadata, optional immutable snapshot, and bounded diff under definition-editing permissions.',
     inspectWorkflowRevisionsSchema, false, (a, input) => workflowHistory.inspectRevisions(a, input));
+  register('preview_workflow_structure',
+    'Compare an ordered Action plan or cognitive tools against a published Workflow. Optional Scenario validation rolls back all Action edits.',
+    previewWorkflowStructureSchema, false, async (a, input) => automation.workflowStructure(a, await active(), input));
+  register('stage_workflow_structure_draft',
+    'Recheck the exact structure preview under manage_definition and save a separate unpublished Workflow draft.',
+    stageWorkflowStructureSchema, true, async (a, input) => automation.workflowStructure(a, await active(), input, true),
+    { httpOnly: true, requiredScopes: ['ontology:read'] });
   register('create_workflow_candidate_revision',
     'Create an immutable evolve_candidate Workflow revision against a published baseRevision without overwriting the human draft.',
     createWorkflowCandidateSchema, true, async (a, input) => automation.createWorkflowCandidateRevision(a, await active(), input));
@@ -1145,6 +1165,13 @@ export function ontologyServices(
     branchUpdateSchema,
     true,
     (a, input) => governance.update(a, input),
+  );
+  register(
+    'prepare_evolve_ontology_branch',
+    'Prepare one optional property on an isolated branch from verified workflow trial and impact evidence. Requires independent review.',
+    evolveBranchSchema,
+    true,
+    (a, input) => prepareEvolveBranch(db, metadata, bindings, governance, workflowTrials, candidateBundles, ontologyId, a, input),
   );
   register(
     'prepare_branch',
