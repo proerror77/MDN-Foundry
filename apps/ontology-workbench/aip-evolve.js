@@ -309,6 +309,178 @@ export async function executeEvolveOnce(request, runId) {
   return { confirmed: false, detail: { run: { id: runId, status: 'unconfirmed' } } };
 }
 
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const digestPattern = /^[0-9a-f]{64}$/;
+
+// Agents verifies the publication against the applied proposal. Only a readback of
+// both adjacent publications can identify the exact comparison to monitor.
+function monitorTarget(report) {
+  const { workflowId, baseRevision, candidateRevision, publicationGeneration, baseline, candidate } = report;
+  if (!['published', 'consumed', 'regression', 'insufficient_evidence'].includes(report.status)
+      || !Number.isSafeInteger(candidateRevision) || candidateRevision <= 0 || candidateRevision === baseRevision
+      || candidateRevision !== report.publishedRevision || candidate?.revision !== candidateRevision
+      || baseline?.revision !== baseRevision || typeof publicationGeneration !== 'string'
+      || !/^[1-9][0-9]{0,18}$/.test(publicationGeneration) || BigInt(publicationGeneration) > 9223372036854775807n
+      || candidate.generation !== publicationGeneration || baseline.generation !== String(BigInt(publicationGeneration) - 1n)) {
+    return null;
+  }
+  return { workflowId, baseRevision, candidateRevision, expectedGeneration: publicationGeneration };
+}
+
+function renderMonitor(ctx, target, assertCurrent) {
+  const { element, field, button, modal, service } = ctx;
+  const { workflowId, baseRevision, candidateRevision, expectedGeneration } = target;
+  const scope = `工作流 ${workflowId} · rev ${baseRevision} → ${candidateRevision} · 发布代次 ${expectedGeneration}`;
+  const receipt = element('div', { 'aria-live': 'polite' });
+  const send = async (operation, input, label) => {
+    assertCurrent();
+    if (!receipt.isConnected) throw new Error('当前发布记录已变更，请重新核对。');
+    receipt.replaceChildren();
+    const result = await service(operation, input, { bypassCache: true });
+    if (!result || Object.entries(input).some(([key, value]) => result[key] !== value)
+        || (operation === 'adjudicate_workflow_outcome' ? !result.reviewer : typeof result.enabled !== 'boolean')) {
+      throw new Error('操作回执不一致，请核对工作流、发布代次或执行记录。');
+    }
+    receipt.replaceChildren(element('strong', {}, label), element('pre', {}, JSON.stringify(result, null, 2)));
+  };
+  const confirm = (title, message, submit) => modal(title, element('div', {},
+    element('p', {}, scope), element('p', {}, message),
+    button('确认' + title, async event => {
+      const dialog = event.currentTarget.closest('dialog');
+      await submit();
+      dialog?.close();
+    }, 'primary'),
+  ));
+  const configure = enabled => confirm(enabled ? '启用监控' : '停用监控',
+    enabled ? '后台将定期检查此代次的指标，记录内部告警，不会自动回滚。' : '停止此代次的后台检查，保留历史告警。',
+    () => send('configure_workflow_monitor', { ...target, enabled }, enabled ? '监控已启用' : '监控已停用'));
+  const input = element('input', { placeholder: '已完成的工作流执行 UUID' });
+  const judge = accepted => {
+    const runId = input.value.trim().toLowerCase();
+    if (!uuidPattern.test(runId)) throw new Error('请输入工作流执行 UUID。');
+    const label = accepted ? '验收通过' : '验收未通过';
+    confirm(label, `将为该工作流的执行 ${runId} 永久记录“${label}”。请核对执行结果，登记后不可修改。`,
+      () => send('adjudicate_workflow_outcome', { workflowId, runId, accepted }, '已登记业务判断 · ' + label));
+  };
+  return element('div', {},
+    element('p', {}, scope),
+    element('div', { class: 'evolve-row-actions' },
+      button('查看监控与告警', () => send('inspect_workflow_monitor', target, '监控状态与历史告警')),
+      button('启用监控', () => configure(true)), button('停用监控', () => configure(false))),
+    field('人工业务验收', input, '填写已核实的工作流执行 ID，不能使用 Evolve 试验 ID。每次执行只能登记一次。'),
+    element('div', { class: 'evolve-row-actions' },
+      button('验收通过', () => judge(true)), button('验收未通过', () => judge(false))),
+    receipt,
+  );
+}
+
+export function renderEvolveRecommendations(run, ctx, ui, aifdeFetch) {
+  const { element, field, button, surface, state, modal } = ctx;
+  const advice = run.evidence_summary?.specialist_recommendation;
+  const change = advice?.ontology_change;
+  const applied = run.status === 'applied';
+  if (!advice && !applied) return null;
+  const owner = () => state.identity?.owner ?? state.membership?.owner;
+  const organization = state.organization;
+  const canAct = Boolean(owner() && owner() === run.created_by);
+  const canReview = canAct && ['proposal_ready', 'completed_no_improvement'].includes(run.status);
+  const readback = element('div', { 'aria-live': 'polite' });
+  const assertCurrent = () => {
+    if (!run.id || run.id !== ui.activeRunId || !readback.isConnected || owner() !== run.created_by
+        || state.organization !== organization || state.ontology !== run.target?.target_ontology) {
+      throw new Error('运行或本体范围已变更，请刷新。');
+    }
+  };
+  const matchesTarget = result => result.workflowId === run.target.workflow_id
+    && result.baseRevision === Number(run.target.base_revision);
+  const invoke = async (action, body = {}, impact) => {
+    assertCurrent();
+    if (action === 'inspect-adoption') readback.replaceChildren();
+    const reply = await aifdeFetch(`/evolve/runs/${encodeURIComponent(run.id)}/recommendations/${action}`, {
+      method: 'POST', body,
+    });
+    assertCurrent();
+    const result = reply?.result;
+    if (reply?.run_id !== run.id || reply?.action !== action || !result ||
+        (action === 'handoff-ontology' && (result.status !== 'submitted' || result.session_id !== body.session_id || !result.event_id)) ||
+        (action === 'prepare-ontology' && (!matchesTarget(result) || result.runId !== run.id || result.ontology !== state.ontology
+          || result.status !== 'submitted' || result.requiresIndependentApproval !== true || !uuidPattern.test(result.branchId)
+          || result.branchRevision !== 2 || !digestPattern.test(result.candidateDigest) || result.candidateDigest === result.ontologyRelease
+          || result.ontologyRelease !== impact.ontologyRelease || result.impactDigest !== impact.impactDigest
+          || result.trialReceiptId !== run.foundry_receipt_id || result.trialReceiptDigest !== run.foundry_receipt_digest
+          || Object.keys(change).some(key => result.change?.[key] !== change[key]))) ||
+        (action === 'inspect-adoption' && !matchesTarget(result)) ||
+        (action === 'preview-structure' && (result.validation?.mode !== 'static' || !result.structureDigest))) {
+      throw new Error('建议回执与当前请求不一致，请重新核对。');
+    }
+    let label;
+    let controls;
+    if (action === 'handoff-ontology') {
+      label = '建议已转交，仍需分支验证和独立审批。';
+      if (change.kind === 'property' && ['number', 'string', 'boolean'].includes(change.value_type)
+          && result.impact?.status === 'analyzed' && digestPattern.test(result.impact.impactDigest)) {
+        controls = button('准备本体分支', () => modal('提交本体分支供独立审批', element('div', {},
+          element('p', {}, '将在原会话 ' + body.session_id + ' 下提交一个新增可选属性的隔离分支。不会自动审批、合并或发布。'),
+          element('pre', {}, JSON.stringify(change, null, 2)),
+          button('确认提交分支', async event => {
+            const dialog = event.currentTarget.closest('dialog');
+            await invoke('prepare-ontology', body, result.impact);
+            dialog?.close();
+          }, 'primary'),
+        )));
+      }
+    } else if (action === 'prepare-ontology') {
+      label = `分支 ${result.branchId} 已提交，等待独立审批。当前本体未切换。`;
+    } else if (action === 'preview-structure') {
+      label = '静态预览完成。修改 Action 步骤后仍需在 Scenario 验证。';
+    } else {
+      label = '发布效果 · ' + (new Map([
+        ['published', '已发布，尚未观察到执行'],
+        ['consumed', '已观察到执行，未触发运行指标告警'],
+        ['regression', '指标退化，请人工复核回滚建议'],
+        ['stale_publication', '发布版本已变化，请重新核对'],
+        ['insufficient_evidence', '运行证据不足'],
+      ]).get(result.status) ?? '状态待核实');
+      const target = monitorTarget(result);
+      if (target) controls = renderMonitor(ctx, target, assertCurrent);
+    }
+    readback.replaceChildren(element('strong', {}, label), element('pre', {}, JSON.stringify(result, null, 2)));
+    if (controls) readback.append(controls);
+  };
+  const handoff = () => {
+    const session = element('input', { placeholder: '输入已有会话的 UUID' });
+    modal('转交本体变更建议', element('div', {},
+      field('同一团队、MCP 服务和本体下的 ontology_editing 会话', session),
+      element('p', {}, '确认后会向该会话发送建议及评测证据，可能产生模型费用。不会自动合并分支。'),
+      element('pre', {}, JSON.stringify(advice.ontology_change, null, 2)),
+      button('确认转交', async event => {
+        const dialog = event.currentTarget.closest('dialog');
+        const id = session.value.trim().toLowerCase();
+        if (!uuidPattern.test(id)) throw new Error('请指定接收建议的会话 UUID。');
+        await invoke('handoff-ontology', { session_id: id });
+        dialog?.close();
+      }, 'primary'),
+    ));
+  };
+  return surface(
+    element('h3', {}, '专家建议与发布验证'),
+    advice?.summary ? element('p', {}, advice.summary) : null,
+    advice?.workflow_structure ? element('details', {}, element('summary', {}, '流程结构建议'),
+      element('pre', {}, JSON.stringify(advice.workflow_structure, null, 2))) : null,
+    advice?.ontology_change ? element('details', {}, element('summary', {}, '本体变更建议'),
+      element('pre', {}, JSON.stringify(advice.ontology_change, null, 2))) : null,
+    element('p', { class: 'subtle' }, canAct
+      ? '这些操作不会发布工作流或执行回滚。运行指标不能证明业务判断正确。'
+      : '仅运行发起人可以处理建议。'),
+    element('div', { class: 'evolve-row-actions' },
+      canReview && advice?.workflow_structure ? button('预览流程结构', () => invoke('preview-structure')) : null,
+      canReview && advice?.ontology_change ? button('转交本体建议', handoff) : null,
+      canAct && applied ? button('查询发布效果', () => invoke('inspect-adoption')) : null,
+    ),
+    readback,
+  );
+}
+
 export async function renderAipEvolvePage(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state } = ctx;
 
@@ -1044,72 +1216,6 @@ export async function renderAipEvolvePage(container, ctx) {
     );
   };
 
-  const renderRecommendations = (run) => {
-    const advice = run.evidence_summary?.specialist_recommendation;
-    const applied = run.status === 'applied';
-    if (!advice && !applied) return null;
-    const requester = state.identity?.owner ?? state.membership?.owner;
-    const canAct = Boolean(requester && requester === run.created_by);
-    const canReview = canAct && ['proposal_ready', 'completed_no_improvement'].includes(run.status);
-    const readback = element('div', { 'aria-live': 'polite' });
-    const invoke = async (action, body = {}) => {
-      if (!run.id || run.id !== ui.activeRunId) throw new Error('运行已变更，请刷新。');
-      readback.replaceChildren();
-      const reply = await aifdeFetch(`/evolve/runs/${encodeURIComponent(run.id)}/recommendations/${action}`, {
-        method: 'POST', body,
-      });
-      const result = reply?.result;
-      if (reply?.run_id !== run.id || reply?.action !== action || !result ||
-          (action === 'handoff-ontology' && (result.status !== 'submitted' || result.session_id !== body.session_id || !result.event_id)) ||
-          (action === 'preview-structure' && (result.validation?.mode !== 'static' || !result.structureDigest))) {
-        throw new Error('建议回执与当前请求不一致，请重新核对。');
-      }
-      const label = action === 'handoff-ontology'
-        ? '建议已转交，仍需影响分析、分支验证和独立审批。'
-        : action === 'preview-structure'
-          ? '静态预览完成。修改 Action 步骤后仍需在 Scenario 验证。'
-          : '发布效果 · ' + (new Map([
-              ['published', '已发布，尚未观察到执行'],
-              ['consumed', '已观察到执行，未触发运行指标告警'],
-              ['regression', '指标退化，请人工复核回滚建议'],
-              ['stale_publication', '发布版本已变化，请重新核对'],
-              ['insufficient_evidence', '运行证据不足'],
-            ]).get(result.status) ?? '状态待核实');
-      readback.replaceChildren(element('strong', {}, label), element('pre', {}, JSON.stringify(result, null, 2)));
-    };
-    const handoff = () => {
-      const session = element('input', { placeholder: '输入已有会话的 UUID' });
-      modal('转交本体变更建议', element('div', {},
-        field('同一团队、MCP 服务和本体下的 ontology_editing 会话', session),
-        element('p', {}, '确认后会向该会话发送建议及评测证据，可能产生模型费用。不会自动合并分支。'),
-        element('pre', {}, JSON.stringify(advice.ontology_change, null, 2)),
-        button('确认转交', async () => {
-          const id = session.value.trim().toLowerCase();
-          if (!id) throw new Error('请指定接收建议的会话。');
-          await invoke('handoff-ontology', { session_id: id });
-          document.querySelector('#editor')?.close?.();
-        }, 'primary'),
-      ));
-    };
-    return surface(
-      element('h3', {}, '专家建议与发布验证'),
-      advice?.summary ? element('p', {}, advice.summary) : null,
-      advice?.workflow_structure ? element('details', {}, element('summary', {}, '流程结构建议'),
-        element('pre', {}, JSON.stringify(advice.workflow_structure, null, 2))) : null,
-      advice?.ontology_change ? element('details', {}, element('summary', {}, '本体变更建议'),
-        element('pre', {}, JSON.stringify(advice.ontology_change, null, 2))) : null,
-      element('p', { class: 'subtle' }, canAct
-        ? '这些操作不会发布工作流或执行回滚。运行指标不能证明业务判断正确。'
-        : '仅运行发起人可以处理建议。'),
-      element('div', { class: 'evolve-row-actions' },
-        canReview && advice?.workflow_structure ? button('预览流程结构', () => invoke('preview-structure')) : null,
-        canReview && advice?.ontology_change ? button('转交本体建议', handoff) : null,
-        canAct && applied ? button('查询发布效果', () => invoke('inspect-adoption')) : null,
-      ),
-      readback,
-    );
-  };
-
   const renderRunGraphView = () => {
     const detail = ui.activeRunDetail;
     const run = detail?.run ?? (detail?.id ? detail : {});
@@ -1274,7 +1380,7 @@ export async function renderAipEvolvePage(container, ctx) {
       { class: 'evolve-page', 'data-testid': 'aip-evolve-run' },
       header,
       progressStrip,
-      renderRecommendations(run),
+      renderEvolveRecommendations(run, ctx, ui, aifdeFetch),
       agentGraphSection,
       element('div', { class: 'evolve-grid-2' }, insightsPanel, artifactsPanel),
     );
