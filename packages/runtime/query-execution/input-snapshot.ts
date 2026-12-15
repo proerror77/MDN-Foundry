@@ -12,24 +12,26 @@ import { viewTables } from '../scenario-store.js';
 import { queryIdentity, queryInputSnapshotSchema, queryScopeSchema, type QueryInputSnapshot } from './contracts.js';
 import {
   hashSnapshotBytes, inputSnapshotManifestSchema, partitionName, snapshotCaps, snapshotCatalogId,
-  snapshotCellType, verifySnapshotPartition, type InputSnapshotCatalog, type SnapshotPartition,
-  type SnapshotSection, type SnapshotStaging,
+  snapshotCellType, verifySnapshotFile, verifySnapshotInventory, verifySnapshotPartition, type InputSnapshotCatalog,
+  type InputSnapshotManifest, type SnapshotPartition, type SnapshotSection, type SnapshotStaging,
 } from './input-snapshot-catalog.js';
+import type { InputSnapshotParquetCodec } from './input-snapshot-parquet.js';
 
 const requestSchema = z.strictObject({
   requestId: queryIdentity,
   kind: z.literal('owner-projection'),
   objects: z.array(z.strictObject({ type: ontologyName, fields: z.array(ontologyName).max(30) })).min(1).max(16),
   links: z.array(ontologyName).max(16),
+  format: z.enum(['foundry-input-jsonl-v1', 'foundry-input-parquet-v1']).default('foundry-input-jsonl-v1'),
   minCommit: z.unknown().optional(),
 });
 const boundsSchema = z.strictObject({
   pageRows: z.int().min(1).max(snapshotCaps.pageRows).default(100),
   rowBytes: z.int().min(1).max(snapshotCaps.rowBytes).default(snapshotCaps.rowBytes),
-  maxRows: z.int().min(1).max(100_000).default(25_000),
-  maxBytes: z.int().min(1).max(128 * 1024 * 1024).default(64 * 1024 * 1024),
+  maxRows: z.int().min(1).max(snapshotCaps.rows).default(25_000),
+  maxBytes: z.int().min(1).max(snapshotCaps.bytes).default(64 * 1024 * 1024),
   maxPartitions: z.int().min(1).max(snapshotCaps.partitions).default(snapshotCaps.partitions),
-  timeoutMs: z.int().min(1).max(60_000).default(20_000),
+  timeoutMs: z.int().min(1).max(snapshotCaps.timeoutMs).default(20_000),
 });
 type Bounds = z.output<typeof boundsSchema>;
 type Request = z.output<typeof requestSchema>;
@@ -157,13 +159,41 @@ async function streamSections(
   return { partitions, rows, bytes };
 }
 
+async function encodeParquetSnapshot(
+  manifest: InputSnapshotManifest, source: SnapshotStaging, target: SnapshotStaging,
+  codec: InputSnapshotParquetCodec, bounds: Bounds, signal: AbortSignal,
+): Promise<InputSnapshotManifest> {
+  const partitions = [];
+  let bytes = 0;
+  for (const [blockIndex, part] of manifest.partitions.entries()) {
+    signal.throwIfAborted();
+    const payload = await source.read(part.file, part.bytes, signal);
+    verifySnapshotPartition(part, payload);
+    const encoded = await codec.encode({
+      section: manifest.sections[part.section]!, sectionIndex: part.section, blockIndex, rows: part.rows,
+    }, payload, signal);
+    bytes += encoded.bytes.length;
+    if (bytes > bounds.maxBytes) throw new Conflict('Parquet snapshot exceeded its output byte limit');
+    const block = {
+      ...part, file: partitionName(blockIndex, 'parquet'), bytes: encoded.bytes.length,
+      sha256: hashSnapshotBytes(encoded.bytes), logicalSha256: encoded.logicalSha256,
+    };
+    await target.write(block.file, encoded.bytes, signal);
+    partitions.push(block);
+  }
+  return inputSnapshotManifestSchema.parse({
+    ...manifest, format: 'foundry-input-parquet-v1', partitions, bytes,
+    contentSha256: digest({ sections: manifest.sections, partitions }),
+  });
+}
+
 /** Internal producer for private-owner live projections. The caller supplies authenticated server context. */
 export class QueryInputSnapshotExporter {
   private readonly installation: Installation;
   private readonly bounds: Bounds;
 
   constructor(private readonly db: Database, installation: z.input<typeof installationSchema>, private readonly catalog: InputSnapshotCatalog,
-    bounds?: z.input<typeof boundsSchema>) {
+    bounds?: z.input<typeof boundsSchema>, private readonly parquet?: InputSnapshotParquetCodec) {
     this.installation = installationSchema.parse(installation);
     this.bounds = boundsSchema.parse(bounds ?? {});
   }
@@ -180,10 +210,13 @@ export class QueryInputSnapshotExporter {
     const scope = queryScopeSchema.parse({ ...this.installation, actorId: principal.owner, ontologyId: model.document.id });
     const id = snapshotCatalogId(scope, request.requestId);
     const signal = AbortSignal.any([cancellation, AbortSignal.timeout(this.bounds.timeoutMs)]);
+    const parquet = request.format === 'foundry-input-parquet-v1';
+    if (parquet && (!this.parquet || !this.catalog.list)) throw new Conflict('Parquet snapshot publication is unavailable');
     let staging: SnapshotStaging | undefined;
+    let parquetStaging: SnapshotStaging | undefined;
     try {
       signal.throwIfAborted();
-      const { manifest, candidate } = await this.db.withOwner(scope.actorId, () => this.db.transaction(async client => {
+      const capture = await this.db.withOwner(scope.actorId, () => this.db.transaction(async client => {
         signal.throwIfAborted();
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
         await this.db.query(`SET LOCAL statement_timeout = ${Math.min(this.bounds.timeoutMs, 5000)}`, [], client);
@@ -219,9 +252,20 @@ export class QueryInputSnapshotExporter {
         return { manifest, candidate };
       }));
       signal.throwIfAborted();
-      for (const part of manifest.partitions) {
-        signal.throwIfAborted();
-        verifySnapshotPartition(part, await candidate.read(part.file, part.bytes, signal));
+      let { manifest, candidate } = capture;
+      if (parquet) {
+        parquetStaging = await this.catalog.stage(id, signal);
+        if (!parquetStaging.list) throw new Conflict('Parquet snapshot staging inventory is unavailable');
+        manifest = await encodeParquetSnapshot(manifest, candidate, parquetStaging, this.parquet!, this.bounds, signal);
+        await candidate.discard();
+        staging = undefined;
+        candidate = parquetStaging;
+      }
+      if (!parquet) {
+        for (const part of manifest.partitions) {
+          signal.throwIfAborted();
+          verifySnapshotPartition(part, await candidate.read(part.file, part.bytes, signal));
+        }
       }
       const bytes = Buffer.from(JSON.stringify(manifest), 'utf8');
       if (bytes.length > snapshotCaps.manifestBytes) throw new Conflict('Snapshot manifest exceeded its byte bound');
@@ -230,11 +274,19 @@ export class QueryInputSnapshotExporter {
       });
       await candidate.write('manifest.json', bytes, signal);
       if (!bytes.equals(await candidate.read('manifest.json', bytes.length, signal))) throw new Conflict('Snapshot manifest readback differs');
+      if (parquet) {
+        for (const part of manifest.partitions) {
+          signal.throwIfAborted();
+          verifySnapshotFile(part, await candidate.read(part.file, part.bytes, signal));
+        }
+        verifySnapshotInventory(manifest.partitions, await candidate.list!(manifest.partitions.length + 1, signal));
+      }
       await candidate.publish(signal);
       return input;
     } catch (error) {
-      try { await staging?.discard(); }
-      catch (cleanup) { throw new AggregateError([error, cleanup], 'Snapshot export and cleanup failed'); }
+      const cleanup = await Promise.allSettled([staging, parquetStaging].map(async stage => stage?.discard()));
+      const failures = cleanup.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+      if (failures.length) throw new AggregateError([error, ...failures], 'Snapshot export and cleanup failed');
       signal.throwIfAborted();
       throw error;
     }

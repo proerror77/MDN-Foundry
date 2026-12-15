@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,9 +12,10 @@ import { PublishedOntology } from '../packages/runtime/metadata.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
 import { QueryInputSnapshotExporter } from '../packages/runtime/query-execution/input-snapshot.js';
 import {
-  LocalInputSnapshotCatalog, snapshotCatalogId, verifyInputSnapshot, type InputSnapshotCatalog,
+  hashSnapshotBytes, LocalInputSnapshotCatalog, snapshotCatalogId, verifyInputSnapshot, type InputSnapshotCatalog,
   type SnapshotStaging,
 } from '../packages/runtime/query-execution/input-snapshot-catalog.js';
+import { InputSnapshotParquetCodec } from '../packages/runtime/query-execution/input-snapshot-parquet.js';
 
 const ontologyId = 'SnapshotFixture';
 const principal: Principal = { owner: 'user:snapshot', scopes: ['ontology:read'] };
@@ -56,6 +58,8 @@ async function fixture(t: TestContext) {
         id: { ...string, required: true }, name: { ...string, required: true }, forbidden: string, masked: string,
         readable: { description: 'Controls visibility', schema: { type: 'boolean' } },
         unmasked: { description: 'Controls cell visibility', schema: { type: 'boolean' } },
+        amount: { description: 'Numeric fixture', schema: { type: 'number' } },
+        units: { description: 'Integer fixture', schema: { type: 'integer' } },
         nested: { description: 'Unsupported', schema: { type: 'object' } },
       },
     })),
@@ -100,6 +104,7 @@ async function fixture(t: TestContext) {
 function wrapCatalog(catalog: InputSnapshotCatalog, wrap: (stage: SnapshotStaging) => SnapshotStaging): InputSnapshotCatalog {
   return {
     read: (id, file, bytes, signal) => catalog.read(id, file, bytes, signal),
+    list: catalog.list?.bind(catalog),
     stage: async (id, signal) => wrap(await catalog.stage(id, signal)),
   };
 }
@@ -254,4 +259,174 @@ test('publishes exactly one immutable snapshot when the same scoped request race
   await assert.rejects(exporter.export({ principal, model: f.model }, request('race'), signal), /already published/);
   assert.deepEqual(await readdir(f.root), [snapshotCatalogId(f.scope, 'race')]);
   assert.equal((await verifyInputSnapshot(f.catalog, f.scope, 'race', winner[0]!.value.manifest, signal)).rows, 4);
+});
+
+const native = process.env.EIGOS_INPUT_SNAPSHOT_BIN;
+const parquetOptions = { timeout: 60_000, skip: native ? false : 'Requires the native eigos-input-snapshot binary' };
+const parquetRequest = (requestId: string) => ({
+  ...request(requestId),
+  format: 'foundry-input-parquet-v1',
+  objects: [
+    { type: 'Target', fields: ['name', 'forbidden', 'masked', 'amount', 'units', 'unmasked'] },
+    { type: 'Source', fields: ['name', 'id'] },
+  ],
+});
+
+test('DataFusion reads the same authorized projection as JSONL with lossless typed Parquet cells', parquetOptions, async t => {
+  const f = await fixture(t);
+  const codec = new InputSnapshotParquetCodec(native!);
+  const context = { principal, model: f.model };
+  const quoted = '空,"quoted"\nsecond line\\ e\u0301 🌍\t';
+  await f.db.query(`UPDATE ${f.db.schema}.objects
+    SET properties=properties || jsonb_build_object('name',$1::text,'amount',0.100,'units',9007199254740993::bigint),
+        revision=9223372036854775807::bigint
+    WHERE type='Target' AND id='t1'`, [quoted]);
+  await f.db.query(`UPDATE ${f.db.schema}.objects SET properties=properties ||
+    '{"units":-9223372036854775808.0}'::jsonb WHERE type='Target' AND id='t2'`);
+  const exporter = new QueryInputSnapshotExporter(f.db, f.installation, f.catalog, { pageRows: 2 }, codec);
+  const plain = { ...parquetRequest('parquet-source'), format: 'foundry-input-jsonl-v1' };
+  const jsonl = await exporter.export(context, plain, signal);
+  const captured = await verifyInputSnapshot(f.catalog, f.scope, plain.requestId, jsonl.manifest, signal);
+  const raw = [];
+  for (const part of captured.partitions) {
+    raw.push((await f.catalog.read(snapshotCatalogId(f.scope, plain.requestId), part.file, part.bytes, signal)).toString());
+  }
+  assert.match(raw[1]!, /"units": 9007199254740993[,}]/);
+  assert.match(raw[1]!, /"units": -9223372036854775808\.0[,}]/);
+  assert.doesNotMatch(raw.join(''), /secret|forbidden|hidden|external|private-link-note/);
+  const target = parquetRequest('parquet-typed');
+  const input = await exporter.export(context, target, signal);
+  const parquet = await verifyInputSnapshot(f.catalog, f.scope, target.requestId, input.manifest, signal, codec);
+  assert.equal(parquet.format, target.format);
+  assert.deepEqual(parquet.sections, captured.sections);
+  assert.equal(parquet.rows, captured.rows);
+  assert.deepEqual(parquet.partitions.map(({ section, rows }) => [section, rows]), [[0, 1], [1, 2], [2, 1]]);
+  assert.deepEqual(parquet.sections.map(section => section.kind === 'object' ? section.columns.map(column => column.name) : section.type),
+    [['id', 'name'], ['amount', 'masked', 'name', 'units', 'unmasked'], 'Connected']);
+
+  const directory = join(f.root, snapshotCatalogId(f.scope, target.requestId));
+  const readback = [
+    '[0,"s1",1,"s1","source-before"]\n',
+    `[0,"t1",9223372036854775807,0.1,null,${JSON.stringify(quoted)},9007199254740993,false]\n`
+      + '[1,"t2",1,null,"visible-value","second-target",-9223372036854775808,true]\n',
+    '[0,"s1","t1"]\n',
+  ];
+  for (const [blockIndex, block] of parquet.partitions.entries()) {
+    const specPath = join(f.root, 'native-read-spec.json');
+    await writeFile(specPath, JSON.stringify({
+      section: parquet.sections[block.section], sectionIndex: block.section, blockIndex, rows: block.rows,
+    }), { mode: 0o600 });
+    const data = execFileSync(native!, ['read', specPath, join(directory, block.file)]);
+    assert.equal(data.toString(), readback[blockIndex]);
+    assert.equal('logicalSha256' in block && block.logicalSha256, hashSnapshotBytes(data));
+    await rm(specPath);
+  }
+  const reordered = parquetRequest('parquet-reordered');
+  reordered.objects.reverse();
+  reordered.objects.forEach(object => object.fields.reverse());
+  const copy = await exporter.export(context, reordered, signal);
+  const repeated = await verifyInputSnapshot(f.catalog, f.scope, reordered.requestId, copy.manifest, signal, codec);
+  assert.deepEqual(repeated.partitions, parquet.partitions);
+  assert.equal(repeated.contentSha256, parquet.contentSha256);
+
+  const first = parquet.partitions[0]!;
+  const savedBlock = await f.catalog.read(snapshotCatalogId(f.scope, target.requestId), first.file, first.bytes, signal);
+  const spec = { section: parquet.sections[first.section]!, sectionIndex: first.section, blockIndex: 0, rows: first.rows };
+  await assert.rejects(codec.verify({ ...spec, blockIndex: 1 }, savedBlock, signal), /Parquet read rejected/);
+  await assert.rejects(codec.verify({ ...spec, rows: first.rows + 1 }, savedBlock, signal), /Parquet read rejected/);
+  await assert.rejects(codec.verify(spec, savedBlock.subarray(0, -4), signal), /Parquet read rejected/);
+  const verify = () => verifyInputSnapshot(f.catalog, f.scope, target.requestId, input.manifest, signal, codec);
+  await rm(join(directory, first.file));
+  await assert.rejects(verify(), /inventory differs/);
+  await writeFile(join(directory, first.file), Buffer.alloc(first.bytes), { mode: 0o600 });
+  await assert.rejects(verify(), /partition checksum/);
+  await writeFile(join(directory, first.file), savedBlock);
+  await writeFile(join(directory, 'p0999.parquet'), savedBlock, { mode: 0o600 });
+  await assert.rejects(verify(), /inventory differs/);
+  await rm(join(directory, 'p0999.parquet'));
+  await verify();
+});
+
+test('rejects unsupported or damaged Parquet captures and cleans both stages', parquetOptions, async t => {
+  const f = await fixture(t);
+  const codec = new InputSnapshotParquetCodec(native!);
+  const context = { principal, model: f.model };
+  const candidate = parquetRequest('parquet-reject');
+  const open = (catalog: InputSnapshotCatalog = f.catalog, bounds: ConstructorParameters<typeof QueryInputSnapshotExporter>[3] = {}) =>
+    new QueryInputSnapshotExporter(f.db, f.installation, catalog, { pageRows: 1, ...bounds }, codec);
+  const assertEmpty = async () => assert.deepEqual(await readdir(f.root), []);
+  for (const value of [
+    '{"units":9223372036854775808}', '{"units":1.5}', '{"units":"42"}',
+    '{"amount":9007199254740993}', '{"amount":0.1000000000000000000001}', '{"amount":1e400}',
+    '{"unmasked":{}}',
+  ]) {
+    await f.db.query(`UPDATE ${f.db.schema}.objects SET properties=properties || $1::jsonb WHERE type='Target' AND id='t2'`, [value]);
+    await assert.rejects(open().export(context, candidate, signal), /Parquet write rejected/);
+    await assertEmpty();
+    await f.db.query(`UPDATE ${f.db.schema}.objects SET properties=(properties - ARRAY['units','amount']) ||
+      '{"unmasked":true}'::jsonb WHERE type='Target' AND id='t2'`);
+  }
+  await assert.rejects(open(f.catalog, { maxBytes: 700 }).export(context, candidate, signal), /output byte limit/);
+  await assertEmpty();
+
+  for (const extension of ['jsonl', 'parquet']) {
+    const corrupt = wrapCatalog(f.catalog, stage => ({
+      ...stage,
+      write(file, bytes, signal) {
+        return stage.write(file, file === `p0001.${extension}` ? Buffer.alloc(bytes.length) : bytes, signal);
+      },
+    }));
+    await assert.rejects(open(corrupt).export(context, candidate, signal), /partition checksum/);
+    await assertEmpty();
+  }
+  const extra = wrapCatalog(f.catalog, stage => ({
+    ...stage,
+    async write(file, bytes, signal) {
+      await stage.write(file, bytes, signal);
+      if (file === 'p0001.parquet') await stage.write('p0999.parquet', bytes, signal);
+    },
+  }));
+  await assert.rejects(open(extra).export(context, candidate, signal), /inventory differs/);
+  await assertEmpty();
+  const missing = wrapCatalog(f.catalog, stage => ({
+    ...stage,
+    async write(file, bytes, signal) {
+      if (file !== 'p0001.parquet') await stage.write(file, bytes, signal);
+    },
+  }));
+  await assert.rejects(open(missing).export(context, candidate, signal), hasCode('ENOENT'));
+  await assertEmpty();
+
+  const cancellation = new AbortController();
+  const cancelled = wrapCatalog(f.catalog, stage => ({
+    ...stage,
+    async write(file, bytes, signal) {
+      await stage.write(file, bytes, signal);
+      if (file === 'p0000.parquet') {
+        await assert.rejects(f.catalog.read(snapshotCatalogId(f.scope, candidate.requestId), 'manifest.json', 10_000, signal),
+          hasCode('ENOENT'));
+        cancellation.abort(new Error('Cancelled after a verified Parquet block'));
+      }
+    },
+  }));
+  await assert.rejects(open(cancelled).export(context, candidate, cancellation.signal), /Cancelled after a verified Parquet block/);
+  await assertEmpty();
+});
+
+test('Parquet publication has one winner across concurrent exports and replay', parquetOptions, async t => {
+  const f = await fixture(t);
+  const codec = new InputSnapshotParquetCodec(native!);
+  const exporter = new QueryInputSnapshotExporter(f.db, f.installation, f.catalog, undefined, codec);
+  const context = { principal, model: f.model };
+  const candidate = parquetRequest('parquet-race');
+  const [one, two] = await Promise.allSettled([1, 2].map(() => exporter.export(context, candidate, signal)));
+  const [win, loss] = one!.status === 'fulfilled' ? [one!, two!] : [two!, one!];
+  assert.equal(win.status, 'fulfilled');
+  assert.equal(loss.status, 'rejected');
+  assert.match(String(loss.reason), /already published/);
+  await assert.rejects(exporter.export(context, candidate, signal), /already published/);
+  await assert.rejects(exporter.export(context, request(candidate.requestId), signal), /already published/);
+  assert.deepEqual(await readdir(f.root), [snapshotCatalogId(f.scope, candidate.requestId)]);
+  const manifest = await verifyInputSnapshot(f.catalog, f.scope, candidate.requestId, win.value.manifest, signal, codec);
+  assert.equal(manifest.rows, 4);
 });
