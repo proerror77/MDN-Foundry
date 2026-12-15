@@ -2,7 +2,7 @@ import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors
 import { scheduleDeletionDdl } from './pipeline-sync.js';
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
-import { solutionAlignmentDdl, solutionInstallJobsDdl } from './solution-packages.js';
+import { solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
 import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
@@ -1359,6 +1359,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await runLockSafeDdl(db, workflowMonitorTables(db.schema), opts);
       await createIndexConcurrently(db, workflowMonitorIndex, opts);
       await configureWorkflowMonitorAccess(db, opts);
+    },
+  },
+  {
+    id: 'solution-alignment-runtime-successors',
+    phase: 'expand',
+    description: 'Retain append-only evidence for approved Solution runtime alignment successors',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, solutionAlignmentSuccessorDdl(db.schema), opts);
     },
   },
 ];

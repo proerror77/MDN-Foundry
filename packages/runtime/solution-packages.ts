@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, digest, requireScope } from '../core/identity.js';
 import { Ontology } from '../ontology/model.js';
 import { ontologyName, type OntologyDocument } from '../ontology/schema.js';
 import { evaluationActor, readSolutionEvaluationGuard, requireSolutionEvidence, solutionEvaluationGuard, staleEvidence, type SolutionEvaluationGuard } from './solution-evaluation-evidence.js';
+import { lockRuntimeSuccessors, retirePrepared, verifiedApproval } from './solution-alignment-successors.js';
 import { Access } from './access.js';
 import {
   CandidateBundles,
@@ -177,6 +178,21 @@ export const alignSolutionInstallationSchema = z.strictObject({
   package: z.record(z.string(), z.unknown()),
   overlay: z.record(z.string(), z.unknown()),
 });
+
+const alignmentMigration = alignSolutionInstallationSchema.extend({
+  expectedAlignmentRelease: digestHexSchema,
+  expectedAlignmentBundleDigest: digestHexSchema,
+  expectedReleaseChain: z.array(digestHexSchema).min(2).max(128),
+  prepared: z.strictObject({
+    installationId: z.uuid(), release: digestHexSchema, bundleDigest: digestHexSchema, expectedEvaluationPlanDigest: digestHexSchema,
+  }),
+  archiveDigest: digestHexSchema,
+  changeRequestId: z.uuid(),
+  planDigest: digestHexSchema,
+  reason: z.string().trim().min(1).max(1000),
+});
+
+export type AlignmentMigration = z.infer<typeof alignmentMigration>;
 
 const solutionRollbackRequestSchema = z.object({
   installationId: z.uuid(),
@@ -644,12 +660,13 @@ export async function loadCustomerSolution(packagePath: string, overlayPath: str
 }
 
 // Mirror existing installation isolation on databases upgraded before these tables existed.
-const solutionReceiptTableDdl = (s: string, table: string, columns: string, privileges: string) => `
+const solutionReceiptTableDdl = (s: string, table: string, columns: string, privileges: string, afterCreate = '') => `
   DO $receipt$
   DECLARE permission record;
   BEGIN
     IF to_regclass('${s}.${table}') IS NOT NULL THEN RETURN; END IF;
     CREATE TABLE ${s}.${table} (${columns});
+    ${afterCreate}
     -- Existing installations may already have tenant RLS and a separate runtime database role.
     IF (SELECT relrowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
       CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
@@ -690,6 +707,26 @@ export const solutionAlignmentDdl = (s: string) => solutionReceiptTableDdl(s, 's
   aligned_at timestamptz NOT NULL DEFAULT now()
 `, "ARRAY['SELECT','INSERT']");
 
+// Only the trusted catalog role may append these receipts. A tenant role gets readback only.
+export const solutionAlignmentSuccessorDdl = (s: string) => solutionReceiptTableDdl(s, 'solution_alignment_successors', `
+  installation_id uuid NOT NULL REFERENCES ${s}.solution_installation_alignments(installation_id),
+  owner text NOT NULL,
+  previous_release text NOT NULL UNIQUE REFERENCES ${s}.releases(digest),
+  ontology_release text PRIMARY KEY REFERENCES ${s}.releases(digest),
+  prepared_id uuid NOT NULL UNIQUE REFERENCES ${s}.solution_installations(id),
+  request_id uuid NOT NULL UNIQUE,
+  input_digest text NOT NULL,
+  receipt jsonb NOT NULL,
+  evidence jsonb NOT NULL,
+  CHECK (ontology_release <> previous_release)
+`, "ARRAY['SELECT']", `
+    CREATE FUNCTION ${s}.deny_alignment_successor_mutation() RETURNS trigger LANGUAGE plpgsql AS $immutable$
+      BEGIN RAISE EXCEPTION 'Solution alignment successors are append-only'; END;
+    $immutable$;
+    CREATE TRIGGER immutable_alignment_successor BEFORE UPDATE OR DELETE OR TRUNCATE ON ${s}.solution_alignment_successors
+      FOR EACH STATEMENT EXECUTE FUNCTION ${s}.deny_alignment_successor_mutation();
+`);
+
 export async function initializeSolutionPackages(db: Database): Promise<void> {
   const s = db.schema;
   await db.query(`
@@ -714,6 +751,7 @@ export async function initializeSolutionPackages(db: Database): Promise<void> {
     ALTER TABLE ${s}.releases ADD COLUMN IF NOT EXISTS solution_installation_id uuid;
     ${solutionInstallJobsDdl(s)};
     ${solutionAlignmentDdl(s)};
+    ${solutionAlignmentSuccessorDdl(s)};
     CREATE INDEX IF NOT EXISTS solution_installations_lookup
       ON ${s}.solution_installations (owner, customer_id, solution_id, sequence DESC);
   `);
@@ -976,7 +1014,13 @@ export class SolutionInstaller {
 
   private async alignment(installation: SolutionInstallationRecord, tx?: Sql) {
     const { rows: [row] } = await this.db.query<{ receipt: SolutionAlignmentReceipt }>(
-      `SELECT receipt FROM ${this.db.schema}.solution_installation_alignments WHERE installation_id=$1 AND owner=$2`,
+      `WITH history AS (
+         SELECT ontology_release, NULL::text AS previous_release, receipt FROM ${this.db.schema}.solution_installation_alignments
+         WHERE installation_id=$1 AND owner=$2
+         UNION ALL
+         SELECT ontology_release, previous_release, receipt FROM ${this.db.schema}.solution_alignment_successors
+         WHERE installation_id=$1 AND owner=$2
+       ) SELECT receipt FROM history h WHERE NOT EXISTS (SELECT 1 FROM history n WHERE n.previous_release=h.ontology_release)`,
       [installation.id, installation.owner], tx,
     );
     return row?.receipt;
@@ -1013,10 +1057,11 @@ export class SolutionInstaller {
         const { rows: [claim] } = await this.db.query(
           `SELECT r.state, r.solution_installation_id,
              EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installations WHERE ontology_release=r.digest AND bundle_digest IS NOT NULL)
-               OR EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installation_alignments WHERE ontology_release=r.digest) AS claimed,
-             row_security_active($2::regclass) OR row_security_active($3::regclass) AS restricted
+               OR EXISTS (SELECT 1 FROM ${this.db.schema}.solution_installation_alignments WHERE ontology_release=r.digest)
+               OR EXISTS (SELECT 1 FROM ${this.db.schema}.solution_alignment_successors WHERE ontology_release=r.digest) AS claimed,
+             row_security_active($2::regclass) OR row_security_active($3::regclass) OR row_security_active($4::regclass) AS restricted
            FROM ${this.db.schema}.releases r WHERE r.digest=$1`, [model.release,
-            `${this.db.schema}.solution_installations`, `${this.db.schema}.solution_installation_alignments`], tx,
+            `${this.db.schema}.solution_installations`, `${this.db.schema}.solution_installation_alignments`, `${this.db.schema}.solution_alignment_successors`], tx,
         );
         if (claim?.state !== 'active' || claim.solution_installation_id || claim.claimed || claim.restricted
           || !await metadata.findAncestor(model, original.ontologyRelease, tx, 'release')) {
@@ -1030,28 +1075,114 @@ export class SolutionInstaller {
         }
         return existing;
       }
-      const bundle = await this.bundles.create(access, live, {
-        name: `${resolved.solutionId}@${resolved.solutionVersion}-alignment`,
-        baseBundleDigest: original.bundleDigest, ontologyRelease: live.release, pipelines: original.details.pipelines,
-        solutionConfigDigest: original.solutionConfigDigest,
-      }, tx);
-      if (bundle.baseBundleDigest !== original.bundleDigest || bundle.state === 'superseded') {
-        throw new Conflict('Alignment bundle has conflicting or superseded lineage');
-      }
-      const { rows: [clock] } = await this.db.query<{ at: Date }>('SELECT transaction_timestamp() AS at', [], tx);
-      const receipt: SolutionAlignmentReceipt = {
-        installationId: original.id, owner: original.owner, ontology: original.ontology,
-        customerId: original.customerId, solutionId: original.solutionId, originalRelease: original.ontologyRelease,
-        originalBundleDigest: original.bundleDigest, ontologyRelease: live.release, bundleDigest: bundle.bundleDigest,
-        definitionDigest: live.digest, runtimeId: live.runtimeId, version: live.document.version,
-        packageDigest: resolved.packageDigest, solutionConfigDigest: resolved.solutionConfigDigest,
-        alignedBy: access.actorOwner, alignedAt: clock!.at.toISOString(),
-      };
+      const receipt = await this.makeAlignment(access, original, resolved, live, tx);
       await this.db.query(
         `INSERT INTO ${this.db.schema}.solution_installation_alignments(installation_id,owner,ontology_release,receipt)
          VALUES ($1,$2,$3,$4)`, [original.id, original.owner, live.release, JSON.stringify(receipt)], tx,
       );
       return receipt;
+    }));
+  }
+
+  private async makeAlignment(access: Access, original: SolutionInstallationRecord, resolved: ResolvedCustomerSolution,
+    live: PublishedOntology, tx: Sql) {
+    if (!original.bundleDigest) throw new Conflict('Missing original alignment bundle');
+    const bundle = await this.bundles.create(access, live, {
+      name: `${resolved.solutionId}@${resolved.solutionVersion}-alignment`,
+      baseBundleDigest: original.bundleDigest, ontologyRelease: live.release, pipelines: original.details.pipelines,
+      solutionConfigDigest: original.solutionConfigDigest,
+    }, tx);
+    if (bundle.baseBundleDigest !== original.bundleDigest || bundle.state === 'superseded') {
+      throw new Conflict('Alignment bundle has conflicting or superseded lineage');
+    }
+    const { rows: [clock] } = await this.db.query<{ at: Date }>('SELECT transaction_timestamp() AS at', [], tx);
+    const receipt: SolutionAlignmentReceipt = {
+      installationId: original.id, owner: original.owner, ontology: original.ontology,
+      customerId: original.customerId, solutionId: original.solutionId, originalRelease: original.ontologyRelease,
+      originalBundleDigest: original.bundleDigest, ontologyRelease: live.release, bundleDigest: bundle.bundleDigest,
+      definitionDigest: live.digest, runtimeId: live.runtimeId, version: live.document.version,
+      packageDigest: resolved.packageDigest, solutionConfigDigest: resolved.solutionConfigDigest,
+      alignedBy: access.actorOwner, alignedAt: clock!.at.toISOString(),
+    };
+    return receipt;
+  }
+
+  /** Maintenance-only. Never register this on the ordinary gateway or accept approval identity in raw input. */
+  async migratePreparedAlignment(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access,
+    raw: unknown, verifyApproval: (checked: AlignmentMigration) => Promise<unknown>) {
+    const input = alignmentMigration.parse(structuredClone(raw));
+    const resolved = this.resolve(access, metadata, input.package, input.overlay);
+    const s = this.db.schema;
+    const inputDigest = digest(input);
+    if (resolved.pipelines.length || resolved.requiredPolicies.length || resolved.views.length) {
+      throw new Conflict('Alignment migration must use the original resident proof');
+    }
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      const { rows: [settings] } = await this.db.query('SHOW transaction_isolation', [], tx);
+      if (settings?.transaction_isolation !== 'read committed') throw new Conflict('Alignment migration requires READ COMMITTED');
+      await access.refresh(tx);
+      await publisher.refresh(tx);
+      requireScope(access.principal, 'ontology:write');
+      access.requireWriteScope(access.principal.owner);
+      access.require(metadata.ontologyId, 'edit_definition', metadata.ontologyId);
+      access.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+      publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
+      const anchor = await this.current(access, resolved, tx);
+      if (!anchor || anchor.id !== input.installationId || !anchor.bundleDigest || anchor.ontologyRelease !== input.expectedInstallationRelease
+        || anchor.overlayDigest !== resolved.overlayDigest) throw new Conflict('Expected the exact current installation and original overlay');
+      const live = await asCatalog(async () => {
+        await metadata.requireSolutionEvaluationCatalog(tx);
+        return metadata.lockSolutionPublication(tx);
+      });
+      metadata.checkBindings(live, bindings, { allowCompatibleRuntime: true });
+      if (live.release !== input.expectedLiveRelease || live.runtimeId !== input.expectedLiveRuntimeId
+        || live.digest !== resolved.resolvedOntologyDigest || live.document.version !== resolved.solutionVersion) {
+        throw new Conflict('Alignment migration target is not the exact live resident definition and runtime');
+      }
+      const old = await this.alignment(anchor, tx);
+      if (!old || old.installationId !== anchor.id || old.originalRelease !== anchor.ontologyRelease
+        || old.originalBundleDigest !== anchor.bundleDigest || old.owner !== anchor.owner || old.ontology !== anchor.ontology
+        || old.customerId !== anchor.customerId || old.solutionId !== anchor.solutionId || old.packageDigest !== resolved.packageDigest
+        || old.solutionConfigDigest !== resolved.solutionConfigDigest || old.definitionDigest !== live.digest
+        || old.version !== live.document.version) throw new Conflict('Original alignment proof does not match this installation');
+      const { rows: [existing] } = await this.db.query(
+        `SELECT input_digest, receipt, evidence FROM ${s}.solution_alignment_successors
+         WHERE request_id=$1 AND installation_id=$2 AND owner=$3`, [input.changeRequestId, anchor.id, anchor.owner], tx,
+      );
+      const p = input.prepared;
+      if (existing) {
+        const installation = await this.getInstallation(access, p.installationId, tx);
+        if (inputDigest !== existing.input_digest || old.ontologyRelease !== live.release || digest(existing.receipt) !== digest(old)
+          || installation.state !== 'superseded' || installation.ontologyRelease !== p.release || installation.bundleDigest !== p.bundleDigest) {
+          throw new Conflict('Approval was already consumed by a different migration or the result changed');
+        }
+        return { idempotent: true, alignment: old, installation, approval: existing.evidence.approval };
+      }
+      if (old.ontologyRelease !== input.expectedAlignmentRelease || old.bundleDigest !== input.expectedAlignmentBundleDigest) {
+        throw new Conflict('Expected the exact previous alignment release and bundle');
+      }
+      await asCatalog(() => lockRuntimeSuccessors(this.db, tx, input, anchor, old.runtimeId, live.digest));
+      const pending = await this.getInstallation(access, p.installationId, tx);
+      if (pending.state !== 'upgrade_prepared' || pending.ontologyRelease !== p.release || pending.bundleDigest !== p.bundleDigest
+        || pending.details.baseInstallationId !== anchor.id || pending.details.alignmentBundleDigest !== old.bundleDigest
+        || pending.details.rollback || pending.details.evaluationActivation || !pending.details.evaluationGuard
+        || solutionEvaluationGuard.parse(pending.details.evaluationGuard).evaluationPlanDigest !== p.expectedEvaluationPlanDigest) {
+        throw new Conflict('Expected the exact preactivation evaluation guard and alignment');
+      }
+      const approval = await verifiedApproval(this.db, tx, input, verifyApproval);
+      const alignment = await this.makeAlignment(access, anchor, resolved, live, tx);
+      await retirePrepared(this.db, tx, input, anchor.owner, access.actorOwner, approval.approvedBy, asCatalog);
+      const evidence = { approval, archiveDigest: input.archiveDigest, releaseChain: input.expectedReleaseChain,
+        previousBundleDigest: old.bundleDigest, reason: input.reason, prepared: p };
+      const appended = await asCatalog(() => this.db.query(
+        `INSERT INTO ${s}.solution_alignment_successors
+         (installation_id,owner,previous_release,ontology_release,prepared_id,request_id,input_digest,receipt,evidence)
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 WHERE clock_timestamp() < $10::timestamptz`,
+        [anchor.id, anchor.owner, old.ontologyRelease, live.release, p.installationId, input.changeRequestId, inputDigest,
+          JSON.stringify(alignment), JSON.stringify(evidence), approval.expiresAt], tx,
+      ));
+      if (appended.rowCount !== 1) throw new Conflict('Approval expired during alignment migration');
+      return { idempotent: false, alignment, installation: await this.getInstallation(access, p.installationId, tx), approval };
     }));
   }
 
@@ -1068,6 +1199,15 @@ export class SolutionInstaller {
       if (guard && digest(await this.bundles.getFullPolicy(access, active, tx)) !== guard.evaluationPolicyDigest) throw staleEvidence();
       const alignment = await this.alignment(previous, tx);
       if (active.release !== (alignment?.ontologyRelease ?? previous.ontologyRelease)) throw new Conflict('Live Ontology no longer matches the installed Solution release');
+      if (alignment && !guard) {
+        const migrated = await this.db.query(
+          `SELECT 1 FROM ${this.db.schema}.solution_alignment_successors a
+           JOIN ${this.db.schema}.solution_installations p ON p.id=a.prepared_id AND p.owner=a.owner
+           WHERE a.installation_id=$1 AND a.ontology_release=$2 AND p.solution_config_digest=$3`,
+          [previous.id, active.release, resolved.solutionConfigDigest], tx,
+        );
+        if (migrated.rowCount) throw new Conflict('Migrated upgrade requires a fresh guarded evaluation');
+      }
       const { rows } = await this.db.query(
         `SELECT * FROM ${this.db.schema}.solution_installations
          WHERE owner=$1 AND ontology=$2 AND solution_config_digest=$3 AND state='upgrade_prepared' AND details->>'baseInstallationId'=$4

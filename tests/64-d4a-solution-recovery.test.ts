@@ -377,3 +377,96 @@ test('guarded Solution evidence fences live writes, policy and Object Set drift 
   assert.equal((await new Objects(reader, await observed.active(), independentAccess).read(schedule)).properties.externalCalendarId, 'retained');
   assert.equal((await sdk.getSolutionInstallation<SolutionInstallationRecord>(pendingUnsafe.installation.id)).state, 'upgrade_prepared');
 });
+
+test('maintenance migration preserves alignment, retires only the pinned preparation and requires fresh evidence', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const { db, schema: s, capabilities } = f;
+  const meta = new Metadata(db, id);
+  const storage = await mkdtemp(join(tmpdir(), 'solution-migration-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const installer = new SolutionInstaller(db, { dataConnections: { allowedInputRoots: [], snapshotStorageRoot: storage } });
+  const resident = definition('0.8.1');
+  const target = sealed(definition('0.8.3'));
+  await setGrants(db, owner.owner, [
+    ...businessGrants(new Ontology(resident)), { resource: id, permission: 'edit_definition' },
+    { resource: id, permission: 'manage_definition' },
+  ]);
+  const access = await Access.load(db, owner);
+  const { installation: anchor } = await installer.install(access, meta, capabilities, access, sealed(definition('0.7.2')), overlay);
+  const live = await meta.publish(resident, capabilities, access);
+  const original = {
+    installationId: anchor.id, expectedInstallationRelease: anchor.ontologyRelease, expectedLiveRelease: live.release,
+    expectedLiveRuntimeId: live.runtimeId, package: sealed(resident), overlay,
+  };
+  const aligned = await installer.alignInstallation(access, meta, capabilities, access, original);
+  const guard = {
+    evaluationPlanDigest: digest('pinned plan'), evaluationPolicyDigest: digest({ ontology: id, requiredPolicies: [] }),
+    evaluationSuites: [{ id: randomUUID(), revision: 1, trialDigest: digest('trial') }],
+  };
+  const prepare = () => installer.prepareUpgrade(access, meta, capabilities, access, target, overlay, guard);
+  const { installation: pending } = await prepare();
+  db.setOntologyRuntimeId(id, digest('runtime two'));
+  const via = await meta.publish(resident, capabilities, access);
+  db.setOntologyRuntimeId(id, digest('runtime three'));
+  const next = await meta.publish(resident, capabilities, access);
+  assert.equal(next.projection, live.projection);
+  await assert.rejects(prepare(), /Live Ontology no longer matches/);
+  const input = {
+    ...original, expectedLiveRelease: next.release, expectedLiveRuntimeId: next.runtimeId,
+    expectedAlignmentRelease: live.release, expectedAlignmentBundleDigest: aligned.bundleDigest,
+    expectedReleaseChain: [live.release, via.release, next.release],
+    prepared: { installationId: pending.id, release: pending.ontologyRelease, bundleDigest: pending.bundleDigest!,
+      expectedEvaluationPlanDigest: guard.evaluationPlanDigest },
+    archiveDigest: digest('signed archive'), changeRequestId: randomUUID(), planDigest: digest('approved migration'),
+    reason: 'preserve anchor and re-evaluate',
+  };
+  const approval = { changeRequestId: input.changeRequestId, planDigest: input.planDigest, requestedBy: 'operator',
+    approvedBy: 'reviewer', expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  let checks = 0;
+  const verify = async (actual: typeof input) => { checks++; assert.deepEqual(actual, input); return approval; };
+  const migrate = (raw = input, proof?: typeof approval) =>
+    installer.migratePreparedAlignment(access, meta, capabilities, access, raw, async checked =>
+      ({ ...input, ...(proof ?? await verify(checked as typeof input)) }));
+  await assert.rejects(migrate({ ...input, expectedReleaseChain: [live.release, next.release] }), /runtime-only/);
+  await assert.rejects(migrate({ ...input, expectedAlignmentBundleDigest: digest('wrong') }), /exact previous alignment/);
+  await assert.rejects(migrate({ ...input, prepared: { ...input.prepared, expectedEvaluationPlanDigest: digest('wrong') } }), /guard/);
+  await assert.rejects(migrate({ ...input, overlay: { ...overlay, customerId: 'another' } }), /original overlay/);
+  await assert.rejects(migrate(input, { ...approval, approvedBy: 'Operator' }), /independent approval/);
+  await assert.rejects(migrate(input, { ...approval, planDigest: digest('wrong') }), /independent approval/);
+  await assert.rejects(migrate(input, { ...approval, expiresAt: new Date(0).toISOString() }), /independent approval/);
+  await db.query(`UPDATE ${s}.releases SET bindings='{}' WHERE digest=$1`, [via.release]);
+  await assert.rejects(migrate(), /runtime-only/);
+  await db.query(`UPDATE ${s}.releases SET bindings=(SELECT bindings FROM ${s}.releases WHERE digest=$1) WHERE digest=$2`,
+    [live.release, via.release]);
+  assert.equal(checks, 0);
+  assert.deepEqual(await installer.getInstallation(access, pending.id), pending);
+  assert.deepEqual(await installer.getAlignment(access, meta, anchor.id), aligned);
+  const results = await Promise.all([migrate(), migrate()]);
+  assert.equal(checks, 1);
+  assert.deepEqual(results.map(r => r.idempotent).sort(), [false, true]);
+  const result = results[0]!;
+  assert.deepEqual(results[1]!.alignment, result.alignment);
+  assert.equal(result.alignment.ontologyRelease, next.release);
+  assert.equal(result.alignment.originalRelease, anchor.ontologyRelease);
+  assert.deepEqual(result.approval, approval);
+  assert.equal(result.installation.state, 'superseded');
+  assert.deepEqual(result.installation.details.evaluationGuard, guard);
+  assert.deepEqual(await installer.getInstallation(access, anchor.id), anchor);
+  assert.equal((await meta.active()).release, next.release);
+  assert.deepEqual(await installer.getAlignment(access, meta, anchor.id), result.alignment);
+  assert.deepEqual((await db.query(`SELECT receipt FROM ${s}.solution_installation_alignments`)).rows, [{ receipt: aligned }]);
+  const audit = await db.query(`SELECT evidence FROM ${s}.solution_alignment_successors`);
+  assert.equal(audit.rowCount, 1);
+  assert.deepEqual(audit.rows[0]!.evidence.approval, approval);
+  await assert.rejects(db.query(`DELETE FROM ${s}.solution_alignment_successors`), /append-only/);
+  await assert.rejects(migrate({ ...input, archiveDigest: digest('other archive') }), /already consumed/);
+  await assert.rejects(installer.prepareUpgrade(access, meta, capabilities, access, target, overlay), /fresh guarded/);
+  const fresh = await prepare();
+  assert.notEqual(fresh.installation.id, pending.id);
+  assert.notEqual(fresh.installation.ontologyRelease, pending.ontologyRelease);
+  assert.equal(fresh.installation.details.alignmentBundleDigest, result.alignment.bundleDigest);
+  await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, fresh.installation.id), /evaluation/i);
+  await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, pending.id), /evaluation/i);
+  assert.equal((await meta.active()).release, next.release);
+});

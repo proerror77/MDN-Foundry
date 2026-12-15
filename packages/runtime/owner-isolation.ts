@@ -32,6 +32,7 @@ const protectedTables = [
   'data_connections', 'input_snapshots',
   'pipeline_sync_schedule_deletions', 'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
   'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations', 'solution_install_jobs', 'solution_installation_alignments',
+  'solution_alignment_successors',
   'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
