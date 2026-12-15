@@ -10270,3 +10270,105 @@ test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified sess
     assert.equal(pgDone?.reconcile_pending, false);
   }
 });
+
+test('Scoped compute budget binds deployment identity through dispatch, durable replay and late readback', async t => {
+  const f = await setupRichFixture(t);
+  const ledger = await startMockAgentsLedger(t);
+  const provider = await startMockModelProvider(t);
+  const owner = f.access.principal.owner;
+  const ontologyId = f.model.document.id;
+  const env = {
+    FOUNDRY_COMPUTE_BUDGET_OWNER: owner,
+    FOUNDRY_COMPUTE_BUDGET_ONTOLOGY: ontologyId,
+    FOUNDRY_COMPUTE_BUDGET_TENANT_ID: TENANT_UUID,
+    FOUNDRY_COMPUTE_BUDGET_URL: ledger.baseUrl,
+    FOUNDRY_COMPUTE_BUDGET_TOKEN: 'synthetic-budget-service',
+    FOUNDRY_COMPUTE_BUDGET_ALLOW_PRIVATE_HTTP: 'true',
+    FOUNDRY_COMPUTE_BUDGET_ALLOWED_PRIVATE_HOSTS: '127.0.0.1',
+  };
+  const modelEgress = new ModelEgressGateway({ db: f.db, env });
+  const compute = new ComputeRegistry(f.db, { allowLocalHttp: true, modelEgress });
+  const ep = await compute.register(f.access, f.model, {
+    name: 'scoped-test', version: '1.0.0', kind: 'llm_model', endpointUrl: provider.baseUrl + '/compute/infer',
+    inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
+  });
+  const invocation = await compute.invoke(f.access, f.model, {
+    endpointId: ep.id, input: { message: 'synthetic' }, idempotencyKey: 'scope-example',
+  });
+  assert.ok(ledger.reservations[0]);
+  const { reservationId, body, headers } = ledger.reservations[0];
+  assert.equal(invocation.status, 'succeeded');
+  assert.equal(invocation.budgetReservationId, reservationId);
+  assert.equal(invocation.ledgerEntryId, ledger.reconciles[0]!.ledgerEntryId);
+  assert.equal(ledger.dispatches.length, 1);
+  assert.equal(headers.authorization, 'Bearer synthetic-budget-service');
+  assert.equal(body.tenant_id, TENANT_UUID);
+  assert.equal(body.context.ontology_id, ontologyId);
+  assert.match(body.idempotency_key, /^foundry:scoped-compute:/);
+  const scope = { owner, ontologyId };
+  const fresh = new ModelEgressGateway({ db: f.db, env });
+  assert.equal(fresh.resolveReconciliationTenant(owner, ontologyId), TENANT_UUID);
+  const [handle] = await fresh.listReconciliationHandles(owner, { ontologyId, status: 'settled' });
+  assert.equal(handle?.reservationId, reservationId);
+  assert.equal((await fresh.readLedgerReservation(reservationId, scope)).ledger_entry_id, invocation.ledgerEntryId);
+  const reconciled = await fresh.reconcileReservation({ ...scope, reservationId });
+  assert.equal(reconciled.ledgerEntryId, invocation.ledgerEntryId);
+  assert.equal(provider.count(), 1);
+
+  const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: DEV_TOKEN });
+  const host = createHostApp(config, f.db, f.capabilities, ontologyId, async () => principal, undefined,
+    { licenseGate: false, warmKernel: false, modelEgress: fresh });
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const replay = (args: object) => fetch(
+    `http://127.0.0.1:${(server.address() as AddressInfo).port}/ontology/services/reconcile_model_egress_reservation`,
+    { method: 'POST', headers: { authorization: 'Bearer ' + DEV_TOKEN, 'content-type': 'application/json' },
+      body: JSON.stringify(args) },
+  );
+  const response = await replay({ reservationId });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json() as { ledgerEntryId: string }).ledgerEntryId, invocation.ledgerEntryId);
+  assert.equal((await replay({ reservationId, ontologyId: 'Other' })).status, 400);
+  assert.equal((await replay({ reservationId, owner: 'other' })).status, 400);
+
+  const reads = ledger.reservationGetRequests.length;
+  const writes = ledger.reconciles.length;
+  const request = { ...scope, route: 'compute_registry' as const, provider: 'test', model: 'synthetic' };
+  for (const meta of [{ owner: 'other', ontologyId }, { owner, ontologyId: 'Other' }, { owner }]) {
+    const session = await fresh.begin({ ...request, ...meta, ontologyId: meta.ontologyId });
+    assert.equal(session.ledgerActive, false);
+    await session.cancel();
+    assert.deepEqual(await fresh.listReconciliationHandles(meta.owner, { ontologyId: meta.ontologyId, tenantId: TENANT_UUID }), []);
+    assert.equal(await fresh.getReconciliationHandle(reservationId, { ...meta, tenantId: TENANT_UUID }), null);
+    await assert.rejects(fresh.readLedgerReservation(reservationId, meta));
+    await assert.rejects(fresh.reconcileReservation({ ...meta, reservationId, authorizedOverride: true }));
+  }
+  const wrongRoute = await fresh.begin({ ...request, route: 'workflow_step' });
+  assert.equal(wrongRoute.ledgerActive, false);
+  await wrongRoute.cancel();
+  await assert.rejects(fresh.reconcileReservation({ ...scope, reservationId, route: 'workflow_step' }));
+  await assert.rejects(fresh.readLedgerReservation(reservationId, { ...scope, route: 'workflow_step' }));
+  await assert.rejects(fresh.begin({ ...request, tenantId: randomUUID() }));
+  await assert.rejects(fresh.begin({ ...request, owner: 'other', idempotencyKey: body.idempotency_key }));
+  await assert.rejects(fresh.reconcileReservation({ ...scope, reservationId, tenantId: randomUUID() }));
+  // Rebinding an installation must not reassign historical handles.
+  const rebound = new ModelEgressGateway({ db: f.db, env: { ...env, FOUNDRY_COMPUTE_BUDGET_ONTOLOGY: 'Other' } });
+  await assert.rejects(rebound.reconcileReservation({ owner, ontologyId: 'Other', reservationId }));
+  assert.deepEqual(await rebound.listReconciliationHandles(owner, { ontologyId: 'Other' }), []);
+  assert.equal(ledger.reservationGetRequests.length, reads);
+  assert.equal(ledger.reconciles.length, writes);
+  assert.equal(ledger.reservations.length, 1);
+
+  const strict = new ModelEgressGateway({ db: f.db, env: { ...env, NODE_ENV: 'production' } });
+  await assert.rejects(strict.begin({ ...request, owner: 'other' }), /not configured/);
+  await assert.rejects(new ModelEgressGateway({ env }).begin(request), /durable/);
+  for (const key of ['OWNER', 'ONTOLOGY', 'URL', 'TOKEN', 'TENANT_ID']) {
+    assert.throws(() => new ModelEgressGateway({ env: { ...env, ['FOUNDRY_COMPUTE_BUDGET_' + key]: '' } }), /invalid compute budget/);
+  }
+  assert.throws(() => new ModelEgressGateway({ env: { ...env, FOUNDRY_AGENTS_BUDGET_URL: ledger.baseUrl } }), /global ledger/);
+});

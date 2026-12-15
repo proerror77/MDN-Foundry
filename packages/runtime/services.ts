@@ -840,7 +840,7 @@ export function ontologyServices(
     }),
     false,
     async (a, input) => {
-      const items = await activeModelEgress.listReconciliationHandles(a.principal.owner, input);
+      const items = await activeModelEgress.listReconciliationHandles(a.principal.owner, { ...input, ontologyId });
       return { items };
     },
     { httpOnly: true },
@@ -864,11 +864,12 @@ export function ontologyServices(
     }),
     true,
     async (a, input) => {
-      const tenantId = activeModelEgress.resolveEffectiveTenantId();
+      const tenantId = activeModelEgress.resolveReconciliationTenant(a.principal.owner, ontologyId);
       if (!tenantId) {
         throw new NotFound('ModelEgress reconciliation handle not found');
       }
       const existing = await activeModelEgress.getReconciliationHandle(input.reservationId, {
+        ontologyId,
         owner: a.principal.owner,
         tenantId,
       });
@@ -877,6 +878,7 @@ export function ontologyServices(
       }
       const authorizedOverride = a.principal.scopes.includes(MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE);
       const settlement = await activeModelEgress.reconcileReservation({
+        ontologyId,
         reservationId: input.reservationId,
         owner: a.principal.owner,
         tenantId,
