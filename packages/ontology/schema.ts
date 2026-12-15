@@ -23,7 +23,9 @@ export const derivedExpressionSchema: z.ZodType<DerivedExpression> = z.lazy(() =
   z.strictObject({op:z.enum(['add','subtract','multiply','divide']),left:derivedExpressionSchema,right:derivedExpressionSchema}),
 ]));
 export const valueTypeRefSchema = z.strictObject({name,version:z.string().min(1).max(100)});
-const formatting = z.strictObject({kind:z.enum(['number','date','currency','percent','text']),locale:z.string().optional(),currency:z.string().length(3).optional(),minimumFractionDigits:z.number().int().min(0).max(20).optional(),maximumFractionDigits:z.number().int().min(0).max(20).optional()});
+/** A currency format shows the ISO 4217 code held by currencyProperty, a string property of the same type, and falls
+ * back to currency when that property is empty. */
+const formatting = z.strictObject({kind:z.enum(['number','date','currency','percent','text']),locale:z.string().optional(),currency:z.string().length(3).optional(),currencyProperty:name.optional(),minimumFractionDigits:z.number().int().min(0).max(20).optional(),maximumFractionDigits:z.number().int().min(0).max(20).optional()});
 const metadata = {
   typeClasses:z.array(z.strictObject({kind:z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]*$/).max(128),name:z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]*$/).max(128)})).optional(),
   renderHints:z.record(z.string(),z.union([z.string(),z.boolean(),z.number()])).optional(),

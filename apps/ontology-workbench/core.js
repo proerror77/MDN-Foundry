@@ -999,7 +999,7 @@ function jsonSchemaForm(schema, initial = {}) {
     },
   };
 }
-function displayProperty(value, property, key, fmt) {
+function displayProperty(value, property, key, fmt, properties) {
   if (value == null || value === '') return fmt ? fmt.formatCellValue(element, value, { key }) : '—';
   const struct = property?.struct;
   if (struct && typeof value === 'object') {
@@ -1035,9 +1035,7 @@ function displayProperty(value, property, key, fmt) {
     return element(
       'span',
       { class: 'val-num' },
-      new Intl.NumberFormat('zh-CN', { style: 'currency', currency: format.currency || 'CNY' }).format(
-        value,
-      ),
+      fmt?.formatCurrencyValue?.(value, format, properties) ?? new Intl.NumberFormat('zh-CN').format(value),
     );
   if (property?.schema?.format === 'date-time') {
     return fmt ? fmt.renderTime(element, value) : new Date(value).toLocaleString();
@@ -1251,7 +1249,7 @@ async function renderObjects() {
             ? element('span', { class: 'obj-title' }, stringify(object.properties[name]))
             : name === schema.primaryKey
               ? element('span', { class: 'code' }, stringify(object.properties[name]))
-              : displayProperty(object.properties[name], schema.properties[name], name, fmt),
+              : displayProperty(object.properties[name], schema.properties[name], name, fmt, object.properties),
       );
 
     activeVirtualTable = null;
@@ -1792,7 +1790,7 @@ async function showObject(object, target, fmtArg, navStack = []) {
             'div',
             { class: `inspector-prop${isWide(raw, name) ? ' wide' : ''}` },
             element('dt', {}, name),
-            element('dd', {}, displayProperty(raw, type.properties[name], name, fmt)),
+            element('dd', {}, displayProperty(raw, type.properties[name], name, fmt, object.properties)),
           );
         }),
     ),
@@ -3915,7 +3913,7 @@ async function renderGraph() {
               'div',
               { class: `inspector-prop${wide ? ' wide' : ''}` },
               element('dt', {}, name),
-              element('dd', {}, displayProperty(raw, schema?.properties?.[name], name, fmt)),
+              element('dd', {}, displayProperty(raw, schema?.properties?.[name], name, fmt, object.properties)),
             );
           }),
         ),

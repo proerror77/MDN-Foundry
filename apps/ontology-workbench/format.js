@@ -401,6 +401,22 @@ export function renderObjectIdentity(element, button, object, onInspect, { prefe
   return element('div', { class: 'obj-cell obj-cell-id-only' }, idBtn);
 }
 
+/**
+ * Formats a number whose property has a currency format in the currency its object records: the well-formed ISO 4217
+ * code in the format's currency property, or the fixed currency when that property is empty. A malformed code shows
+ * the plain number rather than a wrong currency.
+ */
+export function formatCurrencyValue(value, format, properties) {
+  const code = format?.currencyProperty === undefined ? undefined : properties?.[format.currencyProperty];
+  const currency =
+    code === undefined || code === null || code === ''
+      ? format?.currency
+      : typeof code === 'string' && /^[A-Za-z]{3}$/.test(code)
+        ? code
+        : undefined;
+  return new Intl.NumberFormat('zh-CN', currency ? { style: 'currency', currency } : {}).format(value);
+}
+
 export function formatCellValue(element, value, { key, rawStatus = false } = {}) {
   if (value === null || value === undefined || value === '') {
     return element('span', { class: 'val-null' }, '—');

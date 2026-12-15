@@ -47,8 +47,14 @@ function precisionLabOntology(version = '1.2.0'): OntologyDocument {
             required: true,
             schema: { type: 'string', enum: ['discovery', 'proposal', 'negotiation', 'won'] },
           },
-          amount: { description: '预计金额', required: false, schema: { type: 'number' } },
+          amount: {
+            description: '预计金额',
+            required: false,
+            schema: { type: 'number' },
+            format: { kind: 'currency', currencyProperty: 'currency', currency: 'USD' },
+          },
           notes: { description: '商机说明', required: false, schema: { type: 'string' } },
+          currency: { description: '币种', required: false, schema: { type: 'string', enum: ['USD', 'CNY'] } },
         },
       },
       {
@@ -274,7 +280,7 @@ test(
     await objects.create({ type: 'Organization', id: 'org-starlight' }, { id: 'org-starlight', name: '星河智能科技', industry: '高端制造' });
     await objects.create(
       { type: 'Opportunity', id: 'opp-starlight' },
-      { id: 'opp-starlight', title: '星河智能年度平台采购', stage: 'proposal', amount: 680000, notes: '预计本月完成商务终审' },
+      { id: 'opp-starlight', title: '星河智能年度平台采购', stage: 'proposal', amount: 680000, notes: '预计本月完成商务终审', currency: 'CNY' },
     );
     await objects.create(
       { type: 'Opportunity', id: 'opp-unassigned' },
@@ -390,8 +396,12 @@ test(
     await page.locator('#organization-scope').selectOption(orgId);
 
     // 1. Object Explorer 360° Object View + Hoisted Owner / Contact / Org Chips
+    // Each amount shows in the currency its own object records; an object without one falls back to the format's USD.
+    await page.locator('#main table').getByText('¥680,000.00', { exact: true }).waitFor({ state: 'visible' });
+    await page.locator('#main table').getByText('US$220,000.00', { exact: true }).waitFor({ state: 'visible' });
     await page.locator('#main table').getByText('星河智能年度平台采购').first().click();
     await page.locator('.inspector-card h2', { hasText: '星河智能年度平台采购' }).waitFor({ state: 'visible' });
+    await page.locator('.inspector-props').getByText('¥680,000.00', { exact: true }).waitFor({ state: 'visible' });
     const keyLinksStrip = page.locator('[data-testid="obj360-key-links"]');
     await keyLinksStrip.waitFor({ state: 'visible' });
 

@@ -125,6 +125,7 @@ export function remapResources(
     link.apiName = rename('link', link.apiName);
     link.from.type = rename('object', link.from.type);
     link.to.type = rename('object', link.to.type);
+    Object.values(link.properties ?? {}).forEach(property);
   }
   for (const fn of document.functionTypes) {
     fn.apiName = rename('function', fn.apiName);

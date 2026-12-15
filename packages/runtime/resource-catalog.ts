@@ -535,7 +535,7 @@ export class ResourceCatalog {
         ontology: ontologyId,
         owner: scopeOwner,
         version: model.release,
-        status: 'active',
+        status: iface.status ?? 'active',
         dependencies: deps,
         metadata: {
           extends: iface.extends ?? [],
@@ -557,7 +557,7 @@ export class ResourceCatalog {
         ontology: ontologyId,
         owner: scopeOwner,
         version: model.release,
-        status: 'active',
+        status: ot.status ?? 'active',
         dependencies: deps,
         metadata: {
           propertyCount: Object.keys(ot.properties).length,
@@ -578,7 +578,7 @@ export class ResourceCatalog {
           ontology: ontologyId,
           owner: scopeOwner,
           version: model.release,
-          status: 'active',
+          status: propDef.status ?? 'active',
           dependencies: [rid],
           metadata: {
             objectType: ot.apiName,
@@ -645,7 +645,7 @@ export class ResourceCatalog {
         ontology: ontologyId,
         owner: scopeOwner,
         version: fn.version ?? model.release,
-        status: 'active',
+        status: fn.status ?? 'active',
         dependencies: deps,
         metadata: {
           implementationKind: fn.implementation?.kind ?? 'builtin',
@@ -685,7 +685,7 @@ export class ResourceCatalog {
         ontology: ontologyId,
         owner: scopeOwner,
         version: model.release,
-        status: 'active',
+        status: act.status ?? 'active',
         dependencies: deps,
         metadata: {
           function: act.function ?? null,
