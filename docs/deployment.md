@@ -105,10 +105,11 @@ ok 1 - bounded traversals, intersections and directional differences match the r
     ok 4 - an oversized intermediate result fails before a later reduction
     ok 5 - the authorized pre-filter candidates have their own limit
     ok 6 - stored reductions preserve their full input and bound groups separately
-    ok 7 - tenant and row filters precede any visible member or frontier limit
+    ok 7 - empty organization hop scope preserves seed and intermediate limits for evaluate and aggregate
+    ok 8 - tenant and row filters precede any visible member or frontier limit
 ok 2 - Object Set page limits count visible members and each selected frontier
-# tests 10
-# pass 10
+# tests 11
+# pass 11
 # fail 0
 # cancelled 0
 # skipped 0
