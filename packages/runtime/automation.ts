@@ -1,3 +1,4 @@
+import { describeStructure, structuralDraft } from './workflow-structure.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { randomUUID } from 'node:crypto';
 import { jcsDigest } from '../core/canonical-json.js';
@@ -109,6 +110,20 @@ const step = z.strictObject({
   action: z.string().min(1).max(80),
   input: z.record(z.string(), binding),
 });
+const toolList = z.array(ontologyName).max(20).refine(list => new Set(list).size === list.length, 'Duplicate tool');
+export const previewWorkflowStructureSchema = z.strictObject({
+  workflowId: z.uuid().transform(id => id.toLowerCase()),
+  baseRevision: z.number().int().positive().max(2_147_483_647),
+  steps: z.array(step).max(20).optional(),
+  actions: toolList.optional(),
+  functions: toolList.optional(),
+  scenario: z.strictObject({ id: z.uuid(), revision: z.number().int().positive(), object: objectRefSchema }).optional(),
+}).refine(edit => edit.steps !== undefined || edit.actions !== undefined || edit.functions !== undefined,
+  'Provide an ordered list of steps or proposal tools');
+export const stageWorkflowStructureSchema = previewWorkflowStructureSchema.safeExtend({
+  expectedStructureDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+
 export const configuredWorkflowSchema = z.strictObject({
   id: z.uuid().optional(),
   revision: z.number().int().min(0).default(0),
@@ -1154,6 +1169,88 @@ export class Automation {
       });
       return rollbackReceipt(input.id, (await readWorkflowRollback(this.db, client, identity, input.requestId))!);
     });
+  }
+
+  // Structural changes follow a separate path. A fork never enters the cognitive trial or publish-candidate lane.
+  async workflowStructure(access: Access, model: PublishedOntology, raw: unknown, stage = false) {
+    const edit = stage ? stageWorkflowStructureSchema.parse(raw) : previewWorkflowStructureSchema.parse(raw);
+    const ontology = model.document.id, owner = access.principal.owner;
+    requireScope(access.principal, 'ontology:read');
+    if (stage || edit.scenario) requireScope(access.principal, 'ontology:write');
+    access.require(ontology, stage ? 'manage_definition' : 'edit_definition', ontology);
+    access.requireReadScope(owner);
+    if (stage || edit.scenario) access.requireWriteScope(owner);
+    return this.db.withOwner(owner, () => this.db.transaction(async client => {
+      await this.active(model, client);
+      const identity = { id: edit.workflowId, ontology, owner };
+      const head = await lockWorkflowHead(this.db, client, identity, owner);
+      await access.refresh(client);
+      if (!head) throw new NotFound('Workflow is unavailable');
+      if (head.published_revision !== edit.baseRevision || !head.published_target || head.published_release !== model.release)
+        throw new WorkflowCandidateConflict('stale_base', 'Workflow publication or active ontology changed');
+      const snapshot = await readWorkflowRevision(this.db, identity, edit.baseRevision, client);
+      if (!snapshot || snapshot.body_digest !== digest(snapshot.body) || snapshot.body_digest !== digest(head.published_body))
+        throw new Conflict('Workflow publication does not match immutable history');
+      const base = this.workflowInputSchema.parse(snapshot.body);
+      access.readMetadata(model, head.published_target);
+      this.authorize(access, model, base.steps);
+      if (base.proposal) authorizeCognitive(access, model, base.proposal);
+      const candidateBody = this.workflowInputSchema.parse(structuralDraft(base, edit));
+      await this.admitWorkflowPublication(access, model, client, owner, head.published_target, candidateBody);
+      const details = describeStructure(model, head.published_target, base, candidateBody);
+      const origin = {
+        workflowId: edit.workflowId, baseRevision: edit.baseRevision, ontology, release: model.release,
+        publicationGeneration: head.publication_generation, targetType: head.published_target,
+        baseBodyDigest: snapshot.body_digest, candidateBodyDigest: digest(candidateBody),
+      };
+      const structureDigest = digest({ ...origin, owner, scenario: edit.scenario ?? null });
+      if (stage) {
+        if (!('expectedStructureDigest' in edit) || edit.expectedStructureDigest !== structureDigest)
+          throw new WorkflowCandidateConflict('candidate_mismatch', 'Review the current structure preview before staging');
+        if (!edit.scenario && digest(base.steps) !== digest(candidateBody.steps))
+          throw new Conflict('Changed Action steps require a Scenario preview');
+      }
+      const checkedSteps: string[] = [];
+      if (edit.scenario) {
+        const selected = edit.scenario;
+        if (selected.object.type !== head.published_target) throw new Conflict('Scenario target type differs from publication');
+        await lockEdits(this.db, model, owner, client);
+        const scenarios = new Scenarios(this.db);
+        const view = await scenarios.view(access, model, selected.id, client);
+        const state = await scenarios.inspect(access, model, selected.id, client);
+        if (state.revision !== selected.revision || state.conflicts)
+          throw new Conflict('Scenario changed or has unresolved conflicts');
+        const graph = new Objects(this.db, view, access, client);
+        const results = new Map<string, ObjectRef>(), signal = AbortSignal.timeout(15_000);
+        await this.db.query('SAVEPOINT workflow_structure', [], client);
+        try {
+          await graph.read(selected.object);
+          for (const item of candidateBody.steps) {
+            signal.throwIfAborted();
+            const object = await graph.read(selected.object);
+            const result = await withoutExternalDispatch(() => this.actions.apply(access, view,
+              item.action, bindWorkflowInput(item, object, results), randomUUID(),
+              undefined, undefined, signal, undefined, { client, evaluatedAt: Date.now() }));
+            results.set(item.name, result);
+            checkedSteps.push(item.name);
+          }
+        } finally {
+          await this.db.query('ROLLBACK TO SAVEPOINT workflow_structure', [], client);
+          await this.db.query('RELEASE SAVEPOINT workflow_structure', [], client);
+        }
+      }
+      const validation = { mode: edit.scenario ? 'scenario' : 'static', checkedSteps, cognitiveExecuted: false };
+      if (stage) {
+        await access.refresh(client);
+        access.require(ontology, 'manage_definition', ontology);
+        access.requireWriteScope(owner);
+      }
+      const draft = stage ? await this.workflow(access, model, candidateBody, client) : undefined;
+      await access.refresh(client);
+      if (stage || edit.scenario) access.requireWriteScope(owner);
+      return { ...origin, ...details, candidateBody, structureDigest, validation,
+        ...(draft ? { draft: { id: draft.id, revision: draft.revision, published: false } } : {}) };
+    }));
   }
 
   /**

@@ -15,7 +15,7 @@ import {
   entityHistorySchema,
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
-import { Automation, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
+import { Automation, previewWorkflowStructureSchema, stageWorkflowStructureSchema, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
 import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema, inspectWorkflowRevisionsSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
 import {
@@ -772,6 +772,13 @@ export function ontologyServices(
   register('inspect_workflow_revisions',
     'Read recorded Workflow revision metadata, optional immutable snapshot, and bounded diff under definition-editing permissions.',
     inspectWorkflowRevisionsSchema, false, (a, input) => workflowHistory.inspectRevisions(a, input));
+  register('preview_workflow_structure',
+    'Compare an ordered Action plan or cognitive tools against a published Workflow. Optional Scenario validation rolls back all Action edits.',
+    previewWorkflowStructureSchema, false, async (a, input) => automation.workflowStructure(a, await active(), input));
+  register('stage_workflow_structure_draft',
+    'Recheck the exact structure preview under manage_definition and save a separate unpublished Workflow draft.',
+    stageWorkflowStructureSchema, true, async (a, input) => automation.workflowStructure(a, await active(), input, true),
+    { httpOnly: true, requiredScopes: ['ontology:read'] });
   register('create_workflow_candidate_revision',
     'Create an immutable evolve_candidate Workflow revision against a published baseRevision without overwriting the human draft.',
     createWorkflowCandidateSchema, true, async (a, input) => automation.createWorkflowCandidateRevision(a, await active(), input));
