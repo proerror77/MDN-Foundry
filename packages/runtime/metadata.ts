@@ -31,6 +31,8 @@ import type { FunctionDependencies, ObjectRef } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import { resolveRuntimeId } from './runtime-id.js';
 import { Access } from './access.js';
+import { processLogTarget } from '../ontology/process-definition.js';
+import { processTriggerSchema } from './process-automation.js';
 import { machineryStateContract } from './machinery-state.js';
 
 export interface BindingManifest {
@@ -1202,6 +1204,93 @@ export class Metadata {
     return this.get(release, txClient);
   }
 
+  // The publication lock prevents new admissions. Lock the existing queue against
+  // claims too: a Worker must see either the old live release or the new one.
+  private async advanceOnlineQueue(db: Database, client: Sql, live: PublishedOntology, next: PublishedOntology) {
+    const ontology = live.document.id;
+    const { rows: [visibility] } = await db.query<{ restricted: boolean }>(
+      'SELECT row_security_active($1::regclass) OR row_security_active($2::regclass) AS restricted',
+      [`${db.schema}.workflow_runs`, `${db.schema}.workflow_steps`], client);
+    if (visibility?.restricted !== false)
+      throw new Conflict('Online activation requires visibility of all Workflow owners and step receipts');
+    const { rows } = await db.query<{
+      id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean;
+    }>(`SELECT id, release, body, object_ref->>'type' AS target, process_trigger AS trigger,
+        (state='pending' AND attempts=0 AND step=0 AND results='[]'::jsonb
+          AND token IS NULL AND lease_until IS NULL AND error IS NULL AND workflow_llm_digest IS NULL
+          AND proposal_task IS NULL AND proposal_scenario IS NULL AND proposal_deadline IS NULL) AS untouched
+      FROM ${db.schema}.workflow_runs
+      WHERE ontology=$1 AND state IN ('pending','working','waiting-proposal','waiting-approval','failed')
+      ORDER BY id FOR UPDATE NOWAIT`, [ontology], client).catch(error => {
+      if (error?.code === '55P03') throw new Conflict('Drain busy Workflow claims before online activation');
+      throw error;
+    });
+    if (!rows.length) return;
+    const blocked = () => new Conflict('Complete or cancel unfinished workflows before changing their publication; drain incompatible or started runs before online activation');
+    // Even an unversioned Function or webhook can change behavior. This path
+    // never repins a queued request to a different implementation manifest.
+    if (digest(live.bindings) !== digest(next.bindings) || rows.some(row => !row.untouched)) throw blocked();
+    const ids = rows.map(row => row.id);
+    // A retry can have a reset cursor but still own frozen input or an Action receipt.
+    if ((await db.query(`SELECT 1 FROM ${db.schema}.workflow_steps WHERE run_id=ANY($1::uuid[]) LIMIT 1`,
+      [ids], client)).rowCount) throw blocked();
+
+    // Earlier engine versions left delayed process runs behind on a retired
+    // runtime. Permit only the direct predecessor of an otherwise identical release.
+    let predecessor: string | undefined;
+    if (rows.some(row => row.release !== live.release)) {
+      const { rows: [prior] } = await db.query<{ digest: string }>(
+        `SELECT p.digest FROM ${db.schema}.releases c JOIN ${db.schema}.releases p ON p.digest=c.prepared_from
+         WHERE c.digest=$1 AND p.state='retired' AND p.projection=c.projection
+           AND p.definition_digest=c.definition_digest AND p.bindings=c.bindings`, [live.release], client);
+      if (!prior) throw blocked();
+      predecessor = prior.digest;
+    }
+
+    const { workflowSchema } = await import('./automation.js');
+    for (const row of rows) {
+      if (row.release !== live.release && (!row.trigger || row.release !== predecessor)) throw blocked();
+      const parsed = workflowSchema.safeParse(row.body);
+      if (!parsed.success || parsed.data.proposal) throw blocked();
+      const objectTypes = new Set([row.target]);
+      const linkTypes: string[] = [];
+      try {
+        if (row.trigger !== null) {
+          const trigger = processTriggerSchema.parse(row.trigger);
+          const source = processLogTarget(live, trigger.process.type);
+          if (!source || digest(source) !== digest(processLogTarget(next, trigger.process.type) ?? null)) throw blocked();
+          objectTypes.add(source.type);
+          objectTypes.add(source.objectType);
+          linkTypes.push(source.link);
+          let target = source.objectType;
+          for (const name of trigger.relatedPath ?? []) {
+            const nav = live.navigation(target, name);
+            if (digest(nav) !== digest(next.navigation(target, name))) throw blocked();
+            linkTypes.push(nav.link);
+            target = nav.target;
+            objectTypes.add(target);
+          }
+          if (target !== row.target) throw blocked();
+        }
+        // Publication compatibility alone does not cover reservation gates,
+        // Function version ranges or every effect contract on a queued Action.
+        for (const { action } of parsed.data.steps) {
+          if (digest(live.action(action)) !== digest(next.action(action))) throw blocked();
+        }
+        checkWorkflowDependencies(live, next, {
+          objectTypes: [...objectTypes], linkTypes, actions: parsed.data.steps.map(step => step.action),
+        }, new Set());
+      } catch {
+        throw blocked();
+      }
+    }
+    // Only the execution release advances. Never reselect the Workflow head,
+    // recompute a publication generation or reset the original due time.
+    const updated = await db.query(`UPDATE ${db.schema}.workflow_runs SET release=$3
+      WHERE ontology=$1 AND id=ANY($2::uuid[]) AND state='pending'`, [ontology, ids, next.release], client);
+    if (updated.rowCount !== ids.length) throw blocked();
+  }
+
   private async migrateCompatibleTasksAndWorkflows(
     db: Database,
     model: PublishedOntology,
@@ -1497,6 +1586,7 @@ export class Metadata {
         );
       }
 
+      if (online && live) await this.advanceOnlineQueue(targetDb, client, live, model);
       const blockingWorkflowStates = online
         ? ['failed']
         : inPlace
