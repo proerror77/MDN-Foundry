@@ -5,6 +5,8 @@ import { solutionAlignmentDdl, solutionInstallJobsDdl } from './solution-package
 import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
+import { queryUsageOwnerPredicate } from './owner-isolation.js';
+import { queryUsageDdl } from './query-usage.js';
 import { resource, type Requirement } from './access.js';
 import {
   ASYNC_ACTOR_OWNER_MIGRATION,
@@ -393,6 +395,9 @@ async function propagateOwnerRlsOnline(
   }
 
   const relation = `${s}.${safeTarget}`;
+  const privatePredicate = safeTarget === 'query_usage_v1' ? queryUsageOwnerPredicate : undefined;
+  const canRead = privatePredicate ?? `${s}.rls_can_read_scope(owner)`;
+  const canWrite = privatePredicate ?? `${s}.rls_can_write_scope(owner)`;
   let applied = false;
   for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
     try {
@@ -404,19 +409,19 @@ async function propagateOwnerRlsOnline(
         await db.query(`DROP POLICY IF EXISTS eigos_owner_isolation_delete ON ${relation}`, [], client);
         await db.query(
           `CREATE POLICY eigos_owner_isolation ON ${relation} AS RESTRICTIVE
-             USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner))`,
+             USING (${canRead}) WITH CHECK (${canWrite})`,
           [],
           client,
         );
         await db.query(
           `CREATE POLICY eigos_owner_isolation_write ON ${relation} AS RESTRICTIVE FOR UPDATE
-             USING (${s}.rls_can_write_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner))`,
+             USING (${canWrite}) WITH CHECK (${canWrite})`,
           [],
           client,
         );
         await db.query(
           `CREATE POLICY eigos_owner_isolation_delete ON ${relation} AS RESTRICTIVE FOR DELETE
-             USING (${s}.rls_can_write_scope(owner))`,
+             USING (${canWrite})`,
           [],
           client,
         );
@@ -562,6 +567,11 @@ async function propagateDataHealthRlsAndGrantsOnline(
       opts,
     );
   }
+}
+
+async function configureQueryUsageAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  await propagateOwnerRlsOnline(db, 'query_usage_v1', ['objects'], opts);
+  await propagateTableGrantsOnline(db, 'query_usage_v1', ['tasks'], ['SELECT', 'INSERT', 'UPDATE'], opts);
 }
 
 const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
@@ -1288,6 +1298,16 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   {
+    id: 'query-usage-v1',
+    phase: 'expand',
+    description: 'Create task-bound query usage receipts and propagate actor isolation and runtime privileges',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, queryUsageDdl(db.schema), opts);
+      await configureQueryUsageAccess(db, opts);
+    },
+  },
+  {
     id: '0.20.2-model-egress-reconciliations-reserved-amounts',
     phase: 'expand',
     description: 'Add reserved_tokens and reserved_cost_microusd columns to model_egress_reconciliations for exact released breakdown reconstruction',
@@ -1486,6 +1506,7 @@ export async function upgradePublicationStorage(
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);
   await propagateDataHealthRlsAndGrantsOnline(db, maintenanceOpts);
+  await configureQueryUsageAccess(db, maintenanceOpts);
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;

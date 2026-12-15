@@ -23,6 +23,8 @@ import { Objects } from '../packages/runtime/objects.js';
 import { assertOnlineSafeDdl, createIndexConcurrently, listAppliedSchemaMigrations, recordSchemaMigration } from '../packages/runtime/online-migration.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { measureQueryUsage } from '../packages/runtime/query-usage.js';
+import type { Task } from '../packages/runtime/tasks.js';
 import { solutionInstallJobsDdl } from '../packages/runtime/solution-packages.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { OntologyClient } from '../packages/sdk/client.js';
@@ -1275,6 +1277,46 @@ test('Item #109.8 — createIndexConcurrently recovers from mid-flight 55P03 inv
   assert.doesNotThrow(() => assertOnlineSafeDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${s}.${idxName}`));
 });
 
+test('Item #109.9 — recheck a stale invalid catalog observation after an external builder finishes', async t => {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+  const db = new Database(url, 'eigos_index_recheck_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); }
+    finally { await db.close(); }
+  });
+  const spec = { name: 'external_idx', table: 'items', definition: '(id)' };
+  await db.query(`CREATE SCHEMA ${db.schema}; CREATE TABLE ${db.schema}.items (id integer)`);
+  await db.query(`CREATE INDEX CONCURRENTLY external_idx ON ${db.schema}.items (id)`);
+  const oid = async () => (await db.query(`SELECT '${db.schema}.external_idx'::regclass::oid AS id`)).rows[0]!.id;
+  const original = await oid();
+
+  // The fast path saw no index. The next statement took its catalog snapshot before
+  // the builder committed, but sampled progress after the builder left the view.
+  const client = await db.pool.connect();
+  const query = client.query.bind(client);
+  let injected = false;
+  const hook = t.mock.method(client, 'query', async (sql: string, params?: unknown[]) => {
+    const result = await query(sql, params);
+    if (!injected && sql.includes('pg_stat_progress_create_index')) {
+      injected = true;
+      result.rows[0].indisvalid = false;
+    }
+    return result;
+  });
+  t.mock.method(db, 'query', async () => ({ rows: [] }), { times: 1 });
+  t.mock.method(db.pool, 'connect', async () => client, { times: 1 });
+  try {
+    const result = await createIndexConcurrently(db, spec, { maxLockAttempts: 1 });
+    assert.equal(injected, true);
+    assert.deepEqual(result, { created: false, repaired: false });
+  } finally {
+    hook.mock.restore();
+  }
+  assert.equal(await oid(), original, 'A completed external build must retain its OID');
+});
+
 test('Item #109.9 — createIndexConcurrently serializes concurrent builders, preserves external active builds, and rejects cross-table collisions', async t => {
   const f = await fixture();
   t.after(() => f.close());
@@ -1575,4 +1617,36 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
     )).rows[0]?.cnt ?? '0',
   );
   assert.equal(heldAdvisoryLocks, 0, 'createIndexConcurrently must never leak session advisory locks to pooled connections');
+});
+
+test('Query usage receipts upgrade on existing owner-isolated installations with runtime privileges', async t => {
+  const f = await fixture();
+  const s = f.db.schema;
+  await installOwnerIsolation(f.db);
+  const { rlsDb, cleanup } = await createIsolatedRoleDb(f.db, f.schema);
+  t.after(async () => { try { await cleanup(); } finally { await f.close(); } });
+
+  for (const mode of ['online', 'maintenance'] as const) {
+    await f.db.query(`DROP TABLE ${s}.query_usage_v1;
+      DELETE FROM ${s}.schema_migrations WHERE id='query-usage-v1'`);
+    await upgradePublicationStorage(f.db, { mode });
+    await assertOwnerIsolation(rlsDb);
+    const result = await rlsDb.query(`SELECT has_table_privilege($1,'DELETE') AS remove`, [s + '.query_usage_v1']);
+    assert.equal(result.rows[0]?.remove, false);
+
+    const task = (await f.db.query<Task>(`INSERT INTO ${s}.tasks
+      (id,owner,request_id,input_digest,input,release,scopes,ontology,state,token,lease_until)
+      VALUES ($1,$2,$1::uuid::text,'test','{}',$3,'[]',$4,'working',$5,now()+interval '1 minute') RETURNING *`,
+      [randomUUID(), f.access.actorOwner, f.model.release, f.model.document.id, randomUUID()])).rows[0];
+    assert.ok(task);
+    const worker = randomUUID();
+    await measureQueryUsage(rlsDb, task, worker, f.access, f.model, { type: 'TestRecord' }, async () => []);
+    const receipts = await rlsDb.withOwner(f.access.actorOwner, () =>
+      rlsDb.query(`SELECT task_id,worker_run_id,measured->>'outcome' AS outcome FROM ${s}.query_usage_v1`));
+    assert.deepEqual(receipts.rows, [{ task_id: task.id, worker_run_id: worker, outcome: 'returned' }]);
+    assert.equal(await rlsDb.withOwner('actor-b', async () =>
+      (await rlsDb.query(`SELECT 1 FROM ${s}.query_usage_v1`)).rowCount), 0);
+    const again = await upgradePublicationStorage(f.db, { mode: 'online' });
+    assert.ok(again.skipped.includes('query-usage-v1'));
+  }
 });

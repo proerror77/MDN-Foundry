@@ -12,6 +12,11 @@ export function withOperationTiming<T>(correlation: Correlation, run: () => Prom
   return timing.run(correlation, run);
 }
 
+export function currentWorkerRun(taskId: string): string | undefined {
+  const run = timing.getStore();
+  return run && 'workerRunId' in run && run.taskId === taskId ? run.workerRunId : undefined;
+}
+
 /** Keep the owning run when a harness invokes its tools from another connection. */
 export function bindOperationTiming<Input, Result>(run: (input: Input) => Promise<Result>) {
   const correlation = timing.getStore();

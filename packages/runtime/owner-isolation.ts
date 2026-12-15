@@ -1,6 +1,9 @@
 import { Conflict, InvalidInput } from '../core/identity.js';
 import type { Database } from './database.js';
 
+// Receipts are private to the initiating actor, even when the query reads shared data.
+export const queryUsageOwnerPredicate = "actor_owner=nullif(current_setting('eigos.owner',true),'')";
+
 export interface OwnerIsolationOptions {
   /** `online` skips already-configured tables so no `ACCESS EXCLUSIVE` lock is acquired on active tables. */
   mode?: 'maintenance' | 'online';
@@ -25,7 +28,7 @@ const protectedTables = [
   'actions', 'action_changes', 'action_undo_requests', 'execution_trace',
   'materializations', 'semantic_vectors', 'geometry_blobs', 'object_views', 'object_sets', 'entity_bindings', 'entity_binding_history',
   'machinery_history', 'scenario_evaluation_suites', 'scenario_evaluation_runs', 'workflow_trial_receipts',
-  'inbound_deliveries', 'inbound_stream_batches', 'time_series_points',
+  'inbound_deliveries', 'inbound_stream_batches', 'time_series_points', 'query_usage_v1',
   'data_connections', 'input_snapshots',
   'pipeline_sync_schedule_deletions', 'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
   'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations', 'solution_install_jobs', 'solution_installation_alignments',
@@ -221,6 +224,8 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
       writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_scope(snapshot.owner))`;
       deleteExpr = writeExpr;
+    } else if (table === 'query_usage_v1') {
+      readExpr = writeExpr = deleteExpr = queryUsageOwnerPredicate;
     } else if (strictTables.has(table)) {
       readExpr = `owner=${currentOwner}`;
       writeExpr = readExpr;
