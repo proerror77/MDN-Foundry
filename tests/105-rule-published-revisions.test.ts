@@ -717,3 +717,121 @@ test('Gateway history keeps missing and retained legacy records distinct and bou
     assert.ok(JSON.stringify(rejected).length < 200);
   }
 });
+
+test('online activation keeps the selected publication through a workflow rollback and runs each queued Action once', async t => {
+  const f = await installation(t);
+  const worker = indexer(f);
+  const { id } = await worker.workflow(f.access, f.model, body('original'));
+  const submit = async (revision: number, name: string) => {
+    await addTrigger(f, name);
+    return worker.runPublishedWorkflow(f.access, f.model, {
+      workflow: id, revision, requestId: randomUUID(), object: { type: targetType, id: name },
+    });
+  };
+  await worker.publishWorkflow(f.access, f.model, publish(id, 1));
+  await submit(1, 'before');
+  await worker.workflow(f.access, f.model, { ...body('candidate'), id, revision: 1 });
+  await worker.publishWorkflow(f.access, f.model, publish(id, 2));
+  await submit(2, 'during');
+  await worker.rollbackWorkflow(f.access, f.model, rollback(id, 1, '2'));
+  await submit(1, 'after');
+  const read = async () => (await f.db.query(
+    `SELECT * FROM ${f.db.schema}.workflow_runs WHERE workflow_id=$1 ORDER BY publication_generation`, [id],
+  )).rows;
+  const original = await read();
+  assert.deepEqual(original.map(r => [r.workflow_revision, r.publication_generation]), [[1, '1'], [2, '2'], [1, '3']]);
+  const document = structuredClone(f.model.document);
+  document.version = '3';
+  document.objectTypes[0]!.properties.extra = { description: 'Optional field', schema: { type: 'string' }, required: false };
+  const next = await f.metadata.publish(document, f.capabilities, f.publisher, undefined, { online: true });
+  assert.deepEqual(await read(), original.map(r => ({ ...r, release: next.release })));
+  for (const _ of original) assert.equal(await worker.runOne(), true);
+  assert.equal(await worker.runOne(), false);
+  assert.deepEqual((await read()).map(r => r.state), ['completed', 'completed', 'completed']);
+  for (const [key, marker] of [['before', 'original'], ['during', 'candidate'], ['after', 'original']] as const)
+    assert.equal((await new Objects(f.db, next, f.access).read({ type: 'RuleReceipt', id: key })).properties.marker, marker);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.workflow_steps WHERE result IS NOT NULL`)).rowCount, 3);
+});
+
+test('online activation refuses to move leased, frozen, stale or incompatible work and rolls back the entire queue', async t => {
+  const f = await installation(t);
+  const worker = indexer(f);
+  const { id } = await worker.workflow(f.access, f.model, body('original'));
+  await worker.publishWorkflow(f.access, f.model, publish(id, 1));
+  for (const key of ['first', 'second']) {
+    await addTrigger(f, key);
+    await worker.runPublishedWorkflow(f.access, f.model, {
+      workflow: id, revision: 1, requestId: randomUUID(), object: { type: targetType, id: key },
+    });
+  }
+  const [second] = await storedRuns(f, 'second');
+  const document = structuredClone(f.model.document);
+  document.version = '3';
+  const prepared = await f.metadata.prepare(document, f.capabilities, f.publisher);
+  const blocked = async (release = prepared.release) => {
+    await assert.rejects(f.metadata.activate(release, f.capabilities, f.publisher, undefined, { online: true }),
+      /unfinished workflows/);
+    assert.equal((await f.metadata.active()).release, f.model.release);
+    assert.equal((await storedRuns(f, 'first'))[0]?.release, f.model.release);
+  };
+  await f.db.transaction(async client => {
+    await f.db.query(`SELECT 1 FROM ${f.db.schema}.workflow_runs WHERE id=$1 FOR UPDATE`, [second!.id], client);
+    await assert.rejects(f.metadata.activate(prepared.release, f.capabilities, f.publisher, undefined, { online: true }),
+      /busy Workflow claims/);
+  });
+  for (const state of ['working', 'waiting-proposal', 'waiting-approval', 'failed']) {
+    await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET state=$2 WHERE id=$1`, [second!.id, state]);
+    await blocked();
+  }
+  await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET state='pending',step=1 WHERE id=$1`, [second!.id]);
+  await blocked();
+  await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET step=0, release=$2 WHERE id=$1`, [second!.id, prepared.release]);
+  await blocked();
+  await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET release=$2 WHERE id=$1`, [second!.id, f.model.release]);
+  const incompatible = structuredClone(document);
+  incompatible.version = '4';
+  const create = incompatible.actionTypes[0]!.rules![0]!;
+  assert.equal(create.op, 'createObject');
+  create.properties.marker = { literal: 'changed' };
+  const drift = await f.metadata.prepare(incompatible, f.capabilities, f.publisher);
+  await blocked(drift.release);
+  const changedBindings = { describe: () => ({
+    ...f.model.bindings, functions: { ...f.model.bindings.functions, ReadInventory: digest('replacement') },
+  }) };
+  const rebound = await f.metadata.prepare(document, changedBindings, f.publisher);
+  await assert.rejects(f.metadata.activate(rebound.release, changedBindings, f.publisher, undefined, { online: true }),
+    /unfinished workflows/);
+  assert.equal((await f.metadata.active()).release, f.model.release);
+  await f.db.query(`INSERT INTO ${f.db.schema}.workflow_steps(run_id,position,action,input,requirements,request_id)
+    VALUES ($1,0,'WriteRuleReceipt','{}','[]','frozen')`, [second!.id]);
+  await blocked();
+});
+
+test('a process dwell run on the identical direct predecessor retains its deadline and trigger across an online switch', async t => {
+  setMode(t, 'legacy');
+  const f = await installation(t);
+  const worker = indexer(f);
+  const { id } = await worker.workflow(f.access, f.model, body('deferred'));
+  await worker.rule(f.access, f.model, {
+    name: 'Delayed process', enabled: true, workflow: id,
+    process: { type: 'TestRecordStateLog', from: 'open', to: 'ready', dwellSeconds: 3600 },
+  });
+  await addTrigger(f, 'queued', 'queued', 'open');
+  await f.objects.edit({ type: targetType, id: 'queued' }, 1, { state: 'ready' });
+  await worker.scanProcessRules(true);
+  const [original] = await storedRuns(f, 'queued');
+  assert.ok(original?.process_trigger);
+  assert.equal(original.workflow_revision, null);
+  const same = await f.metadata.publish(f.model.document, f.capabilities, f.publisher, undefined, { online: true });
+  assert.equal(same.digest, f.model.digest);
+  assert.notEqual(same.release, f.model.release);
+  // Restore the exact stranded release pointer produced by an older engine.
+  await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET release=$2 WHERE id=$1`, [original.id, f.model.release]);
+  const next = await f.metadata.publish({ ...same.document, version: '3' }, f.capabilities, f.publisher, undefined, { online: true });
+  assert.deepEqual(await storedRuns(f, 'queued'), [{ ...original, release: next.release }]);
+  assert.equal(await worker.runOne(), false);
+  await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET available_at=now() WHERE id=$1`, [original.id]);
+  assert.equal(await worker.runOne(), true);
+  assert.equal((await storedRuns(f, 'queued'))[0]?.state, 'completed');
+  assert.equal((await new Objects(f.db, next, f.access).read({ type: 'RuleReceipt', id: 'queued' })).properties.marker, 'deferred');
+});
