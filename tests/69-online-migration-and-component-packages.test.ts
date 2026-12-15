@@ -525,3 +525,81 @@ test('component-packages: hot-apply independent WASM Function (mdn-function-v1) 
   assert.equal(activatedGated.release, preparedFn.preparedRelease);
   assert.ok((await metadata.active('OnlineOps')).document.functionTypes.some(fn => fn.apiName === 'ScoreOrder'));
 });
+
+test('Evolve online expansion preserves unpinned runs and isolates monitor data without enabling schedules', async t => {
+  const f = await fixture();
+  const { db, model } = f;
+  const s = db.schema;
+  const role = 'evolve_' + randomUUID().replaceAll('-', '');
+  t.after(async () => {
+    try {
+      await db.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+    } finally { await f.close(); }
+  });
+  await db.query(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS`);
+  await installOwnerIsolation(db);
+  const upgrade = () => upgradePublicationStorage(db, { mode: 'online', lockTimeoutMs: 150, maxLockAttempts: 1 });
+  const migration = 'evolve-publication-monitoring-v1';
+  await upgrade();
+  assert.deepEqual((await upgrade()).applied, []);
+
+  // Return to the schema just before this expand step, including a live old-format admission and branch.
+  await db.query(`
+    DELETE FROM ${s}.schema_migrations WHERE id='${migration}';
+    DROP TABLE ${s}.workflow_monitor_schedule, ${s}.workflow_outcomes, ${s}.workflow_monitor_reports, ${s}.workflow_monitor_alerts;
+    ALTER TABLE ${s}.workflow_runs DROP COLUMN publication_generation;
+    ALTER TABLE ${s}.ontology_branches DROP COLUMN evolve_run_id, DROP COLUMN evolve_binding,
+      DROP COLUMN evolve_actor, DROP COLUMN evolve_requester;
+    ALTER TABLE ${s}.workflow_trial_receipts FORCE ROW LEVEL SECURITY;
+    GRANT USAGE ON SCHEMA ${s} TO ${role};
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${s}.workflow_runs TO ${role}`);
+  const run = randomUUID(), branch = randomUUID();
+  const admit = `INSERT INTO ${s}.workflow_runs (id,owner,ontology,release,request_id,digest,body,object_ref,scopes)
+    VALUES ($1,'alice','PlatformFixture',$2,$3,'original','{}','{}','[]')`;
+  await db.query(admit, [run, model.release, 'before']);
+  await db.query(`INSERT INTO ${s}.ontology_branches (id,ontology,name,author,base_release,body)
+    VALUES ($1,'PlatformFixture','original','alice',$2,'{}')`, [branch, model.release]);
+
+  await db.transaction(async client => {
+    await db.query(`SELECT * FROM ${s}.workflow_runs FOR UPDATE`, [], client);
+    await assert.rejects(upgrade(), /could not acquire lock/);
+  });
+  // An incomplete owner-isolation installation must never give a runtime role access to unguarded rows.
+  await db.query(`ALTER FUNCTION ${s}.rls_can_write_scope(text) RENAME TO unavailable_write_scope`);
+  await assert.rejects(upgrade(), /Cannot establish owner isolation/);
+  assert.equal((await db.query(`SELECT 1 FROM ${s}.schema_migrations WHERE id=$1`, [migration])).rowCount, 0);
+  assert.equal((await db.query(`SELECT has_table_privilege($1,$2,'SELECT') AS allowed`,
+    [role, `${s}.workflow_outcomes`])).rows[0]?.allowed, false);
+  await db.query(`ALTER FUNCTION ${s}.unavailable_write_scope(text) RENAME TO rls_can_write_scope`);
+  assert.deepEqual((await upgrade()).applied, [migration]);
+  assert.deepEqual((await upgrade()).applied, []);
+  assert.deepEqual((await installOwnerIsolation(db, { mode: 'online' })).updatedTables, []);
+  await db.query(admit, [randomUUID(), model.release, 'after']);
+  assert.deepEqual((await db.query(`SELECT digest,publication_generation FROM ${s}.workflow_runs ORDER BY request_id`)).rows,
+    Array(2).fill({ digest: 'original', publication_generation: null }));
+  assert.deepEqual((await db.query(`SELECT name,evolve_run_id,evolve_actor,evolve_requester,evolve_binding
+    FROM ${s}.ontology_branches WHERE id=$1`, [branch])).rows[0],
+  { name: 'original', evolve_run_id: null, evolve_actor: null, evolve_requester: null, evolve_binding: null });
+  assert.equal((await db.query(`SELECT * FROM ${s}.workflow_monitor_schedule`)).rowCount, 0);
+  const indexes = (await db.query(`SELECT c.relname, i.indisunique FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    WHERE i.indisvalid AND i.indpred IS NOT NULL AND c.relnamespace=$1::regnamespace
+      AND c.relname IN ('workflow_runs_publication','ontology_branch_evolve_run','workflow_monitor_due') ORDER BY c.relname`, [s])).rows;
+  assert.deepEqual(indexes.map(i => [i.relname, i.indisunique]), [
+    ['ontology_branch_evolve_run', true], ['workflow_monitor_due', false], ['workflow_runs_publication', false],
+  ]);
+  await db.transaction(async client => {
+    await db.query(`SET LOCAL ROLE ${role}`, [], client);
+    await client.query("SET LOCAL eigos.owner = 'alice'");
+    await db.query(`INSERT INTO ${s}.workflow_outcomes (owner,ontology,run_id,accepted,reviewer)
+      VALUES ('alice','PlatformFixture',$1,true,'alice')`, [run], client);
+    await db.query(`INSERT INTO ${s}.workflow_monitor_reports (owner,ontology,workflow_id,generation,report)
+      VALUES ('alice','PlatformFixture',$1,1,'{}')`, [run], client);
+    await db.query(`INSERT INTO ${s}.workflow_monitor_alerts (owner,ontology,workflow_id,generation,reason)
+      VALUES ('alice','PlatformFixture',$1,1,'example')`, [run], client);
+    for (const [owner, expected] of [['alice', 1], ['bob', 0]] as const) {
+      await client.query("SELECT set_config('eigos.owner',$1,true)", [owner]);
+      for (const table of ['workflow_outcomes','workflow_monitor_alerts','workflow_monitor_reports'])
+        assert.equal((await db.query(`SELECT * FROM ${s}.${table}`, [], client)).rowCount, expected);
+    }
+  });
+});

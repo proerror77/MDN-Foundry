@@ -1,3 +1,4 @@
+import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors.js';
 import { scheduleDeletionDdl } from './pipeline-sync.js';
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
@@ -337,6 +338,7 @@ async function propagateOwnerRlsOnline(
   targetTable: string,
   peerTables: readonly string[],
   opts: ResolvedOnlineMigrationOptions,
+  requireOwnerPredicates = false,
 ): Promise<void> {
   const s = db.schema;
   const schemaName = s.slice(1, -1);
@@ -374,6 +376,9 @@ async function propagateOwnerRlsOnline(
       `${s}.rls_can_write_scope(text)`,
     ],
   )).rows[0];
+  if (requireOwnerPredicates && (!meta?.target_exists || (meta.peer_rls && !meta.has_rls_fns))) {
+    throw new Conflict(`Cannot establish owner isolation on ${safeTarget} before granting runtime access`);
+  }
   if (!meta?.target_exists || !meta.peer_rls || !meta.has_rls_fns) return;
 
   const polRows = (await db.query<{ policyname: string; permissive: string }>(
@@ -1330,7 +1335,46 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await configureScheduleDeletionAccess(db, opts);
     },
   },
+  {
+    id: 'evolve-publication-monitoring-v1',
+    phase: 'expand',
+    description: 'Add Evolve branch evidence, exact publication pins and opt-in Workflow monitoring',
+    onlineSafe: true,
+    async apply(db, opts) {
+      // Existing admissions and proposals have no verified pin. Never infer one from a revision or timestamp.
+      await ensureColumnOnline(db, { table: 'workflow_runs', column: 'publication_generation', definition: 'bigint' }, opts);
+      await createIndexConcurrently(db, {
+        table: 'workflow_runs', name: 'workflow_runs_publication',
+        definition: '(owner, ontology, workflow_id, publication_generation) WHERE publication_generation IS NOT NULL',
+      }, opts);
+      for (const column of ['evolve_run_id', 'evolve_binding', 'evolve_actor', 'evolve_requester']) {
+        await ensureColumnOnline(db, {
+          table: 'ontology_branches', column, definition: column === 'evolve_run_id' ? 'uuid' : 'text',
+        }, opts);
+      }
+      await createIndexConcurrently(db, {
+        table: 'ontology_branches', name: 'ontology_branch_evolve_run', unique: true,
+        definition: '(author,ontology,evolve_run_id) WHERE evolve_run_id IS NOT NULL',
+      }, opts);
+      await runLockSafeDdl(db, workflowMonitorTables(db.schema), opts);
+      await createIndexConcurrently(db, workflowMonitorIndex, opts);
+      await configureWorkflowMonitorAccess(db, opts);
+    },
+  },
 ];
+
+async function configureWorkflowMonitorAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  // Only the Worker dispatch queue is cross-owner. Secure reports before granting runtime access.
+  const protectedTables = ['workflow_outcomes', 'workflow_monitor_reports', 'workflow_monitor_alerts'];
+  for (const table of protectedTables)
+    await propagateOwnerRlsOnline(db, table, ['objects', 'workflow_trial_receipts'], opts, true);
+  for (const table of protectedTables) {
+    const privileges = table === 'workflow_monitor_reports'
+      ? ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const : ['SELECT', 'INSERT'] as const;
+    await propagateTableGrantsOnline(db, table, ['workflow_runs'], privileges, opts);
+  }
+  await propagateTableGrantsOnline(db, 'workflow_monitor_schedule', ['workflow_runs'], ['SELECT', 'INSERT', 'UPDATE'], opts);
+}
 
 async function configureScheduleDeletionAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
   const table = 'pipeline_sync_schedule_deletions';
@@ -1507,6 +1551,7 @@ export async function upgradePublicationStorage(
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);
   await propagateDataHealthRlsAndGrantsOnline(db, maintenanceOpts);
   await configureQueryUsageAccess(db, maintenanceOpts);
+  await configureWorkflowMonitorAccess(db, maintenanceOpts);
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;
