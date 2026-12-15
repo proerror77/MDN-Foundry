@@ -513,6 +513,7 @@ export interface ModelEgressReconciliationHandle {
 export const MODEL_EGRESS_RECONCILE_OVERRIDE_SCOPE = 'budget:reconcile:override';
 
 export interface LateReconcileReservationInput {
+  ontologyId?: string;
   reservationId: string;
   owner?: string;
   tenantId?: string | null;
@@ -1060,6 +1061,48 @@ function hasPersistedFinalFacts(handle: ModelEgressReconciliationHandle): boolea
   return handle.outcome === 'failed_unbilled' || handle.outcome === 'unsent';
 }
 
+// Persist the scope in the durable fence key. Older outbox rows have no ontology column.
+const scopedKeyRoot = 'foundry:scoped-compute:';
+interface ComputeBudgetScope {
+  owner: string;
+  ontologyId: string;
+  tenantId: string;
+  prefix: string;
+  ledger: AgentsBudgetLedgerClient;
+}
+
+function configuredComputeBudget(env: Record<string, string | undefined>): ComputeBudgetScope | undefined {
+  const read = (name: string) => foundryEnv('COMPUTE_BUDGET_' + name, env);
+  const fields = ['URL', 'TOKEN', 'TENANT_ID', 'SUBJECT', 'ALLOW_PRIVATE_HTTP',
+    'ALLOWED_PRIVATE_HOSTS', 'ALLOWED_PRIVATE_CIDRS', 'LEASE_TTL_SECONDS', 'TIMEOUT_MS'];
+  if (!['OWNER', 'ONTOLOGY', ...fields].some(key => read(key) !== undefined)) return;
+  const owner = read('OWNER');
+  const ontologyId = read('ONTOLOGY');
+  const tenantId = normalizeOptionalUuid(read('TENANT_ID'));
+  if (!owner || !/^[^\s\x00-\x1f]{1,200}$/u.test(owner) ||
+      !ontologyId || !ontologyName.safeParse(ontologyId).success ||
+      !tenantId || !read('TOKEN')?.trim() || !read('URL')?.trim()) {
+    throw new InvalidInput('Incomplete or invalid compute budget scope');
+  }
+  const url = URL.parse(read('URL')!);
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+      url.pathname.startsWith('//') || (url.protocol === 'http:' && read('ALLOW_PRIVATE_HTTP') !== 'true')) {
+    throw new InvalidInput('Invalid compute budget URL');
+  }
+  for (const name of ['LEASE_TTL_SECONDS', 'TIMEOUT_MS']) {
+    const value = read(name);
+    if (value !== undefined && (!Number.isSafeInteger(Number(value)) || Number(value) <= 0)) {
+      throw new InvalidInput('Invalid compute budget interval');
+    }
+  }
+  // Project only this binding. The global ledger must never inherit its bearer or tenant.
+  const scopedEnv = Object.fromEntries(fields.map(k => ['FOUNDRY_AGENTS_BUDGET_' + k, read(k)]));
+  const ledger = configuredAgentsBudgetLedger(scopedEnv);
+  if (!ledger) throw new InvalidInput('Invalid compute budget ledger');
+  return { owner, ontologyId, tenantId, ledger,
+    prefix: scopedKeyRoot + digest({ owner, ontologyId, tenantId }) + ':' };
+}
+
 export interface ModelEgressGatewayOptions {
   db?: Database;
   resilience?: ProviderResilience;
@@ -1295,6 +1338,7 @@ export class ModelEgressGateway {
   readonly aiBudgetGate: AiBudgetGate;
   private readonly db?: Database;
   private readonly explicitLedger?: AgentsBudgetLedgerClient;
+  private readonly computeBudget?: ComputeBudgetScope;
   private readonly explicitEnforceLedger?: boolean;
   private readonly defaultLeaseTtlSeconds: number;
   private readonly defaultTenantId?: string;
@@ -1308,6 +1352,10 @@ export class ModelEgressGateway {
     this.db = options.db;
     this.envSource = options.env;
     this.explicitLedger = options.ledger;
+    this.computeBudget = configuredComputeBudget(options.env ?? process.env);
+    if (this.computeBudget && (options.ledger || foundryEnv('AGENTS_BUDGET_URL', options.env)?.trim())) {
+      throw new InvalidInput('Configure either a scoped compute ledger or a global ledger');
+    }
     this.explicitEnforceLedger = options.enforceLedger;
     this.defaultLeaseTtlSeconds = Math.max(1, Math.trunc(options.defaultLeaseTtlSeconds ?? options.ledger?.leaseTtlSeconds ?? 300));
     this.defaultTenantId = normalizeOptionalUuid(options.defaultTenantId) ?? options.ledger?.tenantId;
@@ -1610,7 +1658,7 @@ export class ModelEgressGateway {
         facts.reservedCostMicrousd,
       ],
     );
-    return await this.getReconciliationHandle(existing.reservationId, {
+    return await this.loadReconciliationHandle(existing.reservationId, {
       owner: existing.owner,
       tenantId: existing.tenantId,
     });
@@ -1657,7 +1705,7 @@ export class ModelEgressGateway {
         reservation.reserved_cost_microusd,
       ],
     );
-    return await this.getReconciliationHandle(existing.reservationId, {
+    return await this.loadReconciliationHandle(existing.reservationId, {
       owner: existing.owner,
       tenantId: existing.tenantId,
     });
@@ -2136,12 +2184,26 @@ export class ModelEgressGateway {
     };
   }
 
+  private computeScope(owner?: string, ontologyId?: string | null, tenantId?: string | null) {
+    const scope = this.computeBudget;
+    if (!scope || owner !== scope.owner || ontologyId !== scope.ontologyId) return;
+    if (tenantId != null && normalizeOptionalUuid(tenantId) !== scope.tenantId) {
+      throw new NotFound('Compute budget scope not found');
+    }
+    return scope;
+  }
+
+  resolveReconciliationTenant(owner: string, ontologyId: string): string | undefined {
+    return this.computeScope(owner, ontologyId)?.tenantId ?? this.resolveEffectiveTenantId();
+  }
+
   private resolveLedgerState(): { ledger?: AgentsBudgetLedgerClient; enforced: boolean } {
     const env = this.envSource ?? process.env;
     let ledger = this.explicitLedger;
     if (!ledger) {
       const url = foundryEnv('AGENTS_BUDGET_URL', env)?.trim() ?? '';
       if (url) {
+        if (this.computeBudget) throw new InvalidInput('A scoped compute ledger cannot use a global ledger');
         const key = JSON.stringify([
           url,
           foundryEnv('AGENTS_BUDGET_TOKEN', env) ?? '',
@@ -2226,10 +2288,15 @@ export class ModelEgressGateway {
     const route = modelEgressRouteSchema.parse(request.route);
     const provider = request.provider.trim() || 'local-runtime';
     const model = request.model.trim() || 'unknown';
-    const { ledger, enforced } = this.resolveLedgerState();
-    const tenantId = this.resolveEffectiveTenantId(request.tenantId, ledger);
-    const idempotencyKey = request.idempotencyKey?.trim()
+    const scope = route === 'compute_registry'
+      ? this.computeScope(request.owner, request.ontologyId, request.tenantId) : undefined;
+    if (scope && !this.db) throw new ServiceUnavailable('Scoped compute requires durable reconciliation storage');
+    const { ledger, enforced } = scope ? { ledger: scope.ledger, enforced: true } : this.resolveLedgerState();
+    const tenantId = scope?.tenantId ?? this.resolveEffectiveTenantId(request.tenantId, ledger);
+    const logicalKey = request.idempotencyKey?.trim()
       || `foundry:${route}:${digest({ owner: request.owner, ontologyId: request.ontologyId ?? null, provider, model, nonce: randomUUID() }).slice(0, 48)}`;
+    if (logicalKey.startsWith(scopedKeyRoot)) throw new InvalidInput('Reserved compute budget key prefix');
+    const idempotencyKey = scope ? scope.prefix + digest(logicalKey) : logicalKey;
     const estimate = sanitizeEstimate(request.estimate);
 
     // Step 1: Local protection guardrail (rate limit, concurrency, circuit breaker).
@@ -2494,7 +2561,7 @@ export class ModelEgressGateway {
         claimToken: null,
       };
       if (this.db) {
-        preForwardHandle = await this.getReconciliationHandle(reservation.reservation_id, {
+        preForwardHandle = await this.loadReconciliationHandle(reservation.reservation_id, {
           owner: request.owner,
           tenantId,
         }).catch(() => null);
@@ -2629,7 +2696,7 @@ export class ModelEgressGateway {
           );
         } catch (pgWriteError) {
           if (!stillPending && settledBreakdown && this.db) {
-            const persistedOnErr = await this.getReconciliationHandle(reservation.reservation_id, {
+            const persistedOnErr = await this.loadReconciliationHandle(reservation.reservation_id, {
               owner: request.owner,
               tenantId,
             }).catch(() => null);
@@ -2711,7 +2778,7 @@ export class ModelEgressGateway {
           }
         }
         if (!stillPending && !settleWriteResult.updated && settledBreakdown && this.db) {
-          const persistedAfterNoop = await this.getReconciliationHandle(reservation.reservation_id, {
+          const persistedAfterNoop = await this.loadReconciliationHandle(reservation.reservation_id, {
             owner: request.owner,
             tenantId,
           });
@@ -3069,7 +3136,7 @@ export class ModelEgressGateway {
           let effectiveSucceedProviderReqId = cleanProviderReqId;
           // Check live PG provider_request_id binding & immutable facts BEFORE pre-reconcile write or HTTP!
           if (reservation && ledger && tenantId && this.db) {
-            const preCheckHandle = await this.getReconciliationHandle(reservation.reservation_id, {
+            const preCheckHandle = await this.loadReconciliationHandle(reservation.reservation_id, {
               owner: request.owner,
               tenantId,
             }).catch(() => null);
@@ -3143,7 +3210,7 @@ export class ModelEgressGateway {
                 true,
               );
               if (!preWrite.updated) {
-                const racedHandle = await this.getReconciliationHandle(reservation.reservation_id, {
+                const racedHandle = await this.loadReconciliationHandle(reservation.reservation_id, {
                   owner: request.owner,
                   tenantId,
                 }).catch(() => null);
@@ -3300,6 +3367,19 @@ export class ModelEgressGateway {
   /** Reads back a persisted recoverable reconciliation handle from Foundry's PG outbox. */
   async getReconciliationHandle(
     reservationId: string,
+    ownerOrScope?: string | { owner?: string; ontologyId?: string; tenantId?: string },
+  ): Promise<ModelEgressReconciliationHandle | null> {
+    const meta = typeof ownerOrScope === 'string' ? { owner: ownerOrScope } : ownerOrScope;
+    const scope = this.computeScope(meta?.owner, meta?.ontologyId, meta?.tenantId);
+    const handle = await this.loadReconciliationHandle(reservationId, ownerOrScope);
+    if (!handle) return null;
+    if (!scope) return handle.idempotencyKey.startsWith(scopedKeyRoot) ? null : handle;
+    return handle.tenantId === scope.tenantId && handle.route === 'compute_registry'
+      && handle.idempotencyKey.startsWith(scope.prefix) ? handle : null;
+  }
+
+  private async loadReconciliationHandle(
+    reservationId: string,
     ownerOrScope?: string | { owner?: string; tenantId?: string },
   ): Promise<ModelEgressReconciliationHandle | null> {
     if (!this.db) return null;
@@ -3325,11 +3405,12 @@ export class ModelEgressGateway {
   /** Lists persisted recoverable reconciliation handles strictly scoped by `(owner, tenant_id)`. */
   async listReconciliationHandles(
     owner: string,
-    options?: { tenantId?: string; status?: BudgetReservationStatus; limit?: number },
+    options?: { ontologyId?: string; tenantId?: string; status?: BudgetReservationStatus; limit?: number },
   ): Promise<ModelEgressReconciliationHandle[]> {
     if (!this.db) return [];
     await this.ensureOutboxStrict();
-    const tenantId = this.resolveEffectiveTenantId(options?.tenantId);
+    const scope = this.computeScope(owner, options?.ontologyId, options?.tenantId);
+    const tenantId = scope?.tenantId ?? this.resolveEffectiveTenantId(options?.tenantId);
     if (!tenantId) {
       if (this.isLedgerEnforced) {
         throw new ServiceUnavailable('Cannot list ModelEgress reconciliations: Agents budget tenant_id is not configured', {
@@ -3340,19 +3421,15 @@ export class ModelEgressGateway {
       return [];
     }
     const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 50)));
-    const { rows } = options?.status
-      ? await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.model_egress_reconciliations
-            WHERE owner = $1 AND tenant_id = $2 AND status = $3
-            ORDER BY updated_at DESC LIMIT $4`,
-          [owner, tenantId, options.status, limit],
-        )
-      : await this.db.query<Record<string, unknown>>(
-          `SELECT * FROM ${this.db.schema}.model_egress_reconciliations
-            WHERE owner = $1 AND tenant_id = $2
-            ORDER BY updated_at DESC LIMIT $3`,
-          [owner, tenantId, limit],
-        );
+    const filter = scope
+      ? "route = 'compute_registry' AND starts_with(idempotency_key, $3)"
+      : 'NOT starts_with(idempotency_key, $3)';
+    const { rows } = await this.db.query<Record<string, unknown>>(
+      `SELECT * FROM ${this.db.schema}.model_egress_reconciliations
+        WHERE owner = $1 AND tenant_id = $2 AND ${filter} AND ($4::text IS NULL OR status = $4)
+        ORDER BY updated_at DESC LIMIT $5`,
+      [owner, tenantId, scope?.prefix ?? scopedKeyRoot, options?.status ?? null, limit],
+    );
     return rows.map(mapOutboxRow);
   }
 
@@ -3377,14 +3454,18 @@ export class ModelEgressGateway {
    *   `outcome_unknown` (conservative hold refresh only, 0 release) remains permitted for recovery.
    */
   async reconcileReservation(input: LateReconcileReservationInput): Promise<ModelEgressSettlement> {
-    const { ledger } = this.resolveLedgerState();
+    const scope = this.computeScope(input.owner, input.ontologyId, input.tenantId);
+    if (scope && (!this.db || (input.route && input.route !== 'compute_registry'))) {
+      throw new NotFound('ModelEgress reconciliation handle not found');
+    }
+    const ledger = scope?.ledger ?? this.resolveLedgerState().ledger;
     if (!ledger) {
       throw new ServiceUnavailable('Cannot reconcile reservation: Agents budget ledger is not configured', {
         retryable: false,
         details: { failClosed: true, reason: 'ledger_unconfigured', reservationId: input.reservationId },
       });
     }
-    const tenantId = this.resolveEffectiveTenantId(input.tenantId, ledger);
+    const tenantId = scope?.tenantId ?? this.resolveEffectiveTenantId(input.tenantId, ledger);
     if (!tenantId) {
       throw new ServiceUnavailable('Cannot reconcile reservation: Agents budget tenant_id is not configured', {
         retryable: false,
@@ -3395,6 +3476,7 @@ export class ModelEgressGateway {
     let existing: ModelEgressReconciliationHandle | null = null;
     if (this.db) {
       existing = await this.getReconciliationHandle(input.reservationId, {
+        ontologyId: input.ontologyId,
         ...(input.owner ? { owner: input.owner } : {}),
         tenantId,
       });
@@ -4056,7 +4138,7 @@ export class ModelEgressGateway {
               let retryProviderId: string | null = reSealed.rows[0]?.provider_request_id ?? null;
               const retryAcquired = reSealed.rows[0]?.provider_request_id_claim_token === retryClaimToken;
               if (reSealed.rows.length === 0) {
-                const latestHandle = await this.getReconciliationHandle(existing.reservationId, {
+                const latestHandle = await this.loadReconciliationHandle(existing.reservationId, {
                   owner: existing.owner,
                   tenantId: existing.tenantId,
                 });
@@ -4259,7 +4341,7 @@ export class ModelEgressGateway {
         expiresAt: existing.expiresAt,
       });
       if (!writeResult.updated) {
-        authoritativeHandle = await this.getReconciliationHandle(existing.reservationId, {
+        authoritativeHandle = await this.loadReconciliationHandle(existing.reservationId, {
           owner: existing.owner,
           tenantId: existing.tenantId,
         });
@@ -4375,10 +4457,15 @@ export class ModelEgressGateway {
   /** Reads back reservation state directly from the Agents budget ledger (`GET /v1/budgets/reservations/{id}`). */
   async readLedgerReservation(
     reservationId: string,
-    meta: { provider?: string; model?: string; route?: ModelEgressRoute; tenantId?: string } = {},
+    meta: { owner?: string; ontologyId?: string; provider?: string; model?: string; route?: ModelEgressRoute; tenantId?: string } = {},
     signal?: AbortSignal,
   ): Promise<BudgetReservationReadback> {
-    const { ledger } = this.resolveLedgerState();
+    const scope = this.computeScope(meta.owner, meta.ontologyId, meta.tenantId);
+    if (scope && ((meta.route && meta.route !== 'compute_registry') ||
+        !await this.getReconciliationHandle(reservationId, meta))) {
+      throw new NotFound('ModelEgress reconciliation handle not found');
+    }
+    const ledger = scope?.ledger ?? this.resolveLedgerState().ledger;
     if (!ledger) {
       throw new ServiceUnavailable('Cannot read reservation: Agents budget ledger is not configured', {
         retryable: false,
@@ -4391,7 +4478,7 @@ export class ModelEgressGateway {
         provider: meta.provider ?? 'unknown',
         model: meta.model ?? 'unknown',
         route: meta.route ?? 'compute_registry',
-        tenantId: this.resolveEffectiveTenantId(meta.tenantId, ledger),
+        tenantId: scope?.tenantId ?? this.resolveEffectiveTenantId(meta.tenantId, ledger),
       },
       signal ?? AbortSignal.timeout(this.reconcileTimeoutMs),
     );

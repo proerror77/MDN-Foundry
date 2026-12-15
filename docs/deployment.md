@@ -148,3 +148,30 @@ the resolved path and digest, then rerun its matching smoke tests and
 independently confirm actual route use. Restart pagination from page one
 when a kernel cursor expires. Record any approved PostgreSQL-only fallback
 as degraded operation until routed acceptance passes.
+
+### Scope an Agents budget ledger to one Compute Registry
+
+Use this mode on shared Foundry processes without a global Agents budget ledger.
+Configure the same values on the gateway and each worker before startup.
+Set the following variables through the deployment secret manager.
+
+| Variable | Required value |
+| --- | --- |
+| `FOUNDRY_COMPUTE_BUDGET_OWNER` | Exact authenticated owner, such as `org:monday` |
+| `FOUNDRY_COMPUTE_BUDGET_ONTOLOGY` | Exact registered Ontology ID, such as `MondayV2` |
+| `FOUNDRY_COMPUTE_BUDGET_URL` | Agents service base URL |
+| `FOUNDRY_COMPUTE_BUDGET_TENANT_ID` | Dedicated Agents tenant UUID |
+| `FOUNDRY_COMPUTE_BUDGET_TOKEN` | Dedicated budget service credential |
+
+Use the same prefix for optional `SUBJECT`, `TIMEOUT_MS`, `LEASE_TTL_SECONDS`,
+`ALLOW_PRIVATE_HTTP`, `ALLOWED_PRIVATE_HOSTS` and `ALLOWED_PRIVATE_CIDRS`.
+The Agents client applies its existing transport restrictions.
+Keep the global `FOUNDRY_AGENTS_BUDGET_URL` and injected ledger unset.
+Partial bindings and conflicting global clients fail closed.
+
+Only matching `compute_registry` calls require this ledger and PostgreSQL.
+All other routes and scopes retain the existing enforcement setting, including the production default.
+The outbox key binds the owner, ontology and tenant to the original logical key.
+Late settlement requires a matching persisted handle and the same service scope.
+Drain pending reservations before changing the binding or rolling back.
+Historical unscoped handles remain outside this binding.
