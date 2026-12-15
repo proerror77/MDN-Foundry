@@ -16,16 +16,14 @@ type Schedule = Target & { owner: string; principal: ScopedPrincipal };
 
 // Like workflow_runs, the dispatch index is visible to workers. All observations,
 // alerts and adjudications live separately under owner isolation.
-export async function initializeWorkflowMonitors(db: Database) {
-  const s = db.schema;
-  await db.query(`
+export function workflowMonitorTables(s: string) {
+  return `
     CREATE TABLE IF NOT EXISTS ${s}.workflow_monitor_schedule (
       owner text NOT NULL, ontology text NOT NULL, workflow_id uuid NOT NULL,
       generation bigint NOT NULL, base_revision integer NOT NULL, candidate_revision integer NOT NULL,
       principal jsonb NOT NULL, enabled boolean NOT NULL, stopped text,
       due_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (owner,ontology,workflow_id,generation)
     );
-    CREATE INDEX IF NOT EXISTS workflow_monitor_due ON ${s}.workflow_monitor_schedule (ontology,due_at) WHERE enabled;
     CREATE TABLE IF NOT EXISTS ${s}.workflow_monitor_reports (
       owner text NOT NULL, ontology text NOT NULL, workflow_id uuid NOT NULL, generation bigint NOT NULL,
       report jsonb NOT NULL, checked_at timestamptz NOT NULL DEFAULT now(),
@@ -39,7 +37,17 @@ export async function initializeWorkflowMonitors(db: Database) {
     CREATE TABLE IF NOT EXISTS ${s}.workflow_outcomes (
       owner text NOT NULL, ontology text NOT NULL, run_id uuid PRIMARY KEY REFERENCES ${s}.workflow_runs(id) ON DELETE CASCADE,
       accepted boolean NOT NULL, reviewer text NOT NULL, adjudicated_at timestamptz NOT NULL DEFAULT now()
-    )`);
+    )`;
+}
+
+export const workflowMonitorIndex = {
+  name: 'workflow_monitor_due', table: 'workflow_monitor_schedule', definition: '(ontology,due_at) WHERE enabled',
+};
+
+export async function initializeWorkflowMonitors(db: Database) {
+  const { name, table, definition } = workflowMonitorIndex;
+  await db.query(`${workflowMonitorTables(db.schema)};
+    CREATE INDEX IF NOT EXISTS ${name} ON ${db.schema}.${table} ${definition}`);
 }
 
 function authorize(access: Access, ontology: string, write = false) {
