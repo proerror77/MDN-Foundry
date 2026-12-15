@@ -5138,3 +5138,128 @@ test('15. [P1-5A/P1-5B/P1-5C] FORCE RLS trial receipt authorization closes fork-
   )).items.length;
   assert.equal(afterX5Count, beforeX5Count, 'X5 caught forked provenance overflow must persist 0 receipts');
 });
+
+// Opt-in sibling checkout. The normal Foundry test suite has no dependency on an Agents binary.
+// With MDN_AGENTS_DIR, MDN_AGENTS_API_BIN and the isolated test database set, run
+// node --import tsx --test --test-name-pattern='two-repo Evolve' tests/119-*.test.ts
+if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, MCP preview and a single governed Ontology handoff', async t => {
+  const { withSyntheticWorkbench } = await import(pathToFileURL(
+    join(process.env.MDN_AGENTS_DIR!, 'scripts/verify-evolve-fleet-live.mjs'),
+  ).href);
+  const { default: express } = await import('express');
+  const { mountWorkbenchAiFdeProxy } = await import('../apps/gateway/workbench-aifde-proxy.js');
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(baselineModel, true);
+  await f.grantClearance(candidateModel, true);
+  const { driver, calls } = createSyntheticTrialDriver();
+  const gateway = await startGateway(t, f, { driver });
+  const saved = await gateway.callService('save_workflow', workflowBody());
+  await gateway.callService('publish_workflow', { id: saved.id, revision: saved.revision, targetType });
+
+  const change = { kind: 'property', name: 'intentScore', object_type: targetType, rationale: 'Record measured intent for triage.' };
+  const answers = new Map<string, unknown>([
+    ['analysis', { analysis: 'reduce tokens', criterion: 'retain validation' }],
+    ['test_creation', { rubric: 'check final name', failure_condition: 'wrong value' }],
+    ['model_swapping', { model_index: 0, reason: 'cleared model' }],
+    ['prompt_engineering', { system_prompt: 'Apply StageEdit. ValidateEdit then submit.', rationale: 'concise' }],
+    ['evaluation', { accept: false, reason: 'require more evidence' }],
+    ['proposal_writing', { summary: 'Investigate workflow and record data',
+      workflow_structure: { functions: ['ValidateEdit', 'ScoreEditNumeric'] }, ontology_change: change }],
+  ]);
+  const seen: string[] = [];
+  const advisor = createServer(async (req, res) => {
+    try {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const role = JSON.parse(JSON.parse(body).messages[1].content).role;
+      if (!answers.has(role)) throw new Error('Unknown specialist');
+      seen.push(role);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answers.get(role)) } }],
+        usage: { prompt_tokens: 72, completion_tokens: 18, total_tokens: 90 } }));
+    } catch { res.writeHead(400).end(); }
+  }).listen(0, '127.0.0.1');
+  await once(advisor, 'listening');
+  t.after(() => { advisor.close(); });
+
+  type Request = (path: string, payload?: unknown) => Promise<any>;
+  const mount = async (options: { baseUrl: string; token: string; defaultOntology: string; defaultMcpServerId: string }) => {
+    const app = express();
+    app.use(express.json());
+    mountWorkbenchAiFdeProxy(app, () => ({ ...principal, owner: 'fleet-reviewer' }),
+      { ...options, outboxReconcileIntervalMs: 0, timeoutMs: 60000 });
+    const proxy = app.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    t.after(() => { proxy.close(); });
+    return async (path: string, payload?: unknown) => {
+      const response = await fetch(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/workbench/aifde/${path}`, {
+        method: payload === undefined ? 'GET' : 'POST', redirect: 'error',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer fixture', 'x-mdn-agents-subject': 'ignored' },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(`${path} HTTP ${response.status} ${JSON.stringify(body).slice(0, 500)}`);
+      return body;
+    };
+  };
+
+  await withSyntheticWorkbench({
+    provider: candidateModel.provider, model: candidateModel.name,
+    modelURL: `http://127.0.0.1:${(advisor.address() as AddressInfo).port}/v1`,
+    endpoint: gateway.origin + '/mcp', bearer: token, ontology: f.model.document.id,
+    workflow: saved.id, step: workflowBody().proposal.name, revision: String(saved.revision),
+    cases: [{ name: 'consult', fixtureActions: [{ name: 'seed', action: 'SeedRecord', input: { id: 'fa-1', name: 'initial' }, as: 'rec' }],
+      inputs: { object: { $ref: 'rec' } }, assertions: [{ kind: 'validation_passed', expected: true }] }],
+  }, mount, async ({ direct, evolve, runId, teamId, mcpId }: {
+    direct: Request; evolve: Request; runId: string; teamId: string; mcpId: string;
+  }) => {
+    const path = 'evolve/runs/' + runId;
+    await evolve(path + '/execute', {});
+    const { run } = await evolve(path);
+    assert.equal(run.created_by, 'fleet-reviewer');
+    assert.equal(run.status, 'completed_no_improvement', run.stop_reason);
+    assert.deepEqual(seen, [...answers.keys()]);
+    assert.equal(calls.length, 2);
+    assert.ok(run.foundry_receipt_id && run.foundry_receipt_digest);
+    assert.deepEqual(run.evidence_summary.specialist_recommendation.ontology_change, change);
+
+    const { result } = await evolve(path + '/recommendations/preview-structure', {});
+    assert.equal(result.workflowId, saved.id);
+    assert.equal(result.baseRevision, saved.revision);
+    assert.equal(result.validation.mode, 'static');
+    assert.deepEqual(result.diff.functions.added, ['ScoreEditNumeric']);
+    assert.ok(result.structureDigest);
+    assert.equal(result.candidateBody, undefined);
+    await assert.rejects(evolve(path + '/recommendations/inspect-adoption', {}), /HTTP 4/);
+    const handoff = (session_id: string) => evolve(path + '/recommendations/handoff-ontology', { session_id });
+    await assert.rejects(handoff(randomUUID()), /HTTP 4/);
+    const agent = await direct('agents', {
+      name: 'isolated-fde', team_id: teamId, provider: candidateModel.provider, model: candidateModel.name,
+      system_prompt: 'Investigate ontology changes in a branch', fde_profile: 'foundry_fde', mcp_server_ids: [mcpId],
+      tools: ['ontology_create_branch', 'ontology_update_branch', 'ontology_prepare_branch', 'ontology_analyze_change_impact'],
+    });
+    const session = await direct('sessions', { agent_id: agent.id, title: 'Branch only', mcp_server_id: mcpId,
+      target_ontology: f.model.document.id, mode: 'ontology_editing' });
+    const { result: submitted } = await handoff(session.id);
+    assert.equal(submitted.session_id, session.id);
+    assert.equal(submitted.status, 'submitted');
+    assert.equal(submitted.requires_independent_approval, true);
+    assert.equal(submitted.impact.status, 'analyzed');
+    assert.equal(submitted.impact.ontologyRelease, f.model.release);
+    assert.ok(submitted.impact.affectedRidCount > 0);
+    assert.equal((await handoff(session.id)).result.event_id, submitted.event_id);
+    const events = await direct('sessions/' + session.id + '/events');
+    const messages = events.filter((e: any) => e.event_type === 'user.message');
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].id, submitted.event_id);
+    const packet = JSON.parse(messages[0].payload.message.split('\n').at(-1));
+    assert.equal(packet.run_id, runId);
+    assert.equal(packet.trial_receipt_digest, run.foundry_receipt_digest);
+    assert.deepEqual(packet.recommendation, change);
+    assert.deepEqual(packet.impact, submitted.impact);
+    assert.equal((await f.metadata.active()).release, f.model.release);
+    const current = await gateway.callService('inspect_workflow_revisions', { workflowId: saved.id });
+    assert.equal(current.publishedRevision, saved.revision);
+  });
+});
