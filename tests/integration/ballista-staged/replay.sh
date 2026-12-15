@@ -9,6 +9,8 @@ case "$evidence" in
   /*) ;;
   *) exit 2 ;;
 esac
+# Stop proof has authority only over an explicitly local developer Docker daemon.
+[[ -z "${DOCKER_HOST:-}" && "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" == unix:///* ]]
 mkdir -m 700 "$evidence"
 scratch=$(mktemp -d /tmp/foundry-ballista-p5.XXXXXXXX)
 scratch=$(cd "$scratch" && pwd -P)
@@ -23,7 +25,7 @@ executors=(executor-1 executor-2 executor-3)
 cleanup() {
   local outcome=$? cleanup_failed=0
   trap - EXIT
-  for role in dependencies client "${executors[@]}" scheduler pg; do
+  for role in stop-client stop-executor stop-scheduler dependencies client "${executors[@]}" scheduler pg; do
     if [[ "$(docker inspect --format '{{index .Config.Labels "mdn.fixture"}}' "$prefix-$role" 2>/dev/null || true)" == "$prefix" ]]; then
       docker logs "$prefix-$role" > "$evidence/$role.log" 2>&1 || true
       if [[ "$(docker inspect --format '{{.State.Paused}}' "$prefix-$role")" == true ]]; then
@@ -32,9 +34,12 @@ cleanup() {
       docker rm -fv "$prefix-$role" || cleanup_failed=1
     fi
   done
-  if [[ "$(docker network inspect --format '{{index .Labels "mdn.fixture"}}' "$prefix" 2>/dev/null || true)" == "$prefix" ]]; then
-    docker network rm "$prefix" || cleanup_failed=1
-  fi
+  local network
+  for network in "$prefix-stop" "$prefix"; do
+    if [[ "$(docker network inspect --format '{{index .Labels "mdn.fixture"}}' "$network" 2>/dev/null || true)" == "$prefix" ]]; then
+      docker network rm "$network" || cleanup_failed=1
+    fi
+  done
   if docker image inspect "$client" >/dev/null 2>&1; then docker image rm "$client" || cleanup_failed=1; fi
   if docker image inspect "$dependencies" >/dev/null 2>&1; then docker image rm "$dependencies" || cleanup_failed=1; fi
   chmod -R u+w "$scratch" && rm -rf "$scratch" || cleanup_failed=1
@@ -49,7 +54,7 @@ trap 'cleanup > "$evidence/cleanup.txt" 2>&1' EXIT
 
 git rev-parse HEAD > "$evidence/head.txt"
 git status --short > "$evidence/worktree.txt"
-mkdir "$scratch/build" "$scratch/node" "$scratch/inputs"
+mkdir "$scratch/build" "$scratch/node" "$scratch/inputs" "$scratch/stop-inputs"
 cp "$harness/"{Dockerfile,client.py,requirements.txt} "$scratch/build"
 cp package.json package-lock.json .npmrc "$scratch/node"
 cp "$harness/Dockerfile.dependencies" "$scratch/node/Dockerfile"
@@ -114,6 +119,7 @@ done
 address=$(docker port "$prefix-pg" 5432/tcp)
 export EIGOS_TEST_DATABASE_URL="postgres://postgres:synthetic-only@$address/postgres"
 export EIGOS_INPUT_SNAPSHOT_BIN="$scratch/eigos-input-snapshot"
+export FOUNDRY_BALLISTA_LOCAL_STOP_PROOF=1
 export FOUNDRY_BALLISTA_FIXTURE="$prefix"
 export FOUNDRY_BALLISTA_INPUTS="$scratch/inputs"
 node --import tsx --test "$harness/integration.ts" | tee "$evidence/integration.tap"

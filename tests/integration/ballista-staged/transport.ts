@@ -9,8 +9,9 @@ import { parquetQueryResultCodec } from '../../../packages/runtime/query-executi
 
 const run = promisify(execFile);
 export function fixtureTransport(fixture: string, inputRoot: string, diagnostic: (message: string) => void) {
-  async function native(action: string, id: string) {
-    const { stdout, stderr } = await run('docker', ['exec', fixture + '-client', 'python', 'client.py', action, id],
+  async function native(action: string, id?: string) {
+    const { stdout, stderr } = await run('docker', ['exec', fixture + '-client', 'python', 'client.py', action,
+      ...(id === undefined ? [] : [id])],
       { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
     if (stderr.trim()) diagnostic(stderr.trim());
     return JSON.parse(stdout);

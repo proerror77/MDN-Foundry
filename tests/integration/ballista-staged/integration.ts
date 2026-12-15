@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,18 +16,20 @@ import { objectPolicySchema } from '../../../packages/runtime/security.js';
 import {
   BallistaStagedAdapter, ballistaStagedPlanDigest, type BallistaStagedTransport, type BallistaStagedReconciliation,
 } from '../../../packages/runtime/query-execution/ballista-staged.js';
-import type { QueryInputSnapshot } from '../../../packages/runtime/query-execution/contracts.js';
+import type { QueryAttemptControl, QueryInputSnapshot } from '../../../packages/runtime/query-execution/contracts.js';
 import {
   LocalInputSnapshotCatalog, snapshotCatalogId, verifyInputSnapshot,
 } from '../../../packages/runtime/query-execution/input-snapshot-catalog.js';
 import { InputSnapshotParquetCodec } from '../../../packages/runtime/query-execution/input-snapshot-parquet.js';
 import { QueryInputSnapshotExporter } from '../../../packages/runtime/query-execution/input-snapshot.js';
 import { fixtureTransport } from './transport.js';
+import { readRuntime, type Dispatch, type Launch, type StopEvidence, type SupervisorRequest } from './stop-supervisor.js';
+import { bindVerifiedStop } from './stop-evidence.js';
 import { QueryResultService } from '../../../packages/runtime/query-execution/result-service.js';
 import { initializeQueryExecution, QueryExecutionStore } from '../../../packages/runtime/query-execution/store.js';
 
 const run = promisify(execFile);
-const signal = AbortSignal.timeout(150_000);
+const signal = AbortSignal.timeout(240_000);
 const approvedPlan = 'order-ids-with-at-least-three-units-v1';
 
 function gate() {
@@ -35,7 +38,7 @@ function gate() {
   return { wait, release };
 }
 
-test('publishes only the authorized results of the pinned Ballista staged job', { timeout: 150_000 }, async t => {
+test('publishes only the authorized results of the pinned Ballista staged job', { timeout: 240_000 }, async t => {
   const { EIGOS_TEST_DATABASE_URL: connection, EIGOS_INPUT_SNAPSHOT_BIN: codecPath,
     FOUNDRY_BALLISTA_FIXTURE: fixture, FOUNDRY_BALLISTA_INPUTS: inputRoot } = process.env;
   assert.ok(connection && codecPath && fixture && inputRoot, 'Run the disposable replay.sh harness');
@@ -145,7 +148,8 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
       return collectInterception ? collectInterception(output) : output;
     },
   };
-  const store = new QueryExecutionStore(db, installation);
+  let attemptControl!: QueryAttemptControl;
+  const store = new QueryExecutionStore(db, installation, capability => { attemptControl = capability; });
   const resultRoot = join(dirname(inputRoot), 'results');
   await mkdir(resultRoot);
   const key = randomBytes(32);
@@ -439,10 +443,30 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
     }
   });
 
+  async function readBackAttempt(jobId: string) {
+    const peer = new Database(connection!, schema);
+    try {
+      const { rows } = await peer.query(`
+        SELECT j.state, j.generation, j.result_id, j.result_manifest, a.id AS attempt, a.state AS attempt_state,
+          a.usage, a.settlement_id, d.scheduler AS slot, d.upstream_id,
+          (SELECT count(*)::int FROM ${db.schema}.query_attempts WHERE job_id=j.id) AS attempts
+        FROM ${db.schema}.query_jobs j JOIN ${db.schema}.query_attempts a ON a.job_id=j.id
+        JOIN ${db.schema}.query_ballista_dispatches d ON d.attempt_id=a.id WHERE j.id=$1
+      `, [jobId]);
+      assert.equal(rows.length, 1);
+      return rows[0];
+    } finally {
+      await peer.close();
+    }
+  }
+
   await t.test('scheduler restart loses status and cancellation acknowledgement does not settle it', async () => {
     const receipt = await runJob();
     await waitForSuccess(receipt.executorJobId);
-    await run('docker', ['restart', fixture + '-scheduler'], { timeout: 15_000 });
+    const oldScheduler = await readRuntime(fixture + '-scheduler', fixture);
+    const version = await native('version');
+    const oldExecutors = await Promise.all([1, 2, 3].map(index => readRuntime(fixture + '-executor-' + index, fixture)));
+    await run('docker', ['restart', oldScheduler.id], { timeout: 15_000 });
     const deadline = Date.now() + 10_000;
     for (;;) {
       const status = await native('status', receipt.executorJobId);
@@ -453,13 +477,132 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
       assert.ok(Date.now() < deadline, 'restarted scheduler is unavailable');
       await delay(100);
     }
+    const replacement = await readRuntime(fixture + '-scheduler', fixture);
+    assert.equal(replacement.id, oldScheduler.id);
+    assert.equal(replacement.image, oldScheduler.image);
+    assert.equal(replacement.address, oldScheduler.address);
+    assert.deepEqual(await native('version'), version);
+    assert.notEqual(replacement.startedAt, oldScheduler.startedAt);
+    assert.deepEqual(await Promise.all(oldExecutors.map(worker => readRuntime(worker.id, fixture))), oldExecutors);
     assert.deepEqual(await adapter.observe(context, receipt.jobId), { status: 'unknown' });
-    await outstanding(receipt.jobId, 'running');
+    const pending = await outstanding(receipt.jobId, 'running');
+    await delay(Math.max(0, Date.parse(pending.leaseExpiresAt) - Date.now() + 250));
+    await outstanding(receipt.jobId, 'reconciling');
     assert.equal((await store.cancel(context, receipt.jobId)).state, 'cancelling');
     assert.equal((await reconciliation.forwardCancellation(receipt.attemptId)).acknowledged, true);
     assert.deepEqual(await adapter.observe(context, receipt.jobId), { status: 'unknown' });
     assert.deepEqual(await native('status', receipt.executorJobId), { status: 'unknown', present: false, reachable: true });
     await outstanding(receipt.jobId, 'cancelling');
     assert.equal(submissions, 7);
+    const readback = await readBackAttempt(receipt.jobId);
+    assert.deepEqual(readback, { state: 'cancelling', generation: 1, result_id: null, result_manifest: null,
+      attempt: receipt.attemptId, attempt_state: 'running', usage: null, settlement_id: null,
+      slot: fixture, upstream_id: receipt.executorJobId, attempts: 1 });
+    t.diagnostic(JSON.stringify({ slot: fixture, version, oldScheduler, replacement, unchangedExecutors: oldExecutors.length,
+      oldNativeId: receipt.executorJobId, status: 'unknown', acknowledged: true, expiredLease: true, readback }));
+  });
+
+  await t.test('settles only the exact stopped attempt in the supervised single-job pool', async t => {
+    const supervisor = fork(fileURLToPath(new URL('./stop-supervisor.ts', import.meta.url)), ['local-stop-supervisor'],
+      { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    supervisor.stderr!.setEncoding('utf8').on('data', message => t.diagnostic(message.trim()));
+    const stopController = new AbortController();
+    supervisor.on('exit', () => stopController.abort(new Error('Local stop supervisor exited')));
+    t.after(async () => {
+      if (supervisor.connected) {
+        const exited = once(supervisor, 'exit');
+        supervisor.disconnect();
+        await exited;
+        assert.equal(supervisor.exitCode, 0);
+      }
+    });
+    async function command<T>(request: SupervisorRequest): Promise<T> {
+      const reply = once(supervisor, 'message', {
+        signal: AbortSignal.any([stopController.signal, AbortSignal.timeout(60_000)]),
+      });
+      supervisor.send(request);
+      const [{ value, error }] = await reply;
+      assert.equal(error, undefined);
+      return value as T;
+    }
+
+    const { launch, supervisor: supervisorPid } = await command<{ launch: Launch; supervisor: number }>({ action: 'launch' });
+    assert.notEqual(supervisorPid, process.pid);
+    assert.deepEqual(await readRuntime(launch.members.scheduler.id, launch.pool), launch.members.scheduler);
+    assert.deepEqual(await readRuntime(launch.members.executor.id, launch.pool), launch.members.executor);
+    const dedicated = fixtureTransport(launch.pool, inputRoot, message => t.diagnostic(message));
+    let binding: Dispatch | undefined;
+    let dedicatedReconciliation!: BallistaStagedReconciliation;
+    const isolated = new BallistaStagedAdapter(db, installation, catalog, codec, results, {
+      ...dedicated.transport,
+      async submitOrderFilter(attemptId, files) {
+        binding = await command<Dispatch>({
+          action: 'submit', attemptId, files: files.map(bytes => Buffer.from(bytes).toString('base64')),
+        });
+        assert.equal(binding.attemptId, attemptId);
+        return binding.upstreamId;
+      },
+    }, launch.pool, capability => { dedicatedReconciliation = capability; });
+
+    const job = await accept();
+    const receipt = await isolated.start(context, { jobId: job.id, requestId: request.requestId, plan: approvedPlan }, signal);
+    assert.ok(binding);
+    assert.equal(binding.upstreamId, receipt.executorJobId);
+    const { fence } = await isolated.getDispatch(context, job.id);
+    assert.equal(fence.id, binding.attemptId);
+    await assert.rejects(command({ action: 'submit', attemptId: randomUUID(), files: [] }), /submitted|false/);
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const nativeStatus = await dedicated.native('status', receipt.executorJobId);
+      if (nativeStatus.status === 'running') break;
+      assert.equal(nativeStatus.status, 'queued');
+      assert.ok(Date.now() < deadline);
+      await delay(100);
+    }
+    assert.equal((await store.cancel(context, job.id)).state, 'cancelling');
+    assert.deepEqual(await dedicatedReconciliation.forwardCancellation(fence.id), { acknowledged: true });
+    await outstanding(job.id, 'cancelling');
+
+    const settle = bindVerifiedStop(attemptControl, { scope, dataOwner: principal.owner, jobId: job.id, fence }, launch, binding);
+    await assert.rejects(settle(undefined), /Missing physical-stop evidence/);
+    await outstanding(job.id, 'cancelling');
+
+    const evidence = await command<StopEvidence>({ action: 'stop' });
+    const exitReadback = await Promise.all(Object.values(launch.members).map(member => run('docker',
+      ['inspect', '--format', '{{.State.Status}} {{.State.Pid}} {{.State.StartedAt}}', member.id])));
+    assert.deepEqual(exitReadback.map(({ stdout }) => stdout.trim()),
+      Object.values(launch.members).map(member => 'exited 0 ' + member.startedAt));
+
+    const wrong = structuredClone(evidence);
+    wrong.launch.members.scheduler.startedAt = new Date(0).toISOString();
+    await assert.rejects(settle(wrong));
+    const wrongExecutor = structuredClone(evidence);
+    wrongExecutor.exits.executor.identity.pid++;
+    await assert.rejects(settle(wrongExecutor));
+    await assert.rejects(settle({ ...evidence, dispatch: { ...binding, attemptId: randomUUID() } }));
+    const partial = structuredClone(evidence);
+    Reflect.deleteProperty(partial.exits, 'executor');
+    await assert.rejects(settle(partial));
+    await assert.rejects(settle({ ...evidence, connected: [...evidence.connected, randomUUID()] }));
+    await outstanding(job.id, 'cancelling');
+
+    const terminal = await settle(evidence);
+    assert.equal(terminal.id, fence.id);
+    assert.equal(terminal.state, 'cancelled');
+    assert.equal(terminal.usage, null);
+    assert.ok(terminal.finishedAt);
+    assert.deepEqual(await settle(evidence), terminal);
+    const conflicting = structuredClone(evidence);
+    conflicting.exits.executor.finishedAt = new Date(Date.parse(evidence.exits.executor.finishedAt) + 1000).toISOString();
+    await assert.rejects(settle(conflicting), Conflict);
+    await assert.rejects(isolated.observe(context, job.id), Conflict);
+
+    const readback = await readBackAttempt(job.id);
+    assert.match(readback?.settlement_id, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(readback, { state: 'cancelled', generation: fence.generation, result_id: null, result_manifest: null,
+      attempt: fence.id, attempt_state: 'cancelled', usage: null, settlement_id: readback?.settlement_id,
+      slot: launch.pool, upstream_id: binding.upstreamId, attempts: 1 });
+    t.diagnostic(JSON.stringify({ supervisorPid, launch, dispatch: binding, connected: evidence.connected,
+      exits: evidence.exits, readback }));
   });
 });
