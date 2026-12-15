@@ -55,7 +55,7 @@ export const EVOLVE_RUN_STATUS_META = {
   completed_no_improvement: { label: '无更优候选', enLabel: 'No Improvement', tone: 'neutral' },
   budget_exhausted: { label: '预算已用尽', enLabel: 'Budget Exhausted', tone: 'warning' },
   stale_base: { label: '基线已过期', enLabel: 'Stale Base', tone: 'danger' },
-  applied: { label: '已发布生效', enLabel: 'Applied', tone: 'success' },
+  applied: { label: '已发布', enLabel: 'Applied', tone: 'success' },
   failed: { label: '运行失败', enLabel: 'Failed', tone: 'danger' },
   cancelled: { label: '已取消', enLabel: 'Cancelled', tone: 'neutral' },
 };
@@ -158,6 +158,10 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
     provider: m.provider,
     name: m.name ?? m.model,
   }));
+  const specialist = draft.specialistModel;
+  const selected = specialist && allowedModels.find((m) =>
+    m.provider === specialist.provider && m.name === specialist.name);
+  if (specialist && !selected) throw new Error('六专家模型必须在本次允许使用的模型中。');
   const filteredPromptFields = (Array.isArray(draft.allowedPromptFields) ? draft.allowedPromptFields : []).filter((f) =>
     EVOLVE_ALLOWED_PROMPT_FIELDS.includes(f),
   );
@@ -189,6 +193,7 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
     validation,
     limits: {
       allowed_models: allowedModels,
+      ...(selected ? { specialist_model: selected } : {}),
       allowed_prompt_fields:
         filteredPromptFields.length > 0 ? filteredPromptFields : [...EVOLVE_ALLOWED_PROMPT_FIELDS],
       max_iterations: Math.max(1, Math.min(20, Number(draft.maxIterations) || 5)),
@@ -318,6 +323,7 @@ export async function renderAipEvolvePage(container, ctx) {
       goalKind: 'improve_eval_score',
       goalText: '',
       targetModel: null,
+      specialistModel: null,
       validationKind: 'representative_cases',
       datasetId: '',
       objectSetId: '',
@@ -536,6 +542,7 @@ export async function renderAipEvolvePage(container, ctx) {
       button(
         '+ 新建演进',
         () => {
+          ui.draft.specialistModel = null;
           ui.view = 'new';
           render();
         },
@@ -839,7 +846,10 @@ export async function renderAipEvolvePage(container, ctx) {
                       ui.draft.allowedModels = ui.draft.allowedModels.filter(
                         (m) => !(m.provider === item.provider && m.name === item.model),
                       );
+                      if (ui.draft.specialistModel?.provider === item.provider && ui.draft.specialistModel.name === item.model)
+                        ui.draft.specialistModel = null;
                     }
+                    render();
                   },
                 }),
                 element('span', {}, `${item.provider}/${item.model}`),
@@ -854,6 +864,15 @@ export async function renderAipEvolvePage(container, ctx) {
             }),
           )
         : empty('未查询到已核准模型，请先为当前账户配置 model_clearances。');
+
+    const modelKey = (m) => JSON.stringify([m.provider, m.name]);
+    const specialistChoices = ui.draft.allowedModels.filter((m) =>
+      ui.clearedModels?.allowedModels?.some((it) => it.provider === m.provider && it.model === m.name));
+    const specialistSelect = select(
+      [['', '关闭额外模型调用'], ...specialistChoices.map((m) => [modelKey(m), m.provider + '/' + m.name])],
+      ui.draft.specialistModel ? modelKey(ui.draft.specialistModel) : '',
+      (key) => { ui.draft.specialistModel = specialistChoices.find((m) => modelKey(m) === key) ?? null; },
+    );
 
     // Allowed prompt fields checkboxes (strictly aligned with EVOLVE_FLEET_ALLOWED_PROMPT_FIELDS)
     const promptFieldChoices = [
@@ -946,12 +965,21 @@ export async function renderAipEvolvePage(container, ctx) {
         if (ui.draft.validationKind === 'suite' && !ui.draft.datasetId) {
           throw new Error('请选择一个评估数据集，或切换为代表性测试用例');
         }
+        if (ui.draft.specialistModel && !specialistChoices.some((m) => modelKey(m) === modelKey(ui.draft.specialistModel))) {
+          throw new Error('请选择当前已核准的六专家模型或关闭额外调用。');
+        }
         const payload = buildEvolveRunPayload(ui.draft, ui.aifdeStatus?.defaults ?? {});
         const created = await aifdeFetch('/evolve/runs', { method: 'POST', body: payload });
         const runId = created?.id ?? created?.run?.id;
         if (!runId) throw new Error('创建 AIP Evolve 运行未返回 run id');
-        // Kick off orchestrator execution.
-        await aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/execute`, { method: 'POST', body: {} }).catch(() => {});
+        ui.draft.specialistModel = null;
+        // A rejected model invocation must not be presented as a successful launch.
+        try {
+          await aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/execute`, { method: 'POST', body: {} });
+        } catch (error) {
+          await loadRunContext(runId, 'run');
+          throw error;
+        }
         await loadBootstrapData();
         await loadRunContext(runId, 'run');
         notice('已启动 AIP Evolve 多专家编排运行');
@@ -969,6 +997,7 @@ export async function renderAipEvolvePage(container, ctx) {
         field('验证策略', valKindSelect),
         valDetailControls,
         field('允许使用的已核准模型', modelCheckboxes),
+        field('六专家协作模型（可选）', specialistSelect, '开启后六个专家将调用所选模型，费用计入本次预算。'),
         field('允许修改的提示词字段', promptCheckboxes),
         limitsGrid,
         field('编排器 Brief（可自由编辑）', briefArea, '启动后编排器将按此 Brief 协调 6 位专家 Agent，所有试验在隔离 Scenario 执行。'),
@@ -982,6 +1011,72 @@ export async function renderAipEvolvePage(container, ctx) {
           launchBtn,
         ),
       ),
+    );
+  };
+
+  const renderRecommendations = (run) => {
+    const advice = run.evidence_summary?.specialist_recommendation;
+    const applied = run.status === 'applied';
+    if (!advice && !applied) return null;
+    const requester = state.identity?.owner ?? state.membership?.owner;
+    const canAct = Boolean(requester && requester === run.created_by);
+    const canReview = canAct && ['proposal_ready', 'completed_no_improvement'].includes(run.status);
+    const readback = element('div', { 'aria-live': 'polite' });
+    const invoke = async (action, body = {}) => {
+      if (!run.id || run.id !== ui.activeRunId) throw new Error('运行已变更，请刷新。');
+      readback.replaceChildren();
+      const reply = await aifdeFetch(`/evolve/runs/${encodeURIComponent(run.id)}/recommendations/${action}`, {
+        method: 'POST', body,
+      });
+      const result = reply?.result;
+      if (reply?.run_id !== run.id || reply?.action !== action || !result ||
+          (action === 'handoff-ontology' && (result.status !== 'submitted' || result.session_id !== body.session_id || !result.event_id)) ||
+          (action === 'preview-structure' && (result.validation?.mode !== 'static' || !result.structureDigest))) {
+        throw new Error('建议回执与当前请求不一致，请重新核对。');
+      }
+      const label = action === 'handoff-ontology'
+        ? '建议已转交，仍需影响分析、分支验证和独立审批。'
+        : action === 'preview-structure'
+          ? '静态预览完成。修改 Action 步骤后仍需在 Scenario 验证。'
+          : '发布效果 · ' + (new Map([
+              ['published', '已发布，尚未观察到执行'],
+              ['consumed', '已观察到执行，未触发运行指标告警'],
+              ['regression', '指标退化，请人工复核回滚建议'],
+              ['stale_publication', '发布版本已变化，请重新核对'],
+              ['insufficient_evidence', '运行证据不足'],
+            ]).get(result.status) ?? '状态待核实');
+      readback.replaceChildren(element('strong', {}, label), element('pre', {}, JSON.stringify(result, null, 2)));
+    };
+    const handoff = () => {
+      const session = element('input', { placeholder: '输入已有会话的 UUID' });
+      modal('转交本体变更建议', element('div', {},
+        field('同一团队、MCP 服务和本体下的 ontology_editing 会话', session),
+        element('p', {}, '确认后会向该会话发送建议及评测证据，可能产生模型费用。不会自动合并分支。'),
+        element('pre', {}, JSON.stringify(advice.ontology_change, null, 2)),
+        button('确认转交', async () => {
+          const id = session.value.trim().toLowerCase();
+          if (!id) throw new Error('请指定接收建议的会话。');
+          await invoke('handoff-ontology', { session_id: id });
+          document.querySelector('#editor')?.close?.();
+        }, 'primary'),
+      ));
+    };
+    return surface(
+      element('h3', {}, '专家建议与发布验证'),
+      advice?.summary ? element('p', {}, advice.summary) : null,
+      advice?.workflow_structure ? element('details', {}, element('summary', {}, '流程结构建议'),
+        element('pre', {}, JSON.stringify(advice.workflow_structure, null, 2))) : null,
+      advice?.ontology_change ? element('details', {}, element('summary', {}, '本体变更建议'),
+        element('pre', {}, JSON.stringify(advice.ontology_change, null, 2))) : null,
+      element('p', { class: 'subtle' }, canAct
+        ? '这些操作不会发布工作流或执行回滚。运行指标不能证明业务判断正确。'
+        : '仅运行发起人可以处理建议。'),
+      element('div', { class: 'evolve-row-actions' },
+        canReview && advice?.workflow_structure ? button('预览流程结构', () => invoke('preview-structure')) : null,
+        canReview && advice?.ontology_change ? button('转交本体建议', handoff) : null,
+        canAct && applied ? button('查询发布效果', () => invoke('inspect-adoption')) : null,
+      ),
+      readback,
     );
   };
 
@@ -1153,6 +1248,7 @@ export async function renderAipEvolvePage(container, ctx) {
       { class: 'evolve-page', 'data-testid': 'aip-evolve-run' },
       header,
       progressStrip,
+      renderRecommendations(run),
       agentGraphSection,
       element('div', { class: 'evolve-grid-2' }, insightsPanel, artifactsPanel),
     );
