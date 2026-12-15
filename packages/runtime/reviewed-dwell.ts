@@ -53,6 +53,8 @@ export async function advanceReviewedDwellQueue(db: Database, client: Sql, live:
   }>(`SELECT w.id, w.request_id, w.digest, w.body, w.object_ref->>'type' AS target, w.process_trigger AS trigger,
       encode(sha256(convert_to(to_jsonb(w)::text,'UTF8')),'hex') AS sha256,
       (w.state='pending' AND w.release=$2 AND w.attempts=0 AND w.step=0 AND w.results='[]'::jsonb
+       -- Native retry clears attempts and error, but advances updated_at.
+       AND w.updated_at=w.created_at
        AND w.token IS NULL AND w.lease_until IS NULL AND w.error IS NULL AND w.workflow_llm_digest IS NULL
        AND w.proposal_task IS NULL AND w.proposal_scenario IS NULL AND w.proposal_deadline IS NULL
        AND w.workflow_id IS NULL AND w.workflow_revision IS NULL AND w.publication_generation IS NULL

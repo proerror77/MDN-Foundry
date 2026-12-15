@@ -567,7 +567,8 @@ test('guarded Solution advances only the reviewed, untouched single-object dwell
   await db.query(`INSERT INTO ${s}.object_rules(id,owner,ontology,name,body,revision,enabled)
     VALUES ($1,$2,$3,'Deferred',$4,1,true)`, [ruleId, owner.owner, id, { process, effect }]);
   const ids = [randomUUID(), randomUUID()];
-  for (const [index, run] of ids.entries()) {
+  const retried = randomUUID();
+  for (const [index, run] of [...ids, retried].entries()) {
     const trigger = { ruleId, revision: 1, process, sequence: String(index + 1) };
     await db.query(`INSERT INTO ${s}.workflow_runs(id,owner,ontology,release,request_id,digest,body,object_ref,scopes,process_trigger,available_at)
       VALUES ($1,$2,$3,$4,'process-rule:'||$5,$5,$6,$7,'[]',$8,now()+interval '1 hour')`,
@@ -577,7 +578,7 @@ test('guarded Solution advances only the reviewed, untouched single-object dwell
     VALUES ($1,$2,$3,$4,'waiting',$5,$6,$7,'[]','waiting-approval')`,
   [randomUUID(), owner.owner, id, original.release, digest('waiting'), { steps: [], proposal: { allowedActions: ['CheckDwell'] } }, item]);
   const queue = async () => (await reader.query(`SELECT * FROM ${s}.workflow_runs ORDER BY id`)).rows;
-  const before = await queue();
+  await db.query(`UPDATE ${s}.workflow_runs SET state='failed',attempts=3,error='initial failure',updated_at=now() WHERE id=$1`, [retried]);
   const snapshot = () => reader.transaction(async tx => {
     await reader.query("SET LOCAL TIME ZONE 'UTC'", [], tx);
     return (await reader.query<{ id: string; sha256: string }>(`SELECT w.id,
@@ -595,8 +596,18 @@ test('guarded Solution advances only the reviewed, untouched single-object dwell
     },
   };
   const activate = (proof = review) => installer.activateUpgrade(access, meta, runtime, access, installationId, evaluationEvidenceIds, proof);
-  await assert.rejects(sdk.activateSolutionUpgrade({ installationId, evaluationEvidenceIds }), withStatus(409, /unfinished workflows/));
   const blocked = /Reviewed dwell/;
+  // Native retry clears attempts and errors before the first step has written a receipt.
+  await sdk.service('retry_workflow', { id: retried });
+  assert.deepEqual((await reader.query(`SELECT state,attempts,error,updated_at<>created_at AS touched FROM ${s}.workflow_runs WHERE id=$1`,
+    [retried])).rows, [{ state: 'pending', attempts: 0, error: null, touched: true }]);
+  const refreshed = await snapshot();
+  assert.ok(refreshed.some(run => run.id === retried));
+  await assert.rejects(activate({ ...review, runs: refreshed }), blocked);
+  assert.equal(calls, 0);
+  await sdk.service('cancel_workflow', { id: retried });
+  const before = await queue();
+  await assert.rejects(sdk.activateSolutionUpgrade({ installationId, evaluationEvidenceIds }), withStatus(409, /unfinished workflows/));
   await assert.rejects(activate({ ...review, targetRelease: original.release }), blocked);
   await assert.rejects(activate({ ...review, runs: review.runs.slice(1) }), blocked);
   await assert.rejects(activate({ ...review, runs: [review.runs[0]!, review.runs[0]!] }), blocked);
