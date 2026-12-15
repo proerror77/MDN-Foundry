@@ -2187,6 +2187,8 @@ test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed
 
     // 3. Victim's own owner-scoped subscriptions deliver cleanly (nested active, composite 404, bare 409)
     //    AND live HTTP GET /tasks/:id redacts sessionId / remoteEventSeq / HTTP 404 / HTTP 409 for BOTH owner and memberAccess!
+    const missingConversation = 'victim-conversation-404';
+    const terminalConversation = 'victim-conversation-409';
     await gwPost('victim-token', '/ontology/services/subscribe_changes', {
       requestId: 'victim-active-sub',
       conversationId: 'victim-nested-conv',
@@ -2194,12 +2196,12 @@ test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed
     });
     await gwPost('victim-token', '/ontology/services/subscribe_changes', {
       requestId: 'victim-404-sub',
-      conversationId: 'victim-missing-conv',
+      conversationId: missingConversation,
       types: ['Shipment'],
     });
     await gwPost('victim-token', '/ontology/services/subscribe_changes', {
       requestId: 'victim-409-sub',
-      conversationId: 'victim-terminal-conv',
+      conversationId: terminalConversation,
       types: ['Shipment'],
     });
     await victimGraph.create({ type: 'Shipment', id: 'ship-vic-1' }, { id: 'ship-vic-1', code: 'SH-VIC-1' });
@@ -2212,8 +2214,8 @@ test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed
       FOUNDRY_AGENTS_API_TOKEN: 'worker-priv-token',
       FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({
         [victimOwner]: { 'victim-nested-conv': victimActiveSession },
-        [`${victimOwner}::victim-missing-conv`]: victimMissingSession,
-        'victim-terminal-conv': victimTerminalSession,
+        [`${victimOwner}::${missingConversation}`]: victimMissingSession,
+        [terminalConversation]: victimTerminalSession,
       }),
       FOUNDRY_AGENTS_SESSION_MAP_OWNER: victimOwner,
     });
@@ -2224,8 +2226,8 @@ test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed
     assert.equal(mock.sessions.get(victimActiveSession)!.events.length, 1);
 
     const victimTasks = (await f.db.query<Task>(
-      `SELECT * FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id IN ('victim-nested-conv','victim-missing-conv','victim-terminal-conv')`,
-      [victimOwner],
+      `SELECT * FROM ${f.db.schema}.tasks WHERE owner=$1 AND conversation_id = ANY($2::text[])`,
+      [victimOwner, ['victim-nested-conv', missingConversation, terminalConversation]],
     )).rows;
     const byConv = new Map(victimTasks.map(row => [row.conversation_id!, row]));
 
@@ -2235,23 +2237,26 @@ test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed
     const dbReceipt = okDb.result as ChangeWakeDeliveryReceipt;
     assert.equal(dbReceipt.sessionId, victimActiveSession);
     assert.equal(dbReceipt.deliveries[0]!.remoteEventSeq, 1);
+    const publicMetadata = (task: Task) => ({
+      id: task.id,
+      conversationId: task.conversation_id,
+      createdAt: task.created_at.toISOString(),
+      updatedAt: task.updated_at.toISOString(),
+    });
 
     for (const tok of ['victim-token', 'victim-member-token']) {
       const okHttp = await gwGet(tok, `/tasks/${okDb.id}`);
       assert.equal(okHttp.status, 200);
-      assert.equal(okHttp.body.state, 'completed');
-      assert.equal(okHttp.body.error, null);
-      assert.deepEqual(okHttp.body.result, { delivered: true, deliveryCount: 1 });
-      const serialized = JSON.stringify(okHttp.body);
-      assert.ok(!serialized.includes(victimActiveSession), 'GET /tasks/:id must never expose sessionId');
-      assert.ok(!serialized.includes('remoteEventSeq'), 'GET /tasks/:id must never expose remoteEventSeq');
-      assert.ok(!serialized.includes('remoteEventId'), 'GET /tasks/:id must never expose remoteEventId');
+      assert.deepEqual(okHttp.body, {
+        ...publicMetadata(okDb), state: 'completed', error: null,
+        result: { delivered: true, deliveryCount: 1 },
+      });
     }
 
     // Failed 404 & 409 wakes: DB retains operator diagnostics; GET /tasks/:id redacts HTTP 404 / 409 / sessionId for BOTH owner and memberAccess!
     for (const [conv, expectedDbPattern] of [
-      ['victim-missing-conv', /HTTP 404/],
-      ['victim-terminal-conv', /HTTP 409/],
+      [missingConversation, /HTTP 404/],
+      [terminalConversation, /HTTP 409/],
     ] as const) {
       const failDb = byConv.get(conv)!;
       assert.equal(failDb.state, 'failed');
@@ -2260,12 +2265,10 @@ test('Regression [P0-1-R1]: live HTTP cross-owner subscribe_changes fails closed
       for (const tok of ['victim-token', 'victim-member-token']) {
         const failHttp = await gwGet(tok, `/tasks/${failDb.id}`);
         assert.equal(failHttp.status, 200);
-        assert.equal(failHttp.body.state, 'failed');
-        assert.equal(failHttp.body.result, null);
-        assert.equal(failHttp.body.error, 'Change-subscription wake delivery failed');
-        const serialized = JSON.stringify(failHttp.body);
-        assert.ok(!serialized.includes('404') && !serialized.includes('409'));
-        assert.ok(!serialized.includes(victimMissingSession) && !serialized.includes(victimTerminalSession));
+        assert.deepEqual(failHttp.body, {
+          ...publicMetadata(failDb), state: 'failed', result: null,
+          error: 'Change-subscription wake delivery failed',
+        });
       }
     }
   } finally {
