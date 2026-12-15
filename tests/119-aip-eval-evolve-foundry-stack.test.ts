@@ -5153,7 +5153,12 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
   await f.grantClearance(baselineModel, true);
   await f.grantClearance(candidateModel, true);
   const { driver, calls } = createSyntheticTrialDriver();
-  const gateway = await startGateway(t, f, { driver });
+  await setGrants(f.db, 'fleet-reviewer', [
+    ...businessGrants(f.model), { resource: f.model.document.id, permission: 'manage_definition' },
+  ]);
+  const gateway = await startGateway(t, f, { driver, extraTokens: {
+    'requester-token': { owner: 'fleet-reviewer', scopes: [...principal.scopes] },
+  } });
   const saved = await gateway.callService('save_workflow', workflowBody());
   await gateway.callService('publish_workflow', { id: saved.id, revision: saved.revision, targetType });
 
@@ -5253,6 +5258,7 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
     assert.equal((await handoff(session.id)).result.event_id, submitted.event_id);
     const { result: prepared } = await prepare();
     assert.equal(prepared.runId, runId);
+    assert.equal(prepared.requestedBy, 'fleet-reviewer');
     assert.equal(prepared.workflowId, saved.id);
     assert.equal(prepared.baseRevision, saved.revision);
     assert.equal(prepared.status, 'submitted');
@@ -5274,6 +5280,13 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
     assert.deepEqual(object.properties.intentScore, {
       description: change.rationale, required: false, schema: { type: 'number' },
     });
+    // Both principals can manage definitions. Neither is independent of this proposal.
+    const review = { id: branch.id, revision: branch.revision, release: branch.candidate };
+    for (const credential of [token, 'requester-token']) {
+      const denial = await gateway.callService('review_branch', review, 403, credential);
+      assert.match(JSON.stringify(denial), /separate reviewer/);
+    }
+    assert.equal((await gateway.callService('get_branch', { id: branch.id })).state, 'submitted');
     const events = await direct('sessions/' + session.id + '/events');
     const receipts = events.filter((e: any) => e.event_type === 'evolve_fleet.ontology_branch_prepared');
     assert.equal(receipts.length, 1);
