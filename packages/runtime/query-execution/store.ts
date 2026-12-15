@@ -53,6 +53,17 @@ export async function initializeQueryExecution(db: Database): Promise<void> {
       CREATE UNIQUE INDEX IF NOT EXISTS query_attempts_one_running ON ${db.schema}.query_attempts(job_id) WHERE state='running';
       CREATE UNIQUE INDEX IF NOT EXISTS query_attempts_budget_attempt ON ${db.schema}.query_attempts((budget_ref->>'attempt_id'));
       CREATE UNIQUE INDEX IF NOT EXISTS query_attempts_budget_lease ON ${db.schema}.query_attempts((budget_ref->>'lease_id'));
+      CREATE UNIQUE INDEX IF NOT EXISTS query_attempts_exact_fence ON ${db.schema}.query_attempts(job_id,generation,id);
+      CREATE TABLE IF NOT EXISTS ${db.schema}.query_ballista_dispatches (
+        job_id uuid NOT NULL, generation integer NOT NULL, attempt_id uuid PRIMARY KEY,
+        scheduler text NOT NULL, input_digest text NOT NULL CHECK (input_digest ~ '^[a-f0-9]{64}$'),
+        decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        upstream_id text CHECK (upstream_id ~ '^[A-Za-z0-9]{1,64}$'), acknowledged_at timestamptz,
+        observations jsonb NOT NULL DEFAULT '{}',
+        CHECK ((upstream_id IS NULL) = (acknowledged_at IS NULL)),
+        FOREIGN KEY (job_id,generation,attempt_id) REFERENCES ${db.schema}.query_attempts(job_id,generation,id),
+        UNIQUE (job_id,generation), UNIQUE (scheduler,upstream_id)
+      );
     `, [], client);
   });
 }
@@ -86,6 +97,27 @@ type QueryContext = { access: Access; model: PublishedOntology };
 type InstallationScope = Pick<QueryScope, 'installationId' | 'tenantId'>;
 const installationSchema = queryScopeSchema.pick({ installationId: true, tenantId: true });
 const leaseSchema = z.int().min(1).max(86_400_000);
+const ballistaNativeId = z.string().regex(/^[A-Za-z0-9]{1,64}$/);
+export const ballistaStatus = z.enum(['unknown', 'queued', 'running', 'failed', 'cancelled', 'successful']);
+export type BallistaStatus = z.infer<typeof ballistaStatus>;
+const ballistaEvent = ballistaStatus.or(z.literal('cancelAcknowledged'));
+type BallistaEvent = z.infer<typeof ballistaEvent>;
+type DispatchRow = {
+  attempt_id: string; input_digest: string; upstream_id: string | null;
+  observations: Partial<Record<BallistaEvent, string>>;
+};
+type Dispatch = {
+  fence: QueryAttemptFence; upstreamId: string | null; state: QueryJobState;
+  expiresAt: string; resultId: string | null;
+};
+export interface BallistaDispatchControl {
+  load(attemptId: string): Promise<Dispatch>;
+  record(attemptId: string, upstreamId: string | null, event: BallistaEvent): Promise<Dispatch>;
+}
+function dispatchDigest(queryDigest: string, input: QueryInputSnapshot): string {
+  return digest([queryDigest, input]);
+}
+
 const jobFields = 'id, version, fingerprint, acceptance, accepted_at, expires_at, state, generation, cancellation_requested_at, result_id';
 
 /**
@@ -94,15 +126,25 @@ const jobFields = 'id, version, fingerprint, acceptance, accepted_at, expires_at
  */
 export class QueryExecutionStore {
   private readonly installation: InstallationScope;
+  readonly #ballistaScheduler?: string;
 
   constructor(private readonly db: Database, installation: InstallationScope,
-    bindAttemptControl?: (control: Readonly<QueryAttemptControl>) => void) {
+    bindAttemptControl?: (control: Readonly<QueryAttemptControl>) => void,
+    ballista?: { schedulerId: string; bind?(control: Readonly<BallistaDispatchControl>): void }) {
     this.installation = installationSchema.parse(installation);
     // Server composition gives these closures only to its executor reconciliation component.
     bindAttemptControl?.(Object.freeze({
       requestStop: (target: QueryAttemptTarget) => this.#requestAttemptStop(target),
       settle: (target: QueryAttemptTarget, evidence: QueryAttemptSettlement) => this.#settleAttempt(target, evidence),
     }));
+    if (ballista) {
+      const scheduler = this.#ballistaScheduler = queryIdentity.parse(ballista.schedulerId);
+      ballista.bind?.(Object.freeze({
+        load: (id: string) => this.#withBallistaAttempt(scheduler, id, this.dispatchView),
+        record: (id: string, upstreamId: string | null, event: BallistaEvent) => this.#withBallistaAttempt(
+          scheduler, id, (job, row, client) => this.#recordBallista(job, row, upstreamId, ballistaEvent.parse(event), client)),
+      }));
+    }
   }
 
   private scope(context: QueryContext): QueryScope {
@@ -238,6 +280,38 @@ export class QueryExecutionStore {
 
   async claimAttempt(context: QueryContext, jobId: string, leaseMilliseconds: number,
     budgetRef: QueryBudgetRef | null): Promise<QueryAttempt> {
+    return this.#claimAttempt(context, jobId, leaseMilliseconds, budgetRef);
+  }
+
+  async claimBallistaDispatch(context: QueryContext, jobId: string, leaseMilliseconds: number,
+    queryDigest: string, input: QueryInputSnapshot) {
+    const scheduler = this.#requireBallistaScheduler();
+    const inputDigest = dispatchDigest(queryDigest, input);
+    const attempt = await this.#claimAttempt(context, jobId, leaseMilliseconds, null, { scheduler, inputDigest });
+    const target = { jobId, fence: { id: attempt.id, generation: attempt.generation },
+      scope: this.scope(context), dataOwner: context.access.principal.owner };
+    let unused = true;
+    return async (send: (attemptId: string) => Promise<string>) => {
+      if (!unused) throw new Conflict('Ballista dispatch authority was already consumed');
+      unused = false;
+      try {
+        // Recheck scoped authorization and cancellation after the decision commits.
+        const current = await this.getBallistaDispatch(context, jobId);
+        if (current.fence.id !== attempt.id || current.state !== 'running' || current.upstreamId !== null) {
+          throw new Conflict('Ballista dispatch no longer holds the job');
+        }
+        const upstreamId = ballistaNativeId.parse(await send(attempt.id));
+        await this.#attachBallista(target, scheduler, upstreamId);
+        return { jobId, executorJobId: upstreamId, attemptId: attempt.id };
+      } catch (error) {
+        await this.#requestAttemptStop(target);
+        throw error;
+      }
+    };
+  }
+
+  async #claimAttempt(context: QueryContext, jobId: string, leaseMilliseconds: number, budgetRef: QueryBudgetRef | null,
+    dispatch?: { scheduler: string; inputDigest: string }): Promise<QueryAttempt> {
     const lease = leaseSchema.parse(leaseMilliseconds);
     const budget = queryBudgetRefSchema.nullable().parse(budgetRef);
     const claimed = await this.withJob(context, jobId, async (locked, scope, client) => {
@@ -257,6 +331,9 @@ export class QueryExecutionStore {
         }
       }
       if (job.state !== 'accepted') return null;
+      if (dispatch && dispatch.inputDigest !== this.jobDispatchDigest(job)) {
+        throw new Conflict('Ballista dispatch input differs from the accepted job');
+      }
       const { rows: [attempt] } = await this.db.query<AttemptRow>(`
         INSERT INTO ${this.db.schema}.query_attempts(job_id,generation,id,state,started_at,lease_expires_at,budget_ref)
         SELECT id,generation+1,$2,'running',timer.now,
@@ -268,10 +345,99 @@ export class QueryExecutionStore {
       if (!attempt) throw new Conflict('Query job or budget lease has expired, or the budget attempt was already used');
       await this.db.query(`UPDATE ${this.db.schema}.query_jobs SET state='running',generation=$2 WHERE id=$1`,
         [job.id, attempt.generation], client);
+      if (dispatch) {
+        await this.db.query(`
+          INSERT INTO ${this.db.schema}.query_ballista_dispatches(job_id,generation,attempt_id,scheduler,input_digest)
+          VALUES($1,$2,$3,$4,$5)
+        `, [job.id, attempt.generation, attempt.id, dispatch.scheduler, dispatch.inputDigest], client);
+      }
       return this.attempt(job, attempt);
     });
     if (!claimed) throw new Conflict('Query job is terminal or awaits settlement of an active attempt');
     return claimed;
+  }
+
+  private jobDispatchDigest(job: JobRow) {
+    return dispatchDigest(job.acceptance.queryDigest, job.acceptance.input);
+  }
+
+  private dispatchView(job: JobRow, row: DispatchRow): Dispatch {
+    return {
+      fence: { id: row.attempt_id, generation: job.generation },
+      upstreamId: row.upstream_id, state: job.state, expiresAt: job.expires_at.toISOString(), resultId: job.result_id,
+    };
+  }
+
+  async #dispatchRow(job: JobRow, scheduler: string, client: Sql, attemptId?: string): Promise<DispatchRow> {
+    const { rows: [row] } = await this.db.query<DispatchRow>(`
+      SELECT attempt_id,input_digest,upstream_id,observations FROM ${this.db.schema}.query_ballista_dispatches
+      WHERE job_id=$1 AND generation=$2 AND scheduler=$3 AND ($4::uuid IS NULL OR attempt_id=$4)
+    `, [job.id, job.generation, scheduler, attemptId ?? null], client);
+    if (!row || row.input_digest !== this.jobDispatchDigest(job)) throw new NotFound('Ballista dispatch is unavailable');
+    return row;
+  }
+
+  #requireBallistaScheduler() {
+    if (this.#ballistaScheduler === undefined) throw new Conflict('Ballista scheduler is unavailable');
+    return this.#ballistaScheduler;
+  }
+
+  getBallistaDispatch(context: QueryContext, jobId: string): Promise<Dispatch> {
+    const scheduler = this.#requireBallistaScheduler();
+    return this.withJob(context, jobId, async (locked, _scope, client) => {
+      const job = await this.observeDeadlines(locked, client);
+      return this.dispatchView(job, await this.#dispatchRow(job, scheduler, client));
+    });
+  }
+
+  async #withBallistaAttempt<T>(scheduler: string, id: string,
+    action: (job: JobRow, row: DispatchRow, client: Sql) => T | Promise<T>): Promise<T> {
+    const attemptId = queryUuid.parse(id);
+    // The server's capability resolves scope from storage. No actor or owner enters this interface.
+    const { rows: [target] } = await this.db.query<{
+      job_id: string; generation: number; ontology: string; actor: string; data_owner: string;
+    }>(`
+      SELECT d.job_id,d.generation,j.ontology,j.actor,j.data_owner FROM ${this.db.schema}.query_ballista_dispatches d
+      JOIN ${this.db.schema}.query_jobs j ON j.id=d.job_id
+      WHERE d.attempt_id=$1 AND d.scheduler=$2 AND (j.installation,j.tenant)=($3,$4)
+    `, [attemptId, scheduler, this.installation.installationId, this.installation.tenantId]);
+    if (!target) throw new NotFound('Ballista dispatch is unavailable');
+    const scope = { ...this.installation, ontologyId: target.ontology, actorId: target.actor };
+    return this.#withSettlementTarget({
+      scope, dataOwner: target.data_owner, jobId: target.job_id, fence: { id: attemptId, generation: target.generation },
+    }, async (locked, _attempt, client) => {
+      const job = await this.observeDeadlines(locked, client);
+      return action(job, await this.#dispatchRow(job, scheduler, client, attemptId), client);
+    });
+  }
+
+  async #attachBallista(target: QueryAttemptTarget, scheduler: string, upstreamId: string): Promise<void> {
+    await this.#withSettlementTarget(target, async (job, attempt, client) => {
+      const row = await this.#dispatchRow(job, scheduler, client, attempt.id);
+      if (row.upstream_id === upstreamId) return;
+      if (row.upstream_id !== null || attempt.state !== 'running') throw new Conflict('Ballista receipt no longer holds the attempt');
+      await this.db.query(`
+        UPDATE ${this.db.schema}.query_ballista_dispatches SET upstream_id=$2,acknowledged_at=clock_timestamp()
+        WHERE attempt_id=$1 AND upstream_id IS NULL
+      `, [attempt.id, upstreamId], client);
+    });
+  }
+
+  async #recordBallista(job: JobRow, row: DispatchRow, upstreamId: string | null, event: BallistaEvent, client: Sql) {
+    if (row.upstream_id !== upstreamId) throw new Conflict('Ballista dispatch receipt changed during reconciliation');
+    if (upstreamId === null && event !== 'unknown') throw new Conflict('Ballista dispatch receipt is unavailable');
+    if (!row.observations[event]) {
+      await this.db.query(`
+        UPDATE ${this.db.schema}.query_ballista_dispatches
+        SET observations=observations || jsonb_build_object($2::text,clock_timestamp()) WHERE attempt_id=$1
+      `, [row.attempt_id, event], client);
+    }
+    const requiresStop = event === 'failed' || event === 'cancelled' || (event === 'unknown' && upstreamId === null);
+    if (job.state === 'running' && requiresStop) {
+      await this.db.query(`UPDATE ${this.db.schema}.query_jobs SET state='reconciling' WHERE id=$1`, [job.id], client);
+      return this.dispatchView({ ...job, state: 'reconciling' }, row);
+    }
+    return this.dispatchView(job, row);
   }
 
   private checkBudget(job: JobRow, scope: QueryScope, ref: QueryBudgetRef | null): void {
@@ -294,6 +460,10 @@ export class QueryExecutionStore {
       UPDATE ${this.db.schema}.query_attempts
       SET state='succeeded', finished_at=clock_timestamp(), usage=$3
       WHERE job_id=$1 AND generation=$2 AND state='running' AND id=$4 AND lease_expires_at > clock_timestamp()
+        AND NOT EXISTS (
+          SELECT 1 FROM ${this.db.schema}.query_ballista_dispatches d WHERE d.attempt_id=$4
+            AND (d.upstream_id IS NULL OR NOT (d.observations ? 'successful'))
+        )
     `, [job.id, job.generation, usage && JSON.stringify(usage), fence.id], client);
     if (!rowCount) throw new Conflict('Query attempt no longer holds a valid lease');
   }

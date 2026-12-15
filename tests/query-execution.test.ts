@@ -10,7 +10,7 @@ import type {
   AcceptQuery, QueryAttempt, QueryAttemptControl, QueryAttemptSettlement, QueryBudgetRef, QueryJob, ResultManifest,
 } from '../packages/runtime/query-execution/contracts.js';
 import { queryAttemptSettlementSchema, queryBudgetIntentSchema, queryBudgetRefSchema } from '../packages/runtime/query-execution/contracts.js';
-import { initializeQueryExecution, QueryExecutionStore } from '../packages/runtime/query-execution/store.js';
+import { initializeQueryExecution, QueryExecutionStore, type BallistaDispatchControl } from '../packages/runtime/query-execution/store.js';
 
 const scope = { installationId: 'installation-1', tenantId: randomUUID() };
 const principal: Principal = { owner: 'user:query-owner', scopes: ['ontology:read'] };
@@ -128,6 +128,107 @@ test('internal query execution on PostgreSQL', { timeout: 60_000 }, async t => {
       budget: null,
     };
   };
+
+  await t.test('commits one Ballista dispatch across independent connections and fences receipt and observation writes', async () => {
+    const peer = new Database(connection, schema);
+    try {
+      const schedulerId = 'fixture-scheduler';
+      const producer = new QueryExecutionStore(db, scope, undefined, { schedulerId });
+      let reconciliation!: BallistaDispatchControl;
+      const rival = new QueryExecutionStore(peer, scope, undefined, {
+        schedulerId, bind: capability => { reconciliation = capability; },
+      });
+      const accept = () => store.accept(context, input());
+      const claim = (owner: QueryExecutionStore, job: QueryJob) =>
+        owner.claimBallistaDispatch(context, job.id, 30_000, job.queryDigest, job.input);
+      const job = await accept();
+      await assert.rejects(
+        producer.claimBallistaDispatch(context, job.id, 30_000, digest('wrong-plan'), job.input),
+        /differs from the accepted job/,
+      );
+      assert.equal((await store.getJob(context, job.id)).generation, 0);
+      const claims = await Promise.allSettled([claim(producer, job), claim(rival, job)]);
+      assert.equal(claims.filter(result => result.status === 'rejected' && result.reason instanceof Conflict).length, 1);
+      const winner = claims.find(result => result.status === 'fulfilled');
+      assert.ok(winner);
+      let sends = 0;
+      const receipt = await winner.value(async id => {
+        sends++;
+        const dispatch = await reconciliation.load(id);
+        assert.deepEqual(dispatch.fence, { id, generation: 1 });
+        assert.equal(dispatch.upstreamId, null);
+        assert.equal(dispatch.state, 'running');
+        await assert.rejects(rival.publish(context, job.id, dispatch.fence, manifest(), null), Conflict);
+        return 'FixtureNative1';
+      });
+      await assert.rejects(winner.value(async () => { sends++; return 'Unexpected'; }), Conflict);
+      assert.equal(sends, 1);
+      assert.equal((await reconciliation.load(receipt.attemptId)).upstreamId, receipt.executorJobId);
+      await assert.rejects(reconciliation.record(receipt.attemptId, 'WrongNativeId', 'successful'), Conflict);
+      await Promise.all([
+        reconciliation.record(receipt.attemptId, receipt.executorJobId, 'queued'),
+        reconciliation.record(receipt.attemptId, receipt.executorJobId, 'queued'),
+      ]);
+      const observations = async () => (await peer.query(`
+        SELECT observations FROM ${peer.schema}.query_ballista_dispatches WHERE attempt_id=$1
+      `, [receipt.attemptId])).rows[0]?.observations;
+      const first = await observations();
+      assert.deepEqual(Object.keys(first), ['queued']);
+      await reconciliation.record(receipt.attemptId, receipt.executorJobId, 'queued');
+      assert.deepEqual(await observations(), first);
+
+      for (const upstream of [receipt.executorJobId, 'invalid upstream ID']) {
+        const other = await accept();
+        const dispatch = await claim(producer, other);
+        await assert.rejects(dispatch(async () => upstream));
+        const retained = await rival.getBallistaDispatch(context, other.id);
+        assert.equal(retained.upstreamId, null);
+        assert.equal(retained.state, 'reconciling');
+        assert.equal((await rival.getAttempt(context, other.id, retained.fence.generation)).usage, null);
+        await assert.rejects(claim(rival, other), Conflict);
+      }
+      const beforeSend = await accept();
+      const suppressed = await claim(producer, beforeSend);
+      await rival.cancel(context, beforeSend.id);
+      await assert.rejects(suppressed(async () => { sends++; return 'Unexpected'; }), Conflict);
+      assert.equal(sends, 1);
+      assert.equal((await rival.getBallistaDispatch(context, beforeSend.id)).upstreamId, null);
+
+      const cancelling = await accept();
+      const [cancel, decision] = await Promise.allSettled([
+        rival.cancel(context, cancelling.id), claim(producer, cancelling),
+      ]);
+      assert.equal(cancel.status, 'fulfilled');
+      if (decision.status === 'fulfilled') {
+        await assert.rejects(decision.value(async () => { sends++; return 'Unexpected'; }), Conflict);
+      } else {
+        assert.ok(decision.reason instanceof Conflict);
+      }
+      assert.equal(sends, 1);
+      const cancelled = await rival.getJob(context, cancelling.id);
+      assert.equal(cancelled.state, decision.status === 'rejected' ? 'cancelled' : 'cancelling');
+      assert.equal(cancelled.generation, decision.status === 'rejected' ? 0 : 1);
+
+      const stale = await accept();
+      const send = await claim(producer, stale);
+      await assert.rejects(send(async attemptId => {
+        const original = await rival.getAttempt(context, stale.id, 1);
+        assert.equal(attemptId, original.id);
+        // Exercise replacement using the existing trusted settlement capability with synthetic evidence.
+        await control.settle(target(stale, original), settlement('failed', true));
+        const replacement = await claim(rival, stale);
+        await replacement(async () => 'FixtureNative2');
+        return 'StaleNativeId';
+      }), NotFound);
+      const replacement = await rival.getBallistaDispatch(context, stale.id);
+      assert.equal(replacement.fence.generation, 2);
+      assert.equal(replacement.upstreamId, 'FixtureNative2');
+      const original = await rival.getAttempt(context, stale.id, 1);
+      await assert.rejects(reconciliation.load(original.id), NotFound);
+    } finally {
+      await peer.close();
+    }
+  });
 
   await t.test('concurrent acceptance replays one job and rejects fingerprint and operation conflicts', async () => {
     const request = input();
