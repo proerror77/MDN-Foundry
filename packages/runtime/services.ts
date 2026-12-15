@@ -1,3 +1,4 @@
+import { evolveBranchSchema, prepareEvolveBranch } from './evolve-ontology-branch.js';
 import { installedSolutionViews, objectSyncStatus, saveWorkshopView, saveWorkshopViewSchema } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
@@ -1156,6 +1157,13 @@ export function ontologyServices(
     branchUpdateSchema,
     true,
     (a, input) => governance.update(a, input),
+  );
+  register(
+    'prepare_evolve_ontology_branch',
+    'Prepare one optional property on an isolated branch from verified workflow trial and impact evidence. Requires independent review.',
+    evolveBranchSchema,
+    true,
+    (a, input) => prepareEvolveBranch(db, metadata, bindings, governance, workflowTrials, candidateBundles, ontologyId, a, input),
   );
   register(
     'prepare_branch',

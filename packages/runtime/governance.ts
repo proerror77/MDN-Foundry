@@ -29,11 +29,16 @@ export async function initializeGovernance(db: Database) {
       base_release text NOT NULL REFERENCES ${db.schema}.releases(digest), body jsonb NOT NULL,
       revision integer NOT NULL DEFAULT 1, state text NOT NULL DEFAULT 'draft', candidate text REFERENCES ${db.schema}.releases(digest),
       reviewer text, reviewed_digest text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
-    ALTER TABLE ${db.schema}.ontology_branches ADD COLUMN IF NOT EXISTS machinery_evidence jsonb;`);
+    ALTER TABLE ${db.schema}.ontology_branches ADD COLUMN IF NOT EXISTS machinery_evidence jsonb;
+    ALTER TABLE ${db.schema}.ontology_branches ADD COLUMN IF NOT EXISTS evolve_run_id uuid,
+      ADD COLUMN IF NOT EXISTS evolve_binding text;
+    CREATE UNIQUE INDEX IF NOT EXISTS ontology_branch_evolve_run
+      ON ${db.schema}.ontology_branches (author,ontology,evolve_run_id) WHERE evolve_run_id IS NOT NULL;`);
   await attachSecurityEpochTrigger(db, 'ontology_resource_projects');
 }
 export interface Branch {
   id: string; ontology: string; project: string | null; name: string; author: string; base_release: string;
+  evolve_run_id?: string | null; evolve_binding?: string | null;
   machinery_evidence: ProposalEvidence | null; body: OntologyDocument; revision: number; state: string; candidate: string | null; reviewer: string | null; reviewed_digest: string | null;
 }
 function recordContributor(evidence: ProposalEvidence | null, owner: string) {
@@ -181,7 +186,7 @@ export class Governance {
       return input;
     });
   }
-  private async validateChanges(access: Access, branch: Pick<Branch, 'ontology' | 'project'>, base: OntologyDocument, body: OntologyDocument, client: Sql = this.db.pool) {
+  async validateChanges(access: Access, branch: Pick<Branch, 'ontology' | 'project'>, base: OntologyDocument, body: OntologyDocument, client: Sql = this.db.pool) {
     new Ontology(body);
     if (body.id !== branch.ontology) throw new Conflict('A branch cannot change its Ontology identity');
     this.authorize(access, branch, 'edit_definition');
@@ -235,7 +240,7 @@ export class Governance {
     return this.db.transaction(async client => {
       const row = await this.row(input.id,client,true);
       if (row.state === 'merged' || row.revision !== input.revision) throw new OptimisticLockConflict('Branch is merged or its revision changed');
-      if (this.bindings.independentDefinitionReview && row.author !== access.principal.owner)
+      if ((this.bindings.independentDefinitionReview || row.evolve_run_id) && row.author !== access.principal.owner)
         throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const base = await this.metadata.get(row.base_release,client);
       await this.validateChanges(access,row,base.document,input.body,client); await access.refresh(client);
@@ -277,7 +282,7 @@ export class Governance {
     return this.db.transaction(async client => {
       const row = await this.row(input.id,client,true);
       if (row.state === 'merged' || row.revision !== input.revision) throw new OptimisticLockConflict('Branch is merged or its revision changed');
-      if (this.bindings.independentDefinitionReview && row.author !== access.principal.owner)
+      if ((this.bindings.independentDefinitionReview || row.evolve_run_id) && row.author !== access.principal.owner)
         throw new PermissionDenied('Edit or rebase your own proposal to preserve independent review');
       const old = await this.metadata.get(row.base_release,client), current = await this.metadata.active(row.ontology,client);
       const oldResources=resources(old.document), liveResources=resources(current.document), draftResources=resources(row.body);
@@ -377,7 +382,7 @@ export class Governance {
     const input=branchReviewSchema.parse(raw);
     return this.db.transaction(async client=>{
       const row=await this.row(input.id,client,true);this.authorize(access,row,'manage_definition');
-      if (this.bindings.independentDefinitionReview && row.author === access.principal.owner)
+      if ((this.bindings.independentDefinitionReview || row.evolve_run_id) && row.author === access.principal.owner)
         throw new PermissionDenied('A separate reviewer must approve this proposal');
       if(row.machinery_evidence && (row.base_release!==row.machinery_evidence.release ||
         digest(row.body.objectTypes.find(object=>object.apiName===row.machinery_evidence!.process)?.machinery ?? null)!==row.machinery_evidence.modelDigest))
