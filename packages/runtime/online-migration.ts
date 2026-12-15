@@ -662,12 +662,13 @@ export async function createIndexConcurrently(
   assertOnlineSafeDdl(createSql);
 
   interface IndexStateRow {
+    index_oid: string;
     indisvalid: boolean;
     in_progress: boolean;
     table_name: string;
   }
 
-  const indexStateSql = `SELECT i.indisvalid,
+  const indexStateSql = `SELECT i.indisvalid, c.oid::text AS index_oid,
                                 t.relname AS table_name,
                                 EXISTS (
                                   SELECT 1
@@ -762,8 +763,17 @@ export async function createIndexConcurrently(
           lockAcquired = true;
         }
 
-        const existing = await readIndexState(client);
+        let existing = await readIndexState(client);
         assertIndexTableMatch(existing);
+        // pg_index uses the statement snapshot, but the progress view can already
+        // have lost a builder that just committed. Confirm apparent orphans in a
+        // new statement before dropping anything, under the same advisory lock.
+        if (existing && !existing.indisvalid && !existing.in_progress) {
+          const candidate = existing;
+          existing = await readIndexState(client);
+          assertIndexTableMatch(existing);
+          if (existing && existing.index_oid !== candidate.index_oid && !existing.indisvalid) continue;
+        }
         if (existing?.indisvalid) {
           return { created: false, repaired };
         }

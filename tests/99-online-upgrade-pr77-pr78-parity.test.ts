@@ -1269,6 +1269,46 @@ test('Item #109.8 — createIndexConcurrently recovers from mid-flight 55P03 inv
   assert.doesNotThrow(() => assertOnlineSafeDdl(`DROP INDEX CONCURRENTLY IF EXISTS ${s}.${idxName}`));
 });
 
+test('Item #109.9 — recheck a stale invalid catalog observation after an external builder finishes', async t => {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+  const db = new Database(url, 'eigos_index_recheck_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); }
+    finally { await db.close(); }
+  });
+  const spec = { name: 'external_idx', table: 'items', definition: '(id)' };
+  await db.query(`CREATE SCHEMA ${db.schema}; CREATE TABLE ${db.schema}.items (id integer)`);
+  await db.query(`CREATE INDEX CONCURRENTLY external_idx ON ${db.schema}.items (id)`);
+  const oid = async () => (await db.query(`SELECT '${db.schema}.external_idx'::regclass::oid AS id`)).rows[0]!.id;
+  const original = await oid();
+
+  // The fast path saw no index. The next statement took its catalog snapshot before
+  // the builder committed, but sampled progress after the builder left the view.
+  const client = await db.pool.connect();
+  const query = client.query.bind(client);
+  let injected = false;
+  const hook = t.mock.method(client, 'query', async (sql: string, params?: unknown[]) => {
+    const result = await query(sql, params);
+    if (!injected && sql.includes('pg_stat_progress_create_index')) {
+      injected = true;
+      result.rows[0].indisvalid = false;
+    }
+    return result;
+  });
+  t.mock.method(db, 'query', async () => ({ rows: [] }), { times: 1 });
+  t.mock.method(db.pool, 'connect', async () => client, { times: 1 });
+  try {
+    const result = await createIndexConcurrently(db, spec, { maxLockAttempts: 1 });
+    assert.equal(injected, true);
+    assert.deepEqual(result, { created: false, repaired: false });
+  } finally {
+    hook.mock.restore();
+  }
+  assert.equal(await oid(), original, 'A completed external build must retain its OID');
+});
+
 test('Item #109.9 — createIndexConcurrently serializes concurrent builders, preserves external active builds, and rejects cross-table collisions', async t => {
   const f = await fixture();
   t.after(() => f.close());
