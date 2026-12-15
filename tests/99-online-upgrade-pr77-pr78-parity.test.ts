@@ -23,6 +23,8 @@ import { Objects } from '../packages/runtime/objects.js';
 import { assertOnlineSafeDdl, createIndexConcurrently, listAppliedSchemaMigrations, recordSchemaMigration } from '../packages/runtime/online-migration.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { measureQueryUsage } from '../packages/runtime/query-usage.js';
+import type { Task } from '../packages/runtime/tasks.js';
 import { solutionInstallJobsDdl } from '../packages/runtime/solution-packages.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { OntologyClient } from '../packages/sdk/client.js';
@@ -1567,4 +1569,36 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
     )).rows[0]?.cnt ?? '0',
   );
   assert.equal(heldAdvisoryLocks, 0, 'createIndexConcurrently must never leak session advisory locks to pooled connections');
+});
+
+test('Query usage receipts upgrade on existing owner-isolated installations with runtime privileges', async t => {
+  const f = await fixture();
+  const s = f.db.schema;
+  await installOwnerIsolation(f.db);
+  const { rlsDb, cleanup } = await createIsolatedRoleDb(f.db, f.schema);
+  t.after(async () => { try { await cleanup(); } finally { await f.close(); } });
+
+  for (const mode of ['online', 'maintenance'] as const) {
+    await f.db.query(`DROP TABLE ${s}.query_usage_v1;
+      DELETE FROM ${s}.schema_migrations WHERE id='query-usage-v1'`);
+    await upgradePublicationStorage(f.db, { mode });
+    await assertOwnerIsolation(rlsDb);
+    const result = await rlsDb.query(`SELECT has_table_privilege($1,'DELETE') AS remove`, [s + '.query_usage_v1']);
+    assert.equal(result.rows[0]?.remove, false);
+
+    const task = (await f.db.query<Task>(`INSERT INTO ${s}.tasks
+      (id,owner,request_id,input_digest,input,release,scopes,ontology,state,token,lease_until)
+      VALUES ($1,$2,$1::uuid::text,'test','{}',$3,'[]',$4,'working',$5,now()+interval '1 minute') RETURNING *`,
+      [randomUUID(), f.access.actorOwner, f.model.release, f.model.document.id, randomUUID()])).rows[0];
+    assert.ok(task);
+    const worker = randomUUID();
+    await measureQueryUsage(rlsDb, task, worker, f.access, f.model, { type: 'TestRecord' }, async () => []);
+    const receipts = await rlsDb.withOwner(f.access.actorOwner, () =>
+      rlsDb.query(`SELECT task_id,worker_run_id,measured->>'outcome' AS outcome FROM ${s}.query_usage_v1`));
+    assert.deepEqual(receipts.rows, [{ task_id: task.id, worker_run_id: worker, outcome: 'returned' }]);
+    assert.equal(await rlsDb.withOwner('actor-b', async () =>
+      (await rlsDb.query(`SELECT 1 FROM ${s}.query_usage_v1`)).rowCount), 0);
+    const again = await upgradePublicationStorage(f.db, { mode: 'online' });
+    assert.ok(again.skipped.includes('query-usage-v1'));
+  }
 });

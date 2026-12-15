@@ -8,11 +8,11 @@ import type { PublishedOntology } from './metadata.js';
 import type { Query } from './objects.js';
 import type { Task } from './tasks.js';
 
-export async function initializeQueryUsage(db: Database) {
-  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.query_usage_v1 (
+export function queryUsageDdl(schema: string) {
+  return `CREATE TABLE IF NOT EXISTS ${schema}.query_usage_v1 (
     operation_id uuid PRIMARY KEY,
     storage_id uuid NOT NULL,
-    task_id uuid NOT NULL REFERENCES ${db.schema}.tasks(id),
+    task_id uuid NOT NULL REFERENCES ${schema}.tasks(id),
     worker_run_id uuid NOT NULL,
     actor_owner text NOT NULL,
     release text NOT NULL,
@@ -23,7 +23,11 @@ export async function initializeQueryUsage(db: Database) {
     finished_at timestamptz,
     measured jsonb,
     CHECK ((finished_at IS NULL) = (measured IS NULL))
-  )`);
+  )`;
+}
+
+export async function initializeQueryUsage(db: Database) {
+  await db.query(queryUsageDdl(db.schema));
 }
 
 type RouteOutcome = 'served' | 'fallback' | 'error';
@@ -107,7 +111,7 @@ export async function measureQueryUsage<T>(db: Database, task: Task, workerRunId
     projection: model.projection,
     fingerprint: digest(['query_ontology', query, [...access.readableScopes].sort()]),
   };
-  await beginQueryUsage(db, operation, task);
+  await db.withOwner(access.actorOwner, () => beginQueryUsage(db, operation, task));
   const kernelRoutes = { served: 0, fallback: 0, error: 0 };
   const { execution, measured } = await profileDatabase(async profile => {
     const execution = await routing.run(kernelRoutes, async () => {
@@ -120,7 +124,7 @@ export async function measureQueryUsage<T>(db: Database, task: Task, workerRunId
     };
     return { execution, measured };
   });
-  await sealQueryUsage(db, operation, measured);
+  await db.withOwner(access.actorOwner, () => sealQueryUsage(db, operation, measured));
   if (execution.outcome !== 'returned') throw execution.error;
   return execution.value;
 }
