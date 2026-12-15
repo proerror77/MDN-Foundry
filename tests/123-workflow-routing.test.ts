@@ -92,4 +92,16 @@ test('Scenario and worker agree on guarded repetitions, final bindings and durab
   assert.equal((await automation.runPublishedWorkflow(access,model,request)).id,run.id);
   assert.equal(await automation.runOne(),false);
   await assert.rejects(automation.workflowStructure(access,model,{...edit,steps:[{...step('Bad'),when:{property:'missing',equals:null}}]}), /stored target property/);
+
+  // The row remains readable, but taking a branch would disclose its protected name.
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ($1,$2,$3)`,
+    [model.document.id, targetType, { properties: { name: { all: [{ op: 'equals', property: 'id', value: 'other' }] } } }]);
+  const masked = await Access.load(db, principal);
+  const readable = await new Objects(db, model, masked).read(object);
+  assert.equal(readable.properties.id, object.id);
+  assert.equal(readable.properties.name, null);
+  assert.equal((await automation.list(masked, model, 'workflow_runs')).items.some(r => r.id === run.id), false);
+  await setGrants(db, principal.owner, [{ resource: model.document.id, permission: 'view_definition' }]);
+  const restricted = await Access.load(db, principal);
+  assert.equal((await automation.list(restricted, model, 'workflow_runs')).items.some(r => r.id === run.id), false);
 });

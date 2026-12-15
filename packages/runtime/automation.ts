@@ -133,10 +133,10 @@ function authorizeCondition(access: Access, model: PublishedOntology, target: st
 }
 
 // Objects.read applies row and property policies. A masked or absent field must never behave like null.
-function matchesCondition(item: WorkflowStep, object: ObjectData): boolean {
+async function matchesCondition(graph: Objects, item: WorkflowStep, object: ObjectData): Promise<boolean> {
   if (!item.when) return true;
   const { property, equals } = item.when;
-  if (!Object.hasOwn(object.properties, property))
+  if (!Object.hasOwn(object.properties, property) || !await graph.propertyVisible(object.ref, property))
     throw new PermissionDenied('Workflow condition property is unavailable');
   return object.properties[property] === equals;
 }
@@ -902,10 +902,19 @@ export class Automation {
     ).rows;
     const graph = new Objects(this.db, model, access),
       items = [];
-    const visible = async (raw: unknown) => {
+    const visible = async (raw: unknown, guards?: Set<string>) => {
       try {
         const ref = objectRefSchema.parse(raw);
-        await graph.read(ref);
+        if (guards?.size && !model.objects.has(ref.type)) return null;
+        const target = await graph.read(ref);
+        // Masked cells can be present as null. Even the number of receipts reveals a guard's result.
+        if (guards?.size) {
+          const definitions = model.object(ref.type).properties;
+          for (const field of guards) {
+            if (!Object.hasOwn(definitions, field) || definitions[field]?.derived ||
+                !Object.hasOwn(target.properties, field) || !await graph.propertyVisible(ref, field)) return null;
+          }
+        }
         return ref;
       } catch (error) {
         if (error instanceof PermissionDenied || error instanceof NotFound) return null;
@@ -918,8 +927,10 @@ export class Automation {
         const trigger = row.process_trigger && processTriggerSchema.parse(row.process_trigger);
         if (trigger && (!model.objects.has(trigger.process.type) ||
             !await this.visibleProcessRun(graph, objectRefSchema.parse(row.object_ref), trigger))) continue;
-        const object = await visible(row.object_ref),
-          results = [];
+        const guards = new Set(steps.flatMap(item => item.when ? [item.when.property] : []));
+        const object = await visible(row.object_ref, guards);
+        if (guards.size && !object) continue;
+        const results = [];
         const receipts = (
           await this.db.query(
             `SELECT position,requirements,result FROM ${this.db.schema}.workflow_steps WHERE run_id=$1 AND result IS NOT NULL ORDER BY position`,
@@ -1062,7 +1073,7 @@ export class Automation {
               try{
                 authorizeCondition(branch,view,ref.type,item);
                 const object=await graph.read(ref);
-                if (!matchesCondition(item,object)) {
+                if (!await matchesCondition(graph, item, object)) {
                   steps.push({name:item.name,action:item.action,status:'skipped'});
                   continue;
                 }
@@ -1271,7 +1282,7 @@ export class Automation {
           for (const item of executionSteps(candidateBody.steps)) {
             signal.throwIfAborted();
             const object = await graph.read(selected.object);
-            if (!matchesCondition(item, object)) {
+            if (!await matchesCondition(graph, item, object)) {
               skippedSteps.push(item.name);
               continue;
             }
@@ -2800,7 +2811,7 @@ export class Automation {
             object = { ref: triggeringObject, revision: 0, properties };
           }
           this.authorize(access, model, [item]);
-          if (!matchesCondition(item, object)) {
+          if (!await matchesCondition(graph, item, object)) {
             // Commit the skip and cursor atomically. There is no Action and no synthetic Action receipt.
             await access.refresh(client);
             await this.db.query(
@@ -2897,7 +2908,7 @@ export class Automation {
               if (trigger) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
               else await graph.lockWrites();
               await access.restoreReads(frozen.requirements as Requirement[], markings, client);
-              if (item.when && !matchesCondition(item, await graph.read(triggeringObject)))
+              if (item.when && !await matchesCondition(graph, item, await graph.read(triggeringObject)))
                 throw new Conflict('Workflow condition changed after freezing Action input');
               for (const reference of boundResults) await graph.read(reference);
               checkedInputs = true;
