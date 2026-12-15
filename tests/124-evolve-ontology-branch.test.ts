@@ -85,11 +85,11 @@ test('Evolve verifies live trial and impact, stages one property and requires a 
     ontologyRelease: model.release, changedProperties: [{ objectType: targetType, property: change.name }],
   });
   const request = { workflowId, baseRevision, baseBodyDigest: inspection.snapshot.bodyDigest,
-    runId: randomUUID(), ontologyRelease: model.release, change, impactDigest,
+    runId: randomUUID(), requestedBy: 'fleet-reviewer', ontologyRelease: model.release, change, impactDigest,
     trialReceiptId: receipt.receiptId, trialReceiptDigest: receipt.receiptDigest };
   const submit = (override = {}) => call('prepare_evolve_ontology_branch', { ...request, ...override });
   const bad = 'a'.repeat(64);
-  for (const input of [{ ontologyRelease: bad }, { trialReceiptDigest: bad }, { baseBodyDigest: bad },
+  for (const input of [{ requestedBy: undefined }, { requestedBy: ' ' }, { ontologyRelease: bad }, { trialReceiptDigest: bad }, { baseBodyDigest: bad },
     { impactDigest: bad }, { trialReceiptId: randomUUID() }, { baseRevision: 2 }, { change: { ...change, name: 'id' } },
     { change: { ...change, required: true } }, { change: { ...change, value_type: 'object' } }])
     await assert.rejects(submit(input));
@@ -97,10 +97,13 @@ test('Evolve verifies live trial and impact, stages one property and requires a 
   const [first, again] = await Promise.all([submit(), submit()]);
   assert.deepEqual(first, again);
   assert.equal(first.status, 'submitted');
+  assert.equal(first.requestedBy, request.requestedBy);
+  await assert.rejects(submit({ requestedBy: 'other-owner' }), /input has changed/);
   assert.equal(first.requiresIndependentApproval, true);
   assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.ontology_branches`)).rowCount, 1);
   const branch = await call('get_branch', { id: first.branchId });
   assert.equal(branch.project, project);
+  assert.ok(!('evolve_requester' in branch));
   assert.equal(branch.candidate, first.candidateDigest);
   assert.equal(branch.revision, first.branchRevision);
   const candidate = await f.metadata.get(branch.candidate);
@@ -108,7 +111,12 @@ test('Evolve verifies live trial and impact, stages one property and requires a 
   assert.equal(candidate.object(targetType).properties.intentScore?.required, false);
   assert.equal((await f.metadata.active()).release, model.release);
   assert.ok(!model.object(targetType).properties.intentScore);
-  await assert.rejects(call('review_branch', { id: branch.id, revision: branch.revision, release: branch.candidate }), /separate reviewer/);
+  const review = { id: branch.id, revision: branch.revision, release: branch.candidate };
+  await assert.rejects(call('review_branch', review), /separate reviewer/);
+  for (const owner of [request.requestedBy, request.requestedBy.toUpperCase(), principal.owner.toUpperCase()]) {
+    await setGrants(f.db, owner, grants);
+    await assert.rejects(call('review_branch', review, { ...principal, owner }), /separate reviewer/);
+  }
   await assert.rejects(submit({ change: { ...change, value_type: 'boolean' } }), /input has changed/);
   await setGrants(f.db, 'other-owner', grants);
   await assert.rejects(call('prepare_evolve_ontology_branch', request, { ...principal, owner: 'other-owner' }));

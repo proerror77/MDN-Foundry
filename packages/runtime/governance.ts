@@ -31,14 +31,15 @@ export async function initializeGovernance(db: Database) {
       reviewer text, reviewed_digest text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
     ALTER TABLE ${db.schema}.ontology_branches ADD COLUMN IF NOT EXISTS machinery_evidence jsonb;
     ALTER TABLE ${db.schema}.ontology_branches ADD COLUMN IF NOT EXISTS evolve_run_id uuid,
-      ADD COLUMN IF NOT EXISTS evolve_binding text, ADD COLUMN IF NOT EXISTS evolve_actor text;
+      ADD COLUMN IF NOT EXISTS evolve_binding text, ADD COLUMN IF NOT EXISTS evolve_actor text,
+      ADD COLUMN IF NOT EXISTS evolve_requester text;
     CREATE UNIQUE INDEX IF NOT EXISTS ontology_branch_evolve_run
       ON ${db.schema}.ontology_branches (author,ontology,evolve_run_id) WHERE evolve_run_id IS NOT NULL;`);
   await attachSecurityEpochTrigger(db, 'ontology_resource_projects');
 }
 export interface Branch {
   id: string; ontology: string; project: string | null; name: string; author: string; base_release: string;
-  evolve_run_id?: string | null; evolve_binding?: string | null; evolve_actor?: string | null;
+  evolve_run_id?: string | null; evolve_binding?: string | null; evolve_actor?: string | null; evolve_requester?: string | null;
   machinery_evidence: ProposalEvidence | null; body: OntologyDocument; revision: number; state: string; candidate: string | null; reviewer: string | null; reviewed_digest: string | null;
 }
 function recordContributor(evidence: ProposalEvidence | null, owner: string) {
@@ -223,7 +224,7 @@ export class Governance {
     // Branch bodies include unchanged resources from the whole Ontology.
     access.require(row.ontology, 'view_definition', row.ontology);
     this.authorize(access,row,'edit_definition'); await access.refresh();
-    const { machinery_evidence: evidence, evolve_actor: _actor, evolve_binding: _binding, evolve_run_id: _run, ...branch } = row;
+    const { machinery_evidence: evidence, evolve_actor: _actor, evolve_requester: _requester, evolve_binding: _binding, evolve_run_id: _run, ...branch } = row;
     const proposalEvidence = evidence && await visibleProposalEvidence(this.db,access,await this.metadata.get(evidence.release),evidence,
       branch.base_release===evidence.release ? branch.body.objectTypes.find(type=>type.apiName===evidence.process)?.machinery : undefined);
     return { ...branch, ...(proposalEvidence ? { proposalEvidence } : {}) };
@@ -378,14 +379,21 @@ export class Governance {
     const projectionProof = inPlace
       ? { projection: candidate!.projection, inPlace: true }
       : { source_fingerprint: candidate?.source_fingerprint, projection_fingerprint: candidate?.projection_fingerprint };
-    return digest({body:row.body,release:row.candidate,base:row.base_release,projection:projectionProof,...(row.machinery_evidence ? {evidence:digest(row.machinery_evidence)} : {})});
+    return digest({body:row.body,release:row.candidate,base:row.base_release,projection:projectionProof,
+      ...(row.evolve_run_id ? {evolve:{binding:row.evolve_binding,actor:row.evolve_actor,requester:row.evolve_requester}} : {}),
+      ...(row.machinery_evidence ? {evidence:digest(row.machinery_evidence)} : {})});
   }
   async review(access: Access, raw: unknown) {
     const input=branchReviewSchema.parse(raw);
     return this.db.transaction(async client=>{
       const row=await this.row(input.id,client,true);this.authorize(access,row,'manage_definition');
+      // The MCP principal can be shared. Exclude the human requester as well as
+      // the submitting actor, including when a reviewer is acting for an organization.
+      const reviewer = access.actorOwner.toLowerCase();
       if ((this.bindings.independentDefinitionReview && row.author === access.principal.owner)
-          || (row.evolve_run_id && (!row.evolve_actor || row.evolve_actor === access.actorOwner)))
+          || (row.evolve_run_id && (!row.evolve_actor || !row.evolve_requester
+            || row.evolve_actor.toLowerCase() === reviewer || row.evolve_requester.toLowerCase() === reviewer
+            || row.evolve_requester.toLowerCase() === access.principal.owner.toLowerCase())))
         throw new PermissionDenied('A separate reviewer must approve this proposal');
       if(row.machinery_evidence && (row.base_release!==row.machinery_evidence.release ||
         digest(row.body.objectTypes.find(object=>object.apiName===row.machinery_evidence!.process)?.machinery ?? null)!==row.machinery_evidence.modelDigest))

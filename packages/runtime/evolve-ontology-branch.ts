@@ -19,6 +19,8 @@ export const evolveBranchSchema = z.strictObject({
   baseBodyDigest: sha,
   ontologyRelease: sha,
   runId: z.uuid(),
+  // This subject only excludes a reviewer. All grants come from the authenticated principal.
+  requestedBy: z.string().min(1).max(200).refine(s => s === s.trim()),
   trialReceiptId: z.uuid(),
   trialReceiptDigest: sha,
   impactDigest: sha,
@@ -89,8 +91,8 @@ export async function prepareEvolveBranch(
     const binding = digest({ input, ontology, project, owner, actor: access.actorOwner, generation: head.publication_generation });
     const lookup = async () => (await db.query<{
       id: string; revision: number; state: string; candidate: string; evolve_binding: string;
-      body: unknown; base_release: string; project: string | null; evolve_actor: string;
-    }>(`SELECT id, revision, state, candidate, evolve_binding, body, base_release, project, evolve_actor
+      body: unknown; base_release: string; project: string | null; evolve_actor: string; evolve_requester: string;
+    }>(`SELECT id, revision, state, candidate, evolve_binding, body, base_release, project, evolve_actor, evolve_requester
       FROM ${db.schema}.ontology_branches WHERE author=$1 AND ontology=$2 AND evolve_run_id=$3 FOR UPDATE`,
     [owner, ontology, runId], client)).rows[0];
     // The publication lock serializes retries for this workflow. The unique key also
@@ -100,13 +102,14 @@ export async function prepareEvolveBranch(
       const target = project ? resource(ontology, 'project', project) : undefined;
       const candidate = await metadata.prepare(body, bindings, access, undefined, target, { client });
       await db.query(`INSERT INTO ${db.schema}.ontology_branches
-        (id,ontology,name,author,base_release,body,revision,state,candidate,evolve_run_id,evolve_binding,project,evolve_actor)
-        VALUES ($1,$2,$3,$4,$5,$6,2,'submitted',$7,$8,$9,$10,$11)`,
-      [randomUUID(), ontology, 'Evolve ' + runId, owner, ontologyRelease, body, candidate.release, runId, binding, project, access.actorOwner], client);
+        (id,ontology,name,author,base_release,body,revision,state,candidate,evolve_run_id,evolve_binding,project,evolve_actor,evolve_requester)
+        VALUES ($1,$2,$3,$4,$5,$6,2,'submitted',$7,$8,$9,$10,$11,$12)`,
+      [randomUUID(), ontology, 'Evolve ' + runId, owner, ontologyRelease, body, candidate.release, runId, binding, project,
+        access.actorOwner, input.requestedBy], client);
       branch = await lookup();
     }
     if (!branch || branch.evolve_binding !== binding || branch.base_release !== ontologyRelease
-        || branch.project !== project || branch.evolve_actor !== access.actorOwner
+        || branch.project !== project || branch.evolve_actor !== access.actorOwner || branch.evolve_requester !== input.requestedBy
         || branch.revision !== 2 || branch.state !== 'submitted' || !branch.candidate
         || digest(branch.body) !== digest(body) || (await metadata.get(branch.candidate, client)).digest !== expected.digest)
       throw new Conflict('The Evolve branch or its input has changed');
