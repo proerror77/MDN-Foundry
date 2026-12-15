@@ -80,6 +80,7 @@ import {
 import { Indexing, indexingInputSchema } from './indexing.js';
 import {
   InboundListeners,
+  type ListenerSecretResolver,
   createInboundListenerSchema,
   inboundDeliveriesQuerySchema,
   listInboundListenersSchema,
@@ -237,6 +238,7 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
 }
 
 export interface OntologyServicesOptions {
+  listenerSecrets?: ListenerSecretResolver;
   dataConnections?: DataConnectionOptions;
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
@@ -550,7 +552,7 @@ export function ontologyServices(
     packages = new OntologyPackages(db, metadata, bindings);
   const sets = new ObjectSets(db),
     indexing = new Indexing(db, metadata),
-    inboundListeners = new InboundListeners(db, metadata, functions),
+    inboundListeners = new InboundListeners(db, metadata, functions, serviceOptions?.listenerSecrets ?? serviceOptions?.dataConnections?.secrets),
     decisionLoop = new DecisionLoopEngine(db, functions),
     timeSeries = new TimeSeriesSync(db),
     materializations = new Materializations(db),
@@ -1809,6 +1811,13 @@ export function ontologyServices(
     setPipelineSyncScheduleEnabledSchema,
     true,
     async (a, input) => requirePipelineSync().setEnabled(a, await active(), input),
+  );
+  register(
+    'delete_pipeline_sync_schedule',
+    'Delete the active scope’s pipeline sync schedule. Retry after any live worker lease finishes.',
+    pipelineIdSchema,
+    true,
+    async (a, input) => requirePipelineSync().remove(a, await active(), input.pipelineId),
   );
   register(
     'preview_pipeline',

@@ -1,3 +1,4 @@
+import { scheduleDeletionDdl } from './pipeline-sync.js';
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { solutionAlignmentDdl, solutionInstallJobsDdl } from './solution-packages.js';
@@ -1299,7 +1300,23 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'model_egress_reconciliations', column: 'reserved_cost_microusd', definition: 'bigint' }, opts);
     },
   },
+  {
+    id: 'pipeline-sync-schedule-deletions',
+    phase: 'expand',
+    description: 'Persist scoped pipeline sync schedule deletion receipts',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, scheduleDeletionDdl(db.schema), opts);
+      await configureScheduleDeletionAccess(db, opts);
+    },
+  },
 ];
+
+async function configureScheduleDeletionAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  const table = 'pipeline_sync_schedule_deletions';
+  await propagateOwnerRlsOnline(db, table, ['pipeline_definitions'], opts);
+  await propagateTableGrantsOnline(db, table, ['pipeline_sync_schedules'], ['INSERT'], opts);
+}
 
 async function schemaColumnsMap(db: Database): Promise<Map<string, Set<string>>> {
   const schemaName = db.schema.slice(1, -1);
@@ -1465,6 +1482,7 @@ export async function upgradePublicationStorage(
   });
   await db.initialize();
   const maintenanceOpts = resolveOnlineMigrationOptions(options);
+  await configureScheduleDeletionAccess(db, maintenanceOpts);
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);
   await propagateDataHealthRlsAndGrantsOnline(db, maintenanceOpts);

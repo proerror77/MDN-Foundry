@@ -27,7 +27,7 @@ const protectedTables = [
   'machinery_history', 'scenario_evaluation_suites', 'scenario_evaluation_runs', 'workflow_trial_receipts',
   'inbound_deliveries', 'inbound_stream_batches', 'time_series_points',
   'data_connections', 'input_snapshots',
-  'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
+  'pipeline_sync_schedule_deletions', 'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',
   'candidate_bundles', 'candidate_bundle_evaluations', 'solution_installations', 'solution_install_jobs', 'solution_installation_alignments',
   'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',

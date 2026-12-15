@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { linkSync, readFileSync, readdirSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { Database } from '../packages/runtime/database.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { DeliveryArtifactRetention } from '../packages/runtime/log-retention.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -344,4 +345,73 @@ test('an online upgrade adds the payload retention and unchanged-sync columns to
     [s],
   );
   assert.deepEqual(column, { is_nullable: 'NO', column_default: 'false' });
+});
+
+test('rollback and restarted retention reconcile pending payloads without deleting shared snapshots', async t => {
+  const { f, model, access, snapshots, connect, snapshotDir, write, capture } = await lab(t);
+  const body = 'id,code,etaHours\ns1,S-1,1\n';
+  await connect('shared', body);
+  const input = { connectionName: 'shared', observedAt: '2026-01-01T00:00:00Z' };
+  const files = () => readdirSync(snapshotDir, { recursive: true, withFileTypes: true }).filter(e => e.isFile());
+  // Fail at COMMIT, after publication, so the real rollback cleanup runs.
+  await f.db.query(`CREATE FUNCTION ${f.db.schema}.abort_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'rollback capture'; END $$;
+    CREATE CONSTRAINT TRIGGER abort_capture AFTER INSERT ON ${f.db.schema}.input_snapshots
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${f.db.schema}.abort_capture()`);
+  await assert.rejects(snapshots.capture(access, model, input), /rollback capture/);
+  assert.equal(files().length, 0);
+  await f.db.query(`DROP TRIGGER abort_capture ON ${f.db.schema}.input_snapshots`);
+
+  // A second capture of the same digest must survive rollback of the first.
+  let concurrent!: ReturnType<typeof capture>;
+  let firstPath = '';
+  await assert.rejects(f.db.transaction(async tx => {
+    firstPath = (await snapshots.capture(access, model, input, tx)).storageUri;
+    concurrent = capture('shared', '2026-01-02T00:00:00Z');
+    const deadline = Date.now() + 1500;
+    while (true) {
+      const waiting = await f.db.query(
+        `SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`, [], tx,
+      );
+      if (waiting.rowCount) break;
+      assert.ok(Date.now() < deadline, 'second capture must wait for the first path lock');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error('simulate interrupted caller');
+  }), /interrupted caller/);
+  const valid = await concurrent;
+  assert.equal(valid.storageUri, firstPath);
+  assert.equal(readFileSync(firstPath, 'utf8'), body);
+  // A duplicate reference hitting an existing payload must not claim its inode.
+  await assert.rejects(f.db.transaction(async tx => {
+    await snapshots.capture(access, model, input, tx);
+    throw new Error('rollback duplicate');
+  }), /rollback duplicate/);
+
+  write('shared.csv', 'id,code,etaHours\ns2,ORPHAN,3\n');
+  let orphan = '';
+  await assert.rejects(f.db.transaction(async tx => {
+    orphan = (await snapshots.capture(access, model, input, tx)).storageUri;
+    throw new Error('interrupted before commit');
+  }), /interrupted before commit/);
+  assert.ok(existsSync(orphan));
+  // Simulate a crash after commit but before unlinking the recovery name.
+  const dir = dirname(firstPath);
+  const committedLink = join(dir, `.${valid.snapshotDigest}.csv.${randomUUID()}.pending`);
+  linkSync(firstPath, committedLink);
+  const restarted = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema);
+  try {
+    const retention = new SnapshotPayloadRetention(restarted, snapshotDir);
+    const preview = await retention.prune({ days: 1, dryRun: true });
+    assert.equal(preview.temporaryFiles, 3);
+    assert.ok(existsSync(orphan) && existsSync(committedLink));
+    assert.equal((await retention.prune({ days: 1 })).temporaryFiles, 3);
+    assert.equal(existsSync(orphan), false);
+    assert.equal(files().length, 1);
+    assert.equal(readFileSync(valid.storageUri, 'utf8'), body);
+    assert.equal((await retention.prune({ days: 1 })).temporaryFiles, 0);
+  } finally {
+    await restarted.close();
+  }
 });

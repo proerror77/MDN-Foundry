@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,7 @@ import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { Worker } from '../apps/worker/worker.js';
 import { readConfig } from '../packages/core/config.js';
-import type { Principal } from '../packages/core/identity.js';
+import { digest, type Principal } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -200,6 +200,8 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     'SyncOps',
     async token => {
       if (token === devToken) return principal;
+      if (token === 'reader') return { ...principal, scopes: ['ontology:read'] };
+      if (token === 'outsider') return { ...principal, owner: 'user:outsider' };
       throw new Error('Unauthorized');
     },
     undefined,
@@ -230,6 +232,7 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     'ontology_configure_pipeline_sync_schedule',
     'ontology_list_pipeline_sync_schedules',
     'ontology_set_pipeline_sync_schedule_enabled',
+    'ontology_delete_pipeline_sync_schedule',
     'ontology_list_candidate_bundles',
     'ontology_resolve_solution_for_customer',
     'ontology_install_solution_package',
@@ -319,6 +322,60 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
   // Pause schedule via SDK
   const paused = await orgSdk.setPipelineSyncScheduleEnabled<{ enabled: boolean }>({ pipelineId: pipe.id, enabled: false });
   assert.equal(paused.enabled, false);
+
+  const mcpDelete = async (token: string, path = '/mcp') => {
+    const response = await fetch(baseUrl + path, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: randomUUID(), method: 'tools/call',
+        params: { name: 'ontology_delete_pipeline_sync_schedule', arguments: { _organization: 'org-alpha', pipelineId: pipe.id } },
+      }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json() as { result: {
+      isError?: boolean; structuredContent?: { status: number; code?: string }; content: { text: string }[];
+    } }).result;
+  };
+  const remove = (client: OntologyClient) =>
+    client.service<{ id: string; deleted: boolean }>('delete_pipeline_sync_schedule', { pipelineId: pipe.id });
+  for (const token of ['reader', 'outsider']) {
+    const client = new OntologyClient({ baseUrl, token, ontology: 'SyncOps' }).withOrganization('org-alpha');
+    await assert.rejects(remove(client), { status: 403 });
+    const denied = await mcpDelete(token);
+    assert.equal(denied.isError, true);
+    assert.equal(denied.structuredContent?.status, 403);
+  }
+  await sdk.createOrganization({ id: 'org-beta', displayName: 'Beta Org' });
+  await assert.rejects(remove(sdk.withOrganization('org-beta')), { status: 404 });
+  await orgSdk.setPipelineSyncScheduleEnabled({ pipelineId: pipe.id, enabled: true });
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_sync_schedules SET claim_token=gen_random_uuid(),
+    lease_until=now()+interval '5 minutes', next_run_at=now() WHERE id=$1`, [sched.id]);
+  await assert.rejects(remove(orgSdk), { status: 409 });
+  await f.db.query(`UPDATE ${f.db.schema}.pipeline_sync_schedules SET lease_until=now()-interval '1 second' WHERE id=$1`, [sched.id]);
+  const results = await Promise.allSettled([remove(orgSdk), remove(orgSdk)]);
+  assert.deepEqual(results.filter(r => r.status === 'fulfilled').map(r => r.value), [{ id: sched.id, deleted: true }]);
+  assert.deepEqual(results.filter(r => r.status === 'rejected').map(r => r.reason.status), [404]);
+  await assert.rejects(remove(orgSdk), { status: 404 });
+  const restarted = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema);
+  try {
+    assert.equal((await restarted.query(`SELECT id FROM ${f.db.schema}.pipeline_sync_schedules`)).rowCount, 0);
+    assert.deepEqual((await restarted.query(
+      `SELECT schedule_id, pipeline_id, owner, ontology, deleted_by FROM ${f.db.schema}.pipeline_sync_schedule_deletions`,
+    )).rows, [{ schedule_id: sched.id, pipeline_id: pipe.id, owner: 'org:org-alpha', ontology: 'SyncOps', deleted_by: adminOwner }]);
+    const freshScheduler = new PipelineSyncScheduler(restarted, dataConnectionsOpts);
+    assert.equal(await freshScheduler.tickOne(new Metadata(restarted, 'SyncOps'), new Date(Date.now() + 3600_000)), null);
+    assert.equal((await orgSdk.listPipelineBuilds({ pipelineId: pipe.id })).items.length, 2);
+  } finally {
+    await restarted.close();
+  }
+
+  const recreated = await orgSdk.configurePipelineSyncSchedule<{ id: string }>({ pipelineId: pipe.id, intervalSeconds: 60 });
+  const deleted = await mcpDelete(devToken);
+  assert.deepEqual(JSON.parse(deleted.content[0]!.text), { id: recreated.id, deleted: true });
+  assert.equal((await orgSdk.listPipelineSyncSchedules()).items.length, 0);
 
   // 5. D4a SolutionInstaller lifecycle end-to-end via @mdn-foundry/sdk over HTTP!
   const v1Doc = baseDoc('SolutionTemplate', '1');
@@ -587,44 +644,138 @@ test('PR #26 regressions: IPv4-mapped IPv6 SSRF, oversized HTTP stream abort, NO
 
       // Tick #2: upstream fixes row -> schedule retries from empty checkpoint (NOT skipped by manual snapshot or aborted build!)
       batchMode = 'good';
-      const tick2 = await rlsSched.tickOne(rlsMeta, new Date(baseNow + 5 * 60_000));
+      // Keep persistence open longer than a full lease. A healthy worker must be able
+      // to renew from another connection while the build and index writes are pending.
+      await f.db.query(`CREATE FUNCTION ${f.schema}.slow_build() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_sleep(2.5);
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER slow_build AFTER INSERT ON ${f.schema}.pipeline_builds
+        FOR EACH ROW EXECUTE FUNCTION ${f.schema}.slow_build()`);
+      const tick2 = await rlsSched.tickOne(rlsMeta, new Date(baseNow + 5 * 60_000), {
+        leaseDurationMs: 2_000, renewIntervalMs: 250,
+      });
+      await f.db.query(`DROP TRIGGER slow_build ON ${f.schema}.pipeline_builds`);
       assert.ok(tick2);
+      assert.notEqual(tick2.fenced, true, 'slow persistence must not block renewal');
       assert.equal(tick2.ok, true);
       assert.equal(tick2.build?.emittedRows, 1);
       const afterSuccess = (await rlsSched.list(rlsAccess, model))[0]!;
       assert.equal(afterSuccess.checkpoints['feed-http'], '2026-11-30T05:00:00Z');
       assert.equal(afterSuccess.consecutiveFailures, 0);
 
-      // 4. Claim-token fencing: simulate lease hijack mid-run by replacing claim_token while upstream responds
-      let slowRelease!: () => void;
-      const slowBarrier = new Promise<void>(resolve => {
-        slowRelease = resolve;
-      });
-      const slowOpts = {
+      const counts = async () => (await f.db.query(`SELECT
+        (SELECT count(*) FROM ${f.schema}.pipeline_builds) AS builds,
+        (SELECT count(*) FROM ${f.schema}.index_transactions) AS writes,
+        (SELECT count(*) FROM ${f.schema}.pipeline_row_outcomes) AS outcomes,
+        (SELECT count(*) FROM ${f.schema}.input_snapshots) AS snapshots`)).rows[0]!;
+      const before = await counts();
+      const due = async () => f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules
+        SET next_run_at=now(), lease_until=NULL, claim_token=NULL WHERE pipeline_id=$1`, [pipe.id]);
+      const expire = async () => f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules
+        SET lease_until=clock_timestamp()-interval '1 second' WHERE pipeline_id=$1`, [pipe.id]);
+
+      // Losing the lease in the INSERT must leave neither a row nor raw bytes.
+      const files = () => readdirSync(snapshotDir, { recursive: true }).sort();
+      const originals = files();
+      await due();
+      await f.db.query(`CREATE FUNCTION ${f.schema}.expire_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          UPDATE ${f.schema}.pipeline_sync_schedules SET lease_until=clock_timestamp();
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER expire_snapshot AFTER INSERT ON ${f.schema}.input_snapshots
+        FOR EACH ROW EXECUTE FUNCTION ${f.schema}.expire_snapshot()`);
+      const special = new PipelineSyncScheduler(rlsDb, {
         ...localOpts,
-        httpFetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-          await slowBarrier;
-          return fetch(input, init);
-        }) as typeof fetch,
-      };
-      const slowSched = new PipelineSyncScheduler(rlsDb, slowOpts);
-      const tick3Promise = slowSched.tickOne(rlsMeta, new Date(baseNow + 10 * 60_000));
-      // Wait for claim_token to be written, then simulate another worker taking over the lease
-      await new Promise(resolve => setTimeout(resolve, 100));
-      const newToken = randomUUID();
-      await f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules SET claim_token=$2 WHERE id=$1`, [sched.id, newToken]);
-      slowRelease();
-      const tick3 = await tick3Promise;
-      assert.ok(tick3);
-      assert.equal(tick3.fenced, true, 'Stale execution with superseded claim_token must be fenced');
-      const rowAfterFence = (
-        await f.db.query<{ claim_token: string; last_build_id: string }>(
-          `SELECT claim_token, last_build_id FROM ${f.schema}.pipeline_sync_schedules WHERE id=$1`,
-          [sched.id],
-        )
-      ).rows[0]!;
-      assert.equal(rowAfterFence.claim_token, newToken, 'Fenced worker must not clear the newer worker claim_token');
-      assert.equal(rowAfterFence.last_build_id, tick2.build?.id, 'Fenced worker must not overwrite last_build_id');
+        httpFetch: async () => Response.json([{ id: 'orphan', code: 'ORPHAN', updatedAt: '2026-11-30T07:00:00Z' }]),
+      });
+      assert.equal((await special.tickOne(rlsMeta, new Date(Date.now() + 1000)))?.fenced, true);
+      assert.deepEqual(await counts(), before);
+      assert.deepEqual(files(), originals);
+      await f.db.query(`DROP TRIGGER expire_snapshot ON ${f.schema}.input_snapshots`);
+
+      // Stop at the actual source boundary, without holding the schedule lock during I/O.
+      for (const race of ['takeover', 'expired', 'deleted', 'recreated']) {
+        await due();
+        let enter!: () => void, release!: () => void;
+        const entered = new Promise<void>(resolve => { enter = resolve; });
+        const barrier = new Promise<void>(resolve => { release = resolve; });
+        const slow = new PipelineSyncScheduler(rlsDb, {
+          ...localOpts,
+          httpFetch: async () => {
+            enter();
+            await barrier;
+            return Response.json([{ id: 'late', code: 'LATE', updatedAt: '2026-11-30T06:00:00Z' }]);
+          },
+        });
+        const pending = slow.tickOne(rlsMeta, new Date(Date.now() + 1000), { renewIntervalMs: 120_000 });
+        const token = randomUUID();
+        const active = (await rlsSched.list(rlsAccess, model))[0]!;
+        try {
+          await Promise.race([entered, pending.then(() => assert.fail('Expected a blocked fetch'))]);
+          await assert.rejects(rlsSched.remove(rlsAccess, model, pipe.id), /running/);
+          if (race === 'takeover') {
+            await f.db.query(`UPDATE ${f.schema}.pipeline_sync_schedules SET claim_token=$2 WHERE id=$1`, [active.id, token]);
+          } else {
+            await expire();
+            if (race === 'deleted' || race === 'recreated') {
+              await f.db.query(`REVOKE INSERT ON ${f.schema}.pipeline_sync_schedule_deletions FROM "${rlsRole}"`);
+              await assert.rejects(rlsSched.remove(rlsAccess, model, pipe.id), /permission denied/);
+              assert.equal((await rlsSched.list(rlsAccess, model))[0]?.id, active.id);
+              await f.db.query(`GRANT INSERT ON ${f.schema}.pipeline_sync_schedule_deletions TO "${rlsRole}"`);
+              assert.deepEqual(await rlsSched.remove(rlsAccess, model, pipe.id), { id: active.id, deleted: true });
+              assert.equal((await rlsSched.list(rlsAccess, model)).length, 0);
+              if (race === 'recreated') {
+                const replacement = await rlsSched.configure(rlsAccess, model, { pipelineId: pipe.id, intervalSeconds: 60 });
+                assert.notEqual(replacement.id, active.id);
+              }
+            }
+          }
+        } finally {
+          release();
+        }
+        const late = await pending;
+        assert.equal(late?.fenced, true, race);
+        assert.equal(late?.build, undefined, race);
+        assert.deepEqual(await counts(), before, race);
+        const current = (await rlsSched.list(rlsAccess, model))[0];
+        if (race === 'takeover' || race === 'expired') {
+          assert.equal(current?.lastBuildId, tick2.build?.id);
+          assert.deepEqual(current?.checkpoints, afterSuccess.checkpoints);
+          if (race === 'takeover') assert.equal((await f.db.query(
+            `SELECT claim_token FROM ${f.schema}.pipeline_sync_schedules WHERE id=$1`, [sched.id],
+          )).rows[0]?.claim_token, token);
+        } else if (race === 'deleted') {
+          assert.equal(current, undefined);
+          await rlsSched.configure(rlsAccess, model, { pipelineId: pipe.id, intervalSeconds: 60 });
+        } else {
+          assert.equal(current?.lastBuildId, null);
+          assert.deepEqual(current?.checkpoints, {});
+        }
+      }
+
+      // Force expiry after Indexing submission but before commit. Both writes must roll back.
+      await due();
+      await f.db.query(`CREATE FUNCTION ${f.schema}.expire_build() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          UPDATE ${f.schema}.pipeline_sync_schedules SET lease_until=clock_timestamp() WHERE pipeline_id=NEW.pipeline_id;
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER expire_build AFTER INSERT ON ${f.schema}.pipeline_builds
+        FOR EACH ROW EXECUTE FUNCTION ${f.schema}.expire_build()`);
+      const rolledBack = await rlsSched.tickOne(rlsMeta, new Date(Date.now() + 2000));
+      assert.equal(rolledBack?.fenced, true);
+      assert.equal(rolledBack?.build, undefined);
+      const after = await counts();
+      assert.equal(after.builds, before.builds);
+      assert.equal(after.writes, before.writes);
+      assert.equal(after.outcomes, before.outcomes);
+      await f.db.query(`DROP TRIGGER expire_build ON ${f.schema}.pipeline_builds`);
+      await expire();
+      const retry = await rlsSched.tickOne(rlsMeta, new Date(Date.now() + 3000));
+      assert.equal(retry?.build?.emittedRows, 1);
     } finally {
       await rlsDb.close();
     }
@@ -833,4 +984,122 @@ test('Foundry 0.11.1 hardening: DNS-rebinding connect-time SSRF pinning, redirec
   assert.equal(schedulesAfter.length, 1);
   assert.ok(schedulesAfter[0]!.lastBuildId, 'Scheduled sync must record lastBuildId after worker.runOne()');
   assert.equal(schedulesAfter[0]!.lastError, null);
+});
+
+test('Gateway resolves external listener credentials on creation and delivery without disclosing them', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const owner = 'listener-owner';
+  const base = [
+    ...businessGrants(f.model),
+    { resource: 'PlatformFixture/datasource/TestInventory', permission: 'ingest_source' as const },
+    { resource: 'PlatformFixture/listener/TestInventory', permission: 'ingest_listener' as const },
+  ];
+  const grant = (ref: string) => ({
+    permission: 'ingest_listener' as const,
+    resource: 'PlatformFixture/listener-secret/' + digest([owner, 'TestInventory', 'bearer_token', ref]),
+  });
+  const grants = [...base, grant('listener_key'), grant('missing')];
+  await setGrants(f.db, owner, grants);
+  // Even a copied grant for the same reference cannot cross tenant boundaries.
+  await setGrants(f.db, 'other-owner', grants);
+  const token = 'listener-test-admin-'.repeat(3);
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: token,
+  });
+  const credential = randomUUID();
+  let failure: 'sync' | 'async' | 'empty' | undefined;
+  let duringLookup: (() => Promise<void>) | undefined;
+  const lookups: string[] = [];
+  const logs: string[] = [];
+  t.mock.method(process.stderr, 'write', (chunk: unknown) => { logs.push(String(chunk)); return true; });
+  const secrets = {
+    get(name: string): Promise<string> {
+      lookups.push(name);
+      if (duringLookup) return duringLookup().then(() => credential);
+      if (failure === 'sync') throw new Error('sync failure ' + credential);
+      if (failure === 'async' || name === 'missing') return Promise.reject(new Error('async failure ' + credential));
+      return Promise.resolve(failure === 'empty' ? '' : credential);
+    },
+  };
+  const runtime = { ...f.capabilities, projectTaskResult: (value: unknown) => value };
+  const { app } = createHostApp(config, f.db, runtime, 'PlatformFixture',
+    async bearer => ({ owner: bearer === token ? owner : 'other-owner', scopes: ['ontology:read', 'ontology:write', 'data:write', 'data:read'] }),
+    undefined, { dataConnections: { allowedInputRoots: [], snapshotStorageRoot: tmpdir(), secrets } });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const client = new OntologyClient({ baseUrl, token, ontology: 'PlatformFixture' });
+  const other = new OntologyClient({ baseUrl, token: 'other-token', ontology: 'PlatformFixture' });
+  const create = (secretRef: string, sdk = client, authKind = 'bearer_token') =>
+    sdk.service<{ id: string; endpoint: string }>('create_inbound_listener', {
+      datasource: 'TestInventory', stream: 'inventory', authKind, secretRef,
+      rateLimit: { perMinute: 60, burst: 10 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+  await assert.rejects(create('listener_key', other), { status: 403 });
+  await assert.rejects(create('missing', other), { status: 403 });
+  await assert.rejects(create('listener_key', client, 'hmac_sha256'), { status: 403 });
+  await assert.rejects(create('compute_key'), { status: 403 });
+  assert.deepEqual(lookups, []);
+  const unavailable = (error: Error & { status?: number }) =>
+    error.status === 409 && !JSON.stringify(error).includes(credential) && !error.message.includes(credential);
+  await assert.rejects(create('missing'), unavailable);
+  for (failure of ['sync', 'async', 'empty'] as const) await assert.rejects(create('listener_key'), unavailable);
+  failure = undefined;
+  const listener = await create('listener_key');
+  assert.equal(Object.hasOwn(listener, 'secret'), false);
+  assert.ok(!JSON.stringify([listener, await client.service('list_inbound_listeners', {})]).includes(credential));
+  const deliver = async (bearer: string | undefined, status: number) => {
+    const response = await fetch(baseUrl + listener.endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', 'x-foundry-delivery-id': randomUUID(),
+        ...(bearer ? { authorization: 'Bearer ' + bearer } : {}),
+      },
+      body: JSON.stringify({ observedAt: new Date().toISOString(), rows: [{ id: 'one', name: 'One' }] }),
+    });
+    const text = await response.text();
+    assert.ok(!text.includes(credential) && !text.includes('wrong-token'));
+    assert.equal(response.status, status, text);
+  };
+  await deliver(undefined, 401);
+  await deliver('wrong-token', 401);
+  for (failure of ['sync', 'async', 'empty'] as const) await deliver(credential, 401);
+  failure = undefined;
+  const priorLookups = lookups.length;
+  await setGrants(f.db, owner, base);
+  await deliver(credential, 403);
+  assert.equal(lookups.length, priorLookups);
+  await setGrants(f.db, owner, grants);
+  await deliver(credential, 202);
+  // Change the binding after the initial read, before the resolver returns.
+  duringLookup = async () => {
+    await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET stream='changed' WHERE id=$1`, [listener.id]);
+  };
+  await deliver(credential, 401);
+  await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET stream='inventory' WHERE id=$1`, [listener.id]);
+  duringLookup = async () => {
+    await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET expires_at=clock_timestamp() WHERE id=$1`, [listener.id]);
+  };
+  await deliver(credential, 401);
+  await f.db.query(`UPDATE ${f.db.schema}.inbound_listeners SET expires_at=now()+interval '1 hour' WHERE id=$1`, [listener.id]);
+  let acknowledged = false;
+  duringLookup = async () => {
+    const revoked = await client.service<{ enabled: boolean }>('revoke_inbound_listener', { id: listener.id });
+    acknowledged = !revoked.enabled;
+  };
+  await deliver(credential, 401);
+  assert.equal(acknowledged, true);
+  duringLookup = undefined;
+  await deliver(credential, 401);
+  const deliveries = await f.db.query(`SELECT * FROM ${f.db.schema}.inbound_deliveries WHERE listener_id=$1`, [listener.id]);
+  assert.equal(deliveries.rowCount, 1);
+  assert.equal(deliveries.rows[0]?.state, 'enqueued');
+  const stored = await f.db.query(`SELECT * FROM ${f.db.schema}.inbound_listeners WHERE id=$1`, [listener.id]);
+  const queued = await f.db.query(`SELECT * FROM ${f.db.schema}.index_transactions`);
+  assert.equal(queued.rowCount, 1);
+  assert.ok(!JSON.stringify([stored.rows, deliveries.rows, queued.rows, logs]).includes(credential));
 });

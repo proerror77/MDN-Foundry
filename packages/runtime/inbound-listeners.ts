@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest } from '../core/identity.js';
 import { foundryEnv, foundryHeader } from '../core/env-compat.js';
@@ -222,6 +223,12 @@ function authorizeListener(access: Access, model: PublishedOntology, datasource:
   return source;
 }
 
+function requireListenerSecret(access: Access, ontology: string, datasource: string, authKind: ListenerRow['auth_kind'], ref: string) {
+  // General ingestion rights never imply access to the shared component credential bundle.
+  const binding = digest([access.principal.owner, datasource, authKind, ref]);
+  access.require(ontology, 'ingest_listener', `${ontology}/listener-secret/${binding}`);
+}
+
 function validateNormalizer(access: Access, model: PublishedOntology, name: string) {
   access.function(model, name);
   const fn = model.functions.get(name);
@@ -295,9 +302,8 @@ export class InboundListeners {
     let secretHash: string | null = null;
     let secretMaterial: string | null = null;
     if (input.secretRef) {
-      if (!this.secrets) throw new Conflict('External secretRef requires a configured listener secret resolver');
-      // Verify the secretRef resolves at configuration time without storing plaintext in PostgreSQL.
-      await this.secrets.get(input.secretRef);
+      await this.externalCredential(access, model.document.id, input.datasource, input.authKind, input.secretRef, 'create');
+      await access.refresh();
     } else {
       issuedSecret = randomBytes(32).toString('hex');
       secretHash = sha256Hex(issuedSecret);
@@ -409,12 +415,28 @@ export class InboundListeners {
     });
   }
 
+  private async externalCredential(
+    access: Access, ontology: string, datasource: string, authKind: ListenerRow['auth_kind'],
+    ref: string, operation: 'create' | 'deliver',
+  ): Promise<string> {
+    requireListenerSecret(access, ontology, datasource, authKind, ref);
+    try {
+      const value = await this.secrets?.get(ref);
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch {
+      // Resolver errors (including synchronous throws) can contain key material.
+    }
+    if (operation === 'create') throw new Conflict('Listener credential is unavailable');
+    throw new Unauthorized('Listener credential is unavailable');
+  }
+
   private async resolveSecret(listener: ListenerRow): Promise<{ secret?: string; hash?: string }> {
     if (listener.secret_ref) {
-      if (!this.secrets) throw new Unauthorized('Listener secret resolver is unavailable');
-      const resolved = await this.secrets.get(listener.secret_ref).catch(() => {
-        throw new Unauthorized('Listener credential is unavailable');
-      });
+      const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
+      authorizeListener(access, await this.metadata.active(listener.ontology), listener.datasource);
+      const resolved = await this.externalCredential(
+        access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref, 'deliver',
+      );
       return { secret: resolved, hash: sha256Hex(resolved) };
     }
     if (listener.auth_kind === 'hmac_sha256') {
@@ -425,10 +447,14 @@ export class InboundListeners {
     return { hash: listener.secret_hash };
   }
 
-  private async verifyAuth(listener: ListenerRow, headers: Record<string, string | string[] | undefined>, rawBody: Buffer) {
+  private assertActive(listener: ListenerRow) {
     if (!listener.enabled || listener.revoked_at) throw new Unauthorized('Inbound listener has been revoked');
     const expiresMs = listener.expires_at instanceof Date ? listener.expires_at.getTime() : Date.parse(String(listener.expires_at));
     if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) throw new Unauthorized('Inbound listener has expired');
+  }
+
+  private async verifyAuth(listener: ListenerRow, headers: Record<string, string | string[] | undefined>, rawBody: Buffer) {
+    this.assertActive(listener);
     const creds = await this.resolveSecret(listener);
     if (listener.auth_kind === 'hmac_sha256') {
       const rawTs = foundryHeader(headers, 'timestamp');
@@ -485,6 +511,8 @@ export class InboundListeners {
       const model = await this.metadata.active(listener.ontology);
       const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
       authorizeListener(access, model, listener.datasource);
+      // Retain the binding on the Access refreshed by Indexing before enqueueing.
+      if (listener.secret_ref) requireListenerSecret(access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref);
       if (listener.normalizer_function) validateNormalizer(access, model, listener.normalizer_function);
 
       // Fast-path idempotency check before invoking normalizer.
@@ -571,6 +599,17 @@ export class InboundListeners {
           await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
             this.db.lockKey('inbound-delivery', listener.id, deliveryId),
           ], client);
+          // The revoke UPDATE conflicts with this lock until enqueue commits.
+          // Never hold it during external secret resolution or normalization.
+          const current = (await this.db.query<ListenerRow>(
+            `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 FOR UPDATE`,
+            [listener.id], client,
+          )).rows[0];
+          if (!current) throw new Unauthorized('Inbound listener is unavailable');
+          this.assertActive(current);
+          if (!isDeepStrictEqual(current, listener)) throw new Unauthorized('Inbound listener configuration changed');
+          // Refresh all recorded requirements, including the exact secret binding.
+          await access.refresh(client);
           // Re-check inside transaction for concurrent duplicate delivery safety.
           const raced = (await this.db.query<DeliveryRow>(
             `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3 FOR UPDATE`,
@@ -591,6 +630,7 @@ export class InboundListeners {
               },
             };
           }
+          this.assertActive(current);
           const receipt = await this.indexing.submitNext(
             access,
             model,
@@ -610,6 +650,7 @@ export class InboundListeners {
             [listener.id, listener.owner, deliveryId, payloadDigest, receipt.id, receipt.offset],
             client,
           );
+          this.assertActive(current);
           return {
             status: 202 as const,
             body: {

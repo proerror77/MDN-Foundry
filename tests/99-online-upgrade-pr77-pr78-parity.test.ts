@@ -208,6 +208,7 @@ test('Item #109.2 — Pre-PR #77 RLS-enabled DB with non-owner role upgrades onl
 
   // Drop PR #77 & PR #78 objects to simulate a live v0.19.0 database
   await f.db.query(`
+    DROP TABLE ${s}.pipeline_sync_schedule_deletions;
     DROP TABLE IF EXISTS ${s}.aifde_apply_outbox CASCADE;
     ALTER TABLE ${s}.candidate_bundle_evaluations DROP COLUMN IF EXISTS evaluator_provenance;
     ALTER TABLE ${s}.bundle_evaluation_policy DROP COLUMN IF EXISTS policy_config;
@@ -224,6 +225,7 @@ test('Item #109.2 — Pre-PR #77 RLS-enabled DB with non-owner role upgrades onl
       DROP COLUMN IF EXISTS model_binding_id;
     DELETE FROM ${s}.schema_migrations
      WHERE id IN (
+       'pipeline-sync-schedule-deletions',
        '0.20.0-aifde-outbox-and-bundle-provenance',
        '0.20.0-ml-model-lifecycle-registry',
        '0.20.1-ml-lifecycle-truncate-trigger-rls-grants'
@@ -247,6 +249,7 @@ test('Item #109.2 — Pre-PR #77 RLS-enabled DB with non-owner role upgrades onl
       retryDelayMs: 30,
     });
     assert.equal(upgraded.mode, 'online');
+    assert.ok(upgraded.applied.includes('pipeline-sync-schedule-deletions'));
     assert.ok(upgraded.applied.includes('0.20.0-aifde-outbox-and-bundle-provenance'));
     assert.ok(upgraded.applied.includes('0.20.0-ml-model-lifecycle-registry'));
     assert.ok(upgraded.applied.includes('0.20.1-ml-lifecycle-truncate-trigger-rls-grants'));
@@ -258,6 +261,11 @@ test('Item #109.2 — Pre-PR #77 RLS-enabled DB with non-owner role upgrades onl
 
   // 1. assertOwnerIsolation MUST pass immediately on the non-owner runtime DB role
   await assertOwnerIsolation(rlsDb);
+  const receiptPrivileges = await rlsDb.query(
+    `SELECT has_table_privilege($1, 'INSERT') AS append, has_table_privilege($1, 'DELETE') AS remove`,
+    [`${s}.pipeline_sync_schedule_deletions`],
+  );
+  assert.deepEqual(receiptPrivileges.rows[0], { append: true, remove: false });
 
   // 2. Non-owner runtime role MUST execute PgAiFdeApplyOutboxStore cleanly (no 42501 permission denied for schema)
   const outbox = new PgAiFdeApplyOutboxStore(rlsDb);

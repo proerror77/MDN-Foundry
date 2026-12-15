@@ -40,6 +40,7 @@ HTTP JSON 来源须另行声明响应中的完整导出标记和全集总行数�
 
 ### 2.3 Worker 周期增量同步（`packages/runtime/pipeline-sync.ts`）
 - `pipeline_sync_schedules`（调度表，与 `scheduled_actions`/`tasks` 同属调度域）记录管道周期同步配置、按调度独立持久化的增量水位 `checkpoints`、`claim_token` 租约围栏与退避状态（对 `intervalSeconds > 3600` 的长周期排程同样应用正确指数退避）。
+- 通过现有 SDK 的 `service('delete_pipeline_sync_schedule', { pipelineId })` 删除当前作用域的排程。调用者需要 `ontology:write`、作用域写权限和目标数据源的 `ingest_source`。删除成功返回 `{ id, deleted: true }`，同一事务写入 `pipeline_sync_schedule_deletions`，保留管道定义与已有构建。有效租约期间返回 409，租约过期后允许删除。外部读取不持有排程锁。快照在写入时锁定原排程。构建持久化期间允许独立续租，在提交水位前锁定原排程。两者均在获得锁后复核令牌与数据库时钟。构建、索引提交和水位在同一事务内完成，租约失效则回滚。删除不会撤销此前已提交的快照或构建。并发删除只有一次成功，重复删除返回 404。重新配置会创建新排程并重置水位。
 - `PipelineSyncScheduler.tickOne(metadata)` 经 `FOR UPDATE SKIP LOCKED` 认领到期排程并周期续租，支持 `SHARED_PUBLIC_SCOPE`（经 `baseAccess.forSharedCatalog()`），实时复核配置者在当前组织中的成员资格与 `ingest_source` 权限，在 `db.withOwner(claimed.createdBy, ...)` 下严格遵循 RLS 执行；仅当本次构建 `succeeded` 时推进 `checkpoints`，失败或被新租约围栏拦截时绝不跳过未写出数据。在 `apps/worker/worker.ts` 中运行于独立调度通道，避免慢速同步阻塞 `scheduled_actions`。
 
 ### 2.4 FDE 自助数据导入向导与安全上传暂存（`0.17.1`）
@@ -141,6 +142,8 @@ for await (const item of items.iterate({ signal })) {
 3. 采集复用已有载荷时刷新文件修改时间。清理先把文件改为暂存名；修改时间仍在保留期内则恢复。采集发现文件已移走时重新写入；
 4. 删除后在快照记录上写入 `payload_expired_at`。读取这类快照时返回冲突错误，提示重新采集；
 5. 只处理快照根目录内的文件，并删除一天前遗留的 `.tmp` / `.expiring` 临时文件；同时按 `uploadTtlMs`（默认 24 小时）自动清理 `_uploads/` 下未被任何活跃 `data_connections` 引用的孤儿暂存上传文件。快照根目录只能由一个安装使用。
+
+快照目录所在文件系统需支持同目录硬链接。采集和清理按载荷路径共用数据库事务锁。新文件先写入 `.pending`，再链接为摘要文件。采集自行提交后移除临时名，回滚后立即尝试清理。进程中断或由调用方控制事务时，下次维护会核对文件身份和快照引用，只删除可确认未被引用的同一文件。无法确认引用时保留文件，维护不会扫描删除旧版本遗留的无标记摘要文件。
 
 日常维护命令，建议每天运行一次：
 

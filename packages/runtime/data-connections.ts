@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
-import { mkdir, readFile, realpath, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
@@ -22,6 +22,7 @@ import type { PublishedOntology } from './metadata.js';
 import { Access, resource } from './access.js';
 import { ComponentSourceSecrets, configuredComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database, Sql } from './database.js';
+import { lockPayload, publishPayload, reconcilePayload } from './snapshot-payload.js';
 import { probeParquetBuffer, probeParquetFile, readParquetFile, readParquetRows } from './parquet-input.js';
 export { probeParquetBuffer, probeParquetFile } from './parquet-input.js';
 
@@ -1922,32 +1923,10 @@ export class InputSnapshots {
     this.connections = new DataConnections(db, options);
   }
 
-  private async persistArtifact(owner: string, snapshotDigest: string, extension: string, payload: Buffer): Promise<string> {
-    const ownerDir = createHash('sha256').update(owner).digest('hex').slice(0, 24);
-    const targetDir = join(this.snapshotStorageRoot, ownerDir);
-    await mkdir(targetDir, { recursive: true, mode: 0o700 });
-    const fileName = `${snapshotDigest}${extension}`;
-    const targetPath = join(targetDir, fileName);
-    try {
-      // Snapshots with the same content share one payload. Touching it tells snapshot retention the payload is in use;
-      // retention moves a payload aside before deleting it, so a payload that is gone by now is written again below.
-      const touchedAt = new Date();
-      await utimes(targetPath, touchedAt, touchedAt);
-      return targetPath;
-    } catch {
-      const tmpPath = join(targetDir, `.${fileName}.${randomUUID()}.tmp`);
-      await writeFile(tmpPath, payload, { mode: 0o600 });
-      try {
-        await rename(tmpPath, targetPath);
-      } catch (err) {
-        await unlink(tmpPath).catch(() => {});
-        throw err;
-      }
-      return targetPath;
-    }
-  }
-
-  async capture(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<InputSnapshotRecord> {
+  async capture(
+    access: Access, model: PublishedOntology, raw: unknown, client?: Sql,
+    lockSchedule?: (tx: Sql) => Promise<void>,
+  ): Promise<InputSnapshotRecord> {
     const input = captureInputSnapshotSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
@@ -1965,7 +1944,7 @@ export class InputSnapshots {
     let snapshotDigest: string;
     let schema: ProbedSchema;
     let rowCount: number;
-    let storageUri: string;
+    let artifact: { extension: string; bytes: Buffer };
     let captureOptions: SnapshotCaptureOptions;
     let watermarkFrom: string | null = input.watermarkFrom ?? null;
     let watermarkTo: string | null = input.watermarkTo ?? null;
@@ -2020,7 +1999,7 @@ export class InputSnapshots {
         hasHeader: config.hasHeader,
         encoding: config.encoding,
       };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extname(resolvedPath) || '.csv', bytesToStore);
+      artifact = { extension: extname(resolvedPath) || '.csv', bytes: bytesToStore };
     } else if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
@@ -2059,7 +2038,7 @@ export class InputSnapshots {
       }
       if (rowCount > input.maxRows) throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
       snapshotDigest = createHash('sha256').update(payload).digest('hex');
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, extension, payload);
+      artifact = { extension, bytes: payload };
     } else if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
       const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
@@ -2100,7 +2079,7 @@ export class InputSnapshots {
       schema = fetched.schema;
       rowCount = finalRows.length;
       captureOptions = { storageFormat: 'ndjson', verifiedHttpRows: fetched.verifiedHttpRows };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', bytes);
+      artifact = { extension: '.ndjson', bytes };
     } else {
       const config = postgresReadOnlyConfigSchema.parse(connection.config);
       const baseSql = buildPostgresSourceSql(config);
@@ -2176,13 +2155,18 @@ export class InputSnapshots {
       watermarkFrom = captured.watermarkFrom;
       watermarkTo = captured.watermarkTo;
       captureOptions = { storageFormat: 'ndjson' };
-      storageUri = await this.persistArtifact(scopeOwner, snapshotDigest, '.ndjson', captured.bytes);
+      artifact = { extension: '.ndjson', bytes: captured.bytes };
     }
 
     const completeInput = connection.syncMode === 'snapshot' && input.watermarkFrom === undefined && input.watermarkTo === undefined
       && (connection.kind !== 'http_json' || (captureOptions.storageFormat === 'ndjson' && captureOptions.verifiedHttpRows === rowCount));
     const id = randomUUID();
-    return this.db.withOwner(access.actorOwner, async () => {
+    const ownerDir = createHash('sha256').update(scopeOwner).digest('hex').slice(0, 24);
+    const dir = join(this.snapshotStorageRoot, ownerDir);
+    const name = snapshotDigest + artifact.extension;
+    const storageUri = join(dir, name);
+    const pending = join(dir, `.${name}.${id}.pending`);
+    const save = async (client: Sql) => {
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.input_snapshots
           (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by, complete_input)
@@ -2223,6 +2207,31 @@ export class InputSnapshots {
       if (existingRecord.completeInput && !completeInput)
         throw new Conflict('Capture completeness differs from the existing observation; capture at a new observedAt');
       return existingRecord;
+    };
+    return this.db.withOwner(access.actorOwner, async () => {
+      let published = false;
+      const capture = async (tx: Sql) => {
+        // Never hold locks across upstream I/O. Retention uses the same path lock.
+        await lockPayload(this.db, tx, storageUri);
+        await lockSchedule?.(tx);
+        const snapshot = await save(tx);
+        await lockSchedule?.(tx);
+        published = await publishPayload(storageUri, pending, artifact.bytes);
+        await lockSchedule?.(tx);
+        return snapshot;
+      };
+      // A caller-owned transaction may still roll back. Leave its pending
+      // link for reconciliation after the transaction releases its lock.
+      if (client) return capture(client);
+      try {
+        const snapshot = await this.db.transaction(capture);
+        if (published) await unlink(pending).catch(() => {});
+        return snapshot;
+      } catch (error) {
+        // If cleanup itself fails, the pending name survives for the next sweep.
+        await reconcilePayload(this.db, pending, false, scopeOwner).catch(() => {});
+        throw error;
+      }
     });
   }
 

@@ -20,6 +20,8 @@
 1. **空间查询引擎（P4B）**：优先在 Rust DataFusion `kernel/` 内置纯 Rust 空间索引与谓词引擎，PostgreSQL 参考实现提供精确回退，不强依赖客户 PostgreSQL 安装 PostGIS 扩展。
 2. **双时态粒度（P4C）**：按 Object Type 显式声明 `bitemporal: true` 开启业务生效时间（`valid_from`/`valid_to`），其余类型维持轻量单时态历史。
 3. **入站推送安全基线（P1）**：首批支持 `hmac_sha256`（5 分钟防重放窗口）与 `bearer_token`，强制配置 `expires_at`、单 Listener 限流与独立管理授权 `ingest_listener`。
+   - 使用共享密钥包中的 `secretRef` 时，还须向创建者和投递时的监听器所有者授予精确的 `ingest_listener` 资源 `<ontology>/listener-secret/<binding>`。其中 `binding` 是运行时的 `digest([owner, datasource, authKind, secretRef])`，即对该字符串数组的紧凑 JSON 做 UTF-8 SHA-256，取小写十六进制。组织作用域使用 `org:<id>` 作为 owner。只为该租户入站用途专用的引用授予权限，勿复用计算或数据连接密钥。
+   - 升级前为已有外部引用配置上述授权。创建和投递均先校验授权，再查找密钥。撤销授权后投递返回 403。托管凭据沿用原有权限。
 4. **交付顺序**：Wave 1（P2 + P5A）→ Wave 2（P1 + P3）→ Wave 3（P4A–C）→ Wave 4（P5B）。
 
 ## Wave 1（0.4.0）实现边界与验收
