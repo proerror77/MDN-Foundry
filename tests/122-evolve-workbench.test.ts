@@ -189,6 +189,7 @@ test('A separate, confirmed branch submission reuses the exact handoff and rejec
   await click('准备本体分支');
   assert.deepEqual(calls, [['handoff-ontology', { session_id }]]);
   const prepared = {
+    requestedBy: run.created_by,
     workflowId: target.workflow_id, baseRevision: 1, runId: run.id, ontology: target.target_ontology,
     branchId: randomUUID(), branchRevision: 2, status: 'submitted', requiresIndependentApproval: true,
     candidateDigest: 'd'.repeat(64), trialReceiptId: run.foundry_receipt_id, trialReceiptDigest: run.foundry_receipt_digest,
@@ -196,9 +197,11 @@ test('A separate, confirmed branch submission reuses the exact handoff and rejec
   };
   replies.set('prepare-ontology', { ...prepared, runId: randomUUID() });
   await assert.rejects(click('确认提交分支'), /回执/);
+  replies.set('prepare-ontology', { ...prepared, requestedBy: 'another-user' });
+  await assert.rejects(click('确认提交分支'), /回执/);
   replies.set('prepare-ontology', prepared);
   await click('确认提交分支');
-  assert.deepEqual(calls.slice(1), Array(2).fill(['prepare-ontology', { session_id }]));
+  assert.deepEqual(calls.slice(1), Array(3).fill(['prepare-ontology', { session_id }]));
   assert.match(find('strong').children[0], /等待独立审批/);
   assert.equal(find('准备本体分支'), undefined);
   const untyped = await recommendations('proposal_ready', { kind: 'property' });

@@ -403,7 +403,8 @@ export function renderEvolveRecommendations(run, ctx, ui, aifdeFetch) {
     const result = reply?.result;
     if (reply?.run_id !== run.id || reply?.action !== action || !result ||
         (action === 'handoff-ontology' && (result.status !== 'submitted' || result.session_id !== body.session_id || !result.event_id)) ||
-        (action === 'prepare-ontology' && (!matchesTarget(result) || result.runId !== run.id || result.ontology !== state.ontology
+        (action === 'prepare-ontology' && (!matchesTarget(result) || result.runId !== run.id || result.requestedBy !== run.created_by
+          || result.ontology !== state.ontology
           || result.status !== 'submitted' || result.requiresIndependentApproval !== true || !uuidPattern.test(result.branchId)
           || result.branchRevision !== 2 || !digestPattern.test(result.candidateDigest) || result.candidateDigest === result.ontologyRelease
           || result.ontologyRelease !== impact.ontologyRelease || result.impactDigest !== impact.impactDigest
