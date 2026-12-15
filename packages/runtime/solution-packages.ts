@@ -23,6 +23,7 @@ import {
   type DataConnectionRecord,
 } from './data-connections.js';
 import type { Database, Sql } from './database.js';
+import type { ReviewedDwellContinuity } from './reviewed-dwell.js';
 import type { Bindings, Metadata, PublishedOntology } from './metadata.js';
 import { ontologyPackageSchema } from './ontology-packages.js';
 import { organizationIdSchema } from './organizations.js';
@@ -1353,7 +1354,7 @@ export class SolutionInstaller {
   }
 
   async activateUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, installationId: string,
-    evidenceIds: readonly string[] = []) {
+    evidenceIds: readonly string[] = [], reviewedDwell?: ReviewedDwellContinuity) {
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
       access.requireWriteScope(access.principal.owner);
@@ -1363,6 +1364,9 @@ export class SolutionInstaller {
       await publisher.refresh(tx);
       publisher.require(metadata.ontologyId, 'manage_definition', metadata.ontologyId);
       const guard = pending.details.evaluationGuard;
+      if (reviewedDwell && (!guard || pending.details.rollback || reviewedDwell.installationId !== pending.id
+        || reviewedDwell.targetRelease !== pending.ontologyRelease))
+        throw new Conflict('Reviewed dwell continuity requires the exact guarded Solution upgrade');
       if (pending.state === 'installed' && live.release === pending.ontologyRelease) {
         const activation = pending.details.evaluationActivation;
         if (guard && (!activation || activation.actor !== evaluationActor(access)
@@ -1439,6 +1443,7 @@ export class SolutionInstaller {
         }
         await metadata.activate(model.release, bindings, publisher, tx, {
           solutionInstallationId: pending.id,
+          reviewedDwell,
           expectedBundleDigest: bundle.bundleDigest,
         });
       });

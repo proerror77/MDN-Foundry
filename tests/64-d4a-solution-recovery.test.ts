@@ -5,7 +5,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
+import { advanceReviewedDwellQueue, type ReviewedDwellContinuity } from '../packages/runtime/reviewed-dwell.js';
 import { createHostApp } from '../apps/gateway/host.js';
 import { digest } from '../packages/core/identity.js';
 import { readConfig } from '../packages/core/config.js';
@@ -13,10 +15,10 @@ import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
-import { withScenarioEvaluation } from '../packages/runtime/functions.js';
+import { withScenarioEvaluation, type FunctionHandler } from '../packages/runtime/functions.js';
 import { trialScenariosSchema } from '../packages/runtime/scenario-evaluation.js';
 import { Database } from '../packages/runtime/database.js';
-import { Metadata } from '../packages/runtime/metadata.js';
+import { Metadata, PublishedOntology } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { SolutionInstaller, packageSolution, type SolutionInstallationRecord } from '../packages/runtime/solution-packages.js';
 import { OntologyClient, OntologyHttpError } from '../packages/sdk/client.js';
@@ -208,7 +210,7 @@ test('existing Solution alignment and guarded rollback across real HTTP and inde
   await assertOther();
 });
 
-test('guarded Solution evidence fences live writes, policy and Object Set drift across upgrade and rollback', async t => {
+async function guardedUpgrade(t: TestContext, dwell = false) {
   const f = await fixture();
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   const reader = new Database(url, f.schema);
@@ -226,12 +228,22 @@ test('guarded Solution evidence fences live writes, policy and Object Set drift 
     parameters: { type: 'object' as const, properties: { item: { type: 'object' as const } }, required: ['item'] },
     returns: { type: 'object' as const, properties: { name: { type: 'string' as const } }, required: ['name'] },
   };
-  const old = { ...definition('0.8.1'), functionTypes: [fn] };
-  const next = { ...definition('0.8.3'), functionTypes: [fn] };
-  const runtime = { ...assembleRuntime(f.db, [fn], new Map([[fn.apiName, withScenarioEvaluation(async (input, ctx) => {
+  const old: OntologyDocument = { ...definition('0.8.1'), functionTypes: [fn] };
+  const next: OntologyDocument = { ...definition('0.8.3'), functionTypes: [fn] };
+  if (dwell) {
+    for (const doc of [old, next]) {
+      doc.objectTypes[0]!.properties.state = { ...property, schema: { type: 'string', enum: ['pending', 'ready'] } };
+      addProcessLogs(doc, [{ type: 'Organization', property: 'state' }]);
+      doc.functionTypes.push({ ...fn, apiName: 'Advance', edits: true });
+      doc.actionTypes.push({ apiName: 'CheckDwell', description: 'Check a deferred object', parameters: fn.parameters,
+        objectParameters: { item: 'Organization' }, submissionCriteria: [], function: 'Advance' });
+    }
+    next.functionTypes.push({ ...fn, apiName: 'Unrelated' });
+  }
+  const runtime = { ...assembleRuntime(f.db, next.functionTypes, new Map<string, FunctionHandler>([[fn.apiName, withScenarioEvaluation(async (input, ctx) => {
     const object = await ctx.objects.read(input.item as { type: string; id: string });
     return { name: object.properties.name };
-  })]])), projectTaskResult: () => [] };
+  })], ['Advance', async () => ({})], ['Unrelated', async () => ({})]])), projectTaskResult: () => [] };
   const grants = [...businessGrants(new Ontology(next)), { resource: id, permission: 'manage_definition' as const },
     { resource: id, permission: 'edit_definition' as const }];
   await setGrants(f.db, owner.owner, grants);
@@ -278,7 +290,6 @@ test('guarded Solution evidence fences live writes, policy and Object Set drift 
     evaluationSuites: [{ ...suite, trialDigest: digest(trial), set: { id: set.id, revision: set.revision, digest: digest(set.set) } }],
   };
   type Prepared = { installation: SolutionInstallationRecord; preparedRelease: string; bundleDigest: string };
-  type Activated = { installation: SolutionInstallationRecord; ontologyRelease: string };
   const reason = (expected: string) => (error: unknown) =>
     error instanceof OntologyHttpError && error.status === 409 && (error.detail as { reason?: string })?.reason === expected;
   const stale = reason('SOLUTION_EVALUATION_STALE');
@@ -292,6 +303,15 @@ test('guarded Solution evidence fences live writes, policy and Object Set drift 
   const candidate = { package: sealed(next), overlay, ...pins };
   const prepared = await sdk.prepareSolutionUpgrade<Prepared>(candidate);
   assert.equal((await meta.get(prepared.preparedRelease)).projection, original.projection);
+  return { f, meta, access, runtime, options, reader, observed, original, anchor, write, item, host, client,
+    sdk, suite, pins, reason, stale, getEvidence, candidate, prepared, grants, independentAccess };
+}
+
+test('guarded Solution evidence fences live writes, policy and Object Set drift across upgrade and rollback', async t => {
+  const { f, reader, observed, original, anchor, write, item, host, client, sdk, suite, pins, reason,
+    stale, getEvidence, candidate, prepared, grants, independentAccess } = await guardedUpgrade(t);
+  type Prepared = typeof prepared;
+  type Activated = { installation: SolutionInstallationRecord; ontologyRelease: string };
   await assert.rejects(sdk.activateSolutionUpgrade(prepared.installation.id), stale);
   const expired = await getEvidence(prepared);
   await reader.query(`UPDATE ${reader.schema}.scenario_evaluation_runs SET created_at=now()-interval '11 minutes' WHERE id=$1`,
@@ -532,4 +552,105 @@ test('online successor storage gives the separate catalog append rights and refu
   await assert.rejects(append(tenant), /Only the trusted catalog/);
   const again = await upgradePublicationStorage(db, { mode: 'online' });
   assert.ok(again.skipped.includes('solution-alignment-runtime-successors'));
+});
+
+test('guarded Solution advances only the reviewed, untouched single-object dwell queue atomically', async t => {
+  const { f: { db, schema: s }, reader, meta, access, runtime, options, original, item, sdk, prepared, getEvidence }
+    = await guardedUpgrade(t, true);
+  const installer = new SolutionInstaller(db, options);
+  const target = await meta.get(prepared.preparedRelease);
+  assert.notDeepEqual(original.bindings, target.bindings);
+  const { installationId, evaluationEvidenceIds } = await getEvidence(prepared);
+  const process = { type: 'OrganizationStateLog', to: 'pending', dwellSeconds: 3600 };
+  const ruleId = randomUUID();
+  const effect = { action: 'CheckDwell', input: { item: { object: true } } };
+  await db.query(`INSERT INTO ${s}.object_rules(id,owner,ontology,name,body,revision,enabled)
+    VALUES ($1,$2,$3,'Deferred',$4,1,true)`, [ruleId, owner.owner, id, { process, effect }]);
+  const ids = [randomUUID(), randomUUID()];
+  const retried = randomUUID();
+  for (const [index, run] of [...ids, retried].entries()) {
+    const trigger = { ruleId, revision: 1, process, sequence: String(index + 1) };
+    await db.query(`INSERT INTO ${s}.workflow_runs(id,owner,ontology,release,request_id,digest,body,object_ref,scopes,process_trigger,available_at)
+      VALUES ($1,$2,$3,$4,'process-rule:'||$5,$5,$6,$7,'[]',$8,now()+interval '1 hour')`,
+    [run, owner.owner, id, original.release, digest(trigger), { name: 'Deferred', steps: [{ name: 'Action', ...effect }] }, item, trigger]);
+  }
+  await db.query(`INSERT INTO ${s}.workflow_runs(id,owner,ontology,release,request_id,digest,body,object_ref,scopes,state)
+    VALUES ($1,$2,$3,$4,'waiting',$5,$6,$7,'[]','waiting-approval')`,
+  [randomUUID(), owner.owner, id, original.release, digest('waiting'), { steps: [], proposal: { allowedActions: ['CheckDwell'] } }, item]);
+  const queue = async () => (await reader.query(`SELECT * FROM ${s}.workflow_runs ORDER BY id`)).rows;
+  await db.query(`UPDATE ${s}.workflow_runs SET state='failed',attempts=3,error='initial failure',updated_at=now() WHERE id=$1`, [retried]);
+  const snapshot = () => reader.transaction(async tx => {
+    await reader.query("SET LOCAL TIME ZONE 'UTC'", [], tx);
+    return (await reader.query<{ id: string; sha256: string }>(`SELECT w.id,
+      encode(sha256(convert_to(to_jsonb(w)::text,'UTF8')),'hex') AS sha256
+      FROM ${s}.workflow_runs w WHERE w.ontology=$1 AND state='pending' ORDER BY w.id`, [id], tx)).rows;
+  });
+  let calls = 0;
+  const review: ReviewedDwellContinuity = {
+    installationId, baseRelease: original.release, targetRelease: target.release, runs: await snapshot(),
+    async verifyDependency(dep) {
+      calls++;
+      assert.deepEqual(dep, { baseRelease: original.release, targetRelease: target.release, action: effect.action,
+        functionName: 'Advance', objectType: item.type, binding: original.bindings.functions.Advance });
+      return true;
+    },
+  };
+  const activate = (proof = review) => installer.activateUpgrade(access, meta, runtime, access, installationId, evaluationEvidenceIds, proof);
+  const blocked = /Reviewed dwell/;
+  // Native retry clears attempts and errors before the first step has written a receipt.
+  await sdk.service('retry_workflow', { id: retried });
+  assert.deepEqual((await reader.query(`SELECT state,attempts,error,updated_at<>created_at AS touched FROM ${s}.workflow_runs WHERE id=$1`,
+    [retried])).rows, [{ state: 'pending', attempts: 0, error: null, touched: true }]);
+  const refreshed = await snapshot();
+  assert.ok(refreshed.some(run => run.id === retried));
+  await assert.rejects(activate({ ...review, runs: refreshed }), blocked);
+  assert.equal(calls, 0);
+  await sdk.service('cancel_workflow', { id: retried });
+  const before = await queue();
+  await assert.rejects(sdk.activateSolutionUpgrade({ installationId, evaluationEvidenceIds }), withStatus(409, /unfinished workflows/));
+  await assert.rejects(activate({ ...review, targetRelease: original.release }), blocked);
+  await assert.rejects(activate({ ...review, runs: review.runs.slice(1) }), blocked);
+  await assert.rejects(activate({ ...review, runs: [review.runs[0]!, review.runs[0]!] }), blocked);
+  const drift = (document: OntologyDocument, bindings = target.bindings) => {
+    const changed = new PublishedOntology(document, target.release, target.projection, target.runtimeId, bindings);
+    return assert.rejects(db.transaction(tx => advanceReviewedDwellQueue(db, tx, original, changed, review)), blocked);
+  };
+  await drift(target.document, { ...target.bindings, functions: { ...target.bindings.functions, Advance: digest('changed') } });
+  const changed = structuredClone(target.document);
+  changed.actionTypes[0]!.description = 'Different action';
+  await drift(changed);
+  const other = structuredClone(target.document);
+  other.objectTypes[0]!.description = 'Different object';
+  await drift(other);
+  await reader.transaction(async tx => {
+    await reader.query(`SELECT 1 FROM ${s}.workflow_runs WHERE id=$1 FOR UPDATE`, [ids[0]], tx);
+    await assert.rejects(activate(), error => (error as { code?: string }).code === '55P03' || blocked.test(String(error)));
+  });
+  await db.query(`UPDATE ${s}.workflow_runs SET attempts=1 WHERE id=$1`, [ids[0]]);
+  await assert.rejects(activate({ ...review, runs: await snapshot() }), blocked);
+  await db.query(`UPDATE ${s}.workflow_runs SET attempts=0,available_at=available_at+interval '1 second' WHERE id=$1`, [ids[0]]);
+  await assert.rejects(activate(), blocked);
+  await db.query(`UPDATE ${s}.workflow_runs SET available_at=available_at-interval '1 second' WHERE id=$1`, [ids[0]]);
+  await db.query(`INSERT INTO ${s}.workflow_steps(run_id,position,action,input,requirements,request_id)
+    VALUES ($1,0,'CheckDwell','{}','[]','frozen')`, [ids[1]]);
+  await assert.rejects(activate(), blocked);
+  await db.query(`DELETE FROM ${s}.workflow_steps WHERE run_id=$1`, [ids[1]]);
+  await db.query(`UPDATE ${s}.object_rules SET enabled=false WHERE id=$1`, [ruleId]);
+  await assert.rejects(activate(), blocked);
+  await db.query(`UPDATE ${s}.object_rules SET enabled=true WHERE id=$1`, [ruleId]);
+  await assert.rejects(activate({ ...review, verifyDependency: async () => false }), blocked);
+  assert.equal(calls, 0);
+  // Fail after the queue write, at the installation commit boundary.
+  await db.query(`ALTER TABLE ${s}.solution_installations ADD CONSTRAINT fault
+    CHECK (id <> '${installationId}' OR state <> 'installed')`);
+  await assert.rejects(activate(), /fault/);
+  assert.equal(calls, 1);
+  assert.deepEqual(await queue(), before);
+  assert.equal((await meta.active()).release, original.release);
+  await db.query(`ALTER TABLE ${s}.solution_installations DROP CONSTRAINT fault`);
+  const result = await activate();
+  assert.equal(calls, 2);
+  assert.equal(result.installation.state, 'installed');
+  assert.equal((await meta.active()).release, target.release);
+  assert.deepEqual(await queue(), before.map(row => row.state === 'pending' ? { ...row, release: target.release } : row));
 });

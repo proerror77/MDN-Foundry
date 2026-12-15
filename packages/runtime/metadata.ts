@@ -22,6 +22,7 @@ import {
 } from './semantic-publication.js';
 import { migrateProjectionState } from './projection-migration.js';
 import { checkSavedObjectSets } from './object-set-compatibility.js';
+import { advanceReviewedDwellQueue, type ReviewedDwellContinuity } from './reviewed-dwell.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { webhookApprovalCapability } from './action-webhooks.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1496,6 +1497,7 @@ export class Metadata {
     transaction?: Sql,
     options?: {
       solutionInstallationId?: string;
+      reviewedDwell?: ReviewedDwellContinuity;
       expectedBundleDigest?: string;
       requiredComponent?: RequiredComponentBinding;
       online?: boolean;
@@ -1586,6 +1588,14 @@ export class Metadata {
         );
       }
 
+      const review = options?.reviewedDwell;
+      let advanced: string[] = [];
+      if (review) {
+        if (online || !transaction || !inPlace || !live || !prepared.solution_installation_id
+          || review.installationId !== prepared.solution_installation_id)
+          throw new Conflict('Reviewed dwell continuity requires a prepared in-place Solution upgrade');
+        advanced = await advanceReviewedDwellQueue(targetDb, client, live, model, review);
+      }
       if (online && live) await this.advanceOnlineQueue(targetDb, client, live, model);
       const blockingWorkflowStates = online
         ? ['failed']
@@ -1593,8 +1603,9 @@ export class Metadata {
           ? ['pending', 'working', 'failed', 'waiting-proposal']
           : ['pending', 'working', 'failed', 'waiting-proposal', 'waiting-approval'];
       const activeWorkflows = await targetDb.query(
-        `SELECT 1 FROM ${targetDb.schema}.workflow_runs WHERE ontology=$1 AND state = ANY($2::text[]) LIMIT 1`,
-        [model.document.id, blockingWorkflowStates],
+        `SELECT 1 FROM ${targetDb.schema}.workflow_runs WHERE ontology=$1 AND state = ANY($2::text[])
+         AND NOT (state='pending' AND release=$3 AND id=ANY($4::uuid[])) LIMIT 1`,
+        [model.document.id, blockingWorkflowStates, release, advanced],
         client,
       );
       if (activeWorkflows.rowCount) {
