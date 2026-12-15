@@ -243,7 +243,7 @@ test('A verified publication enables explicit monitoring and immutable human jud
   await click('验收未通过');
   assert.equal(calls.length, 3);
   await click('确认验收未通过');
-  assert.deepEqual(calls.at(-1), ['adjudicate_workflow_outcome', { workflowId: target.workflow_id, runId, accepted: false }]);
+  assert.deepEqual(calls.at(-1), ['adjudicate_workflow_outcome', { ...monitor, runId, accepted: false }]);
   await click('验收通过');
   state.ontology = 'OtherOrg';
   await assert.rejects(click('确认验收通过'), /范围/);

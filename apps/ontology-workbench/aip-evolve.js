@@ -360,14 +360,14 @@ function renderMonitor(ctx, target, assertCurrent) {
     if (!uuidPattern.test(runId)) throw new Error('请输入工作流执行 UUID。');
     const label = accepted ? '验收通过' : '验收未通过';
     confirm(label, `将为该工作流的执行 ${runId} 永久记录“${label}”。请核对执行结果，登记后不可修改。`,
-      () => send('adjudicate_workflow_outcome', { workflowId, runId, accepted }, '已登记业务判断 · ' + label));
+      () => send('adjudicate_workflow_outcome', { ...target, runId, accepted }, '已登记业务判断 · ' + label));
   };
   return element('div', {},
     element('p', {}, scope),
     element('div', { class: 'evolve-row-actions' },
       button('查看监控与告警', () => send('inspect_workflow_monitor', target, '监控状态与历史告警')),
       button('启用监控', () => configure(true)), button('停用监控', () => configure(false))),
-    field('人工业务验收', input, '填写已核实的工作流执行 ID，不能使用 Evolve 试验 ID。每次执行只能登记一次。'),
+    field('人工业务验收', input, '仅限当前对比的两次发布中已完成的工作流执行 ID，不能使用 Evolve 试验 ID。每次执行只能登记一次。'),
     element('div', { class: 'evolve-row-actions' },
       button('验收通过', () => judge(true)), button('验收未通过', () => judge(false))),
     receipt,

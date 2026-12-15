@@ -10,7 +10,7 @@ export const workflowMonitorSchema = inspectWorkflowAdoptionSchema.safeExtend({
   expectedGeneration: z.string().regex(/^[1-9][0-9]{0,18}$/).refine(s => BigInt(s) <= 9223372036854775807n),
 });
 export const configureMonitorSchema = workflowMonitorSchema.safeExtend({ enabled: z.boolean() });
-export const adjudicateOutcomeSchema = z.strictObject({ workflowId: id, runId: id, accepted: z.boolean() });
+export const adjudicateOutcomeSchema = workflowMonitorSchema.safeExtend({ runId: id, accepted: z.boolean() });
 type Target = z.output<typeof workflowMonitorSchema>;
 type Schedule = Target & { owner: string; principal: ScopedPrincipal };
 
@@ -61,10 +61,13 @@ export class WorkflowMonitors {
   }
 
   async adjudicate(access: Access, raw: unknown) {
-    const { workflowId, runId, accepted } = adjudicateOutcomeSchema.parse(raw);
+    const { runId, accepted, ...target } = adjudicateOutcomeSchema.parse(raw);
     const db = this.db;
     return db.transaction(async client => {
       const owner = await this.scope(access, client, true);
+      // Hold the publication lock through insertion, including on re-publication of the same revision.
+      const report = await inspectWorkflowAdoption(db, this.metadata, this.ontology, access, target, client);
+      if (!report.baseline || !report.candidate) throw new Conflict('Requires adjacent verified publications');
       const { rows: [run] } = await db.query(`
         SELECT r.id FROM ${db.schema}.workflow_runs r
         JOIN ${db.schema}.workflow_publications p ON p.workflow_id=r.workflow_id AND p.owner=r.owner
@@ -73,13 +76,14 @@ export class WorkflowMonitors {
         JOIN ${db.schema}.workflow_revisions v ON v.workflow_id=p.workflow_id AND v.owner=p.owner
           AND v.ontology=p.ontology AND v.revision=p.revision AND v.body_digest=p.body_digest AND v.body=r.body
         WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.id=$4
+          AND p.generation IN ($5::bigint,$6::bigint) AND p.release=$7
           AND r.state='completed' AND r.attempts>0 AND p.kind IN ('publish','rollback') FOR SHARE OF r`,
-      [owner, this.ontology, workflowId, runId], client);
+      [owner, this.ontology, target.workflowId, runId, report.baseline.generation, report.candidate.generation, report.release], client);
       if (!run) throw new NotFound('Completed published run unavailable');
       const saved = await db.query(`INSERT INTO ${db.schema}.workflow_outcomes(owner,ontology,run_id,accepted,reviewer)
         VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [owner, this.ontology, runId, accepted, access.actorOwner], client);
       if (!saved.rowCount) throw new Conflict('Run already adjudicated');
-      return { workflowId, runId, accepted, reviewer: access.actorOwner };
+      return { ...target, runId, accepted, reviewer: access.actorOwner };
     });
   }
 

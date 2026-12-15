@@ -56,8 +56,8 @@ async function setup(t: TestContext) {
     capabilities.effects, capabilities.actions, document.id);
   const configure = (enabled: boolean) => services.get('configure_workflow_monitor')!.invoke(principal, { ...input, enabled });
   const inspect = (who = principal): Promise<any> => services.get('inspect_workflow_monitor')!.invoke(who, input);
-  const label = (runId: string, accepted: boolean) => services.get('adjudicate_workflow_outcome')!
-    .invoke(principal, { runId, workflowId:id, accepted });
+  const label = (runId: string, accepted: boolean, target = input) => services.get('adjudicate_workflow_outcome')!
+    .invoke(principal, { ...target, runId, accepted });
   const worker = () => new Worker(new Tasks(db, metadata), { async run() { throw new Error('Unexpected model execution'); } },
     undefined, undefined, undefined, undefined, new WorkflowMonitors(db, metadata, document.id));
   const due = () => db.query(`UPDATE ${db.schema}.workflow_monitor_schedule SET due_at=now() WHERE workflow_id=$1`, [id]);
@@ -66,15 +66,17 @@ async function setup(t: TestContext) {
     assert.equal(await automation.runOne(), true);
     return admitted.id;
   };
-  return { db, model, id, configure, inspect, label, worker, due, run, candidate, publish, grants, submit };
+  return { db, model, id, input, configure, inspect, label, worker, due, run, candidate, publish, grants, submit };
 }
 
 test('Worker monitors business outcomes across restarts and reports one internal alert per generation', async t => {
   const { db, id, configure, inspect, label, worker, due, run, candidate, publish, submit } = await setup(t);
   await assert.rejects(inspect(), NotFound);
   await assert.rejects(configure(true), Conflict);
-  for (let i=0; i<3; i++) await label(await run(1), true);
+  const baseline: string[] = [];
+  for (let i=0; i<3; i++) baseline.push(await run(1));
   await candidate();
+  for (const runId of baseline) await label(runId, true);
   await assert.rejects(label(await run(2, true), true), NotFound);
   const runs: string[] = [];
   for (let i=0; i<3; i++) runs.push(await run(2));
@@ -127,6 +129,7 @@ test('Worker monitors business outcomes across restarts and reports one internal
   await configure(true);
   assert.equal((await inspect()).report, null);
   await tick();
+  await assert.rejects(label((await submit(2)).id, false), NotFound);
   await publish(2);
   assert.equal((await inspect()).report, null);
   await due();
@@ -134,7 +137,25 @@ test('Worker monitors business outcomes across restarts and reports one internal
   assert.equal((await inspect()).stopped, 'stale_publication');
   await due();
   assert.equal(await tick(), false);
-  await assert.rejects(label((await submit(2)).id, false), NotFound);
+});
+
+test('Human judgments require the displayed pair and exclude older runs of the same revision', async t => {
+  const { id, input, label, run, candidate, publish } = await setup(t);
+  const prior = await run(1);
+  await publish(1);
+  const baseline = await run(1);
+  await candidate();
+  const current = await run(2);
+  const pair = { ...input, expectedGeneration:'3' };
+  await assert.rejects(label(baseline, true), Conflict);
+  await assert.rejects(label(current, true, { ...pair, baseRevision:4 }), Conflict);
+  await assert.rejects(label(prior, true, pair), NotFound);
+  assert.deepEqual(await label(baseline, true, pair), {
+    workflowId:id, baseRevision:1, candidateRevision:2, expectedGeneration:'3',
+    runId:baseline, accepted:true, reviewer:principal.owner,
+  });
+  await publish(2);
+  await assert.rejects(label(current, true, pair), Conflict);
 });
 
 test('Workers retry transient failures without stale recommendations and stop after revocation', async t => {
