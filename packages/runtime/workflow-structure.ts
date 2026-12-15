@@ -40,6 +40,7 @@ export function describeStructure(model: PublishedOntology, targetType: string, 
   const properties = new Set<string>();
   const edges: { from: string; to: string; parameter: string }[] = [];
   for (const step of candidate.steps) {
+    if (step.when) properties.add(step.when.property);
     const action = model.action(step.action);
     if (action.effects?.length || action.rules?.some(rule => rule.op === 'applyScenario' || rule.op === 'reviewScenario'))
       throw new Conflict('Workflow structure previews cannot dispatch effects, review or merge Scenarios');
