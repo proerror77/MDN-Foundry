@@ -34,9 +34,8 @@ export const evolveBranchSchema = z.strictObject({
 /** A bounded definition edit. Never accepts an arbitrary branch body or a release to activate. */
 export async function prepareEvolveBranch(
   db: Database, metadata: Metadata, bindings: Bindings, governance: Governance, trials: WorkflowTrials, bundles: CandidateBundles,
-  ontology: string, access: Access, raw: unknown,
+  ontology: string, access: Access, input: z.output<typeof evolveBranchSchema>,
 ) {
-  const input = evolveBranchSchema.parse(raw);
   const { workflowId, runId, baseRevision, ontologyRelease, change, trialReceiptId, trialReceiptDigest } = input;
   const owner = access.principal.owner;
   requireScope(access.principal, 'ontology:read');
@@ -67,7 +66,7 @@ export async function prepareEvolveBranch(
   };
   const expected = new Ontology(body);
   const identity = { owner, ontology, id: workflowId };
-  return db.withOwner(owner, () => db.transaction(async client => {
+  return db.withOwner(access.actorOwner, () => db.transaction(async client => {
     const current = await metadata.active(ontology, client, true);
     const head = await lockWorkflowHead(db, client, identity, owner);
     const snapshot = await readWorkflowRevision(db, identity, baseRevision, client);
@@ -90,22 +89,24 @@ export async function prepareEvolveBranch(
     const binding = digest({ input, ontology, project, owner, actor: access.actorOwner, generation: head.publication_generation });
     const lookup = async () => (await db.query<{
       id: string; revision: number; state: string; candidate: string; evolve_binding: string;
-      body: unknown; base_release: string;
-    }>(`SELECT id, revision, state, candidate, evolve_binding, body, base_release
+      body: unknown; base_release: string; project: string | null; evolve_actor: string;
+    }>(`SELECT id, revision, state, candidate, evolve_binding, body, base_release, project, evolve_actor
       FROM ${db.schema}.ontology_branches WHERE author=$1 AND ontology=$2 AND evolve_run_id=$3 FOR UPDATE`,
     [owner, ontology, runId], client)).rows[0];
     // The publication lock serializes retries for this workflow. The unique key also
     // prevents the same run being reused across different workflows.
     let branch = await lookup();
     if (!branch) {
-      const candidate = await metadata.prepare(body, bindings, access, undefined, undefined, { client });
+      const target = project ? resource(ontology, 'project', project) : undefined;
+      const candidate = await metadata.prepare(body, bindings, access, undefined, target, { client });
       await db.query(`INSERT INTO ${db.schema}.ontology_branches
-        (id,ontology,name,author,base_release,body,revision,state,candidate,evolve_run_id,evolve_binding,project)
-        VALUES ($1,$2,$3,$4,$5,$6,2,'submitted',$7,$8,$9,$10)`,
-      [randomUUID(), ontology, 'Evolve ' + runId, owner, ontologyRelease, body, candidate.release, runId, binding, project], client);
+        (id,ontology,name,author,base_release,body,revision,state,candidate,evolve_run_id,evolve_binding,project,evolve_actor)
+        VALUES ($1,$2,$3,$4,$5,$6,2,'submitted',$7,$8,$9,$10,$11)`,
+      [randomUUID(), ontology, 'Evolve ' + runId, owner, ontologyRelease, body, candidate.release, runId, binding, project, access.actorOwner], client);
       branch = await lookup();
     }
     if (!branch || branch.evolve_binding !== binding || branch.base_release !== ontologyRelease
+        || branch.project !== project || branch.evolve_actor !== access.actorOwner
         || branch.revision !== 2 || branch.state !== 'submitted' || !branch.candidate
         || digest(branch.body) !== digest(body) || (await metadata.get(branch.candidate, client)).digest !== expected.digest)
       throw new Conflict('The Evolve branch or its input has changed');

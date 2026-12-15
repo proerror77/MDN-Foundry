@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { businessGrants, setGrants } from '../packages/runtime/access.js';
+import { businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { setModelClearance } from '../packages/runtime/model-egress.js';
 import { ontologyServices } from '../packages/runtime/services.js';
@@ -62,6 +62,9 @@ test('Evolve verifies live trial and impact, stages one property and requires a 
   const services = ontologyServices(f.db, f.metadata, { ...runtime, projectTaskResult: x => x }, runtime.functions,
     runtime.effects, runtime.actions, doc.id, { workflowLlmDriver: driver });
   const call = (name: string, input: unknown, actor = principal): Promise<any> => services.get(name)!.invoke(actor, input);
+  const project = 'IntakeProject';
+  await call('project', { ontology: doc.id, id: project, name: 'Intake' });
+  await call('assign_project', { ontology: doc.id, project, resources: [resource(doc.id, 'object', targetType)] });
   const { id: workflowId, revision: baseRevision } = await call('save_workflow', {
     name: 'Intake', steps: [], proposal: {
       name: 'Classify', goal: 'Review record', actions: ['Rename'], functions: ['Validate'],
@@ -97,6 +100,7 @@ test('Evolve verifies live trial and impact, stages one property and requires a 
   assert.equal(first.requiresIndependentApproval, true);
   assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.ontology_branches`)).rowCount, 1);
   const branch = await call('get_branch', { id: first.branchId });
+  assert.equal(branch.project, project);
   assert.equal(branch.candidate, first.candidateDigest);
   assert.equal(branch.revision, first.branchRevision);
   const candidate = await f.metadata.get(branch.candidate);
@@ -110,6 +114,10 @@ test('Evolve verifies live trial and impact, stages one property and requires a 
   await assert.rejects(call('prepare_evolve_ontology_branch', request, { ...principal, owner: 'other-owner' }));
   await call('publish_workflow', publication);
   await assert.rejects(submit(), /input has changed/);
+  await call('review_branch', { id: branch.id, revision: branch.revision, release: branch.candidate },
+    { ...principal, owner: 'other-owner' });
+  assert.equal((await call('get_branch', { id: branch.id })).state, 'approved');
+  assert.equal((await f.metadata.active()).release, model.release);
   await setGrants(f.db, principal.owner, businessGrants(model));
   await assert.rejects(submit({ runId: randomUUID() }));
 });
