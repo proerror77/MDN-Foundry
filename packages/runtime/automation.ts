@@ -477,6 +477,9 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS actor_owner text;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS workflow_revision integer;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS workflow_llm_digest text;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS publication_generation bigint;
+    CREATE INDEX IF NOT EXISTS workflow_runs_publication ON ${db.schema}.workflow_runs
+      (owner, ontology, workflow_id, publication_generation) WHERE publication_generation IS NOT NULL;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_context jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_evidence jsonb;
     ALTER TABLE ${db.schema}.tasks ADD COLUMN IF NOT EXISTS cognitive_tool_calls integer NOT NULL DEFAULT 0;
@@ -1541,15 +1544,17 @@ export class Automation {
     return this.db.transaction(async (client) => {
       await this.active(model, client);
       let workflow;
+      let publicationGeneration: string | null = null;
       if (publishedRevision !== undefined) {
-        const { rows:[published] }=await this.db.query<PublishedWorkflowRow>(
-          `SELECT id,published_body,published_revision,published_release,published_target FROM ${this.db.schema}.workflows
+        const { rows:[published] }=await this.db.query<RuleWorkflowPublication>(
+          `SELECT id,published_body,published_revision,published_release,published_target,publication_generation::text FROM ${this.db.schema}.workflows
             WHERE id=$1 AND ontology=$2 AND published_revision=$3 AND published_body IS NOT NULL FOR SHARE`,
           [input.workflow,model.document.id,publishedRevision],client);
         if (!published) throw new NotFound('Published workflow revision is unavailable');
         if (published.published_target !== input.object.type) throw new Conflict('Select an object of the published workflow target type');
         const definition = await this.checkPublishedWorkflow(access,model,published,client);
         if (definition.proposal?.llm) throw new Conflict('Configured Workflows require a published Rule trigger');
+        publicationGeneration = published.publication_generation;
         workflow={body:published.published_body,revision:published.published_revision};
       } else {
         workflow=await readWorkflowRecord(this.db,{
@@ -1569,7 +1574,7 @@ export class Automation {
         release: model.release,
       });
       const inserted = await this.db.query(
-        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
+        `INSERT INTO ${this.db.schema}.workflow_runs(id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,workflow_revision,publication_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(owner,request_id) DO NOTHING RETURNING id`,
         [
           randomUUID(),
           access.principal.owner,
@@ -1582,6 +1587,8 @@ export class Automation {
           workflow.body,
           input.object,
           encodePrincipalScopes(access.principal),
+          publishedRevision ?? null,
+          publicationGeneration,
         ],
         client,
       );
@@ -2075,10 +2082,10 @@ export class Automation {
             const pin = configured ? pinWorkflowLlm(publication.id, publication.published_revision, plan.release, publication.published_body) : null;
             const inserted = await this.db.query(
               `INSERT INTO ${this.db.schema}.workflow_runs(
-                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest
+                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest,publication_generation
                )
                SELECT u.id,u.owner,u.actor_owner,u.ontology,u.release,u.request_id,u.digest,u.workflow_id,
-                      u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth,$15,$16
+                      u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth,$15,$16,$17
                FROM unnest(
                  $1::uuid[],$2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::uuid[],
                  $9::jsonb[],$10::jsonb[],$11::jsonb[],$12::timestamptz[],$13::jsonb[],$14::integer[]
@@ -2102,6 +2109,7 @@ export class Automation {
                 plan.runsToInsert.map(r => r.triggerDepth),
                 publication?.published_revision ?? null,
                 pin,
+                publication?.publication_generation ?? null,
               ],
               tx,
             );

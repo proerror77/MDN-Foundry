@@ -16,6 +16,7 @@ import {
 } from './entity-resolution.js';
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
 import { Automation, previewWorkflowStructureSchema, stageWorkflowStructureSchema, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
+import { inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
 import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema, inspectWorkflowRevisionsSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
 import {
@@ -769,6 +770,9 @@ export function ontologyServices(
     register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
       workflowHistoryPageSchema, false, (a, input) => workflowHistory.listPublications(a, input), httpOnly);
   }
+  register('inspect_workflow_adoption',
+    'Compare scoped runs pinned to a Workflow publication and its previous generation. Returns advice only.',
+    inspectWorkflowAdoptionSchema, false, (a, input) => inspectWorkflowAdoption(db, metadata, ontologyId, a, input));
   register('inspect_workflow_revisions',
     'Read recorded Workflow revision metadata, optional immutable snapshot, and bounded diff under definition-editing permissions.',
     inspectWorkflowRevisionsSchema, false, (a, input) => workflowHistory.inspectRevisions(a, input));
