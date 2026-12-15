@@ -116,6 +116,68 @@ async function lab(t: TestContext) {
   return { f, metadata, model, owner, access, options, snapshots, pipelines, snapshotDir, inputDir, write, connect, capture };
 }
 
+test('expired observations cannot republish or read bytes shared by fresh observations or another owner', async t => {
+  const { f, model, access, options, snapshots, snapshotDir, connect, write, capture } = await lab(t);
+  const body = 'id,code,etaHours\na1,A-1,1\n';
+  const observedAt = '2026-01-01T00:00:00Z';
+  await connect('replay', body);
+  const original = await capture('replay', observedAt);
+  write('replay.csv', 'id,code,etaHours\na1,A-1,2\n');
+  await capture('replay', '2026-01-02T00:00:00Z');
+  const retention = new SnapshotPayloadRetention(f.db, snapshotDir);
+  const prune = (days: number) => retention.prune({ days: 1, now: new Date(Date.now() + days * DAY) });
+  assert.equal((await prune(7)).expired.snapshots, 1);
+  assert.ok(!existsSync(original.storageUri));
+  write('replay.csv', body);
+
+  const other = 'second-owner';
+  await setGrants(f.db, other, [
+    ...businessGrants(model),
+    { resource: ontology.id, permission: 'manage_definition' },
+    { resource: resource(ontology.id, 'datasource', 'ShipmentFeed'), permission: 'ingest_source' },
+  ]);
+  const peer = await Access.load(f.db, { owner: other, scopes: ['ontology:read', 'ontology:write'] });
+  await new DataConnections(f.db, options).register(peer, model, {
+    name: 'replay', kind: 'file_csv', datasource: 'ShipmentFeed', config: { path: 'replay.csv' },
+  });
+  const rejectReplay = () => assert.rejects(capture('replay', observedAt), /payload expired.*new observedAt/);
+  const [foreign] = await Promise.all([
+    snapshots.capture(peer, model, { connectionName: 'replay', observedAt }),
+    rejectReplay(), rejectReplay(),
+  ]);
+  assert.equal(foreign.snapshotDigest, original.snapshotDigest);
+  assert.notEqual(foreign.storageUri, original.storageUri);
+  await prune(14);
+  assert.ok(!existsSync(original.storageUri));
+  assert.equal((await snapshots.get(access, model, original.id)).id, original.id);
+  const active = await f.db.query(
+    `SELECT id FROM ${f.db.schema}.input_snapshots WHERE storage_uri=$1 AND payload_expired_at IS NULL`,
+    [original.storageUri],
+  );
+  assert.equal(active.rowCount, 0);
+  assert.equal((await snapshots.readAllRows(peer, model, foreign.id)).rows.length, 1);
+  await assert.rejects(snapshots.readAllRows(access, model, foreign.id), /not found/);
+  const preview = () => snapshots.previewRows(access, model, { snapshotId: original.id, limit: 1 });
+  await assert.rejects(preview(), /payload expired under snapshot retention/);
+
+  const freshAt = '2026-01-03T00:00:00Z';
+  const [fresh, duplicate] = await Promise.all([
+    capture('replay', freshAt), capture('replay', freshAt), rejectReplay(), prune(14),
+  ]);
+  assert.notEqual(fresh.id, original.id);
+  assert.equal(fresh.storageUri, original.storageUri);
+  assert.equal(fresh.id, duplicate.id);
+  assert.notEqual(fresh.duplicate, duplicate.duplicate);
+  const old = new Date('2020-01-01T00:00:00Z');
+  utimesSync(fresh.storageUri, old, old);
+  await rejectReplay();
+  assert.equal(statSync(fresh.storageUri).mtimeMs, old.getTime(), 'rejected replay must not extend retention');
+  await prune(14);
+  assert.equal((await snapshots.readAllRows(access, model, fresh.id)).rows.length, 1);
+  await assert.rejects(preview(), /payload expired under snapshot retention/);
+  await assert.rejects(snapshots.readAllRows(access, model, original.id), /payload expired under snapshot retention/);
+});
+
 test('snapshot payload retention removes expired payload files and keeps the snapshot records', async t => {
   const { f, model, owner, access, snapshots, pipelines, snapshotDir, inputDir, write, connect, capture } = await lab(t);
   const s = f.db.schema;
