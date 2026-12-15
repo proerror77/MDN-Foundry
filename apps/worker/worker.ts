@@ -13,7 +13,7 @@ import { ProviderBudgetExceeded } from '../../packages/runtime/provider-budgets.
 import { PermanentDeliveryError, RetryableDeliveryError } from '../../packages/runtime/agents-session-bridge.js';
 
 type TaskLane = 'scheduled' | 'interactive';
-type WorkerLane = TaskLane | 'pipeline-sync';
+type WorkerLane = TaskLane | 'pipeline-sync' | 'workflow-monitor';
 
 function workerBackoffMs(consecutiveErrors: number): number {
   return Math.min(30_000, 250 * (2 ** Math.min(Math.max(0, consecutiveErrors - 1), 7)));
@@ -31,10 +31,12 @@ export class Worker {
     private readonly scheduledRunner?: { run(task: Task, signal: AbortSignal): Promise<unknown> },
     deadLetterReapIntervalMs = Math.max(100, Number(foundryEnv('TASK_REAP_INTERVAL_MS') ?? 5000) || 5000),
     private readonly pipelineSync?: { tickOne(): Promise<unknown> },
+    private readonly monitors?: { tickOne(): Promise<boolean> },
   ) {
     this.deadLetterReapIntervalMs = deadLetterReapIntervalMs;
   }
   async runOne(lane?: WorkerLane): Promise<boolean> {
+    if (lane === 'workflow-monitor') return this.monitors?.tickOne() ?? false;
     if (lane === 'pipeline-sync') {
       return this.runPipelineSyncOne();
     }
@@ -178,6 +180,7 @@ export class Worker {
         // Pipeline syncs run on their own dedicated loop so slow data syncs never starve scheduled_actions or interactive tasks.
         consumers.push(this.consumePipelineSync(ensureListener));
       }
+      if (this.monitors) consumers.push(this.consumeMonitors());
       consumers.push(this.reapDeadLettersLoop(ensureListener));
       await Promise.all(consumers);
     } finally {
@@ -249,6 +252,16 @@ export class Worker {
         }));
         await this.waitOrWake(backoffMs);
       }
+    }
+  }
+  private async consumeMonitors() {
+    while (!this.controller.signal.aborted) {
+      try {
+        if (await this.runOne('workflow-monitor')) continue;
+      } catch {
+        console.error('Workflow monitor observation failed, retry scheduled');
+      }
+      if (!this.controller.signal.aborted) await this.waitOrWake(5000);
     }
   }
   private async consumePipelineSync(ensureListener?: () => void) {

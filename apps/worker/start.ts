@@ -3,6 +3,7 @@ import { checkInstallation, openInstallation } from '../../packages/runtime/open
 import { Tasks } from '../../packages/runtime/tasks.js';
 import { OntologyAgent, type AgentDriver } from '../../packages/runtime/agent.js';
 import { configuredMdnAgentsSessionBridge, type MdnAgentsSessionBridge } from '../../packages/runtime/agents-session-bridge.js';
+import { WorkflowMonitors } from '../../packages/runtime/workflow-monitors.js';
 import { Worker } from './worker.js';
 import { ScheduledActions, ScheduledActionRunner } from '../../packages/runtime/scheduled-actions.js';
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
@@ -64,6 +65,7 @@ export function createWorker(
     new ScheduledActionRunner(db, metadata, tasks, capabilities.actions),
     undefined,
     pipelineSync ? { tickOne: () => pipelineSync.tickOne(metadata) } : undefined,
+    new WorkflowMonitors(db, metadata, metadata.ontologyId),
   );
 }
 

@@ -18,6 +18,7 @@ import {
 import { Applications, objectViewSchema, graphSchema, mapSchema } from './applications.js';
 import { Automation, previewWorkflowStructureSchema, stageWorkflowStructureSchema, processBindingsSchema, saveRuleSchema, runWorkflowSchema, automationPreviewSchema, publishWorkflowSchema, rollbackWorkflowSchema, withdrawWorkflowSchema, runPublishedWorkflowSchema, createWorkflowCandidateSchema, publishWorkflowCandidateSchema } from './automation.js';
 import { inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
+import { WorkflowMonitors, workflowMonitorSchema, configureMonitorSchema, adjudicateOutcomeSchema } from './workflow-monitors.js';
 import { WorkflowHistory, workflowHistoryPageSchema, workflowRevisionSchema, workflowRevisionDiffSchema, inspectWorkflowRevisionsSchema } from './workflow-history.js';
 import type { WorkflowLlmDriver } from './workflow-llm.js';
 import {
@@ -771,6 +772,13 @@ export function ontologyServices(
     register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
       workflowHistoryPageSchema, false, (a, input) => workflowHistory.listPublications(a, input), httpOnly);
   }
+  const workflowMonitors = new WorkflowMonitors(db, metadata, ontologyId);
+  register('configure_workflow_monitor', 'Enable or disable internal observation of an exact Workflow publication.',
+    configureMonitorSchema, true, (a, input) => workflowMonitors.configure(a, input), { httpOnly: true });
+  register('inspect_workflow_monitor', 'Read the last worker observation and deduplicated alert history. Never rolls back.',
+    workflowMonitorSchema, false, (a, input) => workflowMonitors.inspect(a, input));
+  register('adjudicate_workflow_outcome', 'Record one immutable business acceptance judgment on a completed published run.',
+    adjudicateOutcomeSchema, true, (a, input) => workflowMonitors.adjudicate(a, input), { httpOnly: true });
   register('inspect_workflow_adoption',
     'Compare scoped runs pinned to a Workflow publication and its previous generation. Returns advice only.',
     inspectWorkflowAdoptionSchema, false, (a, input) => inspectWorkflowAdoption(db, metadata, ontologyId, a, input));

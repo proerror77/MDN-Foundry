@@ -29,6 +29,8 @@ type Counts = {
   failed: number;
   canceled: number;
   meanLatencyMs: number | null;
+  adjudicated: number;
+  accepted: number;
   priced: number;
   meanCostUsd: number | null;
 };
@@ -46,8 +48,11 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
            count(*) FILTER (WHERE r.state='canceled')::int AS canceled,
            avg(extract(epoch from r.updated_at-r.created_at)*1000)
              FILTER (WHERE r.state='completed' AND r.attempts > 0)::float8 AS "meanLatencyMs",
+           count(o.run_id) FILTER (WHERE r.state='completed' AND r.attempts > 0)::int AS adjudicated,
+           count(o.run_id) FILTER (WHERE r.state='completed' AND r.attempts > 0 AND o.accepted)::int AS accepted,
            count(cost.usd)::int AS priced, avg(cost.usd)::float8 AS "meanCostUsd"
     FROM ${db.schema}.workflow_runs r
+    LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
     LEFT JOIN LATERAL (
       SELECT sum((e.event->>'actualCostMicrousd')::numeric)/1000000 AS usd
       FROM ${db.schema}.execution_trace e
@@ -67,7 +72,8 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
   const outcomes = counts.completed + counts.failed;
   return {
     generation: publication.generation, revision: publication.revision, bodyDigest: publication.bodyDigest,
-    ...counts, outcomes, failureRate: outcomes ? counts.failed / outcomes : null,
+    ...counts, acceptanceRate: counts.adjudicated ? counts.accepted / counts.adjudicated : null,
+    outcomes, failureRate: outcomes ? counts.failed / outcomes : null,
     meanCostUsd: counts.priced === counts.completed ? counts.meanCostUsd : null,
   };
 }
@@ -75,9 +81,13 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
 type Metrics = Awaited<ReturnType<typeof measure>>;
 const minOutcomes = 3;
 
-// These are operational signals for a human reviewer, not judgments of business correctness.
+// A completed run contributes to business acceptance only after explicit human adjudication.
 function regressions(base: Metrics, candidate: Metrics) {
   const reasons: string[] = [];
+  if (Math.min(base.adjudicated, candidate.adjudicated) >= minOutcomes
+      && (base.accepted * candidate.adjudicated - candidate.accepted * base.adjudicated) * 10
+        >= base.adjudicated * candidate.adjudicated)
+    reasons.push('business_acceptance');
   if (base.failureRate !== null && candidate.failureRate !== null && candidate.failureRate >= base.failureRate + 0.1)
     reasons.push('failure_rate');
   if (Math.min(base.completed, candidate.completed) >= minOutcomes) {
@@ -90,7 +100,7 @@ function regressions(base: Metrics, candidate: Metrics) {
   return reasons;
 }
 
-export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown) {
+export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown, tx?: Sql) {
   const input = inspectWorkflowAdoptionSchema.parse(raw);
   const { workflowId, baseRevision, candidateRevision } = input;
   requireScope(access.principal, 'ontology:read');
@@ -98,7 +108,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
   const { owner } = access.principal;
   access.require(ontology, 'manage_definition', ontology, true);
   access.requireWriteScope(owner);
-  return db.transaction(async client => {
+  const inspect = async (client: Sql) => {
     await db.setOwner(client, owner);
     const { release } = await metadata.active(ontology, client, true);
     const scope = { workflowId, owner, ontology, release };
@@ -110,12 +120,13 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
         WHERE owner=$1 AND ontology=$2 AND id=$3 AND body->>'kind' IS NULL FOR SHARE`,
     [owner, ontology, workflowId], client);
     await access.refresh(client);
+    access.require(ontology, 'manage_definition', ontology, true);
     access.requireWriteScope(owner);
     if (!head) throw new NotFound('Workflow is unavailable');
     const report = {
       workflowId, baseRevision, candidateRevision, release,
       publicationGeneration: head.generation, publishedRevision: head.revision,
-      baseline: null, candidate: null, rollback: null, reasons: [] as string[], minOutcomes,
+      businessStatus: 'insufficient_evidence', baseline: null, candidate: null, rollback: null, reasons: [] as string[], minOutcomes,
     };
     if (head.revision !== candidateRevision || head.release !== release || !head.target
         || (input.expectedGeneration && head.generation !== input.expectedGeneration))
@@ -149,12 +160,16 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
       return { ...report, candidate, baseline, status: 'insufficient_evidence' };
     const reasons = regressions(baseline, candidate);
     return {
-      ...report, baseline, candidate, reasons, status: reasons.length ? 'regression' : 'consumed',
+      ...report, baseline, candidate, reasons,
+      businessStatus: Math.min(baseline.adjudicated, candidate.adjudicated) < minOutcomes
+        ? 'insufficient_evidence' : reasons.includes('business_acceptance') ? 'regression' : 'measured',
+      status: reasons.length ? 'regression' : 'consumed',
       rollback: reasons.length ? {
         service: 'rollback_workflow', requiresHumanApproval: true,
         // An authorized operator must add a fresh requestId and execute the separately guarded service.
         input: { id: workflowId, revision: baseRevision, targetType: head.target, expectedGeneration: head.generation },
       } : null,
     };
-  });
+  };
+  return tx ? inspect(tx) : db.transaction(inspect);
 }
