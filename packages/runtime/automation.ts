@@ -1,3 +1,5 @@
+import { checkPolicy, promoteWorkflowGraphSchema, verifyImprovement, type GraphProvenance } from './workflow-graph-policy.js';
+import { publicationHistory } from './workflow-evidence.js';
 import { describeStructure, structuralDraft } from './workflow-structure.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { randomUUID } from 'node:crypto';
@@ -1177,16 +1179,17 @@ export class Automation {
     });
   }
 
-  async rollbackWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
+  async rollbackWorkflow(access: Access, model: PublishedOntology, raw: unknown, tx?: Sql) {
     const input = rollbackWorkflowSchema.parse(raw), ontology = model.document.id;
     requireScope(access.principal, 'ontology:write');
     access.require(ontology, 'manage_definition', ontology);
     const identity = { id: input.id, owner: access.principal.owner, ontology };
     const requestDigest = digest(input);
-    return this.db.transaction(async client => {
+    const execute = async (client: Sql) => {
       await this.active(model, client);
       const head = await lockWorkflowHead(this.db, client, identity, identity.owner);
       await access.refresh(client);
+      access.require(ontology, 'manage_definition', ontology);
       access.requireWriteScope(identity.owner);
       if (!head) throw new NotFound('Workflow is unavailable');
       const recorded = await readWorkflowRollback(this.db, client, identity, input.requestId);
@@ -1210,6 +1213,7 @@ export class Automation {
       await this.checkWorkflowRelease(model, source.release, input.targetType, definition, client);
       await this.admitWorkflowPublication(access, model, client, identity.owner, input.targetType, definition);
       await access.refresh(client);
+      access.require(ontology, 'manage_definition', ontology);
       access.requireWriteScope(identity.owner);
       const {rows:[publication]} = await this.db.query<{ publication_generation: string }>(
         `UPDATE ${this.db.schema}.workflows SET published_body=$4,published_revision=$5,published_release=$6,published_target=$7
@@ -1223,6 +1227,99 @@ export class Automation {
         requestId: input.requestId, requestDigest,
       });
       return rollbackReceipt(input.id, (await readWorkflowRollback(this.db, client, identity, input.requestId))!);
+    };
+    return tx ? execute(tx) : this.db.transaction(execute);
+  }
+
+  async canInspectTrigger(graph:Objects, ref:ObjectRef, raw:unknown) {
+    return raw == null || this.visibleProcessRun(graph,ref,processTriggerSchema.parse(raw));
+  }
+
+  async promoteWorkflowGraph(access:Access, model:PublishedOntology, raw:unknown) {
+    const { readGraphReceipt, assertGraphReceiptAccess } = await import('./workflow-graph-trial.js');
+    const input = promoteWorkflowGraphSchema.parse(raw);
+    const { workflowId, expectedGeneration, baseRevision, requestId } = input;
+    const ontology = model.document.id, owner = access.principal.owner;
+    const identity = { owner, ontology, id:workflowId };
+    requireScope(access.principal,'ontology:read');
+    requireScope(access.principal,'ontology:write');
+    requireScope(access.principal,'tasks:read');
+    return this.db.transaction(async client => {
+      await this.db.setOwner(client,owner);
+      await this.active(model,client);
+      const head = await lockWorkflowHead(this.db,client,identity,owner);
+      const authorize = async () => {
+        await access.refresh(client);
+        access.require(ontology,'manage_definition',ontology,true);
+        access.requireWriteScope(owner);
+      };
+      await authorize();
+      if (!head || !head.published_target) throw new NotFound('Published workflow unavailable');
+      const { current,origin } = await publicationHistory(this.db,client,owner,model,workflowId,head.publication_generation);
+      if (!current || head.published_release!==model.release || current.target!==head.published_target
+        || current.revision!==head.published_revision || current.bodyDigest!==digest(head.published_body))
+        throw new Conflict('Unverified publication');
+      if (origin?.requestId === requestId && origin.publisher===access.actorOwner
+        && origin.receiptId===input.receiptId && origin.variant===input.variant && origin.automatic===input.automatic
+        && origin.baseRevision===baseRevision && origin.expectedGeneration===expectedGeneration) {
+        return { ...origin,candidateRevision:current.revision,generation:current.generation,
+          release:model.release,bodyDigest:current.bodyDigest,adoptedAt:current.recordedAt.toISOString() };
+      }
+      if (head.publication_generation!==expectedGeneration || current.revision!==baseRevision)
+        throw new Conflict('Stale workflow publication');
+      const receipt = await readGraphReceipt(this.db,client,owner,ontology,input.receiptId);
+      await assertGraphReceiptAccess(this.db,client,model,access,receipt);
+      const age = Date.now()-Date.parse(receipt.createdAt);
+      if (age < 0 || age > 24*3600*1000 || receipt.owner!==owner || receipt.ontology!==ontology
+        || receipt.receiptId!==input.receiptId || receipt.workflowId!==workflowId || receipt.baseRevision!==baseRevision
+        || receipt.release!==model.release || receipt.publicationGeneration!==expectedGeneration
+        || receipt.baseBodyDigest!==current.bodyDigest || receipt.targetType!==current.target)
+        throw new Conflict('Stale or out-of-scope graph trial');
+      const variants=receipt.variants.filter(v => v.name===input.variant);
+      if (variants.length!==1) throw new Conflict('Unknown or duplicate graph variant');
+      const variant=variants[0]!;
+      verifyImprovement(receipt,input.variant);
+      const base=this.workflowInputSchema.parse(current.body);
+      const steps=configuredWorkflowSchema.parse({ ...base,steps:variant.steps }).steps;
+      const candidate=this.workflowInputSchema.parse(structuralDraft(base,{ steps }));
+      const candidateBodyDigest=digest(candidate);
+      if (candidateBodyDigest!==variant.candidateBodyDigest)
+        throw new Conflict('Candidate does not match graph trial');
+      describeStructure(model,current.target,base,candidate);
+      await this.admitWorkflowPublication(access,model,client,owner,current.target,candidate);
+      await authorize();
+      const policy = input.automatic ? checkPolicy(model,{
+        workflowId,baseRevision,expectedGeneration,owner,actor:access.actorOwner,candidateBodyDigest,
+      },base,candidate) : null;
+      const approvedBy=policy?.approvedBy ?? access.actorOwner;
+      if (approvedBy===receipt.actorOwner) throw new PermissionDenied('Independent graph approval required');
+      const source:GraphProvenance={
+        ...input,format:'graph-promotion-v1',receiptDigest:receipt.receiptDigest,proposer:receipt.actorOwner,
+        publisher:access.actorOwner,approvedBy,policyDigest:policy ? digest(policy) : null,autoRollback:policy?.autoRollback ?? false,
+      };
+      await retainWorkflowHead(this.db,client,identity,head);
+      const created=await createWorkflowCandidateRevisionRecord(this.db,client,identity,{
+        headRevision:head.revision,baseRevision,body:candidate,savedBy:access.actorOwner,sourceRef:JSON.stringify(source),
+      });
+      const { rows:[updated] }=await this.db.query(`UPDATE ${this.db.schema}.workflows
+        SET published_body=$4,published_revision=$5 WHERE id=$1 AND owner=$2 AND ontology=$3
+          AND publication_generation=$6 AND published_revision=$7 RETURNING publication_generation::text AS generation`,
+      [workflowId,owner,ontology,candidate,created.revision,expectedGeneration,baseRevision],client);
+      if (!updated) throw new Conflict('Workflow publication changed');
+      const generation:string=updated.generation;
+      await recordWorkflowPublication(this.db,client,identity,{
+        kind:'publish',actor:access.actorOwner,generation,previousRevision:baseRevision,
+        revision:created.revision,release:model.release,targetType:current.target,bodyDigest:candidateBodyDigest,
+        requestId,requestDigest:digest(source),
+      });
+      await this.db.query(`INSERT INTO ${this.db.schema}.workflow_monitor_schedule
+        (owner,ontology,workflow_id,generation,base_revision,candidate_revision,principal,enabled)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,true)`,
+      [owner,ontology,workflowId,generation,baseRevision,created.revision,access.principal],client);
+      const { current:published }=await publicationHistory(this.db,client,owner,model,workflowId,generation);
+      if (!published) throw new Conflict('Missing graph publication');
+      return { ...source,candidateRevision:created.revision,generation,release:model.release,
+        bodyDigest:candidateBodyDigest,adoptedAt:published.recordedAt.toISOString() };
     });
   }
 

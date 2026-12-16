@@ -1,3 +1,5 @@
+import { adjudicatePublishedRunSchema, inspectWorkflowEvidenceSchema, workflowEvidence } from './workflow-evidence.js';
+import { promoteWorkflowGraphSchema } from './workflow-graph-policy.js';
 import { evolveBranchSchema, prepareEvolveBranch } from './evolve-ontology-branch.js';
 import { installedSolutionViews, objectSyncStatus, saveWorkshopView, saveWorkshopViewSchema } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
@@ -773,10 +775,18 @@ export function ontologyServices(
     register('list_workflow_publications', 'List recorded Workflow publication and rollback evidence.',
       workflowHistoryPageSchema, false, (a, input) => workflowHistory.listPublications(a, input), httpOnly);
   }
+  register('inspect_workflow_evidence', 'Read verified publication runs, step receipts and independent business outcomes.',
+    inspectWorkflowEvidenceSchema, false, (a, input) => db.transaction(async client =>
+      workflowEvidence(db, client, a, await metadata.active(ontologyId, client, true), automation, input)));
+  register('adjudicate_published_workflow_run', 'Independently assess one completed run of the current publication.',
+    adjudicatePublishedRunSchema, true, (a, input) => db.transaction(async client =>
+      workflowEvidence(db, client, a, await metadata.active(ontologyId, client, true), automation, input, true)), { httpOnly:true });
+  register('promote_workflow_graph', 'Publish an independently approved or policy-authorized graph trial winner and schedule monitoring.',
+    promoteWorkflowGraphSchema, true, async (a, input) => automation.promoteWorkflowGraph(a, await active(), input));
   const workflowMonitors = new WorkflowMonitors(db, metadata, ontologyId);
   register('configure_workflow_monitor', 'Enable or disable internal observation of an exact Workflow publication.',
     configureMonitorSchema, true, (a, input) => workflowMonitors.configure(a, input), { httpOnly: true });
-  register('inspect_workflow_monitor', 'Read the last worker observation and deduplicated alert history. Never rolls back.',
+  register('inspect_workflow_monitor', 'Read the last worker observation, policy recovery state and deduplicated alert history.',
     workflowMonitorSchema, false, (a, input) => workflowMonitors.inspect(a, input));
   register('adjudicate_workflow_outcome', 'Record one immutable business acceptance judgment on a completed published run.',
     adjudicateOutcomeSchema, true, (a, input) => workflowMonitors.adjudicate(a, input), { httpOnly: true });

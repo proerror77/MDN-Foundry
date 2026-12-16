@@ -1,0 +1,160 @@
+import { z } from 'zod';
+import { Conflict, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
+import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
+import type { Access } from './access.js';
+import type { Automation } from './automation.js';
+import type { Database, Sql } from './database.js';
+import type { PublishedOntology } from './metadata.js';
+import { Objects } from './objects.js';
+import { publicationPin, readProvenance } from './workflow-graph-policy.js';
+
+const uuid = z.uuid().transform(v => v.toLowerCase());
+export const inspectWorkflowEvidenceSchema = z.strictObject({
+  workflowId:uuid.optional(), cursor:uuid.optional(), limit:z.number().int().min(1).max(50).default(10),
+  runLimit:z.number().int().min(1).max(50).default(10),
+});
+export const adjudicatePublishedRunSchema = publicationPin.extend({ runId:uuid, accepted:z.boolean() });
+type Head = { workflowId:string; name:string; baseRevision:number; expectedGeneration:string; targetType:string; body:unknown };
+type Publication = {
+  generation:string; revision:number; body:unknown; target:string; actor:string;
+  bodyDigest:string; kind:string; previous:number|null; recordedAt:Date;
+  source_ref:string|null; request_digest:string|null; request_id:string|null;
+};
+
+export async function publicationHistory(db:Database, client:Sql,
+  owner:string, model:PublishedOntology, workflowId:string, generation:string) {
+  const rows = await db.query<Publication>(`
+    SELECT p.generation::text, p.kind, p.actor, p.revision, p.target_type AS target,
+      p.previous_revision AS previous, p.body_digest AS "bodyDigest", p.recorded_at AS "recordedAt",
+      p.request_id,p.request_digest,r.source_ref,r.body
+    FROM ${db.schema}.workflow_publications p
+    JOIN ${db.schema}.workflow_revisions r USING(workflow_id,owner,ontology,revision)
+    WHERE p.owner=$1 AND p.ontology=$2 AND p.workflow_id=$3 AND p.release=$4
+      AND p.generation IN ($5::bigint,$5::bigint-1) AND p.kind IN ('publish','rollback')
+      AND r.body_digest=p.body_digest ORDER BY p.generation DESC`,
+  [owner,model.document.id,workflowId,model.release,generation],client);
+  const [current, previous] = rows.rows;
+  if (!current || current.generation !== generation || digest(current.body) !== current.bodyDigest) return {};
+  const adjacent = current.kind === 'publish' && previous && previous.target === current.target
+    && previous.revision === current.previous && digest(previous.body) === previous.bodyDigest;
+  const origin = current.kind === 'publish' ? readProvenance(current) : null;
+  if (origin && (!adjacent || origin.workflowId !== workflowId || origin.baseRevision !== previous.revision
+    || origin.expectedGeneration !== previous.generation)) throw new Conflict('Graph publication chain mismatch');
+  return { current, previous:adjacent ? previous : undefined, origin };
+}
+
+async function observed(db: Database, client: Sql, graph: Objects, automation: Automation,
+  workflowId:string, publication:Publication, limit:number, runId?:string) {
+  const model = graph.model, access = graph.access;
+  const { rows } = await db.query(`
+    SELECT r.id, r.object_ref, r.actor_owner, r.process_trigger, r.state, r.attempts,
+      r.created_at,r.updated_at,o.accepted,o.reviewer,o.adjudicated_at
+    FROM ${db.schema}.workflow_runs r
+    LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
+    WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.release=$4
+      AND r.publication_generation=$5 AND r.workflow_revision=$6 AND r.body=$7::jsonb
+      AND r.object_ref->>'type'=$8 AND ($9::uuid IS NULL OR r.id=$9)
+    ORDER BY r.created_at DESC,r.id DESC LIMIT $10 FOR SHARE OF r`,
+  [access.principal.owner,model.document.id,workflowId,model.release,publication.generation,publication.revision,
+    publication.body,publication.target,runId,limit],client);
+  const body = automation.workflowInputSchema.parse(publication.body);
+  const runs = [];
+  for (const r of rows) {
+    try {
+      const object:ObjectRef = objectRefSchema.parse(r.object_ref);
+      const actual = await graph.read(object);
+      if (!await automation.canInspectTrigger(graph, object, r.process_trigger)) continue;
+      const conditions = body.steps.flatMap(s => s.when ? [s.when.property] : []);
+      let visible = true;
+      for (const key of conditions)
+        if (!Object.hasOwn(actual.properties,key) || !await graph.propertyVisible(object,key)) visible=false;
+      if (!visible) continue;
+      const steps = await db.query(`SELECT position,requirements,read_markings,completed_at
+        FROM ${db.schema}.workflow_steps WHERE run_id=$1 ORDER BY position`,[r.id],client);
+      for (const s of steps.rows) {
+        if (!Array.isArray(s.read_markings) || !s.read_markings.every((k: string) => access.securityMarkings.includes(k))
+          || !await access.canReturn(s.requirements,client)) visible=false;
+      }
+      // Different reviewers cannot inherit the executor's frozen security context. Keep the visible run and suppress all step details.
+      runs.push({ runId:r.id as string, object, revision:actual.revision, workflowRevision:publication.revision,
+        publicationGeneration:publication.generation, state:r.state as string, attempts:r.attempts as number,
+        actor:(r.actor_owner ?? access.principal.owner) as string,
+        stepsRedacted:!visible, steps:visible ? steps.rows.map(s => ({ position:s.position, state:s.completed_at ? 'completed' : 'started' })) : [],
+        accepted:r.accepted as boolean|null, reviewer:r.reviewer as string|null,
+        adjudicatedAt:r.adjudicated_at?.toISOString() ?? null, latencyMs:r.updated_at.getTime()-r.created_at.getTime(),
+        admittedAt:r.created_at.toISOString(), observedAt:r.updated_at.toISOString() });
+    } catch (e) {
+      if (!(e instanceof PermissionDenied || e instanceof NotFound)) throw e;
+    }
+  }
+  return runs;
+}
+
+export async function workflowEvidence(db:Database, client:Sql, access:Access, model:PublishedOntology,
+  automation:Automation, raw:unknown, adjudicate=false) {
+  const target = adjudicate ? adjudicatePublishedRunSchema.parse(raw) : undefined;
+  const input = inspectWorkflowEvidenceSchema.parse(target ? { workflowId:target.workflowId } : raw);
+  const owner=access.principal.owner, ontology=model.document.id;
+  requireScope(access.principal,'ontology:read');
+  requireScope(access.principal,'tasks:read');
+  if (target) requireScope(access.principal,'ontology:write');
+  await db.setOwner(client,owner);
+  const authorize = async () => {
+    await access.refresh(client);
+    access.require(ontology,'manage_definition',ontology,true);
+    access.requireWriteScope(owner);
+  };
+  await authorize();
+  const graph = new Objects(db,model,access,client);
+  const { rows } = await db.query<Head>(`
+    SELECT id AS "workflowId",published_body->>'name' AS name,published_revision AS "baseRevision",
+      publication_generation::text AS "expectedGeneration",published_target AS "targetType",published_body AS body
+    FROM ${db.schema}.workflows
+    WHERE owner=$1 AND ontology=$2 AND published_release=$3 AND published_revision IS NOT NULL
+      AND published_target IS NOT NULL AND published_body->>'kind' IS NULL
+      AND ($4::uuid IS NULL OR id=$4) AND ($5::uuid IS NULL OR id>$5) ORDER BY id LIMIT $6 FOR SHARE`,
+  [owner,ontology,model.release,input.workflowId,input.cursor,input.limit+1],client);
+  if (input.workflowId && !rows.length) throw new NotFound('Published workflow unavailable');
+  const workflows = [];
+  for (const head of rows.slice(0,input.limit)) {
+    const { workflowId,expectedGeneration:generation,baseRevision }=head;
+    access.readMetadata(model,head.targetType);
+    const bodyDigest=digest(head.body);
+    const { current,previous,origin } = await publicationHistory(db,client,owner,model,workflowId,generation);
+    const verified = current && current.revision === baseRevision && current.target === head.targetType
+      && current.bodyDigest === bodyDigest;
+    const runs = verified ? await observed(db,client,graph,automation,workflowId,current,input.runLimit,target?.runId) : [];
+    if (target) {
+      if (!verified || target.expectedGeneration !== generation || target.baseRevision !== baseRevision)
+        throw new Conflict('Stale or unverified workflow publication');
+      const run=runs[0];
+      if (!run || run.state!=='completed' || !run.attempts) throw new NotFound('Completed run unavailable');
+      if ([run.actor,current.actor,origin?.proposer,origin?.approvedBy].includes(access.actorOwner))
+        throw new PermissionDenied('Independent outcome reviewer required');
+      await authorize();
+      const result=await db.query(`INSERT INTO ${db.schema}.workflow_outcomes(owner,ontology,run_id,accepted,reviewer)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,[owner,ontology,target.runId,target.accepted,access.actorOwner],client);
+      if (!result.rowCount) throw new Conflict('Run already adjudicated');
+      return { ...target, reviewer:access.actorOwner };
+    }
+    const previousRuns = verified && previous ? await observed(db,client,graph,automation,workflowId,previous,input.runLimit) : [];
+    const { rows:[counts] } = await db.query(`
+      SELECT count(*)::int AS missing FROM ${db.schema}.workflow_runs r
+      WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND NOT EXISTS (
+        SELECT 1 FROM ${db.schema}.workflow_publications p JOIN ${db.schema}.workflow_revisions v
+          USING(workflow_id,owner,ontology,revision)
+        WHERE p.owner=r.owner AND p.ontology=r.ontology AND p.workflow_id=r.workflow_id
+          AND p.generation=r.publication_generation AND p.revision=r.workflow_revision AND p.release=r.release
+          AND p.target_type=r.object_ref->>'type' AND p.kind IN ('publish','rollback')
+          AND v.body_digest=p.body_digest AND v.body=r.body)`,[owner,ontology,workflowId],client);
+    const unattributed=counts!.missing;
+    workflows.push({ ...head,bodyDigest,runs,previousRuns,
+      attribution:{ status:verified?'verified':'unverified', unattributed,
+        reason:!verified?'missing_or_mismatched_publication':unattributed?'unmatched_run_pins':null },
+      promotion:verified && origin ? { ...origin,candidateRevision:baseRevision,generation,adoptedAt:current.recordedAt.toISOString() } : null,
+      baselineGeneration:verified && previous ? previous.generation : null });
+  }
+  await authorize();
+  return { owner,ontology,release:model.release,workflows,
+    ...(rows.length>input.limit ? { nextCursor:rows[input.limit-1]!.workflowId } : {}) };
+}

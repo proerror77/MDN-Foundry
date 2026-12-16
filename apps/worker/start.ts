@@ -1,3 +1,4 @@
+import { Automation } from '../../packages/runtime/automation.js';
 import type { Installation, InstalledRuntime } from '../../packages/runtime/installation.js';
 import { checkInstallation, openInstallation } from '../../packages/runtime/open-installation.js';
 import { Tasks } from '../../packages/runtime/tasks.js';
@@ -65,7 +66,7 @@ export function createWorker(
     new ScheduledActionRunner(db, metadata, tasks, capabilities.actions),
     undefined,
     pipelineSync ? { tickOne: () => pipelineSync.tickOne(metadata) } : undefined,
-    new WorkflowMonitors(db, metadata, metadata.ontologyId),
+    new WorkflowMonitors(db, metadata, metadata.ontologyId, new Automation(db,metadata,capabilities.actions)),
   );
 }
 

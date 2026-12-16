@@ -1,5 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import { publicationHistory } from './workflow-evidence.js';
+import { checkPolicy } from './workflow-graph-policy.js';
+import type { Automation } from './automation.js';
 import { z } from 'zod';
-import { Conflict, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { Conflict, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
 import { Access, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
@@ -59,7 +63,7 @@ function authorize(access: Access, ontology: string, write = false) {
 }
 
 export class WorkflowMonitors {
-  constructor(private db: Database, private metadata: Metadata, private ontology: string) {}
+  constructor(private db: Database, private metadata: Metadata, private ontology: string, private automation?: Automation) {}
 
   private async scope(access: Access, client: Sql, write = false) {
     await this.db.setOwner(client, access.principal.owner);
@@ -143,9 +147,30 @@ export class WorkflowMonitors {
       [owner, this.ontology, target.workflowId, target.expectedGeneration, target.baseRevision, target.candidateRevision, release], client);
       if (!item) throw new NotFound('Monitor unavailable');
       return { ...target, enabled: Boolean(item.current && item.enabled), checkedAt: item.checkedAt,
-        stopped: item.current ? item.stopped : 'stale_publication', alerts: item.alerts,
+        stopped: item.current || item.stopped==='rolled_back' ? item.stopped : 'stale_publication', alerts: item.alerts,
         report: item.current && item.enabled && !item.stopped ? item.report : null };
     });
+  }
+
+  private async rollbackRegression(access: Access, client: Sql, target: Target) {
+    if (!this.automation) return false;
+    const model = await this.metadata.active(this.ontology,client,true);
+    const owner = access.principal.owner;
+    const { origin,previous,current } = await publicationHistory(this.db,client,owner,model,target.workflowId,target.expectedGeneration);
+    if (!origin?.automatic || !origin.autoRollback || !current || !previous) return false;
+    if (current.revision !== target.candidateRevision || previous.revision !== target.baseRevision
+        || origin.publisher !== access.actorOwner) return false;
+    authorize(access,this.ontology,true);
+    const policy = checkPolicy(model,{
+      owner,actor:access.actorOwner,workflowId:target.workflowId,baseRevision:target.baseRevision,
+      expectedGeneration:previous.generation,candidateBodyDigest:current.bodyDigest,
+    },this.automation.workflowInputSchema.parse(previous.body),this.automation.workflowInputSchema.parse(current.body));
+    if (digest(policy)!==origin.policyDigest || !policy.autoRollback) return false;
+    await this.automation.rollbackWorkflow(access,model,{
+      id:target.workflowId,revision:previous.revision,targetType:previous.target,
+      expectedGeneration:current.generation,requestId:randomUUID(),
+    },client);
+    return true;
   }
 
   async tickOne() {
@@ -173,6 +198,17 @@ export class WorkflowMonitors {
         for (const reason of report.reasons) {
           await db.query(`INSERT INTO ${db.schema}.workflow_monitor_alerts(owner,ontology,workflow_id,generation,reason)
             VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [...params, reason], client);
+        }
+        if (report.status==='regression' && report.rollback) {
+          // Preserve monitoring evidence when authorization expired or the rollback cannot be admitted.
+          await db.query('SAVEPOINT monitor_recovery',[],client);
+          try {
+            if (await this.rollbackRegression(access,client,target)) stopped='rolled_back';
+          } catch (error) {
+            await db.query('ROLLBACK TO SAVEPOINT monitor_recovery',[],client);
+            if (!(error instanceof PermissionDenied || error instanceof Conflict || error instanceof NotFound)) throw error;
+            stopped='rollback_not_authorized';
+          }
         }
       } catch (error) {
         await db.query('ROLLBACK TO SAVEPOINT monitor_observation', [], client);

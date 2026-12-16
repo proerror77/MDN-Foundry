@@ -1,3 +1,4 @@
+import { readProvenance } from './workflow-graph-policy.js';
 import { z } from 'zod';
 import { digest, NotFound, requireScope } from '../core/identity.js';
 import type { Access } from './access.js';
@@ -13,6 +14,7 @@ export const inspectWorkflowAdoptionSchema = z.strictObject({
 }).refine(i => i.baseRevision !== i.candidateRevision, 'Select distinct workflow revisions');
 
 type Publication = {
+  actor:string; source_ref:string|null; request_digest:string|null; request_id:string|null;
   generation: string;
   kind: 'publish' | 'rollback';
   revision: number;
@@ -39,7 +41,7 @@ type Selection = { workflowId: string; owner: string; ontology: string; release:
 
 // Only post-upgrade runs have an admission pin. A draft or prior publication may have
 // identical JSON, the same revision number and even an overlapping execution window.
-async function measure(db: Database, client: Sql, scope: Selection, publication: Publication) {
+async function measure(db: Database, client: Sql, scope: Selection, publication: Publication, exclude: string[] | null) {
   const { rows } = await db.query<Counts>(`
     SELECT count(*)::int AS queued,
            count(*) FILTER (WHERE r.attempts > 0)::int AS started,
@@ -53,6 +55,8 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
            count(cost.usd)::int AS priced, avg(cost.usd)::float8 AS "meanCostUsd"
     FROM ${db.schema}.workflow_runs r
     LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
+      AND ($9::text[] IS NULL OR (NOT (o.reviewer=ANY($9)) AND o.reviewer<>coalesce(r.actor_owner,r.owner)
+      AND o.reviewer<>$10 AND o.adjudicated_at>=r.updated_at))
     LEFT JOIN LATERAL (
       SELECT sum((e.event->>'actualCostMicrousd')::numeric)/1000000 AS usd
       FROM ${db.schema}.execution_trace e
@@ -67,7 +71,7 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
       AND r.publication_generation=$5 AND r.workflow_revision=$6 AND r.body=$7::jsonb
       AND r.object_ref->>'type'=$8`,
   [scope.owner, scope.ontology, scope.workflowId, scope.release,
-    publication.generation, publication.revision, publication.body, publication.target], client);
+    publication.generation, publication.revision, publication.body, publication.target, exclude, publication.actor], client);
   const counts = rows[0]!;
   const outcomes = counts.completed + counts.failed;
   return {
@@ -132,7 +136,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
         || (input.expectedGeneration && head.generation !== input.expectedGeneration))
       return { ...report, status: 'stale_publication' };
     const { rows } = await db.query<Publication>(`
-      SELECT p.generation::text, p.kind, p.revision, p.previous_revision AS previous,
+      SELECT p.generation::text, p.kind, p.revision, p.actor, r.source_ref,p.request_id,p.request_digest, p.previous_revision AS previous,
              p.target_type AS target, r.body, r.body_digest AS "bodyDigest"
       FROM ${db.schema}.workflow_publications p
       JOIN ${db.schema}.workflow_revisions r USING (workflow_id, owner, ontology, revision)
@@ -149,10 +153,13 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
     if (!current || current.generation !== head.generation || current.revision !== candidateRevision
         || current.bodyDigest !== digest(current.body) || current.bodyDigest !== digest(head.body))
       return { ...report, status: 'insufficient_evidence' };
-    const candidate = await measure(db, client, scope, current);
+    // Legacy labels remain visible, but may not authorize corrective action on a graph deployment.
+    const source = current.kind === 'publish' ? readProvenance(current) : null;
+    const excluded = source ? [source.proposer,source.publisher,source.approvedBy] : null;
+    const candidate = await measure(db, client, scope, current, excluded);
     const baseline = current.kind === 'publish' && current.previous === baseRevision
       && previous?.revision === baseRevision && previous.bodyDigest === digest(previous.body)
-      ? await measure(db, client, scope, previous) : null;
+      ? await measure(db, client, scope, previous, excluded) : null;
     await access.refresh(client);
     access.requireWriteScope(owner);
     if (!candidate.started) return { ...report, candidate, baseline, status: 'published' };
