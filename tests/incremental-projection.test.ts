@@ -710,6 +710,10 @@ test('2. Compatible in-place activation allows input-required tasks and waiting-
         `SELECT to_jsonb(r) AS run FROM ${schema}.workflow_runs r WHERE id=$1`, [pendingId],
       )).rows[0]!.run;
       const original = await pending();
+      const currentScenario = await db.transaction(client => scenarios.create(
+        access2, next, { requestId: 'wf-scen-current', name: 'Current Proposal', ttlSeconds: 3600 },
+        undefined, { client, runId: wfRunId, reviewers: ['reviewer'] },
+      ));
       db.setOntologyRuntimeId(id, 'c'.repeat(64));
       const candidate = await metadata.prepare(compatibleV2Doc, runtime2, publisher);
       const activate = () => metadata.activate(candidate.release, runtime2, publisher, undefined, online);
@@ -717,6 +721,26 @@ test('2. Compatible in-place activation allows input-required tasks and waiting-
         await db.query(`SELECT id FROM ${schema}.workflow_runs WHERE id=$1 FOR UPDATE`, [wfRunId], client);
         await assert.rejects(activate(), /busy Workflow claims/);
       });
+      // A current approval is still reviewable. A switch must not strand it, or
+      // allow a historical run to hide a current task or scenario.
+      const pinApproval = async (run: string, scenario: string, task: string) => {
+        await db.query(`UPDATE ${schema}.workflow_runs SET release=$2, proposal_scenario=$3 WHERE id=$1`, [wfRunId, run, scenario]);
+        await db.query(`UPDATE ${schema}.tasks SET release=$2 WHERE id=$1`, [proposalTaskId, task]);
+      };
+      for (const [run, scenario, task] of [
+        [next.release, currentScenario.id, next.release],
+        [v1.release, currentScenario.id, v1.release],
+        [v1.release, proposalScenario.id, next.release],
+        [v1.release, proposalScenario.id, v2.release],
+      ] as const) {
+        await pinApproval(run, scenario, task);
+        const pinned = await snapshot();
+        await assert.rejects(activate(), /unfinished workflows/);
+        assert.deepEqual(await snapshot(), pinned);
+        assert.deepEqual(await pending(), original);
+        assert.equal((await db.query(`SELECT release FROM ${schema}.ontology WHERE id=$1`, [id])).rows[0]!.release, next.release);
+      }
+      await pinApproval(v1.release, proposalScenario.id, v1.release);
       // Historical dependency checks run after pending repinning, inside the same transaction.
       await db.query(`UPDATE ${schema}.workflow_runs SET body=jsonb_set(body,'{proposal,mergeAction}','"UnknownAction"')
         WHERE id=$1`, [wfRunId]);
