@@ -522,7 +522,7 @@ test('1. Compatible no-transform release reuses live projection in-place with ze
   }
 });
 
-test('2. Compatible in-place activation allows input-required tasks and waiting-approval workflows to survive and resume while rejecting incompatible Action/Workflow changes', async () => {
+test('2. Compatible in-place activation allows input-required tasks and waiting-approval workflows to survive and resume while rejecting incompatible Action/Workflow changes', async t => {
   const env = await createTestEnv('TaskSurvival');
   try {
     const v1Doc = buildBaseDoc('TaskSurvival');
@@ -674,6 +674,67 @@ test('2. Compatible in-place activation allows input-required tasks and waiting-
     assert.equal(createdBooking.properties.summary, 'Pudong Airport Transfer (Shanghai)');
     const confirmation = await graph2.read({ type: 'ActionConfirmation', id: pausedTask.input.placeContinuation!.requestId });
     assert.equal(confirmation.properties.state, 'completed');
+
+    await t.test('online runtime switches keep historical approvals pinned and roll back pending work on dependency failure', async () => {
+      const { db, metadata, publisher, schema } = env;
+      const snapshot = async () => (await db.query(
+        `SELECT to_jsonb(r) AS run, to_jsonb(s) AS scenario, to_jsonb(t) AS task
+         FROM ${schema}.workflow_runs r JOIN ${schema}.scenarios s ON s.id=r.proposal_scenario
+         JOIN ${schema}.tasks t ON t.id=r.proposal_task WHERE r.id=$1`, [wfRunId],
+      )).rows[0]!;
+      const before = await snapshot();
+      assert.equal(before.run.release, v1.release);
+      const online = { online: true };
+      const id = compatibleV2Doc.id;
+      db.setOntologyRuntimeId(id, 'b'.repeat(64));
+      await assert.rejects(metadata.publish({ ...compatibleV2Doc, version: '2.0.1' }, runtime2, publisher, undefined, online),
+        /unfinished workflows/);
+      const changed = { describe: () => ({
+        ...v2.bindings, functions: { ...v2.bindings.functions, prepareRideBooking: 'f'.repeat(64) },
+      }) };
+      await assert.rejects(metadata.publish(compatibleV2Doc, changed, publisher, undefined, online), /unfinished workflows/);
+      // Only an approval is present. An engine-only change leaves all three records intact.
+      const next = await metadata.publish(compatibleV2Doc, runtime2, publisher, undefined, online);
+      assert.notEqual(next.runtimeId, v2.runtimeId);
+      assert.deepEqual(await snapshot(), before);
+
+      const pendingId = randomUUID();
+      await db.query(`INSERT INTO ${schema}.workflow_runs
+        (id,owner,ontology,release,request_id,digest,body,object_ref,scopes,state,available_at)
+        SELECT $1,owner,ontology,$2,'pending','d',$3,object_ref,scopes,'pending',now()+interval '1 day'
+        FROM ${schema}.workflow_runs WHERE id=$4`, [pendingId, next.release, {
+          name: 'UpdateBooking', steps: [{ name: 'edit', action: 'UpdateBookingSummary',
+            input: { booking: { object: true }, expectedRevision: { literal: 1 }, summary: { literal: 'new' } } }],
+        }, wfRunId]);
+      const pending = async () => (await db.query(
+        `SELECT to_jsonb(r) AS run FROM ${schema}.workflow_runs r WHERE id=$1`, [pendingId],
+      )).rows[0]!.run;
+      const original = await pending();
+      db.setOntologyRuntimeId(id, 'c'.repeat(64));
+      const candidate = await metadata.prepare(compatibleV2Doc, runtime2, publisher);
+      const activate = () => metadata.activate(candidate.release, runtime2, publisher, undefined, online);
+      await db.transaction(async client => {
+        await db.query(`SELECT id FROM ${schema}.workflow_runs WHERE id=$1 FOR UPDATE`, [wfRunId], client);
+        await assert.rejects(activate(), /busy Workflow claims/);
+      });
+      // Historical dependency checks run after pending repinning, inside the same transaction.
+      await db.query(`UPDATE ${schema}.workflow_runs SET body=jsonb_set(body,'{proposal,mergeAction}','"UnknownAction"')
+        WHERE id=$1`, [wfRunId]);
+      await assert.rejects(activate(), /unfinished workflows/);
+      assert.deepEqual(await pending(), original);
+      await db.query(`UPDATE ${schema}.workflow_runs SET body=$2 WHERE id=$1`, [wfRunId, before.run.body]);
+      await db.query(`UPDATE ${schema}.tasks SET state='failed' WHERE id=$1`, [proposalTaskId]);
+      await assert.rejects(activate(), /unfinished workflows/);
+      assert.deepEqual(await pending(), original);
+      await db.query(`UPDATE ${schema}.tasks SET state='completed' WHERE id=$1`, [proposalTaskId]);
+      await db.query(`UPDATE ${schema}.scenarios SET review_status='approved' WHERE id=$1`, [proposalScenario.id]);
+      await assert.rejects(activate(), /unfinished workflows/);
+      assert.deepEqual(await pending(), original);
+      await db.query(`UPDATE ${schema}.scenarios SET review_status=NULL WHERE id=$1`, [proposalScenario.id]);
+      await activate();
+      assert.deepEqual(await snapshot(), before);
+      assert.deepEqual(await pending(), { ...original, release: candidate.release });
+    });
   } finally {
     await env.close();
   }
