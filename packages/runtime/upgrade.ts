@@ -70,6 +70,7 @@ const REQUIRED_CORE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   tasks: ['id', 'owner', 'request_id', 'release', 'state', 'ontology', 'result_permissions', 'available_at', 'execution_step', 'conversation_id', 'conversation_batch', 'message_count', 'workflow_trace'],
   task_inbox_events: ['ontology', 'owner', 'request_id', 'task_id'],
   source_calls: ['task_id', 'name', 'lease_token'],
+  workflow_revisions: ['workflow_id'],
   scenarios: ['id', 'owner', 'created_by'],
   scenario_links: ['scenario_id', 'properties', 'base_properties', 'from_scope', 'to_scope'],
   scheduled_actions: ['id', 'owner', 'machinery_retry_at', 'continue_at'],
@@ -1392,7 +1393,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
   },
 ];
 
-async function expandWorkflowRevisionProvenance(db: Database, opts: ResolvedOnlineMigrationOptions) {
+async function revisionProvenancePlan(db: Database) {
   const table = `${db.schema}.workflow_revisions`;
   const constraint = 'workflow_revisions_source_check';
   const columns = await db.query<{
@@ -1427,8 +1428,22 @@ async function expandWorkflowRevisionProvenance(db: Database, opts: ResolvedOnli
     throw new Conflict('Incompatible workflow_revisions.source constraint');
   // Install the source check in the same metadata change. Validation can resume after an interrupted scan.
   if (!check) additions.push(`ADD CONSTRAINT ${constraint} CHECK ${workflowRevisionSourceCheck} NOT VALID`);
-  if (additions.length) await runLockSafeDdl(db, `ALTER TABLE ${table} ${additions.join(', ')}`, opts);
-  if (!check?.validated) await runLockSafeDdl(db, `ALTER TABLE ${table} VALIDATE CONSTRAINT ${constraint}`, opts);
+  return { table, constraint, additions, validated: check?.validated };
+}
+
+async function expandWorkflowRevisionProvenance(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  let plan = await revisionProvenancePlan(db);
+  if (plan.additions.length) {
+    try {
+      await runLockSafeDdl(db, `ALTER TABLE ${plan.table} ${plan.additions.join(', ')}`, opts);
+    } catch (error) {
+      // A peer may have installed the constraint while we waited for the same table lock.
+      if ((error as { code?: string }).code !== '42710') throw error;
+    }
+    plan = await revisionProvenancePlan(db);
+    if (plan.additions.length) throw new Conflict('Incomplete workflow revision expansion');
+  }
+  if (!plan.validated) await runLockSafeDdl(db, `ALTER TABLE ${plan.table} VALIDATE CONSTRAINT ${plan.constraint}`, opts);
 }
 
 async function configureGraphTrialAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
@@ -1586,8 +1601,10 @@ export async function upgradePublicationStorage(
     };
   }
 
+  const maintenanceOpts = resolveOnlineMigrationOptions(options);
   if (classification.freshDatabase) {
     await db.initialize();
+    await expandWorkflowRevisionProvenance(db, maintenanceOpts);
     for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
     return {
       ...classification,
@@ -1618,7 +1635,8 @@ export async function upgradePublicationStorage(
       DROP INDEX IF EXISTS ${db.schema}.links_single_to;`, [], client);
   });
   await db.initialize();
-  const maintenanceOpts = resolveOnlineMigrationOptions(options);
+  // IF NOT EXISTS cannot verify columns or resume a pending check before the ledger is sealed.
+  await expandWorkflowRevisionProvenance(db, maintenanceOpts);
   await configureScheduleDeletionAccess(db, maintenanceOpts);
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);

@@ -8,7 +8,7 @@ import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { readProvenance } from '../packages/runtime/workflow-graph-policy.js';
-import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { classifyPublicationStorageUpgrade, upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { WorkflowMonitors } from '../packages/runtime/workflow-monitors.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -309,4 +309,51 @@ test('online revision expansion resumes validation and refuses incompatible chec
     await client.query(`SELECT 1 FROM ${table}`);
     assert.deepEqual((await upgrade()).applied, [revisionMigration]);
   });
+});
+
+test('maintenance verifies existing revision metadata before recording the online step', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  const table = db.schema + '.workflow_revisions';
+  const recorded = async () => (await db.query(
+    `SELECT 1 FROM ${db.schema}.schema_migrations WHERE id=$1`, [revisionMigration],
+  )).rowCount;
+  await upgradePublicationStorage(db, { mode: 'online' });
+  await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id='${revisionMigration}';
+    ALTER TABLE ${table} DROP CONSTRAINT workflow_revisions_source_check, DROP COLUMN source_ref;
+    ALTER TABLE ${table} ADD COLUMN source_ref integer`);
+  await assert.rejects(upgradePublicationStorage(db), /Incompatible workflow_revisions.source_ref/);
+  assert.equal(await recorded(), 0);
+
+  await db.query(`ALTER TABLE ${table} DROP COLUMN source_ref`);
+  await upgradePublicationStorage(db);
+  assert.equal(await recorded(), 1);
+  assert.deepEqual((await db.query(`SELECT convalidated FROM pg_constraint
+    WHERE conrelid=$1::regclass AND conname='workflow_revisions_source_check'`, [table])).rows, [{ convalidated: true }]);
+  assert.deepEqual((await upgradePublicationStorage(db, { mode: 'online' })).applied, []);
+});
+
+test('missing revision storage requires maintenance before any online step runs', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  await db.query(`ALTER TABLE ${db.schema}.workflow_revisions RENAME TO legacy_revisions`);
+  for (const missing of ['table', 'identity']) {
+    if (missing === 'identity') await db.query(`CREATE TABLE ${db.schema}.workflow_revisions (revision integer)`);
+    const plan = await classifyPublicationStorageUpgrade(db);
+    assert.equal(plan.mode, 'maintenance');
+    assert.ok(plan.missingCoreColumns.includes('workflow_revisions.workflow_id'));
+    await assert.rejects(upgradePublicationStorage(db, { mode: 'online' }), /workflow_revisions.workflow_id/);
+  }
+});
+
+test('concurrent revision expansion verifies the winning schema before recording success', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  const upgrade = () => upgradePublicationStorage(db, { mode: 'online' });
+  await upgrade();
+  await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id='${revisionMigration}';
+    ALTER TABLE ${db.schema}.workflow_revisions DROP COLUMN source, DROP COLUMN source_ref, DROP COLUMN base_revision`);
+  await Promise.all([upgrade(), upgrade()]);
+  assert.equal((await db.query(`SELECT 1 FROM ${db.schema}.schema_migrations WHERE id=$1`, [revisionMigration])).rowCount, 1);
+  assert.deepEqual((await upgrade()).applied, []);
 });
