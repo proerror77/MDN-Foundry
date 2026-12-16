@@ -6,7 +6,7 @@ import type { Automation } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
-import { publicationPin, readProvenance } from './workflow-graph-policy.js';
+import { publicationPin, readProvenance, type GraphProvenance } from './workflow-graph-policy.js';
 
 const uuid = z.uuid().transform(v => v.toLowerCase());
 export const inspectWorkflowEvidenceSchema = z.strictObject({
@@ -41,6 +41,11 @@ export async function publicationHistory(db:Database, client:Sql,
   if (origin && (!adjacent || origin.workflowId !== workflowId || origin.baseRevision !== previous.revision
     || origin.expectedGeneration !== previous.generation)) throw new Conflict('Graph publication chain mismatch');
   return { current, previous:adjacent ? previous : undefined, origin };
+}
+
+export function requireIndependentReviewer(reviewer:string, executor:string, publisher:string, origin?:GraphProvenance|null) {
+  if ([executor,publisher,origin?.publisher,origin?.proposer,origin?.approvedBy].includes(reviewer))
+    throw new PermissionDenied('Independent outcome reviewer required');
 }
 
 async function observed(db: Database, client: Sql, graph: Objects, automation: Automation,
@@ -129,8 +134,7 @@ export async function workflowEvidence(db:Database, client:Sql, access:Access, m
         throw new Conflict('Stale or unverified workflow publication');
       const run=runs[0];
       if (!run || run.state!=='completed' || !run.attempts) throw new NotFound('Completed run unavailable');
-      if ([run.actor,current.actor,origin?.proposer,origin?.approvedBy].includes(access.actorOwner))
-        throw new PermissionDenied('Independent outcome reviewer required');
+      requireIndependentReviewer(access.actorOwner,run.actor,current.actor,origin);
       await authorize();
       const result=await db.query(`INSERT INTO ${db.schema}.workflow_outcomes(owner,ontology,run_id,accepted,reviewer)
         VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,[owner,ontology,target.runId,target.accepted,access.actorOwner],client);

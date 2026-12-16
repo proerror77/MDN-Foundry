@@ -139,7 +139,47 @@ test('independent approval cannot be manufactured by switching client IDs',async
   assert.equal((await inspect()).promotion.autoRollback,false);
 });
 
-for (const mode of ['valid','revoked','expired']) test('worker handles regression under '+mode+' authority',async t=>{
+test('publication waits for concurrent edits and rejects the newly stale trial', async t=>{
+  const {db,model,access,receipt,allow,publish,invoke,inspect}=await setup(t);
+  allow();
+  let promotion:Promise<unknown> | undefined;
+  await db.transaction(async client=>{
+    await db.setOwner(client,access.principal.owner);
+    await new Objects(db,model,access,client).edit(receipt.cases[0].object,1,{name:'Uncommitted'});
+    promotion=invoke('promote_workflow_graph',publish).then(()=>null,error=>error);
+    // Confirm a separate backend is actually waiting on this editor before committing.
+    const deadline=Date.now()+5000;
+    while (true) {
+      const {rows}=await client.query(`SELECT 1 FROM pg_locks
+        WHERE locktype='advisory' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`);
+      if (rows.length) break;
+      assert.ok(Date.now()<deadline,'promotion did not wait for the concurrent edit');
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+  });
+  assert.ok((await promotion) instanceof Conflict);
+  assert.equal((await inspect()).expectedGeneration,'1');
+});
+
+test('legacy adjudication cannot reserve graph outcomes for a participant on either arm',async t=>{
+  const {run,label,allow,invoke,publish,id,inspect}=await setup(t);
+  const baseline=await run(1);
+  allow();
+  await invoke('promote_workflow_graph',publish);
+  const candidate=await run(2);
+  const legacy=(runId:string,who=principal)=>invoke('adjudicate_workflow_outcome',{
+    workflowId:id,baseRevision:1,candidateRevision:2,expectedGeneration:'2',runId,accepted:true,
+  },who);
+  await assert.rejects(legacy(baseline),PermissionDenied);
+  await assert.rejects(legacy(candidate),PermissionDenied);
+  await legacy(baseline,reviewer);
+  await label(candidate,true,2);
+  const evidence=await inspect();
+  assert.equal(evidence.previousRuns[0].reviewer,reviewer.owner);
+  assert.equal(evidence.runs[0].reviewer,reviewer.owner);
+});
+
+for (const mode of ['valid','revoked','expired','invalid-json','missing-fields']) test('worker handles regression under '+mode+' authority',async t=>{
   const {db,run,label,invoke,inspect,publish,allow,tick,id}=await setup(t);
   for(let i=0;i<3;i++) await label(await run(1),true);
   allow();
@@ -151,9 +191,26 @@ for (const mode of ['valid','revoked','expired']) test('worker handles regressio
   assert.ok(evidence.runs.every((r:any)=>r.accepted===false && r.workflowRevision===2));
   if(mode==='expired') allow({ expiresAt:'2020-01-01T00:00:00Z' });
   if(mode==='revoked') await setGrants(db,principal.owner,[]);
+  if(mode==='invalid-json') process.env.FOUNDRY_WORKFLOW_GRAPH_POLICY='{';
+  if(mode==='missing-fields') process.env.FOUNDRY_WORKFLOW_GRAPH_POLICY='{}';
   assert.equal((await Promise.all([tick(),tick()])).filter(Boolean).length,1);
   const current=(await db.query(`SELECT published_revision,publication_generation::text FROM ${db.schema}.workflows WHERE id=$1`,[id])).rows[0];
   assert.deepEqual(current,mode==='valid'?{published_revision:1,publication_generation:'3'}:{published_revision:2,publication_generation:'2'});
+  const monitor=await invoke('inspect_workflow_monitor',{
+    workflowId:id,baseRevision:1,candidateRevision:2,expectedGeneration:'2',
+  },reviewer);
+  assert.equal(monitor.enabled,false);
+  if (mode==='revoked') {
+    assert.equal(monitor.stopped,'permission_revoked');
+    assert.equal(monitor.checkedAt,null);
+  } else {
+    assert.equal(monitor.stopped,mode==='valid'?'rolled_back':'rollback_not_authorized');
+    assert.ok(monitor.checkedAt);
+    assert.ok(monitor.alerts.some((a:{reason:string})=>a.reason==='business_acceptance'));
+    const {rows}=await db.query(`SELECT report FROM ${db.schema}.workflow_monitor_reports
+      WHERE workflow_id=$1 AND generation=2`,[id]);
+    assert.equal(rows[0]?.report.businessStatus,'regression');
+  }
 });
 
 test('training winner cannot be replaced after holdout failure and stale object pins block live use',async t=>{

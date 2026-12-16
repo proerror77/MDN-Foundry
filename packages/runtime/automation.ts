@@ -1267,6 +1267,8 @@ export class Automation {
       }
       if (head.publication_generation!==expectedGeneration || current.revision!==baseRevision)
         throw new Conflict('Stale workflow publication');
+      // Match trial lock order and keep the checked object revisions stable through publication.
+      await lockEdits(this.db,model,owner,client);
       const receipt = await readGraphReceipt(this.db,client,owner,ontology,input.receiptId);
       await assertGraphReceiptAccess(this.db,client,model,access,receipt);
       const age = Date.now()-Date.parse(receipt.createdAt);

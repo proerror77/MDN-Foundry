@@ -65,7 +65,13 @@ type Scope = Pick<PromotionInput,'workflowId'|'baseRevision'|'expectedGeneration
 export function checkPolicy(model:PublishedOntology, scope:Scope, base:Workflow, candidate:Workflow) {
   const raw = foundryEnv('WORKFLOW_GRAPH_POLICY');
   if (!raw) throw new PermissionDenied('No automatic workflow policy');
-  const policy = policySchema.parse(JSON.parse(raw));
+  let policy: z.output<typeof policySchema>;
+  try {
+    policy = policySchema.parse(JSON.parse(raw));
+  } catch {
+    // Reject recovery within its savepoint so the observation and alerts still commit.
+    throw new PermissionDenied('Invalid automatic workflow policy');
+  }
   if (policy.approvedBy === scope.actor || policy.release !== model.release || policy.ontology !== model.document.id
     || Date.parse(policy.expiresAt) <= Date.now() || policy.actor !== scope.actor || policy.owner !== scope.owner
     || policy.workflowId !== scope.workflowId || policy.baseRevision !== scope.baseRevision
