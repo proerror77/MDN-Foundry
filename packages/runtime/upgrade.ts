@@ -1,3 +1,4 @@
+import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
 import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors.js';
 import { scheduleDeletionDdl } from './pipeline-sync.js';
 import { catalogHistoryIndexes } from './resource-catalog.js';
@@ -1370,7 +1371,22 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await runLockSafeDdl(db, solutionAlignmentSuccessorDdl(db.schema), opts);
     },
   },
+  {
+    id: 'workflow-graph-trials-v1',
+    phase: 'expand',
+    description: 'Add isolated graph trial receipts with owner-scoped append-only access',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, workflowGraphTrialDdl(db.schema), opts);
+      await configureGraphTrialAccess(db, opts);
+    },
+  },
 ];
+
+async function configureGraphTrialAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  await propagateOwnerRlsOnline(db, 'workflow_graph_receipts', ['objects', 'workflow_trial_receipts'], opts, true);
+  await propagateTableGrantsOnline(db, 'workflow_graph_receipts', ['workflow_trial_receipts'], ['SELECT', 'INSERT'], opts);
+}
 
 async function configureWorkflowMonitorAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
   // Only the Worker dispatch queue is cross-owner. Secure reports before granting runtime access.
@@ -1561,6 +1577,7 @@ export async function upgradePublicationStorage(
   await propagateDataHealthRlsAndGrantsOnline(db, maintenanceOpts);
   await configureQueryUsageAccess(db, maintenanceOpts);
   await configureWorkflowMonitorAccess(db, maintenanceOpts);
+  await configureGraphTrialAccess(db, maintenanceOpts);
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;
