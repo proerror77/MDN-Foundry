@@ -27,7 +27,7 @@ const protectedTables = [
   'scenario_objects', 'scenario_links', 'scenario_actions', 'scenario_approvals',
   'actions', 'action_changes', 'action_undo_requests', 'execution_trace',
   'materializations', 'semantic_vectors', 'geometry_blobs', 'object_views', 'object_sets', 'entity_bindings', 'entity_binding_history',
-  'machinery_history', 'scenario_evaluation_suites', 'scenario_evaluation_runs', 'workflow_trial_receipts', 'workflow_outcomes', 'workflow_monitor_alerts', 'workflow_monitor_reports',
+  'machinery_history', 'scenario_evaluation_suites', 'scenario_evaluation_runs', 'workflow_trial_receipts', 'workflow_graph_receipts', 'workflow_outcomes', 'workflow_monitor_alerts', 'workflow_monitor_reports',
   'inbound_deliveries', 'inbound_stream_batches', 'time_series_points', 'query_usage_v1',
   'data_connections', 'input_snapshots',
   'pipeline_sync_schedule_deletions', 'pipeline_definitions', 'pipeline_builds', 'quarantined_rows', 'pipeline_row_outcomes', 'lineage_edges',

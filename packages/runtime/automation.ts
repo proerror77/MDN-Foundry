@@ -105,7 +105,7 @@ const singleAction = z.strictObject({
   input: z.record(z.string(), binding.refine(value => !('step' in value), 'A direct Action has no previous step')),
   related: relatedEffect.optional(),
 });
-const step = z.strictObject({
+export const workflowActionStepSchema = z.strictObject({
   name: z.string().min(1).max(80),
   action: z.string().min(1).max(80),
   input: z.record(z.string(), binding),
@@ -115,14 +115,15 @@ const step = z.strictObject({
   }).optional(),
   repeat: z.number().int().min(1).max(5).optional(),
 });
+const step = workflowActionStepSchema;
 type WorkflowStep = z.output<typeof step>;
 
 // Keep the reviewed body intact. Expanded positions are stable Action request IDs, including after retries.
-function executionSteps(steps: WorkflowStep[]): WorkflowStep[] {
+export function executionSteps(steps: WorkflowStep[]): WorkflowStep[] {
   return steps.flatMap(item => Array<WorkflowStep>(item.repeat ?? 1).fill(item));
 }
 
-function authorizeCondition(access: Access, model: PublishedOntology, target: string, item: WorkflowStep) {
+export function authorizeCondition(access: Access, model: PublishedOntology, target: string, item: WorkflowStep) {
   if (!item.when) return;
   const field = item.when.property;
   const properties = model.object(target).properties;
@@ -133,7 +134,7 @@ function authorizeCondition(access: Access, model: PublishedOntology, target: st
 }
 
 // Objects.read applies row and property policies. A masked or absent field must never behave like null.
-async function matchesCondition(graph: Objects, item: WorkflowStep, object: ObjectData): Promise<boolean> {
+export async function matchesCondition(graph: Objects, item: WorkflowStep, object: ObjectData): Promise<boolean> {
   if (!item.when) return true;
   const { property, equals } = item.when;
   if (!Object.hasOwn(object.properties, property) || !await graph.propertyVisible(object.ref, property))
@@ -400,7 +401,7 @@ export const automationPreviewSchema = z.strictObject({
   elapsedSeconds: z.number().int().min(0).max(31*86400).default(0),
 }).refine(input=>new Set(input.scenarios.map(item=>item.id)).size===input.scenarios.length, 'Select distinct Scenarios');
 
-function bindWorkflowInput(item: z.output<typeof step>, object: ObjectData, previousResults: Map<string,ObjectRef>) {
+export function bindWorkflowInput(item: z.output<typeof step>, object: ObjectData, previousResults: Map<string,ObjectRef>) {
   return Object.fromEntries(Object.entries(item.input).map(([key,binding]) => {
     if ('literal' in binding) return [key,binding.literal];
     if ('object' in binding) return [key,object.ref];

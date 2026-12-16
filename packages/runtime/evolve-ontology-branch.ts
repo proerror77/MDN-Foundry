@@ -10,6 +10,7 @@ import type { Database } from './database.js';
 import type { Governance } from './governance.js';
 import type { Bindings, Metadata } from './metadata.js';
 import { lockWorkflowHead, readWorkflowRevision } from './workflow-records.js';
+import { getWorkflowGraphReceipt } from './workflow-graph-trial.js';
 import type { WorkflowTrials } from './workflow-trials.js';
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -21,6 +22,7 @@ export const evolveBranchSchema = z.strictObject({
   runId: z.uuid(),
   // This subject only excludes a reviewer. All grants come from the authenticated principal.
   requestedBy: z.string().min(1).max(200).refine(s => s === s.trim()),
+  trialKind: z.enum(['step', 'graph']).optional(),
   trialReceiptId: z.uuid(),
   trialReceiptDigest: sha,
   impactDigest: sha,
@@ -51,10 +53,16 @@ export async function prepareEvolveBranch(
   authorize();
   const model = await metadata.active(ontology);
   if (model.release !== ontologyRelease) throw new Conflict('Ontology release changed before staging');
-  const trial = await trials.getReceipt(access, model, { receiptId: trialReceiptId });
-  if (trial.status !== 'completed' || trial.blockedCounts.total !== 0 || trial.receiptId !== trialReceiptId
-    || trial.workflowId !== workflowId || trial.baseRevision !== baseRevision || trial.release !== ontologyRelease
-    || trial.ontology !== ontology || trial.receiptDigest !== trialReceiptDigest
+  const graph = input.trialKind === 'graph';
+  const trial = graph ? await getWorkflowGraphReceipt(db, metadata, access, model, { receiptId: trialReceiptId })
+    : await trials.getReceipt(access, model, { receiptId: trialReceiptId });
+  if (trial.receiptId !== trialReceiptId || trial.workflowId !== workflowId || trial.baseRevision !== baseRevision
+    || trial.release !== ontologyRelease || trial.ontology !== ontology || trial.receiptDigest !== trialReceiptDigest)
+    throw new Conflict('Expected a matching trial receipt');
+  if ('publicationGeneration' in trial) {
+    if (trial.branch || trial.baseBodyDigest !== input.baseBodyDigest || trial.cells.some(cell => cell.status !== 'ok'))
+      throw new Conflict('Expected an unblocked active graph trial');
+  } else if (trial.status !== 'completed' || trial.blockedCounts.total !== 0
     || jcsDigest({ version: trial.version, receiptId: trialReceiptId, ontology, release: ontologyRelease,
       workflowId, baseRevision, inputDigest: trial.inputDigest, resultDigest: trial.resultDigest }) !== trialReceiptDigest)
     throw new Conflict('Expected a completed trial receipt for this workflow publication');
@@ -73,6 +81,7 @@ export async function prepareEvolveBranch(
     const head = await lockWorkflowHead(db, client, identity, owner);
     const snapshot = await readWorkflowRevision(db, identity, baseRevision, client);
     if (current.release !== ontologyRelease || !head || head.published_release !== ontologyRelease
+        || ('publicationGeneration' in trial && head.publication_generation !== trial.publicationGeneration)
         || head.published_revision !== baseRevision || head.published_target !== trial.targetType
         || digest(head.published_body) !== input.baseBodyDigest || snapshot?.body_digest !== input.baseBodyDigest
         || digest(snapshot.body) !== input.baseBodyDigest)

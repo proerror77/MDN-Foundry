@@ -70,6 +70,7 @@ import { Access } from './access.js';
 import { Database } from './database.js';
 import { Metadata } from './metadata.js';
 import { evaluationEvidenceIds, evaluationSuiteRef, solutionEvaluationGuard } from './solution-evaluation-evidence.js';
+import { getWorkflowGraphReceipt, graphReceiptSchema, trialWorkflowGraph, trialWorkflowGraphSchema } from './workflow-graph-trial.js';
 import { ScenarioEvaluations, compareScenariosSchema, trialScenariosSchema, saveEvaluationSuiteSchema, runEvaluationSuiteSchema, promoteEvaluationSchema, evaluationCasesFromSetSchema } from './scenario-evaluation.js';
 import { Scenarios, continueScenarioSchema, type ScenarioDecisionSupport } from './scenarios.js';
 import { Objects } from './objects.js';
@@ -779,6 +780,12 @@ export function ontologyServices(
     workflowMonitorSchema, false, (a, input) => workflowMonitors.inspect(a, input));
   register('adjudicate_workflow_outcome', 'Record one immutable business acceptance judgment on a completed published run.',
     adjudicateOutcomeSchema, true, (a, input) => workflowMonitors.adjudicate(a, input), { httpOnly: true });
+  register('trial_workflow_graph',
+    'Compare complete deterministic Workflow variants in rollback-only Scenarios with pinned training and holdout cases.',
+    trialWorkflowGraphSchema, true, async (a, input) => trialWorkflowGraph(db, metadata, actions, functions, a, await active(), input));
+  register('get_workflow_graph_receipt',
+    'Read one scoped, immutable graph trial receipt and verify its digest.',
+    graphReceiptSchema, false, async (a, input) => getWorkflowGraphReceipt(db, metadata, a, await active(), input));
   register('inspect_workflow_adoption',
     'Compare scoped runs pinned to a Workflow publication and its previous generation. Returns advice only.',
     inspectWorkflowAdoptionSchema, false, (a, input) => inspectWorkflowAdoption(db, metadata, ontologyId, a, input));

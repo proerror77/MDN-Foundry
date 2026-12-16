@@ -32,6 +32,7 @@ import { initializeComputeRegistry } from './compute-registry.js';
 import { initializeSolutionPackages } from './solution-packages.js';
 import { initializeComponentPackages } from './component-packages.js';
 import { initializeAiFdeApplyOutbox } from './aifde-apply-outbox.js';
+import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
 import { initializeWorkflowTrials } from './workflow-trials.js';
 import { initializeSchemaMigrations } from './online-migration.js';
 import { initializeInboundListeners } from './inbound-listeners.js';
@@ -1162,6 +1163,7 @@ export class Database {
     await initializeComponentPackages(this);
     await initializeAiFdeApplyOutbox(this);
     await initializeWorkflowTrials(this);
+    await this.query(workflowGraphTrialDdl(this.schema));
     await initializeSchemaMigrations(this);
     await initializeInboundListeners(this);
     await initializeTimeSeries(this);
