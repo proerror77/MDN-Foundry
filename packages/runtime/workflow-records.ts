@@ -19,6 +19,10 @@ interface WorkflowHead extends WorkflowSnapshot {
   publication_generation: string;
 }
 
+// Keep initialization and the online expansion on the same PostgreSQL predicate.
+export const workflowRevisionSourceCheck =
+  "(source = ANY (ARRAY['manual'::text, 'provisioning'::text, 'evolve_candidate'::text]))";
+
 export async function initializeWorkflowRevisions(db: Database) {
   await db.query(`ALTER TABLE ${db.schema}.workflows
     ADD COLUMN IF NOT EXISTS publication_generation bigint NOT NULL DEFAULT 0;
@@ -36,13 +40,13 @@ export async function initializeWorkflowRevisions(db: Database) {
     workflow_id uuid NOT NULL REFERENCES ${db.schema}.workflows(id),
     owner text NOT NULL, ontology text NOT NULL, revision integer NOT NULL CHECK (revision > 0),
     body jsonb NOT NULL, body_digest text NOT NULL, saved_by text,
-    source text NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'provisioning', 'evolve_candidate')),
+    source text NOT NULL DEFAULT 'manual' CHECK ${workflowRevisionSourceCheck},
     source_ref text,
     base_revision integer,
     PRIMARY KEY (workflow_id, revision)
   );
   ALTER TABLE ${db.schema}.workflow_revisions
-    ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'provisioning', 'evolve_candidate')),
+    ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'manual' CHECK ${workflowRevisionSourceCheck},
     ADD COLUMN IF NOT EXISTS source_ref text,
     ADD COLUMN IF NOT EXISTS base_revision integer;
   CREATE OR REPLACE FUNCTION ${db.schema}.reject_workflow_revision_mutation()

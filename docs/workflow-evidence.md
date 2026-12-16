@@ -1,5 +1,11 @@
 # From Workflow trials to production evidence
 
+On existing installations, run the online storage upgrade even if graph trials were already enabled.
+The separate `workflow-revision-provenance-v1` step adds missing revision metadata and validates the
+source constraint. Legacy rows get the same `manual` default as a maintenance upgrade, with no inferred
+source reference, base revision or promotion. If lock acquisition times out, retry the upgrade under
+lower load. Incompatible existing column definitions or checks require operator review.
+
 Use `inspect_workflow_evidence` with an optional `workflowId` or page using `limit` and `cursor`.
 `runLimit` bounds the recent sample for each publication. Treat the sample as incomplete for population
 estimates. A missing or inaccessible object is omitted. A visible object can have redacted step details.

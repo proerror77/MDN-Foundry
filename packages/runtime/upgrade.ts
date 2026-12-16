@@ -1,3 +1,4 @@
+import { workflowRevisionSourceCheck } from './workflow-records.js';
 import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
 import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors.js';
 import { scheduleDeletionDdl } from './pipeline-sync.js';
@@ -69,6 +70,7 @@ const REQUIRED_CORE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   tasks: ['id', 'owner', 'request_id', 'release', 'state', 'ontology', 'result_permissions', 'available_at', 'execution_step', 'conversation_id', 'conversation_batch', 'message_count', 'workflow_trace'],
   task_inbox_events: ['ontology', 'owner', 'request_id', 'task_id'],
   source_calls: ['task_id', 'name', 'lease_token'],
+  workflow_revisions: ['workflow_id'],
   scenarios: ['id', 'owner', 'created_by'],
   scenario_links: ['scenario_id', 'properties', 'base_properties', 'from_scope', 'to_scope'],
   scheduled_actions: ['id', 'owner', 'machinery_retry_at', 'continue_at'],
@@ -1381,7 +1383,68 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await configureGraphTrialAccess(db, opts);
     },
   },
+  {
+    // Separate id: upgraded sites may already have graph receipts but no revision metadata.
+    id: 'workflow-revision-provenance-v1',
+    phase: 'expand',
+    description: 'Add revision provenance for Workflow publication evidence',
+    onlineSafe: true,
+    apply: expandWorkflowRevisionProvenance,
+  },
 ];
+
+async function revisionProvenancePlan(db: Database) {
+  const table = `${db.schema}.workflow_revisions`;
+  const constraint = 'workflow_revisions_source_check';
+  const columns = await db.query<{
+    name: string; type: string; required: boolean; expression: string | null; ordinary: boolean;
+  }>(`SELECT a.attname AS name, a.atttypid::regtype::text AS type, a.attnotnull AS required,
+             pg_get_expr(d.adbin,d.adrelid) AS expression, a.attgenerated='' AND a.attidentity='' AS ordinary
+        FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+       WHERE a.attrelid=to_regclass($1) AND NOT a.attisdropped
+         AND a.attname IN ('workflow_id','source','source_ref','base_revision')`, [table]);
+  const present = new Map(columns.rows.map(c => [c.name, c]));
+  if (!present.has('workflow_id')) throw new Conflict('Missing workflow_revisions table or identity. Run maintenance upgrade');
+  const additions: string[] = [];
+  for (const name of ['source', 'source_ref', 'base_revision']) {
+    const col = present.get(name);
+    const type = name === 'base_revision' ? 'integer' : 'text';
+    const source = name === 'source';
+    if (!col) {
+      additions.push(`ADD COLUMN IF NOT EXISTS ${name} ${type}${source ? " NOT NULL DEFAULT 'manual'" : ''}`);
+    } else if (!col.ordinary || col.type !== type || col.required !== source ||
+        col.expression !== (source ? "'manual'::text" : null)) {
+      throw new Conflict(`Incompatible workflow_revisions.${name}`);
+    }
+  }
+  const checks = await db.query<{ name: string; expression: string; validated: boolean }>(
+    `SELECT c.conname AS name, pg_get_expr(c.conbin,c.conrelid) AS expression, c.convalidated AS validated
+       FROM pg_constraint c
+      WHERE c.conrelid=to_regclass($1) AND (c.conname=$2 OR (c.contype='c' AND EXISTS (
+        SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.conrelid AND a.attname='source' AND a.attnum=ANY(c.conkey))))`,
+    [table, constraint]);
+  const check = checks.rows[0];
+  if (checks.rows.length > 1 || (check && (check.name !== constraint || check.expression !== workflowRevisionSourceCheck)))
+    throw new Conflict('Incompatible workflow_revisions.source constraint');
+  // Install the source check in the same metadata change. Validation can resume after an interrupted scan.
+  if (!check) additions.push(`ADD CONSTRAINT ${constraint} CHECK ${workflowRevisionSourceCheck} NOT VALID`);
+  return { table, constraint, additions, validated: check?.validated };
+}
+
+async function expandWorkflowRevisionProvenance(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  let plan = await revisionProvenancePlan(db);
+  if (plan.additions.length) {
+    try {
+      await runLockSafeDdl(db, `ALTER TABLE ${plan.table} ${plan.additions.join(', ')}`, opts);
+    } catch (error) {
+      // A peer may have installed the constraint while we waited for the same table lock.
+      if ((error as { code?: string }).code !== '42710') throw error;
+    }
+    plan = await revisionProvenancePlan(db);
+    if (plan.additions.length) throw new Conflict('Incomplete workflow revision expansion');
+  }
+  if (!plan.validated) await runLockSafeDdl(db, `ALTER TABLE ${plan.table} VALIDATE CONSTRAINT ${plan.constraint}`, opts);
+}
 
 async function configureGraphTrialAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
   await propagateOwnerRlsOnline(db, 'workflow_graph_receipts', ['objects', 'workflow_trial_receipts'], opts, true);
@@ -1538,8 +1601,10 @@ export async function upgradePublicationStorage(
     };
   }
 
+  const maintenanceOpts = resolveOnlineMigrationOptions(options);
   if (classification.freshDatabase) {
     await db.initialize();
+    await expandWorkflowRevisionProvenance(db, maintenanceOpts);
     for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
     return {
       ...classification,
@@ -1570,7 +1635,8 @@ export async function upgradePublicationStorage(
       DROP INDEX IF EXISTS ${db.schema}.links_single_to;`, [], client);
   });
   await db.initialize();
-  const maintenanceOpts = resolveOnlineMigrationOptions(options);
+  // IF NOT EXISTS cannot verify columns or resume a pending check before the ledger is sealed.
+  await expandWorkflowRevisionProvenance(db, maintenanceOpts);
   await configureScheduleDeletionAccess(db, maintenanceOpts);
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);
