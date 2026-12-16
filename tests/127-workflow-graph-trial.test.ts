@@ -1,3 +1,7 @@
+import { withScenarioEvaluation } from '../packages/runtime/functions.js';
+import { setModelClearance } from '../packages/runtime/model-egress.js';
+import type { WorkflowLlmDriver } from '../packages/runtime/workflow-llm.js';
+import { jcsDigest } from '../packages/core/canonical-json.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import assert from 'node:assert/strict';
@@ -17,7 +21,15 @@ const step = (name: string) => ({
   name, action: 'Rename', input: { object: { object: true }, revision: { property: '$revision' }, name: { literal: name } },
 });
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, mixed = false) {
+  if (mixed) {
+    const prev = process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION;
+    process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION = 'published-v1';
+    t.after(() => {
+      if (prev === undefined) delete process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION;
+      else process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION = prev;
+    });
+  }
   const f = await fixture();
   t.after(f.close);
   const document = structuredClone(f.model.document);
@@ -45,19 +57,40 @@ async function setup(t: TestContext) {
       objectTypes: [targetType], linkTypes: [] }],
   }];
   const runtime = assembleRuntime(f.db, document.functionTypes, new Map([
-    ['Validate', async () => true], ['Inspect', async () => true],
+    ['Validate', withScenarioEvaluation(async () => true)], ['Inspect', withScenarioEvaluation(async () => true)],
   ]));
   const model = await f.metadata.publish(document, runtime, f.publisher);
   await setGrants(f.db, principal.owner, [...businessGrants(model), { permission: 'manage_definition', resource: document.id }]);
   const access = await Access.load(f.db, principal);
-  const automation = new Automation(f.db, f.metadata, runtime.actions);
+  const llm = { provider: 'synthetic', name: 'fixture' };
+  const seen: { id: string; revision: number }[] = [];
+  const driver: WorkflowLlmDriver = {
+    provider: llm.provider, model: llm.name, supportedModels: [llm],
+    async run() { throw new Error('Unexpected legacy driver'); },
+    async runConfigured(prompt, tools, _signal, _config, authorize) {
+      await authorize();
+      const { scenarioId, revision, object } = JSON.parse(prompt.split('\n').at(-1)!);
+      seen.push({ id: object.id, revision });
+      await tools.get('apply_action')!.invoke({ action: 'Rename', scenarioId, input: { object, revision, name: 'done' } });
+      await tools.get('submit_workflow_proposal')!.invoke({});
+      return { usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, turns: 1, costUsd: 0.001 } };
+    },
+  };
+  if (mixed) await setModelClearance(f.db, { owner: principal.owner, provider: llm.provider, model: llm.name, active: true,
+    clearance: { sensitivity: 'CONFIDENTIAL', compartments: [] } });
+  const automation = new Automation(f.db, f.metadata, runtime.actions, mixed ? driver : undefined);
   const graph = new Objects(f.db, model, access);
   await graph.create(object, { id: object.id, name: 'Original' });
-  const base = await automation.workflow(access, model, { name: 'TriageIntake', steps: [step('A'), step('B')] });
+  const base = await automation.workflow(access, model, { name: 'TriageIntake', steps: [step('A'), step('B')],
+    ...(mixed ? { proposal: {
+      name: 'Classify', goal: 'Review record', actions: ['Rename'], functions: ['Validate'],
+      validation: { function: 'Validate', objectParameter: 'object' }, reviewers: ['reviewer'],
+      mergeAction: 'Merge', mergeObjectParameter: 'object', llm: { model: llm, systemPrompt: 'Classify' },
+    } } : {}) });
   const publication = { id: base.id, revision: base.revision, targetType };
   await automation.publishWorkflow(access, model, publication);
   const services = ontologyServices(f.db, f.metadata, { ...runtime, projectTaskResult: x => x }, runtime.functions,
-    runtime.effects, runtime.actions, document.id);
+    runtime.effects, runtime.actions, document.id, mixed ? { workflowLlmDriver: driver } : {});
   const holdout = { type: targetType, id: 'held' };
   await graph.create(holdout, { id: holdout.id, name: 'New' });
   const call = (name: string, input: unknown, actor = principal): Promise<any> => services.get(name)!.invoke(actor, input);
@@ -69,7 +102,7 @@ async function setup(t: TestContext) {
       assertions: [{ property: 'name', equals: 'B' }],
     })),
   };
-  return { ...f, model, graph, automation, access, input, publication, call,
+  return { ...f, model, graph, automation, access, input, publication, call, seen,
     trial: (changes = {}) => call('trial_workflow_graph', { ...input, ...changes }) };
 }
 
@@ -165,4 +198,49 @@ test('online expansion preserves receipt owner isolation and append-only runtime
     assert.deepEqual((await db.query(`SELECT has_table_privilege('${s}.workflow_graph_receipts','UPDATE,DELETE') AS can_modify`,
       [], client)).rows, [{ can_modify: false }]);
   });
+});
+
+test('mixed workflow executes each Action prefix in the proposal Scenario under model and budget gates', async t => {
+  const f = await setup(t, true);
+  const { workflowId, baseRevision, expectedGeneration } = f.input;
+  const execution = { mode: 'full_workflow', expectedGeneration };
+  const cases = f.input.cases.map(({ name, object, revision, split }) => ({
+    name, object, split, evidence: [{ object, revision }],
+    assertions: [{ kind: 'object_property', property: 'name', equals: 'done' }],
+  }));
+  const request = { workflowId, baseRevision, execution, cases, variants: [f.input.variants[0]],
+    budget: { maxCalls: 4, maxCostUsd: 0.1, maxConcurrency: 1 } };
+  const run = (changes = {}) => f.call('trial_workflow_step', { ...request, ...changes });
+  await assert.rejects(f.trial(), /cognitive proposal/);
+  await assert.rejects(run({ execution: undefined }), /full_workflow/);
+  await assert.rejects(run({ execution: { ...execution, expectedGeneration: '0' } }), /publication/);
+  await assert.rejects(run({ cases: [cases[0]] }), /holdout/);
+  await assert.rejects(run({ budget: undefined }), /limits/);
+  await assert.rejects(run({ cases: cases.map(c => ({ ...c, evidence: [{ object: c.object, revision: 99 }] })) }), /target changed/);
+  assert.equal(f.seen.length, 0);
+  const receipt = await run();
+  assert.equal(receipt.status, 'completed', JSON.stringify(receipt.results));
+  assert.equal(receipt.inputDigest, jcsDigest({ ...request, execution: receipt.execution, ontology: f.model.document.id,
+    release: f.model.release }));
+  assert.equal(receipt.budget.callsUsed, 4);
+  assert.equal(receipt.budget.costUsd, 0.004);
+  assert.deepEqual(receipt.execution.cases.map((c: any) => c.split), ['train', 'holdout']);
+  assert.deepEqual(receipt.execution.variants.map((v: any) => v.stepsDigest),
+    [jcsDigest([step('A'), step('B')]), jcsDigest([step('B')])]);
+  assert.deepEqual(f.seen.map(c => c.revision).sort(), [2, 2, 3, 3]);
+  for (const result of receipt.results) {
+    assert.equal(result.prefix.actionCount, result.isBaseline ? 2 : 1);
+    assert.equal(result.validation.passed, true);
+    assert.equal(result.assertions[0].passed, true);
+  }
+  assert.deepEqual(await f.call('get_trial_workflow_receipt', { receiptId: receipt.receiptId }), receipt);
+  assert.equal((await f.graph.read(object)).revision, 1);
+  const limited = await run({ budget: { ...request.budget, maxCalls: 1 } });
+  assert.equal(limited.budget.callsUsed, 1);
+  assert.equal(limited.blockedCounts.budget, 3);
+  assert.equal(limited.status, 'partial_blocked');
+  assert.equal(f.seen.length, 5);
+  await f.db.query(`UPDATE ${f.db.schema}.workflow_trial_receipts
+    SET receipt=jsonb_set(receipt,'{results,0,prefix,actionCount}','999'::jsonb) WHERE id=$1`, [receipt.receiptId]);
+  await assert.rejects(f.call('get_trial_workflow_receipt', { receiptId: receipt.receiptId }), /integrity/);
 });

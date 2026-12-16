@@ -1,3 +1,5 @@
+import { mixedTrial, type MixedExecution, type MixedPrefix } from './workflow-mixed-trial.js';
+import { withoutExternalDispatch } from './external-operations.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { jcsDigest } from '../core/canonical-json.js';
@@ -41,6 +43,7 @@ import {
   assertOnlyCognitiveConfigChanged,
   computeWorkflowConfigDigest,
   configuredWorkflowSchema,
+  workflowActionStepSchema,
   mergeWorkflowLlmOverride,
   positiveRevisionInputSchema,
 } from './automation.js';
@@ -174,6 +177,7 @@ const trialEvalFunctionSchema = z.strictObject({
 });
 
 const trialVariantInputSchema = z.strictObject({
+  steps: z.array(workflowActionStepSchema).max(20).optional(),
   name: labelSchema,
   candidateRevision: positiveRevisionInputSchema.optional(),
   llm: workflowLlmOverrideSchema.optional(),
@@ -186,6 +190,7 @@ const trialCaseEvidenceSchema = z.strictObject({
 });
 
 const trialCaseInputSchema = z.strictObject({
+  split: z.enum(['train', 'holdout']).optional(),
   name: labelSchema,
   object: objectRefSchema.optional(),
   fixtureActions: z.array(fixtureActionSchema).max(20).default([]),
@@ -208,6 +213,10 @@ const trialDatasetSnapshotInputSchema = z.strictObject({
 });
 
 export const trialWorkflowStepSchema = z.strictObject({
+  execution: z.strictObject({
+    mode: z.literal('full_workflow'),
+    expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/),
+  }).optional(),
   workflowId: z.uuid().transform(id => id.toLowerCase()),
   baseRevision: positiveRevisionInputSchema,
   candidateRevision: positiveRevisionInputSchema.optional(),
@@ -285,6 +294,7 @@ export interface TrialDatasetSnapshot {
 }
 
 export interface TrialCellResult {
+  prefix?: MixedPrefix;
   caseName: string;
   variantName: string;
   isBaseline: boolean;
@@ -342,6 +352,7 @@ export interface TrialVariantSummary {
 }
 
 export interface WorkflowTrialReceipt {
+  execution?: MixedExecution;
   version: 'mdn-workflow-trial-receipt-v1';
   receiptId: string;
   ontology: string;
@@ -380,6 +391,19 @@ export interface WorkflowTrialReceipt {
   };
   variants: TrialVariantSummary[];
   results: TrialCellResult[];
+}
+
+function mixedResultDigest({ execution, blockedCounts, datasetSnapshot, variants, results, budget }:
+  Pick<WorkflowTrialReceipt, 'execution' | 'blockedCounts' | 'datasetSnapshot' | 'variants' | 'results' | 'budget'>) {
+  return jcsDigest({ execution, blockedCounts, datasetSnapshot, variants, results, budget });
+}
+
+function verifyMixedReceipt(receipt: WorkflowTrialReceipt) {
+  if (!receipt.execution && !receipt.results.some(r => r.prefix)) return;
+  const { version, receiptId, ontology, release, workflowId, baseRevision, inputDigest, resultDigest } = receipt;
+  if (!receipt.execution || resultDigest !== mixedResultDigest(receipt)
+      || receipt.receiptDigest !== jcsDigest({ version, receiptId, ontology, release, workflowId, baseRevision, inputDigest, resultDigest }))
+    throw new Conflict('Mixed Workflow receipt integrity mismatch');
 }
 
 interface WorkflowTrialObjectSnapshot {
@@ -1357,6 +1381,7 @@ export class WorkflowTrials {
       throw new InvalidInput(`Trial matrix (${input.cases.length} cases × ${variants.length} variants = ${totalCells}) exceeds cap of ${MAX_TRIAL_MATRIX_CELLS}`);
     }
     this.validateCases(access, model, input.cases);
+    const mixed = await mixedTrial(this.db, access, this.actions, this.functions, model, input, base.definition, base.targetType);
 
     // Enable opt-in object read capture across pre-trial reads and all forked trial cells.
     access.enableObjectReadCapture();
@@ -1642,6 +1667,7 @@ export class WorkflowTrials {
           throw new InvalidInput(`Case "${caseItem.name}" must specify object, inputs.object, evidence, or a fixture creating a target object`);
         }
 
+        const prefix = await mixed?.run(branchAccess, trialScenarioId, caseItem, variant.name, batchAbort.signal);
         const preStepView = await this.scenarios.view(branchAccess, model, trialScenarioId);
         const preStepGraph = new Objects(this.db, preStepView, branchAccess);
         const targetData = await preStepGraph.read(inputObjectCandidate);
@@ -1688,6 +1714,7 @@ export class WorkflowTrials {
             variantName: variant.name,
             isBaseline: variant.isBaseline,
             candidateRevision: variant.candidateRevision,
+            ...(prefix ? { prefix } : {}),
             status: 'blocked',
             blockedReason: exec.blockedReason ?? 'egress_policy_denied',
             blockedMessage: exec.blockedMessage,
@@ -1714,7 +1741,7 @@ export class WorkflowTrials {
             evalFunctions: [],
             assertions: [],
             tokens: exec.tokens,
-            latencyMs: exec.latencyMs,
+            latencyMs: prefix ? Math.round(performance.now() - cellStart) : exec.latencyMs,
             costUsd: exec.costUsd,
           };
         }
@@ -1790,7 +1817,7 @@ export class WorkflowTrials {
           {
             validationPassed,
             toolTrace: exec.toolTrace,
-            latencyMs: exec.latencyMs,
+            latencyMs: prefix ? Math.round(performance.now() - cellStart) : exec.latencyMs,
             costUsd: exec.costUsd,
             stepDiff,
           },
@@ -1802,6 +1829,7 @@ export class WorkflowTrials {
           variantName: variant.name,
           isBaseline: variant.isBaseline,
           candidateRevision: variant.candidateRevision,
+          ...(prefix ? { prefix } : {}),
           status: exec.status,
           blockedReason: null,
           blockedMessage: null,
@@ -1828,7 +1856,7 @@ export class WorkflowTrials {
           evalFunctions: evalFunctionResults,
           assertions: assertionResults,
           tokens: exec.tokens,
-          latencyMs: exec.latencyMs,
+          latencyMs: prefix ? Math.round(performance.now() - cellStart) : exec.latencyMs,
           costUsd: exec.costUsd,
         };
       } catch (error) {
@@ -1992,7 +2020,7 @@ export class WorkflowTrials {
           if (current >= workItems.length) break;
           const item = workItems[current]!;
           try {
-            results[item.index] = await runCell(item);
+            results[item.index] = await (mixed ? withoutExternalDispatch(() => runCell(item)) : runCell(item));
           } catch (error) {
             if (fatalError === undefined) fatalError = error;
             batchAbort.abort(error);
@@ -2004,6 +2032,8 @@ export class WorkflowTrials {
     if (fatalError !== undefined) {
       throw fatalError;
     }
+
+    await mixed?.verify();
 
     // Aggregate per-variant metrics & explicit block counts.
     const blockedCounts = { total: 0, egress: 0, clearance: 0, unsupportedModel: 0, budget: 0 };
@@ -2123,7 +2153,13 @@ export class WorkflowTrials {
             ? 'failed'
             : 'completed';
 
-    const inputDigest = jcsDigest({
+    const execution = mixed ? { execution: mixed.evidence } : {};
+    const inputDigest = mixed ? jcsDigest({
+      ontology: model.document.id, release: model.release, workflowId: input.workflowId,
+      baseRevision: input.baseRevision, execution: mixed.evidence, variants: input.variants,
+      cases: input.cases.map(({ name, split, object, evidence, assertions }) => ({ name, split, object, evidence, assertions })),
+      budget: input.budget,
+    }) : jcsDigest({
       ontology: model.document.id,
       release: model.release,
       workflowId: input.workflowId,
@@ -2144,7 +2180,11 @@ export class WorkflowTrials {
       datasetSnapshot,
       budget: { maxCalls, maxCostUsd, maxConcurrency },
     });
-    const resultDigest = jcsDigest({
+    const budget = { maxCalls, maxCostUsd, maxConcurrency, callsUsed, costUsd: costUsedUsd,
+      exhausted: budgetExhausted || Boolean(mixed && costUsedUsd > maxCostUsd) };
+    const resultDigest = mixed ? mixedResultDigest({
+      execution: mixed.evidence, blockedCounts, datasetSnapshot, variants: variantSummaries, results, budget,
+    }) : jcsDigest({
       blockedCounts,
       datasetSnapshot,
       variants: variantSummaries,
@@ -2179,6 +2219,7 @@ export class WorkflowTrials {
     });
 
     const receipt: WorkflowTrialReceipt = {
+      ...execution,
       version: 'mdn-workflow-trial-receipt-v1',
       receiptId,
       ontology: model.document.id,
@@ -2200,14 +2241,7 @@ export class WorkflowTrials {
       caseObjectVersions,
       datasetSnapshot,
       createdAt,
-      budget: {
-        maxCalls,
-        maxCostUsd,
-        maxConcurrency,
-        callsUsed,
-        costUsd: costUsedUsd,
-        exhausted: budgetExhausted,
-      },
+      budget,
       blockedCounts,
       variants: variantSummaries,
       results,
@@ -3193,6 +3227,7 @@ export class WorkflowTrials {
       if (row.receipt.receiptDigest !== row.receipt_digest) {
         throw new Conflict('Persisted workflow trial receipt failed digest integrity verification');
       }
+      verifyMixedReceipt(row.receipt);
       await this.authorizeReceiptRead(access, model, row.receipt, row.classification, row.access_context);
       return row.receipt;
     });

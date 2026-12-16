@@ -82,6 +82,7 @@ export async function prepareEvolveBranch(
     const snapshot = await readWorkflowRevision(db, identity, baseRevision, client);
     if (current.release !== ontologyRelease || !head || head.published_release !== ontologyRelease
         || ('publicationGeneration' in trial && head.publication_generation !== trial.publicationGeneration)
+        || ('execution' in trial && trial.execution && head.publication_generation !== trial.execution.expectedGeneration)
         || head.published_revision !== baseRevision || head.published_target !== trial.targetType
         || digest(head.published_body) !== input.baseBodyDigest || snapshot?.body_digest !== input.baseBodyDigest
         || digest(snapshot.body) !== input.baseBodyDigest)

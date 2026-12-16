@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
 import { jcsDigest } from '../core/canonical-json.js';
 import { Conflict, digest, InvalidInput, NotFound, requireScope } from '../core/identity.js';
 import { ontologyName, objectRefSchema, type ObjectRef } from '../ontology/schema.js';
@@ -164,6 +165,45 @@ export async function getWorkflowGraphReceipt(db: Database, metadata: Metadata, 
   }));
 }
 
+/** Shared by the all-Action and mixed Action/cognitive trial paths. */
+export async function runTrialActions(graph: Objects, actions: Actions, steps: Workflow['steps'],
+  ref: ObjectRef, evaluatedAt: number, signal: AbortSignal) {
+  if (!graph.model.scenario) throw new Conflict('Trial Actions require a Scenario');
+  const results = new Map<string, ObjectRef>();
+  const skippedSteps: string[] = [];
+  let actionCount = 0;
+  for (const step of executionSteps(steps)) {
+    signal.throwIfAborted();
+    const object = await graph.read(ref);
+    if (!await matchesCondition(graph, step, object)) {
+      skippedSteps.push(step.name);
+      continue;
+    }
+    const bound = bindWorkflowInput(step, object, results);
+    actionCount++;
+    try {
+      const result = await actions.apply(graph.access, graph.model, step.action, bound, randomUUID(), undefined, undefined,
+        signal, undefined, { client: graph.client, evaluatedAt, publicationEvidence: true });
+      results.set(step.name, result);
+    } catch (error) {
+      if (!(error instanceof Conflict || error instanceof InvalidInput || error instanceof NotFound)) throw error;
+      return { failed: true, actionCount, skippedSteps };
+    }
+  }
+  return { failed: false, actionCount, skippedSteps };
+}
+
+export function checkTrialAction(model: PublishedOntology, functions: Functions, name: string) {
+  const action = model.action(name);
+  if (action.effects?.length || action.rules?.some(rule => rule.op === 'applyScenario' || rule.op === 'reviewScenario'))
+    throw new Conflict('Trial Actions cannot dispatch, review or merge');
+  if (action.function) functions.requireScenarioEvaluation(model, action.function);
+  for (const check of action.submissionCriteria) {
+    if (check.executionContext) throw new Conflict('Submission criteria must match live execution');
+    functions.requireScenarioEvaluation(model, check.function);
+  }
+}
+
 async function runCell(db: Database, client: Sql, access: Access, actions: Actions, model: PublishedOntology,
   sample: Sample, variant: string, body: Workflow, evaluatedAt: number, signal: AbortSignal): Promise<Cell> {
   const start = performance.now(), skippedSteps: string[] = [], failedAssertions: number[] = [];
@@ -177,26 +217,13 @@ async function runCell(db: Database, client: Sql, access: Access, actions: Actio
       sessionId: (await scenarios.openSession(access, 60, client)).id,
     }, undefined, { client });
     const view = await scenarios.view(access, model, trial.id, client);
-    const graph = new Objects(db, view, access, client), results = new Map<string, ObjectRef>();
-    for (const step of executionSteps(body.steps)) {
-      signal.throwIfAborted();
-      const object = await graph.read(sample.object);
-      if (!await matchesCondition(graph, step, object)) {
-        skippedSteps.push(step.name);
-        continue;
-      }
-      const bound = bindWorkflowInput(step, object, results);
-      actionCount++;
-      try {
-        const result = await actions.apply(access, view, step.action, bound, randomUUID(), undefined, undefined,
-          signal, undefined, { client, evaluatedAt, publicationEvidence: true });
-        results.set(step.name, result);
-      } catch (error) {
-        if (!(error instanceof Conflict || error instanceof InvalidInput || error instanceof NotFound)) throw error;
-        return { ...summary, status: 'failed', passed: false, actionCount,
-          latencyMs: Math.ceil(performance.now() - start), resultDigest: null };
-      }
-    }
+    const graph = new Objects(db, view, access, client);
+    const execution = await runTrialActions(graph, actions, body.steps, sample.object, evaluatedAt, signal);
+    actionCount = execution.actionCount;
+    skippedSteps.push(...execution.skippedSteps);
+    if (execution.failed)
+      return { ...summary, status: 'failed', passed: false, actionCount,
+        latencyMs: Math.ceil(performance.now() - start), resultDigest: null };
     const output = await graph.read(sample.object);
     for (const [index, assertion] of sample.assertions.entries()) {
       if (!await graph.propertyVisible(sample.object, assertion.property))
@@ -220,6 +247,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
   const permit = () => {
     authorize(access, ontology);
     requireScope(access.principal, 'ontology:write');
+    if (foundryEnv('REQUIRE_WORKFLOW_TRIAL_SCOPE') === 'true') requireScope(access.principal, 'workflow:trial');
     access.requireWriteScope(owner);
   };
   permit();
@@ -249,14 +277,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
       throw new InvalidInput('Graph trial exceeds 240 Action attempts');
     for (const arm of arms) {
       checkGraph(access, arm.model, targetType, base, arm.body);
-      for (const item of arm.body.steps) {
-        const action = arm.model.action(item.action);
-        if (action.function) functions.requireScenarioEvaluation(arm.model, action.function);
-        for (const check of action.submissionCriteria) {
-          if (check.executionContext) throw new Conflict('Submission criteria must match live execution');
-          functions.requireScenarioEvaluation(arm.model, check.function);
-        }
-      }
+      for (const item of arm.body.steps) checkTrialAction(arm.model, functions, item.action);
     }
     const source = new Objects(db, live, access, client), candidate = new Objects(db, model, access, client);
     for (const sample of cases) {

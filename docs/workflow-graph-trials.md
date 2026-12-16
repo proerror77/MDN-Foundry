@@ -37,3 +37,26 @@ the graph receipt ID and digest together with the existing impact and revision p
 projection, while each challenger sees the prepared branch in its own temporary Scenario. Mismatched input
 versions or values stop the experiment. A branch trial cannot authorize live publication. After separate
 Ontology review and release, trial the workflow against that new active release.
+
+## Mixed Action and cognitive workflows
+
+Use `trial_workflow_step` for an ordered Action sequence ending in a configured cognitive proposal.
+Opt in with `execution: {mode: "full_workflow", expectedGeneration: "1"}`. Omission retains the
+previous single-step behavior. For each inline challenger supply `name`, optional replacement
+`steps` and optional prompt or model overrides. The baseline always uses the recorded steps.
+Use one explicitly versioned `object` and matching single-element `evidence` array per case.
+Set `split` to `train` or `holdout`, and include a target `object_property` equality assertion.
+Fixture edits and inline evaluation functions are not mixed with pinned objects.
+
+The caller must set `budget.maxCalls`, `budget.maxCostUsd` and `budget.maxConcurrency: 1`.
+Existing model clearance, egress and configured ledger gates still apply. The per-trial cost
+limit stops subsequent calls once measured spend reaches the limit. It is not a reservation for
+future tokens. Use a provider or ledger ceiling for hard spend limits. An overrun marks the
+budget exhausted. Missing model authority does not permit a deterministic-only fallback.
+
+Each prefix and proposal share one temporary Scenario. The trial stops at proposal validation
+without approving or merging the result. The receipt includes the pinned publication, arm
+digests, evidence splits and a per-cell prefix summary. Read it back using
+`get_trial_workflow_receipt`. Check the input, result and receipt digests, every cell's status,
+validation, assertions, required accounting evidence, and budget before considering adoption.
+Replay never confers publication authority.
