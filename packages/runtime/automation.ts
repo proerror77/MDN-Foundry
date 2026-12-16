@@ -1,5 +1,6 @@
 import { checkPolicy, promoteWorkflowGraphSchema, verifyImprovement, type GraphProvenance } from './workflow-graph-policy.js';
 import { publicationHistory } from './workflow-evidence.js';
+import { assertRelatedPromotion, authorizeRelated, canInspectRelated, executeRelated, rejectUnverifiedGuard, skipIfUnrelatedSchema } from './workflow-related.js';
 import { describeStructure, structuralDraft } from './workflow-structure.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 import { randomUUID } from 'node:crypto';
@@ -111,6 +112,7 @@ export const workflowActionStepSchema = z.strictObject({
   name: z.string().min(1).max(80),
   action: z.string().min(1).max(80),
   input: z.record(z.string(), binding),
+  skipIfUnrelated: skipIfUnrelatedSchema.optional(),
   when: z.strictObject({
     property: ontologyName,
     equals: z.union([z.string().max(2000), z.number(), z.boolean(), z.null()]),
@@ -126,6 +128,7 @@ export function executionSteps(steps: WorkflowStep[]): WorkflowStep[] {
 }
 
 export function authorizeCondition(access: Access, model: PublishedOntology, target: string, item: WorkflowStep) {
+  if (item.skipIfUnrelated) authorizeRelated(access, model, target, item);
   if (!item.when) return;
   const field = item.when.property;
   const properties = model.object(target).properties;
@@ -137,6 +140,7 @@ export function authorizeCondition(access: Access, model: PublishedOntology, tar
 
 // Objects.read applies row and property policies. A masked or absent field must never behave like null.
 export async function matchesCondition(graph: Objects, item: WorkflowStep, object: ObjectData): Promise<boolean> {
+  if (item.skipIfUnrelated) return executeRelated(graph, object, item);
   if (!item.when) return true;
   const { property, equals } = item.when;
   if (!Object.hasOwn(object.properties, property) || !await graph.propertyVisible(object.ref, property))
@@ -171,6 +175,8 @@ export const configuredWorkflowSchema = z.strictObject({
     context.addIssue({ code: 'custom', message: 'Workflow exceeds 20 expanded steps', path: ['steps'] });
   const previous = new Set<string>(), conditional = new Set<string>();
   workflow.steps.forEach((item, index) => {
+    if (item.skipIfUnrelated && (workflow.steps.length !== 1 || item.when || item.repeat !== undefined || workflow.proposal))
+      context.addIssue({ code: 'custom', message: 'A related guard requires one unconditional Action', path: ['steps', index] });
     if (previous.has(item.name)) {
       context.addIssue({ code: 'custom', message: 'Workflow step names must be unique', path: ['steps', index, 'name'] });
     }
@@ -647,6 +653,7 @@ export class Automation {
   async workflow(access: Access, model: PublishedOntology, raw: unknown, transaction?: Sql) {
     requireScope(access.principal, 'ontology:write');
     const input = this.workflowInputSchema.parse(raw);
+    if (input.steps.some(s => s.skipIfUnrelated)) throw new Conflict('Related guards require graph promotion');
     revisionMatches(input.id, input.revision);
     await access.refresh(transaction);
     access.require(model.document.id, 'view_definition', model.document.id);
@@ -930,9 +937,11 @@ export class Automation {
         const trigger = row.process_trigger && processTriggerSchema.parse(row.process_trigger);
         if (trigger && (!model.objects.has(trigger.process.type) ||
             !await this.visibleProcessRun(graph, objectRefSchema.parse(row.object_ref), trigger))) continue;
-        const guards = new Set(steps.flatMap(item => item.when ? [item.when.property] : []));
+        const guarded = steps.find(item => item.skipIfUnrelated);
+        const guards = new Set(steps.flatMap(item => item.skipIfUnrelated ? [item.skipIfUnrelated.property] : item.when ? [item.when.property] : []));
         const object = await visible(row.object_ref, guards);
         if (guards.size && !object) continue;
+        if (guarded && (!object || !await canInspectRelated(graph, object, guarded))) continue;
         const results = [];
         const receipts = (
           await this.db.query(
@@ -957,6 +966,7 @@ export class Automation {
           ...(row.workflow_revision != null ? { workflowRevision: row.workflow_revision } : {}),
           step: row.step,
           stepCount: steps.length + Number(Boolean(row.body.proposal)),
+          ...(guarded && { skippedSteps: row.step === 1 && !receipts.length ? [guarded.name] : [] }),
           ...(object && row.proposal_task && access.principal.scopes.includes('tasks:read') ? {
             proposal: {
               taskId: row.proposal_task, scenarioId: row.proposal_scenario, deadline: row.proposal_deadline,
@@ -1288,7 +1298,8 @@ export class Automation {
       if (candidateBodyDigest!==variant.candidateBodyDigest)
         throw new Conflict('Candidate does not match graph trial');
       describeStructure(model,current.target,base,candidate);
-      await this.admitWorkflowPublication(access,model,client,owner,current.target,candidate);
+      assertRelatedPromotion(receipt, base, candidate, input.variant);
+      await this.admitWorkflowPublication(access,model,client,owner,current.target,candidate,true);
       await authorize();
       const policy = input.automatic ? checkPolicy(model,{
         workflowId,baseRevision,expectedGeneration,owner,actor:access.actorOwner,candidateBodyDigest,
@@ -1627,7 +1638,8 @@ export class Automation {
   }
 
   private async admitWorkflowPublication(access: Access, model: PublishedOntology, client: Sql, owner: string,
-    targetType: string, definition: z.output<typeof configuredWorkflowSchema>) {
+    targetType: string, definition: z.output<typeof configuredWorkflowSchema>, verifiedRelated = false) {
+    if (!verifiedRelated) rejectUnverifiedGuard(model.document.id, targetType, definition);
     if (definition.proposal?.llm)
       await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, targetType);
     this.authorize(access, model, definition.steps);
@@ -1658,6 +1670,8 @@ export class Automation {
   private async checkWorkflowRelease(model: PublishedOntology, release: string, targetType: string,
     definition: z.output<typeof workflowSchema>, client?: Sql) {
     if (release === model.release) return;
+    if (definition.steps.some(step => step.skipIfUnrelated))
+      throw new Conflict('Related workflows require a new trial on this Ontology release');
     const prior = await this.metadata.findAncestor(model, release, client, 'release');
     if (!prior) throw new Conflict('Published workflow requires review for this Ontology release');
     const proposal = definition.proposal;
@@ -2862,14 +2876,15 @@ export class Automation {
           if (prior) return prior;
           authorizeCondition(access, model, triggeringObject.type, item);
           const graph = new Objects(this.db, model, access, client);
-          if (trigger && item.when) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
+          if (item.skipIfUnrelated) await lockEdits(this.db, model, row.owner, client);
+          if (trigger && (item.when || item.skipIfUnrelated)) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
           let object: ObjectData;
           try {
             object = await graph.read(triggeringObject);
           } catch (error) {
             if (
               !(error instanceof NotFound) ||
-              item.when || trigger ||
+              item.when || item.skipIfUnrelated || trigger ||
               triggeringObject.type === documentChunkType ||
               processLogTarget(model, triggeringObject.type)
             ) {
@@ -2912,6 +2927,19 @@ export class Automation {
           }
           this.authorize(access, model, [item]);
           if (!await matchesCondition(graph, item, object)) {
+            if (item.skipIfUnrelated) {
+              // A queued run cannot inherit a replacement host contract, even with an identical key.
+              const { current, origin } = await publicationHistory(this.db, client, row.owner, model,
+                row.workflow_id, String(row.publication_generation));
+              if (!origin || !current || current.revision !== row.workflow_revision ||
+                  current.target !== triggeringObject.type || current.bodyDigest !== digest(row.body))
+                throw new Conflict('Unverified related workflow publication');
+              const { readGraphReceipt } = await import('./workflow-graph-trial.js');
+              const trial = await readGraphReceipt(this.db, client, row.owner, model.document.id, origin.receiptId);
+              const approved = authorizeRelated(access, model, triggeringObject.type, item);
+              if (trial.receiptDigest !== origin.receiptDigest || trial.relatedContractDigest !== digest(approved))
+                throw new Conflict('Related workflow contract changed since publication');
+            }
             // Commit the skip and cursor atomically. There is no Action and no synthetic Action receipt.
             await access.refresh(client);
             await this.db.query(
@@ -3008,7 +3036,7 @@ export class Automation {
               if (trigger) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
               else await graph.lockWrites();
               await access.restoreReads(frozen.requirements as Requirement[], markings, client);
-              if (item.when && !await matchesCondition(graph, item, await graph.read(triggeringObject)))
+              if ((item.when || item.skipIfUnrelated) && !await matchesCondition(graph, item, await graph.read(triggeringObject)))
                 throw new Conflict('Workflow condition changed after freezing Action input');
               for (const reference of boundResults) await graph.read(reference);
               checkedInputs = true;

@@ -84,7 +84,7 @@ export async function advanceReviewedDwellQueue(db: Database, client: Sql, live:
       || digest(live.links.get(source.link)) !== digest(next.links.get(source.link))) throw blocked();
     const action = live.action(step.action);
     const parameters = Object.entries(action.objectParameters);
-    if (step.when || step.repeat || !action.function || action.reservation || action.effects?.length || action.submissionCriteria.length
+    if (step.when || step.skipIfUnrelated || step.repeat || !action.function || action.reservation || action.effects?.length || action.submissionCriteria.length
       || parameters.length !== 1 || parameters[0]![1] !== row.target
       || digest(step.input) !== digest({ [parameters[0]![0]]: { object: true } })
       || digest(action) !== digest(next.action(step.action))) throw blocked();

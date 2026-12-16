@@ -1265,7 +1265,8 @@ export class Metadata {
     for (const row of rows) {
       if (row.release !== live.release && (!row.trigger || row.release !== predecessor)) throw blocked();
       const parsed = workflowSchema.safeParse(row.body);
-      if (!parsed.success || parsed.data.proposal) throw blocked();
+      // Related guard evidence is pinned to the exact release, including for queued non-skips.
+      if (!parsed.success || parsed.data.proposal || parsed.data.steps.some(step => step.skipIfUnrelated)) throw blocked();
       const objectTypes = new Set([row.target]);
       const linkTypes: string[] = [];
       try {

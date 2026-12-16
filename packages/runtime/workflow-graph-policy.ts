@@ -80,6 +80,7 @@ export function checkPolicy(model:PublishedOntology, scope:Scope, base:Workflow,
   // Automatic policy can only prune or guard already permitted local steps.
   if (base.proposal || candidate.proposal) throw new PermissionDenied('Cognitive graph needs independent review');
   for (const step of [...base.steps,...candidate.steps]) {
+    if (step.skipIfUnrelated) throw new PermissionDenied('Related graph needs independent review');
     const action = model.action(step.action);
     if (!policy.allowedActions.includes(step.action) || action.function || action.effects?.length || action.reservation
       || action.submissionCriteria.length || !action.rules?.every(rule => rule.op === 'createObject' || rule.op === 'editObject'))

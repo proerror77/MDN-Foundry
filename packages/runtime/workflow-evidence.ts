@@ -6,6 +6,7 @@ import type { Automation } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
+import { canInspectRelated } from './workflow-related.js';
 import { publicationPin, readProvenance, type GraphProvenance } from './workflow-graph-policy.js';
 
 const uuid = z.uuid().transform(v => v.toLowerCase());
@@ -69,7 +70,9 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
       const object:ObjectRef = objectRefSchema.parse(r.object_ref);
       const actual = await graph.read(object);
       if (!await automation.canInspectTrigger(graph, object, r.process_trigger)) continue;
-      const conditions = body.steps.flatMap(s => s.when ? [s.when.property] : []);
+      const guarded = body.steps.find(s => s.skipIfUnrelated);
+      if (guarded && !await canInspectRelated(graph, object, guarded)) continue;
+      const conditions = body.steps.flatMap(s => s.skipIfUnrelated ? [s.skipIfUnrelated.property] : s.when ? [s.when.property] : []);
       let visible = true;
       for (const key of conditions)
         if (!Object.hasOwn(actual.properties,key) || !await graph.propertyVisible(object,key)) visible=false;
@@ -84,6 +87,7 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
       runs.push({ runId:r.id as string, object, revision:actual.revision, workflowRevision:publication.revision,
         publicationGeneration:publication.generation, state:r.state as string, attempts:r.attempts as number,
         actor:(r.actor_owner ?? access.principal.owner) as string,
+        ...(guarded && visible && { skippedSteps:r.state === 'completed' && !steps.rows.length ? [guarded.name] : [] }),
         stepsRedacted:!visible, steps:visible ? steps.rows.map(s => ({ position:s.position, state:s.completed_at ? 'completed' : 'started' })) : [],
         accepted:r.accepted as boolean|null, reviewer:r.reviewer as string|null,
         adjudicatedAt:r.adjudicated_at?.toISOString() ?? null, latencyMs:r.updated_at.getTime()-r.created_at.getTime(),
