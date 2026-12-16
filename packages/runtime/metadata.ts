@@ -1214,9 +1214,14 @@ export class Metadata {
       [`${db.schema}.workflow_runs`, `${db.schema}.workflow_steps`], client);
     if (visibility?.restricted !== false)
       throw new Conflict('Online activation requires visibility of all Workflow owners and step receipts');
-    const { rows } = await db.query<{
-      id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean;
+    const { rows: locked } = await db.query<{
+      id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean; awaitingReview: boolean;
     }>(`SELECT id, release, body, object_ref->>'type' AS target, process_trigger AS trigger,
+        (state='waiting-approval' AND jsonb_typeof(body->'proposal')='object'
+          AND proposal_task IS NOT NULL AND proposal_scenario IS NOT NULL AND proposal_deadline IS NOT NULL
+          AND token IS NULL AND lease_until IS NULL AND error IS NULL
+          AND EXISTS (SELECT 1 FROM ${db.schema}.releases prior
+            WHERE prior.digest=workflow_runs.release AND prior.state='retired')) IS TRUE AS "awaitingReview",
         (state='pending' AND attempts=0 AND step=0 AND results='[]'::jsonb
           AND token IS NULL AND lease_until IS NULL AND error IS NULL AND workflow_llm_digest IS NULL
           AND proposal_task IS NULL AND proposal_scenario IS NULL AND proposal_deadline IS NULL) AS untouched
@@ -1226,11 +1231,19 @@ export class Metadata {
       if (error?.code === '55P03') throw new Conflict('Drain busy Workflow claims before online activation');
       throw error;
     });
-    if (!rows.length) return;
+    if (!locked.length) return;
     const blocked = () => new Conflict('Complete or cancel unfinished workflows before changing their publication; drain incompatible or started runs before online activation');
+    // Review APIs are scoped to the live release. Never strand a current approval.
+    // migrateCompatibleTasksAndWorkflows checks their dependencies in this transaction.
+    const rows = locked.filter(row => !row.awaitingReview);
+    if (rows.length !== locked.length && (live.runtimeId === next.runtimeId || live.digest !== next.digest
+      || live.projection !== next.projection
+      || locked.some(row => row.awaitingReview && (row.release === live.release || row.release === next.release))))
+      throw blocked();
     // Even an unversioned Function or webhook can change behavior. This path
     // never repins a queued request to a different implementation manifest.
     if (digest(live.bindings) !== digest(next.bindings) || rows.some(row => !row.untouched)) throw blocked();
+    if (!rows.length) return;
     const ids = rows.map(row => row.id);
     // A retry can have a reset cursor but still own frozen input or an Action receipt.
     if ((await db.query(`SELECT 1 FROM ${db.schema}.workflow_steps WHERE run_id=ANY($1::uuid[]) LIMIT 1`,
@@ -1297,10 +1310,10 @@ export class Metadata {
     model: PublishedOntology,
     release: string,
     client: Sql,
-    options?: { includeSubmitted?: boolean },
+    online: boolean,
   ) {
     const s = db.schema;
-    const taskStates = options?.includeSubmitted ? ['input-required', 'submitted'] : ['input-required'];
+    const taskStates = online ? ['input-required', 'submitted'] : ['input-required'];
     const openTasks = (
       await db.query<{
         id: string;
@@ -1411,6 +1424,8 @@ export class Metadata {
     for (const run of waitingRuns) {
       if (run.release === release) continue;
       const previous = await this.get(run.release, client);
+      if (online && previous.document.id !== model.document.id)
+        throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
       const proposal = run.body?.proposal as Record<string, any> | undefined;
       const stepActions = Array.isArray(run.body?.steps)
         ? run.body.steps.map((st: { action: string }) => st.action)
@@ -1434,13 +1449,14 @@ export class Metadata {
 
       if (run.proposal_scenario) {
         const scen = (
-          await db.query<{ review_status: string | null }>(
-            `SELECT review_status FROM ${s}.scenarios WHERE id=$1 AND owner=$2 FOR UPDATE`,
+          await db.query<{ review_status: string | null; state: string; workflow_run_id: string | null; release: string }>(
+            `SELECT review_status, state, workflow_run_id, release FROM ${s}.scenarios WHERE id=$1 AND owner=$2 FOR UPDATE`,
             [run.proposal_scenario, run.owner],
             client,
           )
         ).rows[0];
-        if (!scen || scen.review_status === 'approved') {
+        if (!scen || scen.review_status === 'approved' || (online &&
+          (scen.release !== run.release || scen.state !== 'open' || scen.review_status !== null || scen.workflow_run_id !== run.id))) {
           throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
         }
         const stagedActions = (
@@ -1455,13 +1471,13 @@ export class Metadata {
 
       if (run.proposal_task) {
         const pTask = (
-          await db.query<{ cognitive_context: Record<string, any> | null }>(
-            `SELECT cognitive_context FROM ${s}.tasks WHERE id=$1 AND owner=$2 FOR UPDATE`,
+          await db.query<{ cognitive_context: Record<string, any> | null; state: string; release: string }>(
+            `SELECT cognitive_context, state, release FROM ${s}.tasks WHERE id=$1 AND owner=$2 FOR UPDATE`,
             [run.proposal_task, run.owner],
             client,
           )
         ).rows[0];
-        if (pTask?.cognitive_context?.evidenceVersion) {
+        if (pTask?.cognitive_context?.evidenceVersion || (online && (pTask?.state !== 'completed' || pTask.release !== run.release))) {
           throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
         }
       }
@@ -1648,9 +1664,7 @@ export class Metadata {
       );
 
       if (inPlace && live) {
-        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, {
-          includeSubmitted: online,
-        });
+        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, online);
         const knownOwners = rls.restricted
           ? await collectKnownSemanticOwners(targetDb, client, access.actorOwner)
           : undefined;
