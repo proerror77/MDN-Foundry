@@ -8,6 +8,7 @@ import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { readProvenance } from '../packages/runtime/workflow-graph-policy.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { WorkflowMonitors } from '../packages/runtime/workflow-monitors.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -233,4 +234,79 @@ test('training winner cannot be replaced after holdout failure and stale object 
 test('ordinary and cognitive publications never interpret legacy source references as graph authorization',()=>{
   for (const source_ref of [null,'regular','{not JSON'])
     assert.equal(readProvenance({source_ref,request_digest:null,request_id:null,actor:'client'}),null);
+});
+
+const revisionMigration = 'workflow-revision-provenance-v1';
+
+test('online upgrade repairs legacy revisions after graph trials were installed and evidence remains readable', async t => {
+  const { db, inspect, run } = await setup(t);
+  const runId = await run(1);
+  const table = db.schema + '.workflow_revisions';
+  const upgrade = () => upgradePublicationStorage(db, { mode: 'online', lockTimeoutMs: 100, maxLockAttempts: 1 });
+  await upgrade();
+  const snapshot = async () => (await db.query(
+    `SELECT workflow_id, owner, ontology, revision, body, body_digest, saved_by,
+            tableoid, ctid, xmin FROM ${table} ORDER BY workflow_id, revision`,
+  )).rows;
+  const before = await snapshot();
+  assert.equal(before.length, 1);
+  await db.query(`ALTER TABLE ${table} DROP COLUMN source, DROP COLUMN source_ref, DROP COLUMN base_revision;
+    DELETE FROM ${db.schema}.schema_migrations WHERE id='${revisionMigration}'`);
+  await assert.rejects(inspect(), { code: '42703' });
+
+  await db.transaction(async client => {
+    await client.query(`SELECT 1 FROM ${table}`);
+    await assert.rejects(upgrade(), /could not acquire lock/);
+  });
+  assert.deepEqual((await upgrade()).applied, [revisionMigration]);
+  assert.deepEqual(await snapshot(), before);
+  const current = await inspect();
+  assert.equal(current.attribution.status, 'verified');
+  assert.equal(current.runs[0].runId, runId);
+  assert.equal(current.promotion, null);
+  assert.deepEqual((await db.query(`SELECT source, source_ref, base_revision FROM ${table}`)).rows,
+    [{ source: 'manual', source_ref: null, base_revision: null }]);
+  await assert.rejects(db.query(`INSERT INTO ${table} (workflow_id, owner, ontology, revision, body, body_digest, source)
+    SELECT workflow_id, owner, ontology, revision+1, body, body_digest, 'unknown' FROM ${table}`), { code: '23514' });
+  await assert.rejects(db.query(`UPDATE ${table} SET source_ref='changed'`), /append-only/);
+  assert.deepEqual((await upgrade()).applied, []);
+});
+
+test('incompatible revision metadata blocks the online step without recording it or changing other columns', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  const upgrade = () => upgradePublicationStorage(db, { mode: 'online' });
+  await upgrade();
+  await db.query(`ALTER TABLE ${db.schema}.workflow_revisions DROP COLUMN source_ref, DROP COLUMN base_revision;
+    ALTER TABLE ${db.schema}.workflow_revisions ADD COLUMN source_ref integer;
+    DELETE FROM ${db.schema}.schema_migrations WHERE id='${revisionMigration}'`);
+  await assert.rejects(upgrade(), /Incompatible workflow_revisions.source_ref/);
+  assert.equal((await db.query(`SELECT 1 FROM ${db.schema}.schema_migrations WHERE id=$1`, [revisionMigration])).rowCount, 0);
+  await db.query(`ALTER TABLE ${db.schema}.workflow_revisions DROP COLUMN source_ref, ADD COLUMN base_revision integer`);
+  assert.deepEqual((await upgrade()).applied, [revisionMigration]);
+});
+
+test('online revision expansion resumes validation and refuses incompatible checks', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  const table = db.schema + '.workflow_revisions';
+  const upgrade = () => upgradePublicationStorage(db, { mode: 'online', lockTimeoutMs: 100, maxLockAttempts: 1 });
+  await upgrade();
+  await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id='${revisionMigration}';
+    ALTER TABLE ${table} DROP CONSTRAINT workflow_revisions_source_check,
+      ADD CONSTRAINT workflow_revisions_source_check CHECK (source IN ('manual','other'))`);
+  await assert.rejects(upgrade(), /Incompatible workflow_revisions.source constraint/);
+  await db.query(`ALTER TABLE ${table} DROP CONSTRAINT workflow_revisions_source_check,
+      ADD CONSTRAINT workflow_revisions_source_check CHECK (source IN ('manual','provisioning','evolve_candidate')) NOT VALID`);
+  assert.deepEqual((await upgrade()).applied, [revisionMigration]);
+  const validated = await db.query(`SELECT convalidated FROM pg_constraint WHERE conrelid=$1::regclass
+    AND conname='workflow_revisions_source_check'`, [table]);
+  assert.deepEqual(validated.rows, [{ convalidated: true }]);
+
+  // A provisioned schema needs only a ledger entry and must not queue another exclusive lock.
+  await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id='${revisionMigration}'`);
+  await db.transaction(async client => {
+    await client.query(`SELECT 1 FROM ${table}`);
+    assert.deepEqual((await upgrade()).applied, [revisionMigration]);
+  });
 });
