@@ -60,3 +60,55 @@ digests, evidence splits and a per-cell prefix summary. Read it back using
 `get_trial_workflow_receipt`. Check the input, result and receipt digests, every cell's status,
 validation, assertions, required accounting evidence, and budget before considering adoption.
 Replay never confers publication authority.
+
+## Related-object guards
+
+A host may opt a specific Ontology, target and Action into a deterministic related-key
+contract. Set `FOUNDRY_WORKFLOW_RELATED_GUARDS` to a JSON array on the trial, publication
+and execution hosts. Leave it unset to disable new guards. A host operator must first
+verify that the Action uses exactly this key and that the listed target values have
+no required work when the related row is absent. Example configuration follows.
+
+```json
+[{
+  "ontology": "Example", "target": "Page", "action": "ResolveCheck",
+  "property": "role", "values": ["secondary"], "relatedType": "Check",
+  "idPrefix": "check-", "maxIdLength": 80,
+  "assertProperty": "status", "from": "active", "to": "resolved"
+}]
+```
+
+The only promotable change adds the following field to the single original step,
+which must bind the target object directly as its only argument. Repetition, an
+additional condition, cognitive proposals, branch trials and downstream steps
+are excluded.
+
+```json
+{"skipIfUnrelated":{"property":"role","values":["secondary"],"relatedType":"Check","idPrefix":"check-","maxIdLength":80}}
+```
+
+Every case for this Action, including an ordinary `when` control, must retain its
+target assertions and add a matching related check.
+
+```json
+{"relatedAssertion":{"type":"Check","idPrefix":"check-","maxIdLength":80,"property":"status","expected":"resolved"}}
+```
+
+`expected` is either the configured source or destination value, or JSON `null`
+for proven absence. The runtime checks the full prefix plus target ID against
+the stored projection and Scenario overlay. A filtered lookup cannot prove
+absence. An oversized key prevents skipping and cannot support a trial assertion.
+The worker holds the edit lock through a skip and cursor update. Skips are
+reported separately in `skippedSteps` without fabricating Action receipts.
+
+The receipt pins `relatedContractDigest`. Each successful related cell includes
+`relatedBeforeDigest` over the target input and related state, `relatedAfterDigest`
+over the related reference, revision and asserted value (or absence), and
+`relatedCounterexample` for a real transition on a matching target. A failed
+related assertion uses index `assertions.length`. Promotion rechecks access and
+input state. Both arms must pass with identical target and related results.
+Training and holdout each need a saved Action and a retained transition.
+Only an independent reviewer can promote. The automatic policy cannot grant
+this authority. Workers recheck the original publication and receipt contract
+before skipping. Roll back to the prior unguarded publication if policy changes.
+A rollback restores the workflow definition only. It does not reverse past edits.

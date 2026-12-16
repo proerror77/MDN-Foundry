@@ -15,6 +15,7 @@ import type { Metadata, PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
+import { counterexample, matchesRole, relatedAssertionSchema, relatedState, relatedTrialContract } from './workflow-related.js';
 import { lockWorkflowHead, readWorkflowRevision } from './workflow-records.js';
 import { describeStructure, structuralDraft } from './workflow-structure.js';
 
@@ -34,6 +35,7 @@ export const trialWorkflowGraphSchema = z.strictObject({
   })).min(1).max(5),
   cases: z.array(z.strictObject({
     name: label, object: objectRefSchema, revision, split: z.enum(['train', 'holdout']),
+    relatedAssertion: relatedAssertionSchema.optional(),
     assertions: z.array(z.strictObject({
       property: ontologyName, equals: z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()]),
     })).min(1).max(12),
@@ -55,13 +57,14 @@ type Cell = {
   passed: boolean; actionCount: number; latencyMs: number;
   failedAssertions: number[]; skippedSteps: string[];
   status: 'ok' | 'failed'; resultDigest: string | null;
+  relatedBeforeDigest?: string; relatedAfterDigest?: string; relatedCounterexample?: boolean;
 };
 export type GraphReceipt = {
   receiptId: string; receiptDigest: string; createdAt: string; actorOwner: string; owner: string;
   workflowId: string; baseRevision: number; publicationGeneration: string;
   ontology: string; release: string; baseBodyDigest: string; targetType: string;
   variants: (Input['variants'][number] & { candidateBodyDigest: string })[];
-  branch?: Input['branch']; cases: Sample[]; cells: Cell[];
+  branch?: Input['branch']; cases: Sample[]; cells: Cell[]; relatedContractDigest?: string;
 };
 
 function authorize(access: Access, ontology: string) {
@@ -109,8 +112,9 @@ function checkGraph(access: Access, model: PublishedOntology, target: string, ba
   describeStructure(model, target, base, body);
 }
 
-async function sampleState(graph: Objects, sample: Sample) {
+async function sampleState(graph: Objects, sample: Sample, contract?: ReturnType<typeof relatedTrialContract>) {
   const input = await graph.read(sample.object);
+  if (contract) await matchesRole(graph, input, contract);
   if (input.revision !== sample.revision) throw new Conflict('Trial object revision changed');
   for (const { property } of sample.assertions) {
     const field = graph.model.object(sample.object.type).properties[property];
@@ -142,9 +146,20 @@ async function validateReceiptAccess(db: Database, client: Sql, live: PublishedO
   checkGraph(access, live, trial.targetType, base, base);
   for (const variant of trial.variants)
     checkGraph(access, model, trial.targetType, base, configuredWorkflowSchema.parse(structuralDraft(base, variant)));
+  const contract = relatedTrialContract(ontology, trial.targetType, base, trial.variants, trial.cases, !!trial.branch);
+  if ((contract && digest(contract)) !== trial.relatedContractDigest)
+    throw new Conflict('Related workflow contract changed');
+  if (contract) await lockEdits(db, live, owner, client);
   for (const projection of new Set([live, model])) {
     const graph = new Objects(db, projection, access, client);
-    for (const sample of trial.cases) await sampleState(graph, sample);
+    for (const sample of trial.cases) {
+      const target = await sampleState(graph, sample, contract);
+      if (contract) {
+        const { before } = await relatedState(graph, sample.object, contract);
+        if (trial.cells.some(cell => cell.caseName === sample.name && cell.relatedBeforeDigest !== digest([target, before])))
+          throw new Conflict('Related workflow input changed');
+      }
+    }
   }
   await access.refresh(client);
   authorize(access, ontology);
@@ -205,7 +220,8 @@ export function checkTrialAction(model: PublishedOntology, functions: Functions,
 }
 
 async function runCell(db: Database, client: Sql, access: Access, actions: Actions, model: PublishedOntology,
-  sample: Sample, variant: string, body: Workflow, evaluatedAt: number, signal: AbortSignal): Promise<Cell> {
+  sample: Sample, variant: string, body: Workflow, evaluatedAt: number, signal: AbortSignal,
+  contract: ReturnType<typeof relatedTrialContract>): Promise<Cell> {
   const start = performance.now(), skippedSteps: string[] = [], failedAssertions: number[] = [];
   const summary = { caseName: sample.name, split: sample.split, variant, failedAssertions, skippedSteps };
   let actionCount = 0;
@@ -218,11 +234,15 @@ async function runCell(db: Database, client: Sql, access: Access, actions: Actio
     }, undefined, { client });
     const view = await scenarios.view(access, model, trial.id, client);
     const graph = new Objects(db, view, access, client);
+    const related = contract && await relatedState(graph, sample.object, contract);
+    const initial = contract && await graph.read(sample.object);
+    const relatedBeforeDigest = initial && related && digest([digest(initial.properties), related.before]);
     const execution = await runTrialActions(graph, actions, body.steps, sample.object, evaluatedAt, signal);
     actionCount = execution.actionCount;
     skippedSteps.push(...execution.skippedSteps);
     if (execution.failed)
       return { ...summary, status: 'failed', passed: false, actionCount,
+        ...(relatedBeforeDigest && { relatedBeforeDigest }),
         latencyMs: Math.ceil(performance.now() - start), resultDigest: null };
     const output = await graph.read(sample.object);
     for (const [index, assertion] of sample.assertions.entries()) {
@@ -231,7 +251,15 @@ async function runCell(db: Database, client: Sql, access: Access, actions: Actio
       if (!Object.hasOwn(output.properties, assertion.property) || output.properties[assertion.property] !== assertion.equals)
         failedAssertions.push(index);
     }
-    return { ...summary, status: 'ok', actionCount, passed: !failedAssertions.length,
+    const evidence: Partial<Cell> = {};
+    if (contract && related && initial) {
+      const result = await relatedState(graph, sample.object, contract);
+      if (result.value !== sample.relatedAssertion!.expected) failedAssertions.push(sample.assertions.length);
+      evidence.relatedBeforeDigest = relatedBeforeDigest;
+      evidence.relatedAfterDigest = result.after;
+      evidence.relatedCounterexample = await counterexample(graph, initial, contract, related.value, result.value);
+    }
+    return { ...summary, ...evidence, status: 'ok', actionCount, passed: !failedAssertions.length,
       latencyMs: Math.ceil(performance.now() - start), resultDigest: digest(output.properties) };
   } finally {
     await db.query('ROLLBACK TO SAVEPOINT graph_cell', [], client);
@@ -272,6 +300,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
       const candidate = configuredWorkflowSchema.parse(structuralDraft(base, v));
       return { name: v.name, body: candidate, model };
     });
+    const contract = relatedTrialContract(ontology, targetType, base, input.variants, cases, !!branch);
     const arms = [{ name: 'baseline', body: base, model: live }, ...variants];
     if (arms.reduce((count, arm) => count + executionSteps(arm.body.steps).length, 0) * cases.length > 240)
       throw new InvalidInput('Graph trial exceeds 240 Action attempts');
@@ -282,7 +311,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
     const source = new Objects(db, live, access, client), candidate = new Objects(db, model, access, client);
     for (const sample of cases) {
       if (sample.object.type !== targetType) throw new Conflict('Unexpected Workflow target');
-      const state = await sampleState(source, sample);
+      const state = await sampleState(source, sample, contract);
       if (branch && state !== await sampleState(candidate, sample))
         throw new Conflict('Candidate and active trial inputs differ');
     }
@@ -290,7 +319,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
     for (const sample of cases) for (const arm of arms) {
       signal.throwIfAborted();
       cells.push(await withoutExternalDispatch(() =>
-        runCell(db, client, access, actions, arm.model, sample, arm.name, arm.body, evaluatedAt, signal)));
+        runCell(db, client, access, actions, arm.model, sample, arm.name, arm.body, evaluatedAt, signal, contract)));
     }
     await access.refresh(client);
     permit();
@@ -298,6 +327,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
     const evidence = {
       receiptId: randomUUID(), createdAt: new Date().toISOString(), actorOwner: access.actorOwner, owner,
       workflowId, baseRevision, publicationGeneration: expectedGeneration, ontology, release: live.release,
+      ...(contract && { relatedContractDigest: digest(contract) }),
       baseBodyDigest: snapshot.body_digest, targetType, ...(branch ? { branch } : {}), cases, cells,
       variants: variants.map(({ name, body }) => ({ name, steps: body.steps, candidateBodyDigest: digest(body) })),
     };
