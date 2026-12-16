@@ -112,3 +112,8 @@ Only an independent reviewer can promote. The automatic policy cannot grant
 this authority. Workers recheck the original publication and receipt contract
 before skipping. Roll back to the prior unguarded publication if policy changes.
 A rollback restores the workflow definition only. It does not reverse past edits.
+
+Guarded publications are pinned to an exact Ontology release. Drain pending runs
+before an upgrade. After a release change, restore the compatible unguarded
+baseline, then trial and independently approve the guard against that release.
+Even a compatible successor cannot reuse evidence from its predecessor.

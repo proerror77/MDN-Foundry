@@ -83,7 +83,7 @@ async function setup(t: TestContext) {
   const promote = (receipt: GraphReceipt, changes = {}, who = reviewer) => invoke('promote_workflow_graph', {
     ...pin, requestId: randomUUID(), variant: winner.name, receiptId: receipt.receiptId, ...changes,
   }, who);
-  return { db, graph, access, automation, model, id, cases, trial, promote, invoke, enable };
+  return { db, graph, access, automation, model, id, cases, trial, promote, invoke, enable, metadata, runtime, publisher };
 }
 
 test('guarded trials preserve the transition missed by a target-only condition, consume and roll back', async t => {
@@ -159,4 +159,23 @@ test('related promotion rejects absent counterexamples, changed state, untrusted
   await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ($1,$2,$3)`,
     [model.document.id, target, { properties: { name: { all: [{ op: 'equals', property: 'name', value: 'skip' }] } } }]);
   await assert.rejects(trial({ cases: cases.slice(0, 2) }), PermissionDenied);
+});
+
+test('an Ontology release change requires draining guarded runs and re-evaluating before admission', async t => {
+  const { access, automation, model, id, trial, promote, metadata, runtime, publisher } = await setup(t);
+  await promote(await trial());
+  const submit = (release: typeof model, objectId: string) => automation.runPublishedWorkflow(access, release, {
+    workflow: id, revision: 2, requestId: randomUUID(), object: { type: target, id: objectId },
+  });
+  await submit(model, 'train');
+  const next = await metadata.prepare({ ...model.document, version: '3' }, runtime, publisher);
+  const activate = () => metadata.activate(next.release, runtime, publisher, undefined, { online: true });
+  await assert.rejects(activate(), /drain incompatible or started runs/);
+  assert.equal((await metadata.active()).release, model.release);
+  assert.equal(await automation.runOne(), true);
+  await activate();
+  const active = await metadata.active();
+  assert.equal(active.release, next.release);
+  await assert.rejects(submit(active, 'train'), /new trial/);
+  await assert.rejects(submit(active, 'core'), /new trial/);
 });

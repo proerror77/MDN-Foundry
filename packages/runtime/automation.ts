@@ -1670,11 +1670,13 @@ export class Automation {
   private async checkWorkflowRelease(model: PublishedOntology, release: string, targetType: string,
     definition: z.output<typeof workflowSchema>, client?: Sql) {
     if (release === model.release) return;
+    if (definition.steps.some(step => step.skipIfUnrelated))
+      throw new Conflict('Related workflows require a new trial on this Ontology release');
     const prior = await this.metadata.findAncestor(model, release, client, 'release');
     if (!prior) throw new Conflict('Published workflow requires review for this Ontology release');
     const proposal = definition.proposal;
     checkWorkflowDependencies(prior, model, {
-      objectTypes: [targetType, ...definition.steps.flatMap(s => s.skipIfUnrelated ? [s.skipIfUnrelated.relatedType] : [])],
+      objectTypes: [targetType],
       actions: [...definition.steps.map(step => step.action), ...(proposal ? [...proposal.actions, proposal.mergeAction] : [])],
       functions: proposal ? [...proposal.functions, proposal.validation.function] : [],
     }, new Set());
