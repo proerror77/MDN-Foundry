@@ -38,7 +38,13 @@ export function createWorker(
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
   const resolvedAllowLocalHttp = connOpts?.allowLocalHttp ?? configuredAllowLocalHttp(env);
-  if (computeSecrets || resolvedAllowLocalHttp || connOpts?.allowLocalHttp !== undefined || connOpts?.dnsLookup !== undefined) {
+  if (
+    computeSecrets
+    || resolvedAllowLocalHttp
+    || resolvedAllowLocalHttp !== configuredAllowLocalHttp(process.env)
+    || connOpts?.allowLocalHttp !== undefined
+    || connOpts?.dnsLookup !== undefined
+  ) {
     capabilities.functions.attachRuntime({
       db,
       computeRegistry: new ComputeRegistry(db, {
@@ -51,7 +57,11 @@ export function createWorker(
     });
   }
   const pipelineSync = connOpts
-    ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
+    ? new PipelineSyncScheduler(db, {
+        ...connOpts,
+        allowLocalHttp: resolvedAllowLocalHttp,
+        functions: capabilities.functions,
+      })
     : undefined;
   const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {
     sandbox: db.sandboxEnabled,

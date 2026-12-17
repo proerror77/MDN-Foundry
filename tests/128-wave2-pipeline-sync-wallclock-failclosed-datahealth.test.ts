@@ -537,6 +537,96 @@ test('Gap A: allowLocalHttp env precedence, loopback-only SSRF boundary, and Gat
     connectionName: 'gw-merged-allow-conn',
   });
   assert.equal(capturedMerged.rowCount, 1, 'InputSnapshots must inherit resolved allowLocalHttp when options.dataConnections omits it');
+
+  // 5d. Worker parity: createWorker with explicit options.dataConnections omitting allowLocalHttp MUST inherit
+  // FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP / MDN_COMPUTE_ALLOW_LOCAL_HTTP from env and honor explicit 0 override!
+  const workerDataConnOpts = {
+    allowedInputRoots: [f.inputDir],
+    snapshotStorageRoot: f.snapshotDir,
+  };
+  const makeScheduleDue = async () => {
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at = now() - interval '1 second', last_error = NULL WHERE pipeline_id = $1`,
+      [pipe.id],
+    );
+  };
+
+  // Primary FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=1 with explicit options.dataConnections (no allowLocalHttp)
+  await makeScheduleDue();
+  const hitsBeforePrimary = hits;
+  const workerMergedPrimary = createWorker(
+    f.rlsDb,
+    f.metadata,
+    f.capabilities,
+    { model: 'noop', async run() {} },
+    { FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1' },
+    { dataConnections: workerDataConnOpts },
+  );
+  assert.equal(await workerMergedPrimary.runOne('pipeline-sync'), true);
+  assert.equal(hits, hitsBeforePrimary + 1, 'Worker with explicit dataConnections omitting allowLocalHttp must inherit FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=1');
+  const schedAfterPrimary = (await fallbackSdk.listPipelineSyncSchedules<{ pipelineId: string; lastError: string | null }>()).items.find(s => s.pipelineId === pipe.id);
+  assert.equal(schedAfterPrimary?.lastError, null);
+
+  // Fallback MDN_COMPUTE_ALLOW_LOCAL_HTTP=1 with explicit options.dataConnections (no allowLocalHttp)
+  await makeScheduleDue();
+  const hitsBeforeFallbackMerged = hits;
+  const workerMergedFallback = createWorker(
+    f.rlsDb,
+    f.metadata,
+    f.capabilities,
+    { model: 'noop', async run() {} },
+    { MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1' },
+    { dataConnections: workerDataConnOpts },
+  );
+  assert.equal(await workerMergedFallback.runOne('pipeline-sync'), true);
+  assert.equal(hits, hitsBeforeFallbackMerged + 1, 'Worker with explicit dataConnections omitting allowLocalHttp must inherit MDN_COMPUTE_ALLOW_LOCAL_HTTP=1 fallback');
+  const schedAfterFallback = (await fallbackSdk.listPipelineSyncSchedules<{ pipelineId: string; lastError: string | null }>()).items.find(s => s.pipelineId === pipe.id);
+  assert.equal(schedAfterFallback?.lastError, null);
+
+  // Explicit FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=0 overriding MDN_COMPUTE_ALLOW_LOCAL_HTTP=1 MUST reject loopback!
+  await makeScheduleDue();
+  const hitsBeforeDenied = hits;
+  const workerMergedDenied = createWorker(
+    f.rlsDb,
+    f.metadata,
+    f.capabilities,
+    { model: 'noop', async run() {} },
+    { FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '0', MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1' },
+    { dataConnections: workerDataConnOpts },
+  );
+  assert.equal(await workerMergedDenied.runOne('pipeline-sync'), true);
+  assert.equal(hits, hitsBeforeDenied, 'Worker with FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=0 override must not hit loopback upstream');
+  const schedAfterDenied = (await fallbackSdk.listPipelineSyncSchedules<{ pipelineId: string; lastError: string | null }>()).items.find(s => s.pipelineId === pipe.id);
+  assert.match(schedAfterDenied?.lastError ?? '', /must use https/i);
+
+  // P2 isolation: when process.env had MDN_COMPUTE_ALLOW_LOCAL_HTTP=1 during assembleRuntime(), createWorker with custom
+  // env disabling loopback MUST override ComputeRegistry.allowLocalHttp to false!
+  const prevComputeAllow = process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP;
+  const prevDcAllow = process.env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP;
+  try {
+    delete process.env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP;
+    process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP = '1';
+    const isolatedCap = {
+      ...assembleRuntime(f.rlsDb, xhsLeadOntology.functionTypes, new Map([['ReadSocialLeads', async () => []]]), new Map()),
+      projectTaskResult: (value: unknown) => value,
+    };
+    const beforeAttach = (isolatedCap.functions as unknown as { computeRegistry?: { allowLocalHttp?: boolean } }).computeRegistry;
+    assert.equal(beforeAttach?.allowLocalHttp, true, 'assembleRuntime picks up process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP=1');
+    createWorker(
+      f.rlsDb,
+      f.metadata,
+      isolatedCap,
+      { model: 'noop', async run() {} },
+      { FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '0', MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1' },
+    );
+    const afterAttach = (isolatedCap.functions as unknown as { computeRegistry?: { allowLocalHttp?: boolean } }).computeRegistry;
+    assert.equal(afterAttach?.allowLocalHttp, false, 'createWorker custom env overriding loopback to 0 must isolate ComputeRegistry to allowLocalHttp=false');
+  } finally {
+    if (prevComputeAllow === undefined) delete process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP;
+    else process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP = prevComputeAllow;
+    if (prevDcAllow === undefined) delete process.env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP;
+    else process.env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP = prevDcAllow;
+  }
 });
 
 test('Gap B: http_json timeoutMs <= 600_000 validation, Forge PR #59 contract, and lease renewal across slow capture', async t => {
@@ -1722,4 +1812,24 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
   assert.equal(evalResumed.status, 'healthy');
   assert.equal(evalResumed.reasonCode, 'OK');
   assert.equal(evalResumed.recovered, true);
+
+  // 5. Compiled dist/engine/apps/worker/start.js Gap A.3 parity: explicit options.dataConnections omitting allowLocalHttp
+  // MUST still inherit FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=1 from env during worker.runOne('pipeline-sync')!
+  await adminDb.query(
+    `UPDATE ${adminDb.schema}.pipeline_sync_schedules SET next_run_at = now() - interval '1 second' WHERE id = $1`,
+    [sched.id],
+  );
+  const hitsBeforeCompiledMerged = agentHits;
+  const compiledWorkerMerged = workerMod.createWorker(
+    rlsDb,
+    new metaMod.Metadata(rlsDb, xhsLeadOntology.id),
+    capabilities,
+    { model: 'noop', async run() {} },
+    { FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1' },
+    { dataConnections: { snapshotStorageRoot: snapshotDir, allowedInputRoots: [inputDir] } },
+  );
+  assert.equal(await compiledWorkerMerged.runOne('pipeline-sync'), true);
+  assert.equal(agentHits, hitsBeforeCompiledMerged + 1, 'Compiled worker with explicit dataConnections omitting allowLocalHttp must reach loopback when FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=1');
+  const schedAfterCompiledMerged = await sdk.listPipelineSyncSchedules<{ id: string; lastError: string | null }>();
+  assert.equal(schedAfterCompiledMerged.items[0]!.lastError, null);
 });
